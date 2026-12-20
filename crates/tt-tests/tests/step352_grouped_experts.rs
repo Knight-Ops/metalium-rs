@@ -121,7 +121,10 @@ fn layout(halves: bool) -> ExpertLayout {
     ExpertLayout {
         experts: EXPERTS,
         ff: FF,
-        halves,
+        zeros: match halves {
+            true => burn_tt::Zeros::Halves,
+            false => burn_tt::Zeros::None,
+        },
     }
 }
 
@@ -167,8 +170,18 @@ fn grouped_on<B: burn::tensor::backend::Backend>(
     x: Tensor<B, 2>,
     d: &B::Device,
 ) -> Vec<f32> {
+    grouped_over::<B>(e, layout(halves), x, d)
+}
+
+/// The layer grouped by expert over the tokens `x`, its experts in `layout`.
+fn grouped_over<B: burn::tensor::backend::Backend>(
+    e: &DenseExperts<B>,
+    layout: ExpertLayout,
+    x: Tensor<B, 2>,
+    d: &B::Device,
+) -> Vec<f32> {
     set_grouped_rows(1);
-    let y = routed_experts(layout(halves), e, x, &routing::<B>(d), &act::<B>)
+    let y = routed_experts(layout, e, x, &routing::<B>(d), &act::<B>)
         .expect("the card takes the grouped layer");
     set_grouped_rows(usize::MAX);
     y.try_into_data()
@@ -266,6 +279,47 @@ fn on_one_card_the_grouped_layer_is_each_picks_routed_layer_added_in_order() {
         .unwrap();
         assert_ne!(bits(&got), bits(&routed), "the grouped form ran");
         println!("MEASURE grouped experts: {TOKENS} tokens, {K} picks, one card, bit for bit");
+    });
+}
+
+/// Experts whole on one card with one zero block past the last (a pipeline's stage): unused pages
+/// name it and read nothing, and the layer is the plain layout's bit for bit, every page read. The
+/// control: pages from the last chosen expert on taken as unused give other bits.
+#[test]
+fn one_zero_block_past_the_experts_changes_no_bit() {
+    tt_tests::burn_device::with_device(device_config(), |d| {
+        type B = burn_tt::TtBackend;
+        let plain = experts::<B>(false, &d);
+        let want = bits(&grouped::<B>(&plain, false, &d));
+        let last = ExpertLayout {
+            zeros: burn_tt::Zeros::Last,
+            ..layout(false)
+        };
+        assert_eq!(last.blocks(), EXPERTS + 1);
+        let n = last.blocks() * FF;
+        let [g, u, w] = matrices(false);
+        let on = |v: Vec<f32>, [r, c]: [usize; 2], dim: usize| {
+            let dims = if dim == 1 { [r, n] } else { [n, c] };
+            Tensor::<B, 2>::from_data(TensorData::new(last.lay_out(v, r, c, dim), dims), &d)
+        };
+        let e = DenseExperts::new(on(g.0, g.1, 1), on(u.0, u.1, 1), on(w.0, w.1, 0));
+        // Large values left where a skipped page's rows would be.
+        let huge = Tensor::<B, 2>::full([TOKENS, HIDDEN], 1e30, &d);
+        let stale = grouped_over::<B>(&e, last, huge, &d);
+        assert!(
+            stale.iter().any(|v| v.is_nan() || v.abs() >= 1e20),
+            "the poison took"
+        );
+        assert_eq!(
+            bits(&grouped_over::<B>(&e, last, x_in::<B>(&d), &d)),
+            want,
+            "a zero block past the experts"
+        );
+        let chosen = *chosen().iter().max().expect("a pick") as usize;
+        probe_skip_from(Some(chosen));
+        let skipped = bits(&grouped_over::<B>(&e, last, x_in::<B>(&d), &d));
+        probe_skip_from(None);
+        assert_ne!(skipped, want, "expert {chosen}'s pages skipped");
     });
 }
 

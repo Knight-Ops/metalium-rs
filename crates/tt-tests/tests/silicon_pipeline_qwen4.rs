@@ -1,0 +1,356 @@
+//! Qwen4-35B-A3B as a layer pipeline over the two cards (`tt_models::pipeline::TracedPipeline`,
+//! `docs/plans/layer-pipeline.md`): each card holds its own layers whole, a prompt's chunks overlap on
+//! the two, and a decode step is the two stages in turn.
+//!
+//! The first four layers, two a card, give the logits one card holding all four gives, bit for bit:
+//! the same products over the same values, the streams copied between the cards unchanged. The test
+//! first prints what each slot took ([`SlotTime`]): the two replays, how much they overlapped, how
+//! long the shorter one's card waited for the other's, and the hop, both cards idle.
+//!
+//! The whole model, over a real text ([`text`]):
+//! - **Its overlapped chunks are the same chunks one at a time, bit for bit:** 2,048 and 8,192 tokens
+//!   in chunks of 256 rows, the last logits and those of 32 teacher-forced steps after, which read the
+//!   state every chunk left. Two chunks' second stages exchanged, so that each takes the other's
+//!   streams, give other bits.
+//! - **It is as good a model as the tensor-parallel one:** 2,048 positions after 2,048 tokens,
+//!   teacher-forced, the two paths' negative log-likelihood of the text's own next token.
+//!   Those positions are decode steps, so they judge the prefill by the state it leaves.
+
+mod ladder_support;
+
+use burn_tt::TtBackend;
+use tt_models::generate::{Generation, Shapes, TracedGenerator};
+use tt_models::pipeline::{Schedule, SlotTime, TracedPipeline};
+use tt_models::qwen4::model::Qwen4;
+use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
+
+const LAYERS: usize = 4;
+const STEPS: usize = 6;
+
+/// Prompts of three chunks (16, 16, 8), of one padded chunk, then of three again, through one
+/// generator: a prompt from position 0 forgets the last one's state on both cards.
+fn prompts() -> [Vec<i32>; 3] {
+    let vocab = QWEN4_35B_A3B.mixer.vocab;
+    [40, 5, 37].map(|n| ladder_support::prompt(n, vocab))
+}
+
+fn shapes() -> Shapes {
+    Shapes::new(64, &[8, 16]).with_prefixes(&[])
+}
+
+fn config() -> Config {
+    Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    }
+}
+
+fn print_slots(what: &str, slots: &[SlotTime]) {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    for (i, s) in slots.iter().enumerate() {
+        let [a, b] = s.replay.map(|r| r.map_or(0.0, ms));
+        eprintln!(
+            "{what}, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, overlap at least \
+             {:.2} ms, difference {:.2} ms, hop {:.2} ms",
+            ms(s.wall),
+            ms(s.overlap()),
+            ms(s.difference()),
+            ms(s.hop)
+        );
+    }
+}
+
+/// The first `layers` layers as two stages, half on each card.
+fn stages(layers: usize, d: [burn_tt::TtDevice; 2]) -> [Qwen4<TtBackend>; 2] {
+    let model = QWEN4_35B_A3B.with_layers(layers);
+    let half = layers / 2;
+    [(0..half, d[0]), (half..layers, d[1])].map(|(span, d)| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let stage = Qwen4::<TtBackend>::stage_for_inference(
+            &model,
+            span,
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            burn_tt::Numerics::Performance,
+            burn_tt::Zeros::Last,
+            &d,
+        );
+        stage.unwrap().0
+    })
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_pipeline_qwen4"
+)]
+fn four_layers_in_two_stages_are_one_cards_bit_for_bit() {
+    // Each run is in its own child process (`fork_scope`): the first's bits go through a file.
+    let saved = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("pipeline_qwen4_{}.bin", std::process::id()));
+    with_mesh_pair(config(), |d| {
+        let stages = stages(LAYERS, d);
+        let g =
+            TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes(), d).unwrap();
+        let mut got = Vec::new();
+        for (i, p) in prompts().iter().enumerate() {
+            let run = g.generate(p, STEPS).unwrap();
+            if i == 0 {
+                print_slots("the last step", &g.slot_times());
+                g.prefill(p).unwrap();
+                print_slots("a prompt of 40 tokens", &g.slot_times());
+            }
+            eprintln!("two stages, prompt {}: tokens {:?}", p.len(), run.tokens);
+            got.extend(bits(&run));
+        }
+        let bytes: Vec<u8> = got.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+        std::fs::write(&saved, bytes).unwrap();
+    });
+    let got: Vec<u32> = std::fs::read(&saved)
+        .unwrap()
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let _ = std::fs::remove_file(&saved);
+    with_device(config(), |d| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
+            LAYERS,
+            burn_tt::Numerics::Performance,
+            false,
+            &d,
+        )
+        .unwrap();
+        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
+        let mut want = Vec::new();
+        for p in &prompts() {
+            let run = g.generate(p, STEPS).unwrap();
+            eprintln!("one card, prompt {}: tokens {:?}", p.len(), run.tokens);
+            want.extend(bits(&run));
+        }
+        assert!(want.len() == got.len() && want.iter().any(|&b| b != 0));
+        let off = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            off,
+            0,
+            "of {} logits, two stages against one card",
+            want.len()
+        );
+    });
+}
+
+fn bits(g: &Generation) -> Vec<u32> {
+    g.logits.iter().flatten().map(|v| v.to_bits()).collect()
+}
+
+/// A real text's tokens, `golden/qwen4_text_tokens.txt` (its first line says of what).
+fn text() -> Vec<i32> {
+    let lines = include_str!("golden/qwen4_text_tokens.txt").lines().skip(1);
+    let ids = lines.flat_map(|l| l.split(' ')).map(|t| t.parse().unwrap());
+    ids.collect()
+}
+
+const CHUNK: usize = 256;
+/// Teacher-forced steps after each prompt of the overlap's comparison.
+const FORCED: usize = 32;
+/// The quality comparison: positions scored, after as many tokens as `SCORED_AFTER`.
+const SCORED: usize = 2048;
+const SCORED_AFTER: usize = 2048;
+
+/// The verdict's line, set before the first run: the pipeline's mean negative log-likelihood less the
+/// tensor-parallel model's, `d`, over the same positions. `d + 2 SE` at most this passes, `d - 2 SE`
+/// above it fails, anything else is open; SE from the means of blocks of `SCORE_BLOCK` neighbours.
+/// Top-1 against the text: at most 2 positions in 128 behind.
+const LINE_NATS: f64 = 0.01;
+const SCORE_BLOCK: usize = 64;
+
+fn long_shapes() -> Shapes {
+    Shapes::new(8448, &[CHUNK])
+        .with_prefixes(&[])
+        .with_steps(&[])
+}
+
+/// Each scored position's negative log-likelihood of the text's next token, in nats, and whether
+/// that token is the greedy one.
+fn scores(
+    prefill: impl Fn(&[i32]) -> Vec<f32>,
+    decode: impl Fn(i32, usize) -> Vec<f32>,
+) -> Vec<(f64, bool)> {
+    let text = text();
+    let mut logits = prefill(&text[..SCORED_AFTER]);
+    let mut out = Vec::with_capacity(SCORED);
+    for (at, &fed) in text.iter().enumerate().skip(SCORED_AFTER).take(SCORED) {
+        let next = fed as usize;
+        let top = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+        assert!(top.is_finite(), "position {at}'s logits");
+        let sum: f64 = logits.iter().map(|&v| (v as f64 - top).exp()).sum();
+        let nll = sum.ln() + top - logits[next] as f64;
+        out.push((nll, ladder_support::argmax(&logits) == next));
+        logits = decode(fed, at);
+    }
+    out
+}
+
+/// Where the overlap's run leaves the pipeline's scores for the tensor-parallel model's.
+fn scores_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pipeline_qwen4_scores.txt")
+}
+
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --include-ignored --filter silicon_pipeline_qwen4::the_whole_models_overlapped_chunks"]
+fn the_whole_models_overlapped_chunks_are_the_chunks_one_at_a_time_bit_for_bit() {
+    let _ = std::fs::remove_file(scores_file());
+    with_mesh_pair(config(), |d| {
+        let stages = stages(QWEN4_35B_A3B.mixer.layers, d);
+        let shapes = long_shapes();
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        let text = text();
+        // The logits after `n` tokens and after each forced step, and the slots both cards worked in.
+        let run = |n: usize, plan: Option<Schedule>| {
+            let prompt = &text[..n];
+            let mut logits = match plan {
+                None => g.prefill(prompt).unwrap(),
+                Some(plan) => g.probe_prefill_on(prompt, plan).unwrap(),
+            };
+            let both = |s: &&SlotTime| s.replay.iter().all(Option::is_some);
+            let overlapped = g.slot_times().iter().filter(both).count();
+            let rows = logits.len();
+            for (at, &fed) in text.iter().enumerate().skip(n).take(FORCED) {
+                logits.extend(g.decode(fed, at).unwrap());
+            }
+            assert!(logits.iter().any(|&v| v != 0.0));
+            let bits: Vec<u32> = logits.iter().map(|v| v.to_bits()).collect();
+            (bits, rows, overlapped)
+        };
+        let off = |a: &[u32], b: &[u32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b).filter(|(a, b)| a != b).count()
+        };
+        for n in [2048, 8192] {
+            let chunks = n / CHUNK;
+            let (got, rows, overlapped) = run(n, None);
+            assert_eq!(overlapped, chunks - 1, "slots both cards worked in");
+            let in_turn = Schedule::one_at_a_time(&[0, 1], chunks);
+            assert_eq!(in_turn.check(chunks), Ok(()));
+            let (want, _, overlapped) = run(n, Some(in_turn));
+            assert_eq!(overlapped, 0, "chunks one at a time overlap");
+            let differ = off(&got, &want);
+            println!(
+                "MEASURE overlap, {n} tokens in {chunks} chunks and {FORCED} forced steps: {differ} of {} \
+                 logits differ from the chunks' one at a time",
+                got.len()
+            );
+            assert_eq!(differ, 0, "{n} tokens: the overlap changes the result");
+            if n == 2048 {
+                assert_eq!(off(&run(n, None).0, &got), 0, "a second run's bits");
+                // The control: chunks 3 and 4 exchange their second stages, each over the other's
+                // streams.
+                let mut wrong = Schedule::new(&[0, 1], chunks);
+                let (a, b) = (wrong.slots[4][1], wrong.slots[5][1]);
+                (wrong.slots[4][1], wrong.slots[5][1]) = (b, a);
+                assert!(wrong.check(chunks).is_err());
+                let bad = run(n, Some(wrong)).0;
+                let (after, steps) = (
+                    off(&bad[..rows], &got[..rows]),
+                    off(&bad[rows..], &got[rows..]),
+                );
+                println!(
+                    "MEASURE the control, two chunks exchanged: {after} of {rows} logits after the \
+                     prompt and {steps} of {} of the steps differ",
+                    got.len() - rows
+                );
+                assert!(after > 0, "two chunks' streams exchanged change nothing");
+            }
+        }
+        let scored = scores(
+            |p| g.prefill(p).unwrap(),
+            |token, at| g.decode(token, at).unwrap(),
+        );
+        let lines: Vec<String> = scored.iter().map(|(n, t)| format!("{n} {t}")).collect();
+        std::fs::write(scores_file(), lines.join("\n")).unwrap();
+        println!("MEASURE the pipeline's scores: {}", summary(&scored));
+    });
+}
+
+fn summary(s: &[(f64, bool)]) -> String {
+    let mean = s.iter().map(|s| s.0).sum::<f64>() / s.len() as f64;
+    let top1 = s.iter().filter(|s| s.1).count();
+    let n = s.len();
+    format!("{n} positions, mean negative log-likelihood {mean:.5} nats, top-1 {top1}")
+}
+
+/// Run after the overlap's gate, in the same build: it left the pipeline's scores.
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --include-ignored --filter silicon_pipeline_qwen4::the_pipeline_scores_a_text"]
+fn the_pipeline_scores_a_text_as_the_tensor_parallel_model_does() {
+    let saved = std::fs::read_to_string(scores_file())
+        .expect("the pipeline's scores: run the overlapped chunks' gate first");
+    let pipeline: Vec<(f64, bool)> = saved
+        .lines()
+        .map(|l| l.split_once(' ').unwrap())
+        .map(|(n, t)| (n.parse().unwrap(), t.parse().unwrap()))
+        .collect();
+    assert_eq!(pipeline.len(), SCORED);
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let d = burn_tt::TtDevice::new(0);
+        let cards = burn_tt::Topology::TensorParallel { cards: [0, 1] };
+        let config = burn_tt::TtConfig::default().topology(cards);
+        let _guard = burn_tt::attach_with(d, config).unwrap();
+        let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
+            QWEN4_35B_A3B.mixer.layers,
+            burn_tt::Numerics::Performance,
+            true,
+            &d,
+        )
+        .unwrap();
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let g = TracedGenerator::<_, TtBackend>::new(&model, &long_shapes(), &d).unwrap();
+        let split = scores(
+            |p| g.prefill(p).unwrap(),
+            |token, at| g.decode(token, at).unwrap(),
+        );
+        println!("MEASURE the pipeline's scores: {}", summary(&pipeline));
+        println!("MEASURE the tensor-parallel model's: {}", summary(&split));
+        let more: Vec<f64> = pipeline
+            .iter()
+            .zip(&split)
+            .map(|(a, b)| a.0 - b.0)
+            .collect();
+        let error = |x: &[f64]| {
+            let n = x.len() as f64;
+            let mean = x.iter().sum::<f64>() / n;
+            let spread = x.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+            (mean, (spread / n).sqrt())
+        };
+        // Neighbouring positions are not independent: the error the verdict takes is the blocks'.
+        let blocks: Vec<f64> = more.chunks(SCORE_BLOCK).map(|b| error(b).0).collect();
+        let ((mean, plain), (_, se)) = (error(&more), error(&blocks));
+        let lost = pipeline.iter().zip(&split).filter(|(a, b)| !a.1 && b.1);
+        let won = pipeline.iter().zip(&split).filter(|(a, b)| a.1 && !b.1);
+        let (lost, won) = (lost.count(), won.count());
+        let verdict = if mean + 2.0 * se <= LINE_NATS {
+            "PASS"
+        } else if mean - 2.0 * se > LINE_NATS {
+            "FAIL"
+        } else {
+            "OPEN"
+        };
+        println!(
+            "MEASURE pipeline less tensor-parallel: {mean:+.5} nats a position, standard error \
+             {se:.5} over {} blocks of {SCORE_BLOCK} ({plain:.5} were every position its own): \
+             {verdict} at {LINE_NATS} nats; top-1 lost at {lost} positions, won at {won}",
+            blocks.len()
+        );
+        assert!(lost <= won + SCORED / 64, "top-1: {lost} lost, {won} won");
+        assert_eq!(
+            verdict, "PASS",
+            "OPEN asks for more positions, not for another try"
+        );
+    }) {
+        panic!("{e}");
+    }
+}

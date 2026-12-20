@@ -56,7 +56,10 @@ impl Generation {
     }
 
     /// [`Self::step`] for a pass that reads its own logits.
-    fn step_with<E>(&mut self, forward: impl FnOnce() -> Result<Vec<f32>, E>) -> Result<(), E> {
+    pub(crate) fn step_with<E>(
+        &mut self,
+        forward: impl FnOnce() -> Result<Vec<f32>, E>,
+    ) -> Result<(), E> {
         let t0 = Instant::now();
         self.logits.push(forward()?);
         self.times.push(t0.elapsed());
@@ -68,7 +71,7 @@ impl Generation {
 
     /// Greedy decoding: `steps` tokens, each chosen from the last logits, `forward(token)` run
     /// for each but the last (the last chosen token is not fed back).
-    fn decode<E>(
+    pub(crate) fn decode<E>(
         &mut self,
         steps: usize,
         mut forward: impl FnMut(i32, usize) -> Result<Vec<f32>, E>,
@@ -805,7 +808,7 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
 
 /// The host's rows of `tokens` after `history` for `model`, `c` rows (those past the tokens
 /// zero), or nothing for a decoder that takes none.
-fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+pub(crate) fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
     model: &M,
     history: &[i32],
     tokens: &[i32],
@@ -868,7 +871,7 @@ fn with_rows_ahead<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
 }
 
 /// [`host_rows`] as a tensor `[1, c, width]` on `device`.
-fn host_tensor<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+pub(crate) fn host_tensor<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
     model: &M,
     history: &[i32],
     tokens: &[i32],
@@ -1102,7 +1105,7 @@ impl Shapes {
     }
 
     /// Sorted and checked: every chunk and step length a shape the cache can take.
-    fn checked(&self) -> Result<Shapes, GenerateError> {
+    pub(crate) fn checked(&self) -> Result<Shapes, GenerateError> {
         let sorted = |v: &[usize]| {
             let mut v = v.to_vec();
             v.sort_unstable();
@@ -1209,7 +1212,7 @@ pub(crate) fn check_request(
     Ok(())
 }
 
-fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
+pub(crate) fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
     Tensor::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
 }
 
@@ -1437,7 +1440,7 @@ pub(crate) fn chunk_inputs(tokens: Vec<u32>, chunk: Chunk) -> Vec<InputPayload> 
     ]
 }
 
-fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
+pub(crate) fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
     match out.into_iter().next() {
         Some(OutputPayload::Bits(v)) if !v.is_empty() => Ok(v[0] as i32),
         other => Err(GenerateError::Refused(format!(
@@ -1446,7 +1449,7 @@ fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
     }
 }
 
-fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError> {
+pub(crate) fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError> {
     match out.into_iter().next() {
         Some(OutputPayload::F32(v)) => Ok(v),
         other => Err(GenerateError::Refused(format!(
@@ -2196,7 +2199,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
 /// `f` timed as a build event named `label` (`burn_tt::startup::note`), with the tensors it made
 /// and kept beside their sources (`burn_tt::kept_made`): what a warm-up is for, and what a capture
 /// should no longer make.
-fn noted<R>(label: String, f: impl FnOnce() -> R) -> R {
+pub(crate) fn noted<R>(label: String, f: impl FnOnce() -> R) -> R {
     let (transposes, derived) = burn_tt::kept_made();
     let at = std::time::Instant::now();
     let r = f();

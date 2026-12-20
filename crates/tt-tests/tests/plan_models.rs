@@ -199,6 +199,75 @@ fn qwen4_on<B: TracedBackend>(held: bool) {
     });
 }
 
+/// `silicon_bench_models::qwen4_pipeline_generation_on_cards`'s build on two dummy cards: whether two
+/// stages of `TT_QWEN4_LAYERS` layers (default all forty) fit a card each, with their caches and traces
+/// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`). Prints each card's free GDDR
+/// after the weights and after the traces, and each trace's fullest unit's programs. No generation.
+#[test]
+#[ignore = "a plan: cargo xtask plan --filter qwen4_pipeline_generation"]
+fn qwen4_pipeline_generation() {
+    use tt_models::generate::Shapes;
+    use tt_models::pipeline::TracedPipeline;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let list = |key: &str| -> Option<Vec<usize>> {
+        let v = std::env::var(key).ok()?;
+        let items = v.split(',').map(str::trim).filter(|s| !s.is_empty());
+        Some(items.map(|s| s.parse().unwrap()).collect())
+    };
+    let number = |key: &str, default: usize| list(key).map_or(default, |v| v[0]);
+    let layers = number("TT_QWEN4_LAYERS", QWEN4_35B_A3B.mixer.layers);
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let free = |when: &str| {
+        for d in d {
+            let (free, total) = burn_tt::gddr_free_bytes(d).unwrap();
+            let gb = |b: u64| b as f64 / 1e9;
+            eprintln!(
+                "FIT {when}, {d}: {:.2} GB free on the fullest channel, {:.2} on all eight",
+                gb(free),
+                gb(total)
+            );
+        }
+    };
+    free("empty");
+    let config = QWEN4_35B_A3B.with_layers(layers);
+    let stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let stage = Qwen4::<burn_tt::TtBackend>::stage_for_inference(
+            &config,
+            span,
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            burn_tt::Numerics::Performance,
+            burn_tt::Zeros::Last,
+            &d,
+        );
+        stage.unwrap().0
+    });
+    free("weights");
+    let max_len = number("TT_GEN_MAX_LEN", 8448);
+    let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS").unwrap_or(vec![256]));
+    shapes = shapes.with_prefixes(&list("TT_GEN_PREFIXES").unwrap_or_default());
+    if let Some(v) = list("TT_GEN_STEPS") {
+        shapes = shapes.with_steps(&v);
+    }
+    let t0 = Instant::now();
+    let g = TracedPipeline::<_, burn_tt::TtBackend>::new([&stages[0], &stages[1]], &shapes, d);
+    eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+    free("traces");
+    eprintln!("{}", burn_tt::startup::report());
+    let g = g.expect("both stages' traces build");
+    eprint!("{}", g.fit_report().unwrap());
+}
+
 /// `step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`'s
 /// build: Qwen4-35B-A3B's first four layers on `TtBackend` under the performance contract, every
 /// tile, its traces built as the gate builds them (`Shapes::new(64, &[8, 16])`, no prefixes,
