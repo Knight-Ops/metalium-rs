@@ -369,6 +369,8 @@ The timings are from branch `operand-reuse-grouped-by-column`; only reading by c
 - **What it costs: nothing counted.** The same L1 addresses, number of programs, program bytes and operand bytes, in about an
   eighth of the requests (`by_column_pages_take_the_same_l1_and_programs`).
 - **Decode is untouched.** Its routed products are other code, and the grouped form starts at 32 rows.
+- **On the card:** Qwen4's first four layers on card 0, a 2,040-token prefill 3.9% faster, decode +0.33%. The two runs with it differ
+  by 4.4%, so the size is uncertain ([log](../learnings/performance-log.md#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0)).
 
 ### 4.4 From the card's baseline (R0 measured, 42.34 s)
 
