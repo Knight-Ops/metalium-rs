@@ -8,8 +8,8 @@
 //! On the simulator: the list is carried out in order, ends early where it should, and a forbidden address
 //! is refused before the first access. It has none of the five banks, so it checks no store.
 //!
-//! On a card, four tests to run in this order, each only once the one before has passed: read, arm and
-//! stop, select, read while counting. They are ignored, so that nothing but a deliberate run touches these
+//! On a card, five tests to run in this order, each only once the one before has passed: read, arm and
+//! stop, read one bank after another, select, read while counting. They are ignored, so that nothing but a deliberate run touches these
 //! registers:
 //!
 //! ```text
@@ -304,6 +304,26 @@ mod card {
         control(list, bank, perf::START);
     }
 
+    fn cycles(list: &mut List, bank: Bank) -> usize {
+        list.read(format!("{bank:?} cycles"), bank.regs().cycles)
+    }
+
+    fn mode(list: &mut List, bank: Bank, word: u32) {
+        let at = bank.regs().mode;
+        list.push(format!("{bank:?} mode"), probe::WRITE, at, word);
+        list.push(format!("{bank:?} mode"), probe::UNTIL, at, word);
+    }
+
+    /// The bank's cycles, read so that they are its own whatever was read before: its mode written and read
+    /// back, then the cycles twice, of which the second counts. A stopped bank's first read has given the
+    /// cycles of the bank read before it (run 1797796893). Which of the two steps it takes is
+    /// [`bb_whose_cycles_a_first_read_gives`]'s to say.
+    fn settled(list: &mut List, bank: Bank) -> usize {
+        mode(list, bank, 0);
+        cycles(list, bank);
+        cycles(list, bank)
+    }
+
     /// Run `list` on one tile, print every access with its result, and hand over the results. The
     /// device is closed without another look at the tile if an access never returned.
     fn on_one_tile(
@@ -385,6 +405,89 @@ mod card {
         });
     }
 
+    /// Five stopped windows of clearly different length. For every ordered pair of banks the one is read,
+    /// then the other, each twice: first with nothing between, before any mode is written after the stop,
+    /// then with the other's mode written and read back between. A stale value is then another bank's
+    /// window, and names it. Prints every read that was wrong. Fails if a value is no bank's window, or if a
+    /// second read behind a mode write is wrong: then [`settled`] settles nothing.
+    #[test]
+    #[ignore = "first use of these registers: run deliberately, in order"]
+    fn bb_whose_cycles_a_first_read_gives() {
+        let mut list = List::default();
+        let began = Bank::ALL.map(|bank| {
+            let at = list.clock();
+            start(&mut list, bank);
+            at
+        });
+        let ended = Bank::ALL.map(|bank| {
+            list.push("wall clock", probe::WAIT, WALL_CLOCK_L, 5000);
+            control(&mut list, bank, perf::STOP);
+            list.clock()
+        });
+        let banks = Bank::ALL.len();
+        // Whether a mode was written between, which read of the bank it was, the bank, the access.
+        let mut reads = Vec::new();
+        for written in [false, true] {
+            for one in 0..banks {
+                for other in (0..banks).filter(|&other| other != one) {
+                    for k in [one, other] {
+                        if written && k == other {
+                            mode(&mut list, Bank::ALL[k], 0);
+                        }
+                        for nth in 0..2 {
+                            // `one` is read behind no mode write of its own in either half.
+                            let behind = written && k == other;
+                            reads.push((behind, nth, k, cycles(&mut list, Bank::ALL[k])));
+                        }
+                    }
+                }
+            }
+        }
+        on_one_tile(&list, |_, _, _, got| {
+            // A bank's window is its last read behind a mode write, and fits the clocks around it: its
+            // own five accesses and two clock reads apart (340 cycles in run 1797796892).
+            let window: Vec<u32> = (0..banks)
+                .map(|k| {
+                    let last = reads.iter().rev().find(|r| r.0 && r.2 == k).unwrap();
+                    let most = got[ended[k]].wrapping_sub(got[began[k]]);
+                    let cycles = got[last.3];
+                    println!("MEASURE {:?}: {cycles} of at most {most}", Bank::ALL[k]);
+                    assert!(cycles <= most && most - cycles < 1000, "{cycles} of {most}");
+                    cycles
+                })
+                .collect();
+            for (k, a) in window.iter().enumerate() {
+                let apart = window[..k].iter().all(|b| a.abs_diff(*b) > 2500);
+                assert!(apart, "two windows are alike: {window:?}");
+            }
+            let mut wrong = [[0; 2]; 2];
+            let mut all = [[0; 2]; 2];
+            for &(behind, nth, bank, at) in &reads {
+                let of = window.iter().position(|&w| w == got[at]);
+                let of = of.unwrap_or_else(|| panic!("access {at} is no bank's window"));
+                all[usize::from(behind)][nth] += 1;
+                if of != bank {
+                    wrong[usize::from(behind)][nth] += 1;
+                    let (bank, of) = (Bank::ALL[bank], Bank::ALL[of]);
+                    println!(
+                        "MEASURE access {at}: read {} of {bank:?} gave {of:?}'s",
+                        nth + 1
+                    );
+                }
+            }
+            for (behind, what) in ["no mode written", "behind a mode write"]
+                .iter()
+                .enumerate()
+            {
+                for nth in 0..2 {
+                    let (n, of) = (wrong[behind][nth], all[behind][nth]);
+                    println!("MEASURE {what}, read {}: {n} of {of} wrong", nth + 1);
+                }
+            }
+            assert_eq!(wrong[1][1], 0, "a second read behind a mode write is stale");
+        });
+    }
+
     /// With the banks stopped, every select shows itself and leaves the window's cycles as they are. No
     /// count passes its cycles, and the matrix unit, which nothing drives, did nothing.
     #[test]
@@ -420,7 +523,7 @@ mod card {
         ]
         .map(|c| {
             let r = c.bank.regs();
-            let before = list.read(format!("{:?} cycles", c.bank), r.cycles);
+            let before = settled(&mut list, c.bank);
             list.push(format!("{c:?}"), probe::WRITE, r.mode, c.mode_word());
             list.push(format!("{c:?}"), probe::UNTIL, r.mode, c.mode_word());
             let count = list.read(format!("{c:?}"), r.count);
@@ -448,10 +551,12 @@ mod card {
         let at = Bank::ALL.map(|bank| {
             start(&mut list, bank);
             let from = list.clock();
-            let seen = [(); 3].map(|()| list.read(format!("{bank:?} cycles"), bank.regs().cycles));
+            // The first read may still show the bank read before.
+            cycles(&mut list, bank);
+            let seen = [(); 3].map(|()| cycles(&mut list, bank));
             let to = list.clock();
             control(&mut list, bank, perf::STOP);
-            let cycles = list.read(format!("{bank:?} cycles"), bank.regs().cycles);
+            let cycles = settled(&mut list, bank);
             (bank, from, seen, to, cycles)
         });
         on_one_tile(&list, |_, _, _, got| {
