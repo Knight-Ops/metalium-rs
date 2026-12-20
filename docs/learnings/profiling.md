@@ -194,7 +194,8 @@ report has one table that adds up to the ops' whole time, then the ten classes o
 | issuing moves | too many small moves: merge them | more bandwidth |
 | finding the command register busy | the network has not taken the last request yet | fewer instructions in the mover |
 | waiting for other units | the work is handed from unit to unit, and the one before is late | a change to this unit's list |
-| waiting for the compute cores | the mover is not the cause: look at the product's block and its launches | any change to the mover |
+| waiting for the compute cores, or for a result slot they have not packed yet | the mover is not the cause: look at the product's block and its launches | any change to the mover |
+| waiting for a result slot that is not written back yet | writing back is behind: fewer bytes out, or more slots | any change to the reads |
 | the barrier | the slowest unit is done and the others are told | anything inside the op |
 
 The table follows the unit that finished last in each op, because the op is over when that unit is. `waits.tsv` has every op on
@@ -204,7 +205,27 @@ that is the first thing to fix.
 **Single moves are not timed one by one.** Timing each would slow the mover's tightest loop. They are what is left when everything else
 is taken away, together with the time the mover needs to step through its list and to read back each request it sends. If that line is
 large, count the moves
-("the mover's own work") before drawing a conclusion.
+("the mover's own work") before drawing a conclusion. `step403_mover_totals::what_an_entry_costs_alone` measures what each kind
+of move costs the mover on a card where nothing else runs. Times the count, that is the part that is work. The rest is
+waiting, however much it looks like work.
+
+**Launching includes a wait for memory.** The mover starts the compute cores only once their operands have landed, so a long launch
+means that the reads are late.
+
+**An example, from Qwen4's prefill.** Four layers were profiled at 256 and at 512 rows, and each kind of layer was scaled to the twenty
+that one card holds. The sum is 217 ms for every further 256 rows. The whole model, run without these sums, took 210, so the
+parts add up to within 3%. Then the questions, in order:
+
+1. *Where is most of the time?* In a chunk of 256 rows, about 400 ms, the mover spends 201 issuing moves.
+2. *Is the network holding it up?* No: the command register was found busy for 0.6 ms.
+3. *Is it work or waiting?* The single moves are 109 ms of the 201. Their count, times what each costs on an idle card, is 69. So at
+   least 40 ms of that line are waiting, most of it in softmax and the products.
+4. *Why does one move cost so much?* A plain read takes the mover about 400 cycles in a profiled run, whatever its size. Counting the
+   instructions of the mover's image (326 a read, without profiling) shows why: about 130 only pass values through memory
+   from one function to the next, and about 50 repeat a check or a lookup already done. That is the mover's code and can be changed.
+
+The count in step 4 gives the measured cycles only if the processor guesses nearly every branch right. That was assumed after seeing
+the profiled mover's numbers. The same assumption then gave 360 cycles for the mover without profiling, where 359 to 361 had been measured.
 
 Two separate readers turn the stamps into times, and the report says how often they disagree. It should be never. The folder also
 keeps one stretch of raw stamps per trace in `stamps.tsv`, so a mistake in reading them can be corrected without a new run.

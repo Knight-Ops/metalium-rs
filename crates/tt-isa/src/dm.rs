@@ -1039,14 +1039,21 @@ pub mod b_totals {
         /// issue the next: the network is behind, under the cap of reads in flight. Not the
         /// read-back after a request, which only a clock around every one would tell.
         Register = 6,
+        /// In a [`super::op::RELEASED`], for results NC has not written out yet: it, or the memory it
+        /// writes to, is behind.
+        Written = 7,
+        /// In a [`super::op::RELEASED`], for results the compute cores have not packed yet
+        /// (`crate::dataflow::Release::Packed`): they are behind. Right after [`What::Written`]: the
+        /// mover adds one for it.
+        Packed = 8,
         /// Expanding records and issuing their moves, less what the sums above count inside them.
-        Records = 7,
+        Records = 9,
         /// Not cycles: the words [`What::Copy`] copied.
-        Words = 8,
+        Words = 10,
     }
     /// How many sums a row has, and how many of them are cycles.
-    pub const COUNT: usize = 9;
-    pub const CYCLES: usize = 8;
+    pub const COUNT: usize = 11;
+    pub const CYCLES: usize = 10;
     pub const HEADER_WORDS: u32 = 2;
     /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the last one released B,
     /// the clock when it reached this one, then the sums.

@@ -66,7 +66,7 @@ pub enum Stamped {
     Writer,
     /// Waiting for reads issued ahead of their op.
     Ahead,
-    /// Launching, and fetching and patching the trace.
+    /// Launching, with any wait for the operands to land, and fetching and patching the trace.
     Control,
 }
 
@@ -463,7 +463,7 @@ const STAMPED: [(&str, &str, Stamped); Stamped::COUNT] = [
     ("ahead", "waiting for reads issued ahead", Stamped::Ahead),
     (
         "control",
-        "launching, and fetching the trace",
+        "launching, with any wait for the operands to land, and fetching the trace",
         Stamped::Control,
     ),
 ];
@@ -488,6 +488,16 @@ const PARTS: [(&str, &str, bt::What); bt::CYCLES] = [
         "register",
         "finding the NoC's command register busy",
         bt::What::Register,
+    ),
+    (
+        "packed",
+        "waiting for a result slot: the compute cores have not packed it yet",
+        bt::What::Packed,
+    ),
+    (
+        "written",
+        "waiting for a result slot: it is not written back yet",
+        bt::What::Written,
     ),
     (
         "records",
@@ -677,8 +687,12 @@ impl ProfileReport {
                     ms(p.sum(&[bt::What::Credits])),
                     ms(p.sum(&[bt::What::Copy, bt::What::Rearrange, bt::What::Loops])),
                     ms(p.sum(&[bt::What::Records]) + p.rest),
-                    ms(p.stamped[Stamped::Compute as usize] + p.stamped[Stamped::Slots as usize]),
-                    ms(p.stamped[Stamped::Writer as usize] + p.stamped[Stamped::Control as usize]),
+                    ms(p.sum(&[bt::What::Packed])
+                        + p.stamped[Stamped::Compute as usize]
+                        + p.stamped[Stamped::Slots as usize]),
+                    ms(p.sum(&[bt::What::Written])
+                        + p.stamped[Stamped::Writer as usize]
+                        + p.stamped[Stamped::Control as usize]),
                     ms(p.after()),
                     ms(p.blind),
                 );
@@ -884,7 +898,7 @@ mod tests {
             (rows[0].barrier, rows[0].sat_out, rows[0].busy()),
             (5, true, 150)
         );
-        assert_eq!(rows[0].sums[bt::What::Words as usize], 18);
+        assert_eq!(rows[0].sums[bt::What::Words as usize], 20);
         // Half a row is none.
         assert!(Row::parse(&words[..5]).is_empty());
     }

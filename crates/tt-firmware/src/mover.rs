@@ -532,7 +532,7 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
     };
     noc::issue(niu, &cmd, me, CREDIT_TXN).map_err(|_| dm::error::ALIGNMENT)?;
     noc::wait(CREDIT_TXN);
-    spent(dm::b_totals::What::Credits, since);
+    spent_at(dm::b_totals::What::Credits as usize, since);
     Ok(())
 }
 
@@ -1708,6 +1708,16 @@ fn spent(what: dm::b_totals::What, since: u32) {
     }
 }
 
+/// [`spent`] where a call does not matter, or the sum is chosen as the mover runs: one copy of the
+/// addition, not one a place (the image has few bytes left).
+#[inline(never)]
+fn spent_at(what: usize, since: u32) {
+    if TOTALS_BUILT {
+        let t = totals();
+        t.sums[what] = t.sums[what].wrapping_add(wall_clock().wrapping_sub(since));
+    }
+}
+
 /// Wait for this mover's moves, as `noc::wait` does, the wait counted as B's. Not for an entry the
 /// `OPS` mode stamps, whose stamps hold its wait.
 #[inline(always)]
@@ -1872,7 +1882,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 }
             }
             publish();
-            spent(dm::b_totals::What::Loops, since);
+            spent_at(dm::b_totals::What::Loops as usize, since);
         }
         Entry::CopyWords { src, dst, count, src_stride, dst_stride, halfwords } => {
             reader_only()?;
@@ -1922,7 +1932,11 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         }
         Entry::Released { target, which } => {
             reader_only()?;
+            let since = since_now();
             tt_firmware::dataflow::released(target, which)?;
+            // The slot's next user waits for the compute cores, or for NC.
+            let packed = matches!(which, tt_isa::dataflow::Release::Packed);
+            spent_at(dm::b_totals::What::Written as usize + packed as usize, since);
         }
         Entry::PairCall {
             reader,
@@ -1956,7 +1970,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             }
             // Visible in L1 before anything else reads the slot.
             publish();
-            spent(dm::b_totals::What::Rearrange, since);
+            spent_at(dm::b_totals::What::Rearrange as usize, since);
         }
         Entry::Move { descriptor, .. } => issue(me, descriptor)?,
         Entry::L1Write {
@@ -1985,7 +1999,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 || pump(PUMP_TURN),
             )?;
             nc_waited(tt_isa::dataflow::NcWait::Credits, since);
-            spent(dm::b_totals::What::Credits, began);
+            spent_at(dm::b_totals::What::Credits as usize, began);
         }
         Entry::L1Read {
             x,
@@ -2149,7 +2163,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             tile_layout(tilize, block as u64, stride as usize, slot as u64, valid);
             // Visible in L1 before anything else reads it.
             publish();
-            spent(dm::b_totals::What::Loops, since);
+            spent_at(dm::b_totals::What::Loops as usize, since);
         }
         Entry::Fill { value, param, dst, halfwords } => {
             reader_only()?;
@@ -2158,7 +2172,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             let since = since_now();
             fill(value, param, dst as u64, halfwords);
-            spent(dm::b_totals::What::Loops, since);
+            spent_at(dm::b_totals::What::Loops as usize, since);
         }
     }
     Ok(())

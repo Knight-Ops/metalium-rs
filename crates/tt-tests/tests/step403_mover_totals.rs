@@ -11,7 +11,14 @@
 //!   rows fills it, counts the others as lost, and leaves the words after the table alone.
 //! - **The negative control**: the same list without the flag leaves the table empty.
 //!
+//! - **A wait for a result slot is in the sum of whom it waits for**, the compute cores or the core that
+//!   writes back, and in no other.
+//!
 //! - **Rows without reads wait for none**: neither for room nor for the NoC's command register.
+//! - **What an entry costs when nothing holds it up**: lists of one kind of entry on a unit alone, 100 and
+//!   200 of them, so that the difference is the entries' own. It prints cycles an entry; on a card
+//!   these, times a trace's entries, are what its mover needs for single moves at least, and
+//!   the time beyond them is waiting. The simulator only says that every entry is accepted.
 //!
 //! Waits for GDDR are zero here: the simulator's reads land at once (divergence row 72). They are a
 //! card's to check, and so is a command register found busy: nothing here makes one busy for sure.
@@ -205,6 +212,131 @@ fn rows_past_the_table_are_counted_and_not_written() {
         assert_eq!((rows.len() as u32, lost), (bt::ROWS, 9));
         for &at in &tail {
             assert_eq!(d.read32(&w, t, at).unwrap(), 0xA5A5_A5A5, "{at:#x}");
+        }
+        b.stop(d, &w).unwrap();
+    });
+}
+
+#[test]
+fn a_wait_for_a_result_slot_names_whom_it_waits_for() {
+    use tt_isa::dataflow::{Release, OUTPUT};
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let mut b = start(d, &w);
+        // What is there already, so neither waits for long.
+        let packed = d.read32(&w, t, OUTPUT).unwrap() & 0xffff;
+        let written = d.read32(&w, t, OUTPUT + 4).unwrap() & 0xffff;
+        let released = |target, which: Release| [op::RELEASED, target, which.word(), 0, 0, 0, 0, 0];
+        let list = [
+            barrier(1),
+            released(packed, Release::Packed),
+            barrier(2),
+            released(written, Release::Written),
+            barrier(3),
+            barrier(4),
+        ];
+        run(d, &w, &mut b, &list, true);
+        let (rows, lost) = rows(d, &w);
+        eprintln!("{rows:#?}");
+        assert_eq!((rows.len(), lost), (4, 0));
+        let of = |k: usize, what: What| rows[k].sums[what as usize] > 0;
+        let told = |k| (of(k, What::Packed), of(k, What::Written));
+        assert_eq!(told(1), (true, false));
+        assert_eq!(told(2), (false, true));
+        assert_eq!(told(3), (false, false));
+        b.stop(d, &w).unwrap();
+    });
+}
+
+/// Cycles an entry of each kind that a trace runs outside records, on an idle card.
+#[test]
+fn what_an_entry_costs_alone() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let mut b = start(d, &w);
+        let end = tt_isa::l1::DATA.end;
+        b.set_l1_writes(L1Writes {
+            tiles: vec![GATE_TILE],
+            window: end - 8192..end,
+            ..Default::default()
+        })
+        .unwrap();
+        let (x, y) = (GATE_TILE.0 as u32, GATE_TILE.1 as u32);
+        let gddr = |i: u32| (300u32 << 20) + 0x200_0000 + i * 8192;
+        let read = |i: u32, len: u32| [op::READ, i % 8, 0, gddr(i), DST + i % 8 * 8192, len, 0, 0];
+        let near = |i: u32, len: u32| {
+            [
+                op::READ_L1,
+                x,
+                y,
+                end as u32 - 8192,
+                DST + i % 8 * 8192,
+                len,
+                0,
+                0,
+            ]
+        };
+        // Output batches already written out: nothing to wait for.
+        let out = d.read32(&w, t, tt_isa::dataflow::OUTPUT + 4).unwrap() & 0xffff;
+        type Entry<'a> = (&'a str, &'a dyn Fn(u32) -> [u32; 8]);
+        let kinds: [Entry; 11] = [
+            ("copy 2 words", &|_| copy(2)),
+            ("copy 16 words", &|_| copy(16)),
+            ("read 64 bytes", &|i| read(i, 64)),
+            ("read 1152 bytes", &|i| read(i, 1152)),
+            ("read 4160 bytes", &|i| read(i, 4160)),
+            ("read 64 bytes of L1", &|i| near(i, 64)),
+            ("read 4096 bytes of L1", &|i| near(i, 4096)),
+            ("credit", &|_| {
+                [op::CREDIT, x, y, end as u32 - 64, 1, 0, 0, 0]
+            }),
+            ("output released", &|_| {
+                [op::RELEASED, out, 0, 0, 0, 0, 0, 0]
+            }),
+            ("wait, nothing in flight", &|_| {
+                [op::WAIT, 0, 0, 0, 0, 0, 0, 0]
+            }),
+            ("fill a whole tile's padding", &|_| {
+                [op::FILL, 0, 0, DST, 0, 0, 0, 0]
+            }),
+        ];
+        let mut at = 1;
+        eprintln!(
+            "cycles an entry: in no sum | register, room, land, copy, credits, loops, written"
+        );
+        for (name, entry) in kinds {
+            let mut told = Vec::new();
+            for n in [100u32, 200] {
+                d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+                let mut list = vec![barrier(at)];
+                list.extend((0..n).map(entry));
+                list.push(barrier(at + 1));
+                at += 2;
+                run(d, &w, &mut b, &list, true);
+                let (rows, lost) = rows(d, &w);
+                assert_eq!((rows.len(), lost), (2, 0), "{name}");
+                let r = &rows[1];
+                let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
+                let busy = r.arrived.wrapping_sub(r.released);
+                assert!(parts <= busy, "{name}: {parts} of {busy}");
+                told.push((busy - parts, r.sums));
+            }
+            let each = |a: u32, b: u32| (f64::from(b) - f64::from(a)) / 100.0;
+            let rest = each(told[0].0, told[1].0);
+            let sum = |k: What| each(told[0].1[k as usize], told[1].1[k as usize]);
+            eprintln!(
+                "{name}: {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+                sum(What::Register),
+                sum(What::Room),
+                sum(What::Land),
+                sum(What::Copy),
+                sum(What::Credits),
+                sum(What::Loops),
+                sum(What::Written),
+            );
+            assert!(rest > 0.0, "{name}: {told:?}");
         }
         b.stop(d, &w).unwrap();
     });
