@@ -502,6 +502,11 @@ impl DramAlloc {
             .collect()
     }
 
+    /// The chip's channel indices, by the channel numbers [`DramAlloc::take_pool`] gives.
+    pub(crate) fn channel_indices(&self) -> impl Iterator<Item = u8> + '_ {
+        self.channels.iter().map(|c| c.index())
+    }
+
     /// Give back ranges [`DramAlloc::take_pool`] returned.
     pub(crate) fn free_ranges(&mut self, ranges: &[(usize, u64, u64)]) {
         for &(i, at, len) in ranges {
@@ -3624,6 +3629,10 @@ pub(crate) fn matmul_dram_prefetching_into(
     };
     // Several tile rows: 2-D blocks with `K` streamed, where the mode asks for them and the
     // modelled time beats this plan's.
+    let mut by = match max_k_tiles {
+        Some(_) => BlockSource::Forced,
+        None => BlockSource::Planner,
+    };
     if reads.packed_a.is_none() && max_k_tiles.is_none() {
         let question = block_question(
             [mt, kt, nt],
@@ -3634,18 +3643,18 @@ pub(crate) fn matmul_dram_prefetching_into(
             fidelity,
         );
         // A one-tile-row product measured to stream `K` in blocks (review D1), `A` unshared.
-        let thin_block = match reads.block_stream {
+        let thin = match reads.block_stream {
             BlockStream::Measured => ThinQuestion::of(
                 [m, k, n],
                 [a_transposed, b_transposed],
                 route,
                 fidelity,
                 units,
-            )
-            .and_then(|q| thin_measured_choice(&q).flatten()),
+            ),
             _ => None,
-        }
-        .and_then(|c| match c {
+        };
+        let thin_choice = thin.and_then(|q| thin_measured_choice(&q));
+        let thin_block = thin_choice.flatten().and_then(|c| match c {
             ThinChoice::Block(block) => Some(block),
             ThinChoice::Pull(_) => None,
         });
@@ -3658,7 +3667,17 @@ pub(crate) fn matmul_dram_prefetching_into(
             (None, BlockStream::Measured, Some(None)) => (BlockStream::Off, reads.reuse),
             (None, mode, _) => (mode, reads.reuse),
         };
-        if let Some((_, layout)) = block_stream_plan(
+        by = match (reads.block_stream, thin.filter(|_| thin_choice.is_some())) {
+            (BlockStream::Fixed(_), _) => BlockSource::Forced,
+            (BlockStream::Off | BlockStream::Auto, _) => BlockSource::Planner,
+            (BlockStream::Measured, Some(q)) => thin_source(&q),
+            // A measured block that does not fit here leaves the mode as asked.
+            (BlockStream::Measured, None) if mode == BlockStream::Measured => {
+                BlockSource::Unmeasured
+            }
+            (BlockStream::Measured, None) => block_source(&question),
+        };
+        if let Some((shape, layout)) = block_stream_plan(
             mode,
             [mt, kt, nt],
             units,
@@ -3692,6 +3711,14 @@ pub(crate) fn matmul_dram_prefetching_into(
             ];
             let mut work = op.build_into(alloc, units, Overlap::Off, into)?;
             work.desc.name = "matmul";
+            work.desc.products = planned_product(
+                [mt, kt, nt],
+                [1, units],
+                ("block stream", shape.tiles),
+                by,
+                Some(shape.us),
+                route,
+            );
             return Ok((work, None));
         }
     }
@@ -3752,6 +3779,7 @@ pub(crate) fn matmul_dram_prefetching_into(
             0
         },
         resident_a: reads.resident_a && staging == Staging::Slots,
+        b_by_column: false,
         col_runs,
         unpack_b: reads.unpack_b && route.unpacks_transposed_b(),
         packed_a: reads.packed_a.map(DramTensor::tensor_ref),
@@ -3804,9 +3832,23 @@ pub(crate) fn matmul_dram_prefetching_into(
     let a_read = reads.packed_a.unwrap_or(a);
     // Under `PROBE_SKIP_WEIGHTS` a product with a packed `A` gathers nothing: it reads no `B`.
     let b_read = (reads.packed_a.is_none() || !probing_skip_weights()).then_some(b);
-    let desc = tiles.into_iter().fold(
+    let mut desc = tiles.into_iter().fold(
         crate::graph::OpDesc::new("matmul", std::iter::once(a_read).chain(b_read), [&c]),
         crate::graph::OpDesc::with_tile,
+    );
+    // The block that was forced fits no block stream: what runs is the planner's.
+    if by == BlockSource::Forced && max_k_tiles.is_none() {
+        by = BlockSource::Planner;
+    }
+    // A packed row's plan is its own, which no model was asked about.
+    let model = reads.packed_a.is_none() && max_k_tiles.is_none();
+    desc.products = planned_product(
+        [mt, kt, nt],
+        [1, units],
+        other_form([mt, kt, nt], [mc, kc, nc]),
+        by,
+        model.then(|| blocked_paths_model([mt, kt, nt], [mc, kc, nc], units)),
+        route,
     );
     Ok((Work { out: c, jobs, desc }, prefetching.then_some(spread)))
 }
@@ -3902,6 +3944,7 @@ pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<ThinChoice>> {
         .thin
         .get(&format!("{q:?}"))
         .copied()?;
+    from_file().insert(format!("{q:?}"));
     thin_measurements().insert(*q, (choice, Vec::new()));
     Some(choice)
 }
@@ -4618,6 +4661,13 @@ pub(crate) fn matmul_grouped(
     // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
     // `1797668322`). Pages go to units in turn but the last ([`page_unit`]), a unit's pages one
     // after another.
+    //
+    // A `B` laid by column is read by column, each of a job's columns in pieces of up to 16 KiB
+    // where it read a tile a request, and the page's id once, by its first job: 0.38 (one unit
+    // reading) to 0.77 (120) of a page's time at Qwen4's shapes (card 0, `1797737273`;
+    // `docs/plans/operand-reuse.md` §4.3).
+    // `K` whole only: a `K` block is a part of a column.
+    let by_column = b.placement.layout() == Layout::ByColumn && kc == kt;
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m: 32,
@@ -4630,6 +4680,7 @@ pub(crate) fn matmul_grouped(
         allow_mop: false,
         thin: 0,
         resident_a: true,
+        b_by_column: by_column,
         col_runs: None,
         unpack_b: false,
         packed_a: None,
@@ -4662,7 +4713,8 @@ pub(crate) fn matmul_grouped(
             .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
             .and_then(|tile| {
                 let skip = skip.filter(|&s| p + 1 < pages || s == bound);
-                let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
+                let of = [p, block, bound];
+                let page = route_gathers(page, pid, of, mode, idx_slot, skip, by_column)?;
                 per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)
             });
@@ -4913,6 +4965,7 @@ fn routed_row_jobs(
                 cols: Some(cut),
                 staging,
                 resident_a: false,
+                b_by_column: false,
                 allow_mop: false,
             }
         }
@@ -4959,7 +5012,7 @@ fn routed_row_jobs(
     )?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let (jobs, tile) = op.jobs_described(units, Overlap::Off, first)?;
-    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None)?;
+    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None, false)?;
     Ok((jobs, tile))
 }
 
@@ -5045,8 +5098,9 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
 
 /// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
 /// `k` blocks stand for the chosen ones), each job reading the index's tile into `idx_slot` before
-/// its first: see [`matmul_routed`]. With `skip`, an index at or past it reads nothing
-/// ([`matmul_grouped`]).
+/// its first, or with `ids_once` the first job alone (the jobs run on one unit, in order, and the
+/// slot is outside the arena): see [`matmul_routed`]. With `skip`, an index at or past it reads
+/// nothing ([`matmul_grouped`]).
 fn route_gathers(
     mut jobs: Vec<Job>,
     ids: &DramTensor,
@@ -5054,6 +5108,7 @@ fn route_gathers(
     mode: Routed,
     idx_slot: u64,
     skip: Option<usize>,
+    ids_once: bool,
 ) -> Result<Vec<Job>> {
     let ct = ids.grid()[1];
     let refs = ids.tensor_ref().encode();
@@ -5077,8 +5132,9 @@ fn route_gathers(
     let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let block = block as u32;
     let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
+    let mut first = true;
     for job in &mut jobs {
-        let mut first = true;
+        first |= !ids_once;
         for step in job.iter_mut() {
             let entries = match step {
                 Step::List { entries, .. } => entries,
@@ -5214,6 +5270,179 @@ pub struct BlockStreamShape {
     pub us: f64,
     /// GDDR bytes read.
     pub bytes: f64,
+}
+
+/// How a captured op's product was cut into work, by what it was chosen, and what the model gave it
+/// and its nearest rivals: so that a profile can set the modelled time beside the measured one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductPlan {
+    /// `[M, K, N]` in tiles, of each of `items` products, on `units` units each.
+    pub tiles: [usize; 3],
+    pub items: usize,
+    pub units: usize,
+    /// `block stream` (blocks with `K` streamed in chunks, partial results kept in L1), `K blocks`
+    /// (one output tile a job, partial results through GDDR) or `whole K`.
+    pub form: &'static str,
+    /// `[M, K, N]` tiles a piece of work takes; the pieces a job is, one after another; the jobs.
+    pub block: [usize; 3],
+    pub chunks: usize,
+    pub jobs: usize,
+    pub by: BlockSource,
+    /// Its modelled time in nanoseconds; `None` where no model was asked.
+    pub model_ns: Option<u64>,
+    /// Of the block streams the model was given: how many it puts at the same time as the one that
+    /// runs (itself included), the one among them of the fewest chunks, and the best after it.
+    pub tied: usize,
+    pub fewest: Option<Rival>,
+    pub next: Option<Rival>,
+}
+
+/// Who chose a product's block ([`ProductPlan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BlockSource {
+    /// The planner's model, as the mode asks ([`BlockStream::Auto`]).
+    Planner,
+    /// The planner's model under [`BlockStream::Measured`]: nothing was timed for this product (a
+    /// capture that applies a plan, measurement off or failed, a batched product), or what was
+    /// does not fit here.
+    Unmeasured,
+    /// Timed on the card by this process.
+    Measured,
+    /// Timed by an earlier process, read from the choices' file ([`use_block_cache`]).
+    File,
+    /// Asked for by the caller or `TT_MATMUL_BLOCK`.
+    Forced,
+}
+
+impl std::fmt::Display for BlockSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            BlockSource::Planner => "planner",
+            BlockSource::Unmeasured => "planner, not measured",
+            BlockSource::Measured => "measured",
+            BlockSource::File => "file",
+            BlockSource::Forced => "forced",
+        })
+    }
+}
+
+/// The questions whose choice was read from the file, in their `Debug` form as it keeps them.
+fn from_file() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static FROM_FILE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    FROM_FILE.get_or_init(Default::default).lock().unwrap()
+}
+
+/// Who chose what [`measured_choice`] answers for `q`. A choice kept without times is the
+/// planner's: nothing was timed.
+fn block_source(q: &BlockQuestion) -> BlockSource {
+    let timed = measurements().get(q).is_some_and(|m| m.1.is_some());
+    match timed {
+        false => BlockSource::Unmeasured,
+        true if from_file().contains(&format!("{q:?}")) => BlockSource::File,
+        true => BlockSource::Measured,
+    }
+}
+
+/// [`block_source`] of a one-tile-row product's question.
+fn thin_source(q: &ThinQuestion) -> BlockSource {
+    if from_file().contains(&format!("{q:?}")) {
+        return BlockSource::File;
+    }
+    match thin_measured_trials(q) {
+        Some(t) if !t.is_empty() => BlockSource::Measured,
+        _ => BlockSource::Unmeasured,
+    }
+}
+
+/// A block that could have run ([`ProductPlan`]): its tiles, its chunks a job, its modelled time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rival {
+    pub block: [usize; 3],
+    pub chunks: usize,
+    pub model_ns: u64,
+}
+
+impl ProductPlan {
+    /// Times its units go round: more products than units take turns.
+    pub fn rounds(&self, units: usize) -> usize {
+        (self.items * self.units).div_ceil(units.max(1)).max(1)
+    }
+
+    /// The jobs a unit runs, at most.
+    pub fn jobs_a_unit(&self, units: usize) -> usize {
+        self.jobs.div_ceil(self.units.max(1)) * self.rounds(units)
+    }
+}
+
+/// Whether products built are to say how they were planned ([`ProductPlan`]): while a capture counts
+/// its ops, in the profile mode or for a plan.
+static COUNT_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn count_products(on: bool) {
+    COUNT_PRODUCTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ns(us: f64) -> u64 {
+    (us * 1e3).round() as u64
+}
+
+/// The form and block of a product of `tiles` that runs `[mc, kc, nc]` without streaming `K`
+/// ([`blocked_paths_model`]'s two).
+fn other_form(tiles: [usize; 3], block: [usize; 3]) -> (&'static str, [usize; 3]) {
+    match block[1] < tiles[1] {
+        true => ("K blocks", [1, block[1], 1]),
+        false => ("whole K", block),
+    }
+}
+
+/// The [`ProductPlan`] of a product about to be built; none where nothing counts. `model_us`: the
+/// modelled time of what runs, where the model was asked.
+fn planned_product(
+    tiles: [usize; 3],
+    [items, units]: [usize; 2],
+    (form, block): (&'static str, [usize; 3]),
+    by: BlockSource,
+    model_us: Option<f64>,
+    route: SrcRoute,
+) -> Vec<ProductPlan> {
+    if !COUNT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let rivals = match model_us {
+        Some(_) if tiles[0] > 1 && tiles[1] > 1 => {
+            crate::l1::unnoted(|| model_shapes(tiles, units, route))
+        }
+        _ => Vec::new(),
+    };
+    let rival = |s: &BlockStreamShape| Rival {
+        block: s.tiles,
+        chunks: s.chunks,
+        model_ns: ns(s.us),
+    };
+    let streams = form == "block stream";
+    let same = |s: &&BlockStreamShape| streams && Some(ns(s.us)) == model_us.map(ns);
+    vec![ProductPlan {
+        tiles,
+        items,
+        units,
+        form,
+        block,
+        chunks: tiles[1].div_ceil(block[1].max(1)),
+        jobs: tiles[0].div_ceil(block[0].max(1)) * tiles[2].div_ceil(block[2].max(1)),
+        by,
+        model_ns: model_us.map(ns),
+        tied: rivals.iter().filter(same).count(),
+        fewest: rivals
+            .iter()
+            .filter(same)
+            .min_by_key(|s| s.chunks)
+            .map(rival),
+        next: rivals
+            .iter()
+            .find(|s| !streams || s.tiles != block)
+            .map(rival),
+    }]
 }
 
 /// [`BlockStreamShape`] of `[mt, kt, nt]` tiles in `[mb, kq, nb]` blocks over `units` units: `None`
@@ -5369,6 +5598,7 @@ pub fn measured_choice(q: &BlockQuestion) -> Option<Option<BlockChoice>> {
         .blocks
         .get(&format!("{q:?}"))
         .copied()?;
+    from_file().insert(format!("{q:?}"));
     measurements().insert(*q, m);
     Some(m.0)
 }
@@ -5395,6 +5625,28 @@ pub(crate) fn note_measured(
         );
     }
     measurements().insert(q, (choice, times));
+}
+
+/// Keep what a measurement of `q` came to: its choice and times, or, where it failed, `first`
+/// (`Auto`'s block) without times.
+pub(crate) fn note_measurement<E: std::fmt::Display>(
+    q: BlockQuestion,
+    first: BlockChoice,
+    timed: std::result::Result<(BlockChoice, [f64; 2]), E>,
+) {
+    let (choice, times) = match timed {
+        Ok((c, t)) => (c, Some(t)),
+        Err(e) => {
+            // Not silent: the product then runs `Auto`'s block for the rest of the process.
+            eprintln!(
+                "TT_MATMUL_BLOCK=measured: {:?} on {} units not measured ({e}); it runs Auto's \
+                 block {:?}",
+                q.tiles, q.units, first.block
+            );
+            (first, None)
+        }
+    };
+    note_measured(q, Some(choice), times);
 }
 
 /// A question a measurement would have answered ([`BlockQuestion`] or [`ThinQuestion`]).
@@ -5458,6 +5710,7 @@ pub fn measured() -> Vec<(BlockQuestion, Option<BlockChoice>, Option<[f64; 2]>)>
 pub fn forget_measured() {
     measurements().clear();
     trials().clear();
+    from_file().clear();
     // What earlier processes measured is forgotten too (the file stays): the gate measures again.
     if let Some(d) = disk_choices().as_mut() {
         d.blocks.clear();
@@ -6286,6 +6539,11 @@ pub(crate) fn matmul_dram_batched_limited(
             "{batch} x [{m}, {k}] @ [{k}, {n}]: nothing to compute"
         )));
     }
+    // No measurement asks a batched product's question.
+    let planner = match block_stream {
+        BlockStream::Measured => BlockSource::Unmeasured,
+        _ => BlockSource::Planner,
+    };
     let [mt, kt, nt] = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
     let per_item = units.div_ceil(batch).max(1);
     let staging = if pipeline && pipelining_pays([m, k, n], route, fidelity, per_item) {
@@ -6326,7 +6584,7 @@ pub(crate) fn matmul_dram_batched_limited(
     if max_k_tiles.is_none() {
         let [bmc, bnc] = blocks([mt, nt], [mc, nc], per_item);
         let other = blocked_paths_model([mt, kt, nt], [bmc, kc, bnc], per_item);
-        if let Some((_, layout)) =
+        if let Some((shape, layout)) =
             block_stream_plan(block_stream, [mt, kt, nt], per_item, other, route, fidelity)
         {
             let rows = if batch == 1 { m } else { batch * mt * 32 };
@@ -6370,9 +6628,21 @@ pub(crate) fn matmul_dram_batched_limited(
                     }
                 }
             }
-            let desc = tiles.into_iter().fold(
+            let mut desc = tiles.into_iter().fold(
                 crate::graph::OpDesc::new("batched matmul", [a, b], [&c]),
                 crate::graph::OpDesc::with_tile,
+            );
+            let by = match block_stream {
+                BlockStream::Fixed(_) => BlockSource::Forced,
+                _ => planner,
+            };
+            desc.products = planned_product(
+                [mt, kt, nt],
+                [batch, per_item],
+                ("block stream", shape.tiles),
+                by,
+                Some(shape.us),
+                route,
             );
             return Ok(Work { out: c, jobs, desc });
         }
@@ -6391,6 +6661,7 @@ pub(crate) fn matmul_dram_batched_limited(
         // (decode-matmul-bandwidth P1), and their padding claims stay as they were.
         thin: 0,
         resident_a: false,
+        b_by_column: false,
         col_runs: None,
         unpack_b: unpack_b && route.unpacks_transposed_b(),
         packed_a: None,
@@ -6404,6 +6675,18 @@ pub(crate) fn matmul_dram_batched_limited(
     let c = DramTensor::alloc(alloc, rows, n)?;
     let mut jobs = Vec::new();
     let mut desc = crate::graph::OpDesc::new("batched matmul", [a, b], [&c]);
+    let block = [plan.block[0], kc, plan.block[1]];
+    desc.products = planned_product(
+        [mt, kt, nt],
+        [batch, per_item],
+        other_form([mt, kt, nt], block),
+        match max_k_tiles {
+            Some(_) => BlockSource::Forced,
+            None => planner,
+        },
+        Some(blocked_paths_model([mt, kt, nt], block, per_item)),
+        route,
+    );
     for (i, (ra, rb, t)) in refs.into_iter().enumerate() {
         let mut rc = c.tensor_ref();
         rc.first += (i * mt * nt) as u32;
@@ -7489,6 +7772,122 @@ pub fn sfpu_reduce_then(
     then: ReduceThen,
 ) -> Result<Work> {
     crate::tile_op::reduce(a, op, axis, then)?.build(alloc, units, overlap)
+}
+
+/// Most tile rows whose too-long reduction over columns is split over units
+/// ([`reduce_splits`]). More rows than this are jobs enough for a card as they are; the choice is
+/// the shape's, not the card's, because a split sum's order is part of its result.
+pub const SPLIT_ROWS: usize = 8;
+
+/// Whether a `[rows, cols]` reduction over its columns is split ([`reduce_split_partials`]): too
+/// long for one run ([`reduce_then_fits`]), so one unit a tile row folds it chunk after chunk,
+/// and of at most [`SPLIT_ROWS`] tile rows, its partials then one run that takes `then`.
+pub fn reduce_splits(
+    op: crate::sfpu::reduce::ReduceOp,
+    [rows, cols]: [usize; 2],
+    then: ReduceThen,
+) -> bool {
+    use crate::sfpu::reduce::{Axis, ROW_CHUNK};
+    (1..=SPLIT_ROWS).contains(&rows.div_ceil(32))
+        && !reduce_then_fits(op, Axis::Cols, [rows, cols], None)
+        && reduce_then_fits(
+            op,
+            Axis::Cols,
+            [rows, 32 * cols.div_ceil(32 * ROW_CHUNK)],
+            then,
+        )
+}
+
+/// The first half of a split reduction over `a`'s columns (`Session::reduce_in`): each
+/// [`ROW_CHUNK`](crate::sfpu::reduce::ROW_CHUNK) tiles of a tile row accumulated by a job of its
+/// own, the unfolded accumulator a tile of the `[rows, 32 chunks]` result. Reduced over its
+/// columns in turn, that is the row's reduction (`sfpu::reduce::reference_split`). The programs
+/// are a chunked reduction's first chunk's ([`Combine::GddrPartials`]); the chunks are the
+/// contract's, whatever the units.
+///
+/// [`Combine::GddrPartials`]: crate::tile_op::Combine::GddrPartials
+pub fn reduce_split_partials(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    op: crate::sfpu::reduce::ReduceOp,
+) -> Result<Work> {
+    use crate::sfpu::reduce::{continuation_roles, plan_chunk_layout, Axis, ROW_CHUNK};
+    a.expect("a split reduction", op.elem())?;
+    let [rt, ct] = a.grid();
+    let chunks = ct.div_ceil(ROW_CHUNK);
+    let c = plan_chunk_layout(1).map_err(|e| TensorError::Shape(e.to_string()))?;
+    // Two programs at most: a whole chunk's, and the last's.
+    let last = ct - (chunks - 1) * ROW_CHUNK;
+    let valid = match a.cols % 32 {
+        0 => 32,
+        v => v as u32,
+    };
+    let code = |tiles: usize, valid: u32| {
+        let (roles, loops) = continuation_roles(&c, op, Axis::Cols, false, tiles, valid, false);
+        (Arc::new(roles), Arc::new(loops))
+    };
+    let tail = code(last, valid);
+    let whole = match (last, valid) {
+        (ROW_CHUNK, 32) => tail.clone(),
+        _ => code(ROW_CHUNK, 32),
+    };
+    let out = DramTensor::alloc_elem(alloc, a.rows, 32 * chunks, op.elem())?;
+    let (ra, ro) = (a.tensor_ref().encode(), out.tensor_ref().encode());
+    let mut jobs = Vec::with_capacity(rt * chunks);
+    for row in 0..rt {
+        for chunk in 0..chunks {
+            let (tiles, (roles, loops)) = match chunk + 1 == chunks {
+                true => (last, tail.clone()),
+                false => (ROW_CHUNK, whole.clone()),
+            };
+            let first = row * ct + chunk * ROW_CHUNK;
+            let run = |op: u32, first: usize, tiles: usize, at: u64, ct: usize| {
+                [
+                    op,
+                    first as u32,
+                    tiles as u32,
+                    at as u32,
+                    0,
+                    ct as u32,
+                    0,
+                    0,
+                ]
+            };
+            jobs.push(vec![
+                Step::List {
+                    what: "reduce partial gather",
+                    entries: vec![
+                        run(record::READ_RUN, first, tiles, c.layout.in_at, ct),
+                        ra[0],
+                        ra[1],
+                    ],
+                },
+                Step::Kernel {
+                    roles,
+                    init: c.layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops,
+                    half: None,
+                },
+                Step::List {
+                    what: "reduce partial scatter",
+                    entries: vec![
+                        run(
+                            record::WRITE_RUN,
+                            row * chunks + chunk,
+                            1,
+                            c.layout.out_at,
+                            0,
+                        ),
+                        ro[0],
+                        ro[1],
+                    ],
+                },
+            ]);
+        }
+    }
+    let desc = crate::graph::OpDesc::new("reduce_partials", [a], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Each row's `sqrt(mean(a a) + eps)` over its columns, `[rows, 1]`, on the SFPU
@@ -14229,6 +14628,112 @@ mod tests {
         count
     }
 
+    /// What reading a by-column weight by column costs a grouped product beside reading it a tile a
+    /// request, at Qwen4's shapes on one of two cards (256-row chunk) and for Inkling's `down`: the
+    /// same L1 addresses, jobs, bytes and number of programs, of nearly the same words, for fewer
+    /// requests. `--nocapture` prints the table.
+    #[test]
+    fn by_column_pages_take_the_same_l1_and_programs() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use std::collections::BTreeSet;
+        use tt_isa::dm::record;
+        use tt_isa::format::TileFormat;
+        let units = 120;
+        let slot = TileFormat::BFP8.slot_bytes();
+        let route = SrcRoute::edges(TileFormat::FP32, TileFormat::BFP8).unwrap();
+        for (name, mode, held, hidden, ff, pages) in [
+            ("qwen4 gate", super::Routed::Columns, 128, 2048, 512, 192),
+            ("qwen4 down", super::Routed::Rows, 128, 2048, 512, 192),
+            ("inkling down", super::Routed::Rows, 64, 2304, 1152, 128),
+        ] {
+            let pid: Vec<u32> = (0..pages).map(|p: usize| p.min(held) as u32).collect();
+            let [was, now] = [super::Layout::Interleaved, super::Layout::ByColumn].map(|layout| {
+                let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+                let (k, [br, bc]) = match mode {
+                    super::Routed::Columns => (hidden, [hidden, (held + 1) * ff]),
+                    super::Routed::Rows => (ff, [(held + 1) * ff, hidden]),
+                };
+                let elem = Elem::Packed(TileFormat::BFP8);
+                let mut b = DramTensor::alloc_elem(&mut alloc, br, bc, elem).unwrap();
+                b.placement = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
+                let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
+                let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+                let out = crate::matmul::Out::Fp32;
+                let (f, skip) = (Fidelity::HiFi4, Some(held));
+                let work = super::matmul_grouped(
+                    &mut alloc,
+                    &a,
+                    &b,
+                    &ids,
+                    ff / 32,
+                    mode,
+                    route,
+                    f,
+                    units,
+                    0,
+                    out,
+                    skip,
+                )
+                .unwrap();
+                let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
+                for step in work.jobs.iter().flatten() {
+                    match step {
+                        Step::Kernel { roles, loops, .. } => {
+                            for (t, (ins, loops)) in roles.iter().zip(loops.iter()).enumerate() {
+                                let code = crate::code::Code {
+                                    ins: ins.clone(),
+                                    loops: loops.clone(),
+                                };
+                                programs.insert((t, code.stored().unwrap().0));
+                            }
+                        }
+                        Step::List { entries, .. } => {
+                            let mut i = 0;
+                            while i < entries.len() {
+                                let e = entries[i];
+                                if e[0] == record::GATHER_INDEXED {
+                                    at.insert([e[2], e[3]]);
+                                }
+                                i += record::len(e[0]).max(1);
+                            }
+                        }
+                        Step::Transfer { .. } => {}
+                    }
+                }
+                let words: usize = programs.iter().map(|(_, w)| w.len()).sum();
+                let jobs = work.jobs.iter().filter(|j| !j.is_empty()).count();
+                let read = super::grouped_bytes(&work.jobs, units, &pid, 0);
+                let sum = |f: fn(&crate::profile_mode::OpBytes) -> u64| read.iter().map(f).sum();
+                let counts: [u64; 4] = [
+                    sum(|u| u.a),
+                    sum(|u| u.b),
+                    sum(|u| u.read),
+                    sum(|u| u.reads),
+                ];
+                println!(
+                    "{name}, {layout:?}: {jobs} jobs, {} programs of {} bytes, A and B at {at:x?}; \
+                     reads A {} B {} ids {} bytes in {} requests",
+                    programs.len(),
+                    words * 4,
+                    counts[0],
+                    counts[1],
+                    counts[2] - counts[0] - counts[1],
+                    counts[3],
+                );
+                (jobs, programs.len(), words, at, counts)
+            });
+            assert_eq!((was.0, was.1, &was.3), (now.0, now.1, &now.3), "{name}");
+            assert_eq!(was.4[..2], now.4[..2], "{name}: the operands' bytes");
+            assert!(
+                now.2 * 10 <= was.2 * 11,
+                "{name}: {} words, {}",
+                was.2,
+                now.2
+            );
+            assert!(2 * now.4[3] < was.4[3], "{name}: fewer requests");
+        }
+    }
+
     /// `step350`'s many-page shapes (12 pages on 8 units): each page's later blocks hold its `A`,
     /// some units run two pages one after the other, and no page's first block holds `A` (it
     /// reads its own, so no pages' break is needed): what its bits check is that layout.
@@ -15747,6 +16252,74 @@ mod by_column_tests {
             free,
             "a refusal takes nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod block_source_tests {
+    use super::*;
+
+    /// A choice kept without times is the planner's first pick, not a measurement's: what a session
+    /// keeps when measuring is off. **Control:** with times it is measured, and one that came from
+    /// the choices' file says so.
+    #[test]
+    fn a_choice_nothing_timed_is_the_planners() {
+        let question = |nt: usize| {
+            product_question(
+                [256, 8192, nt * 32],
+                [false, false],
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                8,
+                true,
+            )
+            .unwrap()
+            .expect("several rows and K tiles")
+        };
+        let choice = Some(BlockChoice {
+            block: [1, 4, 1],
+            reuse: Reuse::Off,
+        });
+        // Questions no other test asks: the measurements are the process's.
+        let (untimed, timed, filed) = (question(1237), question(1239), question(1241));
+        assert_eq!(block_source(&untimed), BlockSource::Unmeasured);
+        note_measured(untimed, choice, None);
+        assert_eq!(measured_choice(&untimed), Some(choice));
+        assert_eq!(block_source(&untimed), BlockSource::Unmeasured);
+        note_measured(timed, choice, Some([2.0, 1.0]));
+        assert_eq!(block_source(&timed), BlockSource::Measured);
+        note_measured(filed, choice, Some([2.0, 1.0]));
+        from_file().insert(format!("{filed:?}"));
+        assert_eq!(block_source(&filed), BlockSource::File);
+    }
+
+    /// A measurement that failed leaves the planner's pick, and it is not called measured.
+    /// **Control:** one that succeeded is.
+    #[test]
+    fn a_failed_measurement_measured_nothing() {
+        let question = |nt: usize| {
+            product_question(
+                [256, 8192, nt * 32],
+                [false, false],
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                8,
+                true,
+            )
+            .unwrap()
+            .expect("several rows and K tiles")
+        };
+        let pick = |kq| BlockChoice {
+            block: [1, kq, 1],
+            reuse: Reuse::Off,
+        };
+        let (failed, timed) = (question(1243), question(1245));
+        note_measurement(failed, pick(4), Err("a tile was reset"));
+        assert_eq!(measured_choice(&failed), Some(Some(pick(4))));
+        assert_eq!(block_source(&failed), BlockSource::Unmeasured);
+        note_measurement::<String>(timed, pick(4), Ok((pick(8), [2.0, 1.0])));
+        assert_eq!(measured_choice(&timed), Some(Some(pick(8))));
+        assert_eq!(block_source(&timed), BlockSource::Measured);
     }
 }
 

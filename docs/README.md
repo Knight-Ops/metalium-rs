@@ -35,6 +35,7 @@ flowchart TD
         L8["tt-metal-comparison.md (+ method): where we stand against tt-metal, fixes to investigate"]
         L9["dataflow-compiler.md (design reference below Burn, ADRs 0003-0006)"]
         L11["failed-approaches.md (killed and retired approaches, with retry conditions)"]
+        L12["profiling.md (where the time goes: the questions the tools answer)"]
         L10["test-tiers.md (ttsim vs burn-flex vs silicon; where suite time goes)"]
     end
 

@@ -650,8 +650,10 @@ fn sim_chips_factory(
             op: tt_kernels::sfpu::reduce::ReduceOp,
             axis: tt_kernels::sfpu::reduce::Axis,
             then: tt_kernels::tensor::ReduceThen,
+            reorder: bool,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.reduce(&mut self.session, a, op, axis, then)
+            self.buffers
+                .reduce(&mut self.session, a, op, axis, then, reorder)
         }
         fn rms(
             &mut self,
@@ -779,14 +781,14 @@ fn sim_chips_factory(
             &mut self,
             ids: burn_tt::BufferId,
             experts: usize,
-            halves: bool,
+            zeros: burn_tt::Zeros,
         ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
             self.buffers.route_pages(
                 &mut self.session,
                 ids,
                 experts,
-                burn_tt::one_card_unused(halves),
-                halves.then_some(experts / 2),
+                burn_tt::one_card_unused(zeros),
+                (zeros == burn_tt::Zeros::Halves).then_some(experts / 2),
             )
         }
         fn scan(

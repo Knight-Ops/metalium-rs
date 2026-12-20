@@ -3,6 +3,7 @@
 //! experts ([`Routing`]); the routed form reads only those experts, the dense form (every expert,
 //! the unrouted weighted zero) takes [`Routing::dense`].
 
+use burn_tt::Zeros;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -217,41 +218,54 @@ pub fn bank_experts<B: Backend>(
 }
 
 /// How a layer's experts lie in its dense matrices ([`DenseExperts`]): `experts` experts of `ff`
-/// columns each (rows, for `down`), in expert order; with `halves`, each half of them closed by
-/// a zero block (`[E0..h, Z, Eh..2h, Z]`), the layout two cards deal by expert
+/// columns each (rows, for `down`), in expert order, with zero blocks where `zeros` says. With
+/// [`Zeros::Halves`] (`[E0..h, Z, Eh..2h, Z]`) two cards deal them by expert
 /// (`burn_tt::tp::place_experts`), an id a card does not hold reading its zero block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertLayout {
     pub experts: usize,
     pub ff: usize,
-    pub halves: bool,
+    pub zeros: Zeros,
 }
 
 impl ExpertLayout {
-    /// The expert blocks of the matrices: the experts, and with `halves` the two zero blocks.
+    /// The runs of experts that a zero block closes, and the experts of each.
+    fn closed(&self) -> (usize, usize) {
+        match self.zeros {
+            Zeros::None => (0, self.experts),
+            Zeros::Last => (1, self.experts),
+            Zeros::Halves => (2, self.experts / 2),
+        }
+    }
+
+    /// The expert blocks of the matrices: the experts and the zero blocks.
     pub fn blocks(&self) -> usize {
-        self.experts + if self.halves { 2 } else { 0 }
+        self.experts + self.closed().0
+    }
+
+    fn halves(&self) -> bool {
+        self.zeros == Zeros::Halves
     }
 
     /// `v`, a `[rows, cols]` row-major matrix of the experts' blocks along `dim` (1: `gate`/`up`'s
-    /// columns, 0: `down`'s rows), laid out as `halves` has it: a zero block after each half.
-    /// Unchanged without it.
+    /// columns, 0: `down`'s rows), laid out with the zero blocks. Unchanged without them.
     pub fn lay_out(&self, v: Vec<f32>, rows: usize, cols: usize, dim: usize) -> Vec<f32> {
-        if !self.halves {
+        let (runs, held) = self.closed();
+        if runs == 0 {
             return v;
         }
         let span = burn_tt::startup::span(burn_tt::startup::Stage::HostCopy);
         span.bytes((v.len() * 4) as u64);
         use rayon::prelude::*;
-        let (ff, half) = (self.ff, self.experts / 2 * self.ff);
+        let (ff, run) = (self.ff, held * self.ff);
         // Copied in parallel into a zeroed result (the zero blocks are its pages as allocated).
         match dim {
             0 => {
                 let row = cols;
-                let mut out = vec![0f32; (rows + 2 * ff) * row];
-                for h in 0..2 {
-                    let to = &mut out[h * (half + ff) * row..][..half * row];
-                    let from = &v[h * half * row..][..half * row];
+                let mut out = vec![0f32; (rows + runs * ff) * row];
+                for h in 0..runs {
+                    let to = &mut out[h * (run + ff) * row..][..run * row];
+                    let from = &v[h * run * row..][..run * row];
                     to.par_chunks_mut(1 << 16)
                         .zip(from.par_chunks(1 << 16))
                         .for_each(|(t, f)| t.copy_from_slice(f));
@@ -259,13 +273,13 @@ impl ExpertLayout {
                 out
             }
             _ => {
-                let width = cols + 2 * ff;
+                let width = cols + runs * ff;
                 let mut out = vec![0f32; rows * width];
                 out.par_chunks_mut(width)
                     .zip(v.par_chunks(cols))
                     .for_each(|(o, r)| {
-                        for h in 0..2 {
-                            o[h * (half + ff)..][..half].copy_from_slice(&r[h * half..][..half]);
+                        for h in 0..runs {
+                            o[h * (run + ff)..][..run].copy_from_slice(&r[h * run..][..run]);
                         }
                     });
                 out
@@ -306,7 +320,7 @@ impl<B: Backend> DenseExperts<B> {
 
 /// The dense form of the experts' output `[t, hidden]` for `x` (`[t, hidden]`): every expert of
 /// `chunks` computed, `act(x gate, x up)` weighted by [`Routing::dense`] (zero for an expert a
-/// token is not routed to, and for the halves' zero blocks), then `down`: the sum over the
+/// token is not routed to, and for the zero blocks), then `down`: the sum over the
 /// experts' rows in ascending expert order, an unrouted expert adding exact zeros. A product's `a`
 /// is cast to BF16 where its stored weight is BF16.
 pub fn dense_experts<B: Backend>(
@@ -329,17 +343,16 @@ pub fn dense_experts<B: Backend>(
         a.matmul(weight).cast(DType::F32)
     };
     let w = routing.dense();
-    // The halves' layout's zero blocks weighted zero (`[w0..h, 0, wh..2h, 0]`).
-    let w = match layout.halves {
-        true => {
+    // The zero blocks weighted zero (`[w0..h, 0, wh..2h, 0]` in halves).
+    let (runs, held) = layout.closed();
+    let w = match runs {
+        0 => w,
+        _ => {
+            debug_assert_eq!(runs * held, e);
             let z = Tensor::<B, 2>::zeros([t, 1], (&x.device(), DType::F32));
-            let h = e / 2;
-            Tensor::cat(
-                vec![w.clone().narrow(1, 0, h), z.clone(), w.narrow(1, h, h), z],
-                1,
-            )
+            let runs = (0..runs).flat_map(|h| [w.clone().narrow(1, h * held, held), z.clone()]);
+            Tensor::cat(runs.collect(), 1)
         }
-        false => w,
     };
     let n = layout.blocks() / chunks.len();
     let mut out: Option<Tensor<B, 2>> = None;
@@ -421,13 +434,13 @@ pub fn grouped_experts<B: Backend>(
     let dev = x.device();
     let section = |name| burn_tt::profile::section::<B>(&dev, name);
     let s = section("dispatch");
-    let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
+    let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.zeros, cards)?;
     // Pages that hold no picks read nothing: they name the layout's zero block, or with none (one
     // card) a block past the weight's, which only a skipped page may name, so they are always
     // skipped there.
     let unused = match SKIP_FROM.load(std::sync::atomic::Ordering::Relaxed) {
         0 => pages.unused,
-        usize::MAX if layout.halves => None,
+        usize::MAX if layout.zeros != burn_tt::Zeros::None => None,
         usize::MAX => pages.unused,
         block => Some(block),
     };
@@ -469,7 +482,7 @@ pub fn grouped_experts<B: Backend>(
         }
         y
     };
-    if layout.halves && cards < 2 {
+    if layout.halves() && cards < 2 {
         // The two cards' oracle on one: each half's picks summed as its card sums them (the
         // other half's picks its zero row), then the halves, the first's first.
         let held = (layout.experts / 2) as i32;
@@ -539,7 +552,7 @@ pub fn routed_experts<B: Backend>(
     // ids remapped on the card to its half's blocks, an id it does not hold to its zero block),
     // then the halves' sum, card 0's first. On two cards the experts are dealt by expert and the
     // engine runs each card's half of the one form below (`burn_tt::tp::place_experts`).
-    let halves = match layout.halves && burn_tt::tp::cards_of(&gate) < 2 {
+    let halves = match layout.halves() && burn_tt::tp::cards_of(&gate) < 2 {
         true => {
             let held = (layout.experts / 2) as i32;
             let h0 = ids
@@ -629,42 +642,87 @@ mod tests {
 
     /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
     /// three tokens, five experts, two a token.
-    /// The halves' layout, against it built row by row as it was: a zero block after each half,
-    /// along either dimension.
+    /// Each layout with zero blocks, against it built row by row: a zero block after each half, or
+    /// after the last expert, along either dimension.
     #[test]
-    fn the_halves_layout_puts_a_zero_block_after_each_half() {
-        let layout = ExpertLayout {
-            experts: 4,
-            ff: 3,
-            halves: true,
-        };
-        let (half, ff) = (6, 3);
-        let reference = |v: &[f32], cols: usize, dim: usize| -> Vec<f32> {
-            let mut out = Vec::new();
-            if dim == 0 {
-                for h in 0..2 {
-                    out.extend_from_slice(&v[h * half * cols..][..half * cols]);
-                    out.resize(out.len() + ff * cols, 0.0);
+    fn a_layout_puts_its_zero_blocks_where_it_says() {
+        let ff = 3;
+        for (zeros, runs) in [(Zeros::None, 0), (Zeros::Last, 1), (Zeros::Halves, 2)] {
+            let layout = ExpertLayout {
+                experts: 4,
+                ff,
+                zeros,
+            };
+            assert_eq!(layout.blocks(), 4 + runs);
+            let reference = |v: &[f32], cols: usize, dim: usize| -> Vec<f32> {
+                if runs == 0 {
+                    return v.to_vec();
                 }
-            } else {
-                for r in v.chunks(cols) {
-                    for h in 0..2 {
-                        out.extend_from_slice(&r[h * half..][..half]);
-                        out.resize(out.len() + ff, 0.0);
+                let run = 4 / runs * ff;
+                let mut out = Vec::new();
+                // `down`'s rows are one long row of `cols`-wide pieces.
+                let (line, piece) = if dim == 0 { (v.len(), cols) } else { (cols, 1) };
+                for r in v.chunks(line) {
+                    for held in r.chunks(run * piece) {
+                        out.extend_from_slice(held);
+                        out.resize(out.len() + ff * piece, 0.0);
                     }
                 }
+                out
+            };
+            for (rows, cols, dim) in [(5, 12, 1), (12, 7, 0)] {
+                let v: Vec<f32> = (0..rows * cols).map(|i| i as f32 + 1.0).collect();
+                assert_eq!(
+                    layout.lay_out(v.clone(), rows, cols, dim),
+                    reference(&v, cols, dim),
+                    "{zeros:?}, dimension {dim}"
+                );
             }
-            out
-        };
-        for (rows, cols, dim) in [(5, 12, 1), (12, 7, 0)] {
-            let v: Vec<f32> = (0..rows * cols).map(|i| i as f32 + 1.0).collect();
-            assert_eq!(
-                layout.lay_out(v.clone(), rows, cols, dim),
-                reference(&v, cols, dim)
-            );
         }
     }
 
+    /// The dense form over each layout computes the same bits: a zero block's rows add exact zeros.
+    #[test]
+    fn the_dense_form_is_the_same_over_every_layout() {
+        let dev = FlexDevice;
+        let (t, h, ff, e, k) = (3, 4, 6, 4, 2);
+        let rand = |shape: [usize; 2]| {
+            let t = Tensor::<Flex, 2>::random(shape, Distribution::Normal(0.0, 0.5), &dev);
+            t.into_data().to_vec::<f32>().unwrap()
+        };
+        let x = Tensor::<Flex, 2>::random([t, h], Distribution::Normal(0.0, 1.0), &dev);
+        let logits = Tensor::<Flex, 2>::random([t, e], Distribution::Normal(0.0, 1.0), &dev);
+        let routing = softmax_routing(logits, k, true);
+        let [gate, up, down] = [rand([h, e * ff]), rand([h, e * ff]), rand([e * ff, h])];
+        let over = |zeros| {
+            let layout = ExpertLayout {
+                experts: e,
+                ff,
+                zeros,
+            };
+            let n = layout.blocks() * ff;
+            let on = |v: &Vec<f32>, shape: [usize; 2], dim| {
+                let [r, c] = if dim == 1 { [h, e * ff] } else { [e * ff, h] };
+                let v = layout.lay_out(v.clone(), r, c, dim);
+                Tensor::<Flex, 2>::from_data(burn::tensor::TensorData::new(v, shape), &dev)
+            };
+            let experts = DenseExperts::new(
+                on(&gate, [h, n], 1),
+                on(&up, [h, n], 1),
+                on(&down, [n, h], 0),
+            );
+            dense_experts(layout, &[experts], x.clone(), &routing, &swiglu)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap()
+        };
+        let want = over(Zeros::None);
+        assert_eq!(over(Zeros::Last), want);
+        assert_eq!(over(Zeros::Halves), want);
+    }
+
+    /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
+    /// three tokens, five experts, two a token.
     #[test]
     fn the_bank_form_is_the_weighted_sum_of_the_routed_experts() {
         let dev = FlexDevice;

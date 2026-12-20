@@ -3880,6 +3880,8 @@ pub mod float {
             && crate::server::supports_dram(tensor.device)
             && crate::tensor::stored_dims(&shape).is_some_and(|dims| {
                 tt_kernels::tensor::reduce_then_fits(op, Axis::Cols, dims, then)
+                    || (op.any_order() || crate::numerics::reorders(tensor.device))
+                        && tt_kernels::tensor::reduce_splits(op, dims, then)
             });
         if fits {
             let device = tensor.device;
@@ -5176,7 +5178,7 @@ pub struct Pages<B: burn_backend::Backend> {
 pub fn route_pages<B: burn_backend::Backend>(
     ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     experts: usize,
-    halves: bool,
+    zeros: crate::Zeros,
     cards: usize,
 ) -> Option<Pages<B>> {
     use burn_tensor::{Int, Tensor};
@@ -5188,6 +5190,7 @@ pub fn route_pages<B: burn_backend::Backend>(
             .map(|b| *b)
     }
     let [t, k] = ids.dims();
+    let halves = zeros == crate::Zeros::Halves;
     let held = if halves && cards >= 2 {
         experts / 2
     } else {
@@ -5196,13 +5199,13 @@ pub fn route_pages<B: burn_backend::Backend>(
     let p = (t * k).div_ceil(32) + held;
     let n = 32 * p;
     let shapes = [[p, 1], [1, n], [1, n], [t, k]];
-    // The zero block past a card's own half, or on one card the second half's; with no zero block
-    // the experts' count, past the weight's blocks (`one_card_unused`), every product skipping it.
-    let unused = match (halves, cards >= 2) {
-        (true, true) => Some(held),
-        (true, false) => Some(experts + 1),
-        (false, false) => Some(experts),
-        (false, true) => None,
+    // The zero block past the experts, past a card's own half, or on one card past the second half;
+    // on one card with no zero block the experts' count, past the weight's blocks
+    // (`one_card_unused`), every product skipping it.
+    let unused = match zeros {
+        crate::Zeros::None => (cards < 2).then_some(experts),
+        crate::Zeros::Last => Some(experts),
+        crate::Zeros::Halves => Some(if cards >= 2 { held } else { experts + 1 }),
     };
     let wrap = |v: Vec<Tensor<B, 2, Int>>| -> Option<Pages<B>> {
         let mut it = v.into_iter();
@@ -5230,7 +5233,7 @@ pub fn route_pages<B: burn_backend::Backend>(
                 let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
                     h.get_int_tensor::<crate::TtBackend>(ids),
                 );
-                let pages = route_pages(&ids, experts, halves, cards)
+                let pages = route_pages(&ids, experts, zeros, cards)
                     .expect("a route table the stream took");
                 let made = [
                     pages.ids,
@@ -5260,7 +5263,7 @@ pub fn route_pages<B: burn_backend::Backend>(
     let device = ti.device;
     let _op = crate::report::enter("route_pages", true);
     let di = plain_dram(&ti);
-    let made = crate::server::route_pages(device, di.buffer.id, experts, halves);
+    let made = crate::server::route_pages(device, di.buffer.id, experts, zeros);
     crate::report::made(true);
     let v: Vec<Tensor<B, 2, Int>> = made
         .into_iter()

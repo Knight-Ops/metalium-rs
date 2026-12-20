@@ -1,0 +1,8 @@
+# Changes whose estimate was made before they were measured, and missed: a new cost model must come nearer on them
+# (`cargo xtask plan-score --misses`). Signed as the time changed: less is faster.
+# name	unit	measured	predicted low	predicted high	what
+merged norm, prefill	%	4.3	-1.9	-1.6	Qwen4, four layers, 256-row chunks: ten ops of a grouped norm made one, which read its input once a group
+merged norm, decode	%	3.0	-10	-2.5	the same change, a decode step
+fewer ops a chunk (#114)	ms	-16.4	-2.1	-2.1	a prefill chunk
+larger expert reads	%	-3.9	-3.3	-3.3	prefill
+256 to 512 rows	%	-15.4	-12	-10	Qwen4, four layers, one card, 8,192 tokens: prefill at twice the chunk

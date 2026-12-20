@@ -296,12 +296,7 @@ impl Mover {
         list: Vec<Encoded>,
         ring: RingShape,
     ) -> Result<QueueStream> {
-        let (_, i) = self.end(dir);
-        if self.seq[i] != 0 {
-            return Err(LinkError::Invalid(
-                "a queue never follows a host-posted send in its direction",
-            ));
-        }
+        self.queue_may_follow_posts(d, w, dir)?;
         if list.is_empty() || list.len() > i32::MAX as usize {
             return Err(LinkError::Invalid("a stream holds 1..2^31 transfers"));
         }

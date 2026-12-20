@@ -237,6 +237,17 @@ pub struct OpRecord {
     pub desc: std::sync::Arc<crate::graph::OpDesc>,
     /// What it adds to the trace's programs, and the arithmetic its products do ([`OpCost`]).
     pub cost: OpCost,
+    /// The programs it was the first to place on some unit, by hash, in the profile mode only.
+    pub programs: Vec<u64>,
+    /// The GDDR bytes it reads, and those it writes, each byte once however often it is moved:
+    /// `bytes` over these is how many times over it goes. Counted with `bytes`.
+    pub distinct: [u64; 2],
+    /// How its reads go back to the same memory. Counted with `bytes`.
+    pub reuse: crate::profile_mode::Reuse,
+    /// Its GDDR bytes by who wrote them and who reads them after. Counted with `bytes`.
+    pub traffic: crate::profile_mode::traffic::Traffic,
+    /// How its products were cut into work. Recorded while `bytes` is counted.
+    pub products: Vec<crate::tensor::ProductPlan>,
 }
 
 /// What one captured op adds to its trace's program caches, and the arithmetic of the products it
@@ -253,6 +264,9 @@ pub struct OpCost {
     /// to whole tiles not counted). Zero for an op that builds none, and for the product paths
     /// that do not report theirs (`Session::note_flops`).
     pub flops: u64,
+    /// `flops`, each product's times the fidelity phases it runs: what the matrix unit's time is
+    /// held against (a phase is one pass over the same operands). An SFPU op's are not in it.
+    pub flop_phases: u64,
 }
 
 impl OpCost {
@@ -263,6 +277,7 @@ impl OpCost {
         self.program_bytes += o.program_bytes;
         self.program_bytes_busiest = self.program_bytes_busiest.max(o.program_bytes_busiest);
         self.flops += o.flops;
+        self.flop_phases += o.flop_phases;
     }
 }
 
@@ -324,6 +339,12 @@ pub struct UnitFootprint {
     pub stream: Composition,
     /// Entries in the unit's own stream, padding included.
     pub top_level_entries: u32,
+    /// Those of them after the last op's, no op's either: a unit that sat the last ops out waits for
+    /// the trace's last barrier.
+    pub closing_entries: u32,
+    /// Those of them that are padding. A `PAIR_CALL`'s sections are padded as they are captured, so
+    /// an op's counts hold theirs; these are no op's.
+    pub top_level_padding: u32,
     /// GDDR bytes of the stream and the sections, as allocated (whole slots).
     pub gddr_bytes: u64,
     /// GDDR bytes of the copy of its programs a replay's B mover restores from, as allocated (whole
@@ -337,6 +358,13 @@ pub struct UnitFootprint {
     /// whose programs fit.
     pub stream_restores: u32,
     pub stream_restore_bytes: u64,
+    /// What the program store would hold were it keyed otherwise than by `(address, hash)`: its
+    /// programs' bytes once each by `(hash, address % 64)` (a store offset keeps a program's
+    /// 64-byte residue, so one stored copy serves every address with that residue), and once
+    /// each by hash; and each distinct hash with its bytes, for the same count across units.
+    pub store_by_residue_bytes: u64,
+    pub store_by_hash_bytes: u64,
+    pub store_hashes: Vec<(u64, u32)>,
     /// Bytes held in the cache by every trace on the unit, and the cache's size.
     pub cache_held_bytes: u64,
     pub cache_bytes: u64,
@@ -369,6 +397,8 @@ pub(crate) struct UnitCapture {
     /// generation when taken ([`crate::program_cache::ProgramCache::generation`])
     /// and the address.
     pub(crate) held_programs: Vec<(u64, u64)>,
+    /// Entries after the last op's: the wait of a unit that sat the last ops out.
+    pub(crate) closing: u32,
     /// Entries in each reader and writer section stored for the stream's
     /// `PAIR_CALL`s, chunk padding included: reader, then writer, per packet.
     pub(crate) sections: Vec<u32>,
@@ -407,6 +437,16 @@ pub(crate) struct UnitCapture {
 /// and offset. No channel is this one, so nothing that reads the captured stream (the barrier
 /// analysis, the residency plan, the profile's byte counts) takes it for a tensor's.
 pub(crate) const PROGRAM_STORE: u32 = u32::MAX;
+
+/// Does a record of `op` move rows or a block that an index on the card chooses? The host's
+/// expansion reads every index as 0: how much such a record moves is known (a scatter's as if no
+/// index repeats), and where is not.
+pub(crate) fn placed_by_index(op: u32) -> bool {
+    matches!(
+        op,
+        record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
+    )
+}
 
 /// Is `e` a program copy's `READ` a segmented capture put in its stream, not yet stored?
 pub(crate) fn is_program_copy(e: &[u32; 8]) -> bool {
@@ -630,12 +670,13 @@ impl Capture {
 
 /// One unit's share of a finished trace.
 pub(crate) struct UnitTrace {
-    /// Its stream in GDDR, its sections after it in the same region, and where
-    /// the stream is: the chip's channel index, the offset, the entry count.
-    pub(crate) stream: Placement,
-    pub(crate) channel: u32,
-    pub(crate) offset: u32,
-    pub(crate) count: u32,
+    /// Its stream in GDDR and its sections after it: one region where one fits on the unit's own
+    /// channel, else pieces on any channel (`Session::place_pieces`; a stream cut between chunks,
+    /// a section never cut). And each piece of the stream as a replay's `CALL` names it: the chip's
+    /// channel index, the offset, the entry count. One `CALL` a list (B runs a `CALL` only as its
+    /// list's one entry), each with the same generation and barrier bases.
+    pub(crate) stream: Vec<Placement>,
+    pub(crate) calls: Vec<[u32; 3]>,
     /// Generations a replay takes on the unit.
     pub(crate) generations: u32,
     /// As [`UnitCapture::held_programs`].
@@ -647,7 +688,7 @@ pub(crate) struct UnitTrace {
     /// address's (a `READ` keeps the two equal), and for each of [`UnitTrace::programs`] the `READ`
     /// with which the B mover puts it back (`Session::restore_programs`). `None` and empty with
     /// mover restores off (`TT_MOVER_RESTORE=0`): the host writes them back instead.
-    pub(crate) program_store: Option<Placement>,
+    pub(crate) program_store: Vec<Placement>,
     pub(crate) restore_reads: Vec<[u32; 8]>,
     /// The program cache's generation and change count when the programs were last known
     /// resident, so a replay that finds them unchanged restores nothing.
@@ -661,14 +702,29 @@ pub(crate) struct UnitTrace {
     /// [`UnitTrace::stream_programs`]: what the host's cache model takes on after a replay is
     /// queued (`Session::replay`).
     pub(crate) stream_copies: Vec<u32>,
+    /// The program cache's edit count ([`crate::program_cache::ProgramCache::edits`]) after a
+    /// segmented trace's last replay: a replay that still finds it begins where that one ended.
+    pub(crate) walked: Option<u64>,
+    /// What such a replay does, kept from the first that did: it need not be walked again
+    /// (`Session::replay`). Released with the trace.
+    pub(crate) settled: Option<SettledReplay>,
     /// As [`UnitCapture::sections`].
     pub(crate) sections: Vec<u32>,
     /// What the unit's stream and its sections are made of, and their GDDR bytes.
     pub(crate) composition: Composition,
     pub(crate) top_level_entries: u32,
+    pub(crate) top_level_padding: u32,
+    pub(crate) closing_entries: u32,
     pub(crate) gddr_bytes: u64,
     /// Its stream's `BARRIER` entries: `[arrivals, wait-only, the barriers both stand for]`.
     pub(crate) barriers: [u32; 3],
+}
+
+/// A segmented trace's replay on one unit, straight after its last one: the first segment's
+/// programs its B mover copies back, and what the host records of the whole replay.
+pub(crate) struct SettledReplay {
+    pub(crate) reads: Vec<[u32; 8]>,
+    pub(crate) records: crate::program_cache::Settled,
 }
 
 /// A finished trace: see the module documentation.
@@ -796,16 +852,16 @@ fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
     }
 }
 
-/// A unit's stored region, the bytes `Session::store_stream` writes to GDDR at `base` on channel
-/// `channel`: its stream laid out as [`chunked`] lays it, each `PAIR_CALL` given its two sections'
-/// addresses (section `k` at `base + offsets[k]`), then each section at its offset, and zeros
+/// A unit's stored region, the bytes `Session::store_stream` writes to GDDR: its stream laid out
+/// as [`chunked`] lays it, each `PAIR_CALL` given its two sections' channels and addresses (section
+/// `k` at region offset `offsets[k]`, which `place` maps to a channel and an address: one region's
+/// base, or the piece holding it), then each section at its offset, and zeros
 /// everywhere else. `out` is the whole region. The same bytes as laying the stream out, filling the
 /// calls in and copying a word at a time into a zeroed buffer, without a copy of the stream or a
 /// second layout (trace-build.md (a): the host's encoding was 24.8 s of a two-card Qwen4 build).
 pub(crate) fn encode_region(
     uc: &UnitCapture,
-    channel: u32,
-    base: u64,
+    place: &dyn Fn(u64) -> (u32, u64),
     offsets: &[u64],
     out: &mut [u8],
 ) {
@@ -849,11 +905,13 @@ pub(crate) fn encode_region(
         if at < i + n {
             let e = (laid + at - i) * E;
             let word = |w: usize| e + 4 * w;
+            let (read_ch, read_at) = place(offsets[2 * k]);
+            let (write_ch, write_at) = place(offsets[2 * k + 1]);
             let fill = [
-                (1, channel),
-                (2, (base + offsets[2 * k]) as u32),
-                (4, channel),
-                (5, (base + offsets[2 * k + 1]) as u32),
+                (1, read_ch),
+                (2, read_at as u32),
+                (4, write_ch),
+                (5, write_at as u32),
             ];
             for (w, v) in fill {
                 out[word(w)..word(w) + 4].copy_from_slice(&v.to_le_bytes());
@@ -923,6 +981,11 @@ mod tests {
                     shape: 0,
                     allocs: 0,
                     writes_unread: Vec::new(),
+                    programs: Vec::new(),
+                    distinct: [0; 2],
+                    reuse: Default::default(),
+                    traffic: Default::default(),
+                    products: Vec::new(),
                     desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                     cost: Default::default(),
                 })
@@ -1227,7 +1290,7 @@ mod tests {
             let (channel, base) = (case % 8, 0x4_0000 + 64 * case as u64);
             let want = region_reference(&uc, channel, base, &offsets, len);
             let mut got = vec![0xa5u8; len];
-            encode_region(&uc, channel, base, &offsets, &mut got);
+            encode_region(&uc, &|at| (channel, base + at), &offsets, &mut got);
             assert!(got == want, "case {case}: the encoded region differs");
         }
     }

@@ -109,6 +109,11 @@ const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600
 /// so a fork can land while another test's thread holds it, and every thread
 /// the child then starts waits forever. [`fork_scope`]'s child checks for that
 /// before running anything ([`threads_start`]) and the parent forks again.
+///
+/// The locks of `io::stdout` and `io::stderr` it can hold, so [`fork_once`]
+/// takes both for the fork. The test harness prints a line as each test ends; a
+/// child forked at that moment ran its closure and then waited forever to
+/// flush its output.
 static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Run `f` in the parent -- library work a test does outside any
@@ -132,7 +137,8 @@ pub fn outside_fork<R>(f: impl FnOnce() -> R) -> R {
 /// Fork at a quiescent point — with no `libttsim` call in progress. Since the
 /// simulator only advances inside `clock`, any point in ordinary sequential code
 /// qualifies. Library work in the parent that may run while another test forks
-/// goes through [`outside_fork`].
+/// goes through [`outside_fork`]. Do not hold `io::stdout().lock()` or
+/// `io::stderr().lock()` while calling that: a fork takes them after `GATE`.
 ///
 /// The child inherits the parent's buffered stdio, so both streams are flushed
 /// before forking to avoid duplicated output.
@@ -169,20 +175,23 @@ fn fork_once<F: FnOnce()>(
 ) -> Result<(), ForkError> {
     use std::io::Write;
 
-    // Anything still buffered would otherwise be written twice: once by the child
-    // and once by the parent.
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
-
     // No thread is inside `outside_fork` while this is held, so no library
     // lock those threads take is held across the fork.
     let exclusive = GATE.write().unwrap_or_else(|p| p.into_inner());
+    // Nor is any thread printing (`GATE`'s note). Taken after `GATE`: work inside
+    // `outside_fork` may print.
+    let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
+    // Anything still buffered would otherwise be written twice: once by the child
+    // and once by the parent.
+    let _ = out.flush();
+    let _ = err.flush();
     // SAFETY: fork has no preconditions. The child may still meet a lock held
     // at fork time by a thread doing library work *outside* `outside_fork`
     // (see `GATE`), which is why parent-side work goes through it.
     let pid = unsafe { libc::fork() };
     // Both processes release their own copy: the child's is the forking
     // thread's, which is the child's only thread.
+    drop((err, out));
     drop(exclusive);
 
     match pid {
@@ -404,6 +413,43 @@ mod tests {
         for t in churn {
             t.join().unwrap();
         }
+        assert_eq!(failed, None);
+    }
+
+    /// Stdout's and stderr's locks, held by a parent thread at the fork, as the
+    /// test harness holds stdout's to print a test's result. A child takes both
+    /// to flush as it ends. (Without `fork_once` holding them, a child here
+    /// runs its closure and never ends.)
+    #[test]
+    fn an_output_lock_held_at_the_fork_is_not_inherited() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::Duration;
+        static STOP: AtomicBool = AtomicBool::new(false);
+        // Each held nearly always, and prints nothing.
+        let out = std::thread::spawn(|| {
+            while !STOP.load(Relaxed) {
+                let held = io::stdout().lock();
+                std::thread::sleep(Duration::from_millis(2));
+                drop(held);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        });
+        let err = std::thread::spawn(|| {
+            while !STOP.load(Relaxed) {
+                let held = io::stderr().lock();
+                std::thread::sleep(Duration::from_millis(2));
+                drop(held);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        });
+        let failed = (0..20).find_map(|i| {
+            fork_scope_within(Some(Duration::from_secs(30)), || {})
+                .err()
+                .map(|e| format!("fork {i}: {e}"))
+        });
+        STOP.store(true, Relaxed);
+        out.join().unwrap();
+        err.join().unwrap();
         assert_eq!(failed, None);
     }
 
