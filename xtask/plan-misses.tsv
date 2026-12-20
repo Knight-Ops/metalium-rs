@@ -6,3 +6,4 @@ merged norm, decode	%	3.0	-10	-2.5	the same change, a decode step
 fewer ops a chunk (#114)	ms	-16.4	-2.1	-2.1	a prefill chunk
 larger expert reads	%	-3.9	-3.3	-3.3	prefill
 256 to 512 rows	%	-15.4	-12	-10	Qwen4, four layers, one card, 8,192 tokens: prefill at twice the chunk
+product cut into 86 chunks	us	400.4	117.3	117.3	Qwen4, 256-row chunks: one op, with a product of 8x256x1 tiles in blocks of 1x3x1 (eight such ops, 395 to 401 us)

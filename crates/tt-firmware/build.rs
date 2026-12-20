@@ -68,6 +68,10 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_TTINSN_EXPERIMENT").is_some() {
         link("ttinsn_t1", "link_role_t1.x", tt_isa::mailbox::MAILBOX_BASE);
     }
+    // As above: only when the feature that builds it is on.
+    if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
+        link("counter_probe_b", "link_b.x", tt_isa::mailbox::MAILBOX_BASE);
+    }
     for f in [
         "link.x",
         "link_t1.x",

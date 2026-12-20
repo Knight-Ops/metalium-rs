@@ -190,6 +190,15 @@ pub const TTINSN_T1: Image = (
     tt_isa::l1::roles::BASE[1],
 );
 
+/// The performance counters' probe for RISCV B (`tt-firmware/src/bin/counter_probe_b.rs`), at L1 0.
+/// Only with the `profile` feature, and no session loads it.
+#[cfg(feature = "profile")]
+pub const COUNTER_PROBE_B: Image = (
+    Core::B,
+    include_bytes!(env!("FIRMWARE_COUNTER_PROBE_B")),
+    tt_isa::dm::IMAGE_BASE,
+);
+
 /// The ELF entry points `build.rs` read, by image name.
 const ENTRIES: [(&str, &str); 25] = [
     ("heartbeat", env!("FIRMWARE_HEARTBEAT_ENTRY")),
@@ -225,6 +234,14 @@ pub fn entry(name: &str) -> Option<u32> {
     if name == "ttinsn_t1" {
         return Some(
             env!("FIRMWARE_TTINSN_T1_ENTRY")
+                .parse()
+                .expect("build.rs writes a decimal entry point"),
+        );
+    }
+    #[cfg(feature = "profile")]
+    if name == "counter_probe_b" {
+        return Some(
+            env!("FIRMWARE_COUNTER_PROBE_B_ENTRY")
                 .parse()
                 .expect("build.rs writes a decimal entry point"),
         );
@@ -312,6 +329,8 @@ mod tests {
             ("noc_probe_b", NOC_PROBE_B),
             ("read_loop_b", READ_LOOP_B),
             ("icache_alias_b", ICACHE_ALIAS_B),
+            #[cfg(feature = "profile")]
+            ("counter_probe_b", COUNTER_PROBE_B),
         ] {
             assert_eq!(entry(name).map(u64::from), Some(at));
             assert_eq!(at, core.default_reset_pc() as u64);
