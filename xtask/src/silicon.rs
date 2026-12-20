@@ -230,6 +230,16 @@ const LONG: &[(&str, u64)] = &[
     ),
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
     ("silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers", 7200),
+    // The whole model as stages, its overlapped chunks against the same one at a time over a real text;
+    // then the tensor-parallel model over that text against the scores the first left.
+    (
+        "silicon_pipeline_qwen4::the_whole_models_overlapped_chunks_are_the_chunks_one_at_a_time_bit_for_bit",
+        7200,
+    ),
+    (
+        "silicon_pipeline_qwen4::the_pipeline_scores_a_text_as_the_tensor_parallel_model_does",
+        7200,
+    ),
     ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",

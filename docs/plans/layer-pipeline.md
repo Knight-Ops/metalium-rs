@@ -49,6 +49,8 @@ decode steps an arm (`1797754379`, `1797755719`).
 
 - **The two cards are even:** a full slot is card 0's 484 ms beside card 1's 473. Over the prefill the stages' difference costs 0.34 s, the hops 43 ms, the host between slots 12 ms.
 - **Room:** 1.37 and 1.41 GB of GDDR free on the fullest channels, chunk traces of 1.60 and 1.55 GB, 63,837 and 58,788 program restores a chunk, one capture refused and repeated a card.
+- **Four layers times ten is not forty.** 33 of the 125 ms four layers take a chunk come once (the n-gram rows, masks, embedding, head, and a replay's start): a layer is 23.1 ms. Scaling all of it
+  predicted 20.8 s.
 - The greedy tokens are today's up to the 25th and then differ: the two sum the experts' halves in another order.
 - **Hidden behind the card today, not at 3 s:** after a replay's `CALL` the host still records every program the stream copies back, ~165 ms a chunk a card (an estimate from four layers' 27.8 ms,
   `1797753313`). The card runs meanwhile, so it costs nothing at 484 ms a slot; it would at M2's.
@@ -63,9 +65,15 @@ decode steps an arm (`1797754379`, `1797755719`).
 | Least PCC | 0.929236 | | |
 
 - **Top-1 is less than one position above its floor:** one position is 0.78 points, and the pipeline gets one fewer right than today's path.
-- **It says nothing of overlapped chunks:** each prompt is one 32-row chunk. Those are covered only by the four-layer gate, bit for bit.
-- **Four layers times ten is not forty.** 33 of the 125 ms four layers take a chunk come once (the n-gram rows, masks, embedding, head, and a replay's start): a layer is 23.1 ms. Scaling all of it
-  predicted 20.8 s.
+- **It says nothing of overlapped chunks:** each prompt is one 32-row chunk. On the cards only the four-layer gate covers those so far; the two checks below are built, not run.
+
+**The two checks over a real text** (`silicon_pipeline_qwen4`, 8,448 tokens of this repository's prose; not run yet):
+
+- **The overlap:** all forty layers, 2,048 and 8,192 tokens in 256-row chunks, overlapped against one chunk at a time: the last logits and those of 32 forced steps after, bit for bit. Two chunks'
+  second stages exchanged must change them.
+- **The quality:** 2,048 positions after 2,048 tokens, teacher-forced, on the pipeline and on today's path. They are decode steps, so they judge the prefill only by the state it leaves. With `d` the
+  pipeline's mean negative log-likelihood of the text's next token less today's, and SE from 32 blocks of 64 positions: `d + 2 SE <= 0.01` nats passes, `d - 2 SE > 0.01` fails, anything else is
+  open and asks for more positions. Top-1 may be at most 32 positions behind.
 
 ## Measured: Qwen4's first four layers
 
@@ -104,4 +112,5 @@ decode steps an arm (`1797754379`, `1797755719`).
   - [ ] A decode step at most 1% slower: +0.2%, within the 2.2% two runs of one build have differed by, so a pair in the other order decides
   - [x] Agreement within the tensor-parallel gate's floors: top-1 94.53% (floor 94.09%), mean PCC 0.992206 (floor 0.987340)
   - [ ] All forty layers with chunks overlapped against the same chunks one at a time, bit for bit
+  - [ ] The likelihood of a real text's next token, 2,048 positions, at most 0.01 nats above today's path's
 - [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)

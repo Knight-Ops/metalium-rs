@@ -83,6 +83,23 @@ impl Schedule {
         }
     }
 
+    /// `chunks` chunks each through every stage before the next begins: nothing overlaps. What a gate
+    /// holds [`Schedule::new`]'s results to; a prompt is never run so.
+    #[doc(hidden)]
+    pub fn one_at_a_time(cards: &[usize], chunks: usize) -> Schedule {
+        let visits =
+            (0..chunks).flat_map(|chunk| (0..cards.len()).map(move |stage| (chunk, stage)));
+        let slots = visits.map(|(chunk, stage)| {
+            let mut slot = [None, None];
+            slot[cards[stage]] = Some(Visit { chunk, stage });
+            slot
+        });
+        Schedule {
+            cards: cards.to_vec(),
+            slots: slots.collect(),
+        }
+    }
+
     /// The slot of each visit, by chunk then stage; `None` for one that is not there exactly once.
     fn at(&self, chunks: usize) -> Vec<Vec<Option<usize>>> {
         let mut at = vec![vec![None; self.cards.len()]; chunks];
@@ -363,12 +380,23 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// Feed `prompt` from position 0: the logits after its last token.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
-        logits(self.prompt(prompt, 0)?)
+        logits(self.prompt(prompt, 0, None)?)
     }
 
     /// Feed `prompt` from position 0: the greedy token after its last, chosen on the card.
     pub fn prefill_token(&self, prompt: &[i32]) -> Result<i32, GenerateError> {
-        token(self.prompt(prompt, 1)?)
+        token(self.prompt(prompt, 1, None)?)
+    }
+
+    /// [`Self::prefill`] in the slots of `plan`, whatever it would compute ([`Schedule::check`] is the
+    /// caller's): a gate's other schedules, the wrong ones it must tell from the right one included.
+    #[doc(hidden)]
+    pub fn probe_prefill_on(
+        &self,
+        prompt: &[i32],
+        plan: Schedule,
+    ) -> Result<Vec<f32>, GenerateError> {
+        logits(self.prompt(prompt, 0, Some(plan))?)
     }
 
     /// One token at `position`, every earlier one already fed: the logits after it.
@@ -412,12 +440,17 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     }
 
     /// A prompt through both stages, as [`Schedule`] orders its chunks: output `which` of the last
-    /// chunk's last stage.
-    fn prompt(&self, prompt: &[i32], which: usize) -> Result<Vec<OutputPayload>, GenerateError> {
+    /// chunk's last stage. `plan`: a gate's schedule instead.
+    fn prompt(
+        &self,
+        prompt: &[i32],
+        which: usize,
+        plan: Option<Schedule>,
+    ) -> Result<Vec<OutputPayload>, GenerateError> {
         check_request(prompt, 1, self.shapes.max_len)?;
         self.stages[0].model.prefetch_host_rows(prompt);
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        let plan = Schedule::new(&[0, 1], chunks.len());
+        let plan = plan.unwrap_or_else(|| Schedule::new(&[0, 1], chunks.len()));
         self.times.borrow_mut().clear();
         let model = self.stages[0].model;
         // The chunk that enters the first stage in slot `i`, and the host's rows of it.
@@ -759,6 +792,16 @@ mod tests {
             }
         }
         assert_eq!(Schedule::new(LOOPED, 16).check(16), Ok(()));
+    }
+
+    #[test]
+    fn one_chunk_at_a_time_is_sound_and_overlaps_nothing() {
+        for cards in [QWEN4, LOOPED] {
+            let s = Schedule::one_at_a_time(cards, 5);
+            assert_eq!(s.check(5), Ok(()));
+            assert_eq!(s.slots.len(), 5 * cards.len());
+            assert!(s.slots.iter().all(|s| s.iter().flatten().count() == 1));
+        }
     }
 
     /// The control: any visit moved to the slot before or after, where its card is free or by
