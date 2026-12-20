@@ -472,6 +472,19 @@ impl UnitCapture {
     }
 }
 
+/// An op failed part-way through being captured: the first failure's message, tagged with
+/// what a retry could change ([`TraceError::ProgramsScattered`],
+/// [`TraceError::ProgramsCrowded`], or neither).
+pub(crate) enum CaptureFailure {
+    /// Any other failure, with the op and error that made it.
+    Other(String),
+    /// The op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
+    Scattered(String),
+    /// The op's programs were refused because the capture's own fill a unit
+    /// ([`TraceError::ProgramsCrowded`]).
+    Crowded(String),
+}
+
 /// A capture in progress.
 pub(crate) struct Capture {
     /// The session's epoch ([`TraceError::Stale`]) when it began.
@@ -490,12 +503,7 @@ pub(crate) struct Capture {
     pub(crate) freed: Vec<Placement>,
     pub(crate) ops: Vec<OpRecord>,
     /// An op failed part-way through being captured: the first, named, with its error.
-    pub(crate) failed: Option<String>,
-    /// That op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
-    pub(crate) scattered: bool,
-    /// That op's programs were refused because the capture's own fill a unit
-    /// ([`TraceError::ProgramsCrowded`]).
-    pub(crate) crowded: bool,
+    pub(crate) failed: Option<CaptureFailure>,
     /// The last weight-streaming product's barrier target (relative, as every captured target
     /// is) and each unit's stream length after it: a unit whose stream has not grown since ran
     /// nothing after it, so a list appended to it runs as soon as the product is done
@@ -938,8 +946,6 @@ mod tests {
                 })
                 .collect(),
             failed: None,
-            scattered: false,
-            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
