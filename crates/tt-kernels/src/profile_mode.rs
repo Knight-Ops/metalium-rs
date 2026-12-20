@@ -54,6 +54,7 @@ pub mod entries;
 pub mod layers;
 pub mod limits;
 pub mod mover;
+pub mod pairs;
 pub mod products;
 pub mod replays;
 pub mod traffic;
@@ -2205,6 +2206,8 @@ pub struct OpInfo {
     pub reuse: Reuse,
     /// Its bytes by who wrote them and whether they are read again (`trace::OpRecord::traffic`).
     pub traffic: traffic::Traffic,
+    /// The ops whose values it reads (`trace::OpRecord::made_by`).
+    pub made_by: Vec<pairs::MadeBy>,
     /// How its products were cut into work (`trace::OpRecord::products`).
     pub products: Vec<crate::tensor::ProductPlan>,
     /// The programs it was the first to place on some unit, by hash.
@@ -4793,6 +4796,7 @@ impl ProfileReport {
             self.phases_table(&mut out, t);
             self.entries_table(&mut out, t);
             self.traffic_table(&mut out, t);
+            self.pairs_table(&mut out, t);
             self.limits_table(&mut out, t);
             self.mover_table(&mut out, t);
             self.channels_table(&mut out, t);

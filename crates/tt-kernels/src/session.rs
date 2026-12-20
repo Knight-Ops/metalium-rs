@@ -6476,6 +6476,7 @@ impl<T: Transport> Session<T> {
                 distinct: [0; 2],
                 reuse: Default::default(),
                 traffic: Default::default(),
+                made_by: Vec::new(),
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -8529,8 +8530,12 @@ impl<T: Transport> Session<T> {
                 )
                 .map(|(at, len)| (at, at + len))
                 .collect();
-            for (op, traffic) in ops.iter_mut().zip(sources.finish(given_back)) {
+            let made_by = sources.made_by();
+            for ((op, traffic), made_by) in
+                ops.iter_mut().zip(sources.finish(given_back)).zip(made_by)
+            {
                 op.traffic = traffic;
+                op.made_by = made_by;
             }
         }
         // What the capture deferred is the session's to give back now.
@@ -9463,6 +9468,7 @@ impl<T: Transport> Session<T> {
                     distinct_write: o.distinct[1],
                     reuse: o.reuse,
                     traffic: o.traffic,
+                    made_by: o.made_by.clone(),
                     products: o.products.clone(),
                     programs: o.programs.clone(),
                     other_card: o.desc.agent.is_some(),

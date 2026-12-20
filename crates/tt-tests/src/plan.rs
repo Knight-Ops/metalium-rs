@@ -459,6 +459,8 @@ pub struct OpRow {
     pub hidden: tt_kernels::profile_mode::Hidden,
     /// Its bytes by who wrote them and who reads them after.
     pub traffic: tt_kernels::profile_mode::traffic::Traffic,
+    /// The ops whose values it reads.
+    pub made_by: Vec<tt_kernels::profile_mode::pairs::MadeBy>,
     /// How its products were cut into work.
     pub products: Vec<tt_kernels::tensor::ProductPlan>,
     /// GDDR reads and bytes (read and written) by channel.
@@ -534,6 +536,7 @@ impl OpRow {
             reuse: op.reuse,
             hidden: op.bytes.hidden,
             traffic: op.traffic,
+            made_by: op.made_by.clone(),
             products: op.products.clone(),
             channels: core::array::from_fn(|c| {
                 let bytes: u64 = op.bytes.endpoint[c].iter().sum();
@@ -650,6 +653,8 @@ impl OpRow {
         // By `Traffic::written_parts`.
         v["written_to"] = serde_json::json!(self.traffic.written_parts().map(|p| p.1));
         v["picked_made"] = serde_json::json!(self.traffic.picked_made);
+        // Each op whose values it reads: its index, the bytes read once and again.
+        v["made_by"] = serde_json::json!(self.made_by);
         v["channel_reads"] = serde_json::json!(self.channels.map(|c| c.0));
         v["channel_bytes"] = serde_json::json!(self.channels.map(|c| c.1));
         v["launches"] = serde_json::json!(self.pieces[0]);
