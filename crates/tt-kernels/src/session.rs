@@ -8469,6 +8469,13 @@ impl<T: Transport> Session<T> {
                     }
                     per_unit[*u].ahead += ahead.read;
                     per_unit[*u].ahead_reads += ahead.reads;
+                    for (o, a) in per_unit[*u]
+                        .ahead_channel_reads
+                        .iter_mut()
+                        .zip(ahead.channel_reads)
+                    {
+                        *o += a;
+                    }
                     let own = &mut per_unit[*u].ahead_endpoint;
                     for (o, a) in own.iter_mut().zip(&ahead.endpoint) {
                         for (o, a) in o.iter_mut().zip(a) {

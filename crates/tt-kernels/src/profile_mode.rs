@@ -282,6 +282,11 @@ pub struct OpBytes {
     /// (`trace::PROGRAM_STORE`).
     pub program_reads: u64,
     pub program_bytes: u64,
+    /// Its reads by GDDR channel, of those the ones read ahead of the op, and the bytes it writes by
+    /// channel (`endpoint` has the bytes read).
+    pub channel_reads: [u32; CHANNELS],
+    pub ahead_channel_reads: [u32; CHANNELS],
+    pub channel_writes: [u64; CHANNELS],
     /// `listed` by the core that steps through it and by kind ([`entries::Kinds`]).
     pub slots: [[u32; entries::Kind::COUNT]; 2],
     /// What each core runs with its records expanded.
@@ -359,6 +364,9 @@ impl OpBytes {
         self.peer_reads += o.peer_reads;
         self.peer_bytes += o.peer_bytes;
         for c in 0..CHANNELS {
+            self.channel_reads[c] += o.channel_reads[c];
+            self.ahead_channel_reads[c] += o.ahead_channel_reads[c];
+            self.channel_writes[c] += o.channel_writes[c];
             for p in 0..PORTS {
                 self.endpoint[c][p] += o.endpoint[c][p];
                 self.ahead_endpoint[c][p] += o.ahead_endpoint[c][p];
@@ -385,6 +393,17 @@ impl OpBytes {
     /// Of [`Self::span_endpoint`], each channel's bytes over its endpoints.
     pub fn span_channels(&self) -> [u64; CHANNELS] {
         self.span_endpoint().map(|ports| ports.iter().sum())
+    }
+
+    /// What each channel moves in the op's own span, read and written, and the reads asked of it.
+    pub fn channel_loads(&self) -> [(u64, u64); CHANNELS] {
+        let read = self.span_channels();
+        core::array::from_fn(|c| {
+            (
+                read[c] + self.channel_writes[c],
+                u64::from(self.channel_reads[c] - self.ahead_channel_reads[c]),
+            )
+        })
     }
 
     /// Count `entries` (a list, a stream or a section; `PAIR` headers, credits and control entries
@@ -478,12 +497,16 @@ impl OpBytes {
                     let port =
                         ch.port_for(tt_isa::noc::niu::Niu::Noc0, (e[2] % PORTS as u32) as u8);
                     self.endpoint[ch.index() as usize][port as usize] += e[5] as u64;
+                    self.channel_reads[ch.index() as usize] += 1;
                 }
                 e[5] as u64
             }
             op::WRITE => {
                 self.write += e[5] as u64;
                 self.writes += 1;
+                if let Some(c) = self.channel_writes.get_mut(e[1] as usize) {
+                    *c += e[5] as u64;
+                }
                 0
             }
             op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 => {
@@ -2923,6 +2946,16 @@ impl TraceSamples {
     }
 }
 
+/// The words the math role pushed as a table shows them. Fused code (`tt_isa::ttinsn`) pushes by
+/// running, past the counter: time spent pushing and no word counted is that, not no words.
+fn words_pushed(push: u64, words: u64) -> String {
+    if push > 0 && words == 0 {
+        "not counted".into()
+    } else {
+        words.to_string()
+    }
+}
+
 /// A label as a table shows it.
 fn named(label: &str) -> &str {
     if label.is_empty() {
@@ -4112,7 +4145,7 @@ impl ProfileReport {
                         gbps(span, self.us(m.work)),
                         self.us(m.push),
                         self.us(m.drain),
-                        m.words,
+                        words_pushed(m.push, m.words),
                         self.us(m.work_p10),
                         self.us(m.work_p90),
                     );
@@ -4574,6 +4607,7 @@ impl ProfileReport {
             self.phases_table(&mut out, t);
             self.entries_table(&mut out, t);
             self.limits_table(&mut out, t);
+            self.channels_table(&mut out, t);
             self.rereads_table(&mut out, t);
             self.sizes_table(&mut out, t);
             let spans: Vec<Option<u64>> =
@@ -4696,7 +4730,7 @@ impl ProfileReport {
                 self.us(t.prefetch),
                 self.us(push),
                 self.us(drain),
-                words,
+                words_pushed(push, words),
                 self.us(t.poke),
                 self.us(t.launch),
                 self.us(t.cb),

@@ -71,7 +71,7 @@ usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
   classes the fit misses most. The plan must be of the profiled build (commit,
   knobs, topology). Reads the profile only.";
 
-fn arg(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
@@ -459,7 +459,7 @@ pub fn budget(args: impl Iterator<Item = String>) -> Result<(), String> {
 }
 
 /// A plan's `plan.json`.
-fn read_plan(dir: &Path) -> Result<Json, String> {
+pub(crate) fn read_plan(dir: &Path) -> Result<Json, String> {
     let p = dir.join("plan.json");
     let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     json::parse(&text).map_err(|e| format!("{}: {e}", p.display()))
@@ -494,6 +494,7 @@ fn summary(plan: &Json) -> String {
     for t in plan.get("traces").arr() {
         s += &entry_path(t);
     }
+    s += &crate::plan_score::trust(plan);
     let q = plan.get("unanswered_questions").arr().len();
     s += &format!(
         "\nblock choices: {}; unanswered block questions: {q}\n",
@@ -560,7 +561,7 @@ fn entry_path(t: &Json) -> String {
 }
 
 /// Every trace file of a plan, by trace name.
-fn traces(dir: &Path) -> Result<BTreeMap<String, Json>, String> {
+pub(crate) fn traces(dir: &Path) -> Result<BTreeMap<String, Json>, String> {
     let mut out = BTreeMap::new();
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in rd.filter_map(|e| e.ok()) {
@@ -831,7 +832,7 @@ usage: cargo xtask plan-estimate --cost <file> <plan dir>...
   ops of classes the fit did not see are counted per plan.";
 
 /// A `plan-fit` file's classes (`tt_tests::plan::CostModel::parse`'s `class` lines).
-fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; FEATURES]>, String> {
+pub(crate) fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; FEATURES]>, String> {
     let mut out = BTreeMap::new();
     for line in text.lines().map(str::trim) {
         let Some(rest) = line.strip_prefix("class ") else {
@@ -932,16 +933,16 @@ pub fn estimate(args: impl Iterator<Item = String>) -> Result<(), String> {
 
 /// A profiled op: its index in its trace, label, first list's name and median span.
 #[derive(Clone, Debug, PartialEq)]
-struct ProfiledOp {
-    index: u64,
-    label: String,
-    what: String,
-    span_us: f64,
+pub(crate) struct ProfiledOp {
+    pub index: u64,
+    pub label: String,
+    pub what: String,
+    pub span_us: f64,
 }
 
 /// Every `ops.tsv` under `dir`: each trace's (`source`) ops, by index, with the median of their
 /// spans over the replays that sampled them. Eager ops are not a trace's.
-fn profile_ops(dir: &Path) -> Result<BTreeMap<String, Vec<ProfiledOp>>, String> {
+pub(crate) fn profile_ops(dir: &Path) -> Result<BTreeMap<String, Vec<ProfiledOp>>, String> {
     type Key = (u64, String, String);
     let mut spans: BTreeMap<String, BTreeMap<Key, Vec<f64>>> = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1067,7 +1068,7 @@ fn profile_walls(dir: &Path) -> Result<BTreeMap<String, f64>, String> {
 /// and a profile's are joined. A profiled build is not the plan's op for op (its stamps change
 /// how barriers merge, so a merge one op earlier moves every later index), and a profile samples
 /// windows of a trace's ops; the ops still run in the same order.
-fn align<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+pub(crate) fn align<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
     let w = m + 1;
     let mut len = vec![0u32; (n + 1) * w];
@@ -1096,17 +1097,17 @@ fn align<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
 }
 
 /// An op's class (`tt_tests::plan::op_class`): its first list's name.
-fn op_class(what: &str) -> &str {
+pub(crate) fn op_class(what: &str) -> &str {
     what.split(" + ").next().unwrap_or(what)
 }
 
 /// How many features a class is fitted on.
-const FEATURES: usize = 8;
+pub(crate) const FEATURES: usize = 8;
 
 /// The features a class is fitted on (`tt_tests::plan::ClassCost::features`): 1, entries on the
 /// busiest unit's stream, KB through GDDR on it, KB L1 to L1 on it, MFLOPs, and on it mover
 /// entries, entry slots of every kind and in-L1 copy entries.
-fn class_features(op: &Json) -> [f64; FEATURES] {
+pub(crate) fn class_features(op: &Json) -> [f64; FEATURES] {
     [
         1.0,
         op.get("entries_busiest").num(),

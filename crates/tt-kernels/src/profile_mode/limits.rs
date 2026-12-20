@@ -9,12 +9,27 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use super::{named, OpBytes, OpInfo, ProfileReport, TraceSamples, CARD_READ_GBPS, READ_SIZES};
+use super::{
+    named, OpBytes, OpInfo, ProfileReport, TraceSamples, CARD_READ_GBPS, CHANNELS, READ_SIZES,
+};
 
 /// The most GDDR reads a second the card has been seen to serve, in reads a microsecond: 120 units
 /// each reading 64 bytes at a time (`silicon-operating-notes.md`, runs `1797727767`,
 /// `1797727871`). What our units got, not a proven limit of the memory.
 pub const CARD_READS_PER_US: f64 = 700.0;
+
+/// One GDDR channel's rate, GB/s: the card's over its channels.
+pub const CHANNEL_GBPS: f64 = CARD_READ_GBPS / CHANNELS as f64;
+
+/// The most reads one GDDR channel has been seen to serve, in reads a microsecond: products whose
+/// units read 64 bytes at a time, 65 to 89% of them from one channel, got 107 to 115 of it whether
+/// they asked 33 or 147 thousand (card 0, profile `1797747470`, the `row gather list` products).
+/// More than the card's [`CARD_READS_PER_US`] over its channels, so neither is a proven limit.
+pub const CHANNEL_READS_PER_US: f64 = 115.0;
+
+/// How much longer than any other limit an op's busiest channel must take to be named as what holds
+/// it back: a tenth, above the unevenness of tensors dealt round the channels.
+pub const CHANNEL_MARGIN: f64 = 1.1;
 
 /// One unit's best read rate alone (`performance-scoreboard.md`).
 pub const UNIT_READ_GBPS: f64 = 81.4;
@@ -34,6 +49,10 @@ pub enum Limit {
     Bytes,
     /// The reads it asks of GDDR, at the most the card has been seen to serve.
     Reads,
+    /// The bytes it moves through its busiest GDDR channel, at one channel's rate.
+    ChannelBytes,
+    /// The reads it asks of its busiest channel, at the most one has been seen to serve.
+    ChannelReads,
     /// Its busiest unit's bytes read, at one unit's rate.
     UnitBytes,
     /// Its busiest unit's reads, at the mover's least cost a read.
@@ -43,9 +62,11 @@ pub enum Limit {
 }
 
 impl Limit {
-    pub const ALL: [Limit; 5] = [
+    pub const ALL: [Limit; 7] = [
         Limit::Bytes,
         Limit::Reads,
+        Limit::ChannelBytes,
+        Limit::ChannelReads,
         Limit::UnitBytes,
         Limit::UnitReads,
         Limit::Math,
@@ -56,6 +77,8 @@ impl Limit {
         match self {
             Limit::Bytes => "bytes",
             Limit::Reads => "reads",
+            Limit::ChannelBytes => "channel_bytes",
+            Limit::ChannelReads => "channel_reads",
             Limit::UnitBytes => "unit_bytes",
             Limit::UnitReads => "unit_reads",
             Limit::Math => "math",
@@ -72,6 +95,14 @@ impl Limit {
             Limit::Reads => format!(
                 "reads asked of GDDR at {:.1} G/s, the highest rate seen here, not a known limit",
                 CARD_READS_PER_US / 1e3
+            ),
+            Limit::ChannelBytes => format!(
+                "bytes through the busiest of the {CHANNELS} GDDR channels at {CHANNEL_GBPS} GB/s, \
+                 its share of the card's rate"
+            ),
+            Limit::ChannelReads => format!(
+                "reads asked of the busiest channel at {CHANNEL_READS_PER_US} a us, the highest \
+                 rate seen here, not a known limit"
             ),
             Limit::UnitBytes => format!(
                 "the busiest unit's bytes read at {UNIT_READ_GBPS} GB/s, one unit's rate measured \
@@ -90,7 +121,7 @@ impl Limit {
     /// Whether the rate is only the best seen: an op at it is at the highest rate seen, which is not
     /// to say it can go no faster.
     pub const fn only_seen(self) -> bool {
-        matches!(self, Limit::Reads | Limit::UnitReads)
+        matches!(self, Limit::Reads | Limit::ChannelReads | Limit::UnitReads)
     }
 }
 
@@ -112,6 +143,10 @@ impl Limits {
         let mut us = [0.0; Limit::ALL.len()];
         us[Limit::Bytes as usize] = (b.read + b.write - b.ahead) as f64 / CARD_READ_GBPS / 1e3;
         us[Limit::Reads as usize] = reads(b) as f64 / CARD_READS_PER_US;
+        let channels = b.channel_loads();
+        let most = |f: fn(&(u64, u64)) -> u64| channels.iter().map(f).max().unwrap_or(0) as f64;
+        us[Limit::ChannelBytes as usize] = most(|c| c.0) / CHANNEL_GBPS / 1e3;
+        us[Limit::ChannelReads as usize] = most(|c| c.1) / CHANNEL_READS_PER_US;
         us[Limit::UnitBytes as usize] = busiest(&|b| b.read - b.ahead) / UNIT_READ_GBPS / 1e3;
         us[Limit::UnitReads as usize] = if ticks_per_us > 0.0 {
             busiest(&reads) * UNIT_CYCLES_A_READ / ticks_per_us
@@ -126,15 +161,55 @@ impl Limits {
         self.us[l as usize]
     }
 
-    /// The binding limit and its time: the op's best possible time. `None` for an op with none (it
-    /// moves nothing through GDDR and does no product).
-    pub fn best(&self) -> Option<(Limit, f64)> {
+    /// The largest limit of one channel, or of everything else: the first of equals.
+    fn most(&self, of_channel: bool) -> Option<(Limit, f64)> {
         Limit::ALL
             .into_iter()
+            .filter(|l| matches!(l, Limit::ChannelBytes | Limit::ChannelReads) == of_channel)
             .map(|l| (l, self.get(l)))
             .filter(|&(_, us)| us > 0.0)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .reduce(|a, b| if b.1 > a.1 { b } else { a })
     }
+
+    /// What one channel alone needs, and the best time if its work lay evenly on every channel.
+    pub fn channel(&self) -> (f64, f64) {
+        let us = |l: Option<(Limit, f64)>| l.map_or(0.0, |(_, us)| us);
+        (us(self.most(true)), us(self.most(false)))
+    }
+
+    /// Whether one channel holds the op back: it alone takes [`CHANNEL_MARGIN`] times what any other
+    /// limit does.
+    pub fn one_channel(&self) -> bool {
+        let (one, even) = self.channel();
+        one > even * CHANNEL_MARGIN
+    }
+
+    /// The binding limit and its time: the op's best possible time. `None` for an op with none (it
+    /// moves nothing through GDDR and does no product). One channel is named only where it stands
+    /// out ([`Limits::one_channel`]): no op's bytes lie quite evenly.
+    pub fn best(&self) -> Option<(Limit, f64)> {
+        let (one, other) = (self.most(true), self.most(false));
+        match (one, other) {
+            (Some(one), Some(other)) if !self.one_channel() => Some((other.0, other.1.max(one.1))),
+            (Some(one), _) => Some(one),
+            (None, other) => other,
+        }
+    }
+}
+
+/// An op's busiest channel, by what it takes alone, and its share of the op's bytes and reads in per
+/// cent.
+pub fn busiest_channel(b: &OpBytes) -> (usize, f64, f64) {
+    let loads = b.channel_loads();
+    let us = |(bytes, reads): (u64, u64)| {
+        (bytes as f64 / CHANNEL_GBPS / 1e3).max(reads as f64 / CHANNEL_READS_PER_US)
+    };
+    // The first of equals.
+    let c = (1..CHANNELS).fold(0, |c, d| if us(loads[d]) > us(loads[c]) { d } else { c });
+    let share = |f: fn(&(u64, u64)) -> u64| {
+        100.0 * f(&loads[c]) as f64 / loads.iter().map(f).sum::<u64>().max(1) as f64
+    };
+    (c, share(|l| l.0), share(|l| l.1))
 }
 
 /// How many times over an op that moves `moved` bytes goes over the `distinct` ones among them.
@@ -306,6 +381,57 @@ impl ProfileReport {
         }
     }
 
+    /// The ops one GDDR channel holds back: whose busiest channel alone takes longer than any other
+    /// limit, by how much longer.
+    pub(super) fn channels_table(&self, out: &mut String, t: &TraceSamples) {
+        let parts = t.breakdowns();
+        let mut held: Vec<(f64, usize, f64, f64)> = t
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                let l = Limits::of(o, self.ticks_per_us);
+                let (one, even) = l.channel();
+                l.one_channel().then_some((one - even, i, one, even))
+            })
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        held.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let timed: f64 = held
+            .iter()
+            .filter_map(|h| parts[h.1])
+            .map(|b| self.us(b.span))
+            .sum();
+        let _ = writeln!(
+            out,
+            "\nOne memory channel: {} of {} ops are held back by the busiest of the {CHANNELS} GDDR \
+             channels more than by anything else counted; those timed took {timed:.1} us. Spread \
+             evenly over the channels, they could take {:.1} us less at best.\n\n\
+             | op | label | what | us | channel | % of its bytes | % of its reads | reads | bytes a \
+             read | that channel alone, us | best if spread, us |\n\
+             |--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|",
+            held.len(),
+            t.ops.len(),
+            held.iter().map(|h| h.0).sum::<f64>(),
+        );
+        for (_, i, one, even) in held.into_iter().take(25) {
+            let o = &t.ops[i];
+            let (channel, bytes, reads) = busiest_channel(&o.bytes);
+            let us = parts[i].map_or("not sampled".into(), |b| format!("{:.1}", self.us(b.span)));
+            let _ = writeln!(
+                out,
+                "| {i} | {} | {} | {us} | {channel} | {bytes:.0} | {reads:.0} | {} | {:.0} | {one:.1} \
+                 | {even:.1} |",
+                named(o.label),
+                o.what,
+                o.bytes.reads,
+                o.bytes.read as f64 / o.bytes.reads.max(1) as f64,
+            );
+        }
+    }
+
     /// The ops that read or write the same bytes more than [`REREAD`] times over, by the bytes
     /// beyond one pass. Every op of the trace, timed or not: this is counted, not measured.
     pub(super) fn rereads_table(&self, out: &mut String, t: &TraceSamples) {
@@ -413,20 +539,28 @@ mod tests {
         [op::READ, 0, 0, 0, 0x2_0000, len, 0, 0]
     }
 
-    /// An op whose every unit runs `entries`.
+    /// An op whose every unit runs `entries`, the GDDR reads going round the channels.
     fn op_of(entries: &[[u32; 8]], units: u16) -> OpInfo {
-        let mut unit = OpBytes::default();
-        unit.count_on(entries, Some((1, 2)), Core::B, None);
         let mut bytes = OpBytes::default();
-        for _ in 0..units {
-            bytes.add(&unit);
-        }
+        let unit_bytes: Vec<(u16, OpBytes)> = (0..units)
+            .map(|u| {
+                let mut unit = OpBytes::default();
+                for (i, mut e) in entries.iter().copied().enumerate() {
+                    if e[0] == op::READ {
+                        e[1] = ((i + u as usize) % CHANNELS) as u32;
+                    }
+                    unit.count_on(&[e], Some((1, 2)), Core::B, None);
+                }
+                bytes.add(&unit);
+                (u, unit)
+            })
+            .collect();
         OpInfo {
             label: "x",
             what: "y",
             units: units as usize,
             bytes,
-            unit_bytes: (0..units).map(|u| (u, unit)).collect(),
+            unit_bytes,
             ..OpInfo::default()
         }
     }
@@ -489,6 +623,8 @@ mod tests {
         for b in [&mut o.bytes, &mut o.unit_bytes[0].1] {
             b.ahead = b.read;
             b.ahead_reads = b.reads;
+            b.ahead_endpoint = b.endpoint;
+            b.ahead_channel_reads = b.channel_reads;
         }
         assert_eq!(Limits::of(&o, TICKS).best(), None);
     }
@@ -607,5 +743,90 @@ mod tests {
         assert_eq!((read, write), (3 * 4096, 64));
         assert_eq!(times_over(bytes.read, read), Some(33.0));
         assert_eq!(times_over(bytes.write, write), Some(1.0));
+    }
+
+    /// Qwen4's hybrid layer at 256 rows (card 0, profile `1797747470`, read again from its files):
+    /// six products read 64 bytes at a time, most of them from channel 0, and took a quarter of the
+    /// time covered. By bytes alone channel 0 explains a tenth of it. They come out on top,
+    /// over the trace's largest reader and an op of many small reads on every channel.
+    #[test]
+    fn ops_reading_from_one_channel_come_out_on_top() {
+        // Op, span us, 64-byte reads, per cent of them from channel 0.
+        const SIX: [(u32, f64, u32, u32); 6] = [
+            (70, 1067.9, 147_456, 81),
+            (73, 1047.8, 131_072, 89),
+            (77, 543.4, 73_728, 81),
+            (80, 532.5, 65_536, 89),
+            (86, 273.4, 40_960, 65),
+            (89, 258.4, 32_768, 78),
+        ];
+        let op_of = |label: &'static str, channels: [u32; CHANNELS], bytes: u32| {
+            let mut unit = OpBytes::default();
+            for (c, &n) in channels.iter().enumerate() {
+                for _ in 0..n {
+                    unit.count_on(
+                        &[[op::READ, c as u32, 0, 0, 0x2_0000, bytes, 0, 0]],
+                        None,
+                        Core::B,
+                        None,
+                    );
+                }
+            }
+            // Its units share it evenly, so no unit's own limit binds.
+            let share = OpBytes {
+                read: unit.read / 120,
+                reads: unit.reads / 120,
+                ..OpBytes::default()
+            };
+            OpInfo {
+                label,
+                bytes: unit,
+                unit_bytes: (0..120).map(|u| (u, share)).collect(),
+                ..OpInfo::default()
+            }
+        };
+        let mut t = TraceSamples::default();
+        let mut push = |o: OpInfo, us: f64| {
+            t.ops.push(o);
+            t.samples.push(vec![OpTime {
+                span: (us * 1350.0) as u64,
+                ..OpTime::default()
+            }]);
+        };
+        push(op_of("large", [7_000; CHANNELS], 2112), 400.0);
+        push(op_of("small", [20_000; CHANNELS], 64), 400.0);
+        for (_, us, reads, share) in SIX {
+            let first = reads * share / 100;
+            let mut channels = [(reads - first) / 7; CHANNELS];
+            channels[0] = first;
+            push(op_of("one channel", channels, 64), us);
+        }
+        for (o, (_, us, ..)) in t.ops[2..].iter().zip(SIX) {
+            let l = Limits::of(o, 1350.0);
+            let (limit, best) = l.best().unwrap();
+            assert_eq!(limit, Limit::ChannelReads);
+            assert!((0.8..1.0).contains(&(best / us)), "{best} of {us}");
+            assert!(l.get(Limit::ChannelBytes) < 0.15 * us);
+        }
+        let report = ProfileReport {
+            ticks_per_us: 1350.0,
+            ..ProfileReport::default()
+        };
+        let mut out = String::new();
+        report.channels_table(&mut out, &t);
+        assert!(out.contains("6 of 8 ops are held back"), "{out}");
+        let mut rows: Vec<usize> = out
+            .lines()
+            .filter(|l| l.contains("| one channel |"))
+            .map(|l| l.split('|').nth(1).unwrap().trim().parse().unwrap())
+            .collect();
+        assert_eq!(rows[..4], [2, 3, 4, 5], "{out}");
+        rows.sort_unstable();
+        assert_eq!(rows, [2, 3, 4, 5, 6, 7], "{out}");
+        assert!(
+            !out.contains("| large |") && !out.contains("| small |"),
+            "{out}"
+        );
+        assert!(out.contains("| 0 | 81 | 81 | 147"), "{out}");
     }
 }
