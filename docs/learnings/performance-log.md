@@ -585,7 +585,8 @@ cache 8,448, Auto blocks, host-timed, one build (`bdb269d8`), two prefills and 9
 | 2 | pipeline, today | 27.69 -> 16.25 s | 84.16 -> 84.35 ms | `1797764599`, `1797763694` |
 
 512-row chunks over 8,704 positions, once: 14.09 s and 84.54 ms (`1797766069`). Predicted 13.0 s (12.3 to 14.2). Agreement with the reference model: top-1 94.53%, top-5 100%, mean PCC 0.992206
-(`1797763148`; floors 94.09% and 0.987340). Design, slots, limits and the four-layer runs: [layer-pipeline.md](../plans/layer-pipeline.md).
+(`1797763148`; floors 94.09% and 0.987340). Overlapped chunks are the chunks one at a time bit for bit at 2,048 and 8,192 tokens (`1797773680`); over 2,048 positions of a real text the mean
+negative log-likelihood is 1.94794 nats against today's 1.94881, SE 0.00381 (`1797774744`). Design, slots, limits and the four-layer runs: [layer-pipeline.md](../plans/layer-pipeline.md).
 
 ## What one read costs the mover, and what 120 units can read: a cheaper face-row read killed (2026-12-20, card 0)
 

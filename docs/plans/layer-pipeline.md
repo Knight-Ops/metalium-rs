@@ -73,15 +73,17 @@ goes from 74 to 82 ms a chunk and from 5,806 to 10,627 program restores, card 0 
 | Least PCC | 0.929236 | | |
 
 - **Top-1 is less than one position above its floor:** one position is 0.78 points, and the pipeline gets one fewer right than today's path.
-- **It says nothing of overlapped chunks:** each prompt is one 32-row chunk. On the cards only the four-layer gate covers those so far; the two checks below are built, not run.
+- **It says nothing of overlapped chunks:** each prompt is one 32-row chunk. The overlap check below covers those.
 
-**The two checks over a real text** (`silicon_pipeline_qwen4`, 8,448 tokens of this repository's prose; not run yet):
+**The two checks over a real text** (`silicon_pipeline_qwen4`, 8,448 tokens of this repository's prose), both passed on `c89e9b25`:
 
 - **The overlap:** all forty layers, 2,048 and 8,192 tokens in 256-row chunks, overlapped against one chunk at a time: the last logits and those of 32 forced steps after, bit for bit. Two chunks'
-  second stages exchanged must change them.
+  second stages exchanged must change them. **0 of 8,194,560 logits differ at either length**; the exchange changes all 248,320 after the prompt and 7,946,237 of 7,946,240 of the steps'
+  (`1797773680`).
 - **The quality:** 2,048 positions after 2,048 tokens, teacher-forced, on the pipeline and on today's path. They are decode steps, so they judge the prefill only by the state it leaves. With `d` the
   pipeline's mean negative log-likelihood of the text's next token less today's, and SE from 32 blocks of 64 positions: `d + 2 SE <= 0.01` nats passes, `d - 2 SE > 0.01` fails, anything else is
-  open and asks for more positions. Top-1 may be at most 32 positions behind.
+  open and asks for more positions. Top-1 may be at most 32 positions behind. **Passed** (`1797774744`): 1.94794 nats against 1.94881, `d` = -0.00087, SE 0.00381 (0.00390 were every position its own);
+  top-1 at 1,168 positions against 1,164, lost at 18 and won at 22.
 
 ## Measured: Qwen4's first four layers
 
@@ -115,10 +117,10 @@ goes from 74 to 82 ms a chunk and from 5,806 to 10,627 program restores, card 0 
 - [x] The hop, the slot and the schedule, with their controls
 - [x] Qwen4's stages and their traced generator
 - [x] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
-- [ ] The whole model against the kill lines
+- [x] The whole model against the kill lines
   - [x] The 8k prefill gains 20% or more: 41.2%
   - [x] A decode step at most 1% slower: +0.22% in both pairs, one in each order
   - [x] Agreement within the tensor-parallel gate's floors: top-1 94.53% (floor 94.09%), mean PCC 0.992206 (floor 0.987340)
-  - [ ] All forty layers with chunks overlapped against the same chunks one at a time, bit for bit
-  - [ ] The likelihood of a real text's next token, 2,048 positions, at most 0.01 nats above today's path's
+  - [x] All forty layers with chunks overlapped against the same chunks one at a time, bit for bit, at 2,048 and 8,192 tokens
+  - [x] The likelihood of a real text's next token, 2,048 positions, at most 0.01 nats above today's path's: -0.00087, SE 0.00381
 - [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)
