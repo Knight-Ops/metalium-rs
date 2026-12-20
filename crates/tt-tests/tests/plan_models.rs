@@ -328,3 +328,82 @@ fn inkling_eager_chunk_host_stages() {
         }
     });
 }
+
+/// The host's part of a chunk replay, by stage, on one dummy card: `TT_QWEN4_LAYERS` layers of
+/// Qwen4-35B-A3B prefilling `TT_REPLAY_CHUNKS` chunks of `TT_GEN_CHUNKS` rows over a cache of
+/// `TT_GEN_MAX_LEN` positions, one trace replayed again and again as a long prompt's is, each
+/// chunk's stages (`Session::host_times`) listed by their median and least. The dummy takes every
+/// list the moment it is queued, so this is what the host computes, not what it waits for or what
+/// its writes cost over PCIe. `TT_PROBE_REPLAY_WALK=1` is the arm that keeps no records.
+///
+/// First the records themselves, on a model's own traces: two prompts, each followed by decode
+/// steps, whose trace's programs take the chunk's room, every kept record checked against the walk
+/// (`check_replay_records`): a wrong one fails the replay. The third chunk of a prompt on is kept.
+#[test]
+#[ignore = "a measurement: cargo test -p tt-tests --release --test plan_models -- --ignored chunk_replay_host_stages"]
+fn chunk_replay_host_stages() {
+    use tt_models::generate::{Draws, Shapes};
+    use tt_models::qwen4::model::Qwen4;
+    type B = burn_tt::TtBackend;
+    let env = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let (layers, rows) = (env("TT_QWEN4_LAYERS", 4), env("TT_GEN_CHUNKS", 256));
+    let (max_len, chunks) = (env("TT_GEN_MAX_LEN", 8448), env("TT_REPLAY_CHUNKS", 24));
+    with_dummy_device(bench_config(), |d| {
+        let (model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
+            layers,
+            burn_tt::Numerics::Performance,
+            false,
+            &d,
+        )
+        .unwrap();
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let shapes = Shapes::new(max_len, &[rows])
+            .with_prefixes(&[])
+            .with_steps(&[]);
+        let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
+        let prompt: Vec<i32> = (0..(rows * chunks) as i32).map(|i| 1 + i % 1000).collect();
+        let stage = |name: &str| {
+            let all = burn_tt::host_stage_times(d).unwrap();
+            all.into_iter().find(|s| s.0 == name).unwrap().2
+        };
+        tt_kernels::session::check_replay_records(true);
+        for _ in 0..2 {
+            let (kept, all) = (stage("RestoreKept"), stage("Restore"));
+            let mut draws = Draws::new(0);
+            g.prefill_token(&prompt, &mut draws).unwrap();
+            let (kept, all) = (stage("RestoreKept") - kept, stage("Restore") - all);
+            eprintln!("CHECKED {layers} layers: {kept} of {all} unit restores kept");
+            if std::env::var("TT_PROBE_REPLAY_WALK").is_err() {
+                assert!(kept > 0, "no replay's records were kept");
+            }
+            let before = stage("RestoreKept");
+            for step in 0..3 {
+                g.decode_token(1, prompt.len() + step, &mut draws).unwrap();
+            }
+            eprintln!("decode steps: {} kept", stage("RestoreKept") - before);
+        }
+        tt_kernels::session::check_replay_records(false);
+        let mut seen: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+        let totals = || burn_tt::host_stage_times(d).unwrap();
+        for pass in 0..env("TT_REPLAY_PASSES", 5) {
+            let before = totals();
+            let t = Instant::now();
+            g.prefill_token(&prompt, &mut Draws::new(0)).unwrap();
+            let wall = t.elapsed().as_secs_f64() * 1e3 / chunks as f64;
+            eprintln!("pass {pass}: {wall:.2} ms a chunk");
+            for ((name, ms, ..), (_, b, ..)) in totals().into_iter().zip(before) {
+                seen.entry(name).or_default().push((ms - b) / chunks as f64);
+            }
+        }
+        for (name, mut ms) in seen {
+            ms.sort_by(f64::total_cmp);
+            if ms[ms.len() - 1] > 0.0 {
+                eprintln!(
+                    "STAGE {layers} layers, {rows} rows, {name}: median {:.3} ms a chunk, least {:.3}",
+                    ms[ms.len() / 2],
+                    ms[0]
+                );
+            }
+        }
+    });
+}

@@ -119,6 +119,32 @@ pub struct Reload {
     pub bytes: u64,
 }
 
+/// What `copies` put back on `unit`, for a replay that queues them without looking its programs up
+/// (a kept replay, `session::HostStage::RestoreKept`): each is one of `own`, the trace's copies, which
+/// are in `programs`' order.
+pub(crate) fn put_back(
+    unit: u16,
+    copies: &[[u32; 8]],
+    own: &[[u32; 8]],
+    programs: &[(u64, std::sync::Arc<[u32]>, u64)],
+) -> Vec<Reload> {
+    let program = |copy: &[u32; 8]| {
+        let i = own.iter().position(|o| o == copy);
+        &programs[i.expect("a kept copy is one of the trace's own")]
+    };
+    copies
+        .iter()
+        .map(|copy| {
+            let (_, words, hash) = program(copy);
+            Reload {
+                unit,
+                hash: *hash,
+                bytes: words.len() as u64 * 4,
+            }
+        })
+        .collect()
+}
+
 /// Why programs had left a unit's cache: what the cache holds against what the live traces ask of
 /// it, on the unit that took the most back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -375,6 +401,27 @@ impl ProfileReport {
 mod tests {
     use super::super::*;
     use super::*;
+
+    /// Only the programs copied are listed, each as itself, also where two are of one size.
+    #[test]
+    fn a_kept_replay_lists_the_programs_its_copies_put_back() {
+        let programs: Vec<(u64, std::sync::Arc<[u32]>, u64)> =
+            [(0x100, 4, 7), (0x200, 4, 8), (0x300, 6, 9)]
+                .map(|(at, words, hash)| (at, vec![0u32; words].into(), hash))
+                .to_vec();
+        let own: Vec<[u32; 8]> = programs
+            .iter()
+            .map(|(at, words, _)| [1, 0, 0, 64, *at as u32, 4 * words.len() as u32, 0, 0])
+            .collect();
+        let listed = put_back(3, &[own[1], own[2]], &own, &programs);
+        let of = |hash, bytes| Reload {
+            unit: 3,
+            hash,
+            bytes,
+        };
+        assert_eq!(listed, [of(8, 16), of(9, 24)]);
+        assert!(put_back(3, &[], &own, &programs).is_empty());
+    }
 
     #[test]
     fn covered_counts_each_byte_once() {

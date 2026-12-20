@@ -871,6 +871,8 @@ pub fn write_plan(
                     "cache_bytes": f.cache_bytes,
                     "stream_restores": f.stream_restores,
                     "stream_restore_bytes": f.stream_restore_bytes,
+                    "store_by_residue_bytes": f.store_by_residue_bytes,
+                    "store_by_hash_bytes": f.store_by_hash_bytes,
                 })
             })
             .collect();
@@ -890,6 +892,17 @@ pub fn write_plan(
             .filter(|(n, _, _)| n.as_deref() == Some(t.name.as_str()))
             .map(|(_, l, d)| json!({ "kind": l, "detail": d }))
             .collect();
+        // What the program stores would hold keyed by hash once across the card's units.
+        let store_by_hash_card: u64 = {
+            let mut seen = std::collections::HashSet::new();
+            t.footprint
+                .iter()
+                .flatten()
+                .flat_map(|f| &f.store_hashes)
+                .filter(|(h, _)| seen.insert(*h))
+                .map(|&(_, b)| u64::from(b))
+                .sum()
+        };
         let summary = json!({
             "trace": t.name,
             "id": t.id,
@@ -911,8 +924,13 @@ pub fn write_plan(
             // (`Session::set_program_segments`): summed over units.
             "stream_restores": t.footprint.iter().flatten().map(|f| u64::from(f.stream_restores)).sum::<u64>(),
             "stream_restore_bytes": t.footprint.iter().flatten().map(|f| f.stream_restore_bytes).sum::<u64>(),
-            "entry_path": path_json(&rows),
-            "gddr_read": sum(|r| r.gddr_read),
+                    // What the program stores would hold keyed by `(hash, address % 64)` a unit, and by hash a
+            // unit.
+            "store_by_residue_bytes": t.footprint.iter().flatten().map(|f| f.store_by_residue_bytes).sum::<u64>(),
+            "store_by_hash_bytes": t.footprint.iter().flatten().map(|f| f.store_by_hash_bytes).sum::<u64>(),
+            "store_by_hash_card_bytes": store_by_hash_card,
+                    "entry_path": path_json(&rows),
+                    "gddr_read": sum(|r| r.gddr_read),
             "gddr_read_distinct": sum(|r| r.gddr_read_distinct),
             "gddr_write_distinct": sum(|r| r.gddr_write_distinct),
             "gddr_write": sum(|r| r.gddr_write),
