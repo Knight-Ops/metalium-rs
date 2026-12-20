@@ -430,6 +430,7 @@ pub const SMOKE: &[&str] = &[
     // `scatter_nd` with `Assign` as one row scatter at resident indices (NC's `SCATTER_ROWS`): a
     // fixed cache's write of one row a head, not the whole cache (roadmap Track 2 item 6, step 6).
     "step189_scatter_rows::",
+    "step387_unordered_row_scatter::",
     // A matmul reads only the rows of `A`'s last tile row it uses (decode-matmul-bandwidth P1).
     "step190_thin_matmul::",
     // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model (P3).
@@ -560,6 +561,8 @@ pub const SMOKE: &[&str] = &[
     "step332_attention_flash::",
     // A refused attention is named and its composition charged as one row (operand-reuse.md R0).
     "step380_attention_fallback_named::",
+    // Flash attention's blocks op at any block count (operand-reuse.md R0).
+    "step385_flash_any_length::",
     // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
     "step282_l2_clip::",
     // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
@@ -618,6 +621,12 @@ pub const SMOKE: &[&str] = &[
     // bit the product then the sum over rows; a reordered sum caught; each way's time; a router's
     // `t` rows as one op, a column each (qwen4-loop.md Q4), a lost lane caught.
     "step324_route::products::",
+    // Grouped experts' operand reuse (docs/plans/operand-reuse.md R1): pages that hold no tokens
+    // read nothing, and nothing in the layer reads their rows.
+    "step381_skipped_pages::",
+    // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
+    "step382_page_compute::",
+    "step384_grouped_experts_reuse::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

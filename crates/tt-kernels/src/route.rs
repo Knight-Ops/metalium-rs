@@ -12,8 +12,10 @@
 //! **Capacity.** `P = ceil(t k / 32) + E` pages, fixed by the shapes and never by the data, so a
 //! captured trace replays it with whatever ids it finds. The pages used are at most
 //! `ceil(t k / 32) + E - ceil(E / 32)` (each nonempty expert wastes at most 31 slots), so the last
-//! page is always unused: the slot of a pick not on the card.
+//! page is always unused: the slot of a pick not on the card. Used pages come first, in ascending
+//! expert; every page past them names [`Unused`]'s block.
 
+use crate::index::Repeats;
 use crate::session::Session;
 use crate::sfpu::ops::kind_sfpu;
 use crate::sfpu::reduce::{Axis, ReduceOp};
@@ -391,13 +393,15 @@ impl<T: Transport> Session<T> {
         let page_ids = self.reduce(&past.retyped(Elem::I32)?, ReduceOp::SumI32, Axis::Cols)?;
         outs.push(page_ids);
         // The picks scattered into their slots, `(token, r)` a slot; the sentinel's slot (the
-        // last, always unused) restored after.
+        // last, always unused) restored after. Every other slot is one pick's, so the units may
+        // share the picks: only the sentinel repeats, and the restore waits for them all.
         let flat: Vec<[usize; 2]> = (0..n).map(|r| [r / k, r % k]).collect();
         let flat = self.repack(&slot_of, &flat, [1, n])?;
         tmp.push(flat.clone());
         let table = self.copy(&plan.empty)?;
         tmp.push(table.clone());
-        self.scatter_rows_into(&table, &flat, &plan.picks, false)?;
+        let picks = BlockOperand::whole(&plan.picks);
+        self.scatter_rows_with(&table, &flat, picks, false, Repeats::Unordered)?;
         self.write_rows(&table, &plan.empty_row, &[(32 * p - 1, 0)])?;
         // Each column as a `[1, P 32]` index row.
         for c in 0..2 {

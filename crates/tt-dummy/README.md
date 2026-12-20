@@ -56,10 +56,12 @@ its `BENCH` records' `block_cache`) and pins the copy, so nothing reaches the ca
 
 `plan.json`: the bench, commit, fixture, block file, unanswered questions and each trace's totals.
 
-`est_us`: without a fit, `entry_us * entries_busiest + barrier_us * barrier + max(unit_bytes_busiest /
-unit_gbps, read / card_read_gbps + write / card_write_gbps) + flops / peak`, with priors from the
-scoreboard (0.33 us an entry, 1.5 us a barrier, 81.4 GB/s a unit, 487/389 GB/s the card, 663 TFLOP/s).
-The priors are 3-6x low on a card (below). With `TT_PLAN_COST=<file>` from `cargo xtask plan-fit`: each
+`est_us`: without a fit, `op_us + entry_us * entries_busiest + barrier_us * barrier + max(move_us *
+moves_busiest + unit_bytes_busiest / unit_gbps, read / card_read_gbps + write / card_write_gbps) + flops /
+peak`, with priors of 23.5 us an op, 0.19 us a read inside an entry, 0.33 us an entry, 1.5 us a barrier,
+81.4 GB/s a unit, 487/389 GB/s the card and 663 TFLOP/s. Until 2026-12-19 `op_us` and `move_us` were missing and
+the estimate was 2.4x low on Inkling's chunks (now ~1.1-1.2x) ([operand-reuse.md](../../docs/plans/operand-reuse.md) §4.5): **do not
+compare `est_us` with an older plan's**; `plan.json` names the model each was made with. With `TT_PLAN_COST=<file>` from `cargo xtask plan-fit`: each
 op class (its first list's name: `matmul gather`, `native repack`, `delta rule gather`...) costs
 `intercept + entry * entries_busiest + unit * unit_KB_busiest + l1 * l1_KB_busiest + flop * MFLOPs`,
 fitted to a profile of the same build by non-negative least squares; a class the profile did not show

@@ -199,11 +199,14 @@ impl Profile {
 
     /// Write `summary.md`, `ops.tsv`, `skew.tsv`, `channels.tsv`, `tails.tsv`, `replays.tsv` and `trace.json` into
     /// `dir`, creating it, and `entries.tsv`, `pipeline.tsv`, `nc.tsv` and `release.tsv` when their detail recorded
-    /// them.
+    /// them. A trace it covers too little of is named on stderr, as in the summary.
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         let name = |id: u64| self.name(id);
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("summary.md"), self.summary())?;
+        for thin in self.device.thin_coverage() {
+            eprintln!("burn-tt: profile of {}: {thin}", self.name(thin.trace));
+        }
         std::fs::write(dir.join("ops.tsv"), self.device.tsv(&name))?;
         std::fs::write(dir.join("skew.tsv"), self.device.skew_tsv(&name))?;
         std::fs::write(dir.join("channels.tsv"), self.device.channels_tsv(&name))?;

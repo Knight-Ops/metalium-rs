@@ -491,6 +491,17 @@ const SCATTER_TILES: usize = 24;
 /// between jobs.
 pub(crate) const SCATTER_SPLIT_ROWS: usize = 4;
 
+/// What a row scatter promises where an index repeats ([`scatter_rows_jobs`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Repeats {
+    /// The last one's row is written: past 32 indices, one unit holds every batch of a tile column.
+    LastWins,
+    /// No promise for that row, whose datums may come from any of its indices; every row named
+    /// once is written exactly. The batches are then dealt over the units. For a caller whose
+    /// repeats all name one spare row it writes itself afterwards (`Session::route_pages`).
+    Unordered,
+}
+
 /// The work [`scatter_rows_jobs`] can share between units, for a session to choose them by:
 /// each job's tile columns, and for one batch of indices (32 or fewer) its index ranges too.
 pub(crate) fn scatter_rows_work(dst: &DramTensor, n: usize, values_tiles: usize) -> usize {
@@ -522,11 +533,18 @@ pub(crate) fn scatter_rows_work(dst: &DramTensor, n: usize, values_tiles: usize)
 /// [`SCATTER_SPLIT_ROWS`] each: every job reads every index, and a
 /// repeated row is written only by the job whose range holds its last index
 /// (`record::scatter_rows_range`), so still once.
+///
+/// That order keeps more than 32 indices of one tile column on one unit. Under
+/// [`Repeats::Unordered`] the units past the column groups take runs of the batches instead, up
+/// to one unit a batch. Units then write different rows of one tile, and neighbouring face rows
+/// share a 64-byte GDDR word (a tile's data starts 16 bytes into one): writes of 64 bytes at
+/// 16-byte congruence, as one unit's own through several ports.
 pub(crate) fn scatter_rows_jobs(
     dst: &DramTensor,
     indices: &DramTensor,
     values: crate::tensor::BlockOperand<'_>,
     column: bool,
+    repeats: Repeats,
     units: usize,
 ) -> Result<Vec<Job>> {
     // The values' block: whole tiles of its tensor, each tile read where it lies.
@@ -603,6 +621,15 @@ pub(crate) fn scatter_rows_jobs(
     let ranges: Vec<std::ops::Range<usize>> = (0..parts)
         .map(|p| p * n / parts..(p + 1) * n / parts)
         .collect();
+    // More batches: one job a group holds them all, in order, or runs of them dealt over the units.
+    let total = n.div_ceil(32);
+    let shares = match repeats {
+        Repeats::Unordered => (units.max(1) / groups).clamp(1, total),
+        Repeats::LastWins => 1,
+    };
+    let shares: Vec<std::ops::Range<usize>> = (0..shares)
+        .map(|q| q * total / shares..(q + 1) * total / shares)
+        .collect();
     let dst_ref = dst.tensor_ref().encode();
     // A BF16 tensor's rows are 32-byte face-rows (a BF16 KV cache); no other packed one is taken.
     let half = match dst.elem {
@@ -635,18 +662,20 @@ pub(crate) fn scatter_rows_jobs(
         ]
     };
     let jobs = (0..groups)
-        .flat_map(|g| ranges.iter().map(move |r| (g, r.clone())))
-        .map(|(g, rows)| {
+        .flat_map(|g| shares.iter().map(move |q| (g, q.clone())))
+        .flat_map(|(g, q)| ranges.iter().map(move |r| (g, q.clone(), r.clone())))
+        .map(|(g, share, rows)| {
             let (j0, j1) = (g * width, ((g + 1) * width).min(ct));
             let flags = if parts > 1 {
                 flags | record::scatter_rows_range(rows.start as u32..rows.end as u32)
             } else {
                 flags
             };
-            let batches = (0..n.div_ceil(32))
-                .map(|b| {
-                    let at = idx + (b % 2) as u64 * TILE_SLOT;
-                    let first = stage + (b % 2 * SCATTER_TILES) as u64 * TILE_SLOT;
+            let batches = share
+                .enumerate()
+                .map(|(i, b)| {
+                    let at = idx + (i % 2) as u64 * TILE_SLOT;
+                    let first = stage + (i % 2 * SCATTER_TILES) as u64 * TILE_SLOT;
                     let index_tile = if column {
                         indices.tile(b, 0)
                     } else {
@@ -1052,6 +1081,83 @@ mod tests {
         } else {
             x
         }
+    }
+
+    /// `dst` after a row scatter's `jobs(units)` over 32-row batches of `index`, run in the order
+    /// `order` leaves them, and the host's write of the rows in index order.
+    fn rows_written(
+        index: &[u32],
+        [rows, cols]: [usize; 2],
+        repeats: Repeats,
+        units: usize,
+        order: impl Fn(&mut Vec<Job>),
+    ) -> (usize, [Vec<u32>; 2]) {
+        let n = index.len();
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let mut tensor = |r, c| DramTensor::alloc_elem(&mut alloc, r, c, Elem::I32).unwrap();
+        let (dst, values, idx) = (tensor(rows, cols), tensor(n, cols), tensor(1, n));
+        let mut card = Card::default();
+        for r in 0..rows {
+            for c in 0..cols {
+                card.put(&dst, [r, c], datum(r * 7919 + c, Elem::I32));
+            }
+        }
+        for (i, &to) in index.iter().enumerate() {
+            card.put(&idx, [0, i], to);
+            for c in 0..cols {
+                card.put(&values, [i, c], datum(1_000_003 + i * 4099 + c, Elem::I32));
+            }
+        }
+        let all = |card: &Card| -> Vec<u32> {
+            (0..rows * cols)
+                .map(|i| card.get(&dst, [i / cols, i % cols]))
+                .collect()
+        };
+        let mut want = all(&card);
+        for (i, &to) in index.iter().enumerate() {
+            for c in 0..cols {
+                want[to as usize * cols + c] = card.get(&values, [i, c]);
+            }
+        }
+        let block = BlockOperand::whole(&values);
+        let mut jobs = scatter_rows_jobs(&dst, &idx, block, false, repeats, units).unwrap();
+        let count = jobs.len();
+        order(&mut jobs);
+        card.run(&jobs).unwrap();
+        (count, [all(&card), want])
+    }
+
+    /// More than 32 indices under [`Repeats::Unordered`]: runs of batches over the units, at most
+    /// one unit a batch, and rows named once land whatever order the units run in, neighbouring
+    /// rows on different units among them. [`Repeats::LastWins`] keeps one job a column group.
+    /// Control: where a row is named by two units, the order shows.
+    #[test]
+    fn an_unordered_row_scatter_deals_its_batches_and_no_order_shows() {
+        // Rows `r` and `r + 1` are in different batches: a transposed `[32, 8]`.
+        let index: Vec<u32> = (0..256).map(|i| (i % 32) * 8 + i / 32).collect();
+        for (units, cols, jobs) in [(1, 2, 1), (3, 2, 3), (8, 2, 8), (120, 2, 8), (24, 70, 24)] {
+            for reversed in [false, true] {
+                let order = |j: &mut Vec<Job>| {
+                    if reversed {
+                        j.reverse();
+                    }
+                };
+                let (got, [bits, want]) =
+                    rows_written(&index, [256, cols], Repeats::Unordered, units, order);
+                assert_eq!(got, jobs, "{units} units, {cols} columns");
+                assert_eq!(bits, want, "{units} units, {cols} columns, {reversed}");
+            }
+        }
+        let (kept, [bits, want]) = rows_written(&index, [256, 2], Repeats::LastWins, 120, |_| {});
+        assert_eq!(kept, 1, "ordered: one unit holds a column's batches");
+        assert_eq!(bits, want);
+        // One row named by the first and the last batch.
+        let mut twice = index;
+        twice[255] = twice[0];
+        let (_, [bits, want]) =
+            rows_written(&twice, [256, 2], Repeats::Unordered, 8, |j| j.reverse());
+        let row = twice[0] as usize * 2;
+        assert_ne!(bits[row..row + 2], want[row..row + 2], "the order shows");
     }
 
     /// A segment scatter's case: `[rows, g S]` of `elem` written at `position` from a `[g, S]`

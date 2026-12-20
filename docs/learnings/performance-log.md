@@ -12,6 +12,11 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
+| [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
+| [Inkling 2 Mini: a 512-row chunk's layers timed on the card](#inkling-2-mini-a-512-row-chunks-layers-timed-on-the-card-2026-12-20-cards-0-and-1) | 2026-12-20 | a sliding layer 29.7 ms, a full layer 63.3 ms; the position bias ~5.9 ms of the sliding one; the profile covered one layer of six |
+| [Qwen4-35B-A3B: an 8,192-token prefill at 128-row chunks, 47.76 s](#qwen4-35b-a3b-an-8192-token-prefill-at-128-row-chunks-4776-s-2026-12-19-cards-0-and-1) | 2026-12-19 | the first whole-model 8k number since 211.6 s at 16-row chunks: prefill 47.76 s, decode 85.49 ms at an 8,320 cache, Auto blocks (`1797715424`) |
+| [Inkling 2 Mini: flash attention at any block count, kept](#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | full-attention layers no longer composed above 32 key blocks: 8k prefill 50.06 -> 42.34 s (-15.4%), chunk entries -44.5% |
 | [Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept](#read-in-place-r1-an-f32-expand-is-a-zero-stride-view-read-as-the-ops-broadcast-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | broadcast operands read in place: Inkling prefill at 8,192 tokens 81.34 -> 71.02 s (-12.7%), entries -18.6%; the same as S1's model edits, for any model |
 | [Inkling 2 Mini: traced lengths in whole flash blocks, kept](#inkling-2-mini-traced-lengths-in-whole-flash-blocks-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | an 8,320 cache cut keys in blocks of 128; rounded to 8,448, blocks of 256: prefill at 8,192 tokens 81.12 -> 73.32 s (-9.6%) |
 | [Inkling 2 Mini: the BF16 tables kept BF16 on the device, kept](#inkling-2-mini-the-bf16-tables-kept-bf16-on-the-device-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | embedding table and head had reached the card as F32: decode 57.75 -> 56.00 ms (-3.0%), each table's GDDR halved |
@@ -566,6 +571,122 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## What one read costs the mover, and what 120 units can read: a cheaper face-row read killed (2026-12-20, card 0)
+
+The question was whether RISCV B could issue a 64-byte face-row read at ~100 cycles instead of ~217, by checking a record once and
+then only stepping addresses. The gate was what the card serves when every unit reads: a bare loop over requests the host made
+and checked (`read_loop_b`) at 150 cycles or less would have built it, above 80% of `SELECT_ROWS`' figure killed it.
+
+Release, commit `ac22ff5e`, cycles a read a unit at 1,350 MHz, in-flight cap 8, timed by the host from the first unit's start to the
+last unit's end. Runs `1797727767` (shipped records) and `1797727871` (bare loop); every landed byte checked.
+
+| | 1 unit | 8 | 32 | 120 | 120 units together |
+|---|--:|--:|--:|--:|--:|
+| `SELECT_ROWS`, 64 B | 216 | 217 | 218 | 224 | 46.2 GB/s |
+| Bare loop, a select's reads, 64 B | 100 | 100 | 100 | **230** | 45.1 GB/s |
+| Bare loop, scattered, 64 B | 100 | 100 | 100 | 227 | 45.7 GB/s |
+| `GATHER_INDEXED`, 1,152 B | 177 | 179 | 181 | 414 | 451 GB/s |
+| Bare loop, scattered, 1,152 B | 101 | 101 | 104 | 380 | 491 GB/s |
+
+At cap 32 the bare loop is 89 cycles on 1 to 32 units, and 246 / 250 / 400 on 120; `SELECT_ROWS` is 209 / 210 / 211 / 363, so 8
+stays the better cap.
+
+- **Killed for face rows.** On 120 units the bare loop is no faster than the shipped record. Only an op on ~32 units or fewer is
+  bound by the mover's software, and a model's large selects run on all of them.
+- **What helps is fewer, larger reads:** a row stored as a row, a view read once, or not making the tensor at all.
+- **Not explained:** on 120 units the units' own clocks show 111 cycles a 64-byte read where the host shows 230 (89 against 246 at
+  cap 32). Uneven service would do it: some units finish early while others wait. If so a few slow units stretch the host's
+  figure. The verdict stands either way, since an op ends with its last unit.
+- **Void:** `1797726411` timed each unit by its own clock and must not be quoted.
+
+## The router's row scatter dealt over the units, kept (2026-12-20, cards 0 and 1)
+
+`route_pages` scattered every pick from one unit, because `SCATTER_ROWS` let the last of a repeated index win. Its picks never
+repeat except for one spare row, which is restored afterwards, so `Repeats::Unordered` deals them over the units
+(PR #127, `00de115f`). A scatter with its restore, A B B A, card 0, run `1797728071`:
+
+| Tokens | On one unit | Dealt |
+|--:|--:|--:|
+| 128 | 426.0 / 426.1 us | 19.1 / 18.3 us |
+| 512 | 1,696.7 / 1,696.7 us | 34.2 / 32.8 us |
+
+Gates on the cards: `step387` 3/3 (`1797727713`), `step351` 4/4 with its two-card case (`1797728051`), `step189` 12/12
+(`1797728055`). A profile of the code before it (`1797726737`, 512 rows) has the op at 1.87 ms a layer on card 0 and 1.59 on card 1.
+By arithmetic, not a model run: ~1.3 s of Inkling's 8k prefill and ~1.0 s of Qwen4's.
+
+## Inkling 2 Mini: a 512-row chunk's layers timed on the card (2026-12-20, cards 0 and 1)
+
+Profile `1797726737`: the first six layers (five sliding, one full), 512-row chunks, cache 9,216, BFP8 experts on two cards,
+performance contract, before the scatter above.
+
+- **Whole replays on the card:** 38.9 ms with one layer, 157.5 with five, 220.8 with six (card 0, medians of 34). So **a sliding layer takes 29.7 ms and
+  the full one 63.3 ms.**
+- **Coverage:** only layer 0 was stamped, 27.4 ms of it, all but `attention/partials`, which overflows a window. The full layer has no stamps. 34 replays were
+  too few for the six-layer trace: one pass takes ~130, so `TT_GEN_PREFILLS=9`. The profile now says so itself.
+- **The position bias is the largest removable part:** its section takes ~5.9 ms of the sliding layer (the row select 2.37, the product with its
+  reshapes 2.32, the matmul before it 0.56).
+- **Other large ops, ms:** `gate` and `up` 3.88, `down` 1.90, the experts' dispatch select 1.42, the activation chain 1.31, the router's
+  logits 1.07.
+- **Against the plan's estimate** (212 ops matched): 28.4 ms measured, 21.6 modelled. Ops under 100 us come in under the estimate
+  (5.2 against 6.1 ms); the gap is in a few large ones, most of all the bias product (2.32 against 0.63) and the router's logits (1.07 against 0.21).
+
+## Qwen4-35B-A3B: an 8,192-token prefill at 128-row chunks, 47.76 s (2026-12-19, cards 0 and 1)
+
+Qwen4's first whole-model 8k measurement since the 211.6 s of 2026-12-16 (`e566690e`, 16-row chunks). Between the two,
+**both the code and the chunk size changed** (tonight's merges up to `64b37a96`, plus the hang fix #115), so this is a
+new baseline, not one change's gain. One run (`1797715424`) of two 8,192-token prefills; the medians are host-timed.
+
+Conditions:
+- Tree `a0a179dc` (main `64b37a96` + #115), two cards, `tp:0,1`, performance contract, 40 layers.
+- An 8,320-position cache, `Chunk{128, 8320}`, one chunk trace (`TT_GEN_PREFIXES` empty), `Step(8320)` only, 64
+  decode steps, one sample.
+- **Auto blocks with no measurement** (`TT_MATMUL_BLOCK=auto`).
+
+| | card 0 | card 1 |
+|---|--:|--:|
+| 8,192-token prefill | **47,761 ms** (p10 47,625) | 47,431 ms |
+| Decode step at the 8,320 cache | **85.49 ms** (85.22–85.62) | 85.03 ms |
+
+- **Prefill:** ~171 tokens/s, or 746 ms per 128-row chunk. M2's bar is 3 s, so this is ~16× short.
+- **Decode against the GDDR floor:** the floor is 6.61 ms at a 64-token context and 6.65 at 1,024
+  (compute-bound-prefill.md, `roofline.py`'s `moe_decode`). At 8k the cache's reads add to it; that floor is not
+  derived here. 85.5 ms is ~12.9× the short-context floor. It compares with 194.35 ms at an 8,000-token context on
+  2026-12-16 (`1797419455`), also a code-and-shape change.
+- **Trace:** `Chunk{128, 8320}` was residency-planned. On card 0 it is 72,876,636 entries (1.02M on the busiest
+  unit) and 2.37 GB of stream. It took one "scattered" refusal (a `sort` list, n = 1,024, on unit (1, 2)) and one
+  retake. `Step(8320)` is 6.45M entries and 218 MB.
+- **The hang fix's replay evidence:** captures, both prefills and decode replayed with no stall, wedged tile or
+  recovery.
+- **Build time is not quoted:** another session's host-wide sweeps overlapped it.
+
+## Inkling 2 Mini: flash attention at any block count, kept (2026-12-19, cards 0 and 1)
+
+`attention_partials` refused more than 32 key blocks, so at an 8k cache (33 blocks of 256) the full-attention layers ran the
+composed path. The limit is the 32 registers of a chosen-block index and now applies to chosen blocks alone
+([operand-reuse.md](../plans/operand-reuse.md) R0; #111).
+
+Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks, cache 8,320 (8,448 after rounding), card 0's host timing, one
+run an arm, 2 prefills each. A is main `5918d67b` (`1797712380`); B is `6dc43c01`, the same plus R0 (`1797714040`).
+
+| | B | A | |
+|---|--:|--:|--:|
+| 8,192-token prefill | **42,338 ms** | 50,060 ms | **-15.4%** |
+| Decode step | 55.66 ms | 55.71 ms | -0.1% |
+| Chunk trace entries (card 0) | 42.30M | 76.28M | -44.5% |
+| Chunk trace stream (card 0) | 1,398 MB | 2,490 MB | -43.9% |
+| Busiest unit's stream | 21.1 MB | 30.9 MB | -31.7% |
+| Capture of the chunk | 446 s | 718 s | -37.9% |
+| Whole build | 1,034 s | 1,366 s | -24.3% |
+
+- **Tokens are identical** in both arms: the first after the prompt and the 32 generated.
+- **The fallback is gone:** A named it twice ("33 key blocks of 256"), B not at all.
+- **73% of the ~10.6 s predicted.** No profile was taken, so the full layers' time by section is not measured.
+- **Each arm measured its own block choices.** Five of the 12 shared questions got another choice. The four with timings
+  differ by under 1% between the arms; the fifth (a thin product, none against `pull:32`) has none. The gain is credited
+  to R0, without a run that pins the choices.
+- **The 50.06 s baseline is far below the same day's earlier 71.0-81.3 s** (below): other merged work, not R0.
+- Gates: `step385`, `step380` (ttsim and card 0), `step332` (card 0).
 
 ## Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept (2026-12-19, cards 0 and 1)
 

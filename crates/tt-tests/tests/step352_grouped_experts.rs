@@ -28,7 +28,9 @@
 use burn::tensor::activation::silu;
 use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::{Session, TileChoice};
-use tt_models::moe::{routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing};
+use tt_models::moe::{
+    probe_skip_from, routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
+};
 use tt_tests::tp::fractions;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -273,7 +275,11 @@ fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
+        // Every page read: the two cards skip their unused pages (`docs/plans/operand-reuse.md`
+        // R1), and must give these bits.
+        probe_skip_from(Some(usize::MAX));
         save("one_card", &bits(&grouped::<B>(&e, true, &d)));
+        probe_skip_from(None);
     });
     let oracle = load("one_card");
     if let Err(err) = fork_scope(|| {
@@ -289,6 +295,14 @@ fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
             };
             burn_tt::tp::place_experts(&m.val(), dim, EXPERTS).expect("dealt");
         }
+        // Large values left in both cards' L1 slots and freed GDDR: a skipped page's rows, were
+        // anything to read them.
+        let huge = Tensor::<B, 2>::full([TOKENS, HIDDEN], 1e30, &d);
+        let stale = grouped_on::<B>(&e, true, huge, &d);
+        assert!(
+            stale.iter().any(|v| v.is_nan() || v.abs() >= 1e20),
+            "the poison took"
+        );
         let got = bits(&grouped::<B>(&e, true, &d));
         assert_eq!(got, oracle, "two cards: one card's halves layer");
     }) {
@@ -349,10 +363,12 @@ fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
+        probe_skip_from(Some(usize::MAX));
         for seed in [35, 36] {
             let y = grouped_on::<B>(&e, true, x_seeded::<B>(seed, &d), &d);
             save(&format!("halves_{seed}"), &bits(&y));
         }
+        probe_skip_from(None);
     });
     let want = [load("halves_35"), load("halves_36")];
     if let Err(err) = fork_scope(|| {

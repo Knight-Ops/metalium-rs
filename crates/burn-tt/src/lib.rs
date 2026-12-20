@@ -92,6 +92,8 @@ pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,
     strictly, with_report, OpStat, Report, ServerStat,
 };
+#[doc(hidden)]
+pub use server::one_card_unused;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BufferId,
     CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine,

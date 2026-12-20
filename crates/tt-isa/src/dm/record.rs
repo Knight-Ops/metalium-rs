@@ -472,7 +472,7 @@ pub const POKE_RUN_MAX: usize = 13;
 /// every index as `0`, so it checks the geometry only.
 pub const SCATTER_ROWS: u32 = 0x1A;
 /// One matmul block's operands with `B` moved by an index already in L1, GDDR -> L1: a
-/// [`GATHER`]'s header, `A` and `B`, then `[idx_at, r, block, bound, mode, 0, 0, 0]`. The mover
+/// [`GATHER`]'s header, `A` and `B`, then `[idx_at, r, block, bound, mode, skip, 0, 0]`. The mover
 /// reads `v`, index `r` (`0..32`) of the I32 tile at `idx_at` (the datum at `(0, r)`, as
 /// [`SELECT_ROWS`] reads its indices), refuses `v >= bound` ([`super::error::DOMAIN`]) before any
 /// read, and expands the [`GATHER`] with `B` moved by `v` blocks of `block` tiles:
@@ -494,6 +494,14 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 /// [`super::error::RANGE`], and so is bit 1 (`B` transposed) but with
 /// [`GATHER_B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
 /// [`expand_reads`] reads it with the caller's reader.
+///
+/// **Skipped blocks** (word 5 of the sixth row, `skip`; 0: none, every index below `bound` read;
+/// `docs/plans/operand-reuse.md` R1): an index at or past `skip` (`1..=bound`) names a block
+/// that holds no work -- a grouped product's page of no tokens -- and the record reads **nothing**,
+/// neither `A` nor `B` (the [`GATHER`] with [`GATHER_A_RESIDENT`] and [`GATHER_B_RESIDENT`],
+/// [`GATHER_STREAM`] cleared), refusing nothing: the slots keep whatever they hold, and the
+/// kernels that read them compute rows nobody reads. Its geometry is still checked as block 0's.
+/// A `skip` past `bound` is [`super::error::RANGE`].
 pub const GATHER_INDEXED: u32 = 0x1B;
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s columns.
 pub const GATHER_INDEXED_COLUMNS: u32 = 0;
@@ -511,12 +519,15 @@ pub fn indexed_gather(
     if rec.len() != len(GATHER_INDEXED) || rec[0][0] != GATHER_INDEXED {
         return Err(super::error::OP);
     }
-    let [idx_at, r, block, bound, mode, w5, w6, w7] = rec[5];
-    if w5 | w6 | w7 != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
+    let [idx_at, r, block, bound, mode, skip, w6, w7] = rec[5];
+    if w6 | w7 != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
         return Err(super::error::RANGE);
     }
     if block == 0 || block > MAX_EXTENT || bound == 0 || bound > MAX_EXTENT {
         return Err(super::error::LENGTH);
+    }
+    if skip > bound {
+        return Err(super::error::RANGE);
     }
     let flags = rec[0][1];
     // A transposed `B` only as the unpacker transposes it (its tiles read as they lie) and moved by
@@ -529,9 +540,12 @@ pub fn indexed_gather(
         return Err(super::error::RANGE);
     }
     let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4);
-    if v >= bound {
+    // A skipped block: block 0's geometry checked below, then nothing read.
+    let skipped = skip != 0 && v >= skip;
+    if v >= bound && !skipped {
         return Err(super::error::DOMAIN);
     }
+    let v = if skipped { 0 } else { v };
     // Both at most 2^16: the product fits.
     let shift = v * block;
     let mut g = [rec[0], rec[1], rec[2], rec[3], rec[4]];
@@ -562,6 +576,10 @@ pub fn indexed_gather(
             .checked_mul(ct)
             .and_then(|s| s.checked_add(first))
             .ok_or(super::error::RANGE)?;
+    }
+    if skipped {
+        // Nothing read: `A` and `B` both stand as their slots hold them.
+        g[0][1] = (flags | GATHER_A_RESIDENT | GATHER_B_RESIDENT) & !GATHER_STREAM;
     }
     Ok(g)
 }
@@ -4354,6 +4372,70 @@ mod tests {
         }
     }
 
+    /// Skipped blocks (`docs/plans/operand-reuse.md` R1): with `skip` in word 5, an index below it
+    /// reads as without it, and one at or past it -- `bound` and past too -- reads nothing at all,
+    /// neither `A` nor `B` (streamed, by column or not), in both modes; its geometry is still
+    /// checked (a record past its block refused whatever the index). Without `skip` an index at
+    /// `bound` is still refused.
+    #[test]
+    fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
+        use super::super::error::{DOMAIN, RANGE};
+        let (block, bound) = (3, 5);
+        let cases = [
+            (
+                GATHER_INDEXED_COLUMNS,
+                b_gather(0, 2, 1, 2, &t(4, block * bound), false),
+            ),
+            (
+                GATHER_INDEXED_COLUMNS,
+                b_gather(GATHER_STREAM, 2, 0, 3, &t(4, block * bound), false),
+            ),
+            (GATHER_INDEXED_ROWS, b_gather(0, 2, 1, 2, &t(2, 3), false)),
+            (
+                GATHER_INDEXED_ROWS,
+                b_gather(0, 3, 0, 3, &by_column(3, 3, block * bound, 0), false),
+            ),
+        ];
+        for (mode, gather) in cases {
+            for skip in 1..=bound {
+                for v in [0, 1, skip - 1, skip, bound - 1, bound, bound + 7, u32::MAX] {
+                    let mut ids = vec![0; 32];
+                    ids[7] = v;
+                    let mut rec = indexed(&gather, 7, block, bound, mode);
+                    let plain = reads_with(&rec, &ids);
+                    rec[5][5] = skip;
+                    let got = reads_with(&rec, &ids);
+                    if v >= skip {
+                        assert_eq!(got, Ok(Vec::new()), "mode {mode}, skip {skip}, index {v}");
+                    } else {
+                        assert_eq!(got, plain, "mode {mode}, skip {skip}, index {v}");
+                        assert!(!got.unwrap().is_empty());
+                    }
+                }
+            }
+            let rec = indexed(&gather, 7, block, bound, mode);
+            let mut ids = vec![0; 32];
+            ids[7] = bound;
+            assert_eq!(
+                reads_with(&rec, &ids),
+                Err(DOMAIN),
+                "no skip, index {bound}"
+            );
+        }
+        // The geometry is checked for a skipped block too: columns 1..4 of a 3-column block.
+        let mut over = indexed(
+            &b_gather(0, 2, 1, 3, &t(4, block * bound), false),
+            7,
+            block,
+            bound,
+            GATHER_INDEXED_COLUMNS,
+        );
+        over[5][5] = 1;
+        let mut ids = vec![0; 32];
+        ids[7] = 4;
+        assert_eq!(reads_with(&over, &ids), Err(RANGE));
+    }
+
     /// The host's expansion has no L1: it reads the index as 0, so it checks the geometry.
     #[test]
     fn the_host_reads_an_indexed_gather_s_index_as_zero() {
@@ -4456,11 +4538,15 @@ mod tests {
         let mut odd = ok.clone();
         odd[5][4] = 2;
         assert_eq!(refused(&odd, &with(0)), RANGE);
-        for w in 5..8 {
+        for w in 6..8 {
             let mut stray = ok.clone();
             stray[5][w] = 1;
             assert_eq!(refused(&stray, &with(0)), RANGE, "word {w}");
         }
+        // A skip past `bound`.
+        let mut skip_past = ok.clone();
+        skip_past[5][5] = bound + 1;
+        assert_eq!(refused(&skip_past, &with(0)), RANGE, "skip past bound");
         let mut far = ok.clone();
         far[5][1] = 32;
         assert_eq!(refused(&far, &with(0)), RANGE);
