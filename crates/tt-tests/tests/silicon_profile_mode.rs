@@ -198,8 +198,8 @@ fn a_long_trace_is_covered_window_by_window() {
                 assert!(sum(|m| m.fetch) > 0, "the replay's fetches are stamped");
                 assert!(sum(|m| m.writer) > 0, "B's waits for NC are stamped");
                 assert_eq!(sum(|m| m.prefetch), 0, "a plain `WAIT` is no prefetch's");
-                // The per-op floor: a pair's start, a chunk's patch and the reads issued ahead
-                // are stamped apart from the data, and `control` is its three parts.
+                // The per-op floor: a pair's start and the reads issued ahead are stamped apart
+                // from the data, and `control` is its three parts.
                 eprintln!(
                     "pair start {} patch {} read ahead {} poke {} launch {} cb {} cycles",
                     sum(|m| m.pair_start),
@@ -210,7 +210,10 @@ fn a_long_trace_is_covered_window_by_window() {
                     sum(|m| m.cb)
                 );
                 assert!(sum(|m| m.pair_start) > 0, "a pair's start is stamped");
-                assert!(sum(|m| m.patch) > 0, "a chunk's patch is stamped");
+                // No chunk is patched: the mover adds a replay's bases to each entry as it runs it,
+                // and the patch pass and its stamp are gone (`trace_mode::PATCH` is kept only so
+                // older dumps still read).
+                assert_eq!(sum(|m| m.patch), 0, "no firmware stamps a chunk's patch");
                 assert!(sum(|m| m.read_ahead) > 0, "reads issued ahead are stamped");
                 assert!(p.summary().contains("The per-op floor"), "the floor table");
                 for m in &medians {
