@@ -335,6 +335,27 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok([a.footprint()?, b.footprint()?])
     }
 
+    /// A line a trace: its card, its fullest unit's program-cache bytes, its stream's GDDR and the
+    /// programs a replay writes back into the cache.
+    pub fn fit_report(&self) -> Result<String, GenerateError> {
+        let mut out = String::new();
+        for (card, set) in self.footprint()?.iter().enumerate() {
+            for (name, units) in &set.traces {
+                let units = || units.iter().flatten();
+                let held = units().map(|f| f.cache_held_bytes).max().unwrap_or(0);
+                let cache = units().map(|f| f.cache_bytes).max().unwrap_or(0);
+                let gddr: u64 = units().map(|f| f.gddr_bytes).sum();
+                let restores: u64 = units().map(|f| f.stream_restores as u64).sum();
+                out += &format!(
+                    "FIT card {card}, {name}: {held} of {cache} program bytes on the fullest unit, \
+                     {:.2} GB of trace, {restores} program restores a replay\n",
+                    gddr as f64 / 1e9
+                );
+            }
+        }
+        Ok(out)
+    }
+
     /// The slots since the last prompt began, in order: the prompt's, then each step's two.
     pub fn slot_times(&self) -> Vec<SlotTime> {
         self.times.borrow().clone()

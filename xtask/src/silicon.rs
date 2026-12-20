@@ -229,6 +229,7 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
+    ("silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers", 7200),
     ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",

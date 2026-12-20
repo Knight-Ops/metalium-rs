@@ -2914,6 +2914,15 @@ fn qwen4_pipeline_generation_on_cards() {
         let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
         one("build", t0.elapsed());
         eprintln!("{}", burn_tt::startup::report());
+        eprint!("{}", g.fit_report().unwrap());
+        for d in d {
+            let (channel, all) = burn_tt::gddr_free_bytes(d).unwrap();
+            eprintln!(
+                "FIT traces, {d}: {:.2} GB free on the fullest channel, {:.2} on all eight",
+                channel as f64 / 1e9,
+                all as f64 / 1e9
+            );
+        }
         for n in list("TT_GEN_PREFILL_LEN").unwrap_or(vec![56]) {
             let prefills = number("TT_GEN_PREFILLS", 0);
             if prefills == 0 {
