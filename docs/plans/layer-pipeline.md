@@ -1,6 +1,6 @@
 # A layer pipeline over the two cards
 
-Status: **built for Qwen4, off by default; not yet run on the cards** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
+Status: **built for Qwen4, off by default; four layers run on the cards, the whole model not yet** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
 by id (`Topology::TensorParallel`), stays the default and is unchanged.
 
 Each card holds half the layers, whole. A prompt's chunks overlap: while card 1 runs a chunk's later layers, card 0 runs the next chunk's earlier ones. A decode
@@ -18,6 +18,7 @@ step is the two stages in turn.
   thread (`Mesh::each_card`). It ends when both cards have finished.
 - **The hop** (`mesh_pair::send_into`) is an eager one-way exchange between slots, both cards idle, into the next stage's captured input buffer: four streams of 2,048 in
   F32, 8 MiB for 256 rows. It is in no trace.
+- **The host's rows of a chunk** (Qwen4's n-gram rows, 7.5 ms a 256-row chunk) are made on a second thread while the slot before it runs; made between slots, both cards waited for them.
 - **What a slot loses** is the stages' difference plus the hop. `TracedPipeline::slot_times` gives both, and the replays' overlap.
 - **Experts** are whole on their layer's card with one zero block past the last (`Zeros::Last`), which the route table's unused pages name, so that a grouped product skips them
   (`operand-reuse.md` R1).
@@ -32,9 +33,26 @@ step is the two stages in turn.
 | Two stages cut at any layer compute the whole toy model bit for bit; stale streams are caught | `qwen4::model` (burn-flex) |
 | One zero block past the experts changes no bit; a skipped expert is caught | `step352` (ttsim) |
 | The real first four layers build as two stages within the program cache and go through the schedule's slots | `step388`, ignored (dummy cards) |
-| The four layers' logits are one card's bit for bit | `silicon_pipeline_qwen4` (**not run**) |
+| The four layers' logits are one card's bit for bit | `silicon_pipeline_qwen4` (cards, `1797748403`) |
+| The whole model is within the tensor-parallel gate's floors | `silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers` (**not run**) |
 
-**Not shown yet:** that two real replays overlap. On dummy cards, which replay nothing, a slot of both cards costs the host 0.1-0.2 ms more than one card's, and an 8 MiB hop 0.2 ms.
+## Measured: Qwen4's first four layers
+
+8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, one run an arm (two prefills, 93 decode steps). Main with #114, #116 and #134 (`1797750088`, `1797750306`,
+`1797750474`). The 32 greedy tokens are the same in all three.
+
+| | Today, two cards | One card | Pipeline |
+|---|--:|--:|--:|
+| 8k prefill | 4,165 ms | 4,429 ms | **2,529 ms** (-39%) |
+| Decode step | 11.66 ms | 11.11 ms | **13.00 ms** (+11%) |
+
+- **The replays overlap fully.** A full slot is card 0's 50.3 ms inside card 1's 75.1; the hop after it takes 1.2 ms. Here card 1 has the one attention layer, so card 0 waits 25 ms a slot;
+  twenty layers a card are 15 DeltaNet and 5 attention layers each.
+- **Today's arm still makes its host rows between chunks** (~0.24 s of its prefill); without that the gain would be nearer 35%.
+- **The pipeline costs a decode step 1.9 ms over one card**, whatever the number of layers. The work is the same (756 ops in two traces, 752 in one). The hop is 0.40 ms, a second replay's start and
+  sync ~0.22, the two slots' time outside write, replay and read at most ~0.45. ~0.8 ms is unexplained.
+- **Room,** counted on dummy cards with twenty layers a card (before #116): at 256 rows 1.36 and 1.42 GB of GDDR are free on the fullest channel, at 512 rows 1.01 and 1.09. The program cache is the tight
+  one: 1.7 to 3.1 KB free on the fullest unit, and ~60,000 program restores a 256-row chunk, ~155,000 a 512-row one.
 
 ## Why, and what would kill it
 
@@ -49,6 +67,6 @@ step is the two stages in turn.
 
 - [x] The hop, the slot and the schedule, with their controls
 - [x] Qwen4's stages and their traced generator
-- [ ] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
+- [x] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
 - [ ] The whole model against the kill lines
 - [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)
