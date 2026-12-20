@@ -97,6 +97,12 @@ impl ReduceOp {
         }
     }
 
+    /// Whether any order of combining gives the same bits: a choice by a total order
+    /// ([`ReduceOp::Max`]'s `SFPGT`), a bit fold or integer arithmetic modulo 2^32.
+    pub fn any_order(self) -> bool {
+        !matches!(self, Self::Sum | Self::Prod)
+    }
+
     pub(crate) fn format(self) -> Format {
         match self {
             Self::Max
@@ -1611,6 +1617,65 @@ pub fn continuation_roles(
     })
 }
 
+/// What the device computes for a reduction over the columns of `a` (`[rows, cols]`) split in
+/// chunks (`tensor::reduce_split_partials`): each [`ROW_CHUNK`] tiles of a tile row accumulated
+/// on their own and left unfolded, then those accumulators reduced as a row of tiles. The bits of
+/// [`reference`] for an op of [`ReduceOp::any_order`]. A sum's are another order's: each term
+/// passes through at most `ROW_CHUNK - 1` additions in its chunk, one less than the chunks after
+/// it and 9 in the fold ([`split_depth`]), where [`reference`]'s pass through one less than the
+/// row's tiles and 9.
+pub fn reference_split(op: ReduceOp, a: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    use super::interp::Vector;
+    use tt_isa::dm::face_index;
+    let ct = cols.div_ceil(32);
+    let chunks = ct.div_ceil(ROW_CHUNK);
+    let (seconds, fin) = math_programs(op, Axis::Cols, chunks, 32);
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows.div_ceil(32) {
+        let mut whole = Vector::new();
+        for (c, second) in seconds.iter().enumerate() {
+            let first = c * ROW_CHUNK;
+            let tiles = ROW_CHUNK.min(ct - first);
+            let valid = match cols % 32 {
+                v if v != 0 && c + 1 == chunks => v as u32,
+                _ => 32,
+            };
+            let (programs, _) = math_programs(op, Axis::Cols, tiles, valid);
+            let mut v = Vector::new();
+            for (n, program) in programs.iter().enumerate() {
+                let mut t = vec![0u32; 1024];
+                for r in 0..32 {
+                    for k in 0..32 {
+                        let (gr, gc) = (32 * i + r, 32 * (first + n) + k);
+                        if gr < rows && gc < cols {
+                            t[face_index(r, k)] = a[gr * cols + gc].to_bits();
+                        }
+                    }
+                }
+                v.put_tile(A_ROW as usize, &t);
+                v.run(program).unwrap_or_else(|e| panic!("accumulate: {e}"));
+            }
+            whole.put_tile(A_ROW as usize, &v.tile(OUT_ROW as usize));
+            whole
+                .run(second)
+                .unwrap_or_else(|e| panic!("accumulate the partials: {e}"));
+        }
+        whole.run(&fin).unwrap_or_else(|e| panic!("finish: {e}"));
+        let t = whole.tile(OUT_ROW as usize);
+        out.extend((0..32.min(rows - 32 * i)).map(|r| f32::from_bits(t[face_index(r, 0)])));
+    }
+    out
+}
+
+/// The most additions a term of a split sum over `cols` columns passes through
+/// ([`reference_split`]): the sum is within `split_depth(cols) u sum |x|` of the exact one, to
+/// first order in `u = 2^-24`. The fold's 9: a row's two faces, their two column halves, and the
+/// seven rotations across eight lanes.
+pub fn split_depth(cols: usize) -> usize {
+    let ct = cols.div_ceil(32);
+    (ROW_CHUNK.min(ct) - 1) + (ct.div_ceil(ROW_CHUNK) - 1) + 9
+}
+
 /// What the device computes for a reduction of `a` (`[rows, cols]`): the
 /// same programs run by the interpreter over each line of input tiles. The
 /// result is `[rows, 1]` for [`Axis::Cols`], `[1, cols]` for [`Axis::Rows`].
@@ -1672,6 +1737,67 @@ pub fn reference(op: ReduceOp, axis: Axis, a: &[f32], rows: usize, cols: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A split reduction's bits against one run's: the same for a maximum, whatever rides along
+    /// and wherever the largest lies; for a sum another order's, nearer the exact sum.
+    #[test]
+    fn a_split_maximum_is_the_row_s_and_a_split_sum_keeps_its_bound() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for (rows, cols) in [(1usize, 32 * 40 + 5), (33, 32 * 33), (16, 32 * 16)] {
+            let plain: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+            let mut special = plain.clone();
+            for (i, v) in special.iter_mut().enumerate() {
+                match i % 1021 {
+                    3 => *v = f32::NEG_INFINITY,
+                    5 => *v = -0.0,
+                    7 => *v = f32::from_bits(1),
+                    9 if i % 4 == 0 => *v = f32::from_bits(0xffc0_0000),
+                    11 if i / cols % 3 == 0 => *v = f32::NAN,
+                    _ => {}
+                }
+            }
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            for a in [&plain, &special] {
+                assert_eq!(
+                    bits(&reference_split(ReduceOp::Max, a, rows, cols)),
+                    bits(&reference(ReduceOp::Max, Axis::Cols, a, rows, cols)),
+                    "[{rows}, {cols}]"
+                );
+            }
+            // The row's largest in each chunk in turn, its last column too.
+            for at in (0..cols).step_by(32 * ROW_CHUNK).chain([cols - 1]) {
+                let mut a = plain.clone();
+                a[at] = 7.0;
+                assert_eq!(
+                    reference_split(ReduceOp::Max, &a, rows, cols)[0],
+                    7.0,
+                    "{at}"
+                );
+            }
+            let split = reference_split(ReduceOp::Sum, &plain, rows, cols);
+            for (r, s) in split.iter().enumerate() {
+                let row = &plain[r * cols..(r + 1) * cols];
+                let exact: f64 = row.iter().map(|&v| v as f64).sum();
+                let bound = split_depth(cols) as f64 * f64::powi(2.0, -24) * exact;
+                assert!(
+                    (*s as f64 - exact).abs() <= bound,
+                    "row {r}: {s:e} vs {exact:e}"
+                );
+            }
+            // Of many rows: one row's two orders may round to the same bits.
+            if cols > 32 * ROW_CHUNK && rows > 1 {
+                let one = reference(ReduceOp::Sum, Axis::Cols, &plain, rows, cols);
+                assert_ne!(bits(&split), bits(&one), "a split sum is another order's");
+            }
+        }
+        assert_eq!(split_depth(32 * 272), 15 + 16 + 9);
+    }
 
     /// The looped reduce roles present every unpack and pack the configuration
     /// [`roles_at`]'s do, and are otherwise the same stream: whole runs, and a

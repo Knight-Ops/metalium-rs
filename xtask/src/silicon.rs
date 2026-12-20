@@ -323,6 +323,7 @@ pub const SMOKE: &[&str] = &[
     "step19_eltwise::",
     // Reductions, a line past one run's 219 tiles included (the continuations).
     "step31_reduce::",
+    "step389_split_reductions::",
     "step27_burn_eltwise::",
     "step32_burn_softmax::",
     "step35_burn_rank_n::",
