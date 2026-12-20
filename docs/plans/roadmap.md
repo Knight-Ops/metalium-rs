@@ -661,9 +661,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **One target directory a feature set** (`CARGO_TARGET_DIR` per `--profile` / `--feature` in `xtask/src/silicon.rs`): ~2 min rebuilds today.
 - [ ] **Weights loaded once a session** (a 1.7B reload costs 60-90 s a run).
 - [ ] **One command a change:** pick and run the affected gates on card 0, ttsim spikes first.
-- [ ] **Decide the fused delta rule on the card** ([compute-bound-prefill.md](compute-bound-prefill.md) Q3, `TT_DELTA_WY`): its gates
-  pass and four layers prefill 12.8% faster on card 0 (2026-12-19). Left: the whole model's agreement in 32-row chunks and
-  one 8k prefill, both on two cards; then delete the knob and the products' route.
+- [x] **Decide the fused delta rule on the card** ([compute-bound-prefill.md](compute-bound-prefill.md) Q3): kept. Four layers
+  prefill 12.8% faster on card 0 (2026-12-19); on two cards the whole model's agreement in 32-row chunks passes and an 8k
+  prefill takes 41.88 s against 47.76, main's other changes included (2026-12-20). The knob `TT_DELTA_WY` and the
+  products' route are deleted.
 - [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`. **Make it predict time** (owner, 2026-12-17; after Qwen4's 6.13a runs at blocks of 64 and of 4 are in; on 6.13a the
   dummy counted +17% entries for WY where the card ran 11% faster, because the token-at-a-time op's cost is its in-L1
   loop, which entries do not price):

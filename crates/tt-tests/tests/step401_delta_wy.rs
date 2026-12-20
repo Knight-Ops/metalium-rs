@@ -28,7 +28,7 @@ use tt_kernels::session::Spread;
 use tt_models::delta_bound::{
     sequential_head, wy_head, wy_operands, Bounded, WyOperands, WyState, WyUnits,
 };
-use tt_models::qwen35::{delta_blocks_wide, delta_rule_blocks, delta_wy_wide};
+use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide};
 use tt_tests::burn_device::{with_device, Config};
 
 const C: usize = 32;
@@ -505,8 +505,7 @@ fn a_head_s_slices_are_the_whole_head_bit_for_bit() {
             s.set_spread(Spread::Fixed(units));
             let (o, st) = s
                 .delta_blocks_with(
-                    [&ss, &rw, &ru, &qg, &pp, &kdt, &gamma],
-                    Some(&a),
+                    [&ss, &rw, &ru, &qg, &pp, &kdt, &gamma, &a],
                     None,
                     items,
                     [vh * tp, vd],
@@ -729,7 +728,7 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
             );
             assert!(w <= 1.0, "{}: {w} of the bound", f.name);
 
-            // What runs today, for the measurement: the products' form and the token op.
+            // Beside it, for the measurement: the token op.
             let heads_first = |o: Vec<f32>| {
                 let mut out = vec![0f32; vh * tp * vd];
                 for h in 0..vh {
@@ -741,14 +740,6 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                 out
             };
             let (s, [q, k, v], [g, beta]) = tensors(c, &x, &d);
-            let y = delta_blocks_wide(q.clone(), k.clone(), v.clone(), g.clone(), beta.clone());
-            let (o, st) = burn_tt::delta_blocks(&s, &y.w, &y.u, &y.qg, &y.p, &y.kdt, &y.gamma)
-                .expect("the blocks op takes the wide part's tensors");
-            let (_, [eo, es]) = against(c, &want, &(host(o), host(st)));
-            println!(
-                "MEASURE {}: products: outputs {eo:.2e}, state {es:.2e}",
-                f.name
-            );
             let (o, st) = burn_tt::delta_rule(&s, &q, &k, &v, &g.clone().exp(), &beta)
                 .expect("the token op takes Qwen4's heads");
             let (_, [eo, es]) = against(c, &want, &(heads_first(host(o)), host(st)));

@@ -13116,18 +13116,15 @@ impl<T: Transport> Session<T> {
     /// The chunkwise delta rule's in-order part over `items`' value heads and blocks, as one op
     /// ([`crate::delta_blocks::delta_blocks`]): each block's outputs into whole tiles of the returned
     /// `[out_rows, out_cols]` F32 tensor (padding undefined), each head's state into `s_out` where
-    /// given (`s` itself, in place), else into a new tensor, returned second. One head a job, a unit
-    /// a head while there are units.
-    ///
-    /// With `a`, the op solves each block's `W` and `U` first (the fused WY form, `operands`' `w`
-    /// and `u` the right-hand sides), and a head's value columns may be split over several jobs
+    /// given (`s` itself, in place), else into a new tensor, returned second. `operands` are
+    /// `[s, w, u, qg, p, kdt, gamma, a]`, `w` and `u` the right-hand sides the op solves `W` and `U`
+    /// from. A head's value columns may be split over several jobs
     /// ([`crate::delta_blocks::slices`]: as many as divide its tiles while every job has a unit),
     /// each job a slice's state, `U` and outputs, bit for bit the head's own columns there.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_blocks_with(
         &mut self,
-        operands: [&DramTensor; 7],
-        a: Option<&DramTensor>,
+        operands: [&DramTensor; 8],
         s_out: Option<&DramTensor>,
         items: &[crate::delta_blocks::Item],
         out_dims: [usize; 2],
@@ -13139,20 +13136,14 @@ impl<T: Transport> Session<T> {
         let [kd, vd] = dims;
         let work = items.len() * 3 * (kd / 32) * (vd / 32);
         let spread = self.spread_for(work).max(1);
-        let (items, dims) = match a {
-            Some(_) => {
-                let n = crate::delta_blocks::slices(items.len(), [kd, vd], spread);
-                (crate::delta_blocks::sliced(items, vd, n), [kd, vd / n])
-            }
-            None => (items.to_vec(), dims),
-        };
-        let items = &items[..];
+        let n = crate::delta_blocks::slices(items.len(), [kd, vd], spread);
+        let items = &crate::delta_blocks::sliced(items, vd, n)[..];
+        let dims = [kd, vd / n];
         let units = spread.min(items.len()).max(1);
         let (work, fresh) = self.dram_state().and_then(|s| {
             crate::delta_blocks::delta_blocks(
                 &mut s.alloc,
                 operands,
-                a,
                 s_out,
                 items,
                 out_dims,
@@ -13163,16 +13154,12 @@ impl<T: Transport> Session<T> {
         })?;
         let units = units.min(work.jobs.len()).max(1);
         // Four products a block and job, `W S`, `Qg S`, `P V'` and `Kd^T V'`: `2 32 kd vd` each
-        // but `P V'`'s `2 32 32 vd` (`vd` a job's); solving, the forward substitution's
+        // but `P V'`'s `2 32 32 vd` (`vd` a job's); the forward substitution's
         // `2 (32 31 / 2) (kd + vd)` beside them (on the SFPU).
         let blocks: usize = items.iter().map(|it| it.blocks.len()).sum();
         let b = crate::delta_blocks::BLOCK as u64;
         let (kd, jvd) = (kd as u64, dims[1] as u64);
-        let solved = if a.is_some() {
-            b * (b - 1) * (kd + jvd)
-        } else {
-            0
-        };
+        let solved = b * (b - 1) * (kd + jvd);
         let per = 2 * b * jvd * (3 * kd + b) + solved;
         self.note_flops(blocks as u64 * per);
         match self.execute_on(work, units, budget) {

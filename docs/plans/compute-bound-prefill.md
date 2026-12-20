@@ -460,9 +460,9 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     chunks put the delta rule at 21%. So the card decides. Fast leaf 4 is the candidate on run-g: step355 on card 0,
     the agreement gate at 32-row chunks, and an l4 prefill ABBA against main+hyper (chain block 3).
   - **Fused: `W` and `U` solved in F32 in the recurrence's op (built 2026-12-19; -12.8% on four layers on card 0;
-    whole-model agreement pending).**
-    What main runs for a Qwen4 chunk of 32 rows or more under the performance contract is the form above (the wide
-    part's fast products, `T` merged from leaves of 4, then `burn_tt::delta_blocks`); the token op runs only for
+    whole-model agreement passed 2026-12-20).**
+    Before it, a Qwen4 chunk of 32 rows or more under the performance contract ran the form above (the wide
+    part's fast products, `T` merged from leaves of 4, then `burn_tt::delta_blocks`, since deleted); the token op runs only for
     decode, shorter chunks and the reference contract. `burn_tt::delta_wy` takes `A` and the right-hand sides instead
     of `W` and `U` and solves `(I + A) [W | U] = [beta K exp(G) | beta V]` by forward substitution on the SFPU
     (`tt_kernels::sfpu::solve`, one `SFPMAD` a term, 3,690 instructions a tile): no `T`, no merge products, no row
@@ -505,14 +505,18 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
       against the 2.1 planned. The planner had the entries right (10.80M to 7.92M, planned and stored) and their time
       wrong. A fixed cost an entry and an op explains about 40% of it; the rest is open, with no profile of these runs
       ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-chunkwise-delta-rule-as-one-fused-op-its-solve-on-the-sfpu-four-layers-2026-12-19-card-0)).
-    - **Pending, two cards:** the whole model's agreement in 32-row chunks
-      (`silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers`: top-1 at least 94.09%, PCC at
-      least 0.98734), then one 8k prefill under `1797715424`'s conditions. The gate at 8 and 16 rows never runs this rule.
-      Each of its prompts is one 32-row block, so state carried between a chunk's blocks rests on `step401` and the bounds.
-      `step401` over four blocks on ttsim, alike keys (outputs / state error over the largest value): fused 2.29e-3 /
-      6.18e-3, products 3.09e-3 / 6.77e-3, token op 1.81e-3 / 4.26e-3.
-    - Gates: `step400_unit_lower_solve`, `step401_delta_wy`. `TT_DELTA_WY=0` keeps the products' form for the card A/B only:
-      delete the knob, and the losing form's route, when the card has decided.
+    - **The whole model, two cards (2026-12-20, `ab9ebef3`):** agreement in 32-row chunks passes
+      (`silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers`, `1797734515`): top-1 95.31% (floor
+      94.09%), top-5 100%, PCC 0.992758 (floor 0.98734); the token rule had 95.31% / 0.991420, the products 93.75% / 0.992586.
+      An 8,192-token prefill in 128-row chunks takes 41.88 s against 47.76, decode 84.09 ms against 85.49 (`1797736069`
+      against `1797715424`). That difference includes main's other changes, of which #107's zero-stride expand can matter; the rule's
+      own share is the A/B above ([log](../learnings/performance-log.md#the-whole-model-on-two-cards-2026-12-20)).
+    - **Not covered by the agreement:** each of its prompts is one 32-row block, so state carried between a chunk's blocks rests
+      on `step401` and the bounds. `step401` over four blocks on ttsim, alike keys (outputs / state error over the largest
+      value): fused 2.29e-3 / 6.18e-3, products 3.09e-3 / 6.77e-3, token op 1.81e-3 / 4.26e-3.
+    - Gates: `step400_unit_lower_solve`, `step401_delta_wy`. The products' route on the card (`burn_tt::delta_blocks`, its gate
+      `step355`) and the A/B's knob `TT_DELTA_WY` are deleted (failed-approaches). `T`'s products stay only in the rule
+      composed of Burn ops, which Flex runs, and a state shape the op refuses.
   - The composed form failed PCC at blocks of 16 and gained nothing at 4 (failed-approaches, "Prefill"). The oracle is
     `qwen35::delta_rule_chunkwise` with `delta_bound`; `step341` is the start of its gate. tt-metal's op takes 1.28 ms
     for 2,048 tokens and 32 heads on one device, so ~38 ms for Qwen4's 30 layers a 2,048-token chunk.

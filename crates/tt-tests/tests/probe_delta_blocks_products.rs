@@ -1,5 +1,5 @@
 //! Which product of the blocked delta rule's wide part loses accuracy on the card
-//! (`docs/plans/compute-bound-prefill.md` Q3): one head of `qwen35::delta_blocks_wide_with` and
+//! (`docs/plans/compute-bound-prefill.md` Q3): one head of `qwen35::delta_blocks_wide` and
 //! `delta_blocks_composed`, evaluated on the host in f64, each class of product either exact
 //! (f64, its result rounded to F32 as an accurate product's is) or as the Matrix Unit computes it
 //! (`tt_tests::matrix_unit::dot`: TF32 operands, the measured group adder, HiFi4). Every stored
