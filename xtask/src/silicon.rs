@@ -626,6 +626,9 @@ pub const SMOKE: &[&str] = &[
     "step381_skipped_pages::",
     // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
     "step382_page_compute::",
+    // A grouped product reads a weight laid by column in large pieces (operand-reuse.md §4.3): the
+    // interleaved weight's bits, and the exact product.
+    "step383_grouped_by_column::",
     "step384_grouped_experts_reuse::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
