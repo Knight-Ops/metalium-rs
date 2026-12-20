@@ -76,15 +76,21 @@ pub fn with_dummy_device(config: Config, f: impl FnOnce(TtDevice)) {
 /// `TT_PLAN_COST` names): an op of a class the fit saw costs its class's linear cost in its
 /// features ([`ClassCost`]: entries, GDDR and L1 bytes and mover entries on the busiest unit,
 /// FLOPs); one of a class it did not see costs the pooled fit's (class `*`). Without a fit (or
-/// without a pooled class), the prior: `entry * entries_busiest + barrier * [a barrier follows] +
-/// max(bytes_busiest_unit / unit_bw, read / card_read_bw + write / card_write_bw) + flops /
-/// peak`, from `docs/learnings/performance-scoreboard.md`.
+/// without a pooled class), the prior: `op + entry * entries_busiest + barrier * [a barrier
+/// follows] + max(read * moves_busiest + bytes_busiest_unit / unit_bw, read / card_read_bw +
+/// write / card_write_bw) + flops / peak`, from `docs/learnings/performance-scoreboard.md` and
+/// `docs/plans/operand-reuse.md` §4.5 (the unit's reads one by one, and the cost of an op).
 ///
 /// A class is an op's first list's name ([`op_class`]): one kind of kernel, whose cost an entry,
 /// a byte or a FLOP sets as it does across traces (a 16-row chunk's entry moves more rows than a
 /// decode step's, so no one cost an entry fits both).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostModel {
+    /// us an op, whatever it moves.
+    pub op_us: f64,
+    /// us a read or write inside an entry on the op's busiest unit ([`OpRow::moves_busiest`]):
+    /// a tile or a face row costs about the same.
+    pub move_us: f64,
     /// us an entry on the op's busiest unit (~0.33, `decode_unit_read_rate`).
     pub entry_us: f64,
     /// us a barrier after the op.
@@ -163,6 +169,11 @@ pub fn op_class(what: &str) -> &str {
 impl CostModel {
     pub fn prior() -> CostModel {
         CostModel {
+            // Fitted to half the ops of Inkling's 128-row chunk (profile `1797668322`).
+            op_us: 23.5,
+            // `step382`: a page's reads alone, (2.292 - 0.544 compute - 0.137 ids) ms over 7,956 tiles,
+            // less their bytes at `unit_gbps`.
+            move_us: 0.19,
             entry_us: 0.33,
             barrier_us: 1.5,
             unit_gbps: 81.4,
@@ -229,6 +240,8 @@ impl CostModel {
                 return Err(format!("{source}: `{line}` is not `name value`"));
             };
             match k {
+                "op_us" => m.op_us = v,
+                "move_us" => m.move_us = v,
                 "entry_us" => m.entry_us = v,
                 "barrier_us" => m.barrier_us = v,
                 "unit_gbps" => m.unit_gbps = v,
@@ -246,9 +259,11 @@ impl CostModel {
     pub fn describe(&self) -> String {
         if self.classes.is_empty() {
             format!(
-                "{}: entry_us {}, barrier_us {}, unit_gbps {}, card_read_gbps {}, \
-                 card_write_gbps {}, peak_tflops {}",
+                "{}: op_us {}, move_us {}, entry_us {}, barrier_us {}, unit_gbps {}, \
+                 card_read_gbps {}, card_write_gbps {}, peak_tflops {}",
                 self.source,
+                self.op_us,
+                self.move_us,
                 self.entry_us,
                 self.barrier_us,
                 self.unit_gbps,
@@ -270,11 +285,13 @@ impl CostModel {
         {
             return c.op_us(op);
         }
-        let bytes = (op.unit_bytes_busiest as f64 / (self.unit_gbps * 1e3)).max(
-            op.gddr_read as f64 / (self.card_read_gbps * 1e3)
-                + op.gddr_write as f64 / (self.card_write_gbps * 1e3),
-        );
-        self.entry_us * op.entries_busiest as f64
+        let unit = self.move_us * op.moves_busiest as f64
+            + op.unit_bytes_busiest as f64 / (self.unit_gbps * 1e3);
+        let card = op.gddr_read as f64 / (self.card_read_gbps * 1e3)
+            + op.gddr_write as f64 / (self.card_write_gbps * 1e3);
+        let bytes = unit.max(card);
+        self.op_us
+            + self.entry_us * op.entries_busiest as f64
             + if op.barrier { self.barrier_us } else { 0.0 }
             + bytes
             + op.flops as f64 / (self.peak_tflops * 1e6)
@@ -709,6 +726,28 @@ pub fn write_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prior prices an op by the longer of its busiest unit's reads, one by one, and the
+    /// card's traffic: many small reads on one unit cost their count, a spread op its bytes.
+    #[test]
+    fn the_prior_takes_the_longer_of_a_units_reads_and_the_cards_traffic() {
+        let m = CostModel::prior();
+        let spread = OpRow {
+            gddr_read: 487_000_000,
+            moves_busiest: 100,
+            ..Default::default()
+        };
+        let one_unit = OpRow {
+            moves_busiest: 10_000,
+            ..spread.clone()
+        };
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} against {b}");
+        close(m.op_us(&OpRow::default()), m.op_us);
+        close(m.op_us(&spread), m.op_us + 1000.0);
+        close(m.op_us(&one_unit), m.op_us + 10_000.0 * m.move_us);
+        let set = CostModel::parse("op_us 1\nmove_us 0.5", "a file").unwrap();
+        close(set.op_us(&one_unit), 1.0 + 5000.0);
+    }
 
     /// Rows charged to their sections and call sites: sums by section (costliest estimate first),
     /// the crossings counted, no section named `(no section)`.
