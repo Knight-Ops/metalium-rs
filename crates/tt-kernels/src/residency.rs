@@ -1086,9 +1086,6 @@ impl Plan {
         if period.is_some() && candidates.iter().any(|(p, pinned)| !pinned && room(p)) {
             candidates.push((make(None, LeaveOut::LeastSpared), false));
         }
-        if put_back {
-            candidates = Self::filled(g, candidates);
-        }
         let spared = |p: &Plan| p.gddr_avoided(g).iter().sum::<u64>();
         let mut best = 0;
         for (i, (p, _)) in candidates.iter().enumerate() {
@@ -1096,44 +1093,26 @@ impl Plan {
                 best = i;
             }
         }
-        let (plan, is_pinned) = candidates.swap_remove(best);
+        let (mut plan, mut is_pinned) = candidates.swap_remove(best);
+        // Only now, beside the plan the fit alone chose: a candidate chosen for what it spares once
+        // filled can hold more bytes in fewer tensors, and each tensor it gives up can cost a barrier
+        // (Qwen4's decode step: 2% fewer bytes read, 10 more barriers, 3% slower by the plan's model).
+        if put_back {
+            plan.put_back(g);
+            // Repeats that hold different tensors at one op cannot see the same addresses. Their
+            // plan is as good without the claim, and refused with it. Tensors that had to go back
+            // with their whole class may then fit alone.
+            if is_pinned && matches!(plan.check(g), Err(Hazard::NotPeriodic { .. })) {
+                plan.pinned = false;
+                is_pinned = false;
+                plan.put_back(g);
+            }
+        }
         if is_pinned {
             plan
         } else {
             Plan { period, ..plan }.unpinned()
         }
-    }
-
-    /// Each candidate with what fits beside it put back ([`Plan::put_back`]), in order; then, where
-    /// one left something out for room, the same from an empty region, pinned and not.
-    fn filled(g: &Graph, candidates: Vec<(Plan, bool)>) -> Vec<(Plan, bool)> {
-        let mut empty: Vec<(Plan, bool)> = Vec::new();
-        for (p, pinned) in &candidates {
-            if p.place.contains(&Place::Gddr(Reason::Room))
-                && !empty.iter().any(|(_, other)| other == pinned)
-            {
-                let mut e = p.clone();
-                for place in &mut e.place {
-                    if matches!(place, Place::Resident { .. }) {
-                        *place = Place::Gddr(Reason::Room);
-                    }
-                }
-                e.held.clear();
-                e.region = 0;
-                empty.push((e, *pinned));
-            }
-        }
-        let mut all: Vec<(Plan, bool)> = candidates.into_iter().chain(empty).collect();
-        for (p, pinned) in &mut all {
-            p.put_back(g);
-            // Repeats that hold different tensors at one op cannot see the same addresses. Their
-            // plan is as good without the claim, and refused with it.
-            if *pinned && matches!(p.check(g), Err(Hazard::NotPeriodic { .. })) {
-                p.pinned = false;
-                *pinned = false;
-            }
-        }
-        all
     }
 
     /// Put back what the fit left out for room ([`Reason::Room`]) wherever it fits beside what is
@@ -3604,9 +3583,9 @@ mod tests {
         assert_eq!(separated, 180);
     }
 
-    /// The put-back over random graphs: it never spares less than the fit alone, its plans pass
-    /// [`Plan::check`] wherever the fit's do, they stay in the budget, what the kept plan adds to its
-    /// own fit fans out to no one, and nothing is left out that still fits.
+    /// The put-back over random graphs: every tensor the fit alone holds keeps its place, its plans
+    /// pass [`Plan::check`] wherever the fit's do, they stay in the budget, what it adds fans out to
+    /// no one, and nothing is left out that still fits.
     #[test]
     fn the_put_back_only_adds_and_keeps_the_rules() {
         let (mut more, mut checked) = (0, 0);
@@ -3625,6 +3604,10 @@ mod tests {
                     let fit = Plan::make_rows_timed(&g, budget, rows, capable, false);
                     let full = Plan::make_rows_timed(&g, budget, rows, capable, true);
                     assert!(spared(&full) >= spared(&fit), "{what}");
+                    for (t, (a, b)) in fit.place.iter().zip(&full.place).enumerate() {
+                        let held = matches!(a, Place::Resident { .. });
+                        assert!(!held || a == b, "{what}: tensor {t} left its place");
+                    }
                     more += usize::from(spared(&full) > spared(&fit));
                     assert!(full.region <= budget, "{what}");
                     let mut filled = fit.clone();

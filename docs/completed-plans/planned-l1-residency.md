@@ -748,17 +748,23 @@ safe image 33,152 of 43,008 bytes.
 The fit leaves classes out, costliest first, until the rest fit the region, and used to stop there. On a 512-row chunk of
 Inkling 2 Mini's first six layers that kept 19 of the region's 96 KiB in use on average. `Plan::put_back` now walks what was
 left out for `Room`, the most GDDR bytes spared a byte held an op first, and places each class wherever it fits beside what
-is resident. Nothing resident moves. `Plan::filled` does so for every candidate plan, and once more from an empty region;
-the candidate that spares the most wins, so a plan never spares less than before.
+is resident. It adds to the plan the fit alone chooses: nothing that plan holds leaves or moves.
 
+- **Filling every candidate and then choosing was wrong.** The candidate that spared the most once filled held more bytes in fewer tensors, and the
+  small ones it gave up had spared barriers. Qwen4's decode step (four layers, two cards) read 1.5-1.9% fewer bytes but kept 10-15 more barriers, and the
+  plan's estimate rose 2.6-3.3%. Bytes spared are not time: compare a plan's barriers too.
 - **Never a tensor read on two units.** A write that fans out to its readers cost more than the traffic it spared in a
   prefill chunk (slice 7's kill, [failed-approaches.md](../learnings/failed-approaches.md)).
 - **Pinning:** under a period a class goes back whole, at one address. A pinned candidate whose repeats hold different tensors at one
   op fails the periodicity check; it now drops the pinning claim instead of being refused.
-- **Dry run** (dummy engine, two cards, 512-row chunk, cache 9,216): GDDR writes 9.09 -> 8.25 GB, reads 33.69 -> 32.63 GB, estimate -2.1%,
-  the program cache's fullest unit unchanged, no new capture refusal. Decode steps at 64 and 9,216: under 0.1% of GDDR bytes read.
-  In the recorded chunk's plan alone, 5.69 GB of 29.6 GB stays in L1 against 3.78.
-- **Planner time:** 0.34 -> 0.97 s for the 2,355-op chunk.
+- **Dry run** (dummy engine, two cards; estimates, not card times):
+
+  | Plan | Base | With the put-back |
+  |---|--:|--:|
+  | Inkling, six layers, 512-row chunk, cache 9,216 | 164.3 ms | 160.1 ms |
+  | Qwen4, four layers, 256-row chunk, cache 8,448 | 80.08 ms | 77.98 ms |
+  | Qwen4, four layers, decode step at 8,448 | 13.28 ms | 13.27 ms |
+  | Qwen4, four layers, decode step at 64 | 9.86 ms | 9.85 ms |
 - **Not measured on a card yet.** What is left out after this is bound by the region's size: one limit for the whole trace, set by
   its neediest op ([roadmap](../plans/roadmap.md)).
 
