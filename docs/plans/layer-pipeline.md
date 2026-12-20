@@ -1,6 +1,6 @@
 # A layer pipeline over the two cards
 
-Status: **built for Qwen4, off by default; the whole model's 8k prefill 27.56 -> 16.21 s (-41%), decode level in one pair** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
+Status: **built for Qwen4, off by default; the whole model's 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
 by id (`Topology::TensorParallel`), stays the default and is unchanged.
 
 Each card holds half the layers, whole. A prompt's chunks overlap: while card 1 runs a chunk's later layers, card 0 runs the next chunk's earlier ones. A decode
@@ -39,13 +39,15 @@ step is the two stages in turn.
 ## Measured: the whole model
 
 8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, one lock, one build (`bdb269d8`: main `5bade089` with this branch, #116, #134 and #136), two prefills and 93
-decode steps an arm (`1797754379`, `1797755719`).
+decode steps an arm. Two pairs, the second in the other order: today `1797754379`, `1797764599`; pipeline `1797755719`, `1797763694`.
 
 | | Today, two cards | Pipeline | |
 |---|--:|--:|--:|
-| 8k prefill | 27.56 s | **16.21 s** | -41.2% |
-| Decode step | 84.13 ms | 84.31 ms | +0.2% |
-| Load, build | 114 s, 1,094 s | 111 s, 626 s | |
+| 8k prefill | 27.56, 27.69 s | **16.21, 16.25 s** | -41.2%, -41.3% |
+| Decode step | 84.13, 84.16 ms | 84.31, 84.35 ms | +0.22%, +0.22% |
+| Load, build (first pair) | 114 s, 1,094 s | 111 s, 626 s | |
+
+The first pair ran under one lock. The second's two arms ran under two, about 10 minutes apart, both cards reset before each: a fault in the card script stopped it between them.
 
 - **The two cards are even:** a full slot is card 0's 484 ms beside card 1's 473. Over the prefill the stages' difference costs 0.34 s, the hops 43 ms, the host between slots 12 ms.
 - **Room:** 1.37 and 1.41 GB of GDDR free on the fullest channels, chunk traces of 1.60 and 1.55 GB, 63,837 and 58,788 program restores a chunk, one capture refused and repeated a card.
@@ -54,6 +56,12 @@ decode steps an arm (`1797754379`, `1797755719`).
 - The greedy tokens are today's up to the 25th and then differ: the two sum the experts' halves in another order.
 - **Hidden behind the card today, not at 3 s:** after a replay's `CALL` the host still records every program the stream copies back, ~165 ms a chunk a card (an estimate from four layers' 27.8 ms,
   `1797753313`). The card runs meanwhile, so it costs nothing at 484 ms a slot; it would at M2's.
+
+**512-row chunks, measured once, not a default** (cache 8,704, the shortest they can have for this prompt; `1797766069`): 8k prefill 14.09 s, -13% against 256 rows; a full slot is 818 ms beside
+795; decode 84.54 ms; the same 32 tokens as at 256 rows. 0.98 and 1.05 GB of GDDR stay free on the fullest channels, the chunk traces take 3.34 and 3.24 GB, with 156,299 and 150,858 program restores a chunk.
+
+Part of that comes back off through the cache's length. On four layers, 256-row chunks over 8,704 positions instead of 8,448 take 2,778 ms against 2,499 (+11%): card 1, which has the attention layer,
+goes from 74 to 82 ms a chunk and from 5,806 to 10,627 program restores, card 0 stays at 50. 512 rows over 8,704 take 2,336 ms (`1797767377`, `1797767522`, `1797767667`, one run each). The cause is open.
 
 **Agreement** (`1797763148`; 128 teacher-forced positions, 32-row chunks, cache 64, against HuggingFace's tokens and burn-flex's emulated model):
 
@@ -109,7 +117,7 @@ decode steps an arm (`1797754379`, `1797755719`).
 - [x] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
 - [ ] The whole model against the kill lines
   - [x] The 8k prefill gains 20% or more: 41.2%
-  - [ ] A decode step at most 1% slower: +0.2%, within the 2.2% two runs of one build have differed by, so a pair in the other order decides
+  - [x] A decode step at most 1% slower: +0.22% in both pairs, one in each order
   - [x] Agreement within the tensor-parallel gate's floors: top-1 94.53% (floor 94.09%), mean PCC 0.992206 (floor 0.987340)
   - [ ] All forty layers with chunks overlapped against the same chunks one at a time, bit for bit
   - [ ] The likelihood of a real text's next token, 2,048 positions, at most 0.01 nats above today's path's

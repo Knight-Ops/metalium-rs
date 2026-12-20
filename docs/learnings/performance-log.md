@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
 | [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
 | [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
 | [Inkling 2 Mini: a 512-row chunk's layers timed on the card](#inkling-2-mini-a-512-row-chunks-layers-timed-on-the-card-2026-12-20-cards-0-and-1) | 2026-12-20 | a sliding layer 29.7 ms, a full layer 63.3 ms; the position bias ~5.9 ms of the sliding one; the profile covered one layer of six |
@@ -572,6 +573,19 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a layer pipeline over the two cards (2026-12-20, cards 0 and 1)
+
+Layers 0-19 whole on card 0 and 20-39 on card 1, a prompt's chunks overlapped, against every layer on both cards with the experts dealt by id. Performance contract, 8,192 tokens in 256-row chunks,
+cache 8,448, Auto blocks, host-timed, one build (`bdb269d8`), two prefills and 93 decode steps a run.
+
+| Pair | Order | Prefill | Decode step | Runs |
+|---|---|--:|--:|---|
+| 1 | today, pipeline | 27.56 -> 16.21 s | 84.13 -> 84.31 ms | `1797754379`, `1797755719` |
+| 2 | pipeline, today | 27.69 -> 16.25 s | 84.16 -> 84.35 ms | `1797764599`, `1797763694` |
+
+512-row chunks over 8,704 positions, once: 14.09 s and 84.54 ms (`1797766069`). Predicted 13.0 s (12.3 to 14.2). Agreement with the reference model: top-1 94.53%, top-5 100%, mean PCC 0.992206
+(`1797763148`; floors 94.09% and 0.987340). Design, slots, limits and the four-layer runs: [layer-pipeline.md](../plans/layer-pipeline.md).
 
 ## What one read costs the mover, and what 120 units can read: a cheaper face-row read killed (2026-12-20, card 0)
 
