@@ -27,6 +27,46 @@ pub struct LinkState {
     pub peer_mac: Option<Mac>,
 }
 
+/// One Ethernet tile's TT-link receive state on [`eth::DATA_QUEUE`] (RX queue
+/// 2's `LOCAL_RX_SEQ_NUM`, `REMOTE_RX_SEQ_NUM` and `PACKET_DROP_CNT`,
+/// `EthernetTxRx.md`), read from outside ([`Device::eth_data_queue_seq`]).
+///
+/// TT-link numbers each packet; a receiver drops one whose number it does not
+/// expect as a duplicate, and acknowledges with the number it does expect. So
+/// after one end of a link is reset and the other is not, the reset end starts
+/// at 0 while its partner still expects where they left off, and everything it
+/// sends is dropped and acknowledged as if delivered (silicon-operating-notes,
+/// "Reset both cards in one call"). After both cards are reset in one call,
+/// every end reads 0.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct TtLinkSeq {
+    /// The next sequence number this end expects from its partner.
+    pub expects: u32,
+    /// The acknowledgement in the last packet this end received: what the
+    /// partner expects from this end.
+    pub acked: u32,
+    /// Packets this end received and discarded (wrapping).
+    pub dropped: u32,
+}
+
+impl TtLinkSeq {
+    /// Whether this end is as a reset leaves it: nothing expected, nothing
+    /// acknowledged, nothing dropped.
+    pub fn is_fresh(&self) -> bool {
+        *self == TtLinkSeq::default()
+    }
+}
+
+impl std::fmt::Display for TtLinkSeq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "expects {}, acked {}, dropped {}",
+            self.expects, self.acked, self.dropped
+        )
+    }
+}
+
 impl LinkState {
     /// Up, with a known partner.
     pub fn is_up(&self) -> bool {
@@ -138,6 +178,27 @@ impl<T: Transport> Device<T> {
             train_status: w(eth::boot::TRAIN_STATUS),
             own_mac: mac(eth::boot::OWN_INFO),
             peer_mac: exchanged.then(|| mac(eth::boot::PEER_INFO)),
+        })
+    }
+
+    /// The tile's TT-link receive state on [`eth::DATA_QUEUE`] ([`TtLinkSeq`]):
+    /// three reads of RX queue registers, no write. Refused on the simulator,
+    /// which does not model them (reading `PACKET_DROP_CNT` there is fatal,
+    /// divergence row 62).
+    pub fn eth_data_queue_seq(&mut self, window: &Window, tile: EthTile) -> Result<TtLinkSeq> {
+        let base = eth::rxq_base(eth::DATA_QUEUE);
+        if self.transport().is_simulated() {
+            return Err(TransportError::Hazard {
+                address: base + eth::rxq::PACKET_DROP_CNT,
+                reason: "ttsim does not model the RX queue's sequence and drop registers \
+                         (divergence row 62)",
+            });
+        }
+        let c = tile.coord();
+        Ok(TtLinkSeq {
+            expects: self.read32(window, c, base + eth::rxq::LOCAL_RX_SEQ_NUM)?,
+            acked: self.read32(window, c, base + eth::rxq::REMOTE_RX_SEQ_NUM)?,
+            dropped: self.read32(window, c, base + eth::rxq::PACKET_DROP_CNT)?,
         })
     }
 

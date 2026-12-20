@@ -425,7 +425,11 @@ mod tests {
             TtError::Device(_)
         ));
         assert!(matches!(
-            TtError::from(DmError::TimedOut { seq: 1, done: 0 }),
+            TtError::from(DmError::TimedOut {
+                seq: 1,
+                done: 0,
+                stuck: String::new(),
+            }),
             TtError::Timeout { .. }
         ));
     }
