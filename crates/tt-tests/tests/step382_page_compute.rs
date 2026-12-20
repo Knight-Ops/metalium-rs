@@ -343,19 +343,12 @@ fn a_page_computes_for() {
 /// How the units read their pages ([`pages_read_at_once`]), and ms a page predicted at 1, 64 and 120
 /// units (`docs/plans/operand-reuse.md` R1b).
 const READS: [(&str, GroupedReads, [f64; 3]); 3] = [
-    (
-        "today",
-        GroupedReads {
-            rotated: false,
-            overlapped: false,
-        },
-        [2.29, 2.65, 4.09],
-    ),
+    ("today", TODAY, [2.29, 2.65, 4.09]),
     (
         "rotated",
         GroupedReads {
             rotated: true,
-            overlapped: false,
+            ..TODAY
         },
         [2.29, 2.29, 3.29],
     ),
@@ -364,10 +357,16 @@ const READS: [(&str, GroupedReads, [f64; 3]); 3] = [
         GroupedReads {
             rotated: true,
             overlapped: true,
+            ..TODAY
         },
         [1.78, 1.78, 2.77],
     ),
 ];
+const TODAY: GroupedReads = GroupedReads {
+    rotated: false,
+    overlapped: false,
+    ids_once: false,
+};
 /// Units reading at once, and the experts of the weight beside its zero block; off the card
 /// (`--ignored`, by hand) few of each.
 const UNITS: [usize; 3] = if cfg!(feature = "silicon") {

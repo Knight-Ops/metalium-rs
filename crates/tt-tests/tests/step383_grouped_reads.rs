@@ -1,13 +1,13 @@
 //! The ways a grouped product's units may read their pages (`docs/plans/operand-reuse.md` R1b;
 //! `tensor::GroupedReads`, `Session::matmul_grouped_reading`) are one product: a page's jobs
-//! started at a job of its own, and a job's `B` read into a second set of slots while the job before
-//! it computes.
+//! started at a job of its own, a job's `B` read into a second set of slots while the job before it
+//! computes, and a page's id read once.
 //!
 //! The claims, over both forms (`gate`/`up`'s columns, with a narrower last block, and `down`'s
 //! rows), several jobs a page and several pages a unit:
 //! - **today's bits**, fresh and replayed, every page read or the unused ones skipped, with 1e30
 //!   left beforehand in the slots the way itself uses (`grouped::poison_reading`);
-//! - **the same reads** (the host's count): no way reads a tile more;
+//! - **the same operands' bytes** (the host's count), and of the ids a tile a job, or one a page;
 //! - **each is the schedule it names**: every job of an overlapped product runs overlapped, and none
 //!   of another's.
 //!
@@ -29,10 +29,13 @@ fn ways() -> Vec<GroupedReads> {
     let mut v = Vec::new();
     for rotated in [false, true] {
         for overlapped in [false, true] {
-            v.push(GroupedReads {
-                rotated,
-                overlapped,
-            });
+            for ids_once in [false, true] {
+                v.push(GroupedReads {
+                    rotated,
+                    overlapped,
+                    ids_once,
+                });
+            }
         }
     }
     v
@@ -76,11 +79,25 @@ fn check(mode: Routed, block: usize, other: usize) {
                     true => assert!(overlapped > 2 * pages as u64, "{what}: overlapped"),
                     false => assert_eq!(overlapped, 0, "{what}: nothing overlapped"),
                 }
-                assert_eq!(
-                    bytes_reading(s, shape, &at, &b, &pid, skip, reads),
-                    bytes_reading(s, shape, &at, &b, &pid, skip, today),
-                    "{what}: the same reads"
-                );
+                // Each unit's `[A, B, requests for them, ids' tiles]`.
+                let mut count = |reads| -> Vec<[u64; 4]> {
+                    bytes_reading(s, shape, &at, &b, &pid, skip, reads)
+                        .iter()
+                        .map(|u| {
+                            let ids = (u.read - u.a - u.b) / 4096;
+                            [u.a, u.b, u.reads - ids, ids]
+                        })
+                        .collect()
+                };
+                let (now, was) = (count(reads), count(today));
+                for (now, was) in now.iter().zip(&was) {
+                    assert_eq!(now[..3], was[..3], "{what}: the same reads");
+                    match reads.ids_once {
+                        true => assert_eq!(now[3], pages as u64 / 2, "{what}: an id a page"),
+                        false => assert_eq!(now[3], was[3], "{what}: an id a job"),
+                    }
+                    assert!(was[3] > pages as u64, "{what}: several jobs a page");
+                }
             }
             let got = product_reading(s, shape, &at, &b, &moved, None, reads).unwrap();
             assert_ne!(got, want, "{mode:?} {reads:?}: the ids choose the blocks");

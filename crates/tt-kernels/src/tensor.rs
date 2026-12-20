@@ -4692,7 +4692,15 @@ pub(crate) fn matmul_grouped(
         .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
         .and_then(|tile| {
             let skip = skip.filter(|_| p + 1 < pages);
-            let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
+            let page = route_gathers(
+                page,
+                pid,
+                [p, block, bound],
+                mode,
+                idx_slot,
+                skip,
+                reads.ids_once,
+            )?;
             per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
             Ok(tile)
         });
@@ -4815,6 +4823,9 @@ pub struct GroupedReads {
     /// ([`matmul::Staging::SlotsBesideA`]): a job's `B` is read while the job before computes.
     /// One set, said once on standard error, where two do not fit a unit's L1.
     pub overlapped: bool,
+    /// A page's id read once, by its first job, not by each: its slot is outside the arena and the
+    /// page stays on its unit.
+    pub ids_once: bool,
 }
 
 /// Whether two sets of `B` and result slots for `[mt, kt, nt]` blocks fit the arena beside one `A`
@@ -5035,7 +5046,7 @@ fn routed_row_jobs(
     )?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let (jobs, tile) = op.jobs_described(units, Overlap::Off, first)?;
-    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None)?;
+    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None, false)?;
     Ok((jobs, tile))
 }
 
@@ -5121,8 +5132,8 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
 
 /// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
 /// `k` blocks stand for the chosen ones), each job reading the index's tile into `idx_slot` before
-/// its first: see [`matmul_routed`]. With `skip`, an index at or past it reads nothing
-/// ([`matmul_grouped`]).
+/// its first, or with `ids_once` the first job alone (they run on one unit, in order): see
+/// [`matmul_routed`]. With `skip`, an index at or past it reads nothing ([`matmul_grouped`]).
 fn route_gathers(
     mut jobs: Vec<Job>,
     ids: &DramTensor,
@@ -5130,6 +5141,7 @@ fn route_gathers(
     mode: Routed,
     idx_slot: u64,
     skip: Option<usize>,
+    ids_once: bool,
 ) -> Result<Vec<Job>> {
     let ct = ids.grid()[1];
     let refs = ids.tensor_ref().encode();
@@ -5153,8 +5165,9 @@ fn route_gathers(
     let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let block = block as u32;
     let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
+    let mut first = true;
     for job in &mut jobs {
-        let mut first = true;
+        first |= !ids_once;
         for step in job.iter_mut() {
             let entries = match step {
                 Step::List { entries, .. } => entries,

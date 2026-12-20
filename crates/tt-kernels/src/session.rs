@@ -16831,6 +16831,7 @@ mod tests {
                 let reads = GroupedReads {
                     rotated,
                     overlapped: true,
+                    ids_once: rotated,
                 };
                 let steps = grouped_jobs(mode, shape, bfp8, reads);
                 let jobs = steps.iter().filter(|s| is_gather(s)).count();
