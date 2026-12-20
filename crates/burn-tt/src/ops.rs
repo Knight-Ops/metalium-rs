@@ -5697,8 +5697,9 @@ pub fn attention_sinks_folded<B: burn_backend::Backend>(
     (e / denom.expand([b, h, m, l])).matmul(v)
 }
 
-/// The most key blocks [`attention_partials`]' one op combines an item: more are composed
-/// ([`ATTENTION_COMPOSED`]), and said so ([`fallback_named`]).
+/// The most blocks [`attention_partials`]' one op reads where the card chooses them (`blocks`: an
+/// index's registers, `0..32`): more are composed ([`ATTENTION_COMPOSED`]), and said so
+/// ([`fallback_named`]). Every block in order (no `blocks`) has no such limit.
 pub const ATTENTION_MAX_BLOCKS: usize = 32;
 
 /// The report's, a capture's and the profile's name for the jobs of [`attention_partials`]'
@@ -5774,13 +5775,6 @@ pub fn attention_partials<B: burn_backend::Backend>(
     }
     let nb = blocks.map_or(l / lb, |x| x.dims()[1]);
     if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0) {
-        return None;
-    }
-    if blocks.is_some() && nb > ATTENTION_MAX_BLOCKS {
-        fallback_named(format!(
-            "{nb} chosen key blocks of {lb} (more than {ATTENTION_MAX_BLOCKS}), queries {:?}",
-            q.dims()
-        ));
         return None;
     }
     let shapes = |cols: usize| burn_backend::Shape::new([b * kv * (m / t), nb, t, cols]);
@@ -6910,9 +6904,11 @@ pub mod module {
         {
             return None;
         }
-        if nb > ATTENTION_MAX_BLOCKS {
+        // Blocks the card chooses are named by an index's registers, `0..32`
+        // (`tt_kernels::attention::BlockItem::block`); every block in order has no limit.
+        if blocks.is_some() && nb > ATTENTION_MAX_BLOCKS {
             fallback_named(format!(
-                "{nb} key blocks of {lb} (more than {ATTENTION_MAX_BLOCKS}), queries {qs:?}, keys {ks:?}"
+                "{nb} chosen key blocks of {lb} (an index holds {ATTENTION_MAX_BLOCKS}), queries {qs:?}, keys {ks:?}"
             ));
             return None;
         }
