@@ -191,6 +191,11 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     let yb = ops_b(s, &xb);
     let b = s.end_trace().unwrap();
     let fa = s.trace_footprint(a).unwrap()[0].clone().unwrap();
+    let (calls, stores) = s.probe_trace_calls(a).unwrap()[0].clone().unwrap();
+    eprintln!(
+        "a: {} CALLs, its program store in {stores} pieces",
+        calls.len()
+    );
     let fb = s.trace_footprint(b).unwrap()[0].clone().unwrap();
     eprintln!(
         "a: {} programs, {} bytes, {} copies of {} bytes in its stream; b: {} programs, {} copies",
@@ -265,11 +270,32 @@ fn in_a_row<T: tt_device::Transport>(
     Ok(s.kept_replays() - kept)
 }
 
-/// Both traces captured in the cut cache, and for each of three inputs the segmented one's eager
-/// outputs.
+/// [`ops_a`] twice over, the second's outputs: the same programs in a stream of more entries than
+/// one chunk of it (`tt_isa::dm::TRACE_CHUNK_ENTRIES`) holds.
+fn ops_a_twice<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) -> Vec<DramTensor> {
+    let _ = ops_a(s, x);
+    ops_a(s, x)
+}
+
+/// [`captured_of`] [`ops_a`].
 #[allow(clippy::type_complexity)]
 fn captured<T: tt_device::Transport>(
     s: &mut Session<T>,
+) -> (
+    [tt_kernels::trace::TraceId; 2],
+    [DramTensor; 2],
+    Vec<DramTensor>,
+    Vec<(Vec<f32>, Vec<Vec<u32>>)>,
+) {
+    captured_of(s, ops_a)
+}
+
+/// Both traces captured in the cut cache, the segmented one of `ops`, and for each of three inputs
+/// its eager outputs.
+#[allow(clippy::type_complexity)]
+fn captured_of<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    ops: fn(&mut Session<T>, &DramTensor) -> Vec<DramTensor>,
 ) -> (
     [tt_kernels::trace::TraceId; 2],
     [DramTensor; 2],
@@ -282,13 +308,13 @@ fn captured<T: tt_device::Transport>(
         .map(|seed| {
             let v = values(seed, N);
             let x = s.upload(&v, 1, N).unwrap();
-            let y = ops_a(s, &x);
+            let y = ops(s, &x);
             (v, outputs(s, &y))
         })
         .to_vec();
     let inputs = [(); 2].map(|_| s.upload(&values(1, N), 1, N).unwrap());
     s.begin_trace().unwrap();
-    let ya = ops_a(s, &inputs[0]);
+    let ya = ops(s, &inputs[0]);
     let a = s.end_trace().unwrap();
     s.begin_trace().unwrap();
     let _ = ops_b(s, &inputs[1]);
@@ -343,6 +369,28 @@ fn replays_in_a_row_keep_their_records_and_anything_between_walks_them() {
             assert_eq!(in_a_row(s, a, io, &wants, 1).unwrap(), 0, "b between");
             s.replay(b).unwrap();
         }
+        s.release_trace(a).unwrap();
+        s.release_trace(b).unwrap();
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The same trace stored in pieces (`Session::place_pieces`: a `CALL` list a piece, its programs'
+/// copies read from several channels): its records are kept as one region's are.
+#[test]
+fn a_trace_in_pieces_keeps_its_records_too() {
+    open(|s| {
+        tt_kernels::session::check_replay_records(true);
+        // A chunk of 64 entries a piece, the least a stream is cut into.
+        s.set_trace_piece_bytes(Some(64 * tt_isa::dm::ENTRY_BYTES));
+        let ([a, b], [xa, _xb], ya, wants) = captured_of(s, ops_a_twice);
+        s.set_trace_piece_bytes(None);
+        let (calls, _) = s.probe_trace_calls(a).unwrap()[0].clone().unwrap();
+        assert!(calls.len() >= 2, "stored in one piece: {calls:?}");
+        let io = (&xa, &ya[..]);
+        assert_eq!(in_a_row(s, a, io, &wants, 6).unwrap(), 4, "in a row");
+        s.replay(b).unwrap();
+        assert_eq!(in_a_row(s, a, io, &wants, 4).unwrap(), 2, "after b");
         s.release_trace(a).unwrap();
         s.release_trace(b).unwrap();
     })
@@ -468,4 +516,23 @@ fn without_the_copies_a_replay_runs_an_earlier_segment_s_programs() {
         assert!(!e.contains("panicked"), "the control passed: {e}");
         eprintln!("the simulator refused the wrong programs: {e}");
     }
+}
+
+/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`, trace-records.md
+/// T-S): each copy's `READ` names its program's piece, each piece of the stream its own `CALL`.
+/// The replays are still the eager ops, bit for bit.
+#[test]
+fn in_pieces_the_trace_still_replays_as_the_eager_ops() {
+    open(|s| {
+        s.set_trace_piece_bytes(Some(4096));
+        let run = segmented(s);
+        assert!(run.copies > 0, "the trace copied no program");
+        assert!(
+            run.same.iter().all(|&x| x),
+            "replays against eager: {:?}",
+            run.same
+        );
+        assert!(run.eager_after, "the eager ops after the replays");
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }
