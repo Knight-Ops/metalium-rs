@@ -757,7 +757,9 @@ is resident. It adds to the plan the fit alone chooses: nothing that plan holds 
   prefill chunk (slice 7's kill, [failed-approaches.md](../learnings/failed-approaches.md)).
 - **Pinning:** under a period a class goes back whole, at one address. A pinned candidate whose repeats hold different tensors at one
   op fails the periodicity check; it now drops the pinning claim instead of being refused.
-- **Dry run** (dummy engine, two cards; estimates, not card times):
+- **The gate on plans** (`plan_models::the_put_back_slows_no_qwen4_plan` and its Inkling twin, dummy cards, weights needed, so not in CI) fails if any trace's
+  estimate rises. Run both with a change to `residency.rs`.
+- **Dry run** (dummy engine, two cards). The estimates are the unfitted cost model's (a flat 25 us a barrier run): structure, not card times:
 
   | Plan | Base | With the put-back |
   |---|--:|--:|

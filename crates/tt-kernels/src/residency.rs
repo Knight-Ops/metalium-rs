@@ -49,6 +49,23 @@ pub fn probe_residency_plan(on: bool) {
     PROBE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+static PUT_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A development probe: off, plans are what the fit alone gives, with nothing put back beside it
+/// ([`Plan::put_back`]), for the gate that holds the put-back to it
+/// (`plan_models::the_put_back_slows_no_qwen4_plan`) and, as `TT_PROBE_PUT_BACK=0`, for a card A/B in
+/// one build. Process-wide.
+#[doc(hidden)]
+pub fn probe_put_back(on: bool) {
+    PUT_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn putting_back() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("TT_PROBE_PUT_BACK").map_or(true, |v| v != "0"))
+        && PUT_BACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn probing() -> bool {
     PROBE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1038,7 +1055,7 @@ impl Plan {
             });
             eprintln!("RESIDENCY graph {} ({written:?})", path.display());
         }
-        let plan = Self::make_rows_timed(g, budget, rows, capable, true);
+        let plan = Self::make_rows_timed(g, budget, rows, capable, putting_back());
         if graphs_dir().is_some() {
             eprintln!(
                 "RESIDENCY planned {} ops, {} tensors in {:.3} s",
