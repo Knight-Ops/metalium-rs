@@ -321,7 +321,9 @@ fn a_withheld_half_is_reported_not_hung() {
         assert!(
             diagnosis.contains("card 0's unit 0 BELL")
                 && diagnosis.contains("card 1's unit 0 BELL")
-                && diagnosis.contains("unit 0's queued lists [4 mesh exchange]"),
+                && diagnosis.contains("unit 0's queued lists [4 mesh exchange]")
+                && diagnosis.contains("link 0's receiver on card 1 (E1 at")
+                && diagnosis.contains("link 1's sender on card 1 (E1 at"),
             "both cards' exchange state: {diagnosis}"
         );
         let _ = got;
