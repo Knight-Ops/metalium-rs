@@ -751,6 +751,13 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     once its whole list is written, the host polling both senders meanwhile instead of overlapping other work, and
     each sender's refills cost ~1 ms of host writes a replay (estimate, ttsim). Prefill chunks replay often, so the
     first silicon run measures both against the replay's time.
+  - [ ] **The first mesh exchange hung after a card-by-card reset** (2026-12-20, run `1797738405`): one card reset
+    apart from the other leaves a link's TT-link sequence numbers out of step, and the receiver drops what the other
+    sends as duplicates ([silicon-operating-notes.md](../learnings/silicon-operating-notes.md), "Reset both cards in
+    one call"). Built (branch `fix/link-bringup`): `cargo xtask card-reset` resets both cards in one call (a retry: card 0, then card 1) and checks
+    the four ends' sequence numbers; `Mesh::new` proves both directions of both links before the first exchange and
+    refuses by name (`MeshError::LinkProof`); ttsim gate `step396_link_bringup` passes. Still to run:
+    `silicon_link_bringup` in its three modes (`fresh`, `stale`, `single`) on cards 0 and 1.
 
 ## Parked or decided against
 

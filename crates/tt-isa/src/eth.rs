@@ -205,6 +205,17 @@ pub mod rxq {
     /// `ETH_RXQ_OUTSTANDING_WR_CNT`: writes received from the network and not
     /// yet committed to L1. Read-only; not decoded by ttsim (divergence row 62).
     pub const OUTSTANDING_WR_CNT: u64 = 0x50;
+    /// `ETH_RXQ_LOCAL_RX_SEQ_NUM`: in TT-link mode, the next sequence number
+    /// the queue expects from its partner (8 bits, wrapping). Not modelled by
+    /// ttsim (divergence row 62).
+    pub const LOCAL_RX_SEQ_NUM: u64 = 0x40;
+    /// `ETH_RXQ_REMOTE_RX_SEQ_NUM`: the acknowledgement number in the last
+    /// TT-link packet received, which is the partner's `LOCAL_RX_SEQ_NUM`.
+    pub const REMOTE_RX_SEQ_NUM: u64 = 0x44;
+    /// `ETH_RXQ_PACKET_DROP_CNT`: packets the queue received and discarded, in
+    /// TT-link mode for a sequence number it did not expect (a duplicate).
+    /// Read-only.
+    pub const PACKET_DROP_CNT: u64 = 0x4C;
     /// `ETH_RXQ_CTRL_PACKET_MODE`: the queue expects TT-link packets.
     pub const CTRL_PACKET_MODE: u32 = 1 << 1;
 }

@@ -9651,6 +9651,49 @@ impl<T: Transport> Session<T> {
             .collect())
     }
 
+    /// Every unit with lists the host has not seen finish, from the host's record alone (no device
+    /// access): its tile, its oldest such list (number and name: the last seen finished is the one
+    /// before), how many, and the newest issued. What a failure's report names first, on both cards.
+    #[doc(hidden)]
+    pub fn probe_unfinished(&self) -> Vec<String> {
+        self.units
+            .iter()
+            .filter_map(|unit| {
+                let (first, last) = (unit.queued.front()?, unit.queued.back()?);
+                Some(format!(
+                    "({}, {}): oldest unfinished {} `{}`, {} queued, newest issued {} `{}`",
+                    unit.tile.x(),
+                    unit.tile.y(),
+                    first.number,
+                    first.what,
+                    unit.queued.len(),
+                    last.number,
+                    last.what
+                ))
+            })
+            .collect()
+    }
+
+    /// Unit `u`'s lists still queued on the host's record, number and name, oldest first: what a
+    /// failure's report names first, with no device access.
+    #[doc(hidden)]
+    pub fn probe_queued(&self, u: usize) -> Vec<(u32, &'static str)> {
+        self.units
+            .get(u)
+            .map(|unit| unit.queued.iter().map(|q| (q.number, q.what)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Unit `u`'s last list queued and last finished, for a failure's report (`None`: its mover
+    /// is not running). Two reads; never on the normal path.
+    #[doc(hidden)]
+    pub fn probe_unit_queue(&mut self, u: usize) -> Option<(u32, u32)> {
+        let Session { dev, units, .. } = self;
+        let unit = units.get(u)?;
+        let (r, m) = (unit.resident.as_ref()?, unit.mover.as_ref()?);
+        m.queue_state(dev, r.window()).ok()
+    }
+
     /// Is a capture open?
     pub fn capturing(&self) -> bool {
         self.capture.is_some()
