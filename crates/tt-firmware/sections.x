@@ -19,6 +19,7 @@ SECTIONS
      * takes a WAIT entry from 0.31 to 0.29 us. */
     *(.text.hot .text.hot.*)
     *(.text.*11tt_firmware3noc13issue_dram_on*)
+    *(.text.*11tt_firmware3noc10write_read*)
     *(.text.*11tt_firmware3noc8issue_on*)
     /* The write path's NIU choice (`issue_write` in mover.rs): taken by every
      * write, kept off the reads' stretch above. */
