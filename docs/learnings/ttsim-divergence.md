@@ -497,7 +497,8 @@ failure.
 
 ### Hardware performance counters (`probe_counters`, 2026-12-20)
 
-Read by the host, one forked child a register (`tt_isa::perf`). ttsim answers the wall clock,
+Read by the tile's own RISCV B (the `counter_probe_b` image, built only with the `profile` feature), one forked child
+a register (`tt_isa::perf`). ttsim answers the wall clock,
 `DBG_FEATURE_DISABLE` (`0xFFB1_2068`) and, on both NoC interfaces, counters 1 (write acknowledgements), 2 (read
 responses) and 16 to 31 (requests outstanding by transaction id). It ends the process on every register of the five
 debug-block banks, on the L1 mux register (`0xFFB1_2218`) and on interface counters 3, 5, 8, 50 and 51 (words received,

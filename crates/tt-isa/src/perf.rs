@@ -10,6 +10,8 @@
 
 use crate::tensix::DEBUG_REGS_BASE;
 
+pub mod probe;
+
 /// The registers of one bank. All of it counts at once, over one window; `count` shows one of its
 /// counters at a time, the one `mode` selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
