@@ -132,6 +132,11 @@ pub struct TraceRecord {
     pub store: Duration,
     /// Its words, section addresses taken out, and its programs' (`TT_PROBE_TRACE_DIGEST=1`).
     pub digest: Option<u64>,
+    /// Units whose stream is cut into pieces on more than one channel (T-S), the most channels
+    /// one unit's stream uses, and the most pieces one unit's program store is in.
+    pub pieced_units: usize,
+    pub channels_max: usize,
+    pub store_pieces_max: usize,
 }
 
 /// A named event of a build: a warm-up run, a capture, with what it made.
@@ -234,12 +239,13 @@ impl fmt::Display for Report {
                 f,
                 "\n### Traces stored\n\n| thread | trace | pass | ops | units | entries | max a unit | \
                  padding | top level | GDDR MB | max a unit MB | programs MB | programs max | \
-                 analyse s | store s | digest |\n|---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|"
+                 analyse s | store s | digest | pieced units | channels max | store pieces max |\n\
+                 |---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|--:|--:|--:|"
             )?;
             for t in &self.traces {
                 writeln!(
                     f,
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {} | {:.3} | {:.3} | {} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {} | {:.3} | {:.3} | {} | {} | {} | {} |",
                     t.thread,
                     t.trace,
                     t.pass,
@@ -256,6 +262,9 @@ impl fmt::Display for Report {
                     t.analyse.as_secs_f64(),
                     t.store.as_secs_f64(),
                     t.digest.map_or_else(|| "-".into(), |d| format!("{d:016x}")),
+                    t.pieced_units,
+                    t.channels_max,
+                    t.store_pieces_max,
                 )?;
             }
         }

@@ -444,6 +444,32 @@ fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
         std::hint::black_box(table.lookup(&ids));
         eprintln!("{label}: a 16-token chunk's lookup {:.1} us", us(t));
     };
+    // What a 256-token chunk's replay waits for where its rows are made just before it.
+    let long: Vec<u32> = tokens.iter().copied().cycle().take(8192).collect();
+    let chunks = |label: &str| {
+        let mut times: Vec<[f64; 3]> = long
+            .chunks(256)
+            .map(|c| {
+                let t = Instant::now();
+                let ids = hash.ids(&mut hash.context(), c);
+                let hashed = us(t);
+                let rows = table.lookup(&ids);
+                let looked = us(t);
+                let wide = rows.iter().map(|&b| f32::from_bits((b as u32) << 16));
+                std::hint::black_box(wide.collect::<Vec<f32>>());
+                [hashed, looked, us(t)]
+            })
+            .collect();
+        times.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        let [hashed, looked, all] = times[times.len() / 2];
+        eprintln!(
+            "{label}: a 256-token chunk's rows median {all:.0} us (hashed at {hashed:.0}, looked up \
+             at {looked:.0}), least {:.0} us, {} chunks {:.1} ms",
+            times[0][2],
+            times.len(),
+            times.iter().map(|t| t[2]).sum::<f64>() / 1e3
+        );
+    };
     let [before, after, all] = NgramRows::probe_evict(&table).unwrap().unwrap();
     eprintln!("evicted: {before} -> {after} resident of {all} pages");
     steps("cold");
@@ -451,6 +477,7 @@ fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
     NgramRows::probe_evict(&table).unwrap();
     chunk("cold");
     chunk("warm");
+    chunks("warm");
     eprintln!(
         "the hash made: {:.1} us (once, at load)",
         made.as_secs_f64() * 1e6

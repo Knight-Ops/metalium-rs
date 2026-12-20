@@ -3452,6 +3452,11 @@ impl<T: Transport> Engine for TpEngine<T>
 where
     Session<T>: Send,
 {
+    /// Both cards' exchange state when an op first fails ([`Mesh::diagnose`]).
+    fn failure_context(&mut self) -> Option<String> {
+        Some(self.mesh.diagnose())
+    }
+
     fn matmul_mode(&self) -> MatmulMode {
         MatmulMode::Fast
     }
@@ -3884,9 +3889,9 @@ where
         &mut self,
         ids: BufferId,
         experts: usize,
-        halves: bool,
+        zeros: crate::Zeros,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        if !halves || experts % 2 != 0 {
+        if zeros != crate::Zeros::Halves || experts % 2 != 0 {
             return Err(TtError::unsupported(format!(
                 "tensor parallelism: a route table over {experts} experts not dealt by expert \
                  (their halves layout)"

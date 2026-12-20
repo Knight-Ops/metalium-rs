@@ -372,6 +372,9 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     a chunk pay it back: at 512 rows the pages go 288 → 384 for 4x the tokens. The dense products also gain from rows
     (prior art: 53 TFLOPS at 640 rows, ~300 from 2,560). So **chunk size is the lever, and program segments the
     gate to it**. Q4 then makes the grouped products efficient at 512+ rows, not cheaper at 128.
+  - **What segments cost the host (2026-12-20, card 0):** walking a chunk's program records before its `CALL`, 15.2 ms at a cache of 8,448 and 22.5 at 8,704, the card idle. Gone from a
+    prompt's third chunk on: four layers' 8k prefill -10.3% and -14.3%
+    ([log](../learnings/performance-log.md#a-segmented-trace-replayed-in-a-row-keeps-its-program-records-2026-12-20-card-0)).
   - **With program segments (2026-12-18, dummy, four layers, trace worktree, plan `qwen4-big-l4`):** 128, 256 and 512
     rows all capture (one scattered retake each; 6,595 stream restores at 512 rows).
     | Chunk | Entries | Estimate | Tokens/s, 4 layers |

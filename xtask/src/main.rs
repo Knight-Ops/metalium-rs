@@ -10,6 +10,7 @@ use std::process::ExitCode;
 mod bench_diff;
 mod burn_coverage;
 mod burn_tests;
+mod card_links;
 mod conformance;
 mod fetch;
 mod fw_size;
@@ -55,7 +56,7 @@ fn main() -> ExitCode {
         Some("silicon") => silicon::run(args),
         Some("conformance") => conformance::run(args),
         Some("bench") => silicon::bench(args),
-        Some("card-reset") => silicon::card_reset(args),
+        Some("card-reset" | "reset-cards") => silicon::card_reset(args),
         Some("bench-diff") => bench_diff::run(args),
         Some("plan") => plan::run(args),
         Some("plan-diff") => plan::diff(args),
@@ -130,7 +131,9 @@ tasks:
                           tests included), collected into target/silicon/bench/;
                           `cargo xtask bench --help`
   card-reset [--dry-run]  reset the cards the job's card lock holds (TT_LOCK_PCI,
-                          set by tt-lock.sh 0|1|all) and no other
+                          set by tt-lock.sh 0|1|all) and no other, in one tt-smi call;
+                          under the lock of both, then check that their links' four
+                          ends expect TT-link sequence 0 (resets again, at most twice)
   bench-diff <before.jsonl> <after.jsonl>
                           two bench collections side by side, each result's
                           ratio and whether it moved past its own spread
