@@ -626,6 +626,12 @@ pub const SMOKE: &[&str] = &[
     // bit the product then the sum over rows; a reordered sum caught; each way's time; a router's
     // `t` rows as one op, a column each (qwen4-loop.md Q4), a lost lane caught.
     "step324_route::products::",
+    // Grouped experts' operand reuse (docs/plans/operand-reuse.md R1): pages that hold no tokens
+    // read nothing, and nothing in the layer reads their rows.
+    "step381_skipped_pages::",
+    // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
+    "step382_page_compute::",
+    "step384_grouped_experts_reuse::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

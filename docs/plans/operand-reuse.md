@@ -1,7 +1,7 @@
 # Operand reuse: a prefill chunk's per-row traffic
 
-Status: **spec, host only** (owner via the roofline session, 2026-12-19). No card time until it is approved. The
-row-layout card probe (row-layout.md Phase 0) is held behind this.
+Status: **[R1](#r1-skip-unused-expert-pages) built, its gates passed on card 0** (`1797717840`, 2026-12-19; a prefill
+before and after is not yet run). R2's merged pages lost on host counts and are deleted. R0's state is in its section.
 
 Companion specs:
 - [row-layout.md](row-layout.md): the movement ops' time;
@@ -332,8 +332,23 @@ these products run on 24-48 units, and no rate is claimed.
 | 1,024 | 2 / 1 | 3.37 | 5.26 | 0.7 s |
 | 2,048 | 3 / 2 | 6.37 | 8.24 | **0.36 s** |
 
-A page was timed alone on the card; beside 119 others its reads can only be slower. Entries of several tiles for the
-grouped `B` are the fix (the roofline session's agent has it).
+**Many units reading at once, in six other ways** (card 0, `1797732712`, HiFi4, F32 `A`, a page each; every product exact).
+The code is on branch `operand-reuse-grouped-by-column` (`bf322585`), not on main. ms a page, and the card's GB/s:
+
+| How pages are read | 1 unit | 64 units | 120 units |
+|---|--:|--:|--:|
+| Today | 2.028 | 2.118 (300) | 3.484 (342) |
+| Each page started at a job of its own (rotated) | 2.028 | 2.067 | 3.432 |
+| Rotated, and read while the job before computes (overlapped) | 1.560 | 1.641 (387) | 3.225 (370) |
+| `gate` and `up` stored by column, read up to 16 KiB a request | 0.861 | 1.683 (378) | 3.040 (392) |
+| The same, rotated | 0.861 | 1.679 | 3.044 |
+| The same, a page's id read once | 0.804 | 1.587 (392) | 2.914 (400) |
+| All of it | 0.474 | 1.530 (407) | 2.809 (415) |
+
+- **64 units read almost as fast as one; 120 do not.** There the card's GDDR binds, so larger requests and overlap gain less.
+- **Rotation and overlap are killed** ([failed-approaches](../learnings/failed-approaches.md)). The line was set on the whole set
+  before the run: 0.69 ms a page at 64 units, and it saved 0.588.
+- **By column carries most of the gain alone** (-21% at 64 units, -13% at 120) with no second set of slots. Not decided.
 
 ### 4.4 From the card's baseline (R0 measured, 42.34 s)
 
@@ -558,21 +573,41 @@ unchanged, tokens identical ([log](../learnings/performance-log.md#inkling-2-min
 
 ### R1: skip unused expert pages
 
-- **Build.** A page whose expert is the zero block reads no `B` and runs no math:
-  - `GATHER_INDEXED` gains a skip mode (index == bound). The B mover (`dm_b`) skips it.
-  - T0/T1 read the same flag from the page table in L1, zero `Dst` and pack zeros, so the page's output slots hold
-    zeros, not stale L1. A stale-L1 NaN times a zero weight would otherwise poison the sentinel row that the off-card
-    picks read.
-  - This is firmware (owner standing approval: well tested). `dm_b` is coordinated with the per-run session.
-- **Oracle.** step350's per-page oracle with unused pages, plus the model agreement gates.
-- **Host count.** `profile_mode::OpBytes` at Inkling's shapes; the unused pages' `B` must fall to 0.
-- **ttsim gate.** Unused pages skipped bit for bit. Negative control: the skip flag ignored, so the byte count is
-  unchanged and the gate fails.
-- **Predicted.** -54 MB a row (Inkling, two cards; -7.2% of P). Qwen4 c256: 192 pages a card, ~128-150 used, so
-  20-30% of its expert `B`.
-- **Kill.** Less than half the bytes removed in the plan, or any agreement change.
+**Built 2026-12-19.** Generic: the route table and the grouped product know experts, picks and shapes, no model by name.
+An indexed gather's sixth row holds a skip index (`record::GATHER_INDEXED` word 5). A page whose id is at or past it
+reads neither `A` nor `B`.
+- **Only reads are skipped.** The kernels run on what the slots hold, and the page's rows are undefined.
+- **The last page is still read and computed.** Its last row is the slot every pick not on the card reads, so it must be
+  a real zero. The table never fills that page. It goes to the unit least likely to have a used page
+  (`tensor::page_unit`), fixed by the page and unit counts.
+- **Nothing reads the undefined rows** (`step381`, `step384`): the used picks' slots, the sentinel, the activation and
+  the combine are bit for bit those of the layer that reads every page, with 1e30 left in the L1 slots, `Dst` and
+  freed GDDR beforehand. The poison must be finite: a NaN stored as BFP8 is zero, so a NaN control proves nothing.
+- **Experts with no zero block** (one card, plain layout) name a real expert in unused pages and get no skip.
+
+**Host counts** (`tensor::tests::skipped_pages_read_no_weights`: the jobs built at Inkling 2 Mini's shapes and at twice
+its experts, on one of two cards, each gather resolved by its page's id). MB a token a layer visit over `gate`, `up` and
+`down`; skewed picks are weighted `1 / rank`.
+
+| Experts | Chunk | `B` before | `B` after, uniform / skewed | `A` before | `A` after, uniform / skewed | Busiest unit's pages, read / computed |
+|---|--:|--:|--:|--:|--:|--:|
+| 128 | 128 | 6.72 | 4.55 / 4.76 | 0.56 | 0.38 / 0.40 | 1 / 1 |
+| 128 | 256 | 4.48 | 2.27 / 2.90 | 0.37 | 0.19 / 0.24 | 1 / 2 |
+| 128 | 1,024 | 2.80 | 1.36 / 1.56 | 0.23 | 0.11 / 0.13 | 2 / 3 |
+| 128 | 2,048 | 2.52 | 1.28 / 1.48 | 0.21 | 0.11 / 0.12 | 3 / 5 |
+| 256 | 128 | 11.20 | 8.96 / 7.70 | 0.94 | 0.75 / 0.64 | 2 (skewed 1) / 2 |
+| 256 | 256 | 6.72 | 4.51 / 4.79 | 0.56 | 0.38 / 0.40 | 2 / 2 |
+| 256 | 1,024 | 3.36 | 1.74 / 1.98 | 0.28 | 0.15 / 0.17 | 2 / 4 |
+| 256 | 2,048 | 2.80 | 1.38 / 1.57 | 0.23 | 0.12 / 0.13 | 3 / 6 |
+
+**A plan does not show R1.** A capture's count reads every page id as 0 (`profile_mode::OpBytes`), so plans keep the old
+bytes. `Session::matmul_grouped_bytes` takes the ids and is the count to use.
 
 ### R2: one job per (expert, column block) over all its pages, `B` by column
+
+**Merged pages were built and deleted (2026-12-19).** A job over "all of an expert's pages" has a size that depends on the
+data, which a captured trace cannot hold, so the table padded pages of 2, 4 or 8 tile rows. On host counts they missed the
+kill line ([failed-approaches](../learnings/failed-approaches.md)).
 
 - **Build.**
   - A job holds `A` for all of its expert's pages: BF16 `A`, or at most 2 F32 pages within the arena. It streams its
@@ -616,8 +651,8 @@ After R0 (full layers on flash), the two remaining parts land in this order:
 
 ### R5: the experts' activation joined to their products
 
-Spec only (2026-12-19). Written against the page shape of the R1 and R2 build (pages of `G` tile rows, unused pages
-last and their rows undefined, the sentinel page still computed).
+Spec only (2026-12-19). Written against R1's pages (one tile row, `G` = 1; unused pages last and their rows undefined,
+the sentinel page still computed).
 
 **What the chains compute.** Not the page gather or the scatter back: the activation and the pick's weight, between the
 `gate`/`up` products and `down` (`moe.rs` `grouped_experts`; `inkling.rs` `softcap`):
@@ -678,10 +713,7 @@ the whole visit as one job, is R5c. **So R5c is gated on R5a's card result.**
 | R0-R5 | ~3.2 s | ~4.2 s |
 | R0-R5, and the page build gone (row-layout.md) | ~3.1 s | ~4.1 s |
 
-**R2 decides which column.** The R1 and R2 build's counts show merged pages losing up to 1,024-row chunks: the larger
-page computes more padding and re-reads `A` once a column block. Two counts are open there: 2,048-row chunks, and pages
-of one tile row with each unit holding the `A` of several consecutive pages and re-reading `B` only when the expert
-changes. If neither counts well, R2 has failed and the right column stands.
+**R2 decides which column.** Merged pages failed, so the right column stands.
 
 ### R6: the experts' products at BF16 `A` and HiFi2
 
@@ -755,5 +787,4 @@ tree, main `64b37a96`). It will be added from them.
 - **The card's fixed cost a chunk,** assumed in §4.4: needs a run at a second chunk size.
 - **The estimate's gap to the card,** compared class by class in §4.1 but not yet by model section. R0-R4's card gains are judged against
   measured time, not the estimate.
-- **Unused pages' `B`.** That they are actually read is inferred from the code; R1's host count settles it before any
-  build.
+- **R1's card gain:** Inkling's and Qwen4's prefill sections before and after.

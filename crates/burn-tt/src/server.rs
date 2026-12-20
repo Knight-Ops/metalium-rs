@@ -762,8 +762,9 @@ pub trait Engine {
         Err(unsupported())
     }
     /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
-    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped`; slice 9), at
-    /// `fidelity` or the engine's own.
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`; slice 9), at
+    /// `fidelity` or the engine's own; pages naming `skip` or past it hold no tokens and read
+    /// nothing (`docs/plans/operand-reuse.md` R1).
     #[allow(clippy::too_many_arguments)]
     fn matmul_grouped(
         &mut self,
@@ -773,15 +774,17 @@ pub trait Engine {
         _block: usize,
         _mode: tt_kernels::tensor::Routed,
         _fidelity: Option<Fidelity>,
+        _skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
-    /// 32 picks, over `experts` experts laid out as `halves` says (two halves each closed by a zero
-    /// block, or plain). Four results, I32: the pages' expert blocks `[P, 1]`, the slots' token rows
-    /// and flat picks `[1, 32 P]`, and each pick's slot `[t, k]` (a pick not on this card the last
-    /// slot, never used). On experts dealt by expert, each card's own.
+    /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
+    /// closed by a zero block, which unused pages name, or plain). Four results, I32: the pages'
+    /// expert blocks `[P, 1]`, the slots' token rows and flat picks `[1, 32 P]`, and each pick's
+    /// slot `[t, k]` (a pick not on this card the last slot, never used). On experts dealt by
+    /// expert, each card's own.
     fn route_pages(
         &mut self,
         _ids: BufferId,
@@ -3029,9 +3032,9 @@ impl DramBuffers {
     }
 
     /// [`Engine::route_pages`] on a session: `ids` local to `experts` experts (`0..E`, `E` a pick
-    /// elsewhere), unused pages naming `unused`'s block, then the pages' ids moved past the first
-    /// half's zero block where `halves_at` (the one-card halves layout: an expert at or past `h`
-    /// is block `e + 1`).
+    /// elsewhere), unused pages naming `unused`'s block, then the
+    /// pages' ids moved past the first half's zero block where `halves_at` (the one-card halves
+    /// layout: an expert at or past `h` is block `e + 1`).
     pub fn route_pages<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3098,6 +3101,7 @@ impl DramBuffers {
         block: usize,
         mode: tt_kernels::tensor::Routed,
         fidelity: Fidelity,
+        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, tp) = (
             self.get(a)?.clone(),
@@ -3105,7 +3109,7 @@ impl DramBuffers {
             self.get(pid)?.clone(),
         );
         let c = s
-            .matmul_grouped(&ta, &tb, &tp, block, mode, fidelity, Elem::F32)
+            .matmul_grouped_skipping(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, skip)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
@@ -4944,6 +4948,17 @@ pub(crate) fn matmul_routed(
     )
 }
 
+/// What a one-card engine's route table names for an unused page: the halves layout's last zero
+/// block (`[E0..h, Z, Eh..E, Z]`, so a grouped product can skip those pages,
+/// `docs/plans/operand-reuse.md` R1), or with no zero block the last expert (any valid block: its
+/// rows are never read).
+pub fn one_card_unused(halves: bool) -> tt_kernels::route::Unused {
+    match halves {
+        true => tt_kernels::route::Unused::ZeroBlock,
+        false => tt_kernels::route::Unused::LastExpert,
+    }
+}
+
 /// A chunk's route table on the device, without waiting (`Engine::route_pages`): four results.
 pub(crate) fn route_pages(
     device: TtDevice,
@@ -4981,7 +4996,8 @@ pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2])
 }
 
 /// A grouped product on the device, without waiting (`Engine::matmul_grouped`): `a`
-/// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names.
+/// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names,
+/// pages naming `skip` or past it read nothing.
 pub(crate) fn matmul_grouped(
     device: TtDevice,
     a: BufferId,
@@ -4989,6 +5005,7 @@ pub(crate) fn matmul_grouped(
     pid: BufferId,
     block: usize,
     mode: tt_kernels::tensor::Routed,
+    skip: Option<usize>,
 ) -> (BufferId, [usize; 2]) {
     let n = match mode {
         tt_kernels::tensor::Routed::Columns => block * 32,
@@ -5002,7 +5019,15 @@ pub(crate) fn matmul_grouped(
         {
             let fidelity = crate::matmul_mode::fidelity_override();
             move |engine, i| {
-                engine.matmul_grouped(i.get(a)?, i.get(b)?, i.get(pid)?, block, mode, fidelity)
+                engine.matmul_grouped(
+                    i.get(a)?,
+                    i.get(b)?,
+                    i.get(pid)?,
+                    block,
+                    mode,
+                    fidelity,
+                    skip,
+                )
             }
         },
     )
@@ -6349,10 +6374,11 @@ where
         block: usize,
         mode: tt_kernels::tensor::Routed,
         fidelity: Option<Fidelity>,
+        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f)
+        bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f, skip)
     }
     fn route_pages(
         &mut self,
@@ -6366,7 +6392,7 @@ where
             &mut *self.session,
             ids,
             experts,
-            tt_kernels::route::Unused::LastExpert,
+            one_card_unused(halves),
             at,
         )
     }
@@ -7863,10 +7889,20 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         block: usize,
         mode: tt_kernels::tensor::Routed,
         fidelity: Option<Fidelity>,
+        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = &mut self.buffers;
-        bufs.matmul_grouped(self.fabric.chips[0].session(), a, b, pid, block, mode, f)
+        bufs.matmul_grouped(
+            self.fabric.chips[0].session(),
+            a,
+            b,
+            pid,
+            block,
+            mode,
+            f,
+            skip,
+        )
     }
     fn route_pages(
         &mut self,
@@ -7880,7 +7916,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             self.fabric.chips[0].session(),
             ids,
             experts,
-            tt_kernels::route::Unused::LastExpert,
+            one_card_unused(halves),
             at,
         )
     }

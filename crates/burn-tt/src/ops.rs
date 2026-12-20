@@ -5162,6 +5162,9 @@ pub struct Pages<B: burn_backend::Backend> {
     pub picks: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
     /// `[t, k]`: each pick's slot; a pick not on this card the last slot, which no pick takes.
     pub slots: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    /// The zero block an unused page names, for [`matmul_grouped`]'s `skip`; `None` on experts
+    /// with no zero block, where an unused page names the last expert.
+    pub unused: Option<usize>,
 }
 
 /// The route table of a chunk's picks `ids` (`[t, k]` I32 on the card, each row's experts
@@ -5190,18 +5193,22 @@ pub fn route_pages<B: burn_backend::Backend>(
         experts
     };
     let p = (t * k).div_ceil(32) + held;
-    let shapes = [[p, 1], [1, 32 * p], [1, 32 * p], [t, k]];
+    let n = 32 * p;
+    let shapes = [[p, 1], [1, n], [1, n], [t, k]];
+    // The zero block past a card's own half, or on one card the second half's.
+    let unused = halves.then_some(if cards >= 2 { held } else { experts + 1 });
     let wrap = |v: Vec<Tensor<B, 2, Int>>| -> Option<Pages<B>> {
         let mut it = v.into_iter();
         let ids = it.next()?;
-        let rows = it.next()?.reshape([32 * p]);
-        let picks = it.next()?.reshape([32 * p]);
+        let rows = it.next()?.reshape([n]);
+        let picks = it.next()?.reshape([n]);
         let slots = it.next()?;
         Some(Pages {
             ids,
             rows,
             picks,
             slots,
+            unused,
         })
     };
     #[cfg(feature = "fusion")]
@@ -5220,8 +5227,8 @@ pub fn route_pages<B: burn_backend::Backend>(
                     .expect("a route table the stream took");
                 let made = [
                     pages.ids,
-                    pages.rows.reshape([1, 32 * p]),
-                    pages.picks.reshape([1, 32 * p]),
+                    pages.rows.reshape([1, n]),
+                    pages.picks.reshape([1, n]),
                     pages.slots,
                 ];
                 for (o, y) in outs.iter().zip(made) {
@@ -5324,10 +5331,13 @@ pub fn sum_cards<B: burn_backend::Backend>(
 
 /// A grouped product on the card as one op (`Session::matmul_grouped`; slice 9,
 /// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `a`'s tile rows are pages of up
-/// to 32 tokens routed to one expert, and page `p` is multiplied by the block of `b` that row `p` of
-/// `pid` (I32 `[pages, 1]`) names on the card: `Columns`, `[pages 32, K] @ [K, block 32]` (a
-/// mixture-of-experts layer's `gate`/`up`); `Rows`, `[pages 32, block 32] @ [block 32, N]` (its
-/// `down`). Each page streams its expert's block once. Under the performance contract (ADR 0008).
+/// to 32 tokens routed to one expert, and page `p` is multiplied by the block of
+/// `b` that row `p` of `pid` (I32 `[pages, 1]`) names on the card: `Columns`, `[pages 32, K] @
+/// [K, block 32]` (a mixture-of-experts layer's `gate`/`up`); `Rows`, `[pages 32, block 32] @
+/// [block 32, N]` (its `down`). Each page streams its expert's block once. Pages naming `skip`
+/// ([`Pages::unused`]) hold no tokens: they read nothing and their rows are undefined, but the last
+/// page's, which are computed (`docs/plans/operand-reuse.md` R1). Under the performance contract
+/// (ADR 0008).
 /// `None` where the card does not take it (another backend, `a` not F32, shapes not whole pages
 /// and blocks).
 pub fn matmul_grouped<B: burn_backend::Backend>(
@@ -5336,6 +5346,7 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
     pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     block: usize,
     mode: tt_kernels::tensor::Routed,
+    skip: Option<usize>,
 ) -> Option<burn_tensor::Tensor<B, 2>> {
     use burn_tensor::{Int, Tensor, TensorPrimitive};
     use std::any::{Any, TypeId};
@@ -5383,7 +5394,7 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
                 let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
                     h.get_int_tensor::<crate::TtBackend>(pid),
                 );
-                let y = matmul_grouped(&a, &b, &pid, block, mode)
+                let y = matmul_grouped(&a, &b, &pid, block, mode, skip)
                     .expect("a grouped product the stream took");
                 let TensorPrimitive::Float(y) = y.into_primitive() else {
                     unreachable!("a float product")
@@ -5423,6 +5434,7 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
         dp.buffer.id,
         block,
         mode,
+        skip,
     );
     crate::report::made(true);
     let out = device_result(device, id, dims);

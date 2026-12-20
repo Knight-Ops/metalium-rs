@@ -282,8 +282,16 @@ const EDGE_TILE_ROWS: u32 = 16;
 /// chunk's row select from Qwen4's 248,320-row table expanded each record ~15,500 times, 17 s of
 /// one capture's analysis (run `1796696684`).
 fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
+    // A `GATHER_INDEXED` with skipped blocks (word 5 of its sixth row, `skip`) reads blocks
+    // `0..skip` only, and nothing for any index past them: sampled over those.
     let bound = match rec[0][0] {
-        record::GATHER_INDEXED => rec.get(5).map_or(1, |w| w[3]).max(1),
+        record::GATHER_INDEXED => rec
+            .get(5)
+            .map_or(1, |w| match w[5] {
+                0 => w[3],
+                skip => skip.min(w[3]),
+            })
+            .max(1),
         _ => rec[0][3].max(1),
     };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
