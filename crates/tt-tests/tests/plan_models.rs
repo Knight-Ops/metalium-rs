@@ -93,10 +93,12 @@ fn env_default(pairs: &[(&str, &str)]) {
     }
 }
 
-/// The residency put-back never slows a plan of Qwen4's first four layers over two cards, by the
-/// cost model's estimate: an 8,448-position decode step and a 256-row chunk. Filling every candidate
-/// plan and keeping the one that spared the most failed this by 3.3% on the step. Run it with a
-/// change to `residency.rs`: no CI runs it, it needs the weights.
+/// The residency put-back raises no trace's estimate, for Qwen4's first four layers over two cards:
+/// decode steps and a 256-row chunk at 8,448 positions. **It compares modelled times, not measured
+/// ones:** unless `TT_PLAN_COST` names a fitted model, a flat 25 us a barrier run decides most of it. A
+/// guard against surprises (filling every candidate plan and keeping the one that spared the most
+/// failed it, on 15 more barriers a step), not evidence that a plan is faster. Run it with a change to
+/// `residency.rs`: it needs the weights, so no CI runs it.
 #[test]
 #[ignore = "a gate on plans: cargo xtask plan --blocks none --filter the_put_back_slows_no_qwen4_plan"]
 fn the_put_back_slows_no_qwen4_plan() {
