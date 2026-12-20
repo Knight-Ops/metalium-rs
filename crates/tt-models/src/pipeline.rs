@@ -209,8 +209,13 @@ pub trait StagedDecoder<B: Backend>: FixedShapeDecoder<B> {
 /// The host's times of one slot ([`TracedPipeline::slot_times`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SlotTime {
+    /// The host's work for the slot that both cards waited for: its inputs, where they were not ready.
+    pub host: Duration,
     /// Each card's replay, from its start to its end; `None` for an idle card.
     pub replay: [Option<Duration>; 2],
+    /// Each card's inputs written before its replay, and its outputs read after it.
+    pub write: [Duration; 2],
+    pub read: [Duration; 2],
     /// Both cards' inputs written, replays and outputs read.
     pub wall: Duration,
     /// The hop after it, both cards idle; zero without one.
@@ -230,6 +235,26 @@ impl SlotTime {
         let [a, b] = self.replay.map(Option::unwrap_or_default);
         a.abs_diff(b)
     }
+}
+
+/// A chunk's inputs at `stage`: its tokens, its position and the host's `rows` of it at the first,
+/// whose streams are already at the second.
+fn chunk_payloads(
+    prompt: &[i32],
+    chunk: Chunk,
+    stage: usize,
+    rows: Option<Vec<f32>>,
+) -> Vec<Option<InputPayload>> {
+    let tokens = match stage {
+        0 => padded(prompt, chunk).iter().map(|&t| t as u32).collect(),
+        _ => Vec::new(),
+    };
+    let mut inputs: Vec<_> = chunk_inputs(tokens, chunk).into_iter().map(Some).collect();
+    if stage > 0 {
+        inputs[0] = None;
+    }
+    inputs.extend(rows.map(|r| Some(InputPayload::F32(r))));
+    inputs
 }
 
 /// One stage on its card: its cache and its traces over it.
@@ -260,7 +285,7 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     times: RefCell<Vec<SlotTime>>,
 }
 
-impl<'m, B: TracedBackend, M: StagedDecoder<B>> TracedPipeline<'m, M, B> {
+impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> {
     /// Capture each of `models`' steps and chunks on its card, `devices[0]` the first stage's.
     pub fn new(
         models: [&'m M; 2],
@@ -310,7 +335,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> TracedPipeline<'m, M, B> {
         Ok([a.footprint()?, b.footprint()?])
     }
 
-    /// The slots of the last prompt, in order.
+    /// The slots since the last prompt began, in order: the prompt's, then each step's two.
     pub fn slot_times(&self) -> Vec<SlotTime> {
         self.times.borrow().clone()
     }
@@ -373,21 +398,41 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> TracedPipeline<'m, M, B> {
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let plan = Schedule::new(&[0, 1], chunks.len());
         self.times.borrow_mut().clear();
-        let mut out = None;
-        for slot in &plan.slots {
-            let passes = slot.map(|v| {
-                v.map(|v| {
-                    let chunk = chunks[v.chunk];
-                    let key = Key::Chunk {
-                        c: chunk.c,
-                        len: self.shapes.chunk_len(chunk),
-                    };
-                    let reads = v.chunk + 1 == chunks.len() && v.stage == 1;
-                    (key, self.chunk_payloads(prompt, chunk, v.stage), reads)
-                })
-            });
-            out = self.slot(passes, &[which])?.or(out);
-        }
+        let model = self.stages[0].model;
+        // The chunk that enters the first stage in slot `i`, and the host's rows of it.
+        let enters = |i: usize| plan.slots.get(i)?.iter().flatten().find(|v| v.stage == 0);
+        let rows = |v: &Visit| {
+            let chunk = chunks[v.chunk];
+            let fed = &prompt[chunk.start..chunk.start + chunk.n];
+            host_rows(model, &prompt[..chunk.start], fed, chunk.c)
+        };
+        let out = std::thread::scope(|scope| {
+            let mut out = None;
+            // Each chunk's rows are made while the slot before it runs: made between slots, both
+            // cards wait for them.
+            let mut ahead = enters(0).map(|v| scope.spawn(move || rows(v)));
+            for (i, slot) in plan.slots.iter().enumerate() {
+                let t0 = Instant::now();
+                let mut made = ahead
+                    .take()
+                    .and_then(|made| made.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                ahead = enters(i + 1).map(|v| scope.spawn(move || rows(v)));
+                let passes = slot.map(|v| {
+                    v.map(|v| {
+                        let chunk = chunks[v.chunk];
+                        let key = Key::Chunk {
+                            c: chunk.c,
+                            len: self.shapes.chunk_len(chunk),
+                        };
+                        let reads = v.chunk + 1 == chunks.len() && v.stage == 1;
+                        let rows = if v.stage == 0 { made.take() } else { None };
+                        (key, chunk_payloads(prompt, chunk, v.stage, rows), reads)
+                    })
+                });
+                out = self.slot(passes, &[which], t0)?.or(out);
+            }
+            Ok::<_, GenerateError>(out)
+        })?;
         *self.history.lock().unwrap() = prompt.to_vec();
         Ok(out.expect("a prompt has a chunk"))
     }
@@ -405,6 +450,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> TracedPipeline<'m, M, B> {
                 max_len: self.shapes.max_len,
             });
         }
+        let t0 = Instant::now();
         let key = Key::Step(self.shapes.step_len(position));
         let at = || Some(InputPayload::Bits(vec![position as u32]));
         let mut first = vec![Some(InputPayload::Bits(vec![token as u32])), at()];
@@ -423,40 +469,21 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> TracedPipeline<'m, M, B> {
             first.extend(rows.map(|r| Some(InputPayload::F32(r))));
             history.push(token);
         }
-        self.slot([Some((key, first, false)), None], &[])?;
-        let out = self.slot([None, Some((key, vec![None, at()], true))], &[which])?;
+        self.slot([Some((key, first, false)), None], &[], t0)?;
+        let t0 = Instant::now();
+        let out = self.slot([None, Some((key, vec![None, at()], true))], &[which], t0)?;
         Ok(out.expect("the last stage's output"))
     }
 
-    /// A chunk's inputs at `stage`: the second's streams are already there.
-    fn chunk_payloads(
-        &self,
-        prompt: &[i32],
-        chunk: Chunk,
-        stage: usize,
-    ) -> Vec<Option<InputPayload>> {
-        let tokens = match stage {
-            0 => padded(prompt, chunk).iter().map(|&t| t as u32).collect(),
-            _ => Vec::new(),
-        };
-        let mut inputs: Vec<_> = chunk_inputs(tokens, chunk).into_iter().map(Some).collect();
-        if stage > 0 {
-            inputs[0] = None;
-            return inputs;
-        }
-        let fed = &prompt[chunk.start..chunk.start + chunk.n];
-        let rows = host_rows(self.stages[0].model, &prompt[..chunk.start], fed, chunk.c);
-        inputs.extend(rows.map(|r| Some(InputPayload::F32(r))));
-        inputs
-    }
-
     /// One slot: each card's pass, if it has one, at once, then the first stage's streams sent to the
-    /// second's card. The outputs `which` of the pass that reads them.
+    /// second's card. The outputs `which` of the pass that reads them. The host began on its inputs at
+    /// `began`.
     #[allow(clippy::type_complexity)]
     fn slot(
         &self,
         passes: [Option<(Key, Vec<Option<InputPayload>>, bool)>; 2],
         which: &[usize],
+        began: Instant,
     ) -> Result<Option<Vec<OutputPayload>>, GenerateError> {
         let mut slots = [None, None];
         let mut sent = None;
@@ -479,7 +506,10 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> TracedPipeline<'m, M, B> {
         let t0 = Instant::now();
         let runs = run_slot(self.devices, slots)?;
         let mut time = SlotTime {
+            host: t0 - began,
             replay: [0, 1].map(|c| runs[c].as_ref().map(|r| r.replay)),
+            write: [0, 1].map(|c| runs[c].as_ref().map_or(Duration::ZERO, |r| r.write)),
+            read: [0, 1].map(|c| runs[c].as_ref().map_or(Duration::ZERO, |r| r.read)),
             wall: t0.elapsed(),
             hop: Duration::ZERO,
         };

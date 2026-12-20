@@ -2934,11 +2934,13 @@ fn qwen4_pipeline_generation_on_cards() {
                 let [a, b] = s.replay.map(|r| r.map_or(0.0, ms));
                 eprintln!(
                     "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
-                     overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms",
+                     overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms, host before it \
+                     {:.2} ms",
                     ms(s.wall),
                     ms(s.overlap()),
                     ms(s.difference()),
-                    ms(s.hop)
+                    ms(s.hop),
+                    ms(s.host)
                 );
             }
             // The slots in which both cards work: the others' difference is the pipeline's ends.
@@ -2957,6 +2959,7 @@ fn qwen4_pipeline_generation_on_cards() {
                     both().map(|s| ms(s.difference())).sum(),
                 ),
                 ("hops", slots.iter().map(|s| ms(s.hop)).sum()),
+                ("host between slots", slots.iter().map(|s| ms(s.host)).sum()),
             ] {
                 let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
                 report(&key, "ms", "host", Stats::of(vec![of]));
@@ -2965,12 +2968,33 @@ fn qwen4_pipeline_generation_on_cards() {
             report(&key, "ms", "host", runs);
         }
         let mut steps = Vec::new();
+        let mut phases: [Vec<tt_models::pipeline::SlotTime>; 2] = Default::default();
         for i in 0..number("TT_GEN_SAMPLES", 3) {
             let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            let slots = g.slot_times();
+            for two in slots[slots.len() - 2 * 31..].chunks(2) {
+                (0..2).for_each(|c| phases[c].push(two[c]));
+            }
             if i == 0 {
                 eprintln!("tokens: {:?}", run.tokens);
             }
             steps.extend(run.times[1..].iter().copied().map(ms));
+        }
+        type Phase = fn(&tt_models::pipeline::SlotTime, usize) -> std::time::Duration;
+        let of: [(&str, Phase); 6] = [
+            ("host before it", |s, _| s.host),
+            ("input write", |s, c| s.write[c]),
+            ("replay", |s, c| s.replay[c].unwrap_or_default()),
+            ("output read", |s, c| s.read[c]),
+            ("slot", |s, _| s.wall),
+            ("hop", |s, _| s.hop),
+        ];
+        for (c, slots) in phases.iter().enumerate() {
+            for (what, phase) in of {
+                let key = format!("{name}, decode step, stage {c}: {what}");
+                let stats = Stats::of(slots.iter().map(|s| ms(phase(s, c))).collect::<Vec<_>>());
+                report(&key, "ms", "host", stats);
+            }
         }
         let key = format!("{name}, decode step, traced");
         report(&key, "ms", "host", Stats::of(steps));
