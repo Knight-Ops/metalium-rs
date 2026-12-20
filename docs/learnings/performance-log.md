@@ -12,7 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
-| [Qwen4-35B-A3B: the chunkwise delta rule as one fused op, four layers](#qwen4-35b-a3b-the-chunkwise-delta-rule-as-one-fused-op-its-solve-on-the-sfpu-four-layers-2026-12-19-card-0) | 2026-12-19 | `W` and `U` solved in F32 on the SFPU inside the recurrence's op: four layers, 2,040 tokens at 256-row chunks 1,029.3 -> 897.9 ms (-12.8%), decode flat; 16.4 ms a chunk against ~2 planned; whole-model agreement and 8k pending |
+| [Qwen4-35B-A3B: the chunkwise delta rule as one fused op, four layers](#qwen4-35b-a3b-the-chunkwise-delta-rule-as-one-fused-op-its-solve-on-the-sfpu-four-layers-2026-12-19-card-0) | 2026-12-19 | `W` and `U` solved in F32 on the SFPU inside the recurrence's op: four layers, 2,040 tokens at 256-row chunks 1,029.3 -> 897.9 ms (-12.8%), decode flat; 16.4 ms a chunk against ~2 planned. Whole model, two cards (2026-12-20): agreement at 32-row chunks 95.31% / 0.992758 (`1797734515`); 8k prefill 47.76 -> 41.88 s with main's other changes in it (`1797736069`) |
 | [Qwen4-35B-A3B: an 8,192-token prefill at 128-row chunks, 47.76 s](#qwen4-35b-a3b-an-8192-token-prefill-at-128-row-chunks-4776-s-2026-12-19-cards-0-and-1) | 2026-12-19 | the first whole-model 8k number since 211.6 s at 16-row chunks: prefill 47.76 s, decode 85.49 ms at an 8,320 cache, Auto blocks (`1797715424`) |
 | [Inkling 2 Mini: flash attention at any block count, kept](#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | full-attention layers no longer composed above 32 key blocks: 8k prefill 50.06 -> 42.34 s (-15.4%), chunk entries -44.5% |
 | [Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept](#read-in-place-r1-an-f32-expand-is-a-zero-stride-view-read-as-the-ops-broadcast-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | broadcast operands read in place: Inkling prefill at 8,192 tokens 81.34 -> 71.02 s (-12.7%), entries -18.6%; the same as S1's model edits, for any model |
@@ -573,8 +573,9 @@ bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 ## Qwen4-35B-A3B: the chunkwise delta rule as one fused op, its solve on the SFPU, four layers (2026-12-19, card 0)
 
 `burn_tt::delta_wy` (PR #114) solves `(I + A) [W | U] = R` in F32 inside the recurrence's op, in place of `T`'s merged
-products and the recurrence's op after them (compute-bound-prefill.md, Q3 "Fused"). **Four layers on one card; the
-whole-model agreement gate and 8k prefill on two cards are pending, so this is not yet a whole-model gain.**
+products and the recurrence's op after them (compute-bound-prefill.md, Q3 "Fused"). **-12.8% on four layers on
+one card. On the whole model over two cards the agreement gate passes, and the 8k prefill is 41.88 s**
+([below](#the-whole-model-on-two-cards-2026-12-20)). The knob `TT_DELTA_WY` and the products' route are deleted since.
 
 Conditions:
 - Tree `1e14ffa9`, card 0 alone under both cards' lock, performance contract, release.
@@ -625,15 +626,54 @@ follows is inferred from the dummy's op rows and from the card-to-estimate ratio
   the table, not to be added to it.
 - **The rest is open.** One profiled chunk an arm would settle it.
 
-**What the pending two-card check will and will not say.**
-- Agreement runs at 32-row chunks, to compare with two earlier results there: top-1 95.31% with the token rule
-  (`1797594765`) and 93.75% with Q3's products (`1797601192`), one position under the 94.09% floor.
-- The prompts are 19 to 27 tokens, so **every prompt is one 32-row block.** The gate says nothing about state carried from
+### The whole model on two cards (2026-12-20)
+
+Tree `ab9ebef3` (this PR merged with main `5ef803ca`), `TT_DELTA_WY=1`, `tp:0,1`, performance contract, BFP8 experts, release,
+both cards reset before each run. The fused op refused no shape in either run.
+
+**Agreement passes at 32-row chunks** (`1797734515`,
+`silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers`, four prompts, 128 positions):
+
+| Delta rule, 32-row chunks | Run | Top-1 | Top-5 | PCC mean (least) |
+|---|---|--:|--:|--:|
+| **Fused** | `1797734515` | **95.31%** | 100% | **0.992758** (0.931510) |
+| Token rule | `1797594765` | 95.31% | | 0.991420 |
+| Q3's products | `1797601192` | 93.75% | | 0.992586 |
+| Floor | | 94.09% | | 0.98734 |
+
+The decode step there is 55.37 ms (median of 31).
+
+**8,192-token prefill 47.76 -> 41.88 s (-12.3%), not all of it this rule's.** One run (`1797736069`) of two prefills, under the
+conditions of [the 47.76 s](#qwen4-35b-a3b-an-8192-token-prefill-at-128-row-chunks-4776-s-2026-12-19-cards-0-and-1): 128-row
+chunks, an 8,320-position cache, one chunk trace, Auto blocks with no measurement. Card 0's host timing:
+
+| | Before, `1797715424` (`a0a179dc`) | With the fused rule, `1797736069` | |
+|---|--:|--:|--:|
+| 8,192-token prefill | 47,761 ms (p10 47,625, n 2) | **41,877 ms** (p10 41,779, n 2) | -12.3% |
+| Decode step at the 8,320 cache | 85.49 ms (n 31) | **84.09 ms** (83.98-84.29, n 31) | -1.6% |
+| Chunk trace: ops | 16,070 | 13,810 | -2,260 |
+| Chunk trace: entries | 72.88M | 56.91M | -21.9% |
+| Chunk trace: stream | 2,370 MB | 1,850 MB | -21.9% |
+| Decode trace: ops / entries | 6,687 / 6.45M | 6,617 / 6.32M | -70 / -2.1% |
+
+- **The difference includes main's other changes since `64b37a96`.** One can matter here: #107, an F32 expand read as a
+  zero-stride view. A decode step never runs this rule, so its 70 fewer ops and 1.4 ms are main's, most likely #107's. The
+  others should not: Qwen4 never calls the flash attention of #109 and #111, #108 is a plan and a planning test, and #115 (the
+  hang fix) was already in the baseline.
+- **The rule's own share is the four-layer A/B above: -12.8%,** on 2,040 tokens at 256-row chunks. Nothing measured it alone at
+  8k. The op counts say the rule is most of it: the A/B removed 219 ops a chunk from three DeltaNet layers, so 2,190 from the
+  model's 30, and decode's 70 make the 2,260.
+- **In time,** 5.88 s over 64 chunks is 92 ms a chunk, 3.1 ms a DeltaNet layer at 128 rows. The A/B gave 5.5 ms a layer at
+  256. Taken as proportional to rows (an assumption), that is 2.7 ms, or 5.2 of the 5.9 s.
+- **The same 32 greedy tokens** as the baseline run.
+- **One capture was refused, scattered, as in the baseline.** Both runs refused the same `sort` (n 1,024, 8,224 bytes in 3
+  programs), on unit (3, 2) here and (1, 2) there; both then captured again and stored a planned trace.
+
+**What these checks do not cover.**
+- The agreement's prompts are 19 to 27 tokens, so **every prompt is one 32-row block.** It says nothing about state carried from
   block to block inside a chunk. Only `step401` (four blocks, 128 rows, in its whole-rule case) and the derived bounds
   cover that, and for alike keys over several blocks the bound is wider than the values.
-- The 8k prefill is at 128-row chunks, which the agreement does not cover either. Its difference from 47.76 s will also
-  include main's other changes since `64b37a96` (#107's zero-stride expand, #108, #109, and #111's flash attention at
-  any block count), so the rule's own share is this section's A/B.
+- Agreement was not measured at 128-row chunks, the 8k run's size. The same greedy tokens there are weaker evidence.
 
 ## Qwen4-35B-A3B: an 8,192-token prefill at 128-row chunks, 47.76 s (2026-12-19, cards 0 and 1)
 
