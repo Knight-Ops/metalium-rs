@@ -190,6 +190,9 @@ pub struct Mesh<T: Transport> {
     /// on its first use on silicon and kept for the mesh's life: a thread
     /// spawned a call cost ~0.07-0.1 ms (run `1795972743`).
     worker: Option<Worker>,
+    /// The last [`Mesh::on_both`]: when each card's half returned and whether it issued, for a
+    /// failure's report ([`Mesh::diagnose`]). Host clock reads only; nothing on the cards.
+    last_issue: [Option<(std::time::Instant, bool)>; 2],
 }
 
 /// A job for [`Worker`]: card 1's half of one [`Mesh::each_card`], its
@@ -388,6 +391,7 @@ impl<T: Transport> Mesh<T> {
             streamed: [None, None],
             stopped: None,
             worker: None,
+            last_issue: [None; 2],
         })
     }
 
@@ -673,8 +677,10 @@ impl<T: Transport> Mesh<T> {
             c.session.defer_sync(true);
         }
         let mut issued = Ok(());
+        self.last_issue = [None; 2];
         for c in 0..2 {
             issued = f(self, c);
+            self.last_issue[c] = Some((std::time::Instant::now(), issued.is_ok()));
             if issued.is_err() {
                 break;
             }
@@ -689,6 +695,102 @@ impl<T: Transport> Mesh<T> {
             }
         }
         issued.and(finished)
+    }
+
+    /// Both cards' side of the exchanges, for a failure's report: read on the failure path only.
+    /// For each card, unit 0's last list queued and finished ([`Session::probe_unit_queue`]) and
+    /// its [`BELL`] and [`ARRIVED`] words (the doorbell its ops ring for its sender, and the
+    /// credits the other card's sender has given it), the count its ops rang, and its sender's
+    /// `ISSUED` and error words; and whether the last [`Mesh::on_both`] issued each card's half,
+    /// and the host time between the two. What tells a card that lags, a half never issued and a
+    /// credit sent but lost apart.
+    pub fn diagnose(&mut self) -> String {
+        // Each piece printed as it is read, host facts first and each card read announced before it
+        // is made, so a report cut short (a read the bus refuses) still names how far it got.
+        let mut out = Vec::new();
+        let mut say = |line: String| {
+            eprintln!("mesh diagnosis: {line}");
+            out.push(line);
+        };
+        say(match self.last_issue {
+            [Some((t0, ok0)), Some((t1, ok1))] => format!(
+                "the last exchange issued card 0's half {}, card 1's {}, {:.3} ms apart",
+                if ok0 { "ok" } else { "FAILED" },
+                if ok1 { "ok" } else { "FAILED" },
+                t1.duration_since(t0).as_secs_f64() * 1e3
+            ),
+            [Some((_, ok0)), None] => format!(
+                "the last exchange issued card 0's half {} and NOT card 1's",
+                if ok0 { "ok" } else { "FAILED" }
+            ),
+            _ => "no exchange issued since the mesh opened".to_string(),
+        });
+        for (s, c) in self.cards.iter().enumerate() {
+            let queued = c.session.probe_queued(0);
+            let names: Vec<String> = queued
+                .iter()
+                .take(20)
+                .map(|(n, w)| format!("{n} {w}"))
+                .collect();
+            say(format!(
+                "card {s} (host's record): its ops rang {:#x}; unit 0's queued lists [{}]{}",
+                c.rung,
+                names.join(", "),
+                if queued.len() > 20 { " ..." } else { "" }
+            ));
+            let units = c.session.probe_unfinished();
+            say(format!(
+                "card {s} (host's record): {} units with lists not seen finished: {}",
+                units.len(),
+                units.join("; ")
+            ));
+        }
+        for s in 0..2 {
+            let link = self.movers[s].link();
+            let end = if s == 0 { link.a } else { link.b };
+            let Card {
+                session,
+                window,
+                words,
+                ..
+            } = &mut self.cards[s];
+            if s == 1 {
+                say("reading card 1's ARC telemetry (is card 1 on the bus?)".to_string());
+                let alive = session
+                    .device()
+                    .chip_telemetry(window)
+                    .map_or_else(|e| format!("refused: {e}"), |_| "read".to_string());
+                say(format!("card 1's ARC telemetry: {alive}"));
+            }
+            say(format!("reading card {s}'s unit 0 queue"));
+            let queue = session.probe_unit_queue(0);
+            say(format!(
+                "card {s}'s unit 0 lists queued/finished {}",
+                queue.map_or("(mover not running)".to_string(), |(q, f)| format!(
+                    "{q:#x}/{f:#x}"
+                ))
+            ));
+            let d = session.device();
+            let mut read = |at: NocCoord<Noc0>, a: u64| {
+                d.read32(window, at, a)
+                    .map_or_else(|_| "?".to_string(), |v| format!("{v:#x}"))
+            };
+            say(format!(
+                "reading card {s}'s unit 0 credit words BELL and ARRIVED"
+            ));
+            let bell = read(*words, tt_isa::dm::credit_word(BELL) as u64);
+            let arrived = read(*words, tt_isa::dm::credit_word(ARRIVED) as u64);
+            say(format!("card {s}'s unit 0 BELL {bell}, ARRIVED {arrived}"));
+            // The sender's own queue words in E1's L1, read as `settle_sender` reads them: reads
+            // only, nothing of E0 or the firmware's own L1 is touched.
+            say(format!(
+                "reading card {s}'s sender (E1) ISSUED and error words"
+            ));
+            let issued = read(end.coord(), tt_isa::eth::mover::queue::ISSUED);
+            let error = read(end.coord(), tt_isa::eth::mover::ERROR);
+            say(format!("card {s}'s sender ISSUED {issued}, error {error}"));
+        }
+        out.join("; ")
     }
 
     fn load(&mut self, s: usize, list: &[Entry]) -> Result<()> {
