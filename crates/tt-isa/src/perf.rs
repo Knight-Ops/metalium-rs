@@ -8,10 +8,14 @@
 //! `tt-tests/tests/probe_counters.rs`). That a select shows the counter tt-metal names for it is still
 //! **`UNVERIFIED` here**.
 //!
-//! **Unpack's and Pack's outputs are not separate: the select decides whose window is shown.** Measured
-//! here: under select 0, Pack's cycles were the unpack bank's in all 32 reads (run 1797798726) and in the
-//! one of run 1797796893, where select 18 then showed Pack's own. So Pack is never armed or read under a
-//! select that is not Pack's: [`Bank::own_mode`].
+//! **Unpack's and Pack's outputs are one readout, and the select decides whose window it shows.** Measured
+//! here, on card 0: under selects 0 to 10 both banks' cycles are the unpack bank's window, and under 11 to
+//! 18 both are the pack bank's (run 1797799471, every select of both banks). Before that, Pack's cycles
+//! under select 0 were Unpack's in all 32 reads of run 1797798726, and in run 1797796893 select 18 showed
+//! Pack's own. So a select of the other bank's slices, set on either bank, shows the other bank. Pack is
+//! armed and read under one of its own ([`Bank::own_mode`]); Unpack's are 0 to 10. No bank's first read is
+//! stale (all five right at the first read, after the stops and after the selects), and a bank's cycles can
+//! be read while it counts: they rise, about 55 cycles a read apart (run 1797799473).
 //!
 //! The debug block holds resets and reset vectors beside the counters, so nothing outside this module's
 //! two lists may be sampled: [`may_read`] and [`may_write`].
@@ -89,8 +93,9 @@ impl Bank {
         }
     }
 
-    /// The `mode` word to arm the bank with: a select of its own, so that its cycles are its own. Select
-    /// 0 is not Pack's: under it Pack's outputs show the unpack bank's (see the module's notes).
+    /// The `mode` word to arm the bank with: a select of its own, so that its cycles are its own. Selects
+    /// 0 to 10 are Unpack's and 11 to 18 Pack's, whichever of the two banks they are set on (see the
+    /// module's notes).
     pub const fn own_mode(self) -> u32 {
         match self {
             Bank::Pack => Counter::PACKER.mode_word(),
