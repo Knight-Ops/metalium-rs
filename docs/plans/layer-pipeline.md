@@ -1,6 +1,6 @@
 # A layer pipeline over the two cards
 
-Status: **built for Qwen4, off by default; four layers run on the cards, the whole model not yet** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
+Status: **built for Qwen4, off by default; the whole model's 8k prefill 27.56 -> 16.21 s (-41%), decode level in one pair** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
 by id (`Topology::TensorParallel`), stays the default and is unchanged.
 
 Each card holds half the layers, whole. A prompt's chunks overlap: while card 1 runs a chunk's later layers, card 0 runs the next chunk's earlier ones. A decode
@@ -36,6 +36,23 @@ step is the two stages in turn.
 | The four layers' logits are one card's bit for bit | `silicon_pipeline_qwen4` (cards, `1797748403`) |
 | The whole model is within the tensor-parallel gate's floors | `silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers` (**not run**) |
 
+## Measured: the whole model
+
+8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, one lock, one build (`bdb269d8`: main `5bade089` with this branch, #116, #134 and #136), two prefills and 93
+decode steps an arm (`1797754379`, `1797755719`).
+
+| | Today, two cards | Pipeline | |
+|---|--:|--:|--:|
+| 8k prefill | 27.56 s | **16.21 s** | -41.2% |
+| Decode step | 84.13 ms | 84.31 ms | +0.2% |
+| Load, build | 114 s, 1,094 s | 111 s, 626 s | |
+
+- **The two cards are even:** a full slot is card 0's 484 ms beside card 1's 473. Over the prefill the stages' difference costs 0.34 s, the hops 43 ms, the host between slots 12 ms.
+- **Room:** 1.37 and 1.41 GB of GDDR free on the fullest channels, chunk traces of 1.60 and 1.55 GB, 63,837 and 58,788 program restores a chunk, one capture refused and repeated a card.
+- The greedy tokens are today's up to the 25th and then differ: the two sum the experts' halves in another order. Agreement with the reference model decides, below.
+- **Four layers times ten is not forty.** 33 of the 125 ms four layers take a chunk come once (the n-gram rows, masks, embedding, head, and a replay's start): a layer is 23.1 ms. Scaling all of it
+  predicted 20.8 s.
+
 ## Measured: Qwen4's first four layers
 
 8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, one run an arm (two prefills, 93 decode steps). Main with #114, #116 and #134 (`1797750088`, `1797750306`,
@@ -69,4 +86,7 @@ step is the two stages in turn.
 - [x] Qwen4's stages and their traced generator
 - [x] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
 - [ ] The whole model against the kill lines
+  - [x] The 8k prefill gains 20% or more: 41.2%
+  - [ ] A decode step at most 1% slower: +0.2%, within the 2.2% two runs of one build have differed by, so a pair in the other order decides
+  - [ ] Agreement within the tensor-parallel gate's floors
 - [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)
