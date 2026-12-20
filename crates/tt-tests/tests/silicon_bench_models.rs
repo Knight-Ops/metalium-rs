@@ -3132,6 +3132,9 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 shapes = shapes.with_steps(&list(v));
             }
             burn_tt::reset_fusion_counters();
+            // `TT_SPACE_REPORT=1`: each capture's program bytes a unit, by op (`SPACE` lines).
+            let space = std::env::var("TT_SPACE_REPORT").is_ok_and(|v| v == "1");
+            tt_kernels::session::probe_space_report(space);
             let t0 = Instant::now();
             let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
             report(
@@ -3140,9 +3143,26 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 "host",
                 Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
             );
+            tt_kernels::session::probe_space_report(false);
+            match burn_tt::gddr_free_bytes(d) {
+                Ok((fullest, all)) => eprintln!(
+                    "{name}, built: GDDR free {:.4} GB, {:.4} GB on the fullest channel",
+                    all as f64 / 1e9,
+                    fullest as f64 / 1e9
+                ),
+                Err(e) => eprintln!("{name}, built: GDDR free unknown ({e})"),
+            }
+            // Program bytes written back since `before`, by the host and by the B movers.
+            let restored = |before: (u64, u64), what: &str| {
+                let now = burn_tt::probe_restored_bytes(d).unwrap();
+                let (host, movers) = (now.0 - before.0, now.1 - before.1);
+                eprintln!("{name}, {what}: restored program bytes {host} host, {movers} movers");
+                now
+            };
             eprintln!("{}", burn_tt::startup::report());
             eprintln!("fused at build: {:?}", burn_tt::fused_counts());
             let mut steps = Vec::new();
+            let mut put_back = burn_tt::probe_restored_bytes(d).unwrap();
             for i in 0..samples {
                 evict();
                 let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
@@ -3151,6 +3171,7 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 }
                 steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
             }
+            put_back = restored(put_back, &format!("{samples} generations of 32 tokens"));
             let steps = Stats::of(steps);
             screen.took("decode step", layers, steps.median);
             report(&format!("{name}, decode step, traced"), "ms", "host", steps);
@@ -3180,6 +3201,8 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                         g.generate_tokens(&prompt, 1).unwrap().times[0].as_secs_f64() * 1e3
                     })
                     .collect();
+                let what = format!("{prefills} prefills of {prefill_len} tokens");
+                put_back = restored(put_back, &what);
                 let first = Stats::of(first);
                 screen.took(
                     &format!("prefill of {prefill_len} tokens"),

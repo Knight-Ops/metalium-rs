@@ -2359,3 +2359,19 @@ passed, bit for bit against the composition. ttsim's negative control (`probe_pr
 steps the counter) catches 4 of 6 columns. A kernel that keeps state in Dst beyond the packer's rows may rely on
 this for a kernel's columns. Nothing here covers the row across programs or ops, so establish it each kernel, as
 the lanes kernel does.
+
+## A tile's hardware counters: the pack bank needs a select of its own (2026-12-20, card 0)
+
+A Tensix tile has five banks of hardware counters (`tt_isa::perf`). Each has its own registers, but the unpack and the pack bank share
+one readout, and the select decides whose window it shows. Selects 0 to 10 show the unpack bank's, 11 to 18 the pack bank's, whichever
+of the two banks the select is set on: both banks were taken through every select from 0 to 18 (run `1797799471`). Found the hard way:
+with Pack's select at 0, its cycle count was the unpack bank's in all 32 reads, whichever bank was read before and whether or not its
+mode had just been written (run `1797798726`), and select 18 showed Pack's own (run `1797796893`).
+
+Nothing looks wrong when this happens: the number is a plausible window, only another bank's. So a bank is armed with a select of its own
+(`Bank::own_mode`), and never with 0 for Pack. tt-metal describes one shared readout of 21 slices for a different chip, Quasar. For
+Blackhole the border is what run `1797799471` shows; no document says it.
+
+The rest is as the registers suggest. No first read is stale: all five banks read right at the first read, straight after the stops and
+after the selects (run `1797799471`). A bank's cycles can be read while it counts and rise between reads, about 55 cycles a read apart
+(run `1797799473`), so a sampler need not stop a bank to read it. A select leaves a stopped window's cycles as they are (run `1797799472`).

@@ -54,6 +54,7 @@ pub mod entries;
 pub mod layers;
 pub mod limits;
 pub mod mover;
+pub mod pairs;
 pub mod products;
 pub mod replays;
 pub mod traffic;
@@ -2217,6 +2218,8 @@ pub struct OpInfo {
     pub reuse: Reuse,
     /// Its bytes by who wrote them and whether they are read again (`trace::OpRecord::traffic`).
     pub traffic: traffic::Traffic,
+    /// The ops whose values it reads (`trace::OpRecord::made_by`).
+    pub made_by: Vec<pairs::MadeBy>,
     /// How its products were cut into work (`trace::OpRecord::products`).
     pub products: Vec<crate::tensor::ProductPlan>,
     /// The programs it was the first to place on some unit, by hash.
@@ -3160,6 +3163,17 @@ impl TraceSamples {
     /// Ops that at least one replay stamped.
     pub fn covered(&self) -> usize {
         self.samples.iter().filter(|s| !s.is_empty()).count()
+    }
+
+    /// The replays in which the window passes over every op once, if it moves (a segmented trace
+    /// profiled with windows): the window starts where the last ended and wraps to the first op,
+    /// so these replays stamp each op exactly once. 1 for a trace stamped whole.
+    pub fn windows(&self) -> usize {
+        if self.segmented {
+            windows(&self.stamps)
+        } else {
+            1
+        }
     }
 }
 
@@ -4831,6 +4845,7 @@ impl ProfileReport {
             self.phases_table(&mut out, t);
             self.entries_table(&mut out, t);
             self.traffic_table(&mut out, t);
+            self.pairs_table(&mut out, t);
             self.limits_table(&mut out, t);
             self.mover_table(&mut out, t);
             self.channels_table(&mut out, t);

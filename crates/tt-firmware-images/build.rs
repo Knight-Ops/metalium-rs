@@ -45,6 +45,9 @@ const BINARIES: &[&str] = &[
 /// `.ttinsn` words the gate admits (`check_ttinsn_blocks`).
 const TTINSN_IMAGE: &str = "ttinsn_t1";
 
+/// The one image the `profile` feature adds: the performance counters' first-access probe.
+const COUNTER_IMAGE: &str = "counter_probe_b";
+
 const TARGET: &str = "riscv32im-unknown-none-elf";
 
 fn main() {
@@ -73,7 +76,8 @@ fn main() {
         features.push("ttinsn-experiment");
     }
     // Stamping is compiled in only for profiling (`tt-firmware`'s `profile`).
-    if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
+    let profile = std::env::var_os("CARGO_FEATURE_PROFILE").is_some();
+    if profile {
         features.push("profile");
     }
     if !features.is_empty() {
@@ -106,7 +110,8 @@ fn main() {
     let binaries = BINARIES
         .iter()
         .copied()
-        .chain(experiment.then_some(TTINSN_IMAGE));
+        .chain(experiment.then_some(TTINSN_IMAGE))
+        .chain(profile.then_some(COUNTER_IMAGE));
     // Development A/B only: `TT_FIRMWARE_OVERRIDE=<dir>` embeds the ELFs of the given names found
     // in `<dir>` (another tree's build, e.g. `target/fw-size/safe/riscv32im-unknown-none-elf/release`)
     // instead of this tree's, through the same instruction gate. Code placement moves the movers'
