@@ -202,6 +202,15 @@ impl Tensor {
         sets.next().is_some_and(|first| sets.all(|s| s == first))
     }
 
+    /// Whether some tile of it is read on more than one unit, over all its readers: a producer then
+    /// writes that tile once for each.
+    pub fn fans(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        self.read_by()
+            .values()
+            .any(|tiles| tiles.iter().any(|&t| !seen.insert(t)))
+    }
+
     /// GDDR bytes its uses move: `[read, written]`.
     pub fn gddr_bytes(&self) -> [u64; 2] {
         self.uses
@@ -948,6 +957,33 @@ fn root(parent: &mut [usize], mut t: usize) -> usize {
     t
 }
 
+/// The tensors that share an address: under a `period`, those at one place of two layers (the `j`th
+/// tensor op `k` touches, and the `j`th the op a period later does); each on its own without one.
+fn classes(g: &Graph, period: Option<Period>) -> Vec<Vec<usize>> {
+    let n = g.tensors.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    if let Some(per) = period {
+        for k in per.span() {
+            let next = k + per.p;
+            if !per.span().contains(&next) {
+                continue;
+            }
+            for (&a, &b) in g.ops[k].tensors.iter().zip(&g.ops[next].tensors) {
+                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                if ra != rb {
+                    parent[ra.max(rb)] = ra.min(rb);
+                }
+            }
+        }
+    }
+    let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for t in 0..n {
+        let r = root(&mut parent, t);
+        classes.entry(r).or_default().push(t);
+    }
+    classes.into_values().collect()
+}
+
 /// The most a region at the top of an arena ending at `data_end` can take with every op of `g`
 /// laid out as it was: `data_end` less the highest of the ops' needs
 /// ([`crate::trace::OpRecord::l1_need`], the lowest arena end each op's layouts stand at), in whole
@@ -1002,7 +1038,7 @@ impl Plan {
             });
             eprintln!("RESIDENCY graph {} ({written:?})", path.display());
         }
-        let plan = Self::make_rows_timed(g, budget, rows, capable);
+        let plan = Self::make_rows_timed(g, budget, rows, capable, true);
         if graphs_dir().is_some() {
             eprintln!(
                 "RESIDENCY planned {} ops, {} tensors in {:.3} s",
@@ -1019,6 +1055,7 @@ impl Plan {
         budget: u64,
         rows: Rows,
         capable: impl Fn(&Op, &Use) -> bool,
+        put_back: bool,
     ) -> Plan {
         let period = crate::startup::timed(crate::startup::Stage::Period, || {
             period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>())
@@ -1049,6 +1086,9 @@ impl Plan {
         if period.is_some() && candidates.iter().any(|(p, pinned)| !pinned && room(p)) {
             candidates.push((make(None, LeaveOut::LeastSpared), false));
         }
+        if put_back {
+            candidates = Self::filled(g, candidates);
+        }
         let spared = |p: &Plan| p.gddr_avoided(g).iter().sum::<u64>();
         let mut best = 0;
         for (i, (p, _)) in candidates.iter().enumerate() {
@@ -1061,6 +1101,146 @@ impl Plan {
             plan
         } else {
             Plan { period, ..plan }.unpinned()
+        }
+    }
+
+    /// Each candidate with what fits beside it put back ([`Plan::put_back`]), in order; then, where
+    /// one left something out for room, the same from an empty region, pinned and not.
+    fn filled(g: &Graph, candidates: Vec<(Plan, bool)>) -> Vec<(Plan, bool)> {
+        let mut empty: Vec<(Plan, bool)> = Vec::new();
+        for (p, pinned) in &candidates {
+            if p.place.contains(&Place::Gddr(Reason::Room))
+                && !empty.iter().any(|(_, other)| other == pinned)
+            {
+                let mut e = p.clone();
+                for place in &mut e.place {
+                    if matches!(place, Place::Resident { .. }) {
+                        *place = Place::Gddr(Reason::Room);
+                    }
+                }
+                e.held.clear();
+                e.region = 0;
+                empty.push((e, *pinned));
+            }
+        }
+        let mut all: Vec<(Plan, bool)> = candidates.into_iter().chain(empty).collect();
+        for (p, pinned) in &mut all {
+            p.put_back(g);
+            // Repeats that hold different tensors at one op cannot see the same addresses. Their
+            // plan is as good without the claim, and refused with it.
+            if *pinned && matches!(p.check(g), Err(Hazard::NotPeriodic { .. })) {
+                p.pinned = false;
+                *pinned = false;
+            }
+        }
+        all
+    }
+
+    /// Put back what the fit left out for room ([`Reason::Room`]) wherever it fits beside what is
+    /// resident, the most GDDR bytes spared a byte of region held an op first. The fit leaves
+    /// tensors out until the rest fit and stops there: of an Inkling 2 Mini chunk of 512 rows it
+    /// used 19 of the region's 96 KiB on average. Nothing resident moves.
+    ///
+    /// Only tensors no tile of which is read on two units: a write that fans out to its readers can
+    /// cost more than the GDDR traffic it spares (`docs/learnings/failed-approaches.md`, "A
+    /// residency-planned prefill chunk"). Under a period's pinning a class goes back whole, at one
+    /// address, or not at all. A place nothing used within [`NEAR_OPS`] ops is taken first
+    /// ([`repair`]'s rule), then any that is free.
+    fn put_back(&mut self, g: &Graph) {
+        let period = self.period.filter(|_| self.pinned);
+        struct Out {
+            members: Vec<usize>,
+            lives: Vec<(usize, usize)>,
+            bytes: u64,
+            spared: u64,
+            /// `bytes` held for this many ops.
+            held: u128,
+        }
+        let mut out: Vec<Out> = classes(g, period)
+            .into_iter()
+            .filter(|m| {
+                m.iter()
+                    .all(|&t| self.place[t] == Place::Gddr(Reason::Room) && !g.tensors[t].fans())
+            })
+            .map(|members| {
+                let lives: Vec<(usize, usize)> = members
+                    .iter()
+                    .filter_map(|&t| g.tensors[t].lifetime())
+                    .collect();
+                let of = |f: fn(&Tensor) -> u64| members.iter().map(move |&t| f(&g.tensors[t]));
+                let bytes = of(Tensor::bytes_a_unit).max().unwrap_or(0);
+                let spared = of(|t| t.gddr_bytes().iter().sum()).sum();
+                let ops: usize = lives.iter().map(|(a, b)| b - a + 1).sum();
+                Out {
+                    held: bytes as u128 * ops as u128,
+                    members,
+                    lives,
+                    bytes,
+                    spared,
+                }
+            })
+            .filter(|c| c.bytes > 0 && c.bytes <= self.budget)
+            .collect();
+        // `spared / held`, compared across; the first tensor's on a tie.
+        out.sort_by(|a, b| {
+            (b.spared as u128 * a.held)
+                .cmp(&(a.spared as u128 * b.held))
+                .then(a.members[0].cmp(&b.members[0]))
+        });
+        // What is placed, found by the buckets of ops its lifetimes touch: `(lifetime, range)`.
+        let last = g.ops.len() / BUCKET_OPS;
+        let bucket = |op: usize| (op / BUCKET_OPS).min(last);
+        type Placed = ((usize, usize), (u64, u64));
+        let mut buckets: Vec<Vec<Placed>> = vec![Vec::new(); last + 1];
+        let note = |buckets: &mut Vec<Vec<Placed>>, life: (usize, usize), range| {
+            for placed in &mut buckets[bucket(life.0)..=bucket(life.1)] {
+                placed.push((life, range));
+            }
+        };
+        let mut class = 0;
+        for (t, p) in self.place.iter().enumerate() {
+            if let Place::Resident {
+                class: c,
+                offset,
+                bytes,
+            } = *p
+            {
+                class = class.max(c + 1);
+                if let Some(life) = g.tensors[t].lifetime() {
+                    note(&mut buckets, life, (offset, offset + bytes));
+                }
+            }
+        }
+        let mut conflicts: Vec<(u64, u64)> = Vec::new();
+        for c in out {
+            let at = [NEAR_OPS, 0].into_iter().find_map(|by| {
+                conflicts.clear();
+                for &(s, e) in &c.lives {
+                    for placed in &buckets[bucket(s.saturating_sub(by))..=bucket(e + by)] {
+                        conflicts.extend(
+                            placed
+                                .iter()
+                                .filter(|((a, b), _)| s <= b + by && *a <= e + by)
+                                .map(|&(_, range)| range),
+                        );
+                    }
+                }
+                let at = lowest_free(&mut conflicts, c.bytes);
+                (at + c.bytes <= self.budget).then_some(at)
+            });
+            let Some(offset) = at else { continue };
+            for &t in &c.members {
+                self.place[t] = Place::Resident {
+                    class,
+                    offset,
+                    bytes: c.bytes,
+                };
+            }
+            for &life in &c.lives {
+                note(&mut buckets, life, (offset, offset + c.bytes));
+            }
+            self.region = self.region.max(offset + c.bytes);
+            class += 1;
         }
     }
 
@@ -1115,30 +1295,7 @@ impl Plan {
                 reason[t] == Some(Reason::NeverRead) && g.tensors[t].uses.iter().all(|u| u.plain)
             })
             .collect();
-        // Tensors at one place of two layers share an address: the `j`th tensor op `k` touches,
-        // and the `j`th the op a period later does.
-        let n = g.tensors.len();
-        let mut parent: Vec<usize> = (0..n).collect();
-        if let Some(per) = period {
-            for k in per.span() {
-                let next = k + per.p;
-                if !per.span().contains(&next) {
-                    continue;
-                }
-                for (&a, &b) in g.ops[k].tensors.iter().zip(&g.ops[next].tensors) {
-                    let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-                    if ra != rb {
-                        parent[ra.max(rb)] = ra.min(rb);
-                    }
-                }
-            }
-        }
-        let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for t in 0..n {
-            let r = root(&mut parent, t);
-            classes.entry(r).or_default().push(t);
-        }
-        let mut classes: Vec<Vec<usize>> = classes.into_values().collect();
+        let mut classes = classes(g, period);
         for members in &classes {
             if members.len() > 1 && members.iter().any(|&t| reason[t].is_some()) {
                 for &t in members {
@@ -2961,10 +3118,12 @@ mod tests {
             let t1 = std::time::Instant::now();
             let checked = plan.check(&g);
             let check_secs = t1.elapsed().as_secs_f64();
+            // The fit alone, before the put-back: what the references give.
+            let fit = Plan::make_rows_timed(&g, budget, rows, |_, u| u.plain, false);
             if std::env::var_os("TT_RESIDENCY_CERTIFY").is_some() {
                 let t2 = std::time::Instant::now();
                 let old = Plan::make_rows_certified(&g, budget, rows, |_, u| u.plain);
-                assert_same_plan(&plan, &old, &path.display().to_string());
+                assert_same_plan(&fit, &old, &path.display().to_string());
                 eprintln!(
                     "BENCH {}: the certified reference's plan ({:.1} s)",
                     path.display(),
@@ -2973,20 +3132,39 @@ mod tests {
             }
             if std::env::var_os("TT_RESIDENCY_COMPARE").is_some() {
                 let old = Plan::make_rows_reference(&g, budget, rows, |_, u| u.plain);
-                assert_same_plan(&plan, &old, &path.display().to_string());
+                assert_same_plan(&fit, &old, &path.display().to_string());
                 eprintln!("BENCH {}: the reference's plan", path.display());
+            }
+            // Each tensor's decision, its bytes a unit and the ops that use it (`TT_RESIDENCY_PLACES=1`).
+            if std::env::var_os("TT_RESIDENCY_PLACES").is_some() {
+                for (t, p) in plan.place.iter().enumerate() {
+                    let x = &g.tensors[t];
+                    let ops: Vec<String> = x.uses.iter().map(|u| u.op.to_string()).collect();
+                    let what = match p {
+                        Place::Resident { .. } if plan.held.contains_key(&t) => "Held".to_string(),
+                        Place::Resident { .. } => "Resident".to_string(),
+                        Place::Gddr(r) => format!("{r:?}"),
+                    };
+                    eprintln!(
+                        "PLACE\t{t}\t{what}\t{}\t{:?}\t{}",
+                        x.bytes_a_unit(),
+                        x.gddr_bytes(),
+                        ops.join(",")
+                    );
+                }
             }
             let resident = plan.resident().count();
             eprintln!(
                 "BENCH {}: {} ops, {} tensors, budget {budget}: planned in {secs:.3} s; region {}, \
-                 {resident} resident, {} dropped, gddr avoided {:?}, pinned {}, signature {:#x}, check \
-                 {:?} in {check_secs:.3} s",
+                 {resident} resident, {} dropped, gddr avoided {:?} (the fit alone {:?}), pinned {}, signature \
+                 {:#x}, check {:?} in {check_secs:.3} s",
                 path.file_name().unwrap().to_string_lossy(),
                 g.ops.len(),
                 g.tensors.len(),
                 plan.region,
                 plan.dropped.len(),
                 plan.gddr_avoided(&g),
+                fit.gddr_avoided(&g),
                 plan.pinned,
                 plan.signature(&g),
                 checked
@@ -3122,7 +3300,7 @@ mod tests {
             for budget in [0, SLOT, 3 * SLOT, all / 7, all / 3, all / 2, all + SLOT] {
                 for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
                     let capable = |_: &Op, u: &Use| u.plain;
-                    let new = Plan::make_rows(&g, budget, rows, capable);
+                    let new = Plan::make_rows_timed(&g, budget, rows, capable, false);
                     let old = Plan::make_rows_reference(&g, budget, rows, capable);
                     let what = format!("seed {seed}, {layers}x{body}, budget {budget}, {rows:?}");
                     assert_same_plan(&new, &old, &what);
@@ -3424,6 +3602,96 @@ mod tests {
             }
         }
         assert_eq!(separated, 180);
+    }
+
+    /// The put-back over random graphs: it never spares less than the fit alone, its plans pass
+    /// [`Plan::check`] wherever the fit's do, they stay in the budget, what the kept plan adds to its
+    /// own fit fans out to no one, and nothing is left out that still fits.
+    #[test]
+    fn the_put_back_only_adds_and_keeps_the_rules() {
+        let (mut more, mut checked) = (0, 0);
+        for seed in 0..120u64 {
+            let g = random_graph(
+                seed * 7919 + 3,
+                2 + seed as usize % 5,
+                3 + seed as usize % 9,
+            );
+            let all: u64 = g.tensors.iter().map(|t| t.bytes_a_unit()).sum();
+            let spared = |p: &Plan| p.gddr_avoided(&g).iter().sum::<u64>();
+            for budget in [0, SLOT, 3 * SLOT, all / 7, all / 3, all + SLOT] {
+                for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
+                    let what = format!("seed {seed}, budget {budget}, {rows:?}");
+                    let capable = |_: &Op, u: &Use| u.plain;
+                    let fit = Plan::make_rows_timed(&g, budget, rows, capable, false);
+                    let full = Plan::make_rows_timed(&g, budget, rows, capable, true);
+                    assert!(spared(&full) >= spared(&fit), "{what}");
+                    more += usize::from(spared(&full) > spared(&fit));
+                    assert!(full.region <= budget, "{what}");
+                    let mut filled = fit.clone();
+                    filled.put_back(&g);
+                    for (t, (a, b)) in fit.place.iter().zip(&filled.place).enumerate() {
+                        if a != b {
+                            assert_eq!(*a, Place::Gddr(Reason::Room), "{what}: tensor {t}");
+                            assert!(!g.tensors[t].fans(), "{what}: tensor {t}");
+                        }
+                    }
+                    if fit.check(&g).is_ok() {
+                        for p in [&filled, &full] {
+                            p.check(&g).unwrap_or_else(|e| panic!("{what}: {e}"));
+                        }
+                        checked += 1;
+                    }
+                    let mut again = full.clone();
+                    again.put_back(&g);
+                    assert_eq!(again.place, full.place, "{what}: something still fitted");
+                }
+            }
+        }
+        assert!(
+            more > 100 && checked > 1000,
+            "{more} better, {checked} checked"
+        );
+    }
+
+    /// Three tiles live at once where two fit, then one alone: the fit leaves out the tensor held
+    /// longest; the one it dropped on the way that still fits goes back. **Control:** put on the
+    /// resident one's bytes instead, the plan is refused.
+    #[test]
+    fn what_fits_beside_the_rest_goes_back() {
+        // `a` (2 tiles, ops 0-3) meets `b` (1 tile, ops 1-2); `c` (2 tiles, ops 4-5) meets neither.
+        let g = graph(
+            &[2, 1, 2],
+            &[
+                ("p", &[(0, 0, true, &[0, 1])]),
+                ("q", &[(1, 0, true, &[0])]),
+                ("r", &[(1, 0, false, &[0])]),
+                ("s", &[(0, 0, false, &[0, 1])]),
+                ("t", &[(2, 0, true, &[0, 1])]),
+                ("u", &[(2, 0, false, &[0, 1])]),
+            ],
+        );
+        let mut p = Plan::make_rows_timed(&g, 3 * ONE, Rows::Multicast, |_, _| true, false);
+        assert!(p.place.iter().all(|p| matches!(p, Place::Resident { .. })));
+        // As a fit that had left `b` out would give it.
+        let b_at = p.place[1];
+        p.place[1] = Place::Gddr(Reason::Room);
+        p.put_back(&g);
+        assert!(matches!(p.place[1], Place::Resident { .. }), "{b_at:?}");
+        p.check(&g).unwrap();
+        let mut bad = p.clone();
+        let at = offset(&p, 0);
+        if let Place::Resident { offset, .. } = &mut bad.place[1] {
+            *offset = at;
+        }
+        assert!(matches!(bad.check(&g), Err(Hazard::Overlap { .. })));
+        // Read on two units, it stays out.
+        let mut g2 = g.clone();
+        let reads = &mut g2.tensors[1].uses[1].reads;
+        let tiles = reads[&0].clone();
+        reads.insert(1, tiles);
+        p.place[1] = Place::Gddr(Reason::Room);
+        p.put_back(&g2);
+        assert_eq!(p.place[1], Place::Gddr(Reason::Room));
     }
 
     /// The negative control: a repair that ignored the budget (`a` moved off `b`'s slot with room

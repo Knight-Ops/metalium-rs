@@ -118,6 +118,11 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
   a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
+- [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
+  - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, ttsim and dry run).
+  - [ ] Its card 0 gates, and a six-layer chunk timed at 512 rows.
+  - [ ] A limit an op instead of one for the trace, for tensors written and read on the same unit only. Estimated 7.8 GB of
+    29.6 kept on that chunk, against 5.7. Needs a gate that a peer's write after a pruned barrier cannot land on one.
 - [ ] **A probe.** `[2048,2048]@[2048,16384]` and `[2048,8192]@[8192,2048]` on a grid rectangle (8x8, 8x12, 10x12), BF16-HiFi2 and BF16 x BFP8 LoFi:
   - `A` multicast along rows and `B` down columns from one sender per strip (`WRITE_L1_MCAST`, credit-gated);
   - uniform blocks, a unit running one job fewer where they do not divide the grid;
