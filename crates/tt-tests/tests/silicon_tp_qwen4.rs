@@ -177,6 +177,26 @@ fn teacher(model: &Qwen4<Flex>) -> Vec<Vec<Vec<f32>>> {
               qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4"
 )]
 fn the_whole_model_on_two_cards_agrees_with_transformers() {
+    the_whole_model_agrees(&shapes());
+}
+
+/// The same claims, floors and prompts with each prompt one 32-row chunk: from
+/// `qwen35::DELTA_BLOCK_ROWS` rows the DeltaNets run the chunkwise delta rule
+/// (compute-bound-prefill.md Q3), which 8- and 16-row chunks never reach. The prompts are 19 to 27
+/// tokens, so each chunk has padding rows.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4"
+)]
+fn the_whole_model_in_chunks_of_32_rows_agrees_with_transformers() {
+    the_whole_model_agrees(&Shapes::new(64, &[32]).with_prefixes(&[]));
+}
+
+/// The whole model on two cards, traced for `shapes`, against HuggingFace and burn-flex's emulated
+/// model over the prompt set.
+fn the_whole_model_agrees(shapes: &Shapes) {
     let layers = QWEN4_35B_A3B.mixer.layers;
     let numerics = burn_tt::Numerics::Performance;
     let emulated = tt_ttsim::outside_fork(|| {
@@ -222,7 +242,7 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
         free("loaded");
         burn_tt::set_capture_reuse(d, true).unwrap();
         let t0 = std::time::Instant::now();
-        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
+        let g = TracedGenerator::<_, TtBackend>::new(&model, shapes, &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         free("traced");
@@ -269,9 +289,10 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
         }
         let a = agreement(&CASES, &got, &emulated);
         println!(
-            "MEASURE tp qwen4: the whole model on two cards, BFP8 experts dealt by id, against \
-             HuggingFace, PCC against the emulated model: {a} (the emulated model's own: \
-             {baseline})"
+            "MEASURE tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts \
+             dealt by id, against HuggingFace, PCC against the emulated model: {a} (the emulated \
+             model's own: {baseline})",
+            shapes.chunks
         );
 
         let free_run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
