@@ -18,6 +18,18 @@ fn finish_plan<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
     bench: &str,
     g: &TracedGenerator<'_, M, B>,
 ) -> Vec<TracePlan> {
+    let traces = traces_of(g);
+    let report = burn_tt::startup::report();
+    let dir = tt_tests::plan::plan_dir();
+    let written = write_plan(&dir, bench, &traces, &report, &CostModel::from_env()).unwrap();
+    eprintln!("plan written: {} files in {}", written.len(), dir.display());
+    traces
+}
+
+/// `g`'s traces, as a plan takes them.
+fn traces_of<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
+    g: &TracedGenerator<'_, M, B>,
+) -> Vec<TracePlan> {
     let ops: std::collections::HashMap<String, Vec<burn_tt::OpRecord>> =
         g.trace_ops().unwrap().into_iter().collect();
     let footprints: std::collections::HashMap<String, _> = g
@@ -26,8 +38,7 @@ fn finish_plan<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
         .into_iter()
         .flat_map(|s| s.traces)
         .collect();
-    let traces: Vec<TracePlan> = g
-        .trace_ids()
+    g.trace_ids()
         .into_iter()
         .map(|(name, id)| TracePlan {
             ops: ops.get(&name).cloned().unwrap_or_default(),
@@ -35,12 +46,88 @@ fn finish_plan<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
             name,
             id,
         })
-        .collect();
-    let report = burn_tt::startup::report();
-    let dir = tt_tests::plan::plan_dir();
-    let written = write_plan(&dir, bench, &traces, &report, &CostModel::from_env()).unwrap();
-    eprintln!("plan written: {} files in {}", written.len(), dir.display());
-    traces
+        .collect()
+}
+
+/// [`finish_plan`]; with `held`, also the same build by the residency fit alone
+/// (`residency::probe_put_back`), to whose estimate every trace is held: bytes spared are not time,
+/// and a plan that spares more can be slower (`docs/completed-plans/planned-l1-residency.md`, "The
+/// put-back").
+fn finish_plan_held<'m, M: tt_models::generate::FixedShapeDecoder<B> + 'm, B: TracedBackend>(
+    bench: &str,
+    held: bool,
+    build: impl Fn() -> TracedGenerator<'m, M, B>,
+) {
+    let alone = held.then(|| {
+        tt_kernels::residency::probe_put_back(false);
+        let traces = traces_of(&build());
+        tt_kernels::residency::probe_put_back(true);
+        traces
+    });
+    let filled = finish_plan(bench, &build());
+    let cost = CostModel::from_env();
+    let mut slower = Vec::new();
+    for (a, f) in alone.iter().flatten().zip(&filled) {
+        assert_eq!(a.name, f.name);
+        let (fit, put_back) = (a.est_us(&cost), f.est_us(&cost));
+        let line = format!(
+            "{}: {put_back:.1} us with the put-back, {fit:.1} without, {} and {} barriers",
+            f.name,
+            f.ops.len(),
+            a.ops.len()
+        );
+        eprintln!("PUT-BACK {line}");
+        if put_back > fit {
+            slower.push(line);
+        }
+    }
+    assert!(slower.is_empty(), "the put-back slows a plan: {slower:#?}");
+}
+
+/// What a gate plans where the caller names nothing else.
+fn env_default(pairs: &[(&str, &str)]) {
+    for (key, value) in pairs {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+/// The residency put-back raises no trace's estimate, for Qwen4's first four layers over two cards:
+/// decode steps and a 256-row chunk at 8,448 positions. **It compares modelled times, not measured
+/// ones:** unless `TT_PLAN_COST` names a fitted model, a flat 25 us a barrier run decides most of it. A
+/// guard against surprises (filling every candidate plan and keeping the one that spared the most
+/// failed it, on 15 more barriers a step), not evidence that a plan is faster. Run it with a change to
+/// `residency.rs`: it needs the weights, so no CI runs it.
+#[test]
+#[ignore = "a gate on plans: cargo xtask plan --blocks none --filter the_put_back_slows_no_qwen4_plan"]
+fn the_put_back_slows_no_qwen4_plan() {
+    env_default(&[
+        ("TT_TOPOLOGY", "tp:0,1"),
+        ("TT_QWEN4_LAYERS", "4"),
+        ("TT_GEN_MAX_LEN", "8448"),
+        ("TT_GEN_CHUNKS", "256"),
+        ("TT_GEN_PREFIXES", ""),
+        ("TT_GEN_STEPS", "64"),
+    ]);
+    qwen4_on::<burn_tt::TtBackend>(true);
+}
+
+/// [`the_put_back_slows_no_qwen4_plan`] for Inkling 2 Mini's first six layers: decode steps and a
+/// 512-row chunk.
+#[test]
+#[ignore = "a gate on plans: cargo xtask plan --blocks none --filter the_put_back_slows_no_inkling_plan"]
+fn the_put_back_slows_no_inkling_plan() {
+    env_default(&[
+        ("TT_TOPOLOGY", "tp:0,1"),
+        ("TT_INKLING_LAYERS", "6"),
+        ("TT_INKLING_EXPERTS", "bfp8"),
+        ("TT_SECTIONS", "1"),
+        ("TT_GEN_MAX_LEN", "9216"),
+        ("TT_GEN_CHUNKS", "512"),
+        ("TT_GEN_STEPS", "64"),
+    ]);
+    inkling_on(true);
 }
 
 /// `silicon_bench_models::bench_config`: every tile, unless `TT_TILES` says otherwise.
@@ -61,13 +148,13 @@ fn bench_config() -> Config {
 #[ignore = "a plan: cargo xtask plan --filter qwen4_traced_generation"]
 fn qwen4_traced_generation() {
     if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "1") {
-        qwen4_on::<burn_tt::Tt>();
+        qwen4_on::<burn_tt::Tt>(false);
     } else {
-        qwen4_on::<burn_tt::TtBackend>();
+        qwen4_on::<burn_tt::TtBackend>(false);
     }
 }
 
-fn qwen4_on<B: TracedBackend>() {
+fn qwen4_on<B: TracedBackend>(held: bool) {
     use tt_models::generate::Shapes;
     use tt_models::qwen4::model::Qwen4;
     use tt_models::qwen4::QWEN4_35B_A3B;
@@ -102,12 +189,13 @@ fn qwen4_on<B: TracedBackend>() {
         }
         burn_tt::reset_fusion_counters();
         burn_tt::set_count_trace_bytes(d, true).unwrap();
-        let t0 = Instant::now();
-        let g = TracedGenerator::<_, B>::new(&model, &shapes, &d);
-        eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
-        eprintln!("{}", burn_tt::startup::report());
-        let g = g.unwrap();
-        finish_plan("qwen4_traced_generation", &g);
+        finish_plan_held("qwen4_traced_generation", held, || {
+            let t0 = Instant::now();
+            let g = TracedGenerator::<_, B>::new(&model, &shapes, &d);
+            eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+            eprintln!("{}", burn_tt::startup::report());
+            g.unwrap()
+        });
     });
 }
 
@@ -184,6 +272,10 @@ fn fits_8192_with_chunks_of_1024() {
 #[test]
 #[ignore = "a plan: cargo xtask plan --filter inkling_traced_generation"]
 fn inkling_traced_generation() {
+    inkling_on(false);
+}
+
+fn inkling_on(held: bool) {
     use tt_models::generate::Shapes;
     use tt_models::inkling::{Inkling, INKLING_2_MINI};
     use tt_models::quant::Format;
@@ -230,12 +322,13 @@ fn inkling_traced_generation() {
         eprintln!("shapes: {shapes:?}");
         burn_tt::reset_fusion_counters();
         burn_tt::set_count_trace_bytes(d, true).unwrap();
-        let t0 = Instant::now();
-        let g = TracedGenerator::new(&model, &shapes, &d);
-        eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
-        eprintln!("{}", burn_tt::startup::report());
-        let g = g.unwrap();
-        finish_plan("inkling_traced_generation", &g);
+        finish_plan_held("inkling_traced_generation", held, || {
+            let t0 = Instant::now();
+            let g = TracedGenerator::new(&model, &shapes, &d);
+            eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+            eprintln!("{}", burn_tt::startup::report());
+            g.unwrap()
+        });
     });
 }
 
