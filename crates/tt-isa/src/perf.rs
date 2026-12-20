@@ -3,7 +3,15 @@
 //!
 //! The banks' addresses and selects are tt-metal's (`tt-llk/tools/include/perf_counters/registers.h` and
 //! `blackhole.h`, whose notes say each select was read on Blackhole silicon); no page of the ISA
-//! documentation gives them. **`UNVERIFIED` here** until our own first-access gate has run.
+//! documentation gives them. On our card 0 every one of these registers has answered, and each bank
+//! counted the cycles between its start and its stop (runs 1797796891 and 1797796892,
+//! `tt-tests/tests/probe_counters.rs`). That a select shows the counter tt-metal names for it is still
+//! **`UNVERIFIED` here**.
+//!
+//! **Unpack's and Pack's outputs are not separate: the select decides whose window is shown.** Measured
+//! here: under select 0, Pack's cycles were the unpack bank's in all 32 reads (run 1797798726) and in the
+//! one of run 1797796893, where select 18 then showed Pack's own. So Pack is never armed or read under a
+//! select that is not Pack's: [`Bank::own_mode`].
 //!
 //! The debug block holds resets and reset vectors beside the counters, so nothing outside this module's
 //! two lists may be sampled: [`may_read`] and [`may_write`].
@@ -78,6 +86,15 @@ impl Bank {
             control: DEBUG_REGS_BASE + control + 8,
             cycles: DEBUG_REGS_BASE + out,
             count: DEBUG_REGS_BASE + out + 4,
+        }
+    }
+
+    /// The `mode` word to arm the bank with: a select of its own, so that its cycles are its own. Select
+    /// 0 is not Pack's: under it Pack's outputs show the unpack bank's (see the module's notes).
+    pub const fn own_mode(self) -> u32 {
+        match self {
+            Bank::Pack => Counter::PACKER.mode_word(),
+            Bank::Threads | Bank::Math | Bank::Unpack | Bank::L1 => 0,
         }
     }
 }

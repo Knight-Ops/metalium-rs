@@ -2359,3 +2359,14 @@ passed, bit for bit against the composition. ttsim's negative control (`probe_pr
 steps the counter) catches 4 of 6 columns. A kernel that keeps state in Dst beyond the packer's rows may rely on
 this for a kernel's columns. Nothing here covers the row across programs or ops, so establish it each kernel, as
 the lanes kernel does.
+
+## A tile's hardware counters: the pack bank needs a select of its own (2026-12-20, card 0)
+
+A Tensix tile has five banks of hardware counters (`tt_isa::perf`). Each has its own registers, but the unpack and the pack bank do not
+have separate outputs: the select decides whose window is shown. With Pack's select at 0, its cycle count was the unpack bank's
+in all 32 reads, whichever bank was read before and whether or not its mode had just been written (run `1797798726`). Under select 18 it
+was Pack's own (run `1797796893`). The other four banks were right at every read.
+
+Nothing looks wrong when this happens: the number is a plausible window, only another bank's. So a bank is armed with a select of its own
+(`Bank::own_mode`), and never with 0 for Pack. tt-metal describes one shared readout for a different chip, Quasar. For Blackhole it is what
+our two runs show, and no document says it.
