@@ -204,6 +204,7 @@ const LONG: &[(&str, u64)] = &[
     // Qwen4-35B-A3B's decode bench (docs/plans/qwen4-loop.md): a load of ~110 s and a build of
     // ~215 s on two cards, more under `--profile`.
     ("silicon_bench_models::qwen4_traced_generation", 3600),
+    ("silicon_bench_models::qwen4_pipeline_generation_on_cards", 3600),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (
@@ -222,7 +223,23 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers", 7200),
+    // The same four layers as two stages, two a card, then all on card 0.
+    (
+        "silicon_pipeline_qwen4::four_layers_in_two_stages_are_one_cards_bit_for_bit",
+        1800,
+    ),
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
+    ("silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers", 7200),
+    // The whole model as stages, its overlapped chunks against the same one at a time over a real text;
+    // then the tensor-parallel model over that text against the scores the first left.
+    (
+        "silicon_pipeline_qwen4::the_whole_models_overlapped_chunks_are_the_chunks_one_at_a_time_bit_for_bit",
+        7200,
+    ),
+    (
+        "silicon_pipeline_qwen4::the_pipeline_scores_a_text_as_the_tensor_parallel_model_does",
+        7200,
+    ),
     ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
@@ -306,6 +323,7 @@ pub const SMOKE: &[&str] = &[
     "step19_eltwise::",
     // Reductions, a line past one run's 219 tiles included (the continuations).
     "step31_reduce::",
+    "step389_split_reductions::",
     "step27_burn_eltwise::",
     "step32_burn_softmax::",
     "step35_burn_rank_n::",
@@ -617,6 +635,8 @@ pub const SMOKE: &[&str] = &[
     "step295_dp_traced::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
+    // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).
+    "step388_layer_pipeline::",
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
     // A decode step's keys and values, a head a row, written into a position-major cache's row by
@@ -1165,6 +1185,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "step293_dp_all_reduce",
     "step294_dp_mnist",
     "step296_dp_ethernet",
+    "step388_layer_pipeline",
     "silicon_two_cards",
     "silicon_eth_link",
     "silicon_eth_clock",
@@ -1177,6 +1198,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "silicon_tp_gather",
     "silicon_tp_inkling",
     "silicon_tp_qwen4",
+    "silicon_pipeline_qwen4",
 ];
 
 /// Words in a test's name that say it opens both cards, in any binary.

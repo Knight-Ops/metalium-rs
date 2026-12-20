@@ -7772,6 +7772,122 @@ pub fn sfpu_reduce_then(
     crate::tile_op::reduce(a, op, axis, then)?.build(alloc, units, overlap)
 }
 
+/// Most tile rows whose too-long reduction over columns is split over units
+/// ([`reduce_splits`]). More rows than this are jobs enough for a card as they are; the choice is
+/// the shape's, not the card's, because a split sum's order is part of its result.
+pub const SPLIT_ROWS: usize = 8;
+
+/// Whether a `[rows, cols]` reduction over its columns is split ([`reduce_split_partials`]): too
+/// long for one run ([`reduce_then_fits`]), so one unit a tile row folds it chunk after chunk,
+/// and of at most [`SPLIT_ROWS`] tile rows, its partials then one run that takes `then`.
+pub fn reduce_splits(
+    op: crate::sfpu::reduce::ReduceOp,
+    [rows, cols]: [usize; 2],
+    then: ReduceThen,
+) -> bool {
+    use crate::sfpu::reduce::{Axis, ROW_CHUNK};
+    (1..=SPLIT_ROWS).contains(&rows.div_ceil(32))
+        && !reduce_then_fits(op, Axis::Cols, [rows, cols], None)
+        && reduce_then_fits(
+            op,
+            Axis::Cols,
+            [rows, 32 * cols.div_ceil(32 * ROW_CHUNK)],
+            then,
+        )
+}
+
+/// The first half of a split reduction over `a`'s columns (`Session::reduce_in`): each
+/// [`ROW_CHUNK`](crate::sfpu::reduce::ROW_CHUNK) tiles of a tile row accumulated by a job of its
+/// own, the unfolded accumulator a tile of the `[rows, 32 chunks]` result. Reduced over its
+/// columns in turn, that is the row's reduction (`sfpu::reduce::reference_split`). The programs
+/// are a chunked reduction's first chunk's ([`Combine::GddrPartials`]); the chunks are the
+/// contract's, whatever the units.
+///
+/// [`Combine::GddrPartials`]: crate::tile_op::Combine::GddrPartials
+pub fn reduce_split_partials(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    op: crate::sfpu::reduce::ReduceOp,
+) -> Result<Work> {
+    use crate::sfpu::reduce::{continuation_roles, plan_chunk_layout, Axis, ROW_CHUNK};
+    a.expect("a split reduction", op.elem())?;
+    let [rt, ct] = a.grid();
+    let chunks = ct.div_ceil(ROW_CHUNK);
+    let c = plan_chunk_layout(1).map_err(|e| TensorError::Shape(e.to_string()))?;
+    // Two programs at most: a whole chunk's, and the last's.
+    let last = ct - (chunks - 1) * ROW_CHUNK;
+    let valid = match a.cols % 32 {
+        0 => 32,
+        v => v as u32,
+    };
+    let code = |tiles: usize, valid: u32| {
+        let (roles, loops) = continuation_roles(&c, op, Axis::Cols, false, tiles, valid, false);
+        (Arc::new(roles), Arc::new(loops))
+    };
+    let tail = code(last, valid);
+    let whole = match (last, valid) {
+        (ROW_CHUNK, 32) => tail.clone(),
+        _ => code(ROW_CHUNK, 32),
+    };
+    let out = DramTensor::alloc_elem(alloc, a.rows, 32 * chunks, op.elem())?;
+    let (ra, ro) = (a.tensor_ref().encode(), out.tensor_ref().encode());
+    let mut jobs = Vec::with_capacity(rt * chunks);
+    for row in 0..rt {
+        for chunk in 0..chunks {
+            let (tiles, (roles, loops)) = match chunk + 1 == chunks {
+                true => (last, tail.clone()),
+                false => (ROW_CHUNK, whole.clone()),
+            };
+            let first = row * ct + chunk * ROW_CHUNK;
+            let run = |op: u32, first: usize, tiles: usize, at: u64, ct: usize| {
+                [
+                    op,
+                    first as u32,
+                    tiles as u32,
+                    at as u32,
+                    0,
+                    ct as u32,
+                    0,
+                    0,
+                ]
+            };
+            jobs.push(vec![
+                Step::List {
+                    what: "reduce partial gather",
+                    entries: vec![
+                        run(record::READ_RUN, first, tiles, c.layout.in_at, ct),
+                        ra[0],
+                        ra[1],
+                    ],
+                },
+                Step::Kernel {
+                    roles,
+                    init: c.layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops,
+                    half: None,
+                },
+                Step::List {
+                    what: "reduce partial scatter",
+                    entries: vec![
+                        run(
+                            record::WRITE_RUN,
+                            row * chunks + chunk,
+                            1,
+                            c.layout.out_at,
+                            0,
+                        ),
+                        ro[0],
+                        ro[1],
+                    ],
+                },
+            ]);
+        }
+    }
+    let desc = crate::graph::OpDesc::new("reduce_partials", [a], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
 /// Each row's `sqrt(mean(a a) + eps)` over its columns, `[rows, 1]`, on the SFPU
 /// (`crate::sfpu::norm`): bit for bit `MUL(a, a)`, the sum over columns, `MUL_SCALAR(1/cols)`,
 /// `ADD_SCALAR(eps)` and `SQRT`, with no tensor between them. A reduction's kernel, one job a

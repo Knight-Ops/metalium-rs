@@ -1,0 +1,371 @@
+//! A layer pipeline's two parts on a mesh pair (`docs/plans/layer-pipeline.md`): the one-way hop of a
+//! stage's results to the next stage's card (`burn_tt::mesh_pair::send_into`), and a slot, each card
+//! replaying its own trace of its own chunk at once (`run_slot`), in the order
+//! `tt_models::pipeline::Schedule` gives.
+//!
+//! Claims: the hop is a copy, either way, of several tensors, into buffers that exist; chunks sent
+//! through two stages on two cards, overlapped, leave every output and both stages' states bit for
+//! bit as the stages run one after the other on one card.
+//!
+//! Negative controls: a hop into the buffers in another order, a hop left out, and two chunks'
+//! slots exchanged each give other bits.
+
+use burn::tensor::{Tensor, TensorData};
+use burn_tt::mesh_pair::{run_slot, send_into, Slot};
+use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
+use tt_models::pipeline::Schedule;
+use tt_tests::burn_device::{with_mesh_pair, Config};
+
+type T2 = Tensor<TtBackend, 2>;
+
+fn values(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn on(v: &[f32], shape: [usize; 2], d: &TtDevice) -> T2 {
+    Tensor::from_data(TensorData::new(v.to_vec(), shape), d).to_device(d)
+}
+
+fn native(t: T2) -> TtTensor {
+    t.into_primitive().tensor()
+}
+
+/// What the card holds: a tensor made from host values would read back those.
+fn bits(t: TtTensor) -> Vec<u32> {
+    word(&t.download_device().to_vec::<f32>().unwrap())
+}
+
+fn word(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn a_hop_copies_each_tensor_into_the_other_cards_buffers() {
+    with_mesh_pair(Config::default(), |d| {
+        let shape = [33, 130];
+        let n = shape[0] * shape[1];
+        for from in 0..2 {
+            let v = [0, 1].map(|i| values(n, 10 * from as u64 + i));
+            let sent: Vec<_> = v.iter().map(|v| native(on(v, shape, &d[from]))).collect();
+            let zeros = vec![0.0; n];
+            let into: Vec<_> = (0..2)
+                .map(|_| native(on(&zeros, shape, &d[1 - from])))
+                .collect();
+            send_into(&sent, &into).unwrap_or_else(|e| panic!("from card {from}: {e}"));
+            for i in 0..2 {
+                assert_eq!(
+                    bits(into[i].clone()),
+                    word(&v[i]),
+                    "from {from}, tensor {i}"
+                );
+                assert_eq!(
+                    bits(sent[i].clone()),
+                    word(&v[i]),
+                    "the source is unchanged"
+                );
+            }
+            // The control: into the buffers in the other order.
+            let swapped = [into[1].clone(), into[0].clone()];
+            send_into(&sent, &swapped).unwrap();
+            assert_ne!(bits(into[0].clone()), word(&v[0]));
+            assert_eq!(bits(into[0].clone()), word(&v[1]));
+        }
+        // Refused by name: one card to itself, and lists of two lengths.
+        let t = native(on(&values(n, 1), shape, &d[0]));
+        let u = native(on(&values(n, 2), shape, &d[1]));
+        assert!(send_into(std::slice::from_ref(&t), std::slice::from_ref(&t)).is_err());
+        assert!(send_into(&[t.clone(), t], &[u]).is_err());
+    });
+}
+
+const CHUNK: [usize; 2] = [32, 64];
+
+/// A stage: its result, and the state the next chunk reads. Neither stage commutes with a change of
+/// the chunks' order.
+fn stage(s: usize, x: T2, w: T2, state: T2) -> (T2, T2) {
+    let y = match s {
+        0 => x.clone().matmul(w) + state.clone(),
+        _ => (x.clone() * state.clone()).matmul(w) + x.clone(),
+    };
+    (y, state.mul_scalar(0.5) + x)
+}
+
+/// What to do wrong.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fault {
+    None,
+    /// The hop after chunk 1's first stage left out.
+    NoHop,
+    /// Chunks 1 and 2 of the first stage in each other's slots.
+    Swapped,
+}
+
+/// Each chunk's output, then both stages' states, with the chunks overlapped on two cards.
+fn overlapped(d: [TtDevice; 2], chunks: &[Vec<f32>], fault: Fault) -> Vec<Vec<u32>> {
+    let [m, n] = CHUNK;
+    let inputs = [0, 1].map(|c| on(&vec![0.0; m * n], CHUNK, &d[c]));
+    let weights = [0, 1].map(|c| on(&values(n * n, 70 + c as u64), [n, n], &d[c]));
+    let states = [0, 1].map(|c| on(&values(m * n, 80 + c as u64), CHUNK, &d[c]));
+    let mut sets: Vec<SharedStateTraces<usize>> = Vec::new();
+    for c in 0..2 {
+        let mut set = SharedStateTraces::new(vec![native(states[c].clone())]).unwrap();
+        let (x, w, s) = (inputs[c].clone(), weights[c].clone(), states[c].clone());
+        let input = native(inputs[c].clone());
+        set.capture(0, &[&input], || {
+            let (y, new) = stage(c, x.clone(), w.clone(), s.clone());
+            (vec![native(y)], vec![native(new)])
+        })
+        .unwrap_or_else(|e| panic!("stage {c}'s capture: {e}"));
+        sets.push(set);
+    }
+    // The captures ran each stage once: the states as they began.
+    let fresh = [0, 1].map(|c| native(on(&values(m * n, 80 + c as u64), CHUNK, &d[1 - c])));
+    for c in 0..2 {
+        send_into(
+            std::slice::from_ref(&fresh[c]),
+            std::slice::from_ref(&native(states[c].clone())),
+        )
+        .unwrap();
+    }
+    let traces = [0, 1].map(|c| sets[c].get(0).unwrap());
+    let handed = [traces[0].output_tensor(0).unwrap()];
+    let taken = [native(inputs[1].clone())];
+    let plan = Schedule::new(&[0, 1], chunks.len());
+    plan.check(chunks.len()).unwrap();
+    let mut out = vec![Vec::new(); chunks.len()];
+    for slot in &plan.slots {
+        let first = slot[0].map(|v| match (fault, v.chunk) {
+            (Fault::Swapped, 1) => 2,
+            (Fault::Swapped, 2) => 1,
+            (_, c) => c,
+        });
+        let runs = run_slot(
+            d,
+            [
+                first.map(|c| Slot {
+                    trace: traces[0],
+                    inputs: vec![Some(InputPayload::F32(chunks[c].clone()))],
+                    outputs: &[],
+                }),
+                slot[1].map(|_| Slot {
+                    trace: traces[1],
+                    inputs: vec![None],
+                    outputs: &[0],
+                }),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            [0, 1].map(|c| runs[c].is_some()),
+            [0, 1].map(|c| slot[c].is_some())
+        );
+        if let (Some(v), Some(run)) = (slot[1], &runs[1]) {
+            let [OutputPayload::F32(y)] = &run.outputs[..] else {
+                panic!("one F32 output: {run:?}");
+            };
+            out[v.chunk] = word(y);
+        }
+        if slot[0].is_some_and(|v| !(fault == Fault::NoHop && v.chunk == 1)) {
+            send_into(&handed, &taken).unwrap();
+        }
+    }
+    out.extend(states.map(|s| bits(native(s))));
+    out
+}
+
+#[test]
+fn overlapped_stages_are_the_stages_in_turn_bit_for_bit() {
+    with_mesh_pair(Config::default(), |d| {
+        let [m, n] = CHUNK;
+        let chunks: Vec<Vec<f32>> = (0..4).map(|i| values(m * n, 30 + i)).collect();
+        // Both stages on card 0, one chunk after the other, eagerly.
+        let w = [0, 1].map(|c| on(&values(n * n, 70 + c as u64), [n, n], &d[0]));
+        let mut states = [0, 1].map(|c| on(&values(m * n, 80 + c as u64), CHUNK, &d[0]));
+        let mut want = Vec::new();
+        for v in &chunks {
+            let mut x = on(v, CHUNK, &d[0]);
+            for s in 0..2 {
+                let (y, new) = stage(s, x, w[s].clone(), states[s].clone());
+                x = y;
+                states[s] = new;
+            }
+            want.push(bits(native(x)));
+        }
+        want.extend(states.map(|s| bits(native(s))));
+
+        assert!(overlapped(d, &chunks, Fault::None) == want, "overlapped");
+        for fault in [Fault::NoHop, Fault::Swapped] {
+            let got = overlapped(d, &chunks, fault);
+            assert!(got != want, "{fault:?} computes the same");
+            assert!(
+                got[0] == want[0],
+                "{fault:?}: chunk 0 comes before the fault"
+            );
+        }
+    });
+}
+
+/// What a slot costs the host, on dummy cards of 120 units, which run nothing: the job's whole wall
+/// time is the host's. Both cards in one slot against each alone, and the hop. A dummy's writes go to
+/// memory, so PCIe's own time is not in it.
+#[cfg(not(feature = "silicon"))]
+#[test]
+#[ignore = "a timing on dummy cards, run alone: cargo test -p tt-tests --release --test step388_layer_pipeline -- --ignored --nocapture"]
+fn what_a_slot_costs_the_host() {
+    let d = [TtDevice::new(0), TtDevice::new(1)];
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    // A 256-row chunk's streams (Qwen4: four of 2,048), and rows of the host's beside them.
+    let (shape, rows) = ([256, 8192], [256, 2048]);
+    let zeros = |s: [usize; 2], d: &TtDevice| on(&vec![0.0; s[0] * s[1]], s, d);
+    let states = d.map(|d| zeros(shape, &d));
+    let streams = d.map(|d| zeros(shape, &d));
+    let host = d.map(|d| zeros(rows, &d));
+    let sets = [0, 1].map(|c| {
+        let mut set = SharedStateTraces::new(vec![native(states[c].clone())]).unwrap();
+        let (x, h) = (native(streams[c].clone()), native(host[c].clone()));
+        set.capture(0usize, &[&x, &h], || {
+            let mut y = streams[c].clone() + states[c].clone();
+            for _ in 0..40 {
+                y = y.clone() * states[c].clone() + y;
+            }
+            let picked = host[c].clone().sum_dim(1);
+            (vec![native(y.clone()), native(picked)], vec![native(y)])
+        })
+        .unwrap();
+        set
+    });
+    let traces = [0, 1].map(|c| sets[c].get(0).unwrap());
+    let (handed, taken) = (
+        [traces[0].output_tensor(0).unwrap()],
+        [native(streams[1].clone())],
+    );
+    let payload = vec![0.5f32; rows[0] * rows[1]];
+    let job = |c: usize, with_rows: bool| Slot {
+        trace: traces[c],
+        inputs: vec![None, with_rows.then(|| InputPayload::F32(payload.clone()))],
+        outputs: &[1],
+    };
+    let time = |what: &str, f: &mut dyn FnMut()| {
+        let mut us: Vec<f64> = (0..60)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        us.drain(..10);
+        us.sort_by(f64::total_cmp);
+        eprintln!(
+            "HOST {what}: median {:.0} us, 10-90% {:.0}-{:.0}",
+            us[25], us[5], us[45]
+        );
+        us[25]
+    };
+    for with_rows in [false, true] {
+        let w = if with_rows {
+            ", 2 MiB of host rows a card"
+        } else {
+            ""
+        };
+        let a = time(&format!("card 0 alone{w}"), &mut || {
+            run_slot(d, [Some(job(0, with_rows)), None]).unwrap();
+        });
+        let b = time(&format!("card 1 alone{w}"), &mut || {
+            run_slot(d, [None, Some(job(1, with_rows))]).unwrap();
+        });
+        let both = time(&format!("both cards{w}"), &mut || {
+            run_slot(d, [Some(job(0, with_rows)), Some(job(1, with_rows))]).unwrap();
+        });
+        eprintln!("HOST both over the slower alone{w}: {:.2}", both / a.max(b));
+    }
+    time("the hop, 8 MiB", &mut || {
+        send_into(&handed, &taken).unwrap()
+    });
+}
+
+/// Qwen4-35B-A3B's first four layers as two stages of two, built and run on dummy cards of 120 units
+/// (which compute nothing: the tokens mean nothing): both stages' traces fit their program caches, a
+/// prompt's chunks go through the slots the schedule gives, and each stage holds its own layers' state.
+#[cfg(not(feature = "silicon"))]
+#[test]
+#[ignore = "a model's build on dummy cards, ~10 GB: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo test -p tt-tests --release --test step388_layer_pipeline -- --ignored --nocapture qwen4"]
+fn qwen4_four_layers_build_as_two_stages_on_dummy_cards() {
+    use tt_models::generate::{schedule, Shapes};
+    use tt_models::pipeline::TracedPipeline;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let d = [TtDevice::new(0), TtDevice::new(1)];
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let config = QWEN4_35B_A3B.with_layers(4);
+    let models = [0, 1].map(|s| {
+        burn_tt::set_capture_reuse(d[s], true).unwrap();
+        Qwen4::<TtBackend>::stage_for_inference(
+            &config,
+            2 * s..2 * s + 2,
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            burn_tt::Numerics::Performance,
+            burn_tt::Zeros::Last,
+            &d[s],
+        )
+        .unwrap()
+        .0
+    });
+    let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+    let g = TracedPipeline::<_, TtBackend>::new([&models[0], &models[1]], &shapes, d);
+    eprintln!("{}", burn_tt::startup::report());
+    let g = g.expect("both stages' traces build");
+    for (card, set) in g.footprint().unwrap().iter().enumerate() {
+        assert_eq!(
+            set.traces.len(),
+            3,
+            "card {card}: a step and two chunk sizes"
+        );
+        for (name, units) in &set.traces {
+            for (u, f) in units.iter().enumerate() {
+                let Some(f) = f else { continue };
+                assert!(
+                    f.cache_held_bytes <= f.cache_bytes,
+                    "card {card}, {name}: unit {u} holds {} program bytes of {}",
+                    f.cache_held_bytes,
+                    f.cache_bytes
+                );
+            }
+        }
+    }
+    let prompt: Vec<i32> = (0..40).map(|i| 100 + i).collect();
+    let chunks = schedule(prompt.len(), &g.shapes().chunks).len();
+    g.prefill_token(&prompt).unwrap();
+    let slots = g.slot_times();
+    assert_eq!(slots.len(), chunks + 1);
+    for (i, s) in slots.iter().enumerate() {
+        assert_eq!(
+            s.replay.map(|r| r.is_some()),
+            [i < chunks, i > 0],
+            "slot {i}"
+        );
+        eprintln!("slot {i}: {s:?}");
+    }
+    g.decode_token(7, prompt.len()).unwrap();
+}

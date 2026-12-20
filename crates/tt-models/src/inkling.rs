@@ -236,7 +236,10 @@ impl InklingConfig {
         crate::moe::ExpertLayout {
             experts: self.experts,
             ff: self.expert_ff,
-            halves: self.expert_halves,
+            zeros: match self.expert_halves {
+                true => burn_tt::Zeros::Halves,
+                false => burn_tt::Zeros::None,
+            },
         }
     }
 

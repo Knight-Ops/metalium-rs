@@ -618,6 +618,7 @@ pub trait Engine {
         _op: tt_kernels::sfpu::reduce::ReduceOp,
         _axis: tt_kernels::sfpu::reduce::Axis,
         _then: tt_kernels::tensor::ReduceThen,
+        _reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -795,7 +796,7 @@ pub trait Engine {
         &mut self,
         _ids: BufferId,
         _experts: usize,
-        _halves: bool,
+        _zeros: Zeros,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
@@ -2830,9 +2831,12 @@ impl DramBuffers {
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
-        let c = s.reduce_then(&ta, op, axis, then).map_err(TtError::from)?;
+        let c = s
+            .reduce_in(&ta, op, axis, then, reorder)
+            .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4882,7 +4886,8 @@ pub(crate) fn reduce(
 }
 
 /// [`reduce`] with `then`'s exact unary kind on the result before its pack
-/// (`tt_kernels::tensor::sfpu_reduce_then`): a softmax's clamps.
+/// (`tt_kernels::tensor::sfpu_reduce_then`): a softmax's clamps. A few long rows are split over
+/// units (`Session::reduce_in`), a sum's only under the performance contract.
 pub(crate) fn reduce_then(
     device: TtDevice,
     a: BufferId,
@@ -4896,12 +4901,13 @@ pub(crate) fn reduce_then(
         Axis::Rows => [1, c],
         Axis::Cols => [r, 1],
     };
+    let reorder = crate::numerics::reorders(device);
     submit(
         "reduce",
         device,
         dims,
         move || format!("{op:?} over {axis:?}"),
-        move |engine, ids| engine.reduce(ids.get(a)?, op, axis, then),
+        move |engine, ids| engine.reduce(ids.get(a)?, op, axis, then, reorder),
     )
 }
 
@@ -4973,14 +4979,26 @@ pub(crate) fn matmul_routed(
     )
 }
 
-/// What a one-card engine's route table names for an unused page: the halves layout's last zero
-/// block (`[E0..h, Z, Eh..E, Z]`, so a grouped product can skip those pages,
-/// `docs/plans/operand-reuse.md` R1), or with no zero block the last expert (any valid block: its
-/// rows are never read).
-pub fn one_card_unused(halves: bool) -> tt_kernels::route::Unused {
-    match halves {
-        true => tt_kernels::route::Unused::ZeroBlock,
-        false => tt_kernels::route::Unused::LastExpert,
+/// Where a mixture-of-experts layer's dense matrices keep zero blocks among their experts'
+/// blocks: what an unused page of a route table can name, so that a grouped product skips it
+/// (`docs/plans/operand-reuse.md` R1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Zeros {
+    /// Nowhere (`[E0..E]`): an unused page names the last expert, any valid block, and reads it.
+    #[default]
+    None,
+    /// After the last expert (`[E0..E, Z]`): a layer that is whole on one card.
+    Last,
+    /// After each half (`[E0..h, Z, Eh..E, Z]`): experts dealt to two cards by expert
+    /// (`crate::tp::place_experts`), or that layout on one card.
+    Halves,
+}
+
+/// What a one-card engine's route table names for an unused page.
+pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
+    match zeros {
+        Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,
+        Zeros::None => tt_kernels::route::Unused::LastExpert,
     }
 }
 
@@ -4989,9 +5007,10 @@ pub(crate) fn route_pages(
     device: TtDevice,
     ids: BufferId,
     experts: usize,
-    halves: bool,
+    zeros: Zeros,
 ) -> Vec<(BufferId, [usize; 2])> {
     let [t, k] = dims_of(ids);
+    let halves = zeros == Zeros::Halves;
     let held = if halves { experts / 2 } else { experts };
     let pages = (t * k).div_ceil(32)
         + if halves && cards(device) >= 2 {
@@ -5004,7 +5023,7 @@ pub(crate) fn route_pages(
         device,
         vec![[pages, 1], [1, 32 * pages], [1, 32 * pages], [t, k]],
         move || format!("the route table of {t} tokens' {k} picks"),
-        move |engine, i| engine.route_pages(i.get(ids)?, experts, halves),
+        move |engine, i| engine.route_pages(i.get(ids)?, experts, zeros),
     )
 }
 
@@ -6271,9 +6290,10 @@ where
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.reduce(&mut *self.session, a, op, axis, then)
+        bufs.reduce(&mut *self.session, a, op, axis, then, reorder)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
@@ -6409,17 +6429,11 @@ where
         &mut self,
         ids: BufferId,
         experts: usize,
-        halves: bool,
+        zeros: Zeros,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        let at = halves.then_some(experts / 2);
-        bufs.route_pages(
-            &mut *self.session,
-            ids,
-            experts,
-            one_card_unused(halves),
-            at,
-        )
+        let at = (zeros == Zeros::Halves).then_some(experts / 2);
+        bufs.route_pages(&mut *self.session, ids, experts, one_card_unused(zeros), at)
     }
     fn scan(
         &mut self,
@@ -7603,9 +7617,9 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let result = (|| {
             let input = self.upload(values, r, c)?;
             temporary.push(input);
-            let (column, _) = self.reduce(input, ReduceOp::Sum, Axis::Cols, None)?;
+            let (column, _) = self.reduce(input, ReduceOp::Sum, Axis::Cols, None, false)?;
             temporary.push(column);
-            let (mut scalar, _) = self.reduce(column, ReduceOp::Sum, Axis::Rows, None)?;
+            let (mut scalar, _) = self.reduce(column, ReduceOp::Sum, Axis::Rows, None, false)?;
             temporary.push(scalar);
             if mean {
                 (scalar, _) = self.eltwise(
@@ -7772,9 +7786,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        bufs.reduce(self.fabric.chips[0].session(), a, op, axis, then)
+        bufs.reduce(self.fabric.chips[0].session(), a, op, axis, then, reorder)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
@@ -7933,15 +7948,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         &mut self,
         ids: BufferId,
         experts: usize,
-        halves: bool,
+        zeros: Zeros,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let bufs = &mut self.buffers;
-        let at = halves.then_some(experts / 2);
+        let at = (zeros == Zeros::Halves).then_some(experts / 2);
         bufs.route_pages(
             self.fabric.chips[0].session(),
             ids,
             experts,
-            one_card_unused(halves),
+            one_card_unused(zeros),
             at,
         )
     }

@@ -631,7 +631,10 @@ fn two_cards_run_it_as_the_composition() {
                 .upload_bits(&indices(rows, cols, k, 90 + n as u64), rows, k, Elem::I32)
                 .unwrap();
             let picked = e.pick_columns(x, ids).unwrap().0;
-            let sum = e.reduce(picked, ReduceOp::Sum, Axis::Cols, None).unwrap().0;
+            let sum = e
+                .reduce(picked, ReduceOp::Sum, Axis::Cols, None, false)
+                .unwrap()
+                .0;
             let den = e
                 .eltwise_op(
                     op(tt_kernels::kind::ADD_SCALAR, eps.unwrap()),

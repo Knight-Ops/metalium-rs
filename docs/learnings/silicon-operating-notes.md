@@ -2336,6 +2336,10 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
 - **The fix in the reader:** `NgramTable` holds a keep-awake (`qwen4::ple::KeepAwake`). While a lookup happened in
   the last 2 s, a thread reads one 4 KiB table page with `O_DIRECT` every 5 ms. Then it waits, and the drive returns
   to power saving.
+- **A prompt's rows, cold (host only, 2026-12-20):** 8,192 tokens need 131,072 rows on ~108,700 pages. With four threads on a
+  quarter of the prompt each, the first of 32 chunks has its rows after 31 to 51 ms. Read in chunk order by 16 threads it has
+  them after 14 to 16 ms, and all 32 chunks' pages are in after 295 ms. 32 and 64 threads are slower (23 to 43 ms). That order
+  is not built: it is worth 20 to 35 ms once a prompt.
 - **The root-only alternative:** writing `0` to `/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us` turns the
   power states off at run time, and `100000` restores them.
 - **Rule:** time a host input that reads storage with gaps between reads, as a server's steps have. Back-to-back

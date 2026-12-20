@@ -28,6 +28,8 @@
 //! (ADR 0006 allows a mix only at a named boundary, and none is defined yet).
 
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use crate::error::TtError;
 use crate::TtDevice;
@@ -102,28 +104,59 @@ pub fn with_numerics<R>(numerics: Numerics, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The contract work on `device` is built under now: this thread's [`with_numerics`], else the
-/// attachment's ([`TtConfig::numerics`](crate::TtConfig::numerics)). Attaches the device if
-/// nothing has.
+/// The contract work on `device` is built under now: this thread's [`with_numerics`], else that of
+/// the capture open on the device, else the attachment's
+/// ([`TtConfig::numerics`](crate::TtConfig::numerics)). Attaches the device if nothing has.
 pub fn numerics(device: TtDevice) -> Result<Numerics, TtError> {
-    match SCOPED.with(Cell::get) {
+    if let Some(n) = SCOPED.with(Cell::get) {
+        return Ok(n);
+    }
+    let open = open_captures().get(&device).copied();
+    match open {
         Some(n) => Ok(n),
         None => crate::server::numerics(device),
     }
 }
 
-/// Marks a capture open on this thread under `numerics` until dropped (also on an unwind).
-pub(crate) struct Capture(Option<Numerics>);
+/// Whether an op on `device` may order its sums for speed: under the performance contract only
+/// (ADR 0008). What the order is stays the op's, fixed by its shape.
+pub(crate) fn reorders(device: TtDevice) -> bool {
+    numerics(device).is_ok_and(|n| n == Numerics::Performance)
+}
+
+/// The captures open, by device: a graph's ops are built under its contract on whichever thread
+/// builds them, `Fusion<TtBackend>`'s stream's too, which [`with_numerics`] cannot reach.
+static CAPTURES: LazyLock<Mutex<HashMap<TtDevice, Numerics>>> = LazyLock::new(Mutex::default);
+
+fn open_captures() -> std::sync::MutexGuard<'static, HashMap<TtDevice, Numerics>> {
+    CAPTURES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Marks a capture open on `device` and this thread under `numerics` until dropped (also on an
+/// unwind).
+pub(crate) struct Capture {
+    device: TtDevice,
+    thread: Option<Numerics>,
+    on_device: Option<Numerics>,
+}
 
 impl Capture {
-    pub(crate) fn open(numerics: Numerics) -> Self {
-        Capture(CAPTURING.with(|c| c.replace(Some(numerics))))
+    pub(crate) fn open(device: TtDevice, numerics: Numerics) -> Self {
+        Capture {
+            device,
+            thread: CAPTURING.with(|c| c.replace(Some(numerics))),
+            on_device: open_captures().insert(device, numerics),
+        }
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        CAPTURING.with(|c| c.set(self.0));
+        CAPTURING.with(|c| c.set(self.thread));
+        match self.on_device {
+            Some(n) => open_captures().insert(self.device, n),
+            None => open_captures().remove(&self.device),
+        };
     }
 }
 
@@ -163,9 +196,24 @@ mod tests {
     }
 
     #[test]
+    fn an_open_capture_s_contract_reaches_every_thread() {
+        let device = TtDevice::new(u16::MAX - 1);
+        let elsewhere = || std::thread::spawn(move || reorders(device)).join().unwrap();
+        {
+            let _capture = Capture::open(device, Numerics::Performance);
+            assert!(elsewhere() && reorders(device));
+        }
+        assert!(open_captures().get(&device).is_none());
+        {
+            let _capture = Capture::open(device, Numerics::Reference);
+            assert!(!elsewhere() && !reorders(device));
+        }
+    }
+
+    #[test]
     fn a_capture_refuses_another_contract_but_not_its_own() {
         {
-            let _capture = Capture::open(Numerics::Reference);
+            let _capture = Capture::open(TtDevice::new(u16::MAX), Numerics::Reference);
             with_numerics(Numerics::Reference, || {});
             let other = std::panic::catch_unwind(|| with_numerics(Numerics::Performance, || {}));
             let message = other.unwrap_err();

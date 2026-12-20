@@ -644,7 +644,10 @@ fn two_cards_run_the_router_as_the_composition() {
             scalar2: 0.0,
         };
         let p = e.eltwise_op(mul, w, Some(x), None).unwrap().0;
-        let want = e.reduce(p, ReduceOp::Sum, Axis::Rows, None).unwrap().0;
+        let want = e
+            .reduce(p, ReduceOp::Sum, Axis::Rows, None, false)
+            .unwrap()
+            .0;
         let got = e.sum_products(w, x).unwrap().0;
         let (wb, gb) = (e.download(want).unwrap(), e.download(got).unwrap());
         assert_eq!(bits(&gb), bits(&wb), "two cards, the composition's bits");
