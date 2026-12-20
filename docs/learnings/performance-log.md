@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model](#qwen4-35b-a3b-the-layer-pipeline-with-the-key-selection-and-the-measured-blocks-the-whole-model-2026-12-20-cards-0-and-1) | 2026-12-20 | 8k prefill 16.21 -> 12.98 -> 12.24 s at 256 rows, 9.88 s at 512; decode 84.3 -> 61.8 ms; blocks pinned from files, not the default |
 | [Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept](#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | ~90 ops with four sorts are one kernel: decode 10.76 -> 8.92 ms (-17.1%), 8k prefill 3,212 -> 3,078 ms (-4.2%); the mask fix under it, timed apart, prefill -6.2% |
 | [Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept](#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a page without picks names a block past the last and is skipped: 8k prefill 4,790 -> 4,638 ms (-3.2%), decode flat; one-card layers with no zero block only |
 | [Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept](#qwen4-35b-a3b-short-reductions-over-a-long-row-split-over-the-units-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a decode step's softmax over an 8,704 cache folded by many units, not one: decode 11.21 -> 10.76 ms (-4.05%), prefill +0.24% |
@@ -670,6 +671,31 @@ another order, so it is split under the performance contract only. The order fol
 **Not run:** the whole model, and its agreement with transformers (`silicon_tp_qwen4`).
 
 Gates: `step389_split_reductions`, `step31_reduce`, `step32_burn_softmax`.
+
+## Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model (2026-12-20, cards 0 and 1)
+
+The layer pipeline (below) on two later trees, each filed before its card run. Forty layers as two stages of twenty, 8,192 tokens, performance
+contract, host-timed, two prefills and 93 decode steps a run; a prefill is the slower of its two. **The blocks are pinned from files
+(`TT_BLOCK_CHOICES`, planned on dummy cards first), not Auto's**: the default does not get these numbers until measured blocks are.
+
+| Tree | Chunk rows, cache | Prefill (faster) | Decode step | Run |
+|---|---|--:|--:|---|
+| pipeline as merged, Auto blocks (below) | 256, 8,448 | 16.21 s | 84.31 ms | `1797755719` |
+| `59962303`: + the replay fix (#141), the mask fix, the page skip, measured blocks | 256, 8,448 | 12.98 s (12.86) | 84.26 ms | `1797789740` |
+| | 512, 8,704 | 10.42 s (10.20) | 84.51 ms | `1797790499` |
+| `eaafbf14`: + the key selection as one op (#147), the softmax split (#146), six blocks re-measured | 256, 8,448 | **12.24 s** (12.15) | **61.84 ms** | `1797803209` |
+| | 512, 8,704 | **9.88 s** (9.69) | **61.75 ms** | `1797803950` |
+
+- **Filed for `eaafbf14`:** decode 61.5 ms (60 to 66), 12.2 s (11.9 to 12.5) at 256 rows, 9.65 s (9.4 to 10.1) at 512: all three inside.
+  Decode is the four-layer gains scaled by the ten attention layers: -1.84 ms a layer for the selection, -0.45 for the split.
+- **For `59962303`** 13.2 s (12.9 to 14.3) and 11.6 s (10.8 to 12.4) were filed: both came in under the range's low end. The replay fix
+  took the walk before each chunk's `CALL` (25.5 ms a slot at 256 rows, 51 at 512 on dummies).
+- **The same 32 greedy tokens** in both trees' runs at both chunk sizes.
+- **A slot** (the slower stage's chunk) is 365 to 370 ms at 256 rows and ~570 at 512; host time between slots ~0.
+- **Program restores a chunk replay** fell with the selection's fewer programs: 97,184 / 94,378 -> 83,598 / 75,621 (cards 0 / 1) at 256 rows,
+  208,473 / 204,652 -> 150,884 / 145,893 at 512. Fullest unit 243,400 to 244,528 of 245,760 program bytes; 1.21 to 1.51 GB free on the
+  fullest GDDR channel after the traces.
+- **The M2 bar is 3 s.** 9.88 s is 3.3x it; decode 61.8 ms is ~9.4x the 6.6 ms short-context floor.
 
 ## Qwen4-35B-A3B: a layer pipeline over the two cards (2026-12-20, cards 0 and 1)
 
