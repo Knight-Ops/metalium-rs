@@ -2215,6 +2215,7 @@ mod tests {
                 distinct: [0; 2],
                 reuse: Default::default(),
                 traffic: Default::default(),
+                made_by: Vec::new(),
                 products: Vec::new(),
             });
         }

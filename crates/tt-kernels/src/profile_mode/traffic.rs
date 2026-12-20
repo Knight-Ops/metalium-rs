@@ -195,6 +195,8 @@ pub struct Sources {
     picked: Vec<(usize, u64, u64)>,
     /// The ops whose output has rows picked from it on the card.
     picked_from: std::collections::BTreeSet<usize>,
+    /// By reader and writer: the bytes read once, and again.
+    pairs: BTreeMap<(usize, usize), [u64; 2]>,
 }
 
 impl Sources {
@@ -228,6 +230,7 @@ impl Sources {
             match by {
                 Some(j) => {
                     t.picked_made += bytes;
+                    self.pairs.entry((k, j)).or_default()[0] += bytes;
                     self.picked_from.insert(j);
                 }
                 None => self.picked.push((k, at, bytes)),
@@ -262,6 +265,9 @@ impl Sources {
                                 Source::Earlier
                             };
                             t.count(s, e - a, times);
+                            let p = self.pairs.entry((k, j)).or_default();
+                            p[0] += e - a;
+                            p[1] += (e - a) * (times - 1);
                             read.push((a, e));
                         }
                         None => self.unwritten.push((k, a, e, times)),
@@ -289,6 +295,17 @@ impl Sources {
             self.waiting.set(at, end, k);
         }
         self.ops.push(t);
+    }
+
+    /// For each op, the ops whose values it reads.
+    pub fn made_by(&self) -> Vec<Vec<super::pairs::MadeBy>> {
+        let mut out = vec![Vec::new(); self.ops.len()];
+        for (&(k, j), &[once, again]) in &self.pairs {
+            if let Some(of) = out.get_mut(k) {
+                of.push((j as u32, once, again));
+            }
+        }
+        out
     }
 
     /// Every op's, once the last was seen. `given_back`: the memory freed before the trace's end;
@@ -626,6 +643,23 @@ mod tests {
         assert_eq!(read(&t[1], Source::Before), [86, 16]);
     }
 
+    /// An op's reads are put to the ops that wrote them; its own and the weights are not.
+    #[test]
+    fn each_read_names_its_writer() {
+        let mut s = Sources::default();
+        let none = OpBytes::default();
+        s.op(&touched(&[], &[(0, 100)]), &none);
+        s.op(&touched(&[], &[(100, 200)]), &none);
+        s.op(
+            &touched(
+                &[(50, 150), (50, 100), (900, 950), (300, 310)],
+                &[(300, 310)],
+            ),
+            &none,
+        );
+        assert_eq!(s.made_by()[2], [(0, 50, 50), (1, 50, 0)]);
+    }
+
     /// Memory used again belongs to whoever wrote it last: a tensor's bytes are not credited to the
     /// one that lay there before.
     #[test]
@@ -674,6 +708,7 @@ mod tests {
             ..Touched::default()
         };
         s.op(&picks, &none);
+        assert_eq!(s.made_by(), [vec![], vec![], vec![], vec![(1, 64, 0)]]);
         let t = s.finish(vec![(100, 300)]);
         assert_eq!((t[0].kept, t[0].maybe, t[0].unread), (100, 0, 0));
         assert_eq!((t[1].kept, t[1].maybe, t[1].unread), (0, 100, 0));
