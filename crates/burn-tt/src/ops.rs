@@ -4800,6 +4800,88 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
 }
 
+/// The columns each row of `scores` (`[rows, cols]`, F32, each at least 0) leaves out when it keeps
+/// its `k` best among its first `limits[r]` (`[rows, 1]`), of equals the earliest: `true` where a
+/// column before the limit is left out (`Session::leave_out`, `tt_kernels::sfpu::choose`). Qwen4's
+/// key groups (`tt_models::qwen4::qsa`), bit for bit the choice by a sort's `k`-th value, its
+/// comparisons and a running count. `None` on another backend, for rows that are not whole tiles or
+/// are wider than the op takes, or for `k` past 2,047: the caller composes it.
+pub fn leave_out<B: burn_backend::Backend>(
+    scores: &burn_tensor::Tensor<B, 2>,
+    limits: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    k: usize,
+) -> Option<burn_tensor::Tensor<B, 2, burn_tensor::Bool>> {
+    use burn_tensor::{Bool, Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [rows, cols] = scores.dims();
+    let fits = cols % 32 == 0
+        && cols > 0
+        && tt_kernels::sfpu::choose::tiles(cols) <= tt_kernels::sfpu::choose::MAX_TILES
+        && (1..2048).contains(&k)
+        && limits.dims() == [rows, 1]
+        && scores.dtype() == DType::F32
+        && limits.dtype() == DType::I32;
+    if !fits {
+        return None;
+    }
+    let dtype = DType::Bool(burn_backend::BoolStore::Native);
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let x: Tensor<crate::Tt, 2> = cast(scores.clone())?;
+        let l: Tensor<crate::Tt, 2, Int> = cast(limits.clone())?;
+        let TensorPrimitive::Float(fx) = x.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:leave_out",
+            vec![fx, l.into_primitive()],
+            &[(burn_backend::Shape::new([rows, cols]), dtype)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x, l], [out]) = desc.as_fixed::<2, 1>();
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let l = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(l),
+                );
+                let y = leave_out(&x, &l, k).expect("a choice the stream took");
+                h.register_bool_tensor::<crate::TtBackend>(&out.id, y.into_primitive());
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2, Bool>::from_primitive(
+            out.into_iter().next()?,
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 2> = cast(scores.clone())?;
+    let l: Tensor<crate::TtBackend, 2, Int> = cast(limits.clone())?;
+    let TensorPrimitive::Float(tx) = x.into_primitive() else {
+        return None;
+    };
+    let tl = l.into_primitive();
+    if !tx.is_stored_f32() || tx.device != tl.device || !crate::server::supports_dram(tx.device) {
+        return None;
+    }
+    let device = tx.device;
+    let _op = crate::report::enter("leave_out", true);
+    let (dx, dl) = (plain_dram(&tx), plain_dram(&tl));
+    let (id, dims) = crate::server::leave_out(device, dx.buffer.id, dl.buffer.id, [rows, cols], k);
+    drop((dx, dl));
+    crate::report::made(true);
+    let shape = burn_backend::Shape::new([rows, cols]);
+    let out = device_result_shaped(device, id, dims, shape, dtype);
+    cast(Tensor::<crate::TtBackend, 2, Bool>::from_primitive(out))
+}
+
 /// A router's choice and its weights as one op, `(ids, weights)`: the ascending indices of each
 /// row's `k` largest elements of `select` ([`top_k_ids`]), and `source`'s elements at them divided
 /// by their sum plus `eps` (if given) and times `scale` (if given) -- bit for bit [`top_k_ids`] then
