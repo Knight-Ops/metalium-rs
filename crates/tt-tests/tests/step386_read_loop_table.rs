@@ -1,5 +1,6 @@
 //! Step 386: `read_loop_b`'s table loop, on one unit with a small table, before it runs on a card's
-//! every unit (`silicon_probe_read_cost`; `docs/plans/mover-read-cost.md`, phase 0).
+//! every unit (`silicon_probe_read_cost`;
+//! `docs/learnings/performance-log.md`, "What one read costs the mover").
 //!
 //! The image issues requests it does not check, so the host makes each one
 //! (`tt_tests::read_loop::request`). Here: every repetition of several passes lands the table's bytes

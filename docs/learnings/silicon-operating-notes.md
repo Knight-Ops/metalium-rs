@@ -1607,6 +1607,16 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   `1792596738` off, `1792597186` on). So a small op on a unit that is reading a product's weights ahead waits on that
   unit's own side, not at the controllers. **Cause (probed 2026-10-21):** the next entry.
 
+## 64-byte reads: ~45 GB/s with 120 units reading together (2026-12-20, card 0)
+
+Timed to the last unit, 120 units that each read 64 bytes at a time get ~45 GB/s between them (~0.7 G reads a second), against ~490 GB/s for
+1,152-byte reads. A select's neighbouring rows and scattered ones, caps 8 and 32, the shipped `SELECT_ROWS` and a bare loop all end at
+42-46 GB/s, except `SELECT_ROWS` at cap 32, which drops to 28.5. Up to 32 units the reads scale with the units (27.7 GB/s at 100 cycles a read), so there the issuing loop binds. Runs
+`1797727767`, `1797727871` ([log](performance-log.md#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0)).
+
+This is what an op gets, not a proven limit of the memory: the units' own clocks show ~111 cycles a read where the host shows 230, so some units may
+finish early while others wait. That was not followed up.
+
 ## Units reading GDDR together are served unevenly; two in flight evens them (2026-10-22, cards 0 and 1)
 
 [decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "The stream's rate"; profiles `1792629809`,
