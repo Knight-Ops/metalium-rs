@@ -384,8 +384,9 @@ static SKIP_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 
 /// The block from which [`grouped_experts`]' pages read nothing (`docs/plans/operand-reuse.md`
 /// R1), process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
-/// every page read, as slice 9 first did; any other block, a negative control (**results wrong**:
-/// the pages of every expert from it on are taken as unused).
+/// every page read, as slice 9 first did (a halves layout only: with no zero block an unused page
+/// names no block, so it is skipped whatever this says); any other block, a negative control
+/// (**results wrong**: the pages of every expert from it on are taken as unused).
 #[doc(hidden)]
 pub fn probe_skip_from(block: Option<usize>) {
     SKIP_FROM.store(block.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
@@ -421,10 +422,13 @@ pub fn grouped_experts<B: Backend>(
     let section = |name| burn_tt::profile::section::<B>(&dev, name);
     let s = section("dispatch");
     let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
-    // Pages that hold no picks read nothing, where the layout has a zero block to tell them by.
+    // Pages that hold no picks read nothing: they name the layout's zero block, or with none (one
+    // card) a block past the weight's, which only a skipped page may name, so they are always
+    // skipped there.
     let unused = match SKIP_FROM.load(std::sync::atomic::Ordering::Relaxed) {
         0 => pages.unused,
-        usize::MAX => None,
+        usize::MAX if layout.halves => None,
+        usize::MAX => pages.unused,
         block => Some(block),
     };
     let slots = pages.slots.clone();

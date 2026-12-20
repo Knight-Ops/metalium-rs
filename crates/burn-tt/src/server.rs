@@ -4949,13 +4949,13 @@ pub(crate) fn matmul_routed(
 }
 
 /// What a one-card engine's route table names for an unused page: the halves layout's last zero
-/// block (`[E0..h, Z, Eh..E, Z]`, so a grouped product can skip those pages,
-/// `docs/plans/operand-reuse.md` R1), or with no zero block the last expert (any valid block: its
-/// rows are never read).
+/// block (`[E0..h, Z, Eh..E, Z]`), or with no zero block the experts' count, past the weight's
+/// blocks. Either way a grouped product skips those pages (`docs/plans/operand-reuse.md` R1;
+/// [`crate::ops::Pages::unused`]): with no zero block their weights were read for nothing before.
 pub fn one_card_unused(halves: bool) -> tt_kernels::route::Unused {
     match halves {
         true => tt_kernels::route::Unused::ZeroBlock,
-        false => tt_kernels::route::Unused::LastExpert,
+        false => tt_kernels::route::Unused::Skipped,
     }
 }
 

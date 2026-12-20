@@ -4544,6 +4544,8 @@ pub(crate) fn matmul_routed_joined(
 /// ([`record::GATHER_INDEXED`]'s skip word) and its rows of the result are undefined, its kernels
 /// run on what their slots hold. The last page, always unused, is still read and computed as named:
 /// its last row is the slot every pick not on the card reads (a zero row against a zero weight).
+/// Unless `skip` is `b`'s blocks (`route::Unused::Skipped`: one card, no zero block, no pick off
+/// the card): then its id names no block and it is skipped as the others are.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
@@ -4659,7 +4661,7 @@ pub(crate) fn matmul_grouped(
         let built = plan
             .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
             .and_then(|tile| {
-                let skip = skip.filter(|_| p + 1 < pages);
+                let skip = skip.filter(|&s| p + 1 < pages || s == bound);
                 let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
                 per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)

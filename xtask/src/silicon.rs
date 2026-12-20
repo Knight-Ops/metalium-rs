@@ -632,6 +632,9 @@ pub const SMOKE: &[&str] = &[
     // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
     "step382_page_compute::",
     "step384_grouped_experts_reuse::",
+    // ... and on one card with no zero block: unused pages name a block past the weight's and are
+    // skipped, the last page too (`route::Unused::Skipped`).
+    "step410_one_card_skipped_pages::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",
