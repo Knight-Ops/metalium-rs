@@ -174,20 +174,56 @@ impl<B: Backend> QsaIndexer<B> {
         // Kept: the chosen complete groups, and every group the query has not completed (its tail,
         // or keys it does not see).
         let kept = chosen(scores, complete.clone(), budget).bool_or(complete.bool_not());
-        let kept = kept
-            .reshape([t, groups, 1])
-            .expand([t, groups, c])
-            .reshape([t, groups * c]);
-        let kept = match len - groups * c {
-            0 => kept,
-            rest => Tensor::cat(
-                vec![kept, Tensor::<B, 2, Bool>::full([t, rest], true, &device)],
-                1,
-            ),
-        };
-        kept.bool_not()
+        expand_groups(kept.bool_not(), c, len)
     }
 }
+
+/// `skipped` (`[t, groups]`, `true`: a group left out) as `[t, len]`, each group's flag on its
+/// `c` positions, and `false` on the positions past the last complete group.
+///
+/// From [`EXPAND_ROWS`] rows, on the transposed side: the `[groups, t]` flags' rows selected by
+/// `j / c` for each position `j` (one row select), then transposed back. Expanding `[t, groups]`
+/// to `[t, groups, c]` instead puts `c` in a tile's columns, padded from 4 to 32: a copy eight
+/// times the mask, and six ops that move it (5.8 ms a full-attention layer a 128-row chunk on the
+/// card, profile `1797728200`). The same flags either way: it moves them and computes nothing.
+#[doc(hidden)]
+pub fn expand_groups<B: Backend>(
+    skipped: Tensor<B, 2, Bool>,
+    c: usize,
+    len: usize,
+) -> Tensor<B, 2, Bool> {
+    let [t, groups] = skipped.dims();
+    let device = skipped.device();
+    let expanded = if t < EXPAND_ROWS {
+        skipped
+            .reshape([t, groups, 1])
+            .expand([t, groups, c])
+            .reshape([t, groups * c])
+    } else {
+        let by_position =
+            Tensor::<B, 1, Int>::arange(0..(groups * c) as i64, &device).div_scalar(c as i64);
+        skipped
+            .float()
+            .swap_dims(0, 1)
+            .select(0, by_position)
+            .swap_dims(0, 1)
+            .not_equal_elem(0.0)
+    };
+    match len - groups * c {
+        0 => expanded,
+        rest => Tensor::cat(
+            vec![
+                expanded,
+                Tensor::<B, 2, Bool>::full([t, rest], false, &device),
+            ],
+            1,
+        ),
+    }
+}
+
+/// The rows from which [`expand_groups`] selects rows on the transposed side: below it (a decode
+/// step's one row) the padded expand is small.
+const EXPAND_ROWS: usize = 32;
 
 /// Each row's chosen groups (`[t, groups]`): of its `complete` groups, the `budget` best by
 /// `scores` (`[t, groups]`, each at least 0), all of them where there are no more; of groups
@@ -262,6 +298,67 @@ pub(crate) fn kth_largest<B: Backend>(x: Tensor<B, 2>, k: usize) -> Tensor<B, 2>
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
+
+    /// `expand_groups` gives the padded expand's flags exactly, both sides of `EXPAND_ROWS`, at
+    /// lengths that are and are not whole groups, and group counts that are not a multiple of 32.
+    #[test]
+    fn the_row_select_expand_is_the_padded_expand() {
+        use burn::tensor::Distribution;
+        use burn_flex::{Flex, FlexDevice};
+        let dev = FlexDevice;
+        for (t, groups, c, rest) in [
+            (1, 37, 4, 0),
+            (40, 37, 4, 3),
+            (128, 2080, 4, 0),
+            (64, 50, 4, 1),
+        ] {
+            let len = groups * c + rest;
+            let skipped =
+                Tensor::<Flex, 2>::random([t, groups], Distribution::Uniform(0.0, 1.0), &dev)
+                    .greater_elem(0.5);
+            let want = {
+                let e = skipped
+                    .clone()
+                    .reshape([t, groups, 1])
+                    .expand([t, groups, c])
+                    .reshape([t, groups * c]);
+                match rest {
+                    0 => e,
+                    r => Tensor::cat(
+                        vec![e, Tensor::<Flex, 2, Bool>::full([t, r], false, &dev)],
+                        1,
+                    ),
+                }
+            };
+            let got = expand_groups(skipped, c, len);
+            assert_eq!(
+                got.into_data().to_vec::<bool>().unwrap(),
+                want.into_data().to_vec::<bool>().unwrap(),
+                "t {t}, groups {groups}, rest {rest}"
+            );
+        }
+    }
+
+    /// Negative control: a group's flag moved one position over is caught.
+    #[test]
+    fn a_shifted_flag_is_not_the_expand() {
+        use burn_flex::{Flex, FlexDevice};
+        let dev = FlexDevice;
+        let (t, groups, c) = (40, 37, 4);
+        let mut flags = vec![false; t * groups];
+        flags[5] = true;
+        let skipped = Tensor::<Flex, 2, Bool>::from_data(TensorData::new(flags, [t, groups]), &dev);
+        let got = expand_groups(skipped, c, groups * c)
+            .into_data()
+            .to_vec::<bool>()
+            .unwrap();
+        assert!(got[5 * c..6 * c].iter().all(|&x| x), "group 5's positions");
+        assert!(!got[5 * c + c], "the position after group 5 is not skipped");
+        assert!(
+            !got[5 * c - 1],
+            "the position before group 5 is not skipped"
+        );
+    }
     use burn_flex::Flex;
 
     type F = Flex;
