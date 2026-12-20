@@ -217,7 +217,8 @@ had to gather them one by one. (This is read from the code. What moving the swap
 **Where does the traffic come from?** The table "traffic at full speed" gives the time all of a trace's bytes need with nothing else
 in the way. In the example that is 38.6 ms of the 108.8. If a target is below that line, no faster kernel or mover can reach
 it: the trace has to move less. The table then says where the bytes come from: weights, state carried from chunk to chunk, values
-made earlier in the same trace, and how much is a second read of the same bytes. A plan has the same table. From a plan of the example:
+made earlier in the same trace, and how much is a second read of the same bytes. A plan has the same table. This one is from a
+plan of the example, which comes to 39.8 ms because its trace is not quite the one the card ran:
 
 | read from | GB | of that, a second read | ms at full speed |
 |---|--:|--:|--:|
