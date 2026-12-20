@@ -246,6 +246,11 @@ fn random_routings_on_two_cards_and_one() {
             routing(2, 128, 8, 64, &global(128)),
         ),
         (
+            "two cards, 512 tokens",
+            two_cards(512),
+            routing(14, 512, 8, 64, &global(128)),
+        ),
+        (
             "one card, 64 tokens",
             one_card(64),
             routing(3, 64, 8, 128, &global(128)),
