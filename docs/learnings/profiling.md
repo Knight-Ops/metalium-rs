@@ -83,10 +83,17 @@ Three parts are easy to misread:
   entries hardly at all (0.13). To make it shorter, read less.
 - **Pushing is not computing.** The math processor pushes instructions into a queue. When the queue is full the push waits,
   and that wait counts as pushing. A long push time can mean heavy arithmetic or a stalled engine, and the profile cannot
-  tell which. `not counted` in the words column means the instructions ran in a form that skips the counter. It does not
-  mean there were none.
+  tell which. A rate in cycles a word helps: near 3.3 the push ran as fast as the runner pushes, far above it the queue was
+  full. Fused code (the math role's programs that push by running, the default for long programs) is timed but its words are
+  not counted, so its pushing has no rate: the table prints its time apart and draws the rate from the other ops only. Older
+  profiles divided all the pushing by the other ops' words. In one Inkling prefill that gave 341 cycles a word, where the ops
+  whose words were counted took 72 to 90, and three quarters of the pushing, the fused code's, had no rate at all. In an older
+  profile, read the rate only from labels whose words are counted.
 - **Data time is the mover's whole stay in a stretch of moves.** It includes waiting for memory and the mover's own work of
   reading its list, which are not separated.
+- **The remainder holds what lost stamps covered.** The card's timestamper sometimes repeats or loses a stamp written right
+  after another. The time of a phase whose stamp was lost is in no part, so it lands in the remainder. `summary.md` says at
+  most how much time that is, and `ops.tsv` gives it per op (`dropped_us`), so a remainder can be checked against it.
 
 ## What does a run of four layers say about forty?
 
