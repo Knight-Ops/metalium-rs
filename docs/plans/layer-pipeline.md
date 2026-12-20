@@ -45,6 +45,10 @@ card reading only the experts it needs:
 | Qwen4 | 6.5 | 3.8 | 7.6 | 62.7 short context, 85.5 at 8k |
 | Inkling (1k context) | 8.7 | 6.0 | 12.0 | 55.7 |
 
+**By layer caps a single request at one card's bandwidth.** The owner's target is decode at 90-95% of GDDR bandwidth at batch 1. By layer, each card can meet that only
+while the other waits, so the pair never passes half of its combined bandwidth, however good the kernels become. At 95% the best steps are 8.0 ms for Qwen4 and 12.7 for
+Inkling, against 6.9 and 9.2 by id.
+
 Both models are 6 to 10 times over any of these floors, so "by layer" is expected to be neutral **today**: 40-48 exchanges fewer a step, against routed ops
 that do all the picks. The cost appears only as decode nears its target of 90-95% of bandwidth.
 
@@ -81,7 +85,13 @@ captured on its own device as an ordinary trace, so `TpEngine`, whose one op str
 
 - **New in `tt-models`:** stages on the decoder trait, the scheduler in `generate.rs`, loading each layer to its card. Under "by id", also the pair traces of section 4.
 - **New in `burn-tt`:** a hop. `exchange_many` already takes a different list of tensors each way and skips an empty one in code; no gate runs it one way.
-- **Memory.** A card's chunk traces cover half the visits, so about half today's bytes. L1 and the program cache see one stage at a time.
+- **Memory.** A card's chunk traces cover half the visits, so about half today's bytes. L1 sees one stage at a time.
+- **The program cache is tight and is a risk.** A six-layer, 512-row Inkling capture, which is one stage, holds 231 of a unit's 246 KB, beside the decode steps' traces (run
+  `1797720631`).
+  - **Refusals.** The first attempt is refused and retaken from an empty cache, which then fits. That happens at one layer too (223 KB), so fewer layers a stage do not avoid it. A
+    chunk capture took 66-92 s there with its refused attempt; the log does not split the two.
+  - **Inkling needs four stage traces a card.** They have the same shapes, so they should share most programs, but only if each gets the same L1 addresses and blocks.
+    If not, each replay restores its programs from GDDR. Phase 2 must show none restored. Qwen4 needs one trace a card, so this cannot arise between stages.
 
 **Hops.**
 
@@ -136,7 +146,8 @@ A single chunk is 6-20% slower; two or more win. Cutting a 512-token prompt into
 
 1. **The kill test** (Qwen4 session).
 2. **Hop and scheduler.** On ttsim: a one-way `exchange_many`, eager and in a trace, and one with each card's buffers swapped as the control. On the host: the scheduler on both models' stage lists, every
-   visit after the previous chunk's, no card used twice in a slot; a schedule with one slot moved must fail.
+   visit after the previous chunk's, no card used twice in a slot; a schedule with one slot moved must fail. On the dummy: one card's stage traces captured together, then replayed
+   in turn with no program restored.
 3. **Qwen4, by layer,** four layers and then the model. Tokens and logits held to the base model (ADR 0008), since the experts are then summed in one card's order, not two halves'. Kill if
    the 8k prefill gains under 20%, or a decode step is over 1% slower.
 4. **Inkling,** once its hold is lifted, in the form the owner picks in section 2.
