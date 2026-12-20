@@ -2851,6 +2851,132 @@ fn inkling_traced_generation() {
     probe_free_ops_done();
 }
 
+/// Qwen4-35B-A3B as a layer pipeline over cards 0 and 1 (`tt_models::pipeline::TracedPipeline`), the
+/// first half of `TT_QWEN4_LAYERS` layers (default all forty) on card 0: what
+/// [`qwen4_traced_generation`] times with `TT_TOPOLOGY=tp:0,1`, by the same variables
+/// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, `TT_GEN_SAMPLES`,
+/// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison. Every slot
+/// of each prefill length's last run is printed first: each card's replay, how much the two
+/// overlapped, how long one waited for the other, and the hop.
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_pipeline_generation_on_cards"]
+fn qwen4_pipeline_generation_on_cards() {
+    use tt_models::generate::Shapes;
+    use tt_models::pipeline::TracedPipeline;
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let number = |key: &str, default: usize| {
+        std::env::var(key).map_or(default, |v| {
+            v.parse().unwrap_or_else(|_| panic!("{key}={v}"))
+        })
+    };
+    let list = |key: &str| -> Option<Vec<usize>> {
+        let v = std::env::var(key).ok()?;
+        let items = v.split(',').map(str::trim).filter(|s| !s.is_empty());
+        Some(items.map(|s| s.parse().unwrap()).collect())
+    };
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    tt_tests::burn_device::with_mesh_pair(bench_config(), |d| {
+        conditions(card());
+        let layers = number("TT_QWEN4_LAYERS", QWEN4_35B_A3B.mixer.layers);
+        let config = QWEN4_35B_A3B.with_layers(layers);
+        let name = format!("qwen4-35b-a3b, {layers} layers, pipeline");
+        let one = |what: &str, took: std::time::Duration| {
+            let stats = Stats::of(vec![ms(took)]);
+            report(&format!("{name}, {what}"), "ms", "host", stats);
+        };
+        let t0 = Instant::now();
+        let stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let stage = Qwen4::<TtBackend>::stage_for_inference(
+                &config,
+                span,
+                QWEN4_35B_A3B_MODEL,
+                &QWEN4_35B_A3B_FILES,
+                burn_tt::Numerics::Performance,
+                burn_tt::Zeros::Last,
+                &d,
+            );
+            stage.unwrap().0
+        });
+        one("load", t0.elapsed());
+        let max_len = number("TT_GEN_MAX_LEN", 64);
+        let chunks = list("TT_GEN_CHUNKS").unwrap_or(vec![8, 16]);
+        let mut shapes = Shapes::new(max_len, &chunks);
+        if let Some(v) = list("TT_GEN_PREFIXES").or((max_len == 64).then(Vec::new)) {
+            shapes = shapes.with_prefixes(&v);
+        }
+        if let Some(v) = list("TT_GEN_STEPS") {
+            shapes = shapes.with_steps(&v);
+        }
+        let t0 = Instant::now();
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        one("build", t0.elapsed());
+        eprintln!("{}", burn_tt::startup::report());
+        for n in list("TT_GEN_PREFILL_LEN").unwrap_or(vec![56]) {
+            let prefills = number("TT_GEN_PREFILLS", 0);
+            if prefills == 0 {
+                break;
+            }
+            assert!(n < max_len, "a {n}-token prompt in {max_len} positions");
+            let tokens = CASES
+                .iter()
+                .flat_map(|c| c.prompt.iter().chain(c.continuation));
+            let prompt: Vec<i32> = tokens.copied().cycle().take(n).collect();
+            let runs = (0..prefills).map(|_| {
+                let run = g.generate_tokens(&prompt, 1).unwrap();
+                ms(run.times[0])
+            });
+            let runs = Stats::of(runs.collect::<Vec<f64>>());
+            let slots = g.slot_times();
+            for (i, s) in slots.iter().enumerate() {
+                let [a, b] = s.replay.map(|r| r.map_or(0.0, ms));
+                eprintln!(
+                    "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
+                     overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms",
+                    ms(s.wall),
+                    ms(s.overlap()),
+                    ms(s.difference()),
+                    ms(s.hop)
+                );
+            }
+            // The slots in which both cards work: the others' difference is the pipeline's ends.
+            let both = || {
+                slots
+                    .iter()
+                    .filter(|s| s.replay.iter().all(Option::is_some))
+            };
+            for (what, of) in [
+                (
+                    "overlap at least",
+                    both().map(|s| ms(s.overlap())).sum::<f64>(),
+                ),
+                (
+                    "stages' difference",
+                    both().map(|s| ms(s.difference())).sum(),
+                ),
+                ("hops", slots.iter().map(|s| ms(s.hop)).sum()),
+            ] {
+                let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
+                report(&key, "ms", "host", Stats::of(vec![of]));
+            }
+            let key = format!("{name}, prefill of {n} tokens, traced");
+            report(&key, "ms", "host", runs);
+        }
+        let mut steps = Vec::new();
+        for i in 0..number("TT_GEN_SAMPLES", 3) {
+            let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            if i == 0 {
+                eprintln!("tokens: {:?}", run.tokens);
+            }
+            steps.extend(run.times[1..].iter().copied().map(ms));
+        }
+        let key = format!("{name}, decode step, traced");
+        report(&key, "ms", "host", Stats::of(steps));
+    });
+}
+
 /// Qwen4-35B-A3B's decode step (performance contract, BFP8 experts and matrices), as
 /// `silicon_tp_qwen4`'s whole-model gate times it but with no agreement asserted, so that
 /// probes can leave work out: `TT_QWEN4_LAYERS` layers (default all forty, which need two cards:

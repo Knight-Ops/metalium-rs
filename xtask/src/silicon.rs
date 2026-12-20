@@ -204,6 +204,7 @@ const LONG: &[(&str, u64)] = &[
     // Qwen4-35B-A3B's decode bench (docs/plans/qwen4-loop.md): a load of ~110 s and a build of
     // ~215 s on two cards, more under `--profile`.
     ("silicon_bench_models::qwen4_traced_generation", 3600),
+    ("silicon_bench_models::qwen4_pipeline_generation_on_cards", 3600),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (
@@ -222,6 +223,11 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers", 7200),
+    // The same four layers as two stages, two a card, then all on card 0.
+    (
+        "silicon_pipeline_qwen4::four_layers_in_two_stages_are_one_cards_bit_for_bit",
+        1800,
+    ),
     ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
@@ -609,6 +615,8 @@ pub const SMOKE: &[&str] = &[
     "step295_dp_traced::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
+    // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).
+    "step388_layer_pipeline::",
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
     // A decode step's keys and values, a head a row, written into a position-major cache's row by
@@ -1149,6 +1157,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "step293_dp_all_reduce",
     "step294_dp_mnist",
     "step296_dp_ethernet",
+    "step388_layer_pipeline",
     "silicon_two_cards",
     "silicon_eth_link",
     "silicon_eth_clock",
@@ -1161,6 +1170,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "silicon_tp_gather",
     "silicon_tp_inkling",
     "silicon_tp_qwen4",
+    "silicon_pipeline_qwen4",
 ];
 
 /// Words in a test's name that say it opens both cards, in any binary.

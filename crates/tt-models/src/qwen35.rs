@@ -1851,16 +1851,18 @@ impl<B: Backend> HybridCache<B> {
     /// `kv` (laid out as [`CacheLayout::for_heads`] says), the rotary table in `dtype`, the
     /// recurrent states in F32. With `whole`, the keys and values are kept whole on every card of
     /// a tensor-parallel device ([`FixedCache::zeros_whole_in`]: a model whose attention such a
-    /// device runs replicated), else placed by heads ([`FixedCache::zeros_in`]).
+    /// device runs replicated), else placed by heads ([`FixedCache::zeros_in`]). `layers` are the
+    /// layers the cache serves, all of the model's or a pipeline stage's.
     pub(crate) fn new(
         cfg: &Qwen35Config,
+        layers: std::ops::Range<usize>,
         convs: impl Iterator<Item = DType>,
         max_len: usize,
         dtype: DType,
         (kv, whole): (DType, bool),
         device: &B::Device,
     ) -> Self {
-        let full = (0..cfg.layers).filter(|&i| cfg.is_full(i)).count();
+        let full = layers.filter(|&i| cfg.is_full(i)).count();
         assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
         let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
         let kv = (full > 0).then(|| match whole {
@@ -2052,7 +2054,15 @@ impl<B: Backend> Qwen35<B> {
             .iter()
             .filter_map(|layer| layer.linear_attn.as_ref())
             .map(|net| net.conv1d.val().dtype());
-        HybridCache::new(&self.config, convs, max_len, dtype, (kv, false), device)
+        HybridCache::new(
+            &self.config,
+            0..self.config.layers,
+            convs,
+            max_len,
+            dtype,
+            (kv, false),
+            device,
+        )
     }
 
     /// One fixed-shape pass over `cache`: the embedded `x` (`[1, t, hidden]`) at `at`, attending
