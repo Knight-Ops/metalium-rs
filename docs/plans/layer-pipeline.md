@@ -34,7 +34,7 @@ step is the two stages in turn.
 | One zero block past the experts changes no bit; a skipped expert is caught | `step352` (ttsim) |
 | The real first four layers build as two stages within the program cache and go through the schedule's slots | `step388`, ignored (dummy cards) |
 | The four layers' logits are one card's bit for bit | `silicon_pipeline_qwen4` (cards, `1797748403`) |
-| The whole model is within the tensor-parallel gate's floors | `silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers` (**not run**) |
+| The whole model is within the tensor-parallel gate's floors | `silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers` (cards, `1797763148`) |
 
 ## Measured: the whole model
 
@@ -49,7 +49,21 @@ decode steps an arm (`1797754379`, `1797755719`).
 
 - **The two cards are even:** a full slot is card 0's 484 ms beside card 1's 473. Over the prefill the stages' difference costs 0.34 s, the hops 43 ms, the host between slots 12 ms.
 - **Room:** 1.37 and 1.41 GB of GDDR free on the fullest channels, chunk traces of 1.60 and 1.55 GB, 63,837 and 58,788 program restores a chunk, one capture refused and repeated a card.
-- The greedy tokens are today's up to the 25th and then differ: the two sum the experts' halves in another order. Agreement with the reference model decides, below.
+- The greedy tokens are today's up to the 25th and then differ: the two sum the experts' halves in another order.
+- **Hidden behind the card today, not at 3 s:** after a replay's `CALL` the host still records every program the stream copies back, ~165 ms a chunk a card (an estimate from four layers' 27.8 ms,
+  `1797753313`). The card runs meanwhile, so it costs nothing at 484 ms a slot; it would at M2's.
+
+**Agreement** (`1797763148`; 128 teacher-forced positions, 32-row chunks, cache 64, against HuggingFace's tokens and burn-flex's emulated model):
+
+| | Pipeline | Today, two cards (`1797734515`) | Floor |
+|---|--:|--:|--:|
+| Top-1 | 94.53% | 95.31% | 94.09% |
+| Top-5 | 100% | | |
+| Mean PCC | 0.992206 | 0.992758 | 0.987340 |
+| Least PCC | 0.929236 | | |
+
+- **Top-1 is less than one position above its floor:** one position is 0.78 points, and the pipeline gets one fewer right than today's path.
+- **It says nothing of overlapped chunks:** each prompt is one 32-row chunk. Those are covered only by the four-layer gate, bit for bit.
 - **Four layers times ten is not forty.** 33 of the 125 ms four layers take a chunk come once (the n-gram rows, masks, embedding, head, and a replay's start): a layer is 23.1 ms. Scaling all of it
   predicted 20.8 s.
 
@@ -88,5 +102,6 @@ decode steps an arm (`1797754379`, `1797755719`).
 - [ ] The whole model against the kill lines
   - [x] The 8k prefill gains 20% or more: 41.2%
   - [ ] A decode step at most 1% slower: +0.2%, within the 2.2% two runs of one build have differed by, so a pair in the other order decides
-  - [ ] Agreement within the tensor-parallel gate's floors
+  - [x] Agreement within the tensor-parallel gate's floors: top-1 94.53% (floor 94.09%), mean PCC 0.992206 (floor 0.987340)
+  - [ ] All forty layers with chunks overlapped against the same chunks one at a time, bit for bit
 - [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)
