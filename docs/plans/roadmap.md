@@ -343,6 +343,10 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   by context (below).
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
+- [ ] **E1 receiver hardening** (approved 2026-12-20): random per-session sequence starts, records and
+  acknowledgements accepted only in sequence, an anomaly aborting the card's unit 0. Queue mode built and
+  ttsim-gated (`step402_e1_receiver_hardening`, `step396`'s proof-time anomaly); silicon gates on both cards and the
+  mesh exchange bench (off vs on, 1% rule) pending; ring mode next (a second change with its own gates).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
 - [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.

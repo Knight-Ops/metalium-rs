@@ -1824,6 +1824,9 @@ pub mod error {
             DOMAIN => "DOMAIN",
             LAYOUT => "LAYOUT",
             ACKS => "ACKS",
+            // A credit wait cancelled by an E1 that took a record or acknowledgement out of
+            // sequence (`crate::eth::mover::ABORT_TILE`): the abort word's code is the error.
+            crate::eth::mover::ANOMALY_ABORT => "E1 ANOMALY_ABORT",
             _ => "unknown",
         }
     }
