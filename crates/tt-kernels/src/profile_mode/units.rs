@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 
+use super::limits::{Limit, UNIT_CYCLES_A_READ, UNIT_READ_GBPS};
 use super::{named, OpInfo, ProfileReport, TraceSamples, UnitMedian};
 
 /// Why an op's slowest units took longer than the others.
@@ -56,6 +57,75 @@ pub struct Use {
     pub unused: f64,
     pub uneven: f64,
     pub cause: Cause,
+    /// The unit with the most work, and its work.
+    pub slowest: u16,
+    pub slowest_work: u64,
+}
+
+/// What the matrix unit takes for a tile product a fidelity phase, in tile cycles: 2 x 32^3
+/// operations at 4,096 a cycle ([`super::limits::PEAK_TFLOPS`] over the tiles). Derived, never
+/// measured.
+pub const CYCLES_A_PRODUCT_PHASE: f64 = 16.0;
+
+/// Below this share of what there was, an op is named as using few units, or its slowest unit as
+/// slow: a factor of four, more than an error in any one of the rates explains.
+pub const FAR: f64 = 0.25;
+
+/// What an op's slowest unit had to do, and the least time its own bytes, reads and products take.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Slowest {
+    /// [`Limit::UnitBytes`], [`Limit::UnitReads`] and [`Limit::Math`] of this unit, microseconds.
+    pub limits: [f64; 3],
+    /// Pieces of work its kernels were given one after another: the batches streamed, and the kernels
+    /// started where none was streamed.
+    pub pieces: u64,
+    pub products: u64,
+}
+
+impl Slowest {
+    pub fn of(o: &OpInfo, u: &Use, ticks_per_us: f64) -> Slowest {
+        let Some(b) = o.unit_bytes(u.slowest) else {
+            return Slowest::default();
+        };
+        let cycles = |n: f64| {
+            if ticks_per_us > 0.0 {
+                n / ticks_per_us
+            } else {
+                0.0
+            }
+        };
+        let phases = o.flop_phases as f64 / o.flops.max(1) as f64;
+        Slowest {
+            limits: [
+                (b.read - b.ahead) as f64 / UNIT_READ_GBPS / 1e3,
+                cycles((b.reads - b.ahead_reads) as f64 * UNIT_CYCLES_A_READ),
+                cycles(b.products as f64 * phases * CYCLES_A_PRODUCT_PHASE),
+            ],
+            pieces: u64::from(b.launches.max(b.batches)),
+            products: b.products,
+        }
+    }
+
+    /// The largest of its limits and which it is: the first of equals.
+    pub fn best(&self) -> (Limit, f64) {
+        [Limit::UnitBytes, Limit::UnitReads, Limit::Math]
+            .into_iter()
+            .zip(self.limits)
+            .reduce(|a, b| if b.1 > a.1 { b } else { a })
+            .expect("three limits")
+    }
+}
+
+/// Whether an op is held up by how few units work, by how slowly its slowest one works, or both.
+fn held_by(u: &Use, s: &Slowest, work_us: f64) -> &'static str {
+    let few = u.effective < FAR * f64::from(u.units);
+    let slow = s.best().1 < FAR * work_us;
+    match (few, slow) {
+        (true, true) => "few units, slow units",
+        (true, false) => "few units",
+        (false, true) => "slow units",
+        (false, false) => "",
+    }
 }
 
 /// A unit's work counts as longer than the mean from a tenth over it; below, a cause would be read
@@ -69,7 +139,10 @@ const EXPLAINS: f64 = 0.5;
 impl Use {
     /// From op `o`'s units, each one's median work, and its span. `None` without a unit's time.
     pub fn of(o: &OpInfo, units: &[UnitMedian], span: u64) -> Option<Use> {
-        let slowest = units.iter().map(|u| u.work).max().filter(|&w| w > 0)?;
+        let busiest = units
+            .iter()
+            .max_by_key(|u| (u.work, std::cmp::Reverse(u.unit)))?;
+        let slowest = Some(busiest.work).filter(|&w| w > 0)?;
         let n = (o.load.units as usize).max(units.len());
         let total: u64 = units.iter().map(|u| u.work).sum();
         let effective = total as f64 / slowest as f64;
@@ -92,6 +165,8 @@ impl Use {
             unused,
             uneven: idle - other_card - unused,
             cause: cause(o, units, used),
+            slowest: busiest.unit,
+            slowest_work: slowest,
         })
     }
 }
@@ -152,6 +227,66 @@ impl TraceSamples {
 }
 
 impl ProfileReport {
+    /// How fast each op's slowest unit worked, which is what the op waits for: its time beside the
+    /// least its own bytes, reads and products take, and the size of the pieces it was given.
+    pub(super) fn pieces_table(&self, out: &mut String, t: &TraceSamples) {
+        let mut ops: Vec<(usize, Use, Slowest, f64)> = t
+            .uses()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, u)| {
+                let u = u.filter(|_| !t.ops[i].other_card)?;
+                let s = Slowest::of(&t.ops[i], &u, self.ticks_per_us);
+                Some((i, u, s, self.us(u.slowest_work)))
+            })
+            .collect();
+        if ops.iter().all(|(.., s, _)| s.best().1 == 0.0) {
+            return;
+        }
+        let work: f64 = ops.iter().map(|o| o.3).sum();
+        let best: f64 = ops.iter().map(|o| o.2.best().1).sum();
+        ops.sort_by(|a, b| (b.3 - b.2.best().1).total_cmp(&(a.3 - a.2.best().1)));
+        let _ = writeln!(
+            out,
+            "\nHow fast is the slowest unit? An op waits for it. Over {} timed ops the slowest units \
+             worked {work:.1} us; their own bytes, reads and products need {best:.1}. `pieces` are \
+             the batches of work its kernels were handed one after another: many pieces of one tile \
+             product, each far longer than the {:.0} cycles a fidelity phase one takes, is work cut \
+             too small. `read back` is what the op reads from where it also writes: partial results \
+             put back and fetched again, or a tensor changed in place. `few units`: worth less than \
+             a quarter of them; `slow units`: this one needs less than a quarter of its time.\n\n\
+             | op | label | what | span us | units at this pace | slowest unit | its work us | its \
+             best us | from | pieces | tile products a piece | us a piece | read back MB | held by |\n\
+             |--:|---|---|--:|--:|--:|--:|--:|---|--:|--:|--:|--:|---|",
+            ops.len(),
+            CYCLES_A_PRODUCT_PHASE,
+        );
+        for (i, u, s, work) in ops.into_iter().take(25) {
+            let o = &t.ops[i];
+            let (limit, best) = s.best();
+            let a_piece = |n: f64| match s.pieces {
+                0 => "-".to_string(),
+                p => format!("{:.2}", n / p as f64),
+            };
+            let _ = writeln!(
+                out,
+                "| {i} | {} | {} | {:.1} | {:.1} | {} | {work:.1} | {best:.1} | {} | {} | {} | {} | \
+                 {:.2} | {} |",
+                named(o.label),
+                o.what,
+                self.us(u.span),
+                u.effective,
+                u.slowest,
+                limit.name(),
+                s.pieces,
+                a_piece(s.products as f64),
+                a_piece(work),
+                o.reuse.read_back as f64 / 1e6,
+                held_by(&u, &s, work),
+            );
+        }
+    }
+
     /// Is the whole chip working, or waiting for a few units: over the trace, by cause, and the ops
     /// that lose the most.
     pub(super) fn units_table(&self, out: &mut String, t: &TraceSamples, wall_us: Option<f64>) {
@@ -240,6 +375,7 @@ impl ProfileReport {
 
 #[cfg(test)]
 mod tests {
+    use super::super::entries::Core;
     use super::super::*;
     use super::*;
 
@@ -330,5 +466,74 @@ mod tests {
             105,
         );
         assert_eq!(even.unwrap().cause, Cause::Even);
+    }
+
+    /// An op whose busy units are handed one tile product at a time: eight units of 120, 256
+    /// pieces each of two reads and a product, 394 us of work where their own reads need 19. It is
+    /// held up both ways. **Control:** the same products in one piece on every unit, done in the
+    /// time they need, is held up by neither.
+    #[test]
+    fn work_cut_into_single_tiles_is_told_from_work_that_is_large() {
+        use tt_isa::dm::record;
+        let op_of = |pieces: u32, terms: u32, busy: u16| {
+            let mut unit = OpBytes::default();
+            let reserve = [
+                op::CB,
+                tt_isa::dataflow::Stream::Input.word(),
+                tt_isa::dataflow::Action::Reserve.word(),
+                1,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let tensor = record::TensorRef {
+                n: 8,
+                channels: [0, 1, 2, 3, 4, 5, 6, 7],
+                base: [0x10_0000; 8],
+                ct: 1,
+                ..Default::default()
+            }
+            .encode();
+            let gather = [
+                [record::GATHER, terms << 8, 0x2_0000, 0x4_0000, 0, 1, 0, 1],
+                tensor[0],
+                tensor[1],
+                tensor[0],
+                tensor[1],
+            ];
+            for _ in 0..pieces {
+                unit.count_on(&[reserve], None, Core::B, None);
+                unit.count_on(&gather, None, Core::B, None);
+            }
+            unit.count_on(&[[op::LAUNCH, 1, 0, 0, 0, 0, 0, 0]], None, Core::B, None);
+            OpInfo {
+                units: busy as usize,
+                flops: 1,
+                flop_phases: 4,
+                unit_bytes: (0..busy).map(|u| (u, unit)).collect(),
+                ..OpInfo::default()
+            }
+        };
+        let of = |o: &OpInfo, work_us: f64| {
+            let work: Vec<u64> = (0..120u16)
+                .map(|u| match o.unit_bytes(u) {
+                    Some(_) => (work_us * 1350.0) as u64,
+                    None => 0,
+                })
+                .collect();
+            let u = Use::of(o, &medians(&work), (work_us * 1350.0) as u64).unwrap();
+            let s = Slowest::of(o, &u, 1350.0);
+            (u, s, held_by(&u, &s, work_us))
+        };
+        let (u, s, held) = of(&op_of(256, 1, 8), 394.0);
+        assert_eq!((u.slowest, s.pieces, s.products), (0, 256, 256));
+        assert!((u.effective - 8.0).abs() < 1e-9);
+        let (limit, best) = s.best();
+        assert_eq!(limit, Limit::UnitReads);
+        assert!((best - 512.0 * 100.0 / 1350.0).abs() < 1e-9);
+        assert_eq!(held, "few units, slow units");
+        let (_, s, held) = of(&op_of(1, 256, 120), 40.0);
+        assert_eq!((s.pieces, s.products, held), (1, 256, ""));
     }
 }

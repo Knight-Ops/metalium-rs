@@ -1759,6 +1759,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
             m.allocs = m.allocs.max(o.allocs);
             m.cost.add(&o.cost);
             m.programs.extend(o.programs);
+            m.products.extend(o.products);
             for (u, [free, of]) in o.writes_unread {
                 match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
                     Some((_, c)) => {
@@ -2215,6 +2216,8 @@ mod tests {
                 cost: Default::default(),
                 programs: Vec::new(),
                 distinct: [0; 2],
+                reuse: Default::default(),
+                products: Vec::new(),
             });
         }
         let total = ops.len() as u32;

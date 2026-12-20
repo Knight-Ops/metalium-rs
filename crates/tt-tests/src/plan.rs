@@ -404,6 +404,14 @@ pub struct OpRow {
     /// reads or writes the same bytes ([`burn_tt::OpRecord`]'s `distinct`).
     pub gddr_read_distinct: u64,
     pub gddr_write_distinct: u64,
+    /// How its reads go back to the same memory.
+    pub reuse: tt_kernels::profile_mode::Reuse,
+    /// How its products were cut into work.
+    pub products: Vec<tt_kernels::tensor::ProductPlan>,
+    /// GDDR reads and bytes (read and written) by channel.
+    pub channels: [(u64, u64); 8],
+    /// Kernels started, batches streamed and tile products: in all, and the most on a unit.
+    pub pieces: [(u64, u64); 3],
     /// Its GDDR reads, and those of at most 64 bytes.
     pub reads: u64,
     pub reads_64: u64,
@@ -470,6 +478,21 @@ impl OpRow {
             gddr_write: op.bytes.write,
             gddr_read_distinct: op.distinct[0],
             gddr_write_distinct: op.distinct[1],
+            reuse: op.reuse,
+            products: op.products.clone(),
+            channels: core::array::from_fn(|c| {
+                let bytes: u64 = op.bytes.endpoint[c].iter().sum();
+                (
+                    u64::from(op.bytes.channel_reads[c]),
+                    bytes + op.bytes.channel_writes[c],
+                )
+            }),
+            pieces: [
+                |b: &tt_kernels::profile_mode::OpBytes| u64::from(b.launches),
+                |b: &tt_kernels::profile_mode::OpBytes| u64::from(b.batches),
+                |b: &tt_kernels::profile_mode::OpBytes| b.products,
+            ]
+            .map(|f| (f(&op.bytes), busiest_of(f))),
             reads: op.bytes.reads,
             reads_64: op.bytes.sizes[0],
             program_reads: op.bytes.program_reads,
@@ -529,6 +552,39 @@ impl OpRow {
             "stamps": self.stamps,
             "est_us": (self.est_us * 1e3).round() / 1e3,
         });
+        let rival = |r: &Option<tt_kernels::tensor::Rival>| {
+            r.map(|r| serde_json::json!({"block": r.block, "chunks": r.chunks, "model_us": r.model_ns as f64 / 1e3}))
+        };
+        v["products"] = self
+            .products
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "tiles": p.tiles,
+                    "items": p.items,
+                    "units": p.units,
+                    "form": p.form,
+                    "block": p.block,
+                    "chunks": p.chunks,
+                    "jobs": p.jobs,
+                    "by": p.by,
+                    "model_us": p.model_ns.map(|n| n as f64 / 1e3),
+                    "tied": p.tied,
+                    "fewest": rival(&p.fewest),
+                    "next": rival(&p.next),
+                })
+            })
+            .collect();
+        v["read_addresses"] = serde_json::json!(self.reuse.addresses);
+        v["hottest_reads"] = serde_json::json!(self.reuse.hottest);
+        v["hottest_bytes"] = serde_json::json!(self.reuse.hottest_bytes);
+        v["hottest_channel"] = serde_json::json!(self.reuse.hottest_channel);
+        v["read_back"] = serde_json::json!(self.reuse.read_back);
+        v["channel_reads"] = serde_json::json!(self.channels.map(|c| c.0));
+        v["channel_bytes"] = serde_json::json!(self.channels.map(|c| c.1));
+        v["launches"] = serde_json::json!(self.pieces[0]);
+        v["batches"] = serde_json::json!(self.pieces[1]);
+        v["tile_products"] = serde_json::json!(self.pieces[2]);
         if !self.section.is_empty() {
             v["section"] = serde_json::json!(self.section);
             v["sections_crossed"] = serde_json::json!(self.sections_crossed);
@@ -724,10 +780,14 @@ pub fn write_plan(
             .enumerate()
             .filter_map(|(u, f)| f.as_ref().map(|f| (u, f)))
             .map(|(u, f)| {
+                let counted = kinds[u].iter().flatten().sum::<u64>();
                 json!({
                     "unit": u,
                     "entries": f.stream.entries,
                     "padding": f.stream.padding,
+                    "in_no_op": i64::from(f.stream.entries)
+                        - i64::from(f.stream.padding)
+                        - counted as i64,
                     "kinds": kinds_json(&kinds[u]),
                     "top_level_entries": f.top_level_entries,
                     "gddr_bytes": f.gddr_bytes,
@@ -741,6 +801,8 @@ pub fn write_plan(
                 })
             })
             .collect();
+        // Slots the streams hold that no op was counted with: none, or the kinds miss something.
+        let in_no_op: i64 = units.iter().filter_map(|u| u["in_no_op"].as_i64()).sum();
         let held_max = t
             .footprint
             .iter()
@@ -765,6 +827,7 @@ pub fn write_plan(
             "entries": record.map(|r| r.entries),
             "entries_max": record.map(|r| r.entries_max),
             "padding": record.map(|r| r.padding),
+            "in_no_op": in_no_op,
             "top_level": record.map(|r| r.top_level),
             "gddr_bytes": record.map(|r| r.gddr_bytes),
             "program_store_bytes": record.map(|r| r.program_store_bytes),

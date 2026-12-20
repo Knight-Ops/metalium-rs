@@ -22,10 +22,12 @@ pub const CARD_READS_PER_US: f64 = 700.0;
 pub const CHANNEL_GBPS: f64 = CARD_READ_GBPS / CHANNELS as f64;
 
 /// The most reads one GDDR channel has been seen to serve, in reads a microsecond: products whose
-/// units read 64 bytes at a time, 65 to 89% of them from one channel, got 107 to 115 of it whether
-/// they asked 33 or 147 thousand (card 0, profile `1797747470`, the `row gather list` products).
-/// More than the card's [`CARD_READS_PER_US`] over its channels, so neither is a proven limit.
-pub const CHANNEL_READS_PER_US: f64 = 115.0;
+/// units read 64 bytes at a time, 65 to 89% of them from one channel, got 111 to 120 of it over the
+/// time they spent moving data, and 97 to 111 over their whole spans (card 0, profile `1797747470`,
+/// the `row gather list` products). Almost all were of the same two addresses, a shared row of
+/// zeros, so it may be one address's rate and reads spread over the channel may go faster. More than
+/// the card's [`CARD_READS_PER_US`] over its channels: neither is a proven limit.
+pub const CHANNEL_READS_PER_US: f64 = 120.0;
 
 /// How much longer than any other limit an op's busiest channel must take to be named as what holds
 /// it back: a tenth, above the unevenness of tensors dealt round the channels.
@@ -227,6 +229,10 @@ pub fn excess_bytes(o: &OpInfo) -> u64 {
     of(o.bytes.tensor_read(), o.distinct_read) + of(o.bytes.write, o.distinct_write)
 }
 
+/// How often an op reads one address before [`ProfileReport`] lists it: more than eight times a unit
+/// of a whole card, so that a tensor each unit reads once or a few times is not.
+pub const HOT: u64 = 1000;
+
 /// How many times over an op reads or writes the same bytes before [`ProfileReport`] lists it.
 pub const REREAD: f64 = 2.0;
 
@@ -410,8 +416,9 @@ impl ProfileReport {
              channels more than by anything else counted; those timed took {timed:.1} us. Spread \
              evenly over the channels, they could take {:.1} us less at best.\n\n\
              | op | label | what | us | channel | % of its bytes | % of its reads | reads | bytes a \
-             read | that channel alone, us | best if spread, us |\n\
-             |--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|",
+             read | different addresses | the one read most, times | its bytes | that channel alone, \
+             us | best if spread, us |\n\
+             |--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
             held.len(),
             t.ops.len(),
             held.iter().map(|h| h.0).sum::<f64>(),
@@ -422,12 +429,52 @@ impl ProfileReport {
             let us = parts[i].map_or("not sampled".into(), |b| format!("{:.1}", self.us(b.span)));
             let _ = writeln!(
                 out,
-                "| {i} | {} | {} | {us} | {channel} | {bytes:.0} | {reads:.0} | {} | {:.0} | {one:.1} \
-                 | {even:.1} |",
+                "| {i} | {} | {} | {us} | {channel} | {bytes:.0} | {reads:.0} | {} | {:.0} | {} \
+                 | {} | {} | {one:.1} | {even:.1} |",
                 named(o.label),
                 o.what,
                 o.bytes.reads,
                 o.bytes.read as f64 / o.bytes.reads.max(1) as f64,
+                o.reuse.addresses,
+                o.reuse.hottest,
+                o.reuse.hottest_bytes,
+            );
+        }
+    }
+
+    /// The addresses read most often by one op, from [`HOT`] times on: the same few bytes asked for
+    /// over and over, which one channel has to answer. Every op, timed or not: counted.
+    pub(super) fn hot_table(&self, out: &mut String, t: &TraceSamples) {
+        let mut hot: Vec<(usize, &OpInfo)> = t
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.reuse.hottest >= HOT)
+            .collect();
+        if hot.is_empty() {
+            return;
+        }
+        hot.sort_by_key(|(_, o)| std::cmp::Reverse(o.reuse.hottest));
+        let _ = writeln!(
+            out,
+            "\nThe same address again and again: {} of {} ops read one address {HOT} times or more.\n\n\
+             | op | label | what | reads | different addresses | reads an address | the one read \
+             most, times | its bytes | its channel |\n|--:|---|---|--:|--:|--:|--:|--:|--:|",
+            hot.len(),
+            t.ops.len(),
+        );
+        for (i, o) in hot.into_iter().take(25) {
+            let (r, reads) = (&o.reuse, o.bytes.reads - o.bytes.program_reads);
+            let _ = writeln!(
+                out,
+                "| {i} | {} | {} | {reads} | {} | {:.1} | {} | {} | {} |",
+                named(o.label),
+                o.what,
+                r.addresses,
+                reads as f64 / r.addresses.max(1) as f64,
+                r.hottest,
+                r.hottest_bytes,
+                r.hottest_channel,
             );
         }
     }
@@ -820,7 +867,6 @@ mod tests {
             .filter(|l| l.contains("| one channel |"))
             .map(|l| l.split('|').nth(1).unwrap().trim().parse().unwrap())
             .collect();
-        assert_eq!(rows[..4], [2, 3, 4, 5], "{out}");
         rows.sort_unstable();
         assert_eq!(rows, [2, 3, 4, 5, 6, 7], "{out}");
         assert!(
@@ -828,5 +874,37 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("| 0 | 81 | 81 | 147"), "{out}");
+    }
+
+    /// 114,688 of an op's reads are of two 64-byte addresses on channel 0, a row of zeros, beside
+    /// data read once: the address read most says so, and half of what it writes it reads again.
+    /// **Control:** the data alone has no address read twice and nothing read back.
+    #[test]
+    fn one_row_of_zeros_read_for_every_padded_row_is_named() {
+        let read = |channel, at| [op::READ, channel, 0, at, 0x2_0000, 64, 0, 0];
+        let data: Vec<[u32; 8]> = (0..16_384)
+            .map(|i| read(i % 8, 0x10_0000 + i * 64))
+            .collect();
+        let zeros = (0..114_688).map(|i| read(0, 64 * (i % 2)));
+        let written = [op::WRITE, 1, 0, 0x10_0000 + 64, 0x2_0000, 128, 0, 0];
+        let reuse = |entries: &[[u32; 8]]| {
+            let (mut b, mut t) = (OpBytes::default(), Touched::default());
+            b.count_on(entries, None, Core::B, Some(&mut t));
+            t.reuse()
+        };
+        let clean = reuse(&data);
+        assert_eq!(
+            (clean.addresses, clean.hottest, clean.read_back),
+            (16_384, 1, 0)
+        );
+        let mut all = data;
+        all.extend(zeros);
+        all.push(written);
+        let r = reuse(&all);
+        assert_eq!(
+            (r.addresses, r.hottest, r.hottest_bytes),
+            (16_386, 57_344, 64)
+        );
+        assert_eq!((r.hottest_channel, r.read_back), (0, 64));
     }
 }

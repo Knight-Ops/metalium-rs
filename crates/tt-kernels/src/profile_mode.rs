@@ -51,6 +51,7 @@ use crate::profile::{Event, RoleTotal};
 pub mod breakdown;
 pub mod entries;
 pub mod limits;
+pub mod products;
 pub mod replays;
 pub mod units;
 
@@ -291,6 +292,12 @@ pub struct OpBytes {
     pub slots: [[u32; entries::Kind::COUNT]; 2],
     /// What each core runs with its records expanded.
     pub steps: [u32; 2],
+    /// Kernels started, and the batches streamed through them (an input buffer's reserves: a
+    /// streamed kernel takes any number). A kernel that streams none does one piece of work.
+    pub launches: u32,
+    pub batches: u32,
+    /// Tile products: each `GATHER`'s rows by terms by columns, in whole tiles.
+    pub products: u64,
 }
 
 /// The largest request, in bytes, of each size class of [`OpBytes::sizes`]: a 64-byte read, a tile
@@ -308,7 +315,47 @@ pub struct Touched {
     write: Vec<(u64, u64)>,
 }
 
+/// How an op goes back to the same memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reuse {
+    /// Different GDDR addresses its reads begin at.
+    pub addresses: u64,
+    /// The address read most: how often, the bytes of its first read and its channel.
+    pub hottest: u64,
+    pub hottest_bytes: u64,
+    pub hottest_channel: u8,
+    /// Bytes it reads from where it also writes: partial results put back and fetched again (or a
+    /// tensor changed in place).
+    pub read_back: u64,
+}
+
 impl Touched {
+    /// Its ranges by address. Before [`Self::distinct`], which merges them.
+    pub fn reuse(&mut self) -> Reuse {
+        let mut written = self.write.clone();
+        replays::covered(&mut written);
+        self.read.sort_unstable();
+        let mut out = Reuse::default();
+        for same in self.read.chunk_by(|a, b| a.0 == b.0) {
+            let (at, end) = same[0];
+            out.addresses += 1;
+            if same.len() as u64 > out.hottest {
+                out.hottest = same.len() as u64;
+                out.hottest_bytes = end - at;
+                out.hottest_channel = (at >> 40) as u8;
+            }
+            for &(at, end) in same {
+                let first = written.partition_point(|w| w.1 <= at);
+                out.read_back += written[first..]
+                    .iter()
+                    .take_while(|w| w.0 < end)
+                    .map(|w| w.1.min(end) - w.0.max(at))
+                    .sum::<u64>();
+            }
+        }
+        out
+    }
+
     fn see(&mut self, e: &[u32; 8]) {
         if crate::trace::is_program_copy(e) {
             return;
@@ -349,6 +396,9 @@ impl OpBytes {
         self.ahead_reads += o.ahead_reads;
         self.l1_reads += o.l1_reads;
         self.program_reads += o.program_reads;
+        self.launches += o.launches;
+        self.batches += o.batches;
+        self.products += o.products;
         self.program_bytes += o.program_bytes;
         for (s, o) in self
             .slots
@@ -429,6 +479,21 @@ impl OpBytes {
             let head = entries[i];
             if head[0] == op::COPY_WORDS || head[0] == op::COPY_HALFWORDS {
                 self.copies += 1;
+            }
+            use tt_isa::dataflow::{Action, Stream};
+            match head[0] {
+                op::KERNEL | op::LAUNCH => self.launches += 1,
+                op::CB
+                    if Stream::decode(head[1]) == Some(Stream::Input)
+                        && Action::decode(head[2]) == Some(Action::Reserve) =>
+                {
+                    self.batches += 1;
+                }
+                record::GATHER => {
+                    let terms = u64::from(record::gather_kt(head[1]));
+                    self.products += u64::from(head[5]) * terms * u64::from(head[7]);
+                }
+                _ => {}
             }
             let n = record::len(head[0]).max(1);
             let slots = n.min(entries.len() - i) as u32;
@@ -2028,6 +2093,10 @@ pub struct OpInfo {
     /// The GDDR bytes it reads, and those it writes, each byte once (`trace::OpRecord::distinct`).
     pub distinct_read: u64,
     pub distinct_write: u64,
+    /// How its reads go back to the same memory (`trace::OpRecord::reuse`).
+    pub reuse: Reuse,
+    /// How its products were cut into work (`trace::OpRecord::products`).
+    pub products: Vec<crate::tensor::ProductPlan>,
     /// The programs it was the first to place on some unit, by hash.
     pub programs: Vec<u64>,
     /// Its movers' entries over the trace's units.
@@ -3567,7 +3636,9 @@ impl ProfileReport {
              kernel): pushing {:.1} us of {:.1} us of work, {:.1} cycles a word; waiting after pushing \
              {:.1} us. Pushing near the runner's ~3.3 cycles a word is bound by the pushing (at most \
              {PUSH_BOUND_CYCLES_A_WORD} counts here: {:.1} us of it, {:.1}% of the work, and a fused push \
-             would save ~{:.1} us); far more, the pushes waited on a full FIFO behind the backend.\n\n\
+             would save ~{:.1} us); far more, the pushes waited on a full FIFO behind the backend. A push \
+             waits until the coprocessor takes the word, so time spent pushing is not proof that \
+             it was computing.\n\n\
              | label | ops | slowest's work us | push us | words | cycles a word | push-bound us | \
              fused saves ~us | drain us |\n\
              |---|--:|--:|--:|--:|--:|--:|--:|--:|",
@@ -4602,12 +4673,15 @@ impl ProfileReport {
                     .zip(&t.samples)
                     .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
             );
+            self.pieces_table(&mut out, t);
+            self.plans_table(&mut out, t);
             self.units_table(&mut out, t, self.replay_wall_us(id));
             self.reloads_table(&mut out, t, name);
             self.phases_table(&mut out, t);
             self.entries_table(&mut out, t);
             self.limits_table(&mut out, t);
             self.channels_table(&mut out, t);
+            self.hot_table(&mut out, t);
             self.rereads_table(&mut out, t);
             self.sizes_table(&mut out, t);
             let spans: Vec<Option<u64>> =
@@ -4689,6 +4763,15 @@ impl ProfileReport {
                 let _ = write!(out, "\t{c}_{}_busiest", k.name());
             }
         }
+        out.push_str(
+            "\tread_addresses\thottest_reads\thottest_bytes\thottest_channel\tread_back_bytes",
+        );
+        for c in 0..CHANNELS {
+            let _ = write!(out, "\tch{c}_reads");
+        }
+        out.push_str("\tlaunches\tbatches\ttile_products\tslowest_unit\tslowest_work_us");
+        out.push_str("\tslowest_best_us\tslowest_best_limit\tslowest_pieces\tslowest_products");
+        out.push_str("\tproducts_modelled_us\tproducts");
         out.push('\n');
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
         let mut row = |source: &str,
@@ -4795,6 +4878,33 @@ impl ProfileReport {
                     let _ = write!(out, "\t{n}");
                 }
             }
+            let r = &o.reuse;
+            let _ = write!(
+                out,
+                "\t{}\t{}\t{}\t{}\t{}",
+                r.addresses, r.hottest, r.hottest_bytes, r.hottest_channel, r.read_back
+            );
+            for n in b.channel_reads {
+                let _ = write!(out, "\t{n}");
+            }
+            let _ = write!(out, "\t{}\t{}\t{}", b.launches, b.batches, b.products);
+            match used.map(|u| (u, units::Slowest::of(o, u, self.ticks_per_us))) {
+                Some((u, s)) => {
+                    let (limit, best) = s.best();
+                    let _ = write!(
+                        out,
+                        "\t{}\t{:.3}\t{best:.3}\t{}\t{}\t{}",
+                        u.slowest,
+                        self.us(u.slowest_work),
+                        limit.name(),
+                        s.pieces,
+                        s.products
+                    );
+                }
+                None => out.push_str("\t\t\t\t\t\t"),
+            }
+            let modelled = products::modelled_us(o).map_or(String::new(), |us| format!("{us:.3}"));
+            let _ = write!(out, "\t{modelled}\t{}", products::names(o));
             out.push('\n');
         };
         for (i, s) in self.eager.iter().enumerate() {

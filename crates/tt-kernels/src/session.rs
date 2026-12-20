@@ -3377,6 +3377,7 @@ fn op_bytes(
         let head = uc.stream[i][0];
         let n = (tt_isa::dm::record::len(head) as usize).max(1);
         if head == tt_isa::dm::op::PAIR_CALL {
+            bytes.count_on(&uc.stream[i..i + 1], Some(on), Core::B, None);
             if let Some(k) = calls.get(i) {
                 let sections = uc.pending_sections.iter().skip(2 * k);
                 for (section, core) in sections.zip(Core::ALL) {
@@ -6401,7 +6402,7 @@ impl<T: Transport> Session<T> {
     fn enqueue_work(
         &mut self,
         jobs: Vec<tensor::Job>,
-        desc: crate::graph::OpDesc,
+        mut desc: crate::graph::OpDesc,
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
@@ -6455,6 +6456,7 @@ impl<T: Transport> Session<T> {
                 shape: std::mem::take(&mut self.pending_shape),
                 allocs: std::mem::take(&mut self.pending_allocs),
                 writes_unread: Vec::new(),
+                products: std::mem::take(&mut desc.products),
                 desc: std::sync::Arc::new(desc),
                 cost: trace::OpCost {
                     flops: std::mem::take(&mut self.pending_flops),
@@ -6463,6 +6465,7 @@ impl<T: Transport> Session<T> {
                 },
                 programs,
                 distinct: [0; 2],
+                reuse: Default::default(),
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -7693,6 +7696,7 @@ impl<T: Transport> Session<T> {
         program_meter_reset();
         self.pending_flops = 0;
         self.pending_flop_phases = 0;
+        tensor::count_products(self.profiler.is_some() || self.count_trace_bytes);
         self.captures_begun += 1;
         self.deal_seed = None;
         self.capture = Some(trace::Capture {
@@ -8483,6 +8487,7 @@ impl<T: Transport> Session<T> {
                         }
                     }
                 }
+                op.reuse = touched.reuse();
                 op.distinct = touched.distinct();
                 for (u, b) in per_unit.into_iter().enumerate() {
                     op.bytes.add(&b);
@@ -9417,6 +9422,8 @@ impl<T: Transport> Session<T> {
                     flop_phases: o.cost.flop_phases,
                     distinct_read: o.distinct[0],
                     distinct_write: o.distinct[1],
+                    reuse: o.reuse,
+                    products: o.products.clone(),
                     programs: o.programs.clone(),
                     other_card: o.desc.agent.is_some(),
                     load: crate::profile_mode::entries::Entries::of(&o.unit_bytes, o.entries.len()),

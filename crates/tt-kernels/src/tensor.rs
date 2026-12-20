@@ -3658,7 +3658,12 @@ pub(crate) fn matmul_dram_prefetching_into(
             (None, BlockStream::Measured, Some(None)) => (BlockStream::Off, reads.reuse),
             (None, mode, _) => (mode, reads.reuse),
         };
-        if let Some((_, layout)) = block_stream_plan(
+        let by = match (mode, reads.block_stream) {
+            (BlockStream::Fixed(_), BlockStream::Measured) => "measured",
+            (BlockStream::Fixed(_), _) => "fixed",
+            _ => "model",
+        };
+        if let Some((shape, layout)) = block_stream_plan(
             mode,
             [mt, kt, nt],
             units,
@@ -3692,6 +3697,14 @@ pub(crate) fn matmul_dram_prefetching_into(
             ];
             let mut work = op.build_into(alloc, units, Overlap::Off, into)?;
             work.desc.name = "matmul";
+            work.desc.products = planned_product(
+                [mt, kt, nt],
+                [1, units],
+                ("block stream", shape.tiles),
+                by,
+                Some(shape.us),
+                route,
+            );
             return Ok((work, None));
         }
     }
@@ -3804,9 +3817,19 @@ pub(crate) fn matmul_dram_prefetching_into(
     let a_read = reads.packed_a.unwrap_or(a);
     // Under `PROBE_SKIP_WEIGHTS` a product with a packed `A` gathers nothing: it reads no `B`.
     let b_read = (reads.packed_a.is_none() || !probing_skip_weights()).then_some(b);
-    let desc = tiles.into_iter().fold(
+    let mut desc = tiles.into_iter().fold(
         crate::graph::OpDesc::new("matmul", std::iter::once(a_read).chain(b_read), [&c]),
         crate::graph::OpDesc::with_tile,
+    );
+    // A packed row's plan is its own, which no model was asked about.
+    let model = reads.packed_a.is_none() && max_k_tiles.is_none();
+    desc.products = planned_product(
+        [mt, kt, nt],
+        [1, units],
+        other_form([mt, kt, nt], [mc, kc, nc]),
+        if model { "model" } else { "fixed" },
+        model.then(|| blocked_paths_model([mt, kt, nt], [mc, kc, nc], units)),
+        route,
     );
     Ok((Work { out: c, jobs, desc }, prefetching.then_some(spread)))
 }
@@ -5214,6 +5237,122 @@ pub struct BlockStreamShape {
     pub bytes: f64,
 }
 
+/// How a captured op's product was cut into work, by what it was chosen, and what the model gave it
+/// and its nearest rivals: so that a profile can set the modelled time beside the measured one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductPlan {
+    /// `[M, K, N]` in tiles, of each of `items` products, on `units` units each.
+    pub tiles: [usize; 3],
+    pub items: usize,
+    pub units: usize,
+    /// `block stream` (blocks with `K` streamed in chunks, partial results kept in L1), `K blocks`
+    /// (one output tile a job, partial results through GDDR) or `whole K`.
+    pub form: &'static str,
+    /// `[M, K, N]` tiles a piece of work takes; the pieces a job is, one after another; the jobs.
+    pub block: [usize; 3],
+    pub chunks: usize,
+    pub jobs: usize,
+    /// `model`, `measured` or `fixed`.
+    pub by: &'static str,
+    /// Its modelled time in nanoseconds; `None` where no model was asked.
+    pub model_ns: Option<u64>,
+    /// Of the block streams the model was given: how many it puts at the same time as the one that
+    /// runs (itself included), the one among them of the fewest chunks, and the best after it.
+    pub tied: usize,
+    pub fewest: Option<Rival>,
+    pub next: Option<Rival>,
+}
+
+/// A block that could have run ([`ProductPlan`]): its tiles, its chunks a job, its modelled time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rival {
+    pub block: [usize; 3],
+    pub chunks: usize,
+    pub model_ns: u64,
+}
+
+impl ProductPlan {
+    /// Times its units go round: more products than units take turns.
+    pub fn rounds(&self, units: usize) -> usize {
+        (self.items * self.units).div_ceil(units.max(1)).max(1)
+    }
+
+    /// The jobs a unit runs, at most.
+    pub fn jobs_a_unit(&self, units: usize) -> usize {
+        self.jobs.div_ceil(self.units.max(1)) * self.rounds(units)
+    }
+}
+
+/// Whether products built are to say how they were planned ([`ProductPlan`]): while a capture counts
+/// its ops, in the profile mode or for a plan.
+static COUNT_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn count_products(on: bool) {
+    COUNT_PRODUCTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ns(us: f64) -> u64 {
+    (us * 1e3).round() as u64
+}
+
+/// The form and block of a product of `tiles` that runs `[mc, kc, nc]` without streaming `K`
+/// ([`blocked_paths_model`]'s two).
+fn other_form(tiles: [usize; 3], block: [usize; 3]) -> (&'static str, [usize; 3]) {
+    match block[1] < tiles[1] {
+        true => ("K blocks", [1, block[1], 1]),
+        false => ("whole K", block),
+    }
+}
+
+/// The [`ProductPlan`] of a product about to be built; none where nothing counts. `model_us`: the
+/// modelled time of what runs, where the model was asked.
+fn planned_product(
+    tiles: [usize; 3],
+    [items, units]: [usize; 2],
+    (form, block): (&'static str, [usize; 3]),
+    by: &'static str,
+    model_us: Option<f64>,
+    route: SrcRoute,
+) -> Vec<ProductPlan> {
+    if !COUNT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let rivals = match model_us {
+        Some(_) if tiles[0] > 1 && tiles[1] > 1 => {
+            crate::l1::unnoted(|| model_shapes(tiles, units, route))
+        }
+        _ => Vec::new(),
+    };
+    let rival = |s: &BlockStreamShape| Rival {
+        block: s.tiles,
+        chunks: s.chunks,
+        model_ns: ns(s.us),
+    };
+    let streams = form == "block stream";
+    let same = |s: &&BlockStreamShape| streams && Some(ns(s.us)) == model_us.map(ns);
+    vec![ProductPlan {
+        tiles,
+        items,
+        units,
+        form,
+        block,
+        chunks: tiles[1].div_ceil(block[1].max(1)),
+        jobs: tiles[0].div_ceil(block[0].max(1)) * tiles[2].div_ceil(block[2].max(1)),
+        by,
+        model_ns: model_us.map(ns),
+        tied: rivals.iter().filter(same).count(),
+        fewest: rivals
+            .iter()
+            .filter(same)
+            .min_by_key(|s| s.chunks)
+            .map(rival),
+        next: rivals
+            .iter()
+            .find(|s| !streams || s.tiles != block)
+            .map(rival),
+    }]
+}
+
 /// [`BlockStreamShape`] of `[mt, kt, nt]` tiles in `[mb, kq, nb]` blocks over `units` units: `None`
 /// where the chunks a job are odd (a unit's chunks must alternate halves from job to job) or the
 /// block is wider than the product.
@@ -6324,7 +6463,7 @@ pub(crate) fn matmul_dram_batched_limited(
     if max_k_tiles.is_none() {
         let [bmc, bnc] = blocks([mt, nt], [mc, nc], per_item);
         let other = blocked_paths_model([mt, kt, nt], [bmc, kc, bnc], per_item);
-        if let Some((_, layout)) =
+        if let Some((shape, layout)) =
             block_stream_plan(block_stream, [mt, kt, nt], per_item, other, route, fidelity)
         {
             let rows = if batch == 1 { m } else { batch * mt * 32 };
@@ -6368,9 +6507,21 @@ pub(crate) fn matmul_dram_batched_limited(
                     }
                 }
             }
-            let desc = tiles.into_iter().fold(
+            let mut desc = tiles.into_iter().fold(
                 crate::graph::OpDesc::new("batched matmul", [a, b], [&c]),
                 crate::graph::OpDesc::with_tile,
+            );
+            let by = match block_stream {
+                BlockStream::Fixed(_) => "fixed",
+                _ => "model",
+            };
+            desc.products = planned_product(
+                [mt, kt, nt],
+                [batch, per_item],
+                ("block stream", shape.tiles),
+                by,
+                Some(shape.us),
+                route,
             );
             return Ok(Work { out: c, jobs, desc });
         }
@@ -6402,6 +6553,19 @@ pub(crate) fn matmul_dram_batched_limited(
     let c = DramTensor::alloc(alloc, rows, n)?;
     let mut jobs = Vec::new();
     let mut desc = crate::graph::OpDesc::new("batched matmul", [a, b], [&c]);
+    let block = [plan.block[0], kc, plan.block[1]];
+    desc.products = planned_product(
+        [mt, kt, nt],
+        [batch, per_item],
+        other_form([mt, kt, nt], block),
+        if max_k_tiles.is_none() {
+            "model"
+        } else {
+            "fixed"
+        },
+        Some(blocked_paths_model([mt, kt, nt], block, per_item)),
+        route,
+    );
     for (i, (ra, rb, t)) in refs.into_iter().enumerate() {
         let mut rc = c.tensor_ref();
         rc.first += (i * mt * nt) as u32;

@@ -493,6 +493,14 @@ fn summary(plan: &Json) -> String {
     }
     for t in plan.get("traces").arr() {
         s += &entry_path(t);
+        let missed = t.get("in_no_op").num();
+        if missed != 0.0 {
+            s += &format!(
+                "\n{}: {missed:.0} of its {} entries are in no op's count.\n",
+                t.get("trace").str(),
+                t.get("entries").num()
+            );
+        }
     }
     s += &crate::plan_score::trust(plan);
     let q = plan.get("unanswered_questions").arr().len();

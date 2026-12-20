@@ -242,6 +242,10 @@ pub struct OpRecord {
     /// The GDDR bytes it reads, and those it writes, each byte once however often it is moved:
     /// `bytes` over these is how many times over it goes. Counted with `bytes`.
     pub distinct: [u64; 2],
+    /// How its reads go back to the same memory. Counted with `bytes`.
+    pub reuse: crate::profile_mode::Reuse,
+    /// How its products were cut into work. Recorded while `bytes` is counted.
+    pub products: Vec<crate::tensor::ProductPlan>,
 }
 
 /// What one captured op adds to its trace's program caches, and the arithmetic of the products it
@@ -934,6 +938,8 @@ mod tests {
                     writes_unread: Vec::new(),
                     programs: Vec::new(),
                     distinct: [0; 2],
+                    reuse: Default::default(),
+                    products: Vec::new(),
                     desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                     cost: Default::default(),
                 })
