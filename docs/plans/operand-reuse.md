@@ -476,6 +476,49 @@ taking 30% of the picks:
 - **Skew hardly matters** while pages are dealt this way.
 - Not in it: units slowing each other at GDDR, which makes the first three columns worse on a card.
 
+### 4.6 Inkling's 512-row layer, by why each byte moves (2026-12-20)
+
+The 11.3 MB a row of §4.5's table, split by cause. One sliding layer, one of two cards, 1,792 keys read. From the 512-row dummy plan (attention scaled to the window);
+nothing was run. The five parts add up to the plan's total.
+
+| Cause | MB a row today | With a layer pipeline | Floor | What removes it |
+|---|--:|--:|--:|---|
+| (a) Weights, first read | 1.18 | 1.15 | the same | only larger chunks |
+| (b) Weights read again | 2.47 | 1.23 | 0 | unused expert pages 1.70 (R1, #113); an expert's second page 0.54; dense 0.23 (R3) |
+| (c) Activations written to GDDR and read back | 6.03 | 3.7 | 0 | below |
+| (d) Activations read again by many units | 0.74 | 0.44 | 0 | multicast of `A`: dense products 0.31, router 0.13, query 0.16, the experts' `x` 0.14 |
+| (e) State (keys and values) | 0.89 | 0.45 | 0.02 | read once a chunk (R4): they are read ~54 times over today |
+| **All** | **11.3** | **7.0** | **~1.2** | |
+
+1 MB a row is ~0.73 s of the 8k prefill at 450 GB/s, over the 40 sliding visits. So today's traffic is ~8.2 s, a pipeline's ~5.1, and the floor ~0.85 s. The eight full layers
+and all other time come on top.
+
+**(c), the largest part, and whether it fits in L1** (896 KiB of data arena a unit, ~110 MB a card):
+
+| What | MB a row | Size in L1 | Fits? |
+|---|--:|---|---|
+| The rest: norms, convolutions, gates, the combine | 2.05 | one `[512, 2304]` tensor is 4.8 MB, 40 KiB a unit | yes, several at once, if each op keeps the last one's deal |
+| Position bias | 1.92 | 89 MB, ~730 KiB a unit | no: compute it in the attention kernel (R4) |
+| Expert pages | 0.95 | `x` is 58 MB, ~470 KiB a unit; an activation 29 MB | only if a page stays on one unit from gather to `down` (R5) |
+| Expert products' `A` and outputs | 0.45 | the same pages | the same |
+| Dense products' `A` and outputs | 0.35 | 5-6 MB | yes |
+| Attention's bias, query and output | 0.32 | the bias is most of it | goes with the bias |
+
+- **Order by bytes, after #113:** position bias (1.9), the small-op chains (2.1, over ~100 ops, so also most of the fixed cost), expert pages (1.4), then keys and values (0.9).
+- **Approximate:** the position bias's 1.92 also holds some repeated reads of (d)'s kind, not separated. The dense products' deals were solved from their
+  bytes, all five to within 0.02 MB; the router's is a guess between two that fit. The pipeline column assumes picks spread evenly over the experts (186 of 256 pages used).
+
+**Uneven row selects** (profile `1797668322`, card 0, 128-row chunks, before R0). A 16 MB select is cut into 160 pieces for 120 units, so 40 units do two and 80 do one:
+
+| Select | A chunk | Busiest unit / mean, us | An even deal saves a chunk |
+|---|--:|--:|--:|
+| 16 MB | 40 | 555 / 364 | ~7.6 ms |
+| 28 MB, 96 units in use | 48 | 820 / 649 | ~8 ms, ~14 on all 120 units |
+| 107 MB | 8 | 2,489 / 2,284 | ~1.6 ms |
+
+That is ~1.1-1.5 s of the 8k at 128 rows but ~0.3 s at 512, which has four times the pieces. Narrower pieces in `select_taps_jobs` would fix it (host only). **Low priority:**
+512 rows is the target.
+
 ## 5. Phases
 
 Each phase has an oracle, a ttsim gate with a negative control, a host byte count first (dummy plan, no card), a
