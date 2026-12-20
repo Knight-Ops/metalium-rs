@@ -4351,7 +4351,7 @@ where
     }
     fn delta_blocks(
         &mut self,
-        operands: [BufferId; 7],
+        operands: [BufferId; 8],
         in_place: bool,
         items: &[tt_kernels::delta_blocks::Item],
         out: [usize; 2],
@@ -4373,6 +4373,7 @@ where
                 m.id(operands[4])?,
                 m.id(operands[5])?,
                 m.id(operands[6])?,
+                m.id(operands[7])?,
             ];
             bf.delta_blocks(s, ops, in_place, items, out, dims, route, fidelity, budget)
         })?;

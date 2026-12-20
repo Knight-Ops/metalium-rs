@@ -41,6 +41,7 @@ pub mod round;
 pub mod scan;
 pub mod select;
 pub mod softmax;
+pub mod solve;
 pub mod sort;
 pub mod topk;
 

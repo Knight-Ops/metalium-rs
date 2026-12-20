@@ -262,17 +262,17 @@ pub fn delta_rule<B: burn_backend::Backend>(
 /// The dims the chunkwise blocks op takes, `[nb, vh, kd, vd]` (`nb` blocks of
 /// [`tt_kernels::delta_blocks::BLOCK`] rows), from its operands' shapes: `s` `[1, vh, kd, vd]`,
 /// `w` and `qg` `[1, vh, nb 32, kd]`, `u` `[1, vh, nb 32, vd]`, `p` `[1, vh, nb 32, 32]`, `kdt`
-/// `[1, vh, nb kd, 32]` and `gamma` `[1, vh, nb 32, 1]`, every one F32.
-fn block_dims_of(shapes: [&[usize]; 7], dtypes: [DType; 7]) -> Option<[usize; 4]> {
+/// `[1, vh, nb kd, 32]` and `gamma` `[1, vh, nb 32, 1]` and `a` `[1, vh, nb 32, 32]`, every
+/// one F32.
+fn block_dims_of(shapes: &[Vec<usize>], dtypes: &[DType]) -> Option<[usize; 4]> {
     const C: usize = tt_kernels::delta_blocks::BLOCK;
-    if dtypes.iter().any(|&d| d != DType::F32) {
+    if dtypes.iter().any(|&d| d != DType::F32) || shapes.len() != 8 {
         return None;
     }
-    let [s, w, u, qg, p, kdt, gamma] = shapes;
-    let [1, vh, kd, vd] = <[usize; 4]>::try_from(s).ok()? else {
+    let [1, vh, kd, vd] = <[usize; 4]>::try_from(&shapes[0][..]).ok()? else {
         return None;
     };
-    let [1, wh, rows, wd] = <[usize; 4]>::try_from(w).ok()? else {
+    let [1, wh, rows, wd] = <[usize; 4]>::try_from(&shapes[1][..]).ok()? else {
         return None;
     };
     let nb = rows / C;
@@ -280,27 +280,24 @@ fn block_dims_of(shapes: [&[usize]; 7], dtypes: [DType; 7]) -> Option<[usize; 4]
         && wd == kd
         && nb > 0
         && rows == nb * C
-        && qg == w
-        && u == [1, vh, rows, vd]
-        && p == [1, vh, rows, C]
-        && kdt == [1, vh, nb * kd, C]
-        && gamma == [1, vh, rows, 1]
+        && shapes[3] == shapes[1]
+        && shapes[2] == [1, vh, rows, vd]
+        && shapes[4] == [1, vh, rows, C]
+        && shapes[5] == [1, vh, nb * kd, C]
+        && shapes[6] == [1, vh, rows, 1]
+        && shapes[7] == [1, vh, rows, C]
         && tt_kernels::delta_blocks::fits([kd, vd]);
     ok.then_some([nb, vh, kd, vd])
 }
 
-/// The blocks op on `TtBackend`'s tensors: the outputs `[1, vh, nb 32, vd]` and the next state.
-/// `None` where it does not apply (nothing queued).
-pub(crate) fn delta_blocks_tt(all: [&TtTensor; 7]) -> Option<(TtTensor, TtTensor)> {
+/// The blocks op on `TtBackend`'s tensors (`[s, w, u, qg, p, kdt, gamma, a]`): the outputs `[1, vh, nb 32, vd]` and the next state. `None` where it does not apply
+/// (nothing queued).
+pub(crate) fn delta_wy_tt(all: &[&TtTensor; 8]) -> Option<(TtTensor, TtTensor)> {
     const C: usize = tt_kernels::delta_blocks::BLOCK;
     let s = all[0];
     let shapes: Vec<Vec<usize>> = all.iter().map(|t| t.shape().to_vec()).collect();
-    let [nb, vh, kd, vd] = block_dims_of(
-        [
-            &shapes[0], &shapes[1], &shapes[2], &shapes[3], &shapes[4], &shapes[5], &shapes[6],
-        ],
-        all.map(|t| t.dtype()),
-    )?;
+    let dtypes: Vec<DType> = all.iter().map(|t| t.dtype()).collect();
+    let [nb, vh, kd, vd] = block_dims_of(&shapes, &dtypes)?;
     if !delta_rule_one_op()
         || all.iter().any(|t| t.device != s.device)
         || !crate::server::supports_dram(s.device)
@@ -308,7 +305,7 @@ pub(crate) fn delta_blocks_tt(all: [&TtTensor; 7]) -> Option<(TtTensor, TtTensor
         return None;
     }
     // Charged from here on, where a view's copy or an upload is this op's work, not a caller's.
-    let _op = crate::report::enter("delta rule blocks", true);
+    let _op = crate::report::enter("delta rule WY", true);
     let device = s.device;
     let d: Vec<DramRef> = all.iter().map(|t| super::plain_dram(t)).collect();
     // Each operand row-major in its own buffer: its last dim the buffer's columns.
@@ -332,6 +329,7 @@ pub(crate) fn delta_blocks_tt(all: [&TtTensor; 7]) -> Option<(TtTensor, TtTensor
                 .map(|b| {
                     let r = h * rows + b * C;
                     tt_kernels::delta_blocks::Block {
+                        a: [r, 0],
                         w: [r, 0],
                         u: [r, 0],
                         qg: [r, 0],
@@ -344,7 +342,7 @@ pub(crate) fn delta_blocks_tt(all: [&TtTensor; 7]) -> Option<(TtTensor, TtTensor
                 .collect(),
         })
         .collect();
-    let ids: [crate::server::BufferId; 7] = std::array::from_fn(|i| d[i].buffer.id);
+    let ids: [crate::server::BufferId; 8] = std::array::from_fn(|i| d[i].buffer.id);
     let out_shape = Shape::new([1, vh, rows, vd]);
     let wrap = |(id, dims): (crate::server::BufferId, [usize; 2]), shape: Shape| {
         let t = super::device_view(device, id, dims, None, DType::F32);
@@ -375,26 +373,32 @@ pub(crate) fn delta_blocks_tt(all: [&TtTensor; 7]) -> Option<(TtTensor, TtTensor
     Some((wrap(o, out_shape), wrap(state, s.shape())))
 }
 
-/// The chunkwise delta rule's in-order part as one op on `TtBackend` and `Tt`
-/// (`tt_kernels::delta_blocks`): for each value head and each block of
-/// [`tt_kernels::delta_blocks::BLOCK`] rows in order, `V' = U - W S`, `O = Qg S + P V'`,
-/// `S = gamma S + Kd^T V'`, from the WY form's wide part (`tt_models::qwen35::delta_blocks_wide`).
-/// `s` is `[1, vh, kd, vd]`, `w` and `qg` `[1, vh, nb 32, kd]`, `u` `[1, vh, nb 32, vd]`, `p`
-/// `[1, vh, nb 32, 32]`, `kdt` `[1, vh, nb kd, 32]` (each block's `Kd^T` stacked), `gamma`
-/// `[1, vh, nb 32, 1]` (each block's value on its 32 rows), all F32. Returns the outputs
-/// `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state. `None` on another backend, with the
-/// one-op rule turned off ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take:
-/// the caller composes.
+/// The chunkwise delta rule as one fused op a chunk (the WY form's `T` and its products in F32,
+/// `docs/plans/compute-bound-prefill.md` Q3), on `TtBackend` and `Tt`: for each value head and each
+/// block of [`tt_kernels::delta_blocks::BLOCK`] rows in order, `(I + A) [W | U] = [beta K exp(G) |
+/// beta V]` solved by forward substitution on the SFPU (`tt_kernels::sfpu::solve`), then
+/// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the WY form's wide part
+/// (`tt_models::qwen35::delta_wy_wide`), all F32: `s` is `[1, vh, kd, vd]`, `a` is `[1, vh, nb 32, 32]`, each block's `strictly_lower(beta K K^T exp(G_i - G_j))`
+/// (zero on and above its diagonal), `rw` `[1, vh, nb 32, kd]` and `ru` `[1, vh, nb 32, vd]` the
+/// right-hand sides, `qg` `[1, vh, nb 32, kd]`, `p` `[1, vh, nb 32, 32]`, `kdt` `[1, vh, nb kd,
+/// 32]` (each block's `Kd^T` stacked) and `gamma` `[1, vh, nb 32, 1]` (each block's value on its 32
+/// rows). Returns the outputs `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state.
+/// A head's value columns may be split over several jobs on the card
+/// (`tt_kernels::delta_blocks::slices`), bit for bit the same. `None` on another backend, with the
+/// one-op rule turned off ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the
+/// caller composes.
 #[allow(clippy::too_many_arguments)]
-pub fn delta_blocks<B: burn_backend::Backend>(
+pub fn delta_wy<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
-    w: &burn_tensor::Tensor<B, 4>,
-    u: &burn_tensor::Tensor<B, 4>,
+    a: &burn_tensor::Tensor<B, 4>,
+    rw: &burn_tensor::Tensor<B, 4>,
+    ru: &burn_tensor::Tensor<B, 4>,
     qg: &burn_tensor::Tensor<B, 4>,
     p: &burn_tensor::Tensor<B, 4>,
     kdt: &burn_tensor::Tensor<B, 4>,
     gamma: &burn_tensor::Tensor<B, 4>,
 ) -> Option<(burn_tensor::Tensor<B, 4>, burn_tensor::Tensor<B, 4>)> {
+    let all = [s, rw, ru, qg, p, kdt, gamma, a];
     use burn_tensor::{Tensor, TensorPrimitive};
     use std::any::{Any, TypeId};
     fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
@@ -403,14 +407,9 @@ pub fn delta_blocks<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
-    let all = [s, w, u, qg, p, kdt, gamma];
     let shapes: Vec<Vec<usize>> = all.iter().map(|t| t.dims().to_vec()).collect();
-    let [nb, vh, _, vd] = block_dims_of(
-        [
-            &shapes[0], &shapes[1], &shapes[2], &shapes[3], &shapes[4], &shapes[5], &shapes[6],
-        ],
-        all.map(|t| t.dtype()),
-    )?;
+    let dtypes: Vec<DType> = all.iter().map(|t| t.dtype()).collect();
+    let [nb, vh, _, vd] = block_dims_of(&shapes, &dtypes)?;
     if !delta_rule_one_op() {
         return None;
     }
@@ -426,26 +425,28 @@ pub fn delta_blocks<B: burn_backend::Backend>(
                 _ => None,
             }
         }
-        let inputs = vec![f(s)?, f(w)?, f(u)?, f(qg)?, f(p)?, f(kdt)?, f(gamma)?];
+        let inputs = all.iter().map(|t| f(t)).collect::<Option<Vec<F>>>()?;
         let state = Shape::from(shapes[0].clone());
         let out = crate::fusion::custom::register(
-            "burn-tt:delta_blocks",
+            "burn-tt:delta_wy",
             inputs,
             &[(out_shape, DType::F32), (state, DType::F32)],
             std::sync::Arc::new(move |desc, h| {
-                let (ins, [o, s_out]) = desc.as_fixed::<7, 2>();
-                let ops: [TtTensor; 7] =
-                    std::array::from_fn(|i| h.get_float_tensor::<crate::TtBackend>(&ins[i]));
-                let refs: [&TtTensor; 7] = std::array::from_fn(|i| &ops[i]);
+                let (ins, outs) = (&desc.inputs, &desc.outputs);
+                let ops: Vec<TtTensor> = ins
+                    .iter()
+                    .map(|i| h.get_float_tensor::<crate::TtBackend>(i))
+                    .collect();
+                let refs: [&TtTensor; 8] = std::array::from_fn(|i| &ops[i]);
                 // Checked before it was queued: the same shapes on the card.
-                let (y, next) = delta_blocks_tt(refs).unwrap_or_else(|| {
+                let (y, next) = delta_wy_tt(&refs).unwrap_or_else(|| {
                     crate::unsupported::fail(
-                        "delta rule blocks",
+                        "delta rule WY",
                         crate::TtError::unsupported("the delta rule blocks' operands on the card"),
                     )
                 });
-                h.register_float_tensor::<crate::TtBackend>(&o.id, y);
-                h.register_float_tensor::<crate::TtBackend>(&s_out.id, next);
+                h.register_float_tensor::<crate::TtBackend>(&outs[0].id, y);
+                h.register_float_tensor::<crate::TtBackend>(&outs[1].id, next);
             }),
         );
         let mut out = out.into_iter();
@@ -463,17 +464,12 @@ pub fn delta_blocks<B: burn_backend::Backend>(
             _ => None,
         }
     }
-    let ops = [
-        tt(s)?,
-        tt(w)?,
-        tt(u)?,
-        tt(qg)?,
-        tt(p)?,
-        tt(kdt)?,
-        tt(gamma)?,
-    ];
-    let refs: [&TtTensor; 7] = std::array::from_fn(|i| &ops[i]);
-    let (y, next) = delta_blocks_tt(refs)?;
+    let ops = all
+        .iter()
+        .map(|t| tt(t))
+        .collect::<Option<Vec<TtTensor>>>()?;
+    let refs: [&TtTensor; 8] = std::array::from_fn(|i| &ops[i]);
+    let (y, next) = delta_wy_tt(&refs)?;
     let y = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(y));
     let next = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(next));
     Some((cast(y)?, cast(next)?))
