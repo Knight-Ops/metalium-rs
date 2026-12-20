@@ -41,7 +41,7 @@ differencing. "Sized by the cache length" means over 50 KB a row per op; a 2,304
 | Flash partials (`attention/partials`) | 40.4 | 4.4 | K/V and an F32 bias tile re-read once a (KV head, 32-row query tile) | ~6 (bias) / ~0 |
 | Composed full-layer visits: all their ops (§2.2) | 162.9 | 69.6 | Full layers fall back to the composed path and materialize `[h, t, len]` scores | 0 after R0 (flash: ~33 MB, in the flash row) |
 | Attention-shaped products outside the full visits | 16.1 | ~1 | `[h, t, len]` operands | 0 after R4 |
-| Other ops sized by the cache length (§2.3) | 71.6 | 57.6 | Expands, row selects, SFPU gather chains, repacks | Unattributed until the sectioned plan |
+| Other ops sized by the cache length (§2.3) | 71.6 | 57.6 | Expands, row selects, SFPU gather chains, repacks | ~21 / ~16 (the experts' chains and dispatch) |
 | Ops sized by the hidden row (element-wise, norms, small movement) | 63.5 | 7.7 | Activations' own round trips | 63.5 / 7.7 |
 | **Total** | **580.9** | **169.0** | | **~95 / ~40** |
 
@@ -134,19 +134,32 @@ Ops that run neither once a full visit nor in a product, over 50 KB a row an op,
 |---|--:|--:|--:|--:|
 | `broadcast/expand` (block copy lists; with a row gather list, 10 ops) | 316 | 23.2 | 23.3 | 0.109 |
 | `float_select` (resident row select; with a repack, 48 ops) | 483 | 19.6 | 15.9 | 0.081 |
-| `tt_chain` x4 (SFPU gathers; and a `mul`, 48 ops) | 77 | 17.7 | 12.5 | 0.072 |
+| `tt_chain` x4 (SFPU gathers; and a `mul`, 48 ops): **overstated, see R5** | 77 | 17.7 | 12.5 | 0.072 |
 | `float_reshape` (native repack) | 120 | 10.8 | 5.5 | 0.037 |
 | **Total** | | **71.6** | **57.6** | **0.30** |
 
-The dummy plans carry no sections, so these are not yet tied to a layer or a model step. The sectioned census plan
-(`rowcensus-c128-l8448`, queued behind the Qwen4 session's plan) names them. The candidates, by shape:
-- **SFPU gather chains:** the flash combine's element-wise (the online combine, R0's branch, folds them into the
-  kernel).
-- **Row selects:** the sliding layers' K/V block selection, or the band bias's rows.
-- **Expands:** the mask and bias, which R4's bias in the kernel removes; otherwise row-layout.md (R) and its Phase 5.
+**By model section** (sectioned plan `rowcensus-c128-l8448`, main `64b37a96`, 2026-12-19). These are totals of one
+128-row chunk, not per-row differences; the chunk is 91.7M trace entries and 326 ms estimated.
 
-**Whatever the sectioned plan leaves unclaimed is the next item of this spec,** not assumed into R0-R4. §4's R4 row
-assumes all 129 MB go; the row "R4, §2.3 unclaimed" keeps them all.
+| Ops | Section | Count | Read GB | Written GB | Trace entries | Est ms | Goes with |
+|---|---|--:|--:|--:|--:|--:|---|
+| `expand`, 104 MB each | `attn.scores` | 24 | 2.50 | 2.49 | **26.8M** | 11.8 | R0 |
+| `reshape` | `attn.scores` | 10 | 4.21 | 0.48 | **11.8M** | 10.0 | R0 |
+| `tt_chain` x4 and longer | `experts.gate_up` | 48 | 3.85 | 3.11 | 0.4M | 16.2 | **no phase** (R1 in part: unused pages) |
+| `select` | `attn.bias` | 48 | 1.65 | 1.59 | 0.5M | 7.6 | R4 |
+| `select + reshape` | `experts.dispatch` | 48 | 1.36 | 1.36 | 0.5M | 6.4 | row-layout.md |
+| `reshape` | `attn.bias` | 48 | 0.65 | 0.64 | 0.1M | 3.1 | R4 |
+
+- **The expands and large reshapes are the full layers' composition,** by inference: an expand's 104 MB is exactly
+  `[24 heads, 128 rows, 8,448 keys]` in F32, and 24 is three a full visit. §2.2 missed them because its count of 8 or 16
+  ops a label hid them among 300 small expands. Together they are **38.6M entries, 42% of the chunk's trace**, so R0
+  should also shrink the trace. A plan of the R0 tree is to confirm it.
+- **The SFPU gather chains are the experts',** not the flash combine's as first guessed. They are sized by expert
+  pages, not by the cache length.
+- **The experts' chains are R5.** Their 17.7 / 12.5 MB a row above is a differencing error: between the two plans, ops
+  move from the five-chain label to the four-chain one, and only the second was counted. Both labels and the weight's
+  `mul` together are **9.8 / 7.6 MB a row**. The class total is over by ~8 / ~6 and the hidden-row class under by the
+  same, so §2's total stands.
 
 ## 3. The minimum, and what is in the way
 
@@ -178,6 +191,8 @@ measured rate.
 
 ## 4. Projection
 
+**Traffic only, and from the estimate.** §4.2 and §4.3 add the compute term; §4.4 starts from the card's measured time.
+
 Per-row estimate ≈ per-row bytes / 447 GB/s (the plans' own rate). The fixed cost stays 114 ms; the fixed-cost
 reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c)`.
 
@@ -189,13 +204,16 @@ reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c
 | R2 expert `B` once a job | 443 | 0.990 | 11.8 s | 9.0 s | 8.6 s |
 | R3 dense `B` once a chunk | 347 | 0.775 | 10.0 s | 7.3 s | 6.8 s |
 | R4 attention fused (K/V once, bias in kernel) | ~136 | ~0.30 | 6.1 s | 3.4 s | **2.9 s** |
-| R4, §2.3 unclaimed | ~265 | ~0.59 | 8.5 s | 5.8 s | 5.3 s |
+| R4, with the experts' chains and dispatch kept (§2.3) | ~173 | ~0.39 | 6.8 s | 4.1 s | 3.6 s |
 | M2 | | 0.366 a token | 3 s | 3 s | 3 s |
 
+- **From R2 down, every row assumes R2's 54 MB a row,** which its build does not show up to 1,024-row chunks. Without it,
+  add ~0.12 ms a row, ~1.0 s at 8k (R5 has the range).
 - **R0** is the cheapest and largest single step: ~3.7 s at 8k for a cap that already has a candidate fix.
 - **Operand reuse (R1-R3)** takes a further ~3.7 s at c2k in the estimate.
-- **Attention fusion (R4)** is the larger remaining term. Only all four together, at 2,048-row chunks, reach M2's 3 s in the
-  estimate. That chunk size needs trace-records.md and the channel-0 fix, and the card has to meet the estimate.
+- **Attention fusion (R4)** is the larger remaining term. **R0-R4 as specified miss M2 even in the
+  estimate:** 3.6 s at 2,048-row chunks. The 2.9 s row also needs the experts' chains and dispatch gone (§2.3). That
+  chunk size needs trace-records.md and the channel-0 fix, and the card has to meet the estimate.
 - **Writes left after R4:** ~40 MB a row (products' outputs 30, hidden-row element-wise 8), against 169 today.
 
 ### 4.1 Card against estimate
@@ -236,15 +254,98 @@ measured on main before #98-#102.
 
 **Card range for 8k at c2k after R0-R4:**
 - **Per row:** 0.30 ms a row estimated. On the card that is 0.32 ms if what remains is traffic-bound like the expert
-  products, up to 0.87 ms if it keeps main's product and element-wise ratio (2.9x). With §2.3 unclaimed, 0.63-1.7 ms.
+  products, up to 0.87 ms if it keeps main's product and element-wise ratio (2.9x). With the experts' chains and
+  dispatch kept (§2.3), 0.41-1.1 ms.
 - **Fixed:** 4 chunks at 114-500 ms each.
-- **Total: ~3.1-9.2 s with §2.3 claimed,** 5.6-16 s without.
+- **Total: ~3.9-11 s** with the experts' chains and dispatch kept, which is what R0-R4 as specified leave;
+  3.1-9.2 s if both go too.
 - **The lower end, which is M2,** needs three things:
   1. the hidden-row element-wise traffic and the products to run at the GDDR rate;
   2. trace-records.md to bring the fixed cost to its estimate;
-  3. §2.3 claimed.
+  3. the experts' chains and dispatch removed (§2.3), which R0-R4 do not do.
 - **Arithmetic floor:** 11 GFLOP a row at 70-100 TFLOPS (H1's measured default) is 0.11-0.16 ms a row, 0.9-1.3 s at
   8k. It is under M2, but a third of it.
+
+### 4.2 The compute term (modelled)
+
+§4's table is traffic only. A unit also has to do the arithmetic, and the expert products are dealt by page, so the
+busiest unit sets their time. **Every number here is modelled**; a page's compute has not been measured on a card.
+
+**A page's compute** is `gate`, `up` and `down` over one tile row, 7,776 tile pairs. Three values for it:
+
+| Source | ms a page |
+|---|--:|
+| Peak arithmetic at HiFi2 | 0.18 |
+| **Measured on other products:** kernels with every gather skipped, BF16 `A`, HiFi2 or LoFi, 52-60 ns a pair (`1794535991`) | **~0.43** |
+| The blocked product's fitted constants, HiFi4 (`BLOCK_PAIR_US` 0.2) | 1.69 |
+
+The middle one is the best guess. It is not these products: their `A` is F32 and their blocks are narrower.
+
+**Where it binds.** A visit takes the longer of the card's traffic (447 GB/s) and the busiest unit's time, where a
+page's reads (1.37 ms at 7 GB/s a unit) and its compute add, as they share one set of slots. This is after R1 and
+without R2, 128 uniform experts, with the page counts of the R1 build (#113):
+
+| Chunk | Busiest unit's pages, read / computed | Card traffic, ms a visit | Busiest unit, ms a visit at 0.18 / 0.43 / 1.69 | Unit binds above | Added to 8k at 0.18 / 0.43 / 1.69 |
+|--:|--:|--:|--:|--:|--:|
+| 128 | 1 / 1 | 1.41 | 1.6 / 1.8 / 3.1 | 0.05 ms a page | 0.4 / 1.2 / 5.1 s |
+| 256 | 2 / 2 | 1.41 | 3.1 / 3.6 / 6.1 | always (its reads alone) | 2.6 / 3.4 / 7.2 s |
+| 1,024 | 2 / 3 | 3.37 | 3.3 / 4.0 / 7.8 | 0.21 ms | 0 / 0.3 / 1.7 s |
+| 2,048 | 3 / 5 | 6.37 | 5.0 / 6.3 / 12.6 | 0.45 ms | 0 / 0 / 1.2 s |
+
+- **At 128 and 256 rows the busiest unit binds,** at any of the three values. At 256 that is the deal more than the
+  arithmetic: two pages' reads alone outlast the card's traffic.
+- **At 1,024 rows it binds** at the measured value, slightly.
+- **At 2,048 rows it is a tie** at the measured value (6.3 against 6.4 ms), so nothing is added, and nothing is spare.
+- **So 8k at 2,048 rows after R0-R5, without R2, is ~4.2 s of traffic plus 0-1.2 s: ~4.2-5.4 s** (estimate).
+- **Cutting the products' traffic further moves the bound to compute.** Any later saving of expert `B` at 2,048 rows
+  gains little in time unless the pages' reads or arithmetic on the busiest unit fall too.
+- **Skipping the math on unused pages** saves nothing at 2,048 rows at the measured value, and 0.65 s at the fitted one.
+  Measuring a page's compute decides whether it is worth firmware.
+
+**The other products** do 4.9 GFLOP a row, 40 TFLOP at 8k: 0.4-0.6 s at the 70-100 TFLOPS the large product runs at
+today, against ~0.5 s of traffic left after R3. So compute is close to binding there too at large chunks. At 128 rows
+these products run on 24-48 units, and no rate is claimed.
+
+### 4.3 What §4.2 gets wrong: these products run at HiFi4
+
+§4.2's best guess, 0.43 ms a page, was measured at HiFi2 and LoFi with a BF16 `A`. The grouped products run at HiFi4 with
+an F32 `A`. The nearest measurement at HiFi4 is 0.14-0.23 us a tile pair (kernel alone, gathers left out, the comment on
+`BLOCK_PAIR_US`, run `1793037314`): **~1.1-1.8 ms a page**, against a floor of 0.37 at 1.35 GHz. Still modelled;
+`step382` (#113) measures it.
+
+| 2,048-row chunk, busiest unit reads 3 pages and computes 5 | ms a visit | Added at 8k |
+|---|--:|--:|
+| Card traffic | 6.4 | |
+| Unit at 0.43 ms a page (§4.2) | 6.3 | 0 |
+| **Unit at 1.1-1.8 ms a page** | **9.6-13.1** | **0.6-1.3 s** |
+
+So compute binds at 2,048 rows, and 8k after R0-R5 without R2 is ~4.2 s of traffic plus 0.6-1.3 s: **~4.8-5.5 s**
+(estimate). R6 is the phase that acts on it.
+
+### 4.4 From the card's baseline (R0 measured, 42.34 s)
+
+R0 took 8k from 50.06 to 42.34 s at 128-row chunks: 662 ms a chunk, where the estimate says 272 (§4's fixed 114 ms and
+1.231 ms a row). **The card is 2.4x the estimate,** as it was before R0 (782 against 329). The estimate is from the plans of
+`64b37a96`; the runs are on `5918d67b`, with a few later merges.
+
+This table starts from the measured time and takes each phase's card gain at §4.1's class ratios. **Its split between
+fixed and per-row time is assumed,** not measured: one ratio on both, 278 ms a chunk and 3.0 ms a row. A card run at a
+second chunk size would measure it.
+
+| After | Card ratio used | ms a row | 8k at c128 | 8k at c1k | 8k at c2k |
+|---|---|--:|--:|--:|--:|
+| **R0** | | 3.00 | **42.3 s, measured** | 26.8 s | 25.7 s |
+| R1 | 1.07 | 2.87 | 41.3 s | 25.7 s | 24.6 s |
+| R3 | 1.14-1.63 | 2.52-2.63 | 38-39 s | 23-24 s | 22-23 s |
+| R4, with the experts' chains and dispatch kept | 2.5-3 | 1.36-1.66 | 29-31 s | 13-16 s | **12-15 s** |
+
+- **M2 is further away than §4 says.** §4's 3.6-4.6 s at 2,048 rows needs the card to meet the estimate. If it stays 2.4x
+  over, the same phases leave 12-15 s. §4.1's own range, 3.9-11 s, used an older profile's split.
+- **So the gap to the estimate is worth more than any phase after R4.** §4.1 names its parts: movement (3.3x, entries),
+  element-wise and norms (2.2x), and ops under 1 MB (11.9x, ~37 us an op).
+- **Ops under 1 MB, ranked.** They were 151 ms of a 128-row chunk (`1797668322`, before #98-#102), ~9.7 s at 8k. That is as
+  much as R4 and more than R1 and R3 together. It is a cost a chunk if the op count does not grow with rows: ~0.6 s at
+  2,048 rows. So larger chunks remove most of it, and it needs its own work only if chunks stay small.
 
 ## 5. Phases
 
@@ -253,7 +354,15 @@ predicted gain and a kill line. Gates are step380-step389 (assigned by the roofl
 
 ### R0: no silent fallback; flash at any length
 
-Built 2026-12-19 and gated on ttsim only. **The card gain is unmeasured.**
+Built and merged 2026-12-19 (#109, #111). **On the cards: 8k in 42.34 s against 50.06, -7.72 s (-15.4%),** decode
+unchanged, tokens identical ([log](../learnings/performance-log.md#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1)).
+
+- **Against the prediction:** 0.94 ms a row of ~1.3, and 7.7 s of ~10.6: 73%. It is above the stop rule's half, so
+  nothing stops.
+- **The missing ~2.9 s is not explained.** First suspect: the online combine's ops a key block, which the full layers now
+  run too (~7 Burn ops a block before fusion, over 33 blocks). A plan of the merged tree will count its ops, bytes and
+  entries, and say whether R4 should take the combine into the kernel.
+- **The trace shrank more than the time:** card 0's chunk went from 76.3M entries to 42.3M (-44.5%).
 
 - **The warn and the label** (step380, PR #109). Each distinct refusal is said once on standard error (`burn-tt:`). On
   `Tt` the composition's jobs are charged to `attention/partials composed` in the report, a capture's records and the
@@ -268,7 +377,8 @@ Built 2026-12-19 and gated on ttsim only. **The card gain is unmeasured.**
   model path over 33 blocks of 256 has equal bits with the op on and off. Negative control: changing the last block's
   keys gives other bits. step380's control: 32 chosen blocks run the one op and name nothing.
 - **Predicted.** Inkling at 8k: -0.45 ms a row and -200 MB a row, ~-3.7 s (estimate); ~-1.3 ms a row, ~-10 s on the
-  card (derived from §4.1's class ratios, not measured).
+  card (derived from §4.1's class ratios, not measured). Probably low: it leaves out §2.3's expands and reshapes
+  (~0.14 ms a row estimated). The stop rule below stays on ~1.3 ms.
 - **Qwen4.** No gain today: on main only Inkling calls `attention_partials`. An earlier version of this spec said
   Qwen4's 10 full-attention layers take the same fallback, which was wrong. R0 and R4 reach Qwen4 only once it adopts
   flash attention.
@@ -332,6 +442,123 @@ After R0 (full layers on flash), the two remaining parts land in this order:
   and row-layout's counts already name them; they are counted once, there).
 - **Kill.** Each part measured alone. Less than half of its bytes in the plan stops that part.
 
+### R5: the experts' activation joined to their products
+
+Spec only (2026-12-19). Written against the page shape of the R1 and R2 build (pages of `G` tile rows, unused pages
+last and their rows undefined, the sentinel page still computed).
+
+**What the chains compute.** Not the page gather or the scatter back: the activation and the pick's weight, between the
+`gate`/`up` products and `down` (`moe.rs` `grouped_experts`; `inkling.rs` `softcap`):
+
+`h = 4 tanh(g / 4) · sigmoid(g) · 25 tanh(u / 25) · w`
+
+The graph fuser cuts it into four or five runs (at most three operands, and a program must fit its slot), and the
+weight is one more op. **Every run writes its result to GDDR and the next reads it back.**
+
+| Inkling, two cards | Read MB/row | Written MB/row | Est ms/row | Fixed a chunk | 8k at c2k (est) |
+|---|--:|--:|--:|--:|--:|
+| Activation and weight (96 ops a chunk) | 9.8 | 7.6 | 0.040 | 15.2 ms | 0.39 s |
+| Page build (`select + repack`, 48 ops) | 3.5 | 3.5 | 0.016 | 4.3 ms | 0.15 s |
+
+- **A plane** is one `[32 P, 1,152]` F32 tensor: 14.2 MB at 128 rows. A visit moves ~12.7 planes there.
+- **Most of it is padding.** A card's picks fill 17 / 25 / 40 / 44% of the slots at 128 / 256 / 1,024 / 2,048 rows.
+- **On the card** the same ops took 34.5 ms of a 1,016 ms chunk (3.4%; main `88a53ca0`, `1797668322`), ~1.7x the plan.
+- **Entries are not the issue:** 3.6k a row of ~620k.
+
+**Minimum a row.** Activation: no GDDR at all if joined to its products; 3 planes (`g` and `u` read, `h` written; ~5.3
+MB a row) as one op of its own. Page build: each used slot's row once, 1.8 MB a row (4 picks a token a card).
+
+**Steps, each measured alone:**
+1. **R5a, one op, its intermediates in L1.** A job runs the graph's runs one after another over its own tiles and keeps
+   their results in L1. This belongs to the fuser (`fusion/dag.rs`, `sfpu::chain::plan`), so any graph cut into several
+   runs gains, not only this one. ~12.7 planes to 3.
+   - Predicted: ~-12 MB a row and ~-11 ms a chunk, ~-0.27 s at c2k (estimate).
+   - Arithmetic: the same links in the same order, so bit for bit.
+2. **R5b, unused pages skipped** in that op, as R1 skips them in the products. The sentinel page is still computed. Up
+   to 56-83% of what R5a leaves. No math is saved, as in R1.
+3. **R5c, a page's whole visit as one job:** `gate`, `up`, the activation and `down` on the unit that holds the page. It
+   also removes the products' own writes of `g` and `u` and `down`'s read of `h`.
+   - L1 at `G` = 1, F32: `x` 288 KB with `g` and `u` 144 KB each is 576 KB, then `h` 144 and the partials 288, against
+     896 KB of `DATA` less the `B` stream's buffers. It looks feasible at `G` = 1 and not at larger `G`; the plan decides.
+
+**The ends.** The page build can join `gate` and `up` if their `A` gather takes rows by index, which is row-layout.md's
+`GATHER_INDEXED` by row; `x` is gathered twice then unless the pair is one job (R5c). The scatter back joins `down` if
+it writes each partial to its token's row, row-layout.md's producer writes. Both stay counted there.
+
+**Prior art.** The same epilogue on decode's routed products was built and killed (`step314_moe_epilogue`, -0.31% one
+card, +0.06% two; failed-approaches). There the glue was one cheap entry; here it is 8.6 GB a chunk. Its retry condition,
+the whole visit as one job, is R5c. **So R5c is gated on R5a's card result.**
+
+- **Oracle.** The separate runs, bit for bit; the layer's bits as step384.
+- **ttsim gates** (to be numbered). The joined op equals the runs at Inkling's and Qwen4's activations. Negative controls:
+  a run reading the previous job's intermediate must mismatch; for R5b, finite poison in the unused pages must not reach
+  the layer's result, and skipping the sentinel page must.
+- **Kill.** R5a: under half the predicted bytes in the plan, or under 1% of the chunk on the card. R5c: no plan within
+  L1 at `G` = 1, or under 1% beyond R5a and R5b.
+- **Qwen4.** The same structure: `silu(g) · u · w`, 80 ops, 2.9 GB read and 1.9 written in a 256-row chunk, 11.3 of 312
+  ms estimated. It runs as two or three ops, so R5a saves it less; R5b applies in full.
+
+**What it does to the target** (estimate, 8k at c2k). Every figure is over 3 s:
+
+| After | With R2's 54 MB a row | Without it |
+|---|--:|--:|
+| R0-R4 | 3.6 s | ~4.6 s |
+| R0-R5 | ~3.2 s | ~4.2 s |
+| R0-R5, and the page build gone (row-layout.md) | ~3.1 s | ~4.1 s |
+
+**R2 decides which column.** The R1 and R2 build's counts show merged pages losing up to 1,024-row chunks: the larger
+page computes more padding and re-reads `A` once a column block. Two counts are open there: 2,048-row chunks, and pages
+of one tile row with each unit holding the `A` of several consecutive pages and re-reading `B` only when the expert
+changes. If neither counts well, R2 has failed and the right column stands.
+
+### R6: the experts' products at BF16 `A` and HiFi2
+
+Spec only. Nothing is built until `step382` has timed a page at HiFi4 and at HiFi2.
+
+- **Why.** §4.3: at 2,048 rows the busiest unit's arithmetic binds, 0.6-1.3 s at 8k.
+- **What changes.** `A` of `gate`, `up` and `down` is stored BF16, and the three products run at HiFi2 under the performance
+  contract. The reference contract keeps F32 and HiFi4.
+  - The page gather (`x.select(0, pages.rows)`) writes BF16, rounded once there.
+  - The activation's output, `h`, is rounded once at its pack, after the pick's weight.
+  - The products' results stay F32, and so does the combine.
+- **What is in the way on main** (`8df51192`).
+  - `moe.rs` `grouped_experts` refuses an `x` that is not F32, as does the routed form beside it.
+  - `burn-tt`'s `matmul_grouped` requires F32 on both the `Tt` and the `TtBackend` path, and declares an F32 result.
+  - `tt-kernels` is ready: `Session::matmul_grouped` builds its route from the operands' formats
+    (`SrcRoute::edges`), and `tensor::matmul_grouped` checks `A` against that route.
+- **BF16 alone does not allow HiFi2 bit for bit.** `SrcB` takes a BF16 `A` as 6 + 1 fraction bits, and the last one is used
+  only by phases 2 and 3. `full_precision_by_edges` gives BF16 x BFP8 HiFi4, and BFP8 x BFP8 HiFi2. The options:
+
+  | `A` | Fidelity | What is lost against today |
+  |---|---|---|
+  | BF16 | HiFi4 | `A` rounded from 10 fraction bits to 7; no phases saved |
+  | **BF16, rounded to 6 fraction bits where made** | **HiFi2** | `A` rounded once to 6 bits; HiFi2 is then exact |
+  | BF16 as stored | HiFi2 | the 7th bit cut by the product: an error always toward zero |
+  | BFP8 | HiFi2 | 7 bits a block of 16 sharing an exponent; half BF16's bytes again |
+
+  The second row is the proposal. It costs the same as the third and has no bias.
+- **Derived bound.** Rounding `A` to 6 fraction bits gives each element a relative error of at most 2^-7, so an output's
+  error from it is at most 2^-7 x sum |a||b|, plus the accumulation's own. The gate checks this bound per output.
+- **Predicted** (estimate).
+  - Compute: from 1.1-1.8 to ~0.43 ms a page, where §4.2 has a tie with traffic: -0.6 to -1.3 s at 8k and 2,048 rows.
+  - Traffic: `A` is 180 tiles a page (72 + 72 + 36), 0.74 MB, halved; the gathered rows and `h` are written at half.
+    ~8 MB a row with 8 picks a token, ~0.15 s at 8k.
+- **Agreement (ADR 0008).** Teacher-forced top-1, top-5 and logit PCC against the base model, within each model's recorded
+  thresholds. Inkling and Qwen4 each need their own run: Qwen4's `experts.gate_up` and `down` are 88.8 of its 303.6 ms
+  at 256 rows, so it gains too, and passing on one model says nothing about the other.
+- **ttsim gate.** The grouped product at BF16 `A` and HiFi2 equals the specification model bit for bit, and stays in the
+  bound against the F32 HiFi4 product. Negative control: the same operands with the 7th bit set must differ from HiFi4.
+- **Kill.** `step382`'s HiFi2 page against its HiFi4 page:
+  - HiFi2 saves less than a quarter of the page: fidelity is not what costs the time. The phase becomes BF16 `A` alone for
+    its bytes, or a fix to the kernel.
+  - HiFi4 is already under 0.45 ms: compute does not bind, and the phase is worth its ~0.15 s of traffic only.
+  - Either model outside its thresholds: that model keeps F32.
+- **The dense products have the same `A`.** Every dense product of Inkling's reads an F32 `A` beside its BFP8 weight, 6-14
+  times over at 128 rows, so a BF16 `A` halves that share too. The form exists: `rms_norm_as` rounds a norm's output once and
+  `matmul_as` reads it (the 1.7B's performance contract, and Qwen4's on `perf/qwen4-bf16-operand`). It is a second step
+  of this phase, with its own agreement run, at HiFi4 unless that run also covers HiFi2.
+- **It reopens R2.** Held runs of 3-4 pages (#113) did not fit L1 with an F32 `A`; a BF16 `A` is R2's retry condition.
+
 ### Coverage
 
 | Phase | Inkling 2 Mini | Qwen4-35B-A3B |
@@ -339,6 +566,7 @@ After R0 (full layers on flash), the two remaining parts land in this order:
 | R1 | 128 routed experts, two cards | 256 routed experts, two cards (P = 192 at c256) |
 | R2 | same | same |
 | R3 | q/kv/o projections, messages, router, `row_products` | attention and DeltaNet projections, shared expert, router, hyper-connection products |
+| R5 | `softcap` · `sigmoid` · `softcap` · weight, 48 visits | `silu` · `up` · weight, 40 layers |
 | R0, R4 | full and sliding layers, band bias | nothing until its 10 full-attention layers adopt flash attention (no band bias; QSA's mask path). DeltaNet is its own lane |
 
 The Qwen4 per-row table waits for the Qwen4 session's chunk-scale plans (c256 and c1k, caches 2,048 and 4,096, one
@@ -347,7 +575,8 @@ tree, main `64b37a96`). It will be added from them.
 ## 6. Open
 
 - **Qwen4's per-row decomposition,** from the chunk-scale plans.
-- **R0's card gain,** unmeasured: the A/B awaits the owner's go-ahead.
+- **R0's missing ~2.9 s,** from a plan of the merged tree (R0).
+- **The card's fixed cost a chunk,** assumed in §4.4: needs a run at a second chunk size.
 - **The estimate's gap to the card,** compared class by class in §4.1 but not yet by model section. R0-R4's card gains are judged against
   measured time, not the estimate.
 - **Unused pages' `B`.** That they are actually read is inferred from the code; R1's host count settles it before any

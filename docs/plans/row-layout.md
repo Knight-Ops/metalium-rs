@@ -368,5 +368,7 @@ control time. Chunk size (the trace) and weight re-streaming remain the other te
   `UNTILIZE` (F32) or a BF16 version to be written.
 - **BF16 Rows.** These halve read bytes, but the BF16 repack today needs 64 B congruence tricks
   (silicon-operating-notes); Rows pitches of 64 B multiples avoid them.
-- **Expand call sites.** A sectioned plan of today's main (`rowcensus`, queued) names the sections of the 83
-  remaining expands; this table will be updated from it.
+- **Expand call sites** (answered, `rowcensus-c128-l8448`, main `64b37a96`). 24 expands in `attn.scores` hold 26.8M of
+  the 27.9M entries. They are full-length `[24, 128, 8,448]` F32, the full-attention layers' composed path, so
+  [operand-reuse.md](operand-reuse.md)'s R0 should remove them, not Phase 5. The same holds for 11.8M of the reshape
+  repacks' 22.3M. Once a plan of the R0 tree confirms it, Phase 5 has ~1M entries left and is not worth building.

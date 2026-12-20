@@ -222,6 +222,7 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers", 7200),
+    ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
     ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
@@ -560,6 +561,8 @@ pub const SMOKE: &[&str] = &[
     "step332_attention_flash::",
     // A refused attention is named and its composition charged as one row (operand-reuse.md R0).
     "step380_attention_fallback_named::",
+    // Flash attention's blocks op at any block count (operand-reuse.md R0).
+    "step385_flash_any_length::",
     // The chunkwise delta rule as one fused op: its solve in F32 on the SFPU, the op, its slices and the
     // whole rule (compute-bound-prefill.md Q3).
     "step400_unit_lower_solve::",

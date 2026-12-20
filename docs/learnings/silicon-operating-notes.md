@@ -1850,6 +1850,27 @@ mailboxes, the probes' scratch, NC's list ring), `TRACE` (the timestamper's buff
   previous layer's table. B's safe image is 35,284 of 43,008 bytes since (it was 33,668), NC's 19,020 of 24,576.
   After F1 and F2's credits (2026-10-28, `656e340`): B 35,344, NC 20,392.
 
+## A linked op's programs stay reserved until every unit's lists are queued (2026-12-19, cards 0 and 1)
+
+A pulled product (`Reuse::Pull`) is a linked op: a holder's gathers wait on credits its readers' copies give, so if one
+unit's list is never queued, the partners already queued wait on its credits until the run times out (B in
+`CREDIT_WAIT`, `wait_reason` 0x28, in the stall dump; the recovery then reports tiles "fed its Src banks: recovered").
+`Session::place_linked` places every unit's lists' programs before any list is queued; until 2026-12-19 it only pinned
+them, and pins do not survive what follows: a later list's placement on a full cache retries after `unpin_all` and
+`clear_unheld`, and the queueing's own drains unpin too, so an earlier list's programs of the same op could be evicted
+and then refused at their re-placement after partners were queued. On main this hung every 256-row 40-layer Qwen4 run
+on two cards (`1797664296`, `1797664552`, `1797674202`, `1797680788`), with a measured Pull{4} candidate refused
+"scattered" on another unit.
+
+The rule: a linked op's programs, and in a capture its setup programs, are **reserved** (`ProgramCache::set_reserving`)
+from `place_linked` until `Session::enqueue_work` returns; nothing unpins, clears, restores or evicts a reserved
+program. A unit whose lists cannot all be resident together is refused before anything of the op is queued. A refusal in
+the queueing round after partner lists were queued is named in a log line ("a linked op (..) refused on unit ..").
+The host's map of the cache never diverged from L1: a per-slot hash would not have caught this. ttsim gate
+`step353_linked_reservation` (the eviction within one linked op; the hang itself was not reproduced on ttsim). Card:
+main + the fix ran the same configuration past both stall points without a hang (`1797706287`; it then ran out of GDDR
+for a third chunk trace, a separate limit).
+
 ## A stalled replay: what to read (2026-10-23, card 0)
 
 A list that stops making progress is reported as `descriptor N did not finish`, which names only the tile the host
