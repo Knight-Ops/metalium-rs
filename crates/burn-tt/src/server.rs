@@ -618,6 +618,7 @@ pub trait Engine {
         _op: tt_kernels::sfpu::reduce::ReduceOp,
         _axis: tt_kernels::sfpu::reduce::Axis,
         _then: tt_kernels::tensor::ReduceThen,
+        _reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -2830,9 +2831,12 @@ impl DramBuffers {
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
-        let c = s.reduce_then(&ta, op, axis, then).map_err(TtError::from)?;
+        let c = s
+            .reduce_in(&ta, op, axis, then, reorder)
+            .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4882,7 +4886,8 @@ pub(crate) fn reduce(
 }
 
 /// [`reduce`] with `then`'s exact unary kind on the result before its pack
-/// (`tt_kernels::tensor::sfpu_reduce_then`): a softmax's clamps.
+/// (`tt_kernels::tensor::sfpu_reduce_then`): a softmax's clamps. A few long rows are split over
+/// units (`Session::reduce_in`), a sum's only under the performance contract.
 pub(crate) fn reduce_then(
     device: TtDevice,
     a: BufferId,
@@ -4896,12 +4901,13 @@ pub(crate) fn reduce_then(
         Axis::Rows => [1, c],
         Axis::Cols => [r, 1],
     };
+    let reorder = crate::numerics::reorders(device);
     submit(
         "reduce",
         device,
         dims,
         move || format!("{op:?} over {axis:?}"),
-        move |engine, ids| engine.reduce(ids.get(a)?, op, axis, then),
+        move |engine, ids| engine.reduce(ids.get(a)?, op, axis, then, reorder),
     )
 }
 
@@ -6284,9 +6290,10 @@ where
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.reduce(&mut *self.session, a, op, axis, then)
+        bufs.reduce(&mut *self.session, a, op, axis, then, reorder)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
@@ -7610,9 +7617,9 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let result = (|| {
             let input = self.upload(values, r, c)?;
             temporary.push(input);
-            let (column, _) = self.reduce(input, ReduceOp::Sum, Axis::Cols, None)?;
+            let (column, _) = self.reduce(input, ReduceOp::Sum, Axis::Cols, None, false)?;
             temporary.push(column);
-            let (mut scalar, _) = self.reduce(column, ReduceOp::Sum, Axis::Rows, None)?;
+            let (mut scalar, _) = self.reduce(column, ReduceOp::Sum, Axis::Rows, None, false)?;
             temporary.push(scalar);
             if mean {
                 (scalar, _) = self.eltwise(
@@ -7779,9 +7786,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        bufs.reduce(self.fabric.chips[0].session(), a, op, axis, then)
+        bufs.reduce(self.fabric.chips[0].session(), a, op, axis, then, reorder)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;

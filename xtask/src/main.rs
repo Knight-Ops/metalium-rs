@@ -21,6 +21,8 @@ mod json;
 mod pin;
 mod pipeline_report;
 mod plan;
+mod plan_score;
+mod profile_diff;
 mod ship;
 mod silicon;
 mod spec;
@@ -62,7 +64,9 @@ fn main() -> ExitCode {
         Some("plan-diff") => plan::diff(args),
         Some("plan-budget") => plan::budget(args),
         Some("plan-fit") => plan::fit(args),
+        Some("plan-score") => plan_score::run(args),
         Some("plan-estimate") => plan::estimate(args),
+        Some("profile-diff") => profile_diff::run(args),
         Some("fw-size") => fw_size::run(args),
         Some("pipeline-report") => pipeline_report::run(args),
         Some(other) => Err(format!("unknown task `{other}`\n\n{USAGE}")),
@@ -148,8 +152,16 @@ tasks:
                           check its traces' size against the limits there
   plan-fit --plan <dir> --profile <dir>
                           fit a plan's cost estimate to a card profile's ops.tsv
+  plan-score --plan <dir> --profile <dir>
+                          how far a plan's estimates are from a card's profile,
+                          by class of op; --misses: the changes past estimates
+                          got wrong, and whether a model does better
   plan-estimate --cost <file> <plan>...
                           plans' traces estimated with a plan-fit file, side by side
+  profile-diff <A dir> <B dir>
+                          two TT_PROFILE profiles, trace by trace: the time a
+                          replay takes with the time before it, where the
+                          difference sits, and the ops replaced or changed
   fw-size [options]       each firmware image's bytes against its slot in every
                           shipped feature set, and the B mover's hot path;
                           `cargo xtask fw-size --help`

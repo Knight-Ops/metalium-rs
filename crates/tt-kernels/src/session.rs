@@ -1042,7 +1042,7 @@ impl BatchedLayout {
 }
 
 /// What [`Session::finish_deferred`] owes ([`Session::defer_sync`]).
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 enum Deferred {
     /// A submission's sync (batching off, or the profile mode's bare profile).
     Sync,
@@ -1052,6 +1052,7 @@ enum Deferred {
     Replay {
         start: std::time::Instant,
         restored: (u64, u64),
+        host: Box<crate::profile_mode::replays::ReplayHost>,
     },
 }
 
@@ -1137,6 +1138,8 @@ pub struct Session<T: Transport> {
     /// FLOPs the products queued since the last captured op was recorded build
     /// ([`trace::OpCost::flops`]).
     pending_flops: u64,
+    /// [`Session::pending_flops`] times each product's phases ([`trace::OpCost::flop_phases`]).
+    pending_flop_phases: u64,
     /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
     /// as unanswered and runs what a failed measurement runs.
     measurement: bool,
@@ -1309,6 +1312,10 @@ pub struct Session<T: Transport> {
     /// What [`Session::finish_deferred`] still owes: a deferred sync, and a profiled replay's
     /// start and restored byte counts, or a profiled op's collection.
     deferred: Option<Deferred>,
+    /// The profile mode's: the programs the replay being queued put back, and when the last
+    /// profiled replay ended.
+    reloads: Vec<crate::profile_mode::replays::Reload>,
+    replay_ended: Option<std::time::Instant>,
     /// Where each unit's timestamper stream goes, and its bytes
     /// ([`Session::set_profile_buffer`]): the fixed trace buffer unless moved.
     profile_buffer: (u64, u64),
@@ -1570,17 +1577,28 @@ pub enum HostStage {
     RestoreKept,
     /// The whole of starting a replay ([`Session::replay`]), up to its return: what follows.
     Replay,
-    /// A replay's units' movers checked and their programs' residency checked (restores
-    /// themselves are [`HostStage::Restore`]).
+    /// The part of [`HostStage::Replay`] before its check: constants' twins whose operand was
+    /// written since packed again ([`Session::refresh_twins`]).
+    ReplayTwins,
+    /// A replay's units' movers checked and their programs' residency checked, with the programs
+    /// put back ([`HostStage::Restore`]).
     ReplayCheck,
+    /// The part of [`HostStage::ReplayCheck`] spent checking that every unit's cores run.
+    ReplayEnsure,
+    /// The part of [`HostStage::ReplayCheck`] spent looking for a paused capture's programs where a
+    /// segmented trace's would be copied. Timed in the profile mode only.
+    ReplayScan,
     /// A replay's catch-ups: a wait-only barrier list on each unit that sat out barriers.
     ReplayCatchUp,
     /// A replay's start on its units: each unit's `CALL` written to its mover.
     ReplayCall,
+    /// A replay's host bookkeeping after its last `CALL`: what each unit's cache holds once the
+    /// trace has copied its own programs in. The card runs the trace meanwhile.
+    ReplayRecords,
 }
 
 impl HostStage {
-    pub const ALL: [HostStage; 19] = [
+    pub const ALL: [HostStage; 23] = [
         HostStage::Enqueue,
         HostStage::Segments,
         HostStage::Ensure,
@@ -1597,10 +1615,41 @@ impl HostStage {
         HostStage::RestoreQueue,
         HostStage::RestoreKept,
         HostStage::Replay,
+        HostStage::ReplayTwins,
         HostStage::ReplayCheck,
+        HostStage::ReplayEnsure,
+        HostStage::ReplayScan,
         HostStage::ReplayCatchUp,
         HostStage::ReplayCall,
+        HostStage::ReplayRecords,
     ];
+
+    /// The stage whose time this one's is part of, `None` for one that is part of no other. Only
+    /// the latter add up to the host's time. A drain made while programs are placed is inside
+    /// [`HostStage::Place`] too, so an op's stages can add up to more than its
+    /// [`HostStage::Enqueue`].
+    pub const fn parent(self) -> Option<HostStage> {
+        use HostStage as S;
+        match self {
+            S::Enqueue | S::Build | S::Replay => None,
+            S::Segments
+            | S::Ensure
+            | S::IdleCheck
+            | S::Place
+            | S::Reserve
+            | S::Check
+            | S::List
+            | S::Barrier
+            | S::Drain => Some(S::Enqueue),
+            S::ReplayTwins
+            | S::ReplayCheck
+            | S::ReplayCatchUp
+            | S::ReplayCall
+            | S::ReplayRecords => Some(S::Replay),
+            S::ReplayEnsure | S::ReplayScan | S::Restore => Some(S::ReplayCheck),
+            S::RestoreDrain | S::RestoreQueue | S::RestoreKept => Some(S::Restore),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -1630,6 +1679,36 @@ impl HostTimes {
         t.time += since.0.elapsed();
         t.traffic = t.traffic + diff(now, since.1);
         t.count += 1;
+    }
+
+    /// A stage's total.
+    pub fn of(&self, stage: HostStage) -> HostStageTotal {
+        self.stages
+            .iter()
+            .find(|(s, _)| *s == stage)
+            .map(|&(_, t)| t)
+            .unwrap_or_default()
+    }
+
+    /// The host's time in a replay's phases since `before`, less what it spends outside one
+    /// ([`crate::profile_mode::replays::Phase`]). Taken inside the replay: its whole,
+    /// [`HostStage::Replay`], is not known yet, so `Other` is of what its check holds.
+    fn replay_phases(&self, before: &HostTimes) -> crate::profile_mode::replays::Phases {
+        use crate::profile_mode::replays::Phase as P;
+        use HostStage as S;
+        let us = |s: S| (self.of(s).time - before.of(s).time).as_secs_f64() * 1e6;
+        let mut p = crate::profile_mode::replays::Phases::default();
+        p[P::Twins as usize] = us(S::ReplayTwins);
+        p[P::Ensure as usize] = us(S::ReplayEnsure);
+        p[P::Scan as usize] = us(S::ReplayScan);
+        p[P::Drain as usize] = us(S::RestoreDrain);
+        p[P::Queue as usize] = us(S::RestoreQueue);
+        p[P::Restore as usize] =
+            (us(S::Restore) - us(S::RestoreDrain) - us(S::RestoreQueue)).max(0.0);
+        p[P::CatchUp as usize] = us(S::ReplayCatchUp);
+        p[P::Call as usize] = us(S::ReplayCall);
+        p[P::Records as usize] = us(S::ReplayRecords);
+        p
     }
 }
 
@@ -1929,6 +2008,8 @@ struct OpPrograms {
     seen: std::collections::HashSet<(u8, u8, u64)>,
     /// Since the last op was recorded: per unit, programs and bytes.
     pending: std::collections::HashMap<(u8, u8), (u32, u64)>,
+    /// And their hashes, each once.
+    hashes: std::collections::BTreeSet<u64>,
 }
 
 static OP_PROGRAMS: std::sync::Mutex<Option<OpPrograms>> = std::sync::Mutex::new(None);
@@ -1941,13 +2022,15 @@ fn op_programs_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64) {
             let e = m.pending.entry((tile.x(), tile.y())).or_default();
             e.0 += 1;
             e.1 += bytes;
+            m.hashes.insert(h);
         }
     }
 }
 
-/// What [`op_programs_charge`] charged since the last call, as an op's cost.
-fn op_programs_take() -> trace::OpCost {
+/// What [`op_programs_charge`] charged since the last call: an op's cost, and the programs' hashes.
+fn op_programs_take() -> (trace::OpCost, Vec<u64>) {
     let mut cost = trace::OpCost::default();
+    let mut hashes = Vec::new();
     if let Some(m) = OP_PROGRAMS.lock().unwrap().as_mut() {
         for (_, (n, b)) in m.pending.drain() {
             cost.programs += n;
@@ -1955,8 +2038,9 @@ fn op_programs_take() -> trace::OpCost {
             cost.program_bytes += b;
             cost.program_bytes_busiest = cost.program_bytes_busiest.max(b);
         }
+        hashes.extend(std::mem::take(&mut m.hashes));
     }
-    cost
+    (cost, hashes)
 }
 
 /// Charge `bytes` of the program `h` on `tile` to `label`, the first time the capture meets it there.
@@ -3414,20 +3498,30 @@ fn op_bytes(
     uc: &trace::UnitCapture,
     calls: &trace::CallIndex,
     range: core::ops::Range<usize>,
+    on: (u32, u32),
+    touched: &mut crate::profile_mode::Touched,
     bytes: &mut crate::profile_mode::OpBytes,
 ) {
+    use crate::profile_mode::entries::Core;
     let mut i = range.start;
     while i < range.end.min(uc.stream.len()) {
         let head = uc.stream[i][0];
         let n = (tt_isa::dm::record::len(head) as usize).max(1);
         if head == tt_isa::dm::op::PAIR_CALL {
+            bytes.count_on(&uc.stream[i..i + 1], Some(on), Core::B, None);
             if let Some(k) = calls.get(i) {
-                for section in uc.pending_sections.iter().skip(2 * k).take(2) {
-                    bytes.count(section);
+                let sections = uc.pending_sections.iter().skip(2 * k);
+                for (section, core) in sections.zip(Core::ALL) {
+                    bytes.count_on(section, Some(on), core, Some(touched));
                 }
             }
         } else {
-            bytes.count(&uc.stream[i..(i + n).min(uc.stream.len())]);
+            bytes.count_on(
+                &uc.stream[i..(i + n).min(uc.stream.len())],
+                Some(on),
+                Core::B,
+                Some(touched),
+            );
         }
         i += n;
     }
@@ -3556,6 +3650,7 @@ impl<T: Transport> Session<T> {
             block_scores: None,
             measurement: true,
             pending_flops: 0,
+            pending_flop_phases: 0,
             // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
             // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
@@ -3665,6 +3760,8 @@ impl<T: Transport> Session<T> {
             profile_drain_time: std::time::Duration::ZERO,
             defer_sync: false,
             deferred: None,
+            reloads: Vec::new(),
+            replay_ended: None,
             profile_buffer: (
                 tt_isa::mailbox::TRACE_BUFFER,
                 tt_isa::mailbox::TRACE_BUFFER_BYTES,
@@ -6439,7 +6536,7 @@ impl<T: Transport> Session<T> {
     fn enqueue_work(
         &mut self,
         jobs: Vec<tensor::Job>,
-        desc: crate::graph::OpDesc,
+        mut desc: crate::graph::OpDesc,
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
@@ -6467,6 +6564,10 @@ impl<T: Transport> Session<T> {
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
             let planned = crate::l1::take_planned();
+            let (cost, mut programs) = op_programs_take();
+            if self.profiler.is_none() {
+                programs = Vec::new();
+            }
             c.ops.push(trace::OpRecord {
                 what,
                 label: self.op_label,
@@ -6489,11 +6590,17 @@ impl<T: Transport> Session<T> {
                 shape: std::mem::take(&mut self.pending_shape),
                 allocs: std::mem::take(&mut self.pending_allocs),
                 writes_unread: Vec::new(),
+                products: std::mem::take(&mut desc.products),
                 desc: std::sync::Arc::new(desc),
                 cost: trace::OpCost {
                     flops: std::mem::take(&mut self.pending_flops),
-                    ..op_programs_take()
+                    flop_phases: std::mem::take(&mut self.pending_flop_phases),
+                    ..cost
                 },
+                programs,
+                distinct: [0; 2],
+                reuse: Default::default(),
+                traffic: Default::default(),
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -7726,6 +7833,8 @@ impl<T: Transport> Session<T> {
         crate::l1::take_planned_top();
         program_meter_reset();
         self.pending_flops = 0;
+        self.pending_flop_phases = 0;
+        tensor::count_products(self.profiler.is_some() || self.count_trace_bytes);
         self.captures_begun += 1;
         self.deal_seed = None;
         self.capture = Some(trace::Capture {
@@ -8086,6 +8195,7 @@ impl<T: Transport> Session<T> {
                 wait[tt_isa::dm::BARRIER_STANDS_FOR] = ops - uc.barriers_accounted;
                 uc.barriers_accounted = ops;
                 uc.stream.push(wait);
+                uc.closing += 1;
             }
         }
         let held: Vec<Vec<(u64, u64)>> = capture
@@ -8470,6 +8580,11 @@ impl<T: Transport> Session<T> {
         // In the profile mode, what each op moves through GDDR: its records expanded on the host,
         // as the movers expand them. The streams are not kept once stored.
         if self.profiler.is_some() || self.count_trace_bytes {
+            let tiles: Vec<(u32, u32)> = self
+                .units
+                .iter()
+                .map(|u| (u32::from(u.tile.x()), u32::from(u.tile.y())))
+                .collect();
             // Lists read ahead that lie inside another op's entries (a list moved to before a
             // unit's arrival, `Session::set_read_ahead_early`): their op's, not the holder's.
             let moved: Vec<(usize, usize, core::ops::Range<usize>)> = ops
@@ -8485,11 +8600,14 @@ impl<T: Transport> Session<T> {
                         .map(move |(u, r)| (k, *u, r.clone()))
                 })
                 .collect();
+            let mut sources = crate::profile_mode::traffic::Sources::default();
             for (k, op) in ops.iter_mut().enumerate() {
                 let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units.len()];
+                let mut touched = crate::profile_mode::Touched::default();
                 for (u, ((uc, range), own)) in
                     units.iter().zip(&op.entries).zip(&mut per_unit).enumerate()
                 {
+                    touched.unit = u;
                     let mut holes: Vec<&core::ops::Range<usize>> = moved
                         .iter()
                         .filter(|(j, v, r)| {
@@ -8500,21 +8618,40 @@ impl<T: Transport> Session<T> {
                     holes.sort_by_key(|r| r.start);
                     let mut from = range.start;
                     for r in holes {
-                        op_bytes(uc, &calls[u], from..r.start, own);
+                        op_bytes(uc, &calls[u], from..r.start, tiles[u], &mut touched, own);
                         from = r.end;
                     }
-                    op_bytes(uc, &calls[u], from..range.end, own);
+                    op_bytes(uc, &calls[u], from..range.end, tiles[u], &mut touched, own);
                 }
                 // What its lists read ahead is its own too: counted again only where a list
                 // lies outside its entries (moved to before the ops it runs under).
                 for (u, r) in &op.ahead {
                     let mut ahead = crate::profile_mode::OpBytes::default();
-                    op_bytes(&units[*u], &calls[*u], r.clone(), &mut ahead);
+                    // A list inside its entries has been seen with them.
                     let own = &op.entries[*u];
-                    if !(own.start <= r.start && r.end <= own.end) {
+                    let inside = own.start <= r.start && r.end <= own.end;
+                    let mut seen = crate::profile_mode::Touched::default();
+                    touched.unit = *u;
+                    op_bytes(
+                        &units[*u],
+                        &calls[*u],
+                        r.clone(),
+                        tiles[*u],
+                        if inside { &mut seen } else { &mut touched },
+                        &mut ahead,
+                    );
+                    if !inside {
                         per_unit[*u].add(&ahead);
                     }
                     per_unit[*u].ahead += ahead.read;
+                    per_unit[*u].ahead_reads += ahead.reads;
+                    for (o, a) in per_unit[*u]
+                        .ahead_channel_reads
+                        .iter_mut()
+                        .zip(ahead.channel_reads)
+                    {
+                        *o += a;
+                    }
                     let own = &mut per_unit[*u].ahead_endpoint;
                     for (o, a) in own.iter_mut().zip(&ahead.endpoint) {
                         for (o, a) in o.iter_mut().zip(a) {
@@ -8528,6 +8665,27 @@ impl<T: Transport> Session<T> {
                         op.unit_bytes.push((u as u16, b));
                     }
                 }
+                op.reuse = touched.reuse();
+                sources.op(&touched, &op.bytes);
+                op.distinct = touched.distinct();
+            }
+            // What was given back by the end of the capture: freed, or in its pool.
+            let channels: Vec<u64> = match self.dram_state() {
+                Ok(d) => d.alloc.channel_indices().map(u64::from).collect(),
+                Err(_) => Vec::new(),
+            };
+            let given_back = freed
+                .iter()
+                .flat_map(|p| p.extents())
+                .map(|(c, at, len)| (u64::from(c) << 40 | at, len))
+                .chain(
+                    pool.iter()
+                        .map(|&(i, at, len)| (channels[i] << 40 | at, len)),
+                )
+                .map(|(at, len)| (at, at + len))
+                .collect();
+            for (op, traffic) in ops.iter_mut().zip(sources.finish(given_back)) {
+                op.traffic = traffic;
             }
         }
         // What the capture deferred is the session's to give back now.
@@ -8897,6 +9055,8 @@ impl<T: Transport> Session<T> {
             sections: uc.sections.clone(),
             composition,
             top_level_entries: top as u32,
+            top_level_padding: (top - uc.stream.len()) as u32,
+            closing_entries: uc.closing,
             gddr_bytes: range.len(),
             barriers: barrier_entries(&uc.stream),
             stream: vec![region],
@@ -9011,6 +9171,8 @@ impl<T: Transport> Session<T> {
             sections: uc.sections.clone(),
             composition,
             top_level_entries: top as u32,
+            top_level_padding: (top - uc.stream.len()) as u32,
+            closing_entries: uc.closing,
             gddr_bytes,
             barriers: barrier_entries(&uc.stream),
             stream: pieces.into_iter().map(|(p, ..)| p).collect(),
@@ -9066,14 +9228,25 @@ impl<T: Transport> Session<T> {
             }
             Some(_) => {}
         }
+        // The profile mode's: the host's time so far, to tell this replay's from it.
+        let began = self
+            .profiler
+            .is_some()
+            .then(|| (std::time::Instant::now(), self.host.clone()));
+        let mut lead: Option<(std::time::Instant, HostTimes)> = None;
+        self.reloads.clear();
         // A constant's twin written since (an input the host wrote): its new row packed first.
+        let twins = self.mark();
         self.refresh_twins()?;
+        self.stage(HostStage::ReplayTwins, twins);
         // A mover stopped since (a failed list) starts here, which moves the
         // epoch on as well.
         let check = self.mark();
         for u in 0..self.units.len() {
             self.ensure_unit(u)?;
         }
+        self.stage(HostStage::ReplayEnsure, check);
+        let queued = self.units[0].lists;
         let t = &self.traces[&id.0];
         if t.epoch != self.epoch {
             return Err(TraceError::Stale.into());
@@ -9087,7 +9260,8 @@ impl<T: Transport> Session<T> {
         let restored = (self.mover_restored_bytes, self.restored_bytes);
         let runs: Vec<bool> = calls.iter().map(Option::is_some).collect();
         let mut records: Vec<Records> = runs.iter().map(|_| Records::Walked(None)).collect();
-        let queued = self.queue_replay(id, calls, &mut records, check);
+        let first = (began.is_some(), queued, &mut lead);
+        let queued = self.queue_replay(id, calls, &mut records, check, first);
         if queued.is_err() {
             // A unit whose first programs were queued on a kept record that was never put back:
             // walked now, as if it had been.
@@ -9112,11 +9286,16 @@ impl<T: Transport> Session<T> {
             // Profiled, a replay is timed alone, as an eager op is.
             let start = std::time::Instant::now();
             self.profile_drain_time = std::time::Duration::ZERO;
+            let host = Box::new(self.replay_host(id, began, lead, start));
             if self.defer_sync {
-                self.deferred = Some(Deferred::Replay { start, restored });
+                self.deferred = Some(Deferred::Replay {
+                    start,
+                    restored,
+                    host,
+                });
                 return Ok(());
             }
-            self.finish_replay(start, restored)?;
+            self.finish_replay(start, restored, host)?;
         }
         Ok(())
     }
@@ -9129,12 +9308,16 @@ impl<T: Transport> Session<T> {
         calls: Vec<Option<(Vec<[u32; 3]>, u32)>>,
         records: &mut [Records],
         check: (std::time::Instant, tt_device::Traffic),
+        (profiled, queued, lead): (bool, u64, &mut Option<(std::time::Instant, HostTimes)>),
     ) -> Result<bool, TensorError> {
         // Its programs where it names them: another trace's may have taken the room since
         // (`ProgramCache::restore`).
         for (u, call) in calls.iter().enumerate() {
             if call.is_some() {
                 self.restore_programs(u, id, &mut records[u])?;
+            }
+            if u == 0 && profiled && self.units[0].lists != queued {
+                *lead = Some((std::time::Instant::now(), self.host.clone()));
             }
         }
         self.stage(HostStage::ReplayCheck, check);
@@ -9143,6 +9326,9 @@ impl<T: Transport> Session<T> {
         for (u, call) in calls.iter().enumerate() {
             if call.is_some() {
                 self.catch_up(u)?;
+            }
+            if u == 0 && profiled && lead.is_none() && self.units[0].lists != queued {
+                *lead = Some((std::time::Instant::now(), self.host.clone()));
             }
         }
         self.stage(HostStage::ReplayCatchUp, catch_up);
@@ -9153,14 +9339,7 @@ impl<T: Transport> Session<T> {
             false => None,
         };
         let barrier_base = self.barriers;
-        let Session {
-            dev,
-            units,
-            traces,
-            kept_replays,
-            ..
-        } = self;
-        let t = traces.get_mut(&id.0).expect("a trace its replay found");
+        let Session { dev, units, .. } = self;
         if let Some(w) = window {
             for unit in units.iter() {
                 if let (Some(r), Some(_)) = (unit.resident.as_ref(), unit.mover.as_ref()) {
@@ -9201,6 +9380,15 @@ impl<T: Transport> Session<T> {
             // the host.
             r.forget_tile_state();
         }
+        self.stage(HostStage::ReplayCall, start_calls);
+        let bookkeeping = self.mark();
+        let Session {
+            units,
+            traces,
+            kept_replays,
+            ..
+        } = self;
+        let t = traces.get_mut(&id.0).expect("a trace its replay found");
         // A segmented trace's copies, in the order its stream makes them: what the unit's cache
         // holds once it has run, what it evicts fenced while it may still run. Host bookkeeping
         // only, done once every unit's `CALL` is queued: between the `CALL`s it held each later
@@ -9249,29 +9437,124 @@ impl<T: Transport> Session<T> {
                 }
             }
         }
-        self.stage(HostStage::ReplayCall, start_calls);
+        self.stage(HostStage::ReplayRecords, bookkeeping);
         Ok(window.is_some())
     }
 
+    /// What the host knows of trace `id`'s replay as it returns at `now`: its phases so far, from
+    /// the host's time when it began and when unit 0 had its first list, and the programs it put
+    /// back.
+    fn replay_host(
+        &mut self,
+        id: TraceId,
+        began: Option<(std::time::Instant, HostTimes)>,
+        lead: Option<(std::time::Instant, HostTimes)>,
+        now: std::time::Instant,
+    ) -> crate::profile_mode::replays::ReplayHost {
+        use crate::profile_mode::replays::{Phase, ReplayHost};
+        let phases = |since: &Option<(std::time::Instant, HostTimes)>| {
+            let Some((at, before)) = since else {
+                return Default::default();
+            };
+            let mut p = self.host.replay_phases(before);
+            let whole = now.duration_since(*at).as_secs_f64() * 1e6;
+            p[Phase::Other as usize] = (whole - p.iter().sum::<f64>()).max(0.0);
+            p
+        };
+        let mut host = ReplayHost {
+            phases: phases(&began),
+            lead: phases(&lead),
+            ..Default::default()
+        };
+        if let (Some((at, _)), Some(ended)) = (&began, self.replay_ended) {
+            host.phases[Phase::Between as usize] =
+                at.saturating_duration_since(ended).as_secs_f64() * 1e6;
+        }
+        host.reloads = std::mem::take(&mut self.reloads);
+        host.room = self.reload_room(id, &host.reloads);
+        host
+    }
+
+    /// Why `reloads` were made before trace `id`'s replay: on the unit that took the most back, its
+    /// cache, the trace's programs, and the other live traces' that lie over them.
+    fn reload_room(
+        &self,
+        id: TraceId,
+        reloads: &[crate::profile_mode::replays::Reload],
+    ) -> Option<crate::profile_mode::replays::CacheRoom> {
+        use crate::profile_mode::replays::{covered, CacheRoom};
+        let mut per: std::collections::BTreeMap<u16, u64> = Default::default();
+        for l in reloads {
+            *per.entry(l.unit).or_default() += l.bytes;
+        }
+        let (&unit, _) = per
+            .iter()
+            .max_by_key(|(u, b)| (**b, std::cmp::Reverse(**u)))?;
+        let u = unit as usize;
+        // A trace's programs on the unit, each once: where they lie.
+        let programs = |t: &trace::Trace| -> std::collections::BTreeMap<(u64, u64), u64> {
+            let Some(ut) = t.units.get(u).and_then(Option::as_ref) else {
+                return Default::default();
+            };
+            ut.programs
+                .iter()
+                .chain(&ut.stream_programs)
+                .map(|(at, words, hash)| ((*at, *hash), words.len() as u64 * 4))
+                .collect()
+        };
+        let own = programs(self.traces.get(&id.0)?);
+        let ranges = |p: &std::collections::BTreeMap<(u64, u64), u64>| -> Vec<(u64, u64)> {
+            p.iter().map(|(&(at, _), &b)| (at, at + b)).collect()
+        };
+        let mine = covered(&mut ranges(&own));
+        let mut over: Vec<(u64, u64)> = self
+            .traces
+            .iter()
+            .filter(|(&other, _)| other != id.0)
+            .filter_map(|(&other, t)| {
+                // Where the two hold the same program at the same address, neither sends it out.
+                let theirs: std::collections::BTreeMap<_, _> = programs(t)
+                    .into_iter()
+                    .filter(|(k, _)| !own.contains_key(k))
+                    .collect();
+                let mut theirs = ranges(&theirs);
+                let alone = covered(&mut theirs);
+                theirs.extend(ranges(&own));
+                let shared = (mine + alone).saturating_sub(covered(&mut theirs));
+                (shared > 0).then_some((other, shared))
+            })
+            .collect();
+        over.sort_unstable();
+        Some(CacheRoom {
+            unit,
+            cache: self.units[u].programs.region().len(),
+            own: own.values().sum(),
+            over,
+        })
+    }
+
     /// A profiled replay's sync and timing, from `start`, with the restore counts `restored` it
-    /// began from.
+    /// began from and what the host knew of it as it was queued.
     fn finish_replay(
         &mut self,
         start: std::time::Instant,
         restored: (u64, u64),
+        mut host: Box<crate::profile_mode::replays::ReplayHost>,
     ) -> Result<(), TensorError> {
-        {
-            self.sync()?;
-            self.profile_collect();
-            let restored = (
-                self.mover_restored_bytes - restored.0,
-                self.restored_bytes - restored.1,
-            );
-            let drain = std::mem::take(&mut self.profile_drain_time);
-            if let Some(p) = self.profiler.as_mut() {
-                p.note_replay_host(start.elapsed(), drain, restored.0, restored.1);
-            }
+        use crate::profile_mode::replays::Phase;
+        self.sync()?;
+        self.profile_collect();
+        host.mover_bytes = self.mover_restored_bytes - restored.0;
+        host.host_bytes = self.restored_bytes - restored.1;
+        host.drain = std::mem::take(&mut self.profile_drain_time);
+        host.host = start.elapsed();
+        host.phases[Phase::Stamps as usize] = host.drain.as_secs_f64() * 1e6;
+        host.phases[Phase::Card as usize] =
+            host.host.saturating_sub(host.drain).as_secs_f64() * 1e6;
+        if let Some(p) = self.profiler.as_mut() {
+            p.note_replay_host(*host);
         }
+        self.replay_ended = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -9296,7 +9579,11 @@ impl<T: Transport> Session<T> {
                 self.profile_collect();
                 synced
             }
-            Some(Deferred::Replay { start, restored }) => self.finish_replay(start, restored),
+            Some(Deferred::Replay {
+                start,
+                restored,
+                host,
+            }) => self.finish_replay(start, restored, host),
         }
     }
 
@@ -9482,11 +9769,23 @@ impl<T: Transport> Session<T> {
             let start = self.mark();
             // Before the first is queued: a list that fails leaves the rest to be walked.
             *records = Records::Kept;
+            if self.profiler.is_some() {
+                let ut = self.traces[&id.0].units[u].as_ref();
+                let ut = ut.expect("a kept record is of a captured unit");
+                let put_back = crate::profile_mode::replays::put_back(
+                    u as u16,
+                    &reads,
+                    &ut.restore_reads,
+                    &ut.programs,
+                );
+                self.reloads.extend(put_back);
+            }
             self.queue_program_copies(u, &reads)?;
             self.stage(HostStage::RestoreKept, start);
             self.stage(HostStage::Restore, start);
             return Ok(());
         }
+        let profiled = self.profiler.is_some();
         let (generation, changes) = {
             let c = &self.units[u].programs;
             (c.generation(), c.changes())
@@ -9498,6 +9797,7 @@ impl<T: Transport> Session<T> {
         // over what a paused capture protects (`Session::paused`), which it still runs.
         let segmented = !ut.stream_programs.is_empty();
         if segmented {
+            let scan = profiled.then(std::time::Instant::now);
             let cache = &self.units[u].programs;
             let crossed = ut
                 .programs
@@ -9512,7 +9812,14 @@ impl<T: Transport> Session<T> {
                      paused capture protects"
                 )));
             }
+            if let Some(scan) = scan {
+                let now = self.dev.traffic();
+                self.stage(HostStage::ReplayScan, (scan, now));
+            }
         }
+        let Some(ut) = self.traces[&id.0].units[u].as_ref() else {
+            return Ok(());
+        };
         if ut.restored == Some((generation, changes)) || skip {
             return Ok(());
         }
@@ -9540,6 +9847,13 @@ impl<T: Transport> Session<T> {
                     true => unit.programs.restore_queued(words, *hash, *at),
                     false => unit.programs.restore(words, *hash, *at, idle),
                 };
+                if profiled && matches!(placed, Ok(Placed::Upload(_))) {
+                    self.reloads.push(crate::profile_mode::replays::Reload {
+                        unit: u as u16,
+                        hash: *hash,
+                        bytes: words.len() as u64 * 4,
+                    });
+                }
                 match placed {
                     Ok(Placed::Hit(_)) => break,
                     Ok(Placed::Upload(_)) if !reads.is_empty() => {
@@ -9643,6 +9957,16 @@ impl<T: Transport> Session<T> {
                     bytes: o.bytes,
                     unit_bytes: o.unit_bytes.clone(),
                     writes_unread: o.writes_unread.clone(),
+                    flops: o.cost.flops,
+                    flop_phases: o.cost.flop_phases,
+                    distinct_read: o.distinct[0],
+                    distinct_write: o.distinct[1],
+                    reuse: o.reuse,
+                    traffic: o.traffic,
+                    products: o.products.clone(),
+                    programs: o.programs.clone(),
+                    other_card: o.desc.agent.is_some(),
+                    load: crate::profile_mode::entries::Entries::of(&o.unit_bytes, o.entries.len()),
                 })
                 .collect();
             let stamps = ops.iter().map(|o| o.stamps[detail]).collect();
@@ -9848,6 +10172,8 @@ impl<T: Transport> Session<T> {
                 Some(trace::UnitFootprint {
                     stream: ut.composition.clone(),
                     top_level_entries: ut.top_level_entries,
+                    top_level_padding: ut.top_level_padding,
+                    closing_entries: ut.closing_entries,
                     gddr_bytes: ut.gddr_bytes,
                     program_store_bytes: ut
                         .program_store
@@ -11491,7 +11817,7 @@ impl<T: Transport> Session<T> {
         let units = self.spread_for(items).clamp(1, items);
         let work = tensor::sum_products_columns(&mut self.dram_state()?.alloc, w, x, units)?;
         // A product and an add for each of `x`'s columns, `w`'s rows and `w`'s columns (on the SFPU).
-        self.note_flops(2 * x.cols as u64 * w.rows as u64 * w.cols as u64);
+        self.note_flops(2 * x.cols as u64 * w.rows as u64 * w.cols as u64, None);
         let units = units.min(work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(if w.cols % 32 == 0 {
@@ -11518,7 +11844,8 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::reduce`] with `then`'s exact unary kind applied to the result before its pack
     /// ([`tensor::sfpu_reduce_then`]): one op where there were two, bit for bit. Refused for a
-    /// sum over rows (Flex's order, its own kernel) and a reduction too long for one tile.
+    /// sum over rows (Flex's order, its own kernel) and a reduction too long for one tile that is
+    /// not split ([`Session::reduce_in`]).
     pub fn reduce_then(
         &mut self,
         a: &DramTensor,
@@ -11526,7 +11853,38 @@ impl<T: Transport> Session<T> {
         axis: crate::sfpu::reduce::Axis,
         then: tensor::ReduceThen,
     ) -> Result<DramTensor, TensorError> {
+        self.reduce_in(a, op, axis, then, false)
+    }
+
+    /// [`Session::reduce_then`], a few rows too long for one run ([`tensor::reduce_splits`]) split
+    /// over units: every chunk of a row accumulated at once, then the chunks' accumulators
+    /// reduced, two ops where one unit a tile row carried its partial from chunk to chunk. Bit for
+    /// bit the same for an op any order gives the bits of
+    /// ([`ReduceOp::any_order`](crate::sfpu::reduce::ReduceOp::any_order)). A sum or product is
+    /// another order's, fixed by the shape (`sfpu::reduce::reference_split`), so only with
+    /// `reorder`: the performance contract's (ADR 0008).
+    pub fn reduce_in(
+        &mut self,
+        a: &DramTensor,
+        op: crate::sfpu::reduce::ReduceOp,
+        axis: crate::sfpu::reduce::Axis,
+        then: tensor::ReduceThen,
+        reorder: bool,
+    ) -> Result<DramTensor, TensorError> {
         use crate::sfpu::reduce::{Axis, ReduceOp};
+        if axis == Axis::Cols
+            && (reorder || op.any_order())
+            && tensor::reduce_splits(op, [a.rows, a.cols], then)
+        {
+            let alloc = &mut self.dram_state()?.alloc;
+            let work = tensor::reduce_split_partials(alloc, a, op)?;
+            let units = self.spread_for(tiles_of(a)).clamp(1, work.jobs.len());
+            let partials = self.execute_on(work, units, RESET_BUDGET)?;
+            partials.set_pad(tensor::Pad::Undefined);
+            let out = self.reduce_in(&partials, op, axis, then, reorder);
+            self.free(partials)?;
+            return out;
+        }
         if (op, axis) == (ReduceOp::Sum, Axis::Rows) {
             if then.is_some() {
                 return Err(TensorError::Shape(
@@ -12895,7 +13253,7 @@ impl<T: Transport> Session<T> {
         {
             let k = if a_transposed { a.rows } else { a.cols };
             let n = if b_transposed { b.rows } else { b.cols };
-            self.note_flops(2 * m as u64 * k as u64 * n as u64);
+            self.note_flops(2 * m as u64 * k as u64 * n as u64, Some(fidelity));
         }
         // A packed `A` is read as whole tiles of its format.
         let thin = self.thin_matmul_reads
@@ -13296,7 +13654,10 @@ impl<T: Transport> Session<T> {
             self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip)?;
         // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
         // and `N` the result's in both modes.
-        self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
+        self.note_flops(
+            2 * a.rows as u64 * a.cols as u64 * c.cols as u64,
+            Some(fidelity),
+        );
         match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
             Ok(()) => {
                 c.set_pad(tensor::Pad::Undefined);
@@ -13697,7 +14058,7 @@ impl<T: Transport> Session<T> {
             Ok(work) => {
                 // The units its jobs were built for: each unit's first job reads the mask.
                 let units = crate::attention::job_units(units, work.jobs.len());
-                self.note_flops(flops);
+                self.note_flops(flops, Some(fidelity));
                 self.execute_on(work, units, budget)
             }
             Err(e) => Err(e),
@@ -13743,7 +14104,7 @@ impl<T: Transport> Session<T> {
         let units = units.min(work.jobs.len()).max(1);
         // Three products a token and head, `k S`, `q S` and `k^T d`: `2 kd vd` each.
         let tokens: usize = items.iter().map(|it| it.tokens.len()).sum();
-        self.note_flops(6 * tokens as u64 * kd as u64 * vd as u64);
+        self.note_flops(6 * tokens as u64 * kd as u64 * vd as u64, Some(fidelity));
         match self.execute_on(work, units, budget) {
             Ok(out) => {
                 out.set_pad(tensor::Pad::Undefined);
@@ -13807,9 +14168,8 @@ impl<T: Transport> Session<T> {
         let blocks: usize = items.iter().map(|it| it.blocks.len()).sum();
         let b = crate::delta_blocks::BLOCK as u64;
         let (kd, jvd) = (kd as u64, dims[1] as u64);
-        let solved = b * (b - 1) * (kd + jvd);
-        let per = 2 * b * jvd * (3 * kd + b) + solved;
-        self.note_flops(blocks as u64 * per);
+        self.note_flops(blocks as u64 * 2 * b * jvd * (3 * kd + b), Some(fidelity));
+        self.note_flops(blocks as u64 * b * (b - 1) * (kd + jvd), None);
         match self.execute_on(work, units, budget) {
             Ok(out) => {
                 out.set_pad(tensor::Pad::Undefined);
@@ -13929,7 +14289,7 @@ impl<T: Transport> Session<T> {
             Some(into),
         )?;
         let units = crate::attention::job_units(units, work.jobs.len());
-        self.note_flops(flops);
+        self.note_flops(flops, Some(fidelity));
         self.execute_on(work, units, budget)?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())
@@ -13954,7 +14314,10 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
-        self.note_flops(2 * items.len() as u64 * mkn[0] as u64 * mkn[1] as u64 * mkn[2] as u64);
+        self.note_flops(
+            2 * items.len() as u64 * mkn[0] as u64 * mkn[1] as u64 * mkn[2] as u64,
+            Some(fidelity),
+        );
         // Each operand read in its own edge format, as [`Session::matmul_dram_as`] reads them: a
         // BF16 `B` (a BF16 KV cache's keys and values) unpacked as BF16, the product of the values
         // it widens to, bit for bit the widened `B`'s (`SrcRoute::Edges`, gate `step270`).
@@ -14753,9 +15116,14 @@ impl<T: Transport> Session<T> {
     }
 
     /// Count `flops` against the op being queued ([`trace::OpCost::flops`]): what a product path
-    /// calls as it builds a product.
-    pub(crate) fn note_flops(&mut self, flops: u64) {
+    /// calls as it builds a product. `fidelity` is the matrix unit's, `None` for arithmetic on the
+    /// SFPU.
+    pub(crate) fn note_flops(&mut self, flops: u64, fidelity: Option<Fidelity>) {
         self.pending_flops = self.pending_flops.saturating_add(flops);
+        let phases = fidelity.map_or(0, |f| u64::from(f.phases()));
+        self.pending_flop_phases = self
+            .pending_flop_phases
+            .saturating_add(flops.saturating_mul(phases));
     }
 
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
@@ -15341,19 +15709,7 @@ impl<T: Transport> Session<T> {
         });
         let timed = timed.and_then(|r| r).and_then(|r| r);
         self.count_measured(timed.is_ok(), counted);
-        let (choice, times) = match timed {
-            Ok((c, t)) => (c, Some(t)),
-            Err(e) => {
-                // Not silent: the product then runs `Auto`'s block for the rest of the process.
-                eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {:?} on {} units not measured ({e}); it runs \
-                     Auto's block {:?}",
-                    q.tiles, q.units, first.block
-                );
-                (first, None)
-            }
-        };
-        tensor::note_measured(q, Some(choice), times);
+        tensor::note_measurement(q, first, timed);
     }
 
     /// Run `f` with the profile mode, or a bare profile, suspended: nothing `f` runs is stamped,

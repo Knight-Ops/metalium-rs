@@ -3880,6 +3880,8 @@ pub mod float {
             && crate::server::supports_dram(tensor.device)
             && crate::tensor::stored_dims(&shape).is_some_and(|dims| {
                 tt_kernels::tensor::reduce_then_fits(op, Axis::Cols, dims, then)
+                    || (op.any_order() || crate::numerics::reorders(tensor.device))
+                        && tt_kernels::tensor::reduce_splits(op, dims, then)
             });
         if fits {
             let device = tensor.device;

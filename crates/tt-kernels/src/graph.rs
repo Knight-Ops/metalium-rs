@@ -159,6 +159,8 @@ pub struct OpDesc {
     /// A joined op's parts, in order, each its own tensors (their union is `reads` and `writes`);
     /// empty for an op of one part.
     pub parts: Vec<Part>,
+    /// How its products were cut into work, while a capture counts its ops.
+    pub products: Vec<crate::tensor::ProductPlan>,
 }
 
 /// One part of a joined op ([`OpDesc::parts`]): its name and the tensors it reads and writes.
@@ -211,6 +213,7 @@ impl OpDesc {
             tiles: Vec::new(),
             agent: None,
             parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
@@ -227,6 +230,7 @@ impl OpDesc {
             tiles: Vec::new(),
             agent: None,
             parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
@@ -279,6 +283,7 @@ impl OpDesc {
         self.writes.extend(other.writes);
         self.tiles.extend(other.tiles);
         self.agent = self.agent.or(other.agent);
+        self.products.extend(other.products);
         self.parts = parts;
         self
     }
@@ -293,6 +298,7 @@ impl OpDesc {
             tiles: Vec::new(),
             agent: None,
             parts: Vec::new(),
+            products: Vec::new(),
         };
         for p in parts {
             out = out.join(p);
@@ -359,6 +365,7 @@ impl OpDesc {
             tiles: Vec::new(),
             agent: None,
             parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
@@ -779,6 +786,11 @@ mod tests {
             shape: 0,
             allocs: 0,
             writes_unread: Vec::new(),
+            programs: Vec::new(),
+            distinct: [0; 2],
+            reuse: Default::default(),
+            traffic: Default::default(),
+            products: Vec::new(),
             desc: Arc::new(desc),
             cost: Default::default(),
         }
@@ -798,6 +810,7 @@ mod tests {
             tiles: Vec::new(),
             agent: None,
             parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 

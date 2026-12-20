@@ -397,6 +397,37 @@ fn a_trace_in_pieces_keeps_its_records_too() {
     .unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// A profile lists the programs a kept replay put back as it does a walked one's, and they add up to
+/// the bytes the movers copied. On a card only: the simulator has no timestamper (divergence row 54).
+#[cfg(all(feature = "silicon", feature = "profile"))]
+#[test]
+fn a_profile_lists_what_a_kept_replay_put_back() {
+    open(|s| {
+        let ([a, b], [xa, _xb], ya, wants) = captured(s);
+        s.profile_mode(Some(Default::default())).unwrap();
+        assert_eq!(in_a_row(s, a, (&xa, &ya), &wants, 4).unwrap(), 2);
+        let report = s.profile_mode(None).unwrap().expect("a profile");
+        let [t] = &report.traces.values().collect::<Vec<_>>()[..] else {
+            panic!("one trace was replayed");
+        };
+        let told: Vec<(u32, u32, u64)> = t
+            .replay_records
+            .iter()
+            .map(|r| (r.reloads, r.reload_units, r.restore_mover_bytes))
+            .collect();
+        eprintln!("reloads, units, bytes by the movers, a replay: {told:?}");
+        assert_eq!(told.len(), 4);
+        assert!(told[1].0 > 0, "the walked replay put nothing back");
+        assert_eq!(told[2], told[1], "the first kept replay against the walk");
+        assert_eq!(told[3], told[1], "the second");
+        let listed: u64 = t.reloads.values().map(|(_, bytes)| bytes).sum();
+        assert_eq!(listed, told.iter().map(|t| t.2).sum::<u64>());
+        s.release_trace(a).unwrap();
+        s.release_trace(b).unwrap();
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// A replay that fails leaves no kept record behind: its unit's mover is started again, which makes
 /// the trace stale, so it is refused by name instead of replayed on what the failure left; the ops,
 /// and the trace captured again, are right.

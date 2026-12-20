@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Block choices are measured with the capture's programs set aside](#block-choices-are-measured-with-the-captures-programs-set-aside-2026-12-20-card-0) | 2026-12-20 | measuring inside a chunk capture had the few KB its own programs left: 93 to 97 candidates skipped and 5 products unmeasured a build |
+| [Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept](#qwen4-35b-a3b-short-reductions-over-a-long-row-split-over-the-units-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a decode step's softmax over an 8,704 cache folded by many units, not one: decode 11.21 -> 10.76 ms (-4.05%), prefill +0.24% |
 | [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
 | [A segmented trace replayed in a row keeps its program records](#a-segmented-trace-replayed-in-a-row-keeps-its-program-records-2026-12-20-card-0) | 2026-12-20 | the host's walk before every chunk gone from a prompt's third on: Qwen4's four layers, 8k prefill -10.3% at a cache of 8,448, -14.3% at 8,704 |
@@ -623,6 +624,34 @@ among the decode step's programs and taken again, as designed.
 direct neighbours while a step gains 1%. `8x2x8` is diagonal to `8x3x7`, so a climb that ends at `8x3x7` need not have timed it. It was the
 faster one in both takes. That product runs once an attention layer, so the miss costs about 8 us of a 388 ms chunk on a
 20-layer stage (0.002%). The search is left as it is.
+
+## Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept (2026-12-20, card 0)
+
+A reduction of few rows over a row of more than 16 tiles was folded by one unit a row, 16 tiles after 16 tiles, each run waiting for
+the last one's partial result in GDDR. A decode step's softmax over a long cache does that twice. Now each 16-tile chunk is a
+job on its own unit, and a short second run folds the chunks' results (`tensor.rs`, at most `SPLIT_ROWS` = 8 tile rows; more rows are
+jobs enough).
+
+Four layers, card 0, performance contract, cache 8,704, 256-row chunks, `TT_MATMUL_BLOCK=auto`, the replay fix (#141) in both
+arms, A B B A, load under 2:
+
+| | main | split | change |
+|---|---|---|---|
+| decode step, ms | 11.229, 11.194 | 10.722, 10.793 | **-4.05%** |
+| prefill of 8,192 tokens, ms | 3,613.6, 3,615.8 | 3,616.3, 3,630.6 | +0.24% |
+
+Runs `1797791631`, `1797791756`, `1797791866`, `1797791976`. The filed decode prediction was -2.8% (-2.3 to -3.2%), so the gain is larger
+than the model of it; why is not known. All four runs gave the same tokens.
+
+An earlier take (`1797781267`, `1797781382`, `1797781497`, `1797781616`) was **disturbed**: the host was loaded and the replay fix was in
+neither arm. Its decode was 11.099 and 11.121 against 10.783 and 10.799 ms (-2.87%). Its two main prefills were 3.1% apart, so it decided nothing about prefill.
+
+**Numerics.** Maxima, integer sums and Boolean folds keep their bits and are split under both contracts. A float sum is added in
+another order, so it is split under the performance contract only. The order follows from the shape, not from the units or the card.
+
+**Not run:** the whole model, and its agreement with transformers (`silicon_tp_qwen4`).
+
+Gates: `step389_split_reductions`, `step31_reduce`, `step32_burn_softmax`.
 
 ## Qwen4-35B-A3B: a layer pipeline over the two cards (2026-12-20, cards 0 and 1)
 
