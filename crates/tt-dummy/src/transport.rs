@@ -107,6 +107,8 @@ pub struct Counters {
 /// One dummy card.
 pub struct DummyTransport {
     card: Card,
+    cables: Vec<crate::fixture::Cable>,
+    wires: rules::eth::Wires,
     /// Raw TLB configuration words, by window.
     tlb: HashMap<u16, [u32; 3]>,
     /// Every non-GDDR tile's memory, by coordinate.
@@ -118,9 +120,13 @@ pub struct DummyTransport {
 
 impl DummyTransport {
     /// A card as `card` describes it: its ARC answers, its tiles empty, every core held.
-    pub fn new(card: Card, cables: &[crate::fixture::Cable]) -> Self {
+    /// What it sends over `cables` goes to the cards opened with the same `wires`.
+    pub fn new(card: Card, cables: &[crate::fixture::Cable], wires: rules::eth::Wires) -> Self {
+        wires.reopen(card.card);
         let mut t = DummyTransport {
             card,
+            cables: cables.to_vec(),
+            wires,
             tlb: HashMap::new(),
             tiles: HashMap::new(),
             polls: HashMap::new(),
@@ -170,12 +176,25 @@ impl DummyTransport {
         Ok(((x, y), (base << kind_shift(kind)) + offset % size))
     }
 
+    fn enabled_eth(&self) -> u32 {
+        let tags = &self.card.tags;
+        tags.get(&tt_isa::arc::tag::ENABLED_ETH)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn data_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<(), TransportError> {
         let (tile, addr) = self.translate(bar, offset)?;
         if is_gddr(tile.0, tile.1) {
             self.counters.gddr_read += dst.len() as u64;
             dst.fill(0);
             return Ok(());
+        }
+        if rules::eth::is_eth_tile(tile) {
+            if let Some(ep) = rules::eth::endpoint(self.enabled_eth(), tile) {
+                let m = self.tiles.entry(tile).or_default();
+                self.wires.receive((self.card.card, ep), m);
+            }
         }
         if dst.len() == 4 && rules::eth::is_eth_tile(tile) {
             if let Some(v) = rules::eth::derived(tile, addr, &mut self.tiles) {
@@ -224,13 +243,15 @@ impl DummyTransport {
         m.write(addr, src);
         if let Some(before) = before {
             let mut fx = Effects::default();
-            let eth_mask = self
-                .card
-                .tags
-                .get(&tt_isa::arc::tag::ENABLED_ETH)
-                .copied()
-                .unwrap_or(0);
+            let eth_mask = self.enabled_eth();
             rules::on_write(tile, addr, &before, src, &mut self.tiles, eth_mask, &mut fx)?;
+            if addr == tt_isa::eth::mover::SEND_SEQ && rules::eth::is_eth_tile(tile) {
+                let (ep, m) = (rules::eth::endpoint(eth_mask, tile), self.tiles.get(&tile));
+                if let (Some(ep), Some(m)) = (ep, m) {
+                    let seq = m.r32(addr);
+                    self.wires.send(&self.cables, (self.card.card, ep), m, seq);
+                }
+            }
             self.counters.lists += fx.lists;
             self.counters.descriptors += fx.descriptors;
             self.counters.arc_messages += fx.arc_messages;

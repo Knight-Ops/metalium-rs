@@ -17,6 +17,7 @@ pub mod rules;
 pub mod transport;
 
 pub use fixture::{Fixture, FIXTURE_ENV};
+use rules::eth::Wires;
 pub use transport::{Counters, DummyTransport};
 
 use tt_device::Device;
@@ -32,15 +33,28 @@ pub fn enabled() -> bool {
 
 /// Dummy card `card`'s transport, from `fixture`.
 pub fn transport(fixture: &Fixture, card: u16) -> Result<DummyTransport, String> {
+    wired(fixture, card, Wires::default())
+}
+
+/// [`transport`], cabled to the cards opened with the same `wires`.
+fn wired(fixture: &Fixture, card: u16, wires: Wires) -> Result<DummyTransport, String> {
     let c = fixture
         .card(card)
         .ok_or_else(|| format!("the dummy fixture has no card {card}"))?;
-    Ok(DummyTransport::new(c.clone(), &fixture.cables))
+    Ok(DummyTransport::new(c.clone(), &fixture.cables, wires))
 }
 
 /// `Device::open` on dummy card `card`.
 pub fn open_device(fixture: &Fixture, card: u16) -> Result<Device<DummyTransport>, SessionError> {
-    let t = transport(fixture, card).map_err(|e| {
+    open_wired(fixture, card, Wires::default())
+}
+
+fn open_wired(
+    fixture: &Fixture,
+    card: u16,
+    wires: Wires,
+) -> Result<Device<DummyTransport>, SessionError> {
+    let t = wired(fixture, card, wires).map_err(|e| {
         SessionError::Transport(tt_device::TransportError::Io(std::io::Error::other(e)))
     })?;
     Ok(Device::open(t)?)
@@ -61,16 +75,19 @@ pub fn open_session(
 /// Opens dummy cards for `burn-tt`'s card engines ([`burn_tt::opener::CardOpener`]): each a
 /// session as [`open_session`] brings it up, with measurement off
 /// (`Session::set_measurement`): a dummy's times mean nothing, so a block-cache miss runs what a
-/// failed measurement runs and is reported as unanswered.
+/// failed measurement runs and is reported as unanswered. The cards one opener opens are cabled to
+/// each other as the fixture says: what one sends arrives at the other ([`Wires`]).
 #[derive(Clone)]
 pub struct DummyOpener {
     fixture: std::sync::Arc<Fixture>,
+    wires: Wires,
 }
 
 impl DummyOpener {
     pub fn new(fixture: Fixture) -> Self {
         DummyOpener {
             fixture: std::sync::Arc::new(fixture),
+            wires: Wires::default(),
         }
     }
 
@@ -83,7 +100,8 @@ impl burn_tt::opener::CardOpener for DummyOpener {
     type Transport = DummyTransport;
 
     fn open(&self, card: u16, tiles: TileChoice) -> Result<Session<DummyTransport>, SessionError> {
-        let mut s = open_session(&self.fixture, card, tt_firmware_images::ROLES, tiles)?;
+        let dev = open_wired(&self.fixture, card, self.wires.clone())?;
+        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None))?;
         s.set_measurement(false);
         Ok(s)
     }

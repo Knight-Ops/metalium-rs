@@ -14,10 +14,14 @@
 //!   (`park_quiesced`).
 //! - **Send.** `SEND_SEQ` written while E1 runs is sent and acknowledged: `SENT = ACKED = SEND_SEQ`,
 //!   `ERROR = 0` (`Mover::wait`).
+//! - **Delivery.** A staged send to the landing buffer (the link proof's, `Mesh::new`) reaches the
+//!   cable's other end over [`Wires`]: its payload lands at `RX_LAND` and `RECEIVED = SEND_SEQ`
+//!   once that end's E1 runs. Any other send moves no bytes, but `RECEIVED` counts it.
 //! - **Queue.** `ISSUED` reads as far as the loaded list's doorbell reaches ([`derived`]): every
 //!   transfer rung is sent at once (`Mesh::settle`).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tt_isa::eth::{self, boot, mover, EthCore, ENDPOINT_X};
 use tt_isa::mailbox::{offset, status};
@@ -58,16 +62,7 @@ pub(crate) fn install(card: &Card, cables: &[Cable], tiles: &mut HashMap<(u8, u8
         let (hi, lo) = mac(card.card, ep);
         m.w32(w(boot::OWN_INFO + boot::INFO_MAC), hi);
         m.w32(w(boot::OWN_INFO + boot::INFO_MAC + 1), lo);
-        let peer = cables.iter().find_map(|c| {
-            if c.a == (card.card, ep) {
-                Some(c.b)
-            } else if c.b == (card.card, ep) {
-                Some(c.a)
-            } else {
-                None
-            }
-        });
-        match peer {
+        match peer(cables, (card.card, ep)) {
             Some((pc, pep)) => {
                 m.w32(w(boot::PORT_STATUS), 1);
                 let (hi, lo) = mac(pc, pep);
@@ -85,6 +80,83 @@ pub(crate) fn watched(addr: u64, end: u64) -> bool {
     hits(eth::SOFT_RESET_0, eth::SOFT_RESET_0 + 4)
         || hits(mover::SEND_SEQ, mover::SEND_SEQ + 4)
         || hits(mover::queue::QUIESCE, mover::queue::QUIESCE + 4)
+}
+
+/// One Ethernet endpoint of one card.
+type End = (u16, u8);
+
+/// A send on its way: its number, and the bytes for the landing buffer.
+struct Packet {
+    seq: u32,
+    land: Vec<u8>,
+}
+
+/// What is on the cables between the dummy cards one [`crate::DummyOpener`] opens: each card is
+/// its own transport on its own thread. By receiving end, oldest first.
+#[derive(Clone, Default)]
+pub struct Wires(Arc<Mutex<HashMap<End, Vec<Packet>>>>);
+
+impl Wires {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<End, Vec<Packet>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Card `card` is opened anew: nothing sent to an earlier opening of it arrives.
+    pub(crate) fn reopen(&self, card: u16) {
+        self.lock().retain(|end, _| end.0 != card);
+    }
+
+    /// `m`, whose E1 ends `cable` at `from`, was told to send `seq`: to the cable's other end.
+    pub(crate) fn send(&self, cables: &[Cable], from: End, m: &Sparse, seq: u32) {
+        if seq == 0 || !e1_running(m) {
+            return;
+        }
+        let Some(to) = peer(cables, from) else {
+            return;
+        };
+        let staged = m.r32(mover::SEND_SRC_X) == mover::NO_TILE;
+        let landed = m.r32(mover::SEND_DST_X) == mover::NO_TILE;
+        let mut land = Vec::new();
+        if staged && landed {
+            land.resize(m.r32(mover::SEND_LEN).min(mover::MAX_LEN) as usize, 0);
+            m.read(mover::TX_STAGE, &mut land);
+        }
+        self.lock()
+            .entry(to)
+            .or_default()
+            .push(Packet { seq, land });
+    }
+
+    /// What has been sent to `at`, put in its memory `m`, if its E1 runs.
+    pub(crate) fn receive(&self, at: End, m: &mut Sparse) {
+        if !e1_running(m) {
+            return;
+        }
+        for p in self.lock().remove(&at).unwrap_or_default() {
+            m.write(mover::RX_LAND, &p.land);
+            m.w32(mover::RECEIVED, p.seq);
+        }
+    }
+}
+
+/// The other end of `end`'s cable.
+fn peer(cables: &[Cable], end: End) -> Option<End> {
+    cables.iter().find_map(|c| {
+        if c.a == end {
+            Some(c.b)
+        } else if c.b == end {
+            Some(c.a)
+        } else {
+            None
+        }
+    })
+}
+
+/// The endpoint at `tile`, raw or translated, on a chip whose `ENABLED_ETH` is `mask`.
+pub(crate) fn endpoint(mask: u32, tile: (u8, u8)) -> Option<u8> {
+    let (x, y) = raw_of(mask, tile).unwrap_or(tile);
+    let ep = ENDPOINT_X.iter().position(|&e| e == x)? as u8;
+    (y == grid::ETHERNET_ROW).then_some(ep)
 }
 
 fn e1_running(m: &Sparse) -> bool {
