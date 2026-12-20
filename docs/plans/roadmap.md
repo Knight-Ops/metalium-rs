@@ -781,7 +781,7 @@ Not open work. Each has its record and retry condition in [failed-approaches.md]
 | Design below Burn | [dataflow-compiler.md](../learnings/dataflow-compiler.md) |
 | Batch-1 decode, what bounds a product | [decode-bytes-in-flight.md](decode-bytes-in-flight.md) |
 | Prefill operand reuse | [prefill-operand-reuse.md](prefill-operand-reuse.md) |
-| A layer pipeline over the two cards (spec, undecided) | [layer-pipeline.md](layer-pipeline.md) |
+| A layer pipeline over the two cards (built for Qwen4, off by default; whole model: 8k prefill 27.56 -> 16.21 s, decode +0.2%, agreement within its floors; overlapped chunks bit for bit on all forty layers, quality level over 2,048 positions) | [layer-pipeline.md](layer-pipeline.md) |
 | Long context | [long-context.md](long-context.md) |
 | Inkling 2 Mini's measurements and ranked cards | [inkling-loop.md](inkling-loop.md) |
 | Qwen4-35B-A3B's measurements and ranked cards | [qwen4-loop.md](qwen4-loop.md) |

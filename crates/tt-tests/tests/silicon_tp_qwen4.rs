@@ -30,9 +30,10 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TtBackend, TtConfig, TtDevice};
 use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
 use tt_models::llama::Precision;
+use tt_models::pipeline::TracedPipeline;
 use tt_models::prompt_sets::{agreement, qwen4_35b_a3b::CASES};
 use tt_models::qwen4::model::Qwen4;
-use tt_models::qwen4::QWEN4_35B_A3B;
+use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
 /// "What is the capital of France?" in Qwen's chat template (`step305_qwen4`'s).
 const PROMPT: [i32; 17] = [
@@ -194,12 +195,9 @@ fn the_whole_model_in_chunks_of_32_rows_agrees_with_transformers() {
     the_whole_model_agrees(&Shapes::new(64, &[32]).with_prefixes(&[]));
 }
 
-/// The whole model on two cards, traced for `shapes`, against HuggingFace and burn-flex's emulated
-/// model over the prompt set.
-fn the_whole_model_agrees(shapes: &Shapes) {
-    let layers = QWEN4_35B_A3B.mixer.layers;
-    let numerics = burn_tt::Numerics::Performance;
-    let emulated = tt_ttsim::outside_fork(|| {
+/// burn-flex's emulated model's logits over the prompt set, from the reference cache.
+fn emulated_rows(layers: usize, numerics: burn_tt::Numerics) -> Vec<Vec<Vec<f32>>> {
+    tt_ttsim::outside_fork(|| {
         let t0 = std::time::Instant::now();
         let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
         let model = model.emulating(numerics).unwrap();
@@ -220,9 +218,83 @@ fn the_whole_model_agrees(shapes: &Shapes) {
             t0.elapsed().as_secs_f64()
         );
         rows
-    });
-    let baseline = agreement(&CASES, &emulated, &emulated);
-    eprintln!("burn-flex, BFP8 experts and matrices emulated, against HuggingFace: {baseline}");
+    })
+}
+
+/// Teacher-forced logits over the prompt set, from `prefill(prompt)` and `decode(token, position)`,
+/// and each prefill's ms.
+fn forced(
+    prefill: impl Fn(&[i32]) -> Vec<f32>,
+    decode: impl Fn(i32, usize) -> Vec<f32>,
+) -> (Vec<Vec<Vec<f32>>>, Vec<f64>) {
+    let mut got = Vec::new();
+    let mut prompts = Vec::new();
+    for c in CASES.iter() {
+        let n = c.continuation.len();
+        let t0 = std::time::Instant::now();
+        let mut rows = vec![prefill(c.prompt)];
+        prompts.push(ms(&t0.elapsed()));
+        for i in 0..n - 1 {
+            rows.push(decode(c.continuation[i], c.prompt.len() + i));
+        }
+        got.push(rows);
+    }
+    (got, prompts)
+}
+
+/// Hold a whole model's rows `got` (`what` ran them) to its recorded floors: against HuggingFace,
+/// `silicon_tp_inkling`'s margins on burn-flex's own agreement. The PCC floor is derived from the
+/// reference contract's arithmetic on the same stored values (ADR 0006, point 2):
+/// `REFERENCE_ARITHMETIC_PCC_MEAN`, less `step269`'s margin.
+fn judge(what: &str, got: &[Vec<Vec<f32>>], emulated: &[Vec<Vec<f32>>]) {
+    let baseline = agreement(&CASES, emulated, emulated);
+    // Each position's correlation with the emulated model, and where the top-1s part: a
+    // state carried wrongly grows with the position, rounding does not.
+    for ((c, got), want) in CASES.iter().zip(got).zip(emulated) {
+        let pcc: Vec<String> = got
+            .iter()
+            .zip(want)
+            .map(|(g, w)| format!("{:.4}", tt_models::prompt_sets::pearson(g, w)))
+            .collect();
+        // Each parting as (position, the emulated model's lead of its top-1 over the card's,
+        // the card's lead of its top-1 over the emulated model's), in logits: near ties part
+        // with small leads on both sides.
+        let parted: Vec<String> = got
+            .iter()
+            .zip(want)
+            .enumerate()
+            .filter(|(_, (g, w))| ladder_support::argmax(g) != ladder_support::argmax(w))
+            .map(|(i, (g, w))| {
+                let (gi, wi) = (ladder_support::argmax(g), ladder_support::argmax(w));
+                format!("{i} ({:.3}, {:.3})", w[wi] - w[gi], g[gi] - g[wi])
+            })
+            .collect();
+        eprintln!(
+            "{:?} ({} prompt tokens): PCC by position {pcc:?}; top-1 parts from the emulated \
+             model's at {parted:?}",
+            c.chat,
+            c.prompt.len()
+        );
+    }
+    let a = agreement(&CASES, got, emulated);
+    println!(
+        "MEASURE {what}, against HuggingFace, PCC against the emulated model: {a} (the emulated \
+         model's own: {baseline})"
+    );
+    assert!(a.top1 >= baseline.top1 - 0.02, "top-1: {a}");
+    assert!(a.top5 >= baseline.top5 - 0.02, "top-5: {a}");
+    assert!(
+        a.pcc_mean >= REFERENCE_ARITHMETIC_PCC_MEAN - 0.005,
+        "PCC: {a}"
+    );
+}
+
+/// The whole model on two cards, traced for `shapes`, against HuggingFace and burn-flex's emulated
+/// model over the prompt set.
+fn the_whole_model_agrees(shapes: &Shapes) {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let numerics = burn_tt::Numerics::Performance;
+    let emulated = emulated_rows(layers, numerics);
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let d = TtDevice::new(0);
         let _guard = burn_tt::attach_with(d, two_cards()).unwrap();
@@ -247,54 +319,10 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         eprintln!("{}", burn_tt::startup::report());
         free("traced");
 
-        let mut got = Vec::new();
-        let mut prompts = Vec::new();
-        for c in CASES.iter() {
-            let n = c.continuation.len();
-            let t0 = std::time::Instant::now();
-            let mut rows = vec![g.prefill(c.prompt).unwrap()];
-            prompts.push(ms(&t0.elapsed()));
-            for i in 0..n - 1 {
-                rows.push(g.decode(c.continuation[i], c.prompt.len() + i).unwrap());
-            }
-            got.push(rows);
-        }
-        // Each position's correlation with the emulated model, and where the top-1s part: a
-        // state carried wrongly grows with the position, rounding does not.
-        for ((c, got), want) in CASES.iter().zip(&got).zip(&emulated) {
-            let pcc: Vec<String> = got
-                .iter()
-                .zip(want)
-                .map(|(g, w)| format!("{:.4}", tt_models::prompt_sets::pearson(g, w)))
-                .collect();
-            // Each parting as (position, the emulated model's lead of its top-1 over the card's,
-            // the card's lead of its top-1 over the emulated model's), in logits: near ties part
-            // with small leads on both sides.
-            let parted: Vec<String> = got
-                .iter()
-                .zip(want)
-                .enumerate()
-                .filter(|(_, (g, w))| ladder_support::argmax(g) != ladder_support::argmax(w))
-                .map(|(i, (g, w))| {
-                    let (gi, wi) = (ladder_support::argmax(g), ladder_support::argmax(w));
-                    format!("{i} ({:.3}, {:.3})", w[wi] - w[gi], g[gi] - g[wi])
-                })
-                .collect();
-            eprintln!(
-                "{:?} ({} prompt tokens): PCC by position {pcc:?}; top-1 parts from the emulated \
-                 model's at {parted:?}",
-                c.chat,
-                c.prompt.len()
-            );
-        }
-        let a = agreement(&CASES, &got, &emulated);
-        println!(
-            "MEASURE tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts \
-             dealt by id, against HuggingFace, PCC against the emulated model: {a} (the emulated \
-             model's own: {baseline})",
-            shapes.chunks
+        let (got, prompts) = forced(
+            |prompt| g.prefill(prompt).unwrap(),
+            |token, at| g.decode(token, at).unwrap(),
         );
-
         let free_run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
         let steps: Vec<f64> = free_run.times[1..].iter().map(ms).collect();
         println!(
@@ -304,18 +332,69 @@ fn the_whole_model_agrees(shapes: &Shapes) {
             steps.len()
         );
         eprintln!("free-running tokens: {:?}", free_run.tokens);
-        // Against HuggingFace, `silicon_tp_inkling`'s margins on burn-flex's own agreement. The
-        // PCC floor is derived from the reference contract's arithmetic on the same stored values
-        // (ADR 0006, point 2): `REFERENCE_ARITHMETIC_PCC_MEAN`, less `step269`'s margin.
-        assert!(a.top1 >= baseline.top1 - 0.02, "top-1: {a}");
-        assert!(a.top5 >= baseline.top5 - 0.02, "top-5: {a}");
-        assert!(
-            a.pcc_mean >= REFERENCE_ARITHMETIC_PCC_MEAN - 0.005,
-            "PCC: {a}"
+        let what = format!(
+            "tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts dealt by id",
+            shapes.chunks
         );
+        judge(&what, &got, &emulated);
     }) {
         panic!("{e}");
     }
+}
+
+/// The whole model as a layer pipeline (`docs/plans/layer-pipeline.md`), layers 0-19 on card 0 and
+/// 20-39 on card 1, held to the same floors as the tensor-parallel model: each prompt one 32-row
+/// chunk, which takes the chunkwise delta rule, then teacher-forced steps. One chunk a prompt, so no
+/// two overlap: overlapped chunks are `silicon_pipeline_qwen4`'s claim, bit for bit.
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --filter silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers"]
+fn the_whole_model_as_two_stages_agrees_with_transformers() {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let numerics = burn_tt::Numerics::Performance;
+    let emulated = emulated_rows(layers, numerics);
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_mesh_pair(config, |d| {
+        let stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let stage = Qwen4::<TtBackend>::stage_for_inference(
+                &QWEN4_35B_A3B,
+                span,
+                QWEN4_35B_A3B_MODEL,
+                &QWEN4_35B_A3B_FILES,
+                numerics,
+                burn_tt::Zeros::Last,
+                &d,
+            );
+            stage.unwrap().0
+        });
+        let shapes = Shapes::new(64, &[32]);
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        let (got, prompts) = forced(
+            |prompt| g.prefill(prompt).unwrap(),
+            |token, at| g.decode(token, at).unwrap(),
+        );
+        eprintln!("prompts {prompts:.1?} ms");
+        judge(
+            "pipeline qwen4: the whole model in two stages of twenty layers, chunks of 32 rows",
+            &got,
+            &emulated,
+        );
+    });
+}
+
+/// Fills the reference cache with the rows the whole-model gates read, ~17 minutes of every core
+/// (2026-12-20), so that a card run does not compute them while it holds the cards. Opens no card.
+#[test]
+#[ignore = "host only, pretrained weights: cargo test -p tt-tests --release --test silicon_tp_qwen4 \
+            the_reference_rows_are_cached -- --ignored --exact"]
+fn the_reference_rows_are_cached() {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let rows = emulated_rows(layers, burn_tt::Numerics::Performance);
+    assert_eq!(rows.len(), CASES.len());
 }
 
 /// The meter for the whole model's distance from burn-flex's emulation (PCC mean 0.9931, least

@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
 | [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
 | [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
@@ -574,6 +575,20 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a layer pipeline over the two cards (2026-12-20, cards 0 and 1)
+
+Layers 0-19 whole on card 0 and 20-39 on card 1, a prompt's chunks overlapped, against every layer on both cards with the experts dealt by id. Performance contract, 8,192 tokens in 256-row chunks,
+cache 8,448, Auto blocks, host-timed, one build (`bdb269d8`), two prefills and 93 decode steps a run.
+
+| Pair | Order | Prefill | Decode step | Runs |
+|---|---|--:|--:|---|
+| 1 | today, pipeline | 27.56 -> 16.21 s | 84.13 -> 84.31 ms | `1797754379`, `1797755719` |
+| 2 | pipeline, today | 27.69 -> 16.25 s | 84.16 -> 84.35 ms | `1797764599`, `1797763694` |
+
+512-row chunks over 8,704 positions, once: 14.09 s and 84.54 ms (`1797766069`). Predicted 13.0 s (12.3 to 14.2). Agreement with the reference model: top-1 94.53%, top-5 100%, mean PCC 0.992206
+(`1797763148`; floors 94.09% and 0.987340). Overlapped chunks are the chunks one at a time bit for bit at 2,048 and 8,192 tokens (`1797773680`); over 2,048 positions of a real text the mean
+negative log-likelihood is 1.94794 nats against today's 1.94881, SE 0.00381 (`1797774744`). Design, slots, limits and the four-layer runs: [layer-pipeline.md](../plans/layer-pipeline.md).
 
 ## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
 
