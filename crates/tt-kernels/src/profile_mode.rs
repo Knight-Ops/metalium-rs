@@ -48,6 +48,11 @@ use tt_isa::mailbox::trace as ev;
 
 use crate::profile::{Event, RoleTotal};
 
+pub mod breakdown;
+pub mod entries;
+pub mod limits;
+pub mod replays;
+
 /// The `READ_BYTES` marks a prefetch `GATHER` (`tt_isa::dm::record::GATHER_PREFETCH`) stamps: when
 /// it is queued and when its last read is issued, which may be under a later op.
 pub const PREFETCH_MARKS: u32 = 2;
@@ -159,6 +164,10 @@ pub struct OpTime {
     pub launch: u64,
     /// Of `control`: the pair's stream credits (`CB` entries).
     pub cb: u64,
+    /// Of `cb`: B waiting for a free input slot (an input reserve): its kernels are behind.
+    pub slot: u64,
+    /// Of `cb`: B waiting for a batch's last reads to land (an input push).
+    pub land: u64,
     /// B starting a pair: its checks of NC, the pair's dataflow initialized, the writer section
     /// posted (`tt_isa::dm::trace_mode::PAIR_START`). Replays, [`Detail::Ops`] and `Pipeline`.
     pub pair_start: u64,
@@ -182,10 +191,19 @@ pub struct OpTime {
     /// [`Detail::Ops`] only: in `Full` it is data.
     pub prefetch: u64,
     /// Moving data: the reads, writes, gathers and scatters ([`Detail::Full`]), or, in
-    /// [`Detail::Ops`], the span less everything above.
+    /// [`Detail::Ops`], the span less everything above: a remainder, not a measurement
+    /// ([`breakdown::Breakdown`] splits it).
     pub data: u64,
+    /// Of `data`, but in [`Detail::Full`] (0 there): B between a batch's slot and its push, less
+    /// what it stamped inside: the batch's reads issued, each waiting for room in flight.
+    pub issue: u64,
+    /// Of `barrier`, in a trace: the wait of the op's last unit to arrive, in the same replay: what
+    /// the barrier costs with nobody late. `None` where some unit's arrival was not kept.
+    pub release: Option<u64>,
     /// [`Detail::Full`] only: the time between entries (the mover's own decode and dispatch).
     pub other: u64,
+    /// Whether [`Detail::Full`] recorded it: `data` is then stamped and `other` the remainder.
+    pub full: bool,
     /// The math role's pushing in the op's kernels on this unit ([`ProfileOptions::push`]): inside
     /// `kernels` and `data`, not a share of the span.
     pub push: u64,
@@ -248,11 +266,64 @@ pub struct OpBytes {
     pub listed: u64,
     /// Of those, `COPY_WORDS` / `COPY_HALFWORDS` entries: a repack's in-L1 copies, one a piece.
     pub copies: u64,
+    /// `reads` by size, each class up to [`READ_SIZES`]' bytes: whether an op's bytes come in few
+    /// large requests or many small ones.
+    pub sizes: [u64; READ_SIZES.len()],
+    /// Of `reads`, those of lists that read ahead of the op (as `ahead` is of `read`).
+    pub ahead_reads: u64,
+    /// `READ_L1` entries: reads of a tile's L1, not of GDDR, not in `reads`.
+    pub l1_reads: u64,
+    /// Of `l1_reads`, those of another tile's L1, and their bytes: traffic on the NoC. Counted only
+    /// where the reading tile is known ([`OpBytes::count_on`]).
+    pub peer_reads: u64,
+    pub peer_bytes: u64,
+    /// Of `reads` and `read`, copies of programs back into the cache in the middle of a replay
+    /// (`trace::PROGRAM_STORE`).
+    pub program_reads: u64,
+    pub program_bytes: u64,
+    /// `listed` by the core that steps through it and by kind ([`entries::Kinds`]).
+    pub slots: [[u32; entries::Kind::COUNT]; 2],
+    /// What each core runs with its records expanded.
+    pub steps: [u32; 2],
 }
+
+/// The largest request, in bytes, of each size class of [`OpBytes::sizes`]: a 64-byte read, a tile
+/// row or a few, a tile's face, a tile, and the largest request the NoC takes.
+pub const READ_SIZES: [u32; 5] = [64, 256, 1024, 4160, 16384];
 
 /// GDDR channels and the endpoints (ports) a channel has.
 const CHANNELS: usize = tt_isa::dram::CHANNELS as usize;
 const PORTS: usize = tt_isa::dram::PORTS as usize;
+
+/// The GDDR ranges an op reads and writes, to count each byte of them once.
+#[derive(Clone, Debug, Default)]
+pub struct Touched {
+    read: Vec<(u64, u64)>,
+    write: Vec<(u64, u64)>,
+}
+
+impl Touched {
+    fn see(&mut self, e: &[u32; 8]) {
+        if crate::trace::is_program_copy(e) {
+            return;
+        }
+        let ranges = match e[0] {
+            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => &mut self.read,
+            op::WRITE => &mut self.write,
+            _ => return,
+        };
+        let at = u64::from(e[1]) << 40 | u64::from(e[3]);
+        ranges.push((at, at + u64::from(e[5])));
+    }
+
+    /// The bytes read and the bytes written, each byte once.
+    pub fn distinct(mut self) -> [u64; 2] {
+        [
+            replays::covered(&mut self.read),
+            replays::covered(&mut self.write),
+        ]
+    }
+}
 
 impl OpBytes {
     pub fn add(&mut self, o: &OpBytes) {
@@ -266,12 +337,37 @@ impl OpBytes {
         self.l1 += o.l1;
         self.listed += o.listed;
         self.copies += o.copies;
+        for (s, o) in self.sizes.iter_mut().zip(o.sizes) {
+            *s += o;
+        }
+        self.ahead_reads += o.ahead_reads;
+        self.l1_reads += o.l1_reads;
+        self.program_reads += o.program_reads;
+        self.program_bytes += o.program_bytes;
+        for (s, o) in self
+            .slots
+            .iter_mut()
+            .flatten()
+            .zip(o.slots.iter().flatten())
+        {
+            *s += o;
+        }
+        for (s, o) in self.steps.iter_mut().zip(o.steps) {
+            *s += o;
+        }
+        self.peer_reads += o.peer_reads;
+        self.peer_bytes += o.peer_bytes;
         for c in 0..CHANNELS {
             for p in 0..PORTS {
                 self.endpoint[c][p] += o.endpoint[c][p];
                 self.ahead_endpoint[c][p] += o.ahead_endpoint[c][p];
             }
         }
+    }
+
+    /// `read` less the programs copied back: what it reads of its tensors.
+    pub fn tensor_read(&self) -> u64 {
+        self.read - self.program_bytes
     }
 
     /// Of `endpoint`, what was read in the op's own span: less what was read ahead.
@@ -294,6 +390,18 @@ impl OpBytes {
     /// move nothing) into `self`. A record that does not expand is counted as nothing: the capture
     /// validated it, so that does not happen.
     pub fn count(&mut self, entries: &[[u32; 8]]) {
+        self.count_on(entries, None, entries::Core::B, None);
+    }
+
+    /// [`OpBytes::count`] of entries `core` runs on the tile at `on` (NoC #0), so its reads of other
+    /// tiles' L1 are told from those of its own, with the GDDR ranges it moves added to `touched`.
+    pub fn count_on(
+        &mut self,
+        entries: &[[u32; 8]],
+        on: Option<(u32, u32)>,
+        core: entries::Core,
+        mut touched: Option<&mut Touched>,
+    ) {
         use tt_isa::dm::{record, TILE_SLOT};
         self.listed += entries.len() as u64;
         let mut i = 0;
@@ -303,6 +411,8 @@ impl OpBytes {
                 self.copies += 1;
             }
             let n = record::len(head[0]).max(1);
+            let slots = n.min(entries.len() - i) as u32;
+            self.slots[core as usize][entries::Kind::of(&head) as usize] += slots;
             if record::is_record(head[0]) {
                 let Some(rec) = entries.get(i..i + n) else {
                     return;
@@ -324,7 +434,11 @@ impl OpBytes {
                     a_at..a_at + rows * kt * slot
                 });
                 let _ = record::expand(rec, |e| {
-                    let len = self.entry(e);
+                    self.steps[core as usize] += 1;
+                    let len = self.entry(e, on);
+                    if let Some(t) = touched.as_deref_mut() {
+                        t.see(&e);
+                    }
                     if len > 0 {
                         match &a_slots {
                             Some(a) if a.contains(&(e[4] as u64)) => self.a += len,
@@ -335,19 +449,29 @@ impl OpBytes {
                     Ok(())
                 });
             } else {
-                self.entry(head);
+                self.steps[core as usize] += 1;
+                self.entry(head, on);
+                if let Some(t) = touched.as_deref_mut() {
+                    t.see(&head);
+                }
             }
             i += n;
         }
     }
 
     /// Count one plain entry: the bytes it reads from GDDR (returned), or writes.
-    fn entry(&mut self, e: [u32; 8]) -> u64 {
+    fn entry(&mut self, e: [u32; 8], on: Option<(u32, u32)>) -> u64 {
         match e[0] {
             // A transposed or broadcast read is one tile slot, its length in the same word.
             op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => {
                 self.read += e[5] as u64;
                 self.reads += 1;
+                if crate::trace::is_program_copy(&e) {
+                    self.program_reads += 1;
+                    self.program_bytes += e[5] as u64;
+                }
+                let class = READ_SIZES.iter().position(|&s| e[5] <= s);
+                self.sizes[class.unwrap_or(READ_SIZES.len() - 1)] += 1;
                 let all = tt_isa::dram::Dram::from_usable_mask(u8::MAX);
                 if let Some(ch) = u8::try_from(e[1]).ok().and_then(|c| all.channel(c)) {
                     let port =
@@ -363,6 +487,13 @@ impl OpBytes {
             }
             op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 => {
                 self.l1 += e[5] as u64;
+                if e[0] == op::READ_L1 {
+                    self.l1_reads += 1;
+                    if on.is_some_and(|on| on != (e[1], e[2])) {
+                        self.peer_reads += 1;
+                        self.peer_bytes += e[5] as u64;
+                    }
+                }
                 0
             }
             _ => 0,
@@ -388,9 +519,12 @@ impl OpTime {
             + self.credit;
         match detail {
             Detail::Ops | Detail::Pipeline | Detail::Release => {
-                self.data = self.span.saturating_sub(known)
+                self.data = self.span.saturating_sub(known);
+                self.issue = self.issue.min(self.data);
             }
             Detail::Full => {
+                self.full = true;
+                self.issue = 0;
                 self.data = data;
                 self.other = self.span.saturating_sub(known + data);
             }
@@ -405,6 +539,14 @@ struct Classes {
     open: Vec<(u32, u64)>,
     time: OpTime,
     data: u64,
+    /// Inside an input batch, its slot granted and its push not begun: when it was granted, and
+    /// what was stamped since.
+    batch: Option<(u64, u64)>,
+}
+
+/// A `CB` entry's argument ([`tt_isa::dm::entry_arg`]) for the input stream's `action`.
+const fn input_credit(action: tt_isa::dataflow::Action) -> u32 {
+    tt_isa::dataflow::Stream::Input.word() << 2 | action.word()
 }
 
 impl Classes {
@@ -423,6 +565,11 @@ impl Classes {
                     self.time.unmatched += 1;
                 }
                 self.open.push((begin, t));
+                if op == op::CB && arg == input_credit(tt_isa::dataflow::Action::Push) {
+                    if let Some((granted, stamped)) = self.batch.take() {
+                        self.time.issue += t.saturating_sub(granted).saturating_sub(stamped);
+                    }
+                }
             }
             Event::Entry {
                 begin: false,
@@ -435,6 +582,12 @@ impl Classes {
                 if let Some(at) = self.open.iter().rposition(|&(o, _)| o == end) {
                     let (_, t0) = self.open.remove(at);
                     let d = t.saturating_sub(t0);
+                    if let Some((granted, stamped)) = &mut self.batch {
+                        if t0 >= *granted {
+                            *stamped += d;
+                        }
+                    }
+                    use tt_isa::dataflow::Action;
                     use tt_isa::dm::trace_mode as m;
                     match end {
                         m::FETCH => self.time.fetch += d,
@@ -455,6 +608,12 @@ impl Classes {
                                 self.time.control += d;
                             }
                             op::CB => {
+                                if arg == input_credit(Action::Reserve) {
+                                    self.time.slot += d;
+                                    self.batch = Some((t, 0));
+                                } else if arg == input_credit(Action::Push) {
+                                    self.time.land += d;
+                                }
                                 self.time.cb += d;
                                 self.time.control += d;
                             }
@@ -482,6 +641,7 @@ impl Classes {
         };
         let data = std::mem::take(&mut self.data);
         self.open.clear();
+        self.batch = None;
         time.finish(detail, data)
     }
 }
@@ -1817,7 +1977,7 @@ pub struct EagerSample {
 }
 
 /// A captured op, as the profile names it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct OpInfo {
     pub label: &'static str,
     pub what: &'static str,
@@ -1837,6 +1997,17 @@ pub struct OpInfo {
     /// Per unit: `[ops whose writes the next op does not touch, ops]`, over the ops merged into it
     /// (`trace::OpRecord::writes_unread`). Empty where unknown.
     pub writes_unread: Vec<(u16, [u16; 2])>,
+    /// Its products' arithmetic (`trace::OpCost::flops`), and that times each product's fidelity
+    /// phases (`trace::OpCost::flop_phases`): zero where it builds none, or does not say.
+    pub flops: u64,
+    pub flop_phases: u64,
+    /// The GDDR bytes it reads, and those it writes, each byte once (`trace::OpRecord::distinct`).
+    pub distinct_read: u64,
+    pub distinct_write: u64,
+    /// The programs it was the first to place on some unit, by hash.
+    pub programs: Vec<u64>,
+    /// Its movers' entries over the trace's units.
+    pub load: entries::Entries,
 }
 
 impl OpInfo {
@@ -2083,6 +2254,10 @@ pub struct TraceSamples {
     segmented: bool,
     /// Every replay, overflowed or not, in order ([`ReplayRecord`]).
     pub replay_records: Vec<ReplayRecord>,
+    /// Programs put back before its replays, by hash: how many copies, and their bytes.
+    pub reloads: BTreeMap<u64, (u64, u64)>,
+    /// Why they had left, from the last replay that put some back.
+    pub room: Option<replays::CacheRoom>,
 }
 
 /// One replay of a trace as a whole: its wall time on the card beside the spans it attributed, and
@@ -2115,6 +2290,13 @@ pub struct ReplayRecord {
     /// spent reading the stamps back (microseconds).
     pub host_us: f64,
     pub drain_us: f64,
+    /// Programs put back before it, one a unit it was put back on, and the units.
+    pub reloads: u32,
+    pub reload_units: u32,
+    /// The host's time from the replay before it to its end, by phase, and what of it came after
+    /// unit 0 had its first list ([`replays::ReplayHost`]).
+    pub phases: replays::Phases,
+    pub lead_phases: replays::Phases,
 }
 
 /// A unit's replay list in its drained stamps: `(lead, wall)` in cycles, the replay's list (the
@@ -2312,25 +2494,33 @@ impl Profiler {
 
     /// The host's side of the replay just attributed ([`ReplayRecord`]): its time from queueing to
     /// attribution, the stamps' read-back within it, and the programs put back before it.
-    pub(crate) fn note_replay_host(
-        &mut self,
-        host: std::time::Duration,
-        drain: std::time::Duration,
-        restore_mover_bytes: u64,
-        restore_host_bytes: u64,
-    ) {
-        let Some(trace) = self.last_replay.take() else {
+    pub(crate) fn note_replay_host(&mut self, host: replays::ReplayHost) {
+        let Some(t) = self
+            .last_replay
+            .take()
+            .and_then(|trace| self.traces.get_mut(&trace))
+        else {
             return;
         };
-        if let Some(r) = self
-            .traces
-            .get_mut(&trace)
-            .and_then(|t| t.replay_records.last_mut())
-        {
-            r.host_us = host.as_secs_f64() * 1e6;
-            r.drain_us = drain.as_secs_f64() * 1e6;
-            r.restore_mover_bytes = restore_mover_bytes;
-            r.restore_host_bytes = restore_host_bytes;
+        if let Some(r) = t.replay_records.last_mut() {
+            r.host_us = host.host.as_secs_f64() * 1e6;
+            r.drain_us = host.drain.as_secs_f64() * 1e6;
+            r.restore_mover_bytes = host.mover_bytes;
+            r.restore_host_bytes = host.host_bytes;
+            r.reloads = host.reloads.len() as u32;
+            let units: std::collections::BTreeSet<u16> =
+                host.reloads.iter().map(|l| l.unit).collect();
+            r.reload_units = units.len() as u32;
+            r.phases = host.phases;
+            r.lead_phases = host.lead;
+        }
+        for l in &host.reloads {
+            let (copies, bytes) = t.reloads.entry(l.hash).or_default();
+            *copies += 1;
+            *bytes += l.bytes;
+        }
+        if host.room.is_some() {
+            t.room = host.room;
         }
     }
 
@@ -2425,9 +2615,12 @@ impl Profiler {
                 let unit0 = units.first().map(Vec::as_slice).unwrap_or(&[]);
                 if t.segmented {
                     let (mut ops, mut spans) = (0u32, 0u64);
+                    // The ops this replay timed on unit 0, from `first` on.
+                    let mut timed = 0usize;
                     for (k, time) in attribute_replay(unit0, lo, detail).into_iter().enumerate() {
                         if let Some(s) = t.samples.get_mut(first + k) {
                             ops += 1;
+                            timed = k + 1;
                             spans += time.span;
                             s.push(time);
                         }
@@ -2469,7 +2662,7 @@ impl Profiler {
                     if detail == Detail::Pipeline {
                         t.pipelines(units, lo, hi);
                     }
-                    // This replay's units by op, for its releases.
+                    // This replay's units by op, for what its barriers cost with nobody late.
                     let mut replay: BTreeMap<usize, Vec<UnitTime>> = BTreeMap::new();
                     for (u, events) in units.iter().enumerate() {
                         let Some(seq) = t.unit_barriers.get(u).filter(|s| !s.is_empty()) else {
@@ -2480,9 +2673,7 @@ impl Profiler {
                                 for (k, time) in times {
                                     if let Some(s) = t.units.get_mut(k) {
                                         s.push(time);
-                                        if detail == Detail::Release {
-                                            replay.entry(k).or_default().push(time);
-                                        }
+                                        replay.entry(k).or_default().push(time);
                                     }
                                 }
                             }
@@ -2491,7 +2682,15 @@ impl Profiler {
                     }
                     for (k, times) in replay {
                         if times.len() < t.ops.get(k).map_or(0, |o| o.units) {
-                            t.release_incomplete += 1;
+                            t.release_incomplete += u32::from(detail == Detail::Release);
+                            continue;
+                        }
+                        if (first..first + timed).contains(&k) {
+                            if let Some(s) = t.samples[k].last_mut() {
+                                s.release = times.iter().map(|u| u.wait).min();
+                            }
+                        }
+                        if detail != Detail::Release {
                             continue;
                         }
                         if let (Some(r), Some(s)) =
@@ -2634,6 +2833,8 @@ impl TraceSamples {
                         poke: m(|t| t.poke),
                         launch: m(|t| t.launch),
                         cb: m(|t| t.cb),
+                        slot: m(|t| t.slot),
+                        land: m(|t| t.land),
                         pair_start: m(|t| t.pair_start),
                         patch: m(|t| t.patch),
                         read_ahead: m(|t| t.read_ahead),
@@ -2642,7 +2843,13 @@ impl TraceSamples {
                         writer: m(|t| t.writer),
                         prefetch: m(|t| t.prefetch),
                         data: m(|t| t.data),
+                        issue: m(|t| t.issue),
+                        release: {
+                            let v: Vec<u64> = s.iter().filter_map(|t| t.release).collect();
+                            (!v.is_empty()).then(|| median(v))
+                        },
                         other: m(|t| t.other),
+                        full: s[0].full,
                         push: m(|t| t.push),
                         drain: m(|t| t.drain),
                         words: m(|t| t.words),
@@ -2712,47 +2919,13 @@ impl TraceSamples {
     }
 }
 
-/// Times summed under one label.
-#[derive(Clone, Copy, Debug, Default)]
-struct Total {
-    count: u64,
-    time: OpTime,
-}
-
-impl Total {
-    fn add(&mut self, t: &OpTime) {
-        self.count += 1;
-        self.time.span += t.span;
-        self.time.barrier += t.barrier;
-        self.time.kernels += t.kernels;
-        self.time.control += t.control;
-        self.time.poke += t.poke;
-        self.time.launch += t.launch;
-        self.time.cb += t.cb;
-        self.time.pair_start += t.pair_start;
-        self.time.patch += t.patch;
-        self.time.read_ahead += t.read_ahead;
-        self.time.credit += t.credit;
-        self.time.fetch += t.fetch;
-        self.time.writer += t.writer;
-        self.time.prefetch += t.prefetch;
-        self.time.data += t.data;
-        self.time.other += t.other;
-        self.time.push += t.push;
-        self.time.drain += t.drain;
-        self.time.unmatched += t.unmatched;
-        self.time.words += t.words;
+/// A label as a table shows it.
+fn named(label: &str) -> &str {
+    if label.is_empty() {
+        "(unlabelled)"
+    } else {
+        label
     }
-}
-
-fn by_label<'a>(items: impl Iterator<Item = (&'a str, &'a OpTime)>) -> Vec<(&'a str, Total)> {
-    let mut m: BTreeMap<&str, Total> = BTreeMap::new();
-    for (label, t) in items {
-        m.entry(label).or_default().add(t);
-    }
-    let mut v: Vec<_> = m.into_iter().collect();
-    v.sort_by_key(|(_, t)| std::cmp::Reverse(t.time.span));
-    v
 }
 
 impl ProfileReport {
@@ -2761,36 +2934,6 @@ impl ProfileReport {
             cycles as f64 / self.ticks_per_us
         } else {
             0.0
-        }
-    }
-
-    fn label_table(&self, out: &mut String, rows: &[(&str, Total)], count: &str) {
-        let total: u64 = rows.iter().map(|(_, t)| t.time.span).sum();
-        let _ = writeln!(
-            out,
-            "| label | {count} | us | % | us each | barrier | kernels | control | fetch | writer | prefetch | data | other |"
-        );
-        let _ = writeln!(out, "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
-        for (label, t) in rows {
-            let pct = |c: u64| 100.0 * c as f64 / t.time.span.max(1) as f64;
-            let _ =
-                writeln!(
-                out,
-                "| {} | {} | {:.1} | {:.1} | {:.2} | {:.0}% | {:.0}% | {:.0}% | {:.0}% | {:.0}% | {:.0}% | {:.0}% | {:.0}% |",
-                if label.is_empty() { "(unlabelled)" } else { label },
-                t.count,
-                self.us(t.time.span),
-                100.0 * t.time.span as f64 / total.max(1) as f64,
-                self.us(t.time.span) / t.count.max(1) as f64,
-                pct(t.time.barrier),
-                pct(t.time.kernels),
-                pct(t.time.control),
-                pct(t.time.fetch),
-                pct(t.time.writer),
-                pct(t.time.prefetch),
-                pct(t.time.data),
-                pct(t.time.other),
-            );
         }
     }
 
@@ -3457,7 +3600,7 @@ impl ProfileReport {
             ("prefetch wait", |m| m.prefetch),
             ("kernels' wait", |m| m.kernels),
             ("barrier", |m| m.barrier),
-            ("data", |m| m.data),
+            ("not stamped (a remainder; `full`: data)", |m| m.data),
             ("other", |m| m.other),
             ("span", |m| m.span),
         ];
@@ -4266,15 +4409,19 @@ impl ProfileReport {
     /// programs put back before it, and the host's time around it (microseconds).
     pub fn replays_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\treplay\tlo\thi\testimated\toverflowed\twall_us\twall_max_us\twall_max_unit\tlead_us\tops\tspans_us\trestore_mover_bytes\trestore_host_bytes\thost_us\tdrain_us\n",
+            "source\treplay\tlo\thi\testimated\toverflowed\twall_us\twall_max_us\twall_max_unit\tlead_us\tops\tspans_us\trestore_mover_bytes\trestore_host_bytes\thost_us\tdrain_us\treloads\treload_units",
         );
+        for p in replays::Phase::ALL {
+            let _ = write!(out, "\thost_{}_us", p.name());
+        }
+        out.push('\n');
         let opt = |c: Option<u64>| c.map_or(String::new(), |c| format!("{:.3}", self.us(c)));
         for (&id, t) in &self.traces {
             let source = name(id);
             for (n, r) in t.replay_records.iter().enumerate() {
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{source}\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.1}",
+                    "{source}\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}",
                     r.lo,
                     r.hi,
                     r.estimated,
@@ -4293,7 +4440,13 @@ impl ProfileReport {
                     r.restore_host_bytes,
                     r.host_us,
                     r.drain_us,
+                    r.reloads,
+                    r.reload_units,
                 );
+                for us in r.phases {
+                    let _ = write!(out, "\t{us:.1}");
+                }
+                out.push('\n');
             }
         }
         out
@@ -4346,7 +4499,6 @@ impl ProfileReport {
             self.ticks_per_us
         );
         if !self.eager.is_empty() {
-            let rows = by_label(self.eager.iter().map(|s| (s.label, &s.time)));
             let total: u64 = self.eager.iter().map(|s| s.time.span).sum();
             let _ = writeln!(
                 out,
@@ -4354,7 +4506,12 @@ impl ProfileReport {
                 self.eager.len(),
                 self.us(total) / 1e3
             );
-            self.label_table(&mut out, &rows, "ops");
+            self.breakdown_table(
+                &mut out,
+                self.eager
+                    .iter()
+                    .map(|s| (s.label, breakdown::Breakdown::of(&s.time), 1)),
+            );
             out.push('\n');
         }
         if !self.eager_overflowed.is_empty() {
@@ -4398,13 +4555,21 @@ impl ProfileReport {
                 let _ = writeln!(out, "**Warning: {thin}**\n");
             }
             self.wall_lines(&mut out, t, sum);
-            let rows = by_label(
+            let parts = t.breakdowns();
+            self.breakdown_table(
+                &mut out,
                 t.ops
                     .iter()
-                    .zip(&medians)
-                    .filter_map(|(o, m)| m.as_ref().map(|m| (o.label, m))),
+                    .zip(&parts)
+                    .zip(&t.samples)
+                    .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
             );
-            self.label_table(&mut out, &rows, "ops");
+            self.reloads_table(&mut out, t, name);
+            self.phases_table(&mut out, t);
+            self.entries_table(&mut out, t);
+            self.limits_table(&mut out, t);
+            self.rereads_table(&mut out, t);
+            self.sizes_table(&mut out, t);
             let spans: Vec<Option<u64>> =
                 medians.iter().map(|m| m.as_ref().map(|m| m.span)).collect();
             section_tables(&mut out, &t.ops, &spans, |c| self.us(c));
@@ -4424,7 +4589,7 @@ impl ProfileReport {
             top.sort_by_key(|(_, m)| std::cmp::Reverse(m.span));
             let _ = writeln!(
                 out,
-                "\nCostliest ops:\n\n| op | label | what | units | us | barrier | kernels | control | fetch | writer | prefetch | data |\n|--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+                "\nCostliest ops:\n\n| op | label | what | units | us | barrier | kernels | control | fetch | writer | prefetch | not stamped |\n|--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
             );
             for (i, m) in top.into_iter().take(25) {
                 let o = &t.ops[i];
@@ -4456,28 +4621,52 @@ impl ProfileReport {
     /// (medians over their samples). Microseconds.
     pub fn tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\tindex\tlabel\twhat\tunits\tsamples\tspan_us\tbarrier_us\tkernels_us\tcontrol_us\tdata_us\tother_us\tread_bytes\twrite_bytes\treads\twrites\ta_bytes\tb_bytes\tgbps\tfetch_us\twriter_us\tahead_bytes\tprefetch_us\tpush_us\tdrain_us\tpush_words\tcard_read_bytes\tcard_read_gbps\tpoke_us\tlaunch_us\tcb_us\tpair_start_us\tpatch_us\tread_ahead_us\tcredit_us\n",
+            "source\tindex\tlabel\twhat\tunits\tsamples\tspan_us\tbarrier_us\tkernels_us\tcontrol_us\tdata_us\tother_us\tread_bytes\twrite_bytes\treads\twrites\ta_bytes\tb_bytes\tgbps\tfetch_us\twriter_us\tahead_bytes\tprefetch_us\tpush_us\tdrain_us\tpush_words\tcard_read_bytes\tcard_read_gbps\tpoke_us\tlaunch_us\tcb_us\tpair_start_us\tpatch_us\tread_ahead_us\tcredit_us",
         );
-        let none = OpBytes::default();
+        for p in breakdown::Part::ALL {
+            let _ = write!(out, "\tpart_{}_us", p.name());
+        }
+        out.push_str("\tflops\tflop_phases");
+        for l in limits::Limit::ALL {
+            let _ = write!(out, "\tlimit_{}_us", l.name());
+        }
+        out.push_str("\tbest_us\tbest_limit\tdistinct_read_bytes\tdistinct_write_bytes");
+        for s in READ_SIZES {
+            let _ = write!(out, "\treads_to_{s}");
+        }
+        out.push_str("\tl1_reads\tpeer_reads\tpeer_bytes\tprogram_reads\tprogram_bytes");
+        out.push_str("\tentries\tentries_busiest\tentries_median\tentries_mean");
+        for c in entries::Core::ALL {
+            let c = c.name();
+            let _ = write!(
+                out,
+                "\t{c}_entries_busiest\t{c}_entries_mean\t{c}_run_busiest\t{c}_run_mean"
+            );
+            for k in entries::Kind::ALL {
+                let _ = write!(out, "\t{c}_{}_busiest", k.name());
+            }
+        }
+        out.push('\n');
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
         let mut row = |source: &str,
                        i: usize,
-                       o: (&str, &str, usize, &OpBytes),
+                       o: &OpInfo,
+                       parts: &breakdown::Breakdown,
                        n: usize,
                        t: &OpTime,
                        (push, drain, words): (u64, u64, u64),
                        issued: Option<u64>| {
-            let b = o.3;
+            let b = &o.bytes;
             let (issued, issued_gbps) = match issued {
                 Some(i) => (i.to_string(), format!("{:.1}", gbps(i, self.us(t.span)))),
                 None => (String::new(), String::new()),
             };
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "{source}\t{i}\t{}\t{}\t{}\t{n}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{issued}\t{issued_gbps}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
-                o.0,
-                o.1,
-                o.2,
+                o.label,
+                o.what,
+                o.units,
                 self.us(t.span),
                 self.us(t.barrier),
                 self.us(t.kernels),
@@ -4506,13 +4695,64 @@ impl ProfileReport {
                 self.us(t.read_ahead),
                 self.us(t.credit),
             );
+            for p in parts.parts {
+                let _ = write!(out, "\t{:.3}", self.us(p));
+            }
+            let _ = write!(out, "\t{}\t{}", o.flops, o.flop_phases);
+            let l = limits::Limits::of(o, self.ticks_per_us);
+            for us in l.us {
+                let _ = write!(out, "\t{us:.3}");
+            }
+            let (limit, best) = l.best().map_or(("", 0.0), |(l, us)| (l.name(), us));
+            let _ = write!(
+                out,
+                "\t{best:.3}\t{limit}\t{}\t{}",
+                o.distinct_read, o.distinct_write
+            );
+            for n in b.sizes {
+                let _ = write!(out, "\t{n}");
+            }
+            let _ = write!(
+                out,
+                "\t{}\t{}\t{}\t{}\t{}",
+                b.l1_reads, b.peer_reads, b.peer_bytes, b.program_reads, b.program_bytes
+            );
+            let e = &o.load;
+            let _ = write!(
+                out,
+                "\t{}\t{}\t{}\t{:.1}",
+                e.all.total,
+                e.all.max,
+                e.all.median,
+                e.mean(&e.all)
+            );
+            for c in entries::Core::ALL {
+                let (held, run) = (&e.core[c as usize], &e.steps[c as usize]);
+                let _ = write!(
+                    out,
+                    "\t{}\t{:.1}\t{}\t{:.1}",
+                    held.max,
+                    e.mean(held),
+                    run.max,
+                    e.mean(run)
+                );
+                for n in e.kinds_busiest[c as usize] {
+                    let _ = write!(out, "\t{n}");
+                }
+            }
+            out.push('\n');
         };
         for (i, s) in self.eager.iter().enumerate() {
             let totals = (s.time.push, s.time.drain, s.time.words);
             row(
                 "eager",
                 i,
-                (s.label, s.what, 0, &none),
+                &OpInfo {
+                    label: s.label,
+                    what: s.what,
+                    ..OpInfo::default()
+                },
+                &breakdown::Breakdown::of(&s.time),
                 1,
                 &s.time,
                 totals,
@@ -4523,8 +4763,9 @@ impl ProfileReport {
             let source = name(id);
             let units = t.unit_medians();
             let reads = t.read_medians();
+            let parts = t.breakdowns();
             for (i, (o, m)) in t.ops.iter().zip(t.medians()).enumerate() {
-                if let Some(m) = m {
+                if let (Some(m), Some(parts)) = (m, &parts[i]) {
                     let totals = units[i]
                         .iter()
                         .max_by_key(|u| (u.work, u.unit))
@@ -4532,7 +4773,8 @@ impl ProfileReport {
                     row(
                         &source,
                         i,
-                        (o.label, o.what, o.units, &o.bytes),
+                        o,
+                        parts,
                         t.samples[i].len(),
                         &m,
                         totals,
@@ -4774,14 +5016,14 @@ mod tests {
         assert_eq!(op.span_endpoint(), [[0; PORTS]; CHANNELS]);
     }
 
-    fn e(event: u32, detail: u32, cycles: u64) -> TraceEvent {
+    pub(super) fn e(event: u32, detail: u32, cycles: u64) -> TraceEvent {
         TraceEvent {
             token: ev::token_with(ev::MOVER, event, detail),
             cycles,
         }
     }
 
-    fn entry(op: u32, t0: u64, t1: u64) -> [TraceEvent; 2] {
+    pub(super) fn entry(op: u32, t0: u64, t1: u64) -> [TraceEvent; 2] {
         [e(ev::ENTRY_BEGIN, op, t0), e(ev::ENTRY_END, op, t1)]
     }
 
@@ -5833,6 +6075,7 @@ mod tests {
             },
             unit_bytes: Vec::new(),
             writes_unread: Vec::new(),
+            ..OpInfo::default()
         };
         let ops = [
             op("attn.qkv", "float_matmul", 10, 0),
@@ -5901,6 +6144,7 @@ mod tests {
                         bytes: OpBytes::default(),
                         unit_bytes: Vec::new(),
                         writes_unread: Vec::new(),
+                        ..OpInfo::default()
                     })
                     .collect(),
                 vec![9; n],
@@ -5950,6 +6194,7 @@ mod tests {
             bytes: OpBytes::default(),
             unit_bytes: Vec::new(),
             writes_unread: unread,
+            ..OpInfo::default()
         };
         let unit = |unit, wait, writer| UnitTime {
             unit,
@@ -6030,6 +6275,7 @@ mod tests {
             bytes: bytes(b, b, ahead),
             unit_bytes: per_unit,
             writes_unread: Vec::new(),
+            ..OpInfo::default()
         };
         let unit = |unit, work, push| UnitTime {
             unit,
@@ -6074,6 +6320,7 @@ mod tests {
                     bytes: bytes(0, 0, 0),
                     unit_bytes: Vec::new(),
                     writes_unread: Vec::new(),
+                    ..OpInfo::default()
                 },
                 // No `B`: not a product.
                 OpInfo {
@@ -6086,6 +6333,7 @@ mod tests {
                     bytes: bytes(4096, 0, 0),
                     unit_bytes: Vec::new(),
                     writes_unread: Vec::new(),
+                    ..OpInfo::default()
                 },
             ],
             units: vec![
@@ -6172,6 +6420,7 @@ mod tests {
                         bytes: OpBytes::default(),
                         unit_bytes: Vec::new(),
                         writes_unread: Vec::new(),
+                        ..OpInfo::default()
                     })
                     .collect(),
                 vec![9; 3],
@@ -6204,12 +6453,12 @@ mod tests {
         let mut p = three_ops();
         assert_eq!(p.next_window(7), 3 << 16, "one window holds the trace");
         p.drained(&[replay(), longer(30)]);
-        p.note_replay_host(
-            std::time::Duration::from_micros(500),
-            std::time::Duration::from_micros(200),
-            64,
-            0,
-        );
+        p.note_replay_host(replays::ReplayHost {
+            host: std::time::Duration::from_micros(500),
+            drain: std::time::Duration::from_micros(200),
+            mover_bytes: 64,
+            ..Default::default()
+        });
         let t = &p.traces[&7];
         assert_eq!(t.covered(), 3);
         let r = &t.replay_records[0];

@@ -491,6 +491,9 @@ fn summary(plan: &Json) -> String {
             notes.join(", ")
         );
     }
+    for t in plan.get("traces").arr() {
+        s += &entry_path(t);
+    }
     let q = plan.get("unanswered_questions").arr().len();
     s += &format!(
         "\nblock choices: {}; unanswered block questions: {q}\n",
@@ -508,6 +511,51 @@ fn summary(plan: &Json) -> String {
             ),
         }
     );
+    s
+}
+
+/// A trace's path through its movers' entries, as Markdown; empty for a plan without it.
+fn entry_path(t: &Json) -> String {
+    let path = t.get("entry_path");
+    let of = |k: &str| {
+        let v = path.get(k).arr();
+        (
+            v.first().map_or(0.0, Json::num),
+            v.get(1).map_or(0.0, Json::num),
+        )
+    };
+    let (busiest, mean) = of("all");
+    if busiest == 0.0 {
+        return String::new();
+    }
+    let mut s = format!(
+        "\n{}: every op waits for its slowest unit, so its entries' path is each op's busiest unit \
+         summed, {busiest:.0}; dealt evenly it would be {mean:.0}, so {:.1}% of it is uneven work.\n\n\
+         | entries | path | even | uneven |\n|---|--:|--:|--:|\n",
+        t.get("trace").str(),
+        100.0 * (busiest - mean) / busiest,
+    );
+    for (k, name) in [
+        ("b", "core B holds"),
+        ("nc", "core NC holds"),
+        ("b_run", "core B runs, records expanded"),
+        ("nc_run", "core NC runs, records expanded"),
+    ] {
+        let (b, m) = of(k);
+        s += &format!("| {name} | {b:.0} | {m:.0} | {:.0} |\n", b - m);
+    }
+    s += "\n| most uneven ops | kernels | ops | busiest, summed | mean, summed | uneven |\n\
+          |---|---|--:|--:|--:|--:|\n";
+    for o in path.get("uneven").arr().iter().take(10) {
+        let (b, m) = (o.get("busiest").num(), o.get("mean").num());
+        s += &format!(
+            "| {} | {} | {} | {b:.0} | {m:.0} | {:.0} |\n",
+            o.get("label").str(),
+            o.get("what").str(),
+            o.get("ops").num(),
+            b - m
+        );
+    }
     s
 }
 

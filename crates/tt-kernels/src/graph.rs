@@ -779,6 +779,8 @@ mod tests {
             shape: 0,
             allocs: 0,
             writes_unread: Vec::new(),
+            programs: Vec::new(),
+            distinct: [0; 2],
             desc: Arc::new(desc),
             cost: Default::default(),
         }

@@ -400,6 +400,18 @@ pub struct OpRow {
     /// What it moves through GDDR on all its units, L1 to L1, and on its busiest unit.
     pub gddr_read: u64,
     pub gddr_write: u64,
+    /// Of `gddr_read` and `gddr_write`, each byte once: over these they say how many times the op
+    /// reads or writes the same bytes ([`burn_tt::OpRecord`]'s `distinct`).
+    pub gddr_read_distinct: u64,
+    pub gddr_write_distinct: u64,
+    /// Its GDDR reads, and those of at most 64 bytes.
+    pub reads: u64,
+    pub reads_64: u64,
+    /// Of `reads` and `gddr_read`, programs copied back into the cache in the middle of a replay.
+    pub program_reads: u64,
+    pub program_read_bytes: u64,
+    /// Its movers' entries over the trace's units, by core and by kind.
+    pub load: tt_kernels::profile_mode::entries::Entries,
     pub l1_bytes: u64,
     pub unit_bytes_busiest: u64,
     /// What it moves L1 to L1 on its busiest unit by that measure (a repack's rows).
@@ -417,6 +429,8 @@ pub struct OpRow {
     pub copies: u64,
     pub copies_busiest: u64,
     pub flops: u64,
+    /// `flops` times each product's fidelity phases ([`tt_kernels::trace::OpCost::flop_phases`]).
+    pub flop_phases: u64,
     /// The profile mode's stamps it could make at `Detail::Ops` on its busiest unit: what a
     /// profiled span pays that a plan's entries do not show.
     pub stamps: u32,
@@ -454,6 +468,13 @@ impl OpRow {
             barrier: op.barrier,
             gddr_read: op.bytes.read,
             gddr_write: op.bytes.write,
+            gddr_read_distinct: op.distinct[0],
+            gddr_write_distinct: op.distinct[1],
+            reads: op.bytes.reads,
+            reads_64: op.bytes.sizes[0],
+            program_reads: op.bytes.program_reads,
+            program_read_bytes: op.bytes.program_bytes,
+            load: tt_kernels::profile_mode::entries::Entries::of(&op.unit_bytes, op.entries.len()),
             l1_bytes: op.bytes.l1,
             unit_bytes_busiest: busiest,
             l1_bytes_busiest: l1_busiest,
@@ -464,6 +485,7 @@ impl OpRow {
             copies: op.unit_bytes.iter().map(|(_, b)| b.copies).sum(),
             copies_busiest: busiest_of(|b| b.copies),
             flops: op.cost.flops,
+            flop_phases: op.cost.flop_phases,
             stamps: op.stamps[0],
             est_us: 0.0,
         };
@@ -486,6 +508,13 @@ impl OpRow {
             "barrier": self.barrier,
             "gddr_read": self.gddr_read,
             "gddr_write": self.gddr_write,
+            "gddr_read_distinct": self.gddr_read_distinct,
+            "gddr_write_distinct": self.gddr_write_distinct,
+            "reads": self.reads,
+            "reads_64": self.reads_64,
+            "program_reads": self.program_reads,
+            "program_read_bytes": self.program_read_bytes,
+            "load": load_json(&self.load),
             "l1_bytes": self.l1_bytes,
             "unit_bytes_busiest": self.unit_bytes_busiest,
             "l1_bytes_busiest": self.l1_bytes_busiest,
@@ -496,6 +525,7 @@ impl OpRow {
             "copies": self.copies,
             "copies_busiest": self.copies_busiest,
             "flops": self.flops,
+            "flop_phases": self.flop_phases,
             "stamps": self.stamps,
             "est_us": (self.est_us * 1e3).round() / 1e3,
         });
@@ -505,6 +535,70 @@ impl OpRow {
         }
         v
     }
+}
+
+/// Entry slots by core and kind, those there are.
+fn kinds_json(kinds: &tt_kernels::profile_mode::entries::Kinds) -> serde_json::Value {
+    use tt_kernels::profile_mode::entries::{Core, Kind};
+    let mut v = serde_json::json!({});
+    for (c, slots) in Core::ALL.into_iter().zip(kinds) {
+        for (k, &n) in Kind::ALL.into_iter().zip(slots).filter(|(_, &n)| n > 0) {
+            v[c.name()][k.name()] = n.into();
+        }
+    }
+    v
+}
+
+/// An op's [`tt_kernels::profile_mode::entries::Entries`]: entry slots of both cores and of each,
+/// and what each core runs with its records expanded, as `[total, busiest unit, median unit]` over
+/// `units` (a mean is the total over those); and the slots by kind, in all and on the busiest unit.
+fn load_json(e: &tt_kernels::profile_mode::entries::Entries) -> serde_json::Value {
+    let share = |s: &tt_kernels::profile_mode::entries::Share| {
+        serde_json::json!([s.total, s.max, s.median])
+    };
+    serde_json::json!({
+        "units": e.units,
+        "used": e.used,
+        "all": share(&e.all),
+        "b": share(&e.core[0]),
+        "nc": share(&e.core[1]),
+        "b_run": share(&e.steps[0]),
+        "nc_run": share(&e.steps[1]),
+        "kinds": kinds_json(&e.kinds),
+        "kinds_busiest": kinds_json(&e.kinds_busiest),
+    })
+}
+
+/// A trace's path through its entries ([`tt_kernels::profile_mode::entries::Path`]), `[busiest,
+/// mean]` of each count, and the op labels whose uneven shares add the most to it.
+fn path_json(rows: &[OpRow]) -> serde_json::Value {
+    use tt_kernels::profile_mode::entries::Path;
+    let all = || rows.iter().map(|r| &r.load);
+    let pair = |p: Path| serde_json::json!([p.busiest, p.mean.round()]);
+    let mut by: std::collections::BTreeMap<(&str, &str), (usize, Path)> = Default::default();
+    for r in rows {
+        let (n, p) = by.entry((r.label.as_str(), r.what.as_str())).or_default();
+        let one = Path::of([&r.load].into_iter(), |e| e.all);
+        *n += 1;
+        p.busiest += one.busiest;
+        p.mean += one.mean;
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by(|a, b| b.1 .1.uneven().total_cmp(&a.1 .1.uneven()));
+    serde_json::json!({
+        "all": pair(Path::of(all(), |e| e.all)),
+        "b": pair(Path::of(all(), |e| e.core[0])),
+        "nc": pair(Path::of(all(), |e| e.core[1])),
+        "b_run": pair(Path::of(all(), |e| e.steps[0])),
+        "nc_run": pair(Path::of(all(), |e| e.steps[1])),
+        "uneven": by.iter().take(20).map(|((label, what), (n, p))| serde_json::json!({
+            "label": label,
+            "what": what,
+            "ops": n,
+            "busiest": p.busiest,
+            "mean": p.mean.round(),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// One trace of a plan, as a model's generator names it.
@@ -615,6 +709,15 @@ pub fn write_plan(
                 })
             })
             .collect();
+        // Each unit's slots by core and kind, summed over the ops: what its `entries` hold less the
+        // padding.
+        let mut kinds =
+            vec![tt_kernels::profile_mode::entries::Kinds::default(); t.footprint.len()];
+        for (u, b) in t.ops.iter().flat_map(|op| &op.unit_bytes) {
+            if let Some(k) = kinds.get_mut(usize::from(*u)) {
+                tt_kernels::profile_mode::entries::add(k, b);
+            }
+        }
         let units: Vec<serde_json::Value> = t
             .footprint
             .iter()
@@ -625,6 +728,7 @@ pub fn write_plan(
                     "unit": u,
                     "entries": f.stream.entries,
                     "padding": f.stream.padding,
+                    "kinds": kinds_json(&kinds[u]),
                     "top_level_entries": f.top_level_entries,
                     "gddr_bytes": f.gddr_bytes,
                     "program_store_bytes": f.program_store_bytes,
@@ -671,7 +775,10 @@ pub fn write_plan(
             // (`Session::set_program_segments`): summed over units.
             "stream_restores": t.footprint.iter().flatten().map(|f| u64::from(f.stream_restores)).sum::<u64>(),
             "stream_restore_bytes": t.footprint.iter().flatten().map(|f| f.stream_restore_bytes).sum::<u64>(),
+            "entry_path": path_json(&rows),
             "gddr_read": sum(|r| r.gddr_read),
+            "gddr_read_distinct": sum(|r| r.gddr_read_distinct),
+            "gddr_write_distinct": sum(|r| r.gddr_write_distinct),
             "gddr_write": sum(|r| r.gddr_write),
             "l1_bytes": sum(|r| r.l1_bytes),
             "flops": sum(|r| r.flops),

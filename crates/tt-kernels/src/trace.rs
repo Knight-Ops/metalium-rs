@@ -237,6 +237,11 @@ pub struct OpRecord {
     pub desc: std::sync::Arc<crate::graph::OpDesc>,
     /// What it adds to the trace's programs, and the arithmetic its products do ([`OpCost`]).
     pub cost: OpCost,
+    /// The programs it was the first to place on some unit, by hash, in the profile mode only.
+    pub programs: Vec<u64>,
+    /// The GDDR bytes it reads, and those it writes, each byte once however often it is moved:
+    /// `bytes` over these is how many times over it goes. Counted with `bytes`.
+    pub distinct: [u64; 2],
 }
 
 /// What one captured op adds to its trace's program caches, and the arithmetic of the products it
@@ -253,6 +258,9 @@ pub struct OpCost {
     /// to whole tiles not counted). Zero for an op that builds none, and for the product paths
     /// that do not report theirs (`Session::note_flops`).
     pub flops: u64,
+    /// `flops`, each product's times the fidelity phases it runs: what the matrix unit's time is
+    /// held against (a phase is one pass over the same operands). An SFPU op's are not in it.
+    pub flop_phases: u64,
 }
 
 impl OpCost {
@@ -263,6 +271,7 @@ impl OpCost {
         self.program_bytes += o.program_bytes;
         self.program_bytes_busiest = self.program_bytes_busiest.max(o.program_bytes_busiest);
         self.flops += o.flops;
+        self.flop_phases += o.flop_phases;
     }
 }
 
@@ -923,6 +932,8 @@ mod tests {
                     shape: 0,
                     allocs: 0,
                     writes_unread: Vec::new(),
+                    programs: Vec::new(),
+                    distinct: [0; 2],
                     desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                     cost: Default::default(),
                 })

@@ -241,25 +241,50 @@ impl Profile {
     }
 }
 
+/// Every host stage after the one it is part of, with how deep it lies.
+fn stage_tree() -> Vec<(tt_kernels::session::HostStage, usize)> {
+    use tt_kernels::session::HostStage;
+    fn below(of: Option<HostStage>, depth: usize, out: &mut Vec<(HostStage, usize)>) {
+        for stage in HostStage::ALL.into_iter().filter(|s| s.parent() == of) {
+            out.push((stage, depth));
+            below(Some(stage), depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    below(None, 0, &mut out);
+    out
+}
+
 /// The session's counters as text: where the server thread's time went queueing ops, the
 /// dataflow counts, and how many lists each tile took.
 pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Session<T>) -> String {
     let mut out = String::new();
     let h = s.host_times();
-    let total: Duration = h.stages.iter().map(|(_, t)| t.time).sum();
+    // A stage's parts are in its own time: only the stages that are part of no other add up.
+    let total: Duration = h
+        .stages
+        .iter()
+        .filter(|(s, _)| s.parent().is_none())
+        .map(|(_, t)| t.time)
+        .sum();
     let _ = writeln!(
         out,
-        "host stages: {} ops queued in {:.1} ms",
-        h.ops,
-        total.as_secs_f64() * 1e3
+        "host stages: {:.1} ms, {} ops queued (an indented stage is part of the one above it)",
+        total.as_secs_f64() * 1e3,
+        h.ops
     );
-    for (stage, t) in h.stages.iter().filter(|(_, t)| t.count > 0) {
+    for (stage, depth) in stage_tree() {
+        let t = h.of(stage);
+        if t.count == 0 {
+            continue;
+        }
         let _ = writeln!(
             out,
-            "  {:<10} {:>9.1} ms  x{:<8} reads {:<8} writes {}",
-            format!("{stage:?}"),
+            "  {:<20} {:>9.1} ms  x{:<8} {:>9.1} us each  reads {:<8} writes {}",
+            format!("{}{stage:?}", "  ".repeat(depth)),
             t.time.as_secs_f64() * 1e3,
             t.count,
+            t.time.as_secs_f64() * 1e6 / t.count as f64,
             t.traffic.read_calls,
             t.traffic.write_calls
         );
