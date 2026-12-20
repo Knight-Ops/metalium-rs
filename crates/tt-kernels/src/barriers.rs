@@ -243,10 +243,7 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 out.push(Access::Unknown);
                 return;
             };
-            if matches!(
-                head[0],
-                record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
-            ) {
+            if crate::trace::placed_by_index(head[0]) {
                 indexed(rec, out);
             } else if head[0] != record::POKE_RUN
                 && record::expand(rec, |w| {
@@ -1758,6 +1755,8 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
             m.l1_need = m.l1_need.max(o.l1_need);
             m.allocs = m.allocs.max(o.allocs);
             m.cost.add(&o.cost);
+            m.programs.extend(o.programs);
+            m.products.extend(o.products);
             for (u, [free, of]) in o.writes_unread {
                 match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
                     Some((_, c)) => {
@@ -2212,6 +2211,11 @@ mod tests {
                 writes_unread: Vec::new(),
                 desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                 cost: Default::default(),
+                programs: Vec::new(),
+                distinct: [0; 2],
+                reuse: Default::default(),
+                traffic: Default::default(),
+                products: Vec::new(),
             });
         }
         let total = ops.len() as u32;

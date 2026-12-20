@@ -1065,6 +1065,9 @@ impl<B: Backend> Qwen4<B> {
                 let rows = rows.clone().expect("the host's n-gram rows");
                 x = x.clone() + ple.forward(x, rows, state, ending.clone());
             }
+            // After the n-gram part, which the whole model runs once, whatever its layers.
+            let (kind, here, of) = m.layer_kind(self.span.start + i, self.span());
+            let _layer = burn_tt::profile::layer::<B>(&dev, kind, here, of);
             let attn_in = section::<B>(&dev, "attn.in");
             let (h, w) = layer.attn_hyper_connection.read(x.clone());
             drop(attn_in);
