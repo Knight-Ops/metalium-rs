@@ -117,6 +117,8 @@ prefill.
   fit a unit's L1, so the bisection runs inside one kernel. That is ~0.05–0.1 ms a visit, saving ~1.3 ms, ~0.85 s at
   8k.
 - No new op is needed for the threshold form. The single op is a new op with its gate.
+- **Built (2026-12-20): the single op** (`burn_tt::leave_out`), which also cuts the ties: decode -17.1% and 8k prefill
+  -4.2% on four layers ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0)).
 
 **(b) Keys past the current position.**
 - **Today:** one trace, `Chunk{128, 8320}`, attends to all 8,320 positions on every chunk. On average about half are

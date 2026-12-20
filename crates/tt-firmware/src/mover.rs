@@ -514,8 +514,9 @@ fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
 fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
     ethernet_on_noc1(at)?;
-    noc::wait(TXN);
+    land();
     publish();
+    let since = since_now();
     let (niu, me) = match (IS_NC, writes().niu) {
         (true, Niu::Noc1) => (Niu::Noc1, writes().me1),
         _ => (Niu::Noc0, me),
@@ -531,6 +532,7 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
     };
     noc::issue(niu, &cmd, me, CREDIT_TXN).map_err(|_| dm::error::ALIGNMENT)?;
     noc::wait(CREDIT_TXN);
+    spent_at(dm::b_totals::What::Credits as usize, since);
     Ok(())
 }
 
@@ -1485,6 +1487,9 @@ fn settle(me: (u8, u8)) -> Result<(), u32> {
     };
     let (x, y) = p.at;
     barrier(me, p.target, x, y, p.arrive, p.release, WAIT)?;
+    if TOTALS_BUILT {
+        totals_begin();
+    }
     // SAFETY: one core, no interrupts.
     let seq = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(NC_SEQ), 0) };
     if seq != 0 {
@@ -1660,6 +1665,172 @@ fn nc_log(tag: u32) {
     }
 }
 
+/// RISCV B's sums since its last barrier (`dm::b_totals`), in a `profile` image: kept whether or not
+/// the window is open, so a row never holds another op's. In local data RAM, set by [`totals_begin`]
+/// before a row is written.
+struct Totals {
+    sums: [u32; dm::b_totals::COUNT],
+    /// `noc::room(TXN)` at the last barrier.
+    room: u32,
+    released: u32,
+}
+#[link_section = ".local"]
+static mut TOTALS: Totals = Totals {
+    sums: [0; dm::b_totals::COUNT],
+    room: 0,
+    released: 0,
+};
+
+const TOTALS_BUILT: bool = STAMPS && !IS_NC;
+
+fn totals() -> &'static mut Totals {
+    // SAFETY: one core, no interrupts; every reference is dropped before the next is made.
+    unsafe { &mut *core::ptr::addr_of_mut!(TOTALS) }
+}
+
+/// The clock a sum is taken from ([`spent`]); 0 where none is kept.
+#[inline(always)]
+fn since_now() -> u32 {
+    if TOTALS_BUILT {
+        wall_clock()
+    } else {
+        0
+    }
+}
+
+/// Add the cycles since `since` ([`since_now`]) to `what`.
+#[inline(always)]
+fn spent(what: dm::b_totals::What, since: u32) {
+    if TOTALS_BUILT {
+        let t = totals();
+        t.sums[what as usize] =
+            t.sums[what as usize].wrapping_add(wall_clock().wrapping_sub(since));
+    }
+}
+
+/// [`spent`] where a call does not matter, or the sum is chosen as the mover runs: one copy of the
+/// addition, not one a place (the image has few bytes left).
+#[inline(never)]
+fn spent_at(what: usize, since: u32) {
+    if TOTALS_BUILT {
+        let t = totals();
+        t.sums[what] = t.sums[what].wrapping_add(wall_clock().wrapping_sub(since));
+    }
+}
+
+/// Wait for this mover's moves, as `noc::wait` does, the wait counted as B's. Not for an entry the
+/// `OPS` mode stamps, whose stamps hold its wait.
+#[inline(always)]
+fn land() {
+    if TOTALS_BUILT {
+        land_counted();
+    } else {
+        noc::wait(TXN);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn land_counted() {
+    let since = wall_clock();
+    if noc::outstanding(Niu::Noc0, TXN) != 0 {
+        noc::wait(TXN);
+        spent(dm::b_totals::What::Land, since);
+    }
+}
+
+/// B's waits for room for its own reads, since `reset`.
+fn room() -> u32 {
+    #[cfg(feature = "profile")]
+    return noc::room(TXN);
+    #[cfg(not(feature = "profile"))]
+    0
+}
+
+/// B's waits for a busy command register with its own reads, since the last barrier. The few in a
+/// fetch of the trace are here and in the fetch's stamps both.
+#[inline(always)]
+fn register() -> u32 {
+    #[cfg(feature = "profile")]
+    return *noc::register(TXN);
+    #[cfg(not(feature = "profile"))]
+    0
+}
+
+/// [`run_record`], its time less what the other sums count inside it added to
+/// `dm::b_totals::What::Records`. A `POKE_RUN` is stamped, so it is in none.
+#[inline(always)]
+fn run_counted(me: (u8, u8), usable: u32, at: u64, n: usize, op: u32) -> Result<(), u32> {
+    if TOTALS_BUILT && op != record::POKE_RUN {
+        record_counted(me, usable, at, n)
+    } else {
+        run_record(me, usable, at, n)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_counted(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
+    let inside = || {
+        let sums = totals().sums;
+        sums[..dm::b_totals::CYCLES]
+            .iter()
+            .fold(room().wrapping_add(register()), |a, &b| a.wrapping_add(b))
+    };
+    let (since, before) = (wall_clock(), inside());
+    let result = run_record(me, usable, at, n);
+    let counted = inside().wrapping_sub(before);
+    spent(dm::b_totals::What::Records, since.wrapping_add(counted));
+    result
+}
+
+/// The sums start again: a replay begins, or a barrier released B.
+#[cold]
+#[inline(never)]
+fn totals_begin() {
+    *totals() = Totals {
+        sums: [0; dm::b_totals::COUNT],
+        room: room(),
+        released: wall_clock(),
+    };
+    #[cfg(feature = "profile")]
+    {
+        *noc::register(TXN) = 0;
+    }
+}
+
+/// B reached the `BARRIER` entry `head`: its row, if the host asked for rows and the barrier meets the
+/// window ([`barrier_meets_window`]).
+#[cold]
+#[inline(never)]
+fn totals_row(head: [u32; 8]) {
+    use dm::b_totals as bt;
+    if trace_word() & dm::trace_mode::TOTALS == 0 || !barrier_meets_window(head) {
+        return;
+    }
+    let arrived = wall_clock();
+    // The host zeroes the header when it reads the rows.
+    publish();
+    let used = rd(dm::BATCH_LOG);
+    if used >= bt::ROWS {
+        wr(dm::BATCH_LOG + 4, rd(dm::BATCH_LOG + 4) + 1);
+    } else {
+        let t = totals();
+        t.sums[bt::What::Room as usize] = room().wrapping_sub(t.room);
+        t.sums[bt::What::Register as usize] = register();
+        let sat_out = if head[4] == 1 { bt::SAT_OUT } else { 0 };
+        let at = bt::row(used);
+        wr(at, unsafe { TRACE_BARRIERS } | sat_out);
+        wr(at + 4, t.released);
+        wr(at + 8, arrived);
+        for (k, &v) in t.sums.iter().enumerate() {
+            wr(at + 12 + 4 * k as u64, v);
+        }
+        wr(dm::BATCH_LOG, used + 1);
+    }
+    publish();
+}
+
 /// What this image tells the host it can do ([`dm::CAPS`]).
 const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 
@@ -1676,8 +1847,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
             reader_only()?;
-            noc::wait(TXN);
+            land();
             publish();
+            let since = since_now();
             // Validate every logical index before copying any datum. Padding
             // indices are never read, and an index past the source performs no access.
             for c in 0..columns {
@@ -1710,11 +1882,13 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 }
             }
             publish();
+            spent_at(dm::b_totals::What::Loops as usize, since);
         }
         Entry::CopyWords { src, dst, count, src_stride, dst_stride, halfwords } => {
             reader_only()?;
-            noc::wait(TXN);
+            land();
             publish();
+            let since = since_now();
             for n in 0..count {
                 // SAFETY: decode checks every word lies inside the data arena.
                 unsafe {
@@ -1728,6 +1902,10 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 }
             }
             publish();
+            spent(dm::b_totals::What::Copy, since);
+            if TOTALS_BUILT {
+                totals().sums[dm::b_totals::What::Words as usize] += count;
+            }
         }
         Entry::Buffer {
             stream,
@@ -1754,7 +1932,11 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         }
         Entry::Released { target, which } => {
             reader_only()?;
+            let since = since_now();
             tt_firmware::dataflow::released(target, which)?;
+            // The slot's next user waits for the compute cores, or for NC.
+            let packed = matches!(which, tt_isa::dataflow::Release::Packed);
+            spent_at(dm::b_totals::What::Written as usize + packed as usize, since);
         }
         Entry::PairCall {
             reader,
@@ -1771,7 +1953,8 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         } => {
             reader_only()?;
             // Everything before it has landed, and the scratch is free.
-            noc::wait(TXN);
+            land();
+            let since = since_now();
             run(
                 me,
                 Descriptor {
@@ -1787,6 +1970,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             }
             // Visible in L1 before anything else reads the slot.
             publish();
+            spent_at(dm::b_totals::What::Rearrange as usize, since);
         }
         Entry::Move { descriptor, .. } => issue(me, descriptor)?,
         Entry::L1Write {
@@ -1806,6 +1990,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         Entry::Credit { x, y, addr, value } => credit(me, (x, y), addr, value)?,
         Entry::WaitCredit { addr, target } => {
             let since = nc_clock();
+            let began = since_now();
             // B issues its queued prefetch while it waits, as at a barrier (`pump` is nothing on NC).
             tt_firmware::dataflow::credit_with(
                 addr as u64,
@@ -1814,6 +1999,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 || pump(PUMP_TURN),
             )?;
             nc_waited(tt_isa::dataflow::NcWait::Credits, since);
+            spent_at(dm::b_totals::What::Credits as usize, began);
         }
         Entry::L1Read {
             x,
@@ -1856,7 +2042,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             kernel(generation, programs)?;
         }
         Entry::Wait { prefetch } => {
-            noc::wait(TXN);
+            land();
             if prefetch {
                 use tt_isa::mailbox::trace as ev;
                 let stamped = stamps_waits();
@@ -1882,6 +2068,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         } => {
             reader_only()?;
             barrier_mark(w);
+            if TOTALS_BUILT {
+                totals_row(w);
+            }
             // Everything this unit moved before it has landed.
             noc::wait(TXN);
             publish();
@@ -1903,6 +2092,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             };
             barrier(me, target, x, y, arrive, release, phase)?;
             barrier_mark(w);
+            if TOTALS_BUILT {
+                totals_begin();
+            }
         }
         Entry::Poke { address, value } => {
             reader_only()?;
@@ -1965,18 +2157,22 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         } => {
             reader_only()?;
             // The side it reads may still be arriving.
-            noc::wait(TXN);
+            land();
             publish();
+            let since = since_now();
             tile_layout(tilize, block as u64, stride as usize, slot as u64, valid);
             // Visible in L1 before anything else reads it.
             publish();
+            spent_at(dm::b_totals::What::Loops as usize, since);
         }
         Entry::Fill { value, param, dst, halfwords } => {
             reader_only()?;
             // The tile it fills may still be arriving.
-            noc::wait(TXN);
+            land();
             publish();
+            let since = since_now();
             fill(value, param, dst as u64, halfwords);
+            spent_at(dm::b_totals::What::Loops as usize, since);
         }
     }
     Ok(())
@@ -2175,6 +2371,9 @@ fn begin_trace_scope() {
     unsafe {
         TRACE_BARRIERS = 0;
         TRACE_WINDOW = (w & 0xFFFF, w >> 16);
+    }
+    if TOTALS_BUILT {
+        totals_begin();
     }
 }
 
@@ -2424,7 +2623,9 @@ fn run_entries_based(
                 if i + n > count as u64 {
                     return Err(dm::error::LENGTH);
                 }
-                if let Err(code) = run_record(me, usable, base + i * dm::ENTRY_BYTES, n as usize) {
+                if let Err(code) =
+                    run_counted(me, usable, base + i * dm::ENTRY_BYTES, n as usize, head[0])
+                {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
@@ -2517,7 +2718,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             // Its indices were read into L1 by entries before it: they have
             // landed, and are visible to this core, before the first is read
             // (as `INDEX_PICK`'s).
-            noc::wait(TXN);
+            land();
             publish();
         }
         if rec[0][0] == record::GATHER_INDEXED {

@@ -44,9 +44,11 @@ pub enum Unused {
     /// `E`: the card's zero block, which a halves layout keeps past its experts (two cards; a
     /// grouped product's weight then has `E + 1` blocks).
     ZeroBlock,
-    /// `E - 1`, the last expert: a valid block of a weight of exactly `E` blocks (one card). Its
-    /// rows are never read back.
-    LastExpert,
+    /// `E`, past a weight of exactly `E` blocks (one card, no zero block): a block no page may
+    /// read, so only for a grouped product that skips the pages naming it (its skip at `E`, the
+    /// weight's blocks), which reads nothing of them, the table's last page included: on one card
+    /// no pick is off the card, so nothing reads that page's rows either.
+    Skipped,
 }
 
 /// The shapes of a route table, `P` its pages.
@@ -111,7 +113,7 @@ pub struct RoutePlan {
     /// Bool `[1, w]`: the columns at or past `E`, whose slot is the sentinel.
     sentinel: DramTensor,
     /// Bool `[1, w]`: the columns whose first page does **not** end an expert an unused page
-    /// counts past (all but `1..=E`, or `1..E` for [`Unused::LastExpert`]).
+    /// counts past (all but `1..=E`).
     uncounted: DramTensor,
     /// I32 `[P, w]`: `p` in every column of row `p`.
     page_iota: DramTensor,
@@ -186,10 +188,8 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         let iota: Vec<f32> = (0..t).flat_map(|_| iota_row.iter().copied()).collect();
-        let counted = |c: usize| match shape.unused {
-            Unused::ZeroBlock => (1..=e).contains(&c),
-            Unused::LastExpert => (1..e).contains(&c),
-        };
+        // Every unused page names `E` (either `Unused`), so it counts every expert's end.
+        let counted = |c: usize| (1..=e).contains(&c);
         let sentinel: Vec<u32> = (0..w).map(|c| u32::from(c >= e)).collect();
         let uncounted: Vec<u32> = (0..w).map(|c| u32::from(!counted(c))).collect();
         let page_iota: Vec<u32> = (0..p).flat_map(|r| (0..w).map(move |_| r as u32)).collect();
