@@ -18,79 +18,44 @@
 
 use std::time::Instant;
 
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
-use tt_isa::dm::record::{self, TensorRef};
 use tt_isa::dm::{self, op};
-use tt_isa::dram::Dram;
 use tt_isa::noc::niu::DramRequest;
 use tt_isa::noc::read_loop as rl;
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_isa::tile::L1Format;
 use tt_kernels::dm::DataMover;
 use tt_tests::backend::{device_index, tensix_grid};
-use tt_tests::bench::{on_card, pattern, report, Conditions, Stats};
+use tt_tests::bench::{on_card, report, Conditions, Stats};
 use tt_tests::harness::{tensix_tile, tile, Dev};
-use tt_tests::read_loop::{collect, go, load, poisoned, request, sum, Run};
+use tt_tests::read_cost::{
+    as_a_select, holds, indexed, scattered, select, Entry, Placed, Table, Work, BFP8, FACE_ROW,
+    IDX, L1,
+};
+use tt_tests::read_loop::{finished, go, hold, load, repetitions, set_passes, sum, wait, Run};
 
-type Entry = [u32; 8];
-
-/// Where reads land: 256 KiB clear of the mover's regions, as `silicon_bench_memory`'s.
-const L1: u32 = 0x2_0000;
-/// The index words, past the widest strip below.
-const IDX: u32 = L1 + 0x3_D000;
-/// Each channel's data: its own pattern, so a read from the wrong channel is caught.
-const BASE: u64 = 64 << 20;
-const SPAN: usize = 16 << 20;
 const CAPS: [u32; 2] = [8, 32];
 const SAMPLES: usize = 5;
-const FACE_ROW: u32 = 64;
-const BFP8: u32 = 1152;
-const DATA: u32 = tt_isa::dm::TILE_DATA as u32;
-const SLOT: u32 = tt_isa::dm::TILE_SLOT as u32;
 
 struct Card {
-    w: Window,
-    dram: Dram,
+    data: Placed,
     tiles: Vec<NocCoord<Noc0>>,
-    /// By channel, in the grid's order.
-    data: Vec<Vec<u8>>,
-    channels: Vec<u8>,
     c: Conditions,
+}
+
+impl std::ops::Deref for Card {
+    type Target = Placed;
+    fn deref(&self) -> &Placed {
+        &self.data
+    }
 }
 
 impl Card {
     fn open(d: &mut Dev<'_>) -> Card {
-        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
-        let dram = d.dram_grid(&w).unwrap();
+        let data = Placed::write(d);
         let c = Conditions::measure(d, device_index(), tensix_tile());
         c.print();
         let coords: Vec<NocCoord<Noc0>> = tensix_grid(d).tiles::<Noc0>().collect();
         let tiles = coords.iter().map(|t| tile(d, t.x(), t.y())).collect();
-        let mut data = Vec::new();
-        let mut channels = Vec::new();
-        for ch in dram.channels() {
-            let bytes = pattern(SPAN, 7 + 2 * ch.index() as u32);
-            d.dram_write(&w4, ch.range(BASE, SPAN as u64).unwrap(), &bytes)
-                .unwrap();
-            data.push(bytes);
-            channels.push(ch.index());
-        }
-        assert_eq!(data.len(), 8, "the placements assume all eight channels");
-        Card {
-            w,
-            dram,
-            tiles,
-            data,
-            channels,
-            c,
-        }
-    }
-
-    /// `len` bytes at `offset` past [`BASE`] of the `c`th channel.
-    fn bytes(&self, c: usize, offset: usize, len: u32) -> &[u8] {
-        &self.data[c][offset..offset + len as usize]
+        Card { data, tiles, c }
     }
 
     /// Units counts to run: one, a channel's worth, a quarter of the card, all of it.
@@ -98,21 +63,16 @@ impl Card {
         [1, 8, 32, self.tiles.len()]
     }
 
-    /// Every channel, `ct` tiles of `slot` bytes wide (0 for FP32's), from tile `first`.
-    fn tensor(&self, slot: u32, ct: u32, first: u32) -> TensorRef {
-        let mut t = TensorRef {
-            n: 8,
-            base: [BASE as u32; 8],
-            ct,
-            first,
-            slot,
-            ..TensorRef::default()
-        };
-        t.channels.copy_from_slice(&self.channels);
-        t
+    /// What the card's GDDR can move at all, GB/s: four bytes a transfer a channel.
+    fn peak(&self) -> f64 {
+        let (mts, channels) = (self.c.gddr_mts, self.c.gddr_channels);
+        mts.unwrap() as f64 * channels.unwrap() as f64 * 4.0 / 1e3
     }
 
-    fn say(&self, what: &str, units: usize, len: u32, cap: u32, cycles: &[f64]) {
+    /// Report cycles a read a unit, timed by the host from the units' start to the last one's end,
+    /// and return the card's rate. A rate above the card's own peak ends the run: the units did
+    /// not read together, or the clock is wrong (run 1797726411 reported 2,048 GB/s so).
+    fn say(&self, what: &str, units: usize, len: u32, cap: u32, cycles: &[f64]) -> f64 {
         let s = Stats::of(cycles.iter().copied());
         let rate = units as f64 * len as f64 / s.median * self.c.counter_mhz / 1e3;
         println!(
@@ -121,129 +81,16 @@ impl Card {
         report(
             &format!("read cost: {what}, {len} B, {units} units, cap {cap}: cycles a read"),
             "cycles",
-            "device",
+            "host",
             s,
         );
+        assert!(
+            rate <= self.peak(),
+            "{what}, {len} B, {units} units: {rate:.0} GB/s is more than the card's {:.0}",
+            self.peak()
+        );
+        rate
     }
-}
-
-/// A step of a fixed sequence (`tt_tests::bench::pattern`'s), for addresses.
-fn next(s: &mut u32) -> u32 {
-    *s ^= *s << 13;
-    *s ^= *s >> 17;
-    *s ^= *s << 5;
-    *s
-}
-
-/// One unit's records, what they read, and the bytes the last one leaves in L1.
-struct Work {
-    list: Vec<Entry>,
-    reads: u32,
-    /// Index words to write first: address, value.
-    index: Vec<(u32, u32)>,
-    /// Address in L1, bytes.
-    landed: Vec<(u32, Vec<u8>)>,
-}
-
-/// A selection's shape: rows a record, tile columns, records, the table's rows and tile columns.
-const ROWS: u32 = 32;
-const COLS: u32 = 24;
-const RECORDS: u32 = 16;
-const TABLE_ROWS: u32 = 4096;
-const TABLE_CT: u32 = 96;
-const _: () = assert!(TABLE_ROWS / 32 * TABLE_CT / 8 * SLOT <= SPAN as u32);
-const _: () = assert!(L1 + COLS * SLOT <= IDX);
-
-fn select(card: &Card, unit: usize) -> Work {
-    let table = card.tensor(0, TABLE_CT, 0).encode();
-    let j0 = unit as u32 % (TABLE_CT / COLS) * COLS;
-    let mut seed = 0x5EED | (unit as u32) << 16;
-    let mut out = Work {
-        list: Vec::new(),
-        reads: RECORDS * ROWS * COLS * 2,
-        index: Vec::new(),
-        landed: Vec::new(),
-    };
-    let face_row = |r: u32, h: u32| DATA + ((r / 16 * 2 + h) * 16 + r % 16) * FACE_ROW;
-    for q in 0..RECORDS {
-        // Row `q` of one index slot.
-        let at = IDX + q * FACE_ROW;
-        out.list
-            .push([record::SELECT_ROWS, at, ROWS, TABLE_ROWS, j0, COLS, L1, 0]);
-        out.list.extend(table);
-        for r in 0..ROWS {
-            let v = next(&mut seed) % TABLE_ROWS;
-            out.index.push((at + DATA + (r / 16 * 256 + r % 16) * 4, v));
-            if q + 1 < RECORDS {
-                continue;
-            }
-            for j in 0..COLS {
-                let t = v / 32 * TABLE_CT + j0 + j;
-                for h in 0..2 {
-                    let from = t / 8 * SLOT + face_row(v % 32, h);
-                    let bytes = card.bytes(t as usize % 8, from as usize, FACE_ROW).to_vec();
-                    out.landed.push((L1 + j * SLOT + face_row(r, h), bytes));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// An indexed gather's shape: a page's `K` by columns of one expert, records, distinct row blocks.
-const KT: u32 = 36;
-const FF: u32 = 6;
-const PAGES: u32 = 80;
-const BLOCKS: u32 = 4;
-const EXPERTS: u32 = 128;
-const _: () = assert!(BLOCKS * KT * EXPERTS * FF / 8 * BFP8 <= SPAN as u32);
-const _: () = assert!(L1 + KT * FF * BFP8 <= IDX);
-
-fn indexed(card: &Card, unit: usize) -> Work {
-    let ct = EXPERTS * FF;
-    let a = card.tensor(0, KT, 0).encode();
-    let flags =
-        KT << 8 | record::GATHER_A_RESIDENT | record::gather_b_format(L1Format::Bfp8).unwrap();
-    let mut list = Vec::new();
-    for p in 0..PAGES {
-        let b = card.tensor(BFP8, ct, p % BLOCKS * KT * ct).encode();
-        list.extend([
-            [record::GATHER_INDEXED, flags, L1, L1, 0, 1, 0, FF],
-            a[0],
-            a[1],
-            b[0],
-            b[1],
-            [IDX, 0, FF, EXPERTS, record::GATHER_INDEXED_COLUMNS, 0, 0, 0],
-        ]);
-    }
-    let first = (PAGES - 1) % BLOCKS * KT * ct;
-    let landed = (0..KT * FF)
-        .map(|i| {
-            let t = first + i / FF * ct + unit as u32 * FF + i % FF;
-            let from = (t / 8 * BFP8) as usize;
-            (
-                L1 + i * BFP8,
-                card.bytes(t as usize % 8, from, BFP8).to_vec(),
-            )
-        })
-        .collect();
-    Work {
-        list,
-        reads: PAGES * KT * FF,
-        index: vec![(IDX + DATA, unit as u32)],
-        landed,
-    }
-}
-
-/// Whether `unit` holds what its last record read.
-fn holds(d: &mut Dev<'_>, card: &Card, unit: usize, work: &Work) -> bool {
-    let mut l1 = vec![0u8; (IDX - L1) as usize];
-    d.l1_read(&card.w, card.tiles[unit], L1 as u64, &mut l1)
-        .unwrap();
-    work.landed.iter().all(|(at, bytes)| {
-        let at = (at - L1) as usize;
-        l1[at..at + bytes.len()] == bytes[..]
-    })
 }
 
 #[test]
@@ -291,7 +138,7 @@ fn shipped_records() {
                 d.write32(&card.w, card.tiles[unit], at as u64, v).unwrap();
             }
         };
-        type Make = fn(&Card, usize) -> Work;
+        type Make = fn(&Placed, usize) -> Work;
         let paths: [(&str, u32, Make); 2] = [
             ("SELECT_ROWS", FACE_ROW, select),
             ("GATHER_INDEXED", BFP8, indexed),
@@ -327,7 +174,7 @@ fn shipped_records() {
                         cycles.push(us * card.c.counter_mhz / works[0].reads as f64);
                         for (u, work) in works[..units].iter().enumerate() {
                             assert!(
-                                holds(d, &card, u, work),
+                                holds(d, &card, card.tiles[u], work),
                                 "{name}: unit {u} read other bytes"
                             );
                         }
@@ -340,7 +187,7 @@ fn shipped_records() {
             d.write32(&card.w, card.tiles[0], at as u64, v ^ 1).unwrap();
             together(d, &mut movers, &[works[0].list.clone()]);
             assert!(
-                !holds(d, &card, 0, &works[0]),
+                !holds(d, &card, card.tiles[0], &works[0]),
                 "{name}: a changed index was not caught"
             );
         }
@@ -352,70 +199,95 @@ fn shipped_records() {
     });
 }
 
-/// Passes over a table in one repetition: ~10 ms at 100 cycles a read of 512, far over what the host
-/// takes to start every unit.
-const PASSES: u32 = 256;
-const BOUND_REPS: u32 = 3;
+/// Passes over a table in one repetition, first: ~150 ms a run of 512 reads at 100 cycles.
+const PASSES: u32 = 2048;
+/// And at most: a repetition's cycles still fit the tile's 32-bit count at 400 a read.
+const PASSES_MAX: u32 = 16_384;
+const BOUND_SAMPLES: u32 = 3;
 
-/// One unit's table for the bare loop, and the window of L1 it must leave.
-type Table = (Vec<DramRequest>, Vec<u8>);
-
-/// `count` reads of `len` bytes at scattered places, the channels in turn, packed in L1.
-fn scattered(card: &Card, unit: usize, len: u32, count: u32) -> Table {
-    let mut seed = 0xB0BA | (unit as u32 + 1) << 16;
-    let mut window = Vec::new();
-    let requests = (0..count)
-        .map(|i| {
-            let c = (i as usize + unit) % card.channels.len();
-            let off = next(&mut seed) % (SPAN as u32 / len) * len;
-            window.extend_from_slice(card.bytes(c, off as usize, len));
-            request(
-                &card.dram,
-                card.tiles[unit],
-                card.channels[c],
-                (i % 3) as u8,
-                BASE + off as u64,
-                L1 + i * len,
-                len,
-            )
-        })
-        .collect();
-    (requests, window)
+/// What the bare loop measured: cycles a read a unit.
+struct Bound {
+    /// From before the first unit starts to after the last ends: every read counted, so never under
+    /// the true cost of all units together.
+    whole: Vec<f64>,
+    /// By each unit's own clock over its own timed half: too low when its neighbours had not started
+    /// or had finished.
+    inside: Vec<f64>,
+    /// How much of the time went by while units were still starting.
+    starting: f64,
+    landed: bool,
 }
 
-/// A selection's own reads, in its own order: the first [`rl::TABLE_MAX`] of what `unit`'s
-/// `SELECT_ROWS` records expand to (`record::expand_reads`), ten rows of neighbouring tiles.
-fn as_a_select(card: &Card, unit: usize) -> Table {
-    let work = select(card, unit);
-    let mut reads = Vec::new();
-    let index = |at: u32| work.index.iter().find(|w| w.0 == at).unwrap().1;
-    record::expand_reads(&work.list[..3], index, |e| {
-        reads.push(e);
-        Ok(())
-    })
-    .unwrap();
-    reads.truncate(rl::TABLE_MAX as usize);
-    let mut window = poisoned((COLS * SLOT) as usize);
-    let requests = reads
-        .iter()
-        .map(|&[kind, ch, port, off, to, len, _, _]| {
-            assert_eq!((kind, len), (op::READ, FACE_ROW));
-            let c = card.channels.iter().position(|&x| x as u32 == ch).unwrap();
-            let from = (off as u64 - BASE) as usize;
-            let at = (to - L1) as usize;
-            window[at..at + len as usize].copy_from_slice(card.bytes(c, from, len));
-            request(
-                &card.dram,
-                card.tiles[unit],
-                ch as u8,
-                port as u8,
-                off as u64,
-                to,
-                len,
-            )
-        })
-        .collect();
-    (requests, window)
+fn bare_loop(
+    d: &mut Dev<'_>,
+    card: &Card,
+    tables: &[Table],
+    requests0: &[DramRequest],
+    cap: u32,
+) -> Bound {
+    let tiles = &card.tiles[..tables.len()];
+    let count = requests0.len() as f64;
+    for (u, (requests, window)) in tables.iter().enumerate() {
+        assert_eq!(requests.len(), requests0.len(), "units read alike");
+        let run = Run {
+            requests: if u == 0 { requests0 } else { requests },
+            window: L1..L1 + window.len() as u32,
+            passes: PASSES,
+            reps: 1,
+            cap,
+        };
+        load(d, &card.w, tiles[u], &run);
+    }
+    let mut out = Bound {
+        whole: Vec::new(),
+        inside: Vec::new(),
+        starting: 0.0,
+        landed: true,
+    };
+    let (mut passes, mut seq) = (PASSES, 0);
+    while out.whole.len() < BOUND_SAMPLES as usize {
+        seq += 1;
+        let t0 = Instant::now();
+        for &t in tiles {
+            go(d, &card.w, t, seq);
+        }
+        let started = t0.elapsed().as_secs_f64();
+        let overlap = !finished(d, &card.w, tiles[0], seq);
+        for (u, &t) in tiles.iter().enumerate() {
+            wait(d, &card.w, t, seq).unwrap_or_else(|e| panic!("unit {u} refused its run: {e:#x}"));
+        }
+        let whole = t0.elapsed().as_secs_f64();
+        out.starting = started / whole;
+        // Longer runs until the starts are lost in them.
+        if (out.starting > 0.02 || !overlap) && passes < PASSES_MAX {
+            passes *= 2;
+            for &t in tiles {
+                set_passes(d, &card.w, t, passes);
+            }
+            (out.whole, out.inside) = (Vec::new(), Vec::new());
+            continue;
+        }
+        assert!(
+            overlap,
+            "the first unit had finished before the last started"
+        );
+        // The untimed repetition's reads count: they are in the host's time too.
+        let reads = count * passes as f64;
+        out.whole
+            .push(whole * 1e6 * card.c.counter_mhz / (2.0 * reads));
+        for (&t, (_, window)) in tiles.iter().zip(tables) {
+            let (cycles, landed) = repetitions(d, &card.w, t, 1)[0];
+            out.inside.push(cycles as f64 / reads);
+            out.landed &= landed == sum(window);
+        }
+    }
+    for (&t, (_, window)) in tiles.iter().zip(tables) {
+        let mut back = vec![0u8; window.len()];
+        d.l1_read(&card.w, t, L1 as u64, &mut back).unwrap();
+        out.landed &= back == *window;
+        hold(d, &card.w, t);
+    }
+    out
 }
 
 #[test]
@@ -423,54 +295,27 @@ fn as_a_select(card: &Card, unit: usize) -> Table {
 fn bound_by_a_bare_loop() {
     on_card(|d| {
         let card = Card::open(d);
-        // Every unit's repetitions in cycles a read, and whether each landed `tables`' windows.
-        let run = |d: &mut Dev<'_>, tables: &[Table], requests0: &[DramRequest], cap: u32| {
-            for (u, (requests, window)) in tables.iter().enumerate() {
-                let run = Run {
-                    requests: if u == 0 { requests0 } else { requests },
-                    window: L1..L1 + window.len() as u32,
-                    passes: PASSES,
-                    reps: BOUND_REPS,
-                    cap,
-                };
-                load(d, &card.w, card.tiles[u], &run);
-            }
-            for &t in &card.tiles[..tables.len()] {
-                go(d, &card.w, t);
-            }
-            let (mut cycles, mut landed) = (Vec::new(), true);
-            for (u, (requests, window)) in tables.iter().enumerate() {
-                let t = card.tiles[u];
-                let reps = collect(d, &card.w, t, BOUND_REPS)
-                    .unwrap_or_else(|e| panic!("unit {u} refused its run: {e:#x}"));
-                for (c, s) in reps {
-                    cycles.push(c as f64 / (requests.len() as u32 * PASSES) as f64);
-                    landed &= s == sum(window);
-                }
-                let mut back = vec![0u8; window.len()];
-                d.l1_read(&card.w, t, L1 as u64, &mut back).unwrap();
-                landed &= back == *window;
-            }
-            (cycles, landed)
+        let each = |make: &dyn Fn(NocCoord<Noc0>, usize) -> Table| -> Vec<Table> {
+            let tiles = card.tiles.iter().enumerate();
+            tiles.map(|(u, &t)| make(t, u)).collect()
         };
-        let all = 0..card.tiles.len();
+        // Tiles come last: their rate on every unit is known (~450-487 GB/s), so they are the
+        // check that the method sees the memory's limit at all.
         let arms: [(&str, u32, Vec<Table>); 3] = [
             (
                 "bare loop, a select's reads",
                 FACE_ROW,
-                all.clone().map(|u| as_a_select(&card, u)).collect(),
+                each(&|t, u| as_a_select(&card, t, u)),
             ),
             (
                 "bare loop, scattered",
                 FACE_ROW,
-                all.clone()
-                    .map(|u| scattered(&card, u, FACE_ROW, rl::TABLE_MAX))
-                    .collect(),
+                each(&|t, u| scattered(&card, t, u, FACE_ROW, rl::TABLE_MAX)),
             ),
             (
                 "bare loop, scattered",
                 BFP8,
-                all.map(|u| scattered(&card, u, BFP8, 216)).collect(),
+                each(&|t, u| scattered(&card, t, u, BFP8, 216)),
             ),
         ];
         // The control first, on one unit: its last request swapped for another unit's is caught.
@@ -479,24 +324,38 @@ fn bound_by_a_bare_loop() {
             let last = wrong.last_mut().unwrap();
             let other = tables[1].0.last().unwrap();
             (last.targ, last.targ_hi) = (other.targ, other.targ_hi);
-            let (_, landed) = run(d, &tables[..1], &wrong, 8);
             assert!(
-                !landed,
+                !bare_loop(d, &card, &tables[..1], &wrong, 8).landed,
                 "{name}, {len} B: a read aimed elsewhere was not caught"
             );
         }
         // Units grow at the default cap before the cap does; the first failure ends the test.
+        let mut known = Vec::new();
         for cap in CAPS {
             for units in card.units() {
                 for (name, len, tables) in &arms {
-                    let (cycles, landed) = run(d, &tables[..units], &tables[0].0, cap);
+                    let got = bare_loop(d, &card, &tables[..units], &tables[0].0, cap);
                     assert!(
-                        landed,
+                        got.landed,
                         "{name}, {len} B, {units} units, cap {cap}: other bytes"
                     );
-                    card.say(name, units, *len, cap, &cycles);
+                    let rate = card.say(name, units, *len, cap, &got.whole);
+                    println!(
+                        "MEASURE read cost: {name}, {len} B, {units} units, cap {cap}: by the units' own \
+                         clocks {:.1} cycles (a lower bound); {:.1}% of the time spent starting",
+                        Stats::of(got.inside.iter().copied()).median,
+                        100.0 * got.starting
+                    );
+                    if (units, *len) == (card.tiles.len(), BFP8) {
+                        known.push(rate);
+                    }
                 }
             }
         }
+        assert!(
+            known.iter().any(|&r| r >= 400.0),
+            "tiles on every unit reached {known:.0?} GB/s, not the ~487 this card reads at: the \
+             all-unit figures above are not the memory's limit"
+        );
     });
 }

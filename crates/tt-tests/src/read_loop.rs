@@ -105,49 +105,62 @@ pub fn load(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, run: &Run<'_>) {
         .expect("the probe did not start");
 }
 
-pub fn go(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>) {
-    d.write32(w, tile, rl::SEQ, 1).unwrap();
+/// Start run `seq` (1, then up) of what is loaded: each lands the window afresh, its first repetition
+/// untimed.
+pub fn go(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, seq: u32) {
+    d.write32(w, tile, rl::SEQ, seq).unwrap();
 }
 
-/// Wait for `tile`, hold its core, and return each repetition's cycles and window sum; `Err` with
-/// the image's result if it refused the run.
-pub fn collect(
-    d: &mut Dev<'_>,
-    w: &Window,
-    tile: NocCoord<Noc0>,
-    reps: u32,
-) -> Result<Vec<(u32, u32)>, u32> {
+/// Change how many passes a repetition makes, between runs.
+pub fn set_passes(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, passes: u32) {
+    d.write32(w, tile, rl::PASSES, passes).unwrap();
+}
+
+/// Whether `tile` has finished run `seq`.
+pub fn finished(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, seq: u32) -> bool {
+    d.read32(w, tile, rl::DONE).unwrap() == seq
+}
+
+/// Wait for `tile` to finish run `seq`; `Err` with the image's result if it refused the run.
+pub fn wait(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, seq: u32) -> Result<(), u32> {
     let (t0, mut polls) = (Instant::now(), 0u32);
     let simulated = d.transport().is_simulated();
-    let refused = loop {
-        if d.read32(w, tile, rl::DONE).unwrap() == 1 {
-            break false;
-        }
+    while !finished(d, w, tile, seq) {
         if d.read32(w, tile, mailbox::STATUS).unwrap() == mbox::DONE {
-            break true;
+            return Err(d.read32(w, tile, mailbox::RESULT).unwrap());
         }
         polls += 1;
         let late = match simulated {
             true => polls > 1_000_000,
-            false => t0.elapsed() > Duration::from_secs(10),
+            false => t0.elapsed() > Duration::from_secs(60),
         };
         assert!(!late, "the probe on {tile:?} did not finish");
         d.tick(POLL_CYCLES);
-    };
-    let out = match refused {
-        true => Err(d.read32(w, tile, mailbox::RESULT).unwrap()),
-        false => Ok((0..reps as u64)
-            .map(|r| {
-                (
-                    d.read32(w, tile, rl::CYCLES + 4 * r).unwrap(),
-                    d.read32(w, tile, rl::CHECKS + 4 * r).unwrap(),
-                )
-            })
-            .collect()),
-    };
+    }
+    Ok(())
+}
+
+/// Each repetition's cycles and window sum, of the run that has finished.
+pub fn repetitions(
+    d: &mut Dev<'_>,
+    w: &Window,
+    tile: NocCoord<Noc0>,
+    reps: u32,
+) -> Vec<(u32, u32)> {
+    (0..reps as u64)
+        .map(|r| {
+            (
+                d.read32(w, tile, rl::CYCLES + 4 * r).unwrap(),
+                d.read32(w, tile, rl::CHECKS + 4 * r).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Hold `tile`'s core: nothing more runs until the next [`load`].
+pub fn hold(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>) {
     d.set_core_reset(w, tile, tt_firmware_images::READ_LOOP_B.0, true)
         .unwrap();
-    out
 }
 
 /// The image's checksum of a window: the wrapping sum of its words.
