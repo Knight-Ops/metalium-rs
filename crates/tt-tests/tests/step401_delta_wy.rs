@@ -14,9 +14,9 @@
 //! - **The whole rule, within its derived bound** of the token-at-a-time rule in f64, `A`'s and
 //!   `P`'s Matrix Unit products among its errors, growth through `(I + A)^-1` and across blocks in
 //!   it (`delta_bound::wy_head`): unrelated and alike keys, decays near 0 and 1, write strengths 0
-//!   and 1, zeros, values of `1e-12` to `1e12`. Controls outside it: every log decay half again as large, the
-//!   state dropped at the block boundary. The bound is a worst case over the Matrix Unit's group
-//!   alignment and, for alike keys over several blocks, wider than the values: there it says no
+//!   and 1, zeros, values of `1e-12` to `1e12`. Four blocks (128 rows). Controls outside it: every
+//!   log decay half again as large, the state dropped at the first block boundary. The bound is a
+//!   worst case over the Matrix Unit's group alignment and, for alike keys over several blocks, wider than the values: there it says no
 //!   more than "no gross error", and the measured error beside the token op's is the evidence.
 //! - **The model's rule runs it**: `qwen35::delta_rule_blocks` is this op bit for bit.
 
@@ -691,8 +691,10 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
             kh: 1,
             kd: 128,
             vd: 128,
-            t: 64,
-            fed: 61,
+            // Four blocks: the whole-model gate's prompts are one block each
+            // (`silicon_tp_qwen4`), so state carried from block to block is proved here.
+            t: 128,
+            fed: 125,
         };
         let Case { vh, kd, vd, t, .. } = c;
         let tp = c.tp();
@@ -783,21 +785,18 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                 f.name
             );
             assert!(w > 1.0, "a wrong decay passes ({w})");
-            let half = Case {
-                t: C,
-                fed: C - 3,
-                ..c
-            };
+            let one = Case { t: C, fed: C, ..c };
+            let rows = |v: &[f32], width: usize| v[C * width..2 * C * width].to_vec();
             let second = Inputs {
                 s: x.s.clone(),
-                q: x.q[C * kd..].to_vec(),
-                k: x.k[C * kd..].to_vec(),
-                v: x.v[C * vh * vd..].to_vec(),
-                g: x.g[C * vh..].to_vec(),
-                beta: x.beta[C * vh..].to_vec(),
+                q: rows(&x.q, c.kh * kd),
+                k: rows(&x.k, c.kh * kd),
+                v: rows(&x.v, vh * vd),
+                g: rows(&x.g, vh),
+                beta: rows(&x.beta, vh),
             };
-            let (o, st) = whole(half, &second, &d);
-            let mut dropped = (card.0.clone(), st);
+            let (o, _) = whole(one, &second, &d);
+            let mut dropped = card.clone();
             for h in 0..vh {
                 dropped.0[(h * tp + C) * vd..(h * tp + 2 * C) * vd]
                     .copy_from_slice(&o[h * C * vd..(h + 1) * C * vd]);
