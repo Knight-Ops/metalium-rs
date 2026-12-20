@@ -733,6 +733,14 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.top_k_ids(&mut self.session, a, k)
         }
+        fn leave_out(
+            &mut self,
+            a: burn_tt::BufferId,
+            limits: burn_tt::BufferId,
+            k: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.leave_out(&mut self.session, a, limits, k)
+        }
         fn matmul_routed(
             &mut self,
             a: burn_tt::BufferId,

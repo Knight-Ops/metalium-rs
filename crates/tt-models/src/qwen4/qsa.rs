@@ -161,31 +161,30 @@ impl<B: Backend> QsaIndexer<B> {
             .reshape([t, groups])
             .div_scalar((d as f64).sqrt());
 
-        // A query's complete groups: `g < visible / compress`. The others score -1, below any.
-        let complete = Tensor::<B, 1, Int>::arange(0..groups as i64, &device)
-            .reshape([1, groups])
-            .expand([t, groups])
-            .lower(
-                visible
-                    .div_scalar(c as i64)
-                    .reshape([t, 1])
-                    .expand([t, groups]),
-            );
-        // Kept: the chosen complete groups, and every group the query has not completed (its tail,
-        // or keys it does not see).
-        let kept = chosen(scores, complete.clone(), budget).bool_or(complete.bool_not());
-        let kept = kept
+        // A query's complete groups: `g < visible / compress`.
+        let limits = visible.div_scalar(c as i64).reshape([t, 1]);
+        // Left out: the complete groups it does not choose. Every group it has not completed (its
+        // tail, or keys it does not see) is kept. One op on the card where it takes the rows.
+        let skip = burn_tt::leave_out(&scores, &limits, budget).unwrap_or_else(|| {
+            let complete = Tensor::<B, 1, Int>::arange(0..groups as i64, &device)
+                .reshape([1, groups])
+                .expand([t, groups])
+                .lower(limits.expand([t, groups]));
+            chosen(scores, complete.clone(), budget)
+                .bool_not()
+                .bool_and(complete)
+        });
+        let skip = skip
             .reshape([t, groups, 1])
             .expand([t, groups, c])
             .reshape([t, groups * c]);
-        let kept = match len - groups * c {
-            0 => kept,
+        match len - groups * c {
+            0 => skip,
             rest => Tensor::cat(
-                vec![kept, Tensor::<B, 2, Bool>::full([t, rest], true, &device)],
+                vec![skip, Tensor::<B, 2, Bool>::full([t, rest], false, &device)],
                 1,
             ),
-        };
-        kept.bool_not()
+        }
     }
 }
 

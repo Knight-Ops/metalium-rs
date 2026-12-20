@@ -4339,6 +4339,16 @@ where
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("top_k", |bf, s, m| bf.top_k_ids(s, m.id(a)?, k))
     }
+    fn leave_out(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("leave_out", |bf, s, m| {
+            bf.leave_out(s, m.id(a)?, m.id(limits)?, k)
+        })
+    }
     fn scan(
         &mut self,
         a: BufferId,

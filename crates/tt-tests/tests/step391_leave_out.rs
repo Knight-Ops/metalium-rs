@@ -8,6 +8,8 @@
 //!   threshold, infinities, subnormals and NaNs;
 //! - each row has its own limit: more complete columns than are kept, exactly as many, fewer, none;
 //! - 2,176 columns (an 8,704-position cache) and a width of one tile.
+//! - put back as a `[rows, cols]` mask it is the same, over several tile rows, and through Burn
+//!   (`burn_tt::leave_out`) eagerly and fused.
 //!
 //! Negative control: keeping one more gives another result on every row that leaves any out.
 
@@ -150,6 +152,98 @@ fn each_row_leaves_out_what_a_sort_does_on_one_unit() {
 #[test]
 fn each_row_leaves_out_what_a_sort_does_on_four_units() {
     check(TileChoice::Count(4));
+}
+
+/// [`rows`]' cases over and over to `t` rows, each row's limit its case's.
+fn many(t: usize, n: usize, k: usize) -> (Vec<f32>, Vec<u32>, Vec<u32>) {
+    let cases = rows(n, k);
+    let (mut flat, mut limits, mut want) = (Vec::new(), Vec::new(), Vec::new());
+    for r in 0..t {
+        // Started one further along each time round, so no two tile rows hold the same rows.
+        let (_, row, limit) = &cases[(r + r / cases.len()) % cases.len()];
+        flat.extend_from_slice(row);
+        limits.push(*limit as u32);
+        want.extend(choose::reference(row, *limit, k).into_iter().map(u32::from));
+    }
+    (flat, limits, want)
+}
+
+/// The result as a `[rows, cols]` mask, over one tile row and over several (a prompt chunk's rows),
+/// the last one part full. Control: the same rows with their limits one row out of place.
+#[test]
+fn the_mask_s_rows_are_put_back_where_the_scores_rows_were() {
+    open(TileChoice::Count(4), |s| {
+        for (t, n, k) in [(1, 2176, 512), (45, 1024, 100), (64, 64, 7)] {
+            let (flat, limits, want) = many(t, n, k);
+            let x = s.upload(&flat, t, n).unwrap();
+            let l = s.upload_bits(&limits, t, 1, Elem::I32).unwrap();
+            let out = s.leave_out(&x, &l, k).unwrap();
+            assert_eq!((out.rows, out.cols, out.elem), (t, n, Elem::Bool));
+            let got = s.download_bits(&out).unwrap();
+            let bad = (0..t * n).find(|&i| got[i] != want[i]);
+            assert_eq!(bad.map(|i| (i / n, i % n)), None, "[{t}, {n}], {k} kept");
+            if t > 1 {
+                let mut shifted = limits.clone();
+                shifted.rotate_left(1);
+                let shifted = s.upload_bits(&shifted, t, 1, Elem::I32).unwrap();
+                let other = s.leave_out(&x, &shifted, k).unwrap();
+                assert_ne!(s.download_bits(&other).unwrap(), want, "the control");
+                for b in [shifted, other] {
+                    s.free(b).unwrap();
+                }
+            }
+            for b in [x, l, out] {
+                s.free(b).unwrap();
+            }
+        }
+    });
+}
+
+/// Through Burn: `burn_tt::leave_out` on `TtBackend` and in `Tt`'s fusion stream is the same mask,
+/// scores and limits computed on the card, and its use as a mask reads no undefined padding.
+/// Shapes it does not take are the caller's to compose.
+#[test]
+fn burn_s_op_is_the_same_mask_eagerly_and_fused() {
+    use burn::tensor::{backend::Backend, Int, Tensor, TensorData};
+    fn run<B: Backend>(d: &B::Device, (t, n, k): (usize, usize, usize)) -> Vec<u32> {
+        let (flat, limits, _) = many(t, n, k);
+        let limits = limits.into_iter().map(|x| x as i32).collect::<Vec<_>>();
+        let x = Tensor::<B, 2>::from_data(TensorData::new(flat, [t, n]), d);
+        let l = Tensor::<B, 2, Int>::from_data(TensorData::new(limits, [t, 1]), d);
+        let skip = burn_tt::leave_out(&x, &l.mul_scalar(4).div_scalar(4), k)
+            .expect("a choice the card takes");
+        // How many each row leaves out, counted on the card, then the mask itself.
+        let counts = skip.clone().int().sum_dim(1).into_data();
+        let mut out: Vec<u32> = skip
+            .into_data()
+            .to_vec::<bool>()
+            .unwrap()
+            .into_iter()
+            .map(u32::from)
+            .collect();
+        out.extend(counts.to_vec::<i32>().unwrap().iter().map(|&c| c as u32));
+        out
+    }
+    tt_tests::burn_device::with_device(Default::default(), |d| {
+        for case in [(1, 2176, 512), (45, 1024, 100)] {
+            let (t, n, k) = case;
+            let (_, _, mut want) = many(t, n, k);
+            let counts: Vec<u32> = want.chunks(n).map(|r| r.iter().sum()).collect();
+            want.extend(counts);
+            let eager = run::<burn_tt::TtBackend>(&d, case);
+            assert!(eager == want, "{case:?}, TtBackend");
+            let fused = run::<burn_tt::Tt>(&d, case);
+            assert!(fused == want, "{case:?}, Tt");
+        }
+        let none = |t: usize, n: usize, k: usize| {
+            let x = Tensor::<burn_tt::TtBackend, 2>::zeros([t, n], &d);
+            let l = Tensor::<burn_tt::TtBackend, 2, Int>::zeros([t, 1], &d);
+            burn_tt::leave_out(&x, &l, k).is_none()
+        };
+        assert!(none(2, 40, 8), "not whole tiles");
+        assert!(none(2, choose::MAX_TILES * 1024 + 32, 8), "too wide");
+        assert!(none(2, 64, 0) && none(2, 64, 2048), "keeps too few or many");
+    });
 }
 
 /// One dense choice's time, us, for `rows` query rows on one unit: a trace of 16 against one of 8,

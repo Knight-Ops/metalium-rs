@@ -12142,10 +12142,28 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// The columns each row of the F32 `scores` (`[rows, cols]`, one tile row, whole tiles) leaves out
-    /// when it keeps its `k` best among its first `limits[r]` (I32 `[rows, 1]`), of equals the
-    /// earliest, as a Bool in the packed rows' form ([`tensor::leave_out_rows`],
-    /// `crate::sfpu::choose`): two ops, the rows packed, then a job a row.
+    /// The columns each row of the F32 `scores` (`[rows, cols]`, whole tiles) leaves out when it
+    /// keeps its `k` best among its first `limits[r]` (I32 `[rows, 1]`), of equals the earliest, as
+    /// a Bool `[rows, cols]` ([`tensor::leave_out_rows`], `crate::sfpu::choose`): three ops, the
+    /// rows packed, a job a row, and its result's rows put back.
+    pub fn leave_out(
+        &mut self,
+        scores: &DramTensor,
+        limits: &DramTensor,
+        k: usize,
+    ) -> Result<DramTensor, TensorError> {
+        let packed = self.leave_out_rows(scores, limits, k)?;
+        let units = self.units.len();
+        let [rows, cols] = [scores.rows, scores.cols];
+        let work = self
+            .dram_state()
+            .and_then(|d| tensor::unpack_rows(&mut d.alloc, &packed, rows, cols, units));
+        let out = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        self.free(packed)?;
+        out
+    }
+
+    /// [`Session::leave_out`]'s result in the packed rows' form: its first two ops.
     pub fn leave_out_rows(
         &mut self,
         scores: &DramTensor,
