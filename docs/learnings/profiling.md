@@ -236,13 +236,15 @@ model first. Both the report and the plan have it. From the example, inside the 
 | written by | read by | MB a layer | what it shows |
 |---|---|--:|---|
 | the step before the experts | gathering each expert's rows | 83.9 | the value is only 2.1 MB: it is read 40 times over |
-| that gathering | the gate product | 83.9 | at most: pages without a token are skipped on the card |
+| that gathering | the gate product | 83.9 | every page is read, those without a token too |
 | that gathering | the up product | 83.9 | the same rows, read a second time by another op |
 
-The first row says what to look at: the gathering fills 10,240 slots, and only 2,048 of them hold a token.
+The first row says what to look at: the gathering fills 10,240 slots, and only 2,048 of them hold a token. The profile puts a time on it:
+2.0 ms in every layer, 7% of the chunk.
 
 Read such a table with two things in mind. The write is saved only if every op that reads the value stops reading it from memory, so look
-for its other rows. And where the card picks what to read, the figure is the most it can be: neither a plan nor a profile knows what was skipped.
+for its other rows. And some ops can skip what an index on the card marks as empty. Neither a plan nor a profile knows what was skipped, so their figures are
+the most it can be. (In this example nothing is skipped.)
 
 Two smaller tables say how much of this could go away at all:
 
