@@ -196,7 +196,7 @@ measured rate.
 
 ## 4. Projection
 
-**Traffic only.** §4.2 adds the compute term.
+**Traffic only, and from the estimate.** §4.2 and §4.3 add the compute term; §4.4 starts from the card's measured time.
 
 Per-row estimate ≈ per-row bytes / 447 GB/s (the plans' own rate). The fixed cost stays 114 ms; the fixed-cost
 reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c)`.
@@ -318,6 +318,47 @@ without R2, 128 uniform experts, with the page counts of the R1 build (#113):
 today, against ~0.5 s of traffic left after R3. So compute is close to binding there too at large chunks. At 128 rows
 these products run on 24-48 units, and no rate is claimed.
 
+### 4.3 What §4.2 gets wrong: these products run at HiFi4
+
+§4.2's best guess, 0.43 ms a page, was measured at HiFi2 and LoFi with a BF16 `A`. The grouped products run at HiFi4 with
+an F32 `A`. The nearest measurement at HiFi4 is 0.14-0.23 us a tile pair (kernel alone, gathers left out, the comment on
+`BLOCK_PAIR_US`, run `1793037314`): **~1.1-1.8 ms a page**, against a floor of 0.37 at 1.35 GHz. Still modelled;
+`step382` (#113) measures it.
+
+| 2,048-row chunk, busiest unit reads 3 pages and computes 5 | ms a visit | Added at 8k |
+|---|--:|--:|
+| Card traffic | 6.4 | |
+| Unit at 0.43 ms a page (§4.2) | 6.3 | 0 |
+| **Unit at 1.1-1.8 ms a page** | **9.6-13.1** | **0.6-1.3 s** |
+
+So compute binds at 2,048 rows, and 8k after R0-R5 without R2 is ~4.2 s of traffic plus 0.6-1.3 s: **~4.8-5.5 s**
+(estimate). R6 is the phase that acts on it.
+
+### 4.4 From the card's baseline (R0 measured, 42.34 s)
+
+R0 took 8k from 50.06 to 42.34 s at 128-row chunks: 662 ms a chunk, where the estimate says 272 (§4's fixed 114 ms and
+1.231 ms a row). **The card is 2.4x the estimate,** as it was before R0 (782 against 329). The estimate is from the plans of
+`64b37a96`; the runs are on `5918d67b`, with a few later merges.
+
+This table starts from the measured time and takes each phase's card gain at §4.1's class ratios. **Its split between
+fixed and per-row time is assumed,** not measured: one ratio on both, 278 ms a chunk and 3.0 ms a row. A card run at a
+second chunk size would measure it.
+
+| After | Card ratio used | ms a row | 8k at c128 | 8k at c1k | 8k at c2k |
+|---|---|--:|--:|--:|--:|
+| **R0** | | 3.00 | **42.3 s, measured** | 26.8 s | 25.7 s |
+| R1 | 1.07 | 2.87 | 41.3 s | 25.7 s | 24.6 s |
+| R3 | 1.14-1.63 | 2.52-2.63 | 38-39 s | 23-24 s | 22-23 s |
+| R4, with the experts' chains and dispatch kept | 2.5-3 | 1.36-1.66 | 29-31 s | 13-16 s | **12-15 s** |
+
+- **M2 is further away than §4 says.** §4's 3.6-4.6 s at 2,048 rows needs the card to meet the estimate. If it stays 2.4x
+  over, the same phases leave 12-15 s. §4.1's own range, 3.9-11 s, used an older profile's split.
+- **So the gap to the estimate is worth more than any phase after R4.** §4.1 names its parts: movement (3.3x, entries),
+  element-wise and norms (2.2x), and ops under 1 MB (11.9x, ~37 us an op).
+- **Ops under 1 MB, ranked.** They were 151 ms of a 128-row chunk (`1797668322`, before #98-#102), ~9.7 s at 8k. That is as
+  much as R4 and more than R1 and R3 together. It is a cost a chunk if the op count does not grow with rows: ~0.6 s at
+  2,048 rows. So larger chunks remove most of it, and it needs its own work only if chunks stay small.
+
 ## 5. Phases
 
 Each phase has an oracle, a ttsim gate with a negative control, a host byte count first (dummy plan, no card), a
@@ -325,7 +366,15 @@ predicted gain and a kill line. Gates are step380-step389 (assigned by the roofl
 
 ### R0: no silent fallback; flash at any length
 
-Built 2026-12-19 and gated on ttsim only. **The card gain is unmeasured.**
+Built and merged 2026-12-19 (#109, #111). **On the cards: 8k in 42.34 s against 50.06, -7.72 s (-15.4%),** decode
+unchanged, tokens identical ([log](../learnings/performance-log.md#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1)).
+
+- **Against the prediction:** 0.94 ms a row of ~1.3, and 7.7 s of ~10.6: 73%. It is above the stop rule's half, so
+  nothing stops.
+- **The missing ~2.9 s is not explained.** First suspect: the online combine's ops a key block, which the full layers now
+  run too (~7 Burn ops a block before fusion, over 33 blocks). A plan of the merged tree will count its ops, bytes and
+  entries, and say whether R4 should take the combine into the kernel.
+- **The trace shrank more than the time:** card 0's chunk went from 76.3M entries to 42.3M (-44.5%).
 
 - **The warn and the label** (step380, PR #109). Each distinct refusal is said once on standard error (`burn-tt:`). On
   `Tt` the composition's jobs are charged to `attention/partials composed` in the report, a capture's records and the
@@ -761,6 +810,54 @@ the whole visit as one job, is R5c. **So R5c is gated on R5a's card result.**
 2,048 rows, but need a BF16 `A` and are not built ([R2](#r2-merged-pages-lost-held-runs-are-the-next-design-2026-12-19)).
 Until they run on a card, the right column stands.
 
+### R6: the experts' products at BF16 `A` and HiFi2
+
+Spec only. Nothing is built until `step382` has timed a page at HiFi4 and at HiFi2.
+
+- **Why.** §4.3: at 2,048 rows the busiest unit's arithmetic binds, 0.6-1.3 s at 8k.
+- **What changes.** `A` of `gate`, `up` and `down` is stored BF16, and the three products run at HiFi2 under the performance
+  contract. The reference contract keeps F32 and HiFi4.
+  - The page gather (`x.select(0, pages.rows)`) writes BF16, rounded once there.
+  - The activation's output, `h`, is rounded once at its pack, after the pick's weight.
+  - The products' results stay F32, and so does the combine.
+- **What is in the way on main** (`8df51192`).
+  - `moe.rs` `grouped_experts` refuses an `x` that is not F32, as does the routed form beside it.
+  - `burn-tt`'s `matmul_grouped` requires F32 on both the `Tt` and the `TtBackend` path, and declares an F32 result.
+  - `tt-kernels` is ready: `Session::matmul_grouped` builds its route from the operands' formats
+    (`SrcRoute::edges`), and `tensor::matmul_grouped` checks `A` against that route.
+- **BF16 alone does not allow HiFi2 bit for bit.** `SrcB` takes a BF16 `A` as 6 + 1 fraction bits, and the last one is used
+  only by phases 2 and 3. `full_precision_by_edges` gives BF16 x BFP8 HiFi4, and BFP8 x BFP8 HiFi2. The options:
+
+  | `A` | Fidelity | What is lost against today |
+  |---|---|---|
+  | BF16 | HiFi4 | `A` rounded from 10 fraction bits to 7; no phases saved |
+  | **BF16, rounded to 6 fraction bits where made** | **HiFi2** | `A` rounded once to 6 bits; HiFi2 is then exact |
+  | BF16 as stored | HiFi2 | the 7th bit cut by the product: an error always toward zero |
+  | BFP8 | HiFi2 | 7 bits a block of 16 sharing an exponent; half BF16's bytes again |
+
+  The second row is the proposal. It costs the same as the third and has no bias.
+- **Derived bound.** Rounding `A` to 6 fraction bits gives each element a relative error of at most 2^-7, so an output's
+  error from it is at most 2^-7 x sum |a||b|, plus the accumulation's own. The gate checks this bound per output.
+- **Predicted** (estimate).
+  - Compute: from 1.1-1.8 to ~0.43 ms a page, where §4.2 has a tie with traffic: -0.6 to -1.3 s at 8k and 2,048 rows.
+  - Traffic: `A` is 180 tiles a page (72 + 72 + 36), 0.74 MB, halved; the gathered rows and `h` are written at half.
+    ~8 MB a row with 8 picks a token, ~0.15 s at 8k.
+- **Agreement (ADR 0008).** Teacher-forced top-1, top-5 and logit PCC against the base model, within each model's recorded
+  thresholds. Inkling and Qwen4 each need their own run: Qwen4's `experts.gate_up` and `down` are 88.8 of its 303.6 ms
+  at 256 rows, so it gains too, and passing on one model says nothing about the other.
+- **ttsim gate.** The grouped product at BF16 `A` and HiFi2 equals the specification model bit for bit, and stays in the
+  bound against the F32 HiFi4 product. Negative control: the same operands with the 7th bit set must differ from HiFi4.
+- **Kill.** `step382`'s HiFi2 page against its HiFi4 page:
+  - HiFi2 saves less than a quarter of the page: fidelity is not what costs the time. The phase becomes BF16 `A` alone for
+    its bytes, or a fix to the kernel.
+  - HiFi4 is already under 0.45 ms: compute does not bind, and the phase is worth its ~0.15 s of traffic only.
+  - Either model outside its thresholds: that model keeps F32.
+- **The dense products have the same `A`.** Every dense product of Inkling's reads an F32 `A` beside its BFP8 weight, 6-14
+  times over at 128 rows, so a BF16 `A` halves that share too. The form exists: `rms_norm_as` rounds a norm's output once and
+  `matmul_as` reads it (the 1.7B's performance contract, and Qwen4's on `perf/qwen4-bf16-operand`). It is a second step
+  of this phase, with its own agreement run, at HiFi4 unless that run also covers HiFi2.
+- **It reopens R2.** Held runs of 3-4 pages (#113) did not fit L1 with an F32 `A`; a BF16 `A` is R2's retry condition.
+
 ### Coverage
 
 | Phase | Inkling 2 Mini | Qwen4-35B-A3B |
@@ -777,7 +874,8 @@ tree, main `64b37a96`). It will be added from them.
 ## 6. Open
 
 - **Qwen4's per-row decomposition,** from the chunk-scale plans.
-- **R0's card gain,** unmeasured: the A/B awaits the owner's go-ahead.
+- **R0's missing ~2.9 s,** from a plan of the merged tree (R0).
+- **The card's fixed cost a chunk,** assumed in §4.4: needs a run at a second chunk size.
 - **The estimate's gap to the card,** compared class by class in §4.1 but not yet by model section. R0-R4's card gains are judged against
   measured time, not the estimate.
 - ~~**Unused pages' `B`.**~~ They were read: R1's host count ([as built](#r1-as-built-2026-12-19)).
