@@ -857,7 +857,7 @@ fn sim_chips_factory(
         }
         fn delta_blocks(
             &mut self,
-            operands: [burn_tt::BufferId; 7],
+            operands: [burn_tt::BufferId; 8],
             in_place: bool,
             items: &[tt_kernels::delta_blocks::Item],
             out: [usize; 2],

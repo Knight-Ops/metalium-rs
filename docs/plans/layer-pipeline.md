@@ -49,6 +49,6 @@ step is the two stages in turn.
 
 - [x] The hop, the slot and the schedule, with their controls
 - [x] Qwen4's stages and their traced generator
-- [ ] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (waits for the two-card hang, whose stalls were at a run's first exchange)
+- [ ] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
 - [ ] The whole model against the kill lines
 - [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)
