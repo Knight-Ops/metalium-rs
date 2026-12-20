@@ -14,8 +14,10 @@
 //!   stream in every replay, every covered op has its units' times, and unit 0's work and wait
 //!   at each op are, sample by sample, that op's span.
 //! * **What B did in each op, from its own sums** (`ProfileOptions::totals`, `waits.tsv`): every op of
-//!   a windowed trace is told on every unit that ran it, the window's first op too; each unit's time
-//!   is, op by op, what its stamps say; and no unit's parts exceed its time. Its control: with the
+//!   a windowed trace is told on every unit that ran it, the window's first op too; each row,
+//!   less how far its two clocks stand from the stamps of its own barriers in the same replay, is
+//!   to the cycle the stamped work of its op on its unit, and that distance is no more than the
+//!   code between them can take (`ROW_CLOCKS_APART`); and no unit's parts exceed its time. Its control: with the
 //!   sums off, no op is told.
 //! * **The windows stitch to the whole.** On a trace short enough to stamp whole, the per-op spans
 //!   stitched from windows sum to what whole-trace profiles measure, within the spread of those.
@@ -258,6 +260,16 @@ fn a_long_trace_is_covered_window_by_window() {
     });
 }
 
+/// The most a row's two clocks can stand from its barriers' stamps, in cycles, with L1 free:
+/// counted along the profile image's code, 145 instructions from the arrival's stamp to its clock
+/// and 48 from the release's clock to its stamp. No fence and no wait lies on either path. At the
+/// latencies of `BabyRISCV/README.md`:
+/// - a cycle an instruction;
+/// - 41 loads: 10 from L1, 7 cycles more each, the two clocks, 6 more, the others 1 more;
+/// - 33 branches, calls and returns, 4 more each if all are mispredicted;
+/// - 62 lines of 16 bytes of code, 8 cycles each if every one is fetched from L1.
+const ROW_CLOCKS_APART: u32 = (145 + 48) + (10 * 7 + 2 * 6 + 30) + 33 * 4 + 62 * 8;
+
 #[test]
 fn the_movers_own_sums_fit_what_its_stamps_say() {
     keep_barriers();
@@ -286,7 +298,9 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
         eprintln!("{}", p.device.waits_summary(&|id| id.to_string()));
         assert_eq!((t.rows_lost, t.rows_unmatched), (0, 0));
         assert!(t.replays > 1, "one window: no window's first op to tell");
-        let mut worst = 0i64;
+        // Each row's clocks against the stamps of the same barriers: one unit, one replay.
+        let (mut released, mut arrived, mut apart) = (Vec::new(), Vec::new(), Vec::new());
+        let mut first_of_window = 0;
         for (k, w) in t.waits.iter().enumerate() {
             let m = w
                 .middle()
@@ -297,22 +311,53 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
                     s.rest() >= Some(0),
                     "op {k}: more in its parts than in all: {s:?}"
                 );
+                arrived.extend(s.clocks.arrived_after);
+                released.extend(s.clocks.released_before);
+                first_of_window += usize::from(s.clocks.released_before.is_none());
+                let Some(d) = s.clocks.apart() else { continue };
+                apart.push(d);
+                // Less its distance, a row is the stamps' own time of that op on that unit.
+                let work = s.busy - u64::from(d);
+                assert!(
+                    t.units[k]
+                        .iter()
+                        .any(|u| u.unit == s.unit && u.work == work),
+                    "op {k}: no stamped work of {work} cycles on unit {}: {s:?}",
+                    s.unit
+                );
             }
-            // Beside the stamps: the same unit's work in the same op.
-            let stamped: Vec<u64> = t.units[k]
-                .iter()
-                .filter(|u| u.unit == m.unit)
-                .map(|u| u.work)
-                .collect();
-            let near = stamped
-                .iter()
-                .map(|&w| (w as i64 - m.busy as i64).abs())
-                .min();
-            worst = worst.max(near.unwrap_or(i64::MAX));
         }
-        eprintln!("the sums' time against the stamps', at worst {worst} cycles");
-        // The stamps and the row's clocks are a few dozen instructions apart.
-        assert!(worst < 500, "{worst} cycles");
+        for (what, v) in [
+            ("the release's clock before its stamp", &mut released),
+            ("the arrival's clock after its stamp", &mut arrived),
+            ("both", &mut apart),
+        ] {
+            v.sort_unstable();
+            let at = |q: usize| v[(v.len() - 1) * q / 100];
+            eprintln!(
+                "{what}: {} rows, least {} median {} 99% {} worst {} cycles",
+                v.len(),
+                at(0),
+                at(50),
+                at(99),
+                at(100)
+            );
+        }
+        eprintln!("{first_of_window} rows of a window's first op, whose release is not stamped");
+        // Over every unit, not only the slowest.
+        let (k, far) = t
+            .waits
+            .iter()
+            .enumerate()
+            .filter_map(|(k, w)| Some((k, w.furthest?)))
+            .max_by_key(|(_, w)| w.clocks.apart())
+            .expect("a row between two stamps");
+        eprintln!("the furthest of all units: op {k}, {far:?}");
+        assert!(first_of_window > 0, "no window's first op to tell");
+        assert!(
+            far.clocks.apart() <= Some(ROW_CLOCKS_APART),
+            "op {k}: {far:?} beyond {ROW_CLOCKS_APART} cycles"
+        );
 
         // The negative control.
         let (_, p) = told(false);

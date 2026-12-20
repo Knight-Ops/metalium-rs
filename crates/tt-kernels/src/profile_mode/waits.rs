@@ -93,6 +93,58 @@ pub struct UnitWork {
     pub sums: [u64; bt::COUNT],
     /// In the entries the detail stamps, by [`Stamped`]; `None` if the unit's stamps were lost.
     pub stamped: Option<[u64; Stamped::COUNT]>,
+    pub clocks: Clocks,
+}
+
+/// How far a row's two clocks stand from the stamps of the same barriers, of the same unit in the
+/// same replay: what `busy` holds beyond the stamps' own time. `None` where there is no stamp, as
+/// at the release before a window's first op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clocks {
+    /// The release is read before the barrier's end is stamped (or the replay's begin).
+    pub released_before: Option<u32>,
+    /// The arrival is read after the barrier's begin is stamped.
+    pub arrived_after: Option<u32>,
+}
+
+impl Clocks {
+    /// The stamps nearest `r`'s clocks on the side the firmware puts them; a stamp no nearer than
+    /// the barrier's other end is another barrier's.
+    fn of(events: &[TraceEvent], r: &Row) -> Self {
+        let (mut released_before, mut arrived_after) = (None, None);
+        let nearer = |best: &mut Option<u32>, d: u32| {
+            if d < i32::MAX as u32 && best.is_none_or(|b| d < b) {
+                *best = Some(d);
+            }
+        };
+        for (event, t) in events.iter().filter_map(mover) {
+            let t = t as u32;
+            match event {
+                Event::List { begin: true, .. }
+                | Event::Entry {
+                    begin: false,
+                    op: op::BARRIER,
+                    ..
+                } => nearer(&mut released_before, t.wrapping_sub(r.released)),
+                Event::Entry {
+                    begin: true,
+                    op: op::BARRIER,
+                    ..
+                } => nearer(&mut arrived_after, r.arrived.wrapping_sub(t)),
+                _ => {}
+            }
+        }
+        // With its own release not stamped, the next one found is past the arrival.
+        Clocks {
+            released_before: released_before.filter(|&d| d < r.busy()),
+            arrived_after: arrived_after.filter(|&d| d < r.busy()),
+        }
+    }
+
+    /// Both distances: how much longer the row says the unit worked than its stamps do.
+    pub fn apart(&self) -> Option<u32> {
+        Some(self.released_before? + self.arrived_after?)
+    }
 }
 
 impl UnitWork {
@@ -166,6 +218,7 @@ pub fn unit_work(
                     busy: u64::from(r.busy()),
                     sums: r.sums.map(u64::from),
                     stamped: events.map(|e| stamped(e, r.released, r.arrived)),
+                    clocks: events.map_or(Clocks::default(), |e| Clocks::of(e, r)),
                 },
             )),
             (None, true) => {}
@@ -182,6 +235,8 @@ pub struct OpWork {
     /// Summed over units and replays, and how many.
     pub sum: UnitWork,
     pub units: u64,
+    /// The unit and replay whose clocks stood furthest from its stamps ([`Clocks::apart`]).
+    pub furthest: Option<UnitWork>,
 }
 
 impl OpWork {
@@ -194,6 +249,9 @@ impl OpWork {
                 *s += v;
             }
             self.units += 1;
+            if w.clocks.apart() > self.furthest.and_then(|f| f.clocks.apart()) {
+                self.furthest = Some(*w);
+            }
         }
     }
 
@@ -592,6 +650,13 @@ mod tests {
         let mut stamps = [0; Stamped::COUNT];
         stamps[Stamped::Control as usize] = 50;
         assert_eq!(first.stamped, Some(stamps));
+        // The window's first op: its release has no stamp, its arrival does.
+        let clocks = |released_before, arrived_after| Clocks {
+            released_before,
+            arrived_after,
+        };
+        assert_eq!(first.clocks, clocks(None, Some(0)));
+        assert_eq!(first.clocks.apart(), None);
         assert_eq!(work[1].1.rest(), Some(70));
         // Stamps lost: the sums still stand, and the rest is not made up.
         let blind = unit_work(7, &rows, &seq, None).unwrap()[0].1;
