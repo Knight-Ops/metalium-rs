@@ -19,6 +19,7 @@
 //! positions computes no selection. The indexer's raw keys are cached only for states longer than
 //! that.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,6 +28,8 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::activation::sigmoid;
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Distribution, IndexingUpdateOp, Int, Tensor, TensorData};
+
+use burn_tt::Zeros;
 
 use super::experts::ExpertBank;
 use super::hyper::{write, HyperConnection};
@@ -42,6 +45,7 @@ use crate::moe::{
     bank_experts, dense_experts, routed_experts, softmax_routing, swiglu, DenseExperts,
     ExpertLayout,
 };
+use crate::pipeline::{Enter, StagedDecoder};
 use crate::quant::Format;
 use crate::qwen35::{
     linear, At, GatedAttention, GatedDeltaNet, HybridCache, LayerState, Mlp, Qwen35Config, ToF32,
@@ -75,13 +79,17 @@ pub struct Layer<B: Backend> {
     pub(crate) mlp: SparseMoe<B>,
 }
 
-/// The Qwen4 MoE text model.
+/// The Qwen4 MoE text model, or a run of its layers ([`Self::stage_for_inference`]): the embedding
+/// is then on the stage with the first layer, the mixer and the head on the one with the last.
 #[derive(Module, Debug)]
 pub struct Qwen4<B: Backend> {
-    pub(crate) embed_tokens: Embedding<B>,
+    pub(crate) embed_tokens: Option<Embedding<B>>,
     pub(crate) layers: Vec<Layer<B>>,
-    pub(crate) hyper_connection_mixer: HyperConnection<B>,
-    pub(crate) lm_head: Linear<B>,
+    pub(crate) hyper_connection_mixer: Option<HyperConnection<B>>,
+    pub(crate) lm_head: Option<Linear<B>>,
+    /// Which of the model's layers `layers` are: all of them but for a pipeline stage.
+    #[module(skip)]
+    span: Range<usize>,
     /// Not a parameter.
     config: Qwen4Config,
     /// The routed experts, in the memory-mapped checkpoint, where they are not dense on the
@@ -94,9 +102,9 @@ pub struct Qwen4<B: Backend> {
     /// The n-gram hash, made once: its moduli are 16 prime searches from `ngram_vocab_base`.
     #[module(skip)]
     hash: NgramHash,
-    /// The dense experts are in two halves, each closed by a zero block ([`ExpertLayout`]).
+    /// Where the dense experts' matrices keep zero blocks ([`ExpertLayout`]).
     #[module(skip)]
-    halves: bool,
+    zeros: Zeros,
     /// The numeric contract the model was stored for ([`Qwen4::pretrained_for_inference`]).
     #[module(skip)]
     numerics: Option<burn_tt::Numerics>,
@@ -105,6 +113,14 @@ pub struct Qwen4<B: Backend> {
     /// Q3; set with it, on the card's model and on flex's emulation of it), else a token at a time.
     #[module(skip)]
     delta_blocks: bool,
+}
+
+/// The experts' layout of a whole model: two halves, each closed by a zero block, or plain.
+fn halves_or_none(halves: bool) -> Zeros {
+    match halves {
+        true => Zeros::Halves,
+        false => Zeros::None,
+    }
 }
 
 /// Whether the DeltaNets' rule runs chunkwise under `numerics`: under the performance contract
@@ -229,13 +245,13 @@ impl<B: Backend> Qwen4<B> {
     /// The architecture `config` describes, with its initialiser's weights and no experts or
     /// n-gram table ([`Self::pretrained`] opens them).
     pub fn new(config: &Qwen4Config, device: &B::Device) -> Self {
-        Self::skeleton(config, false, device)
+        Self::skeleton(config, 0..config.mixer.layers, false, device)
     }
 
     /// A whole model with random weights: its experts dense on the module, and a synthetic n-gram
     /// table ([`SyntheticTable`]). For gates at toy shapes ([`super::QWEN4_TOY`]).
     pub fn random(config: &Qwen4Config, device: &B::Device) -> Self {
-        let mut model = Self::skeleton(config, true, device);
+        let mut model = Self::skeleton(config, 0..config.mixer.layers, true, device);
         let heads = model.hash.heads();
         model.table = Some(Arc::new(SyntheticTable {
             dim: config.ple_dim / heads,
@@ -244,29 +260,44 @@ impl<B: Backend> Qwen4<B> {
         model
     }
 
-    fn skeleton(config: &Qwen4Config, experts: bool, device: &B::Device) -> Self {
+    fn skeleton(
+        config: &Qwen4Config,
+        span: Range<usize>,
+        experts: bool,
+        device: &B::Device,
+    ) -> Self {
         let m = &config.mixer;
         m.check();
+        assert!(
+            span.start <= span.end && span.end <= m.layers,
+            "layers {span:?} of {}",
+            m.layers
+        );
+        let (first, last) = (span.start == 0, span.end == m.layers);
         assert!(!m.tied_head, "Qwen4's head is untied");
         Self {
-            embed_tokens: EmbeddingConfig::new(m.vocab, m.hidden).init(device),
-            layers: (0..m.layers)
+            embed_tokens: first.then(|| EmbeddingConfig::new(m.vocab, m.hidden).init(device)),
+            layers: span
+                .clone()
                 .map(|i| Layer::new(config, i, experts, device))
                 .collect(),
-            hyper_connection_mixer: HyperConnection::new(
-                config.hc_count,
-                m.hidden,
-                config.hc_lowrank,
-                m.eps,
-                false,
-                device,
-            ),
-            lm_head: linear(m.hidden, m.vocab, device),
+            hyper_connection_mixer: last.then(|| {
+                HyperConnection::new(
+                    config.hc_count,
+                    m.hidden,
+                    config.hc_lowrank,
+                    m.eps,
+                    false,
+                    device,
+                )
+            }),
+            lm_head: last.then(|| linear(m.hidden, m.vocab, device)),
+            span,
             config: *config,
             bank: None,
             table: None,
             hash: NgramHash::new(config, 0),
-            halves: false,
+            zeros: Zeros::None,
             numerics: None,
             delta_blocks: false,
         }
@@ -290,17 +321,54 @@ impl<B: Backend> Qwen4<B> {
         ExpertLayout {
             experts: self.config.experts,
             ff: self.config.expert_ff,
-            halves: self.halves,
+            zeros: self.zeros,
         }
     }
 
     pub fn device(&self) -> B::Device {
-        self.embed_tokens.weight.val().device()
+        match &self.embed_tokens {
+            Some(table) => table.weight.val().device(),
+            None => self.layers[0].mlp.gate.weight.val().device(),
+        }
+    }
+
+    /// Which of the model's layers are here.
+    pub fn span(&self) -> Range<usize> {
+        self.span.clone()
+    }
+
+    /// `tokens`' four streams `[n, t, hc_count * hidden]`, each the embedding.
+    fn embedded(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let table = self
+            .embed_tokens
+            .as_ref()
+            .expect("the first layers' embedding");
+        let embedded = table.forward(tokens).cast(DType::F32);
+        embedded.repeat_dim(2, self.config.hc_count)
+    }
+
+    fn head_weight(&self) -> Tensor<B, 2> {
+        let head = self.lm_head.as_ref().expect("the last layers' head");
+        head.weight.val().cast(DType::F32)
     }
 
     /// The same model on another backend's `device`: every parameter's values, and the same bank
     /// and n-gram table.
     pub fn copied_to<B2: Backend>(&self, device: &B2::Device) -> Qwen4<B2> {
+        self.copied_layers_to(self.span.clone(), device)
+    }
+
+    /// [`Self::copied_to`] of layers `span` alone, as a pipeline stage holds them.
+    pub fn copied_layers_to<B2: Backend>(
+        &self,
+        span: Range<usize>,
+        device: &B2::Device,
+    ) -> Qwen4<B2> {
+        assert!(
+            self.span.start <= span.start && span.end <= self.span.end,
+            "layers {span:?} of {:?}",
+            self.span
+        );
         struct Collect(Vec<TensorData>);
         impl<B: Backend> ModuleVisitor<B> for Collect {
             fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
@@ -322,12 +390,23 @@ impl<B: Backend> Qwen4<B> {
             }
         }
         let mut collect = Collect(Vec::new());
-        Module::visit(self, &mut collect);
+        // The module's own order: the embedding, the layers, the mixer, the head.
+        if span.start == 0 {
+            self.embed_tokens.visit(&mut collect);
+        }
+        let from = self.span.start;
+        for layer in &self.layers[span.start - from..span.end - from] {
+            layer.visit(&mut collect);
+        }
+        if span.end == self.config.mixer.layers {
+            self.hyper_connection_mixer.visit(&mut collect);
+            self.lm_head.visit(&mut collect);
+        }
         let dense = self.layers.iter().any(|l| !l.mlp.dense.is_empty());
-        let mut target = Qwen4::<B2>::skeleton(&self.config, dense, device);
+        let mut target = Qwen4::<B2>::skeleton(&self.config, span, dense, device);
         target.bank = self.bank.clone();
         target.table = self.table.clone();
-        target.halves = self.halves;
+        target.zeros = self.zeros;
         target.numerics = self.numerics;
         target.delta_blocks = self.delta_blocks;
         let mut fill = Fill(collect.0.into_iter());
@@ -356,24 +435,27 @@ impl<B: Backend> Qwen4<B> {
             Precision::F32 => true,
             Precision::Bf16 => false,
         };
-        let (mut model, loaded) = Self::load(config, &paths, matrices_f32, device)?;
+        let (mut model, loaded) =
+            Self::load(config, 0..config.mixer.layers, &paths, matrices_f32, device)?;
         model.bank = Some(Arc::new(ExpertBank::open(&paths, config)?));
         Ok((model, loaded))
     }
 
-    /// The checkpoint's tensors in `paths` but the experts, prepared, with the n-gram table: every
+    /// Layers `span` of the checkpoint in `paths` but the experts, prepared, with the n-gram table: every
     /// matrix in the file's BF16 unless `matrices_f32`, everything else F32.
     fn load(
         config: &Qwen4Config,
+        span: Range<usize>,
         paths: &[PathBuf],
         matrices_f32: bool,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
-        let layers = config.mixer.layers;
         const TEXT: &str = "model.language_model.";
+        let (from, until) = (span.start, span.end);
+        let (first, last) = (from == 0, until == config.mixer.layers);
         let ignore = move |name: &str| {
-            let layer = name
-                .strip_prefix(TEXT)
+            let text = name.strip_prefix(TEXT);
+            let layer = text
                 .and_then(|rest| rest.strip_prefix("layers."))
                 .and_then(|rest| rest.split('.').next())
                 .and_then(|i| i.parse::<usize>().ok());
@@ -381,7 +463,11 @@ impl<B: Backend> Qwen4<B> {
                 || name.starts_with("mtp.")
                 || name.contains(".mlp.experts.")
                 || name.contains(".ple.ple_embedding.")
-                || layer.is_some_and(|i| i >= layers)
+                || layer.is_some_and(|i| !(from..until).contains(&i))
+                || !first && text.is_some_and(|rest| rest.starts_with("embed_tokens."))
+                || !last
+                    && (name.starts_with("lm_head.")
+                        || text.is_some_and(|rest| rest.starts_with("hyper_connection_mixer.")))
         };
         // The module's names are the file's but for the text model's prefix, the head's lack of
         // it, and three parameters the module holds as tensors rather than as layers.
@@ -391,6 +477,17 @@ impl<B: Backend> Qwen4<B> {
             }
             // The indexer is the layer's on the module, its attention's in the file.
             let path = path.replacen(".indexer.", ".self_attn.indexer.", 1);
+            // The module counts its layers from the stage's first.
+            let in_layer = path
+                .strip_prefix("layers.")
+                .and_then(|rest| rest.split_once('.'));
+            let path = match in_layer {
+                Some((i, rest)) => {
+                    let i: usize = i.parse().expect("a layer's index");
+                    format!("layers.{}.{rest}", from + i)
+                }
+                None => path,
+            };
             let path = path.as_str();
             let path = if let Some(stem) = path.strip_suffix(".linear_attn.a_log") {
                 format!("{stem}.linear_attn.A_log")
@@ -401,7 +498,12 @@ impl<B: Backend> Qwen4<B> {
             };
             format!("{TEXT}{path}")
         };
-        let (model, loaded) = load_mapped_shards(Self::new(config, device), paths, &name, &ignore)?;
+        let (model, loaded) = load_mapped_shards(
+            Self::skeleton(config, span.clone(), false, device),
+            paths,
+            &name,
+            &ignore,
+        )?;
         let mut model = match matrices_f32 {
             true => model.map(&mut ToF32),
             false => model.map(&mut VectorsToF32),
@@ -418,7 +520,7 @@ impl<B: Backend> Qwen4<B> {
                 net.prepare(&m);
             }
         }
-        if config.ple_layer < layers {
+        if span.contains(&config.ple_layer) {
             let table: Arc<dyn NgramRows> = Arc::new(NgramTable::open(paths, config, &model.hash)?);
             model.table = Some(table);
         }
@@ -535,7 +637,7 @@ impl<B: Backend> Qwen4<B> {
         )
     }
 
-    /// The MoE's output `[1, t, hidden]` for `x` (`[1, t, hidden]`) at layer `index`.
+    /// The MoE's output `[1, t, hidden]` for `x` (`[1, t, hidden]`) at layer `index` of those here.
     ///
     /// The router's logits are F32, as the reference's: on the card each a column of F32
     /// products summed on the SFPU, not the Matrix Unit's product, whose TF32 operands move a
@@ -570,7 +672,7 @@ impl<B: Backend> Qwen4<B> {
                 flat,
                 &routing,
                 cfg.expert_ff,
-                &|e| bank.expert(index, e),
+                &|e| bank.expert(self.span.start + index, e),
                 &swiglu,
             ),
             (None, [one]) => {
@@ -606,14 +708,12 @@ impl<B: Backend> Qwen4<B> {
         let t = tokens.len();
         let start = state.len;
         assert!(start + t <= state.max_len, "the state is full");
-        let device = self.embed_tokens.weight.val().device();
+        let device = self.device();
         let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         let ids = Tensor::<B, 2, Int>::from_data(TensorData::new(ids, [1, t]), &device);
-        let embedded = self.embed_tokens.forward(ids).cast(DType::F32);
-        let mut x = embedded.repeat_dim(2, cfg.hc_count);
+        let mut x = self.embedded(ids);
         let rope = Rope::new(start, t, m.rotary_dim, m.rope_theta, DType::F32, &device);
-        let rows =
-            (cfg.ple_layer < self.layers.len()).then(|| self.ngram_rows(tokens, state, &device));
+        let rows = (self.host_rows_width() > 0).then(|| self.ngram_rows(tokens, state, &device));
         let total = start + t;
         let sparse = total > cfg.dense_limit();
         // The indexers' keys rotate at their groups' first positions: rows of the attention's table.
@@ -666,7 +766,8 @@ impl<B: Backend> Qwen4<B> {
 
     /// The head's input `[1, t, hidden]`: the mixer's read of the streams.
     pub fn mixed(&self, streams: Tensor<B, 3>) -> Tensor<B, 3> {
-        self.hyper_connection_mixer.read(streams).0
+        let mixer = self.hyper_connection_mixer.as_ref();
+        mixer.expect("the last layers' mixer").read(streams).0
     }
 
     /// The logits `[1, vocab]` after the last of `tokens`, which are appended to `state`.
@@ -675,7 +776,7 @@ impl<B: Backend> Qwen4<B> {
         let h = self.config.mixer.hidden;
         let x = self.mixed(self.streams(tokens, state));
         let last = x.slice([0..1, t - 1..t, 0..h]).reshape([1, h]);
-        last.matmul(self.lm_head.weight.val().cast(DType::F32))
+        last.matmul(self.head_weight())
     }
 
     /// The logits `[t, vocab]` at every position of `tokens`, appended to `state`.
@@ -683,7 +784,7 @@ impl<B: Backend> Qwen4<B> {
         let t = tokens.len();
         let h = self.config.mixer.hidden;
         let x = self.mixed(self.streams(tokens, state)).reshape([t, h]);
-        x.matmul(self.lm_head.weight.val().cast(DType::F32))
+        x.matmul(self.head_weight())
     }
 
     /// The mixer configuration, for gates that compare layer by layer.
@@ -804,7 +905,15 @@ impl<B: Backend> Qwen4<B> {
             .map(|_| DType::F32);
         // Kept whole on each card of a tensor-parallel device: the attention runs replicated
         // there (only the routed experts are dealt, by expert), as Inkling's.
-        let hybrid = HybridCache::new(m, convs, max_len, DType::F32, (kv, true), device);
+        let hybrid = HybridCache::new(
+            m,
+            self.span.clone(),
+            convs,
+            max_len,
+            DType::F32,
+            (kv, true),
+            device,
+        );
         let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).map(|ple| {
             assert!(max_len >= ple.past(), "a cache of {max_len} positions");
             ple.state(1, device).unsqueeze_dim::<4>(1)
@@ -844,13 +953,22 @@ impl<B: Backend> Qwen4<B> {
         }
     }
 
-    /// One fixed-shape pass over `cache`: `tokens` (`[1, t]`) at `at` with their host rows `rows`
+    /// The width of the host's n-gram rows, 0 where the layer that reads them is not here.
+    fn host_rows_width(&self) -> usize {
+        match self.span.contains(&self.config.ple_layer) {
+            true => self.config.ple_dim,
+            false => 0,
+        }
+    }
+
+    /// One fixed-shape pass over `cache` of the layers here: `enter`, the tokens (`[1, t]`) or the
+    /// streams the layers before left (`[t, streams]`), at `at` with the tokens' host rows `rows`
     /// (`[1, t, ple_dim]`), attending to the cache's first `len` positions. The logits `[1, vocab]`
-    /// of the step's token or the chunk's row `last`, and the new state. Each row's arithmetic is
-    /// [`Self::streams`]'.
+    /// of the step's token or the chunk's row `last`, or before the last layers the streams
+    /// `[t, streams]`, and the new state. Each row's arithmetic is [`Self::streams`]'.
     fn fixed(
         &self,
-        tokens: Tensor<B, 2, Int>,
+        enter: Enter<B>,
         rows: Option<Tensor<B, 3>>,
         at: At<B>,
         len: usize,
@@ -858,16 +976,20 @@ impl<B: Backend> Qwen4<B> {
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         let cfg = &self.config;
         let m = &cfg.mixer;
-        let [n, t] = tokens.dims();
+        let ([n, t], dev) = match &enter {
+            Enter::Tokens(tokens) => (tokens.dims(), tokens.device()),
+            Enter::Streams(x) => ([1, x.dims()[0]], x.device()),
+        };
         let max_len = cache.max_len();
         assert!(
             n == 1 && t <= len && len <= max_len,
             "{t} tokens attending to {len} of {max_len} positions"
         );
-        let dev = tokens.device();
         let embed = section::<B>(&dev, "embed");
-        let embedded = self.embed_tokens.forward(tokens).cast(DType::F32);
-        let mut x = embedded.repeat_dim(2, cfg.hc_count);
+        let mut x = match enter {
+            Enter::Tokens(tokens) => self.embedded(tokens),
+            Enter::Streams(x) => x.reshape([1, t, cfg.streams()]),
+        };
         drop(embed);
         let positions = section::<B>(&dev, "positions");
         let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len);
@@ -1038,19 +1160,23 @@ impl<B: Backend> Qwen4<B> {
             x = write(x, y, w.expect("a block's read"));
         }
         let hidden = m.hidden;
-        let last_section = section::<B>(&dev, "final");
-        let mixed = self.mixed(x);
-        let row = match at {
-            At::Step(_) => mixed.reshape([1, hidden]),
-            At::Chunk { last, .. } => mixed
-                .reshape([t, hidden])
-                .select(0, last)
-                .reshape([1, hidden]),
+        let out = match self.lm_head {
+            Some(_) => {
+                let last_section = section::<B>(&dev, "final");
+                let mixed = self.mixed(x);
+                let row = match at {
+                    At::Step(_) => mixed.reshape([1, hidden]),
+                    At::Chunk { last, .. } => mixed
+                        .reshape([t, hidden])
+                        .select(0, last)
+                        .reshape([1, hidden]),
+                };
+                drop(last_section);
+                let _head = section::<B>(&dev, "head");
+                row.matmul(self.head_weight())
+            }
+            None => x.reshape([t, cfg.streams()]),
         };
-        drop(last_section);
-        let head = section::<B>(&dev, "head");
-        let logits = row.matmul(self.lm_head.weight.val().cast(DType::F32));
-        drop(head);
         kv_new.extend(rec_new);
         if let Some((_, keys)) = index {
             // A spare layer (an odd count of attention layers) is carried as it is.
@@ -1062,7 +1188,45 @@ impl<B: Backend> Qwen4<B> {
             let [_, past, width] = state.dims();
             kv_new.push(state.reshape([1, 1, past, width]));
         }
-        (logits, kv_new)
+        (out, kv_new)
+    }
+}
+
+impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
+    fn ends(&self) -> [bool; 2] {
+        [self.embed_tokens.is_some(), self.lm_head.is_some()]
+    }
+
+    fn width(&self) -> usize {
+        self.config.streams()
+    }
+
+    fn chunk_from(
+        &self,
+        enter: Enter<B>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let at = At::Chunk {
+            start,
+            last,
+            mask: true,
+        };
+        self.fixed(enter, rows, at, len, cache)
+    }
+
+    fn step_from(
+        &self,
+        enter: Enter<B>,
+        position: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        self.fixed(enter, rows, At::Step(position), len, cache)
     }
 }
 
@@ -1156,10 +1320,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
 
     /// The n-gram rows, `ple_dim` a token, where the model has its n-gram layer.
     fn host_rows(&self) -> usize {
-        match self.config.ple_layer < self.layers.len() {
-            true => self.config.ple_dim,
-            false => 0,
-        }
+        self.host_rows_width()
     }
 
     fn prefetch_host_rows(&self, tokens: &[i32]) {
@@ -1188,12 +1349,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let at = At::Chunk {
-            start,
-            last,
-            mask: true,
-        };
-        self.fixed(tokens, rows, at, len, cache)
+        self.chunk_from(Enter::Tokens(tokens), start, last, rows, len, cache)
     }
 
     fn step_with(
@@ -1204,7 +1360,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        self.fixed(token, rows, At::Step(position), len, cache)
+        self.step_from(Enter::Tokens(token), position, rows, len, cache)
     }
 }
 
@@ -1219,11 +1375,19 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
     pub fn with_dense_experts(mut self, format: Format, halves: bool) -> Self {
         let bank = self.bank.take().expect("a bank to read the experts from");
         let device = self.device();
-        self.halves = halves;
+        self.zeros = halves_or_none(halves);
         let layout = self.layout();
         let hidden = self.config.mixer.hidden;
+        let first = self.span.start;
         for (i, l) in self.layers.iter_mut().enumerate() {
-            l.mlp.dense = vec![dense_layer(&bank, i, layout, hidden, format, &device)];
+            l.mlp.dense = vec![dense_layer(
+                &bank,
+                first + i,
+                layout,
+                hidden,
+                format,
+                &device,
+            )];
         }
         self
     }
@@ -1249,25 +1413,43 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
         halves: bool,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
+        let span = 0..config.mixer.layers;
+        let zeros = halves_or_none(halves);
+        Self::stage_for_inference(config, span, weights, files, numerics, zeros, device)
+    }
+
+    /// [`Self::pretrained_for_inference`] of layers `span` alone: a pipeline's stage
+    /// ([`crate::pipeline::TracedPipeline`]), nothing of the other layers on `device`. A stage's
+    /// experts are whole on its card, with [`Zeros::Last`] for its route tables' unused pages.
+    pub fn stage_for_inference(
+        config: &Qwen4Config,
+        span: Range<usize>,
+        weights: &str,
+        files: &[&str],
+        numerics: burn_tt::Numerics,
+        zeros: Zeros,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let paths: Vec<PathBuf> = weights_files(weights, files);
         let bank = ExpertBank::open(&paths, config)?;
         let layout = ExpertLayout {
             experts: config.experts,
             ff: config.expert_ff,
-            halves,
+            zeros,
         };
         let format = experts_format(numerics).unwrap_or(Format::F32);
-        let dense: Vec<DenseExperts<B>> = (0..config.mixer.layers)
+        let dense: Vec<DenseExperts<B>> = span
+            .clone()
             .map(|i| dense_layer(&bank, i, layout, config.mixer.hidden, format, device))
             .collect();
         drop(bank);
-        let (model, loaded) = Self::load(config, &paths, false, device)?;
+        let (model, loaded) = Self::load(config, span, &paths, false, device)?;
         let mut model = crate::quant::apply(model, &storage_plan(numerics), &crate::quant::Native);
         for (l, d) in model.layers.iter_mut().zip(dense) {
             l.mlp.dense = vec![d];
         }
-        model.halves = halves;
+        model.zeros = zeros;
         model.numerics = Some(numerics);
         model.delta_blocks = delta_blocks(numerics);
         Ok((model, loaded))
@@ -1316,7 +1498,7 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
     let [gate, up, down] = bank.dense(layer);
     let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
         let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
-        if layout.halves {
+        if layout.zeros == Zeros::Halves {
             burn_tt::tp::place_experts(&t, dim, e)
                 .unwrap_or_else(|err| panic!("layer {layer}'s experts dealt by expert: {err}"));
         }
@@ -1384,6 +1566,97 @@ mod tests {
             let mut other = model.state(prompt.len(), DType::F32, &FlexDevice);
             let moved = largest_difference(&logits(&model, &mut other, &changed), &at_once);
             assert!(moved > 1e-3, "token {at}: {moved}");
+        }
+    }
+
+    /// The layers cut in two at any place, each part with its own cache as a pipeline's stage has
+    /// (the n-gram layer, 1, on either side of the cut), compute the whole model's fixed passes bit
+    /// for bit: chunks, then steps. The control: a stage fed the streams of the chunk before.
+    #[test]
+    fn two_stages_compute_what_the_whole_model_does() {
+        use crate::generate::{schedule, FixedShapeCache as _};
+        let whole = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+        let (layers, max_len) = (QWEN4_TOY.mixer.layers, 32);
+        let prompt: Vec<i32> = (0..13).map(|i| (i * 7 + 3) % 90).collect();
+        let next = [5, 61, 8];
+        // Every pass's logits, through `stages`; `stale` feeds the later stages the streams of
+        // the chunk before.
+        let run = |stages: &[Qwen4<Flex>], stale: bool| -> Vec<Vec<f32>> {
+            let mut caches: Vec<_> = stages
+                .iter()
+                .map(|s| s.fixed_cache(max_len, DType::F32, &FlexDevice))
+                .collect();
+            let int = |v: Vec<i32>| Tensor::<Flex, 1, Int>::from_ints(&v[..], &FlexDevice);
+            let mut held: Option<Tensor<Flex, 2>> = None;
+            let mut passes: Vec<(Vec<i32>, usize, usize, bool)> = schedule(prompt.len(), &[4, 8])
+                .into_iter()
+                .map(|c| {
+                    let mut t = prompt[c.start..c.start + c.n].to_vec();
+                    t.resize(c.c, 0);
+                    (t, c.start, c.n, true)
+                })
+                .collect();
+            let steps = next.iter().enumerate();
+            passes.extend(steps.map(|(i, &t)| (vec![t], prompt.len() + i, 1, false)));
+            let mut out = Vec::new();
+            for (tokens, start, n, chunk) in passes {
+                let t = tokens.len();
+                let mut fed = prompt.clone();
+                fed.extend(next);
+                let mut x: Option<Tensor<Flex, 2>> = None;
+                for (s, (stage, cache)) in stages.iter().zip(&mut caches).enumerate() {
+                    let enter = match x.take() {
+                        None => Enter::Tokens(int(tokens.clone()).reshape([1, t])),
+                        Some(x) => Enter::Streams(match stale && chunk {
+                            true => held
+                                .replace(x.clone())
+                                .filter(|h| h.dims() == x.dims())
+                                .unwrap_or(x),
+                            false => x,
+                        }),
+                    };
+                    let width = stage.host_rows();
+                    let rows = (width > 0).then(|| {
+                        let mut rows = stage.host_input(&fed[..start], &fed[start..start + n]);
+                        rows.resize(t * width, 0.0);
+                        Tensor::from_data(TensorData::new(rows, [1, t, width]), &FlexDevice)
+                    });
+                    let at = int(vec![start as i32]);
+                    let (y, state) = match chunk {
+                        true => {
+                            let last = int(vec![n as i32 - 1]);
+                            stage.chunk_from(enter, at, last, rows, max_len, cache)
+                        }
+                        false => stage.step_from(enter, at, rows, max_len, cache),
+                    };
+                    cache.set_state(state);
+                    assert_eq!(stage.ends()[1], s + 1 == stages.len());
+                    x = Some(y);
+                }
+                out.push(x.expect("a stage").into_data().to_vec::<f32>().unwrap());
+            }
+            out
+        };
+        let bits = |v: Vec<Vec<f32>>| -> Vec<Vec<u32>> {
+            v.iter()
+                .map(|v| v.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        let want = bits(run(std::slice::from_ref(&whole), false));
+        assert_eq!(
+            want.len(),
+            schedule(prompt.len(), &[4, 8]).len() + next.len()
+        );
+        for cut in 1..layers {
+            let stages =
+                [0..cut, cut..layers].map(|s| whole.copied_layers_to::<Flex>(s, &FlexDevice));
+            assert_eq!(stages[0].ends(), [true, false]);
+            assert_eq!(stages[1].ends(), [false, true]);
+            assert!(bits(run(&stages, false)) == want, "cut at layer {cut}");
+            assert!(
+                bits(run(&stages, true)) != want,
+                "cut at layer {cut}, stale streams"
+            );
         }
     }
 

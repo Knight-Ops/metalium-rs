@@ -56,7 +56,10 @@ impl Generation {
     }
 
     /// [`Self::step`] for a pass that reads its own logits.
-    fn step_with<E>(&mut self, forward: impl FnOnce() -> Result<Vec<f32>, E>) -> Result<(), E> {
+    pub(crate) fn step_with<E>(
+        &mut self,
+        forward: impl FnOnce() -> Result<Vec<f32>, E>,
+    ) -> Result<(), E> {
         let t0 = Instant::now();
         self.logits.push(forward()?);
         self.times.push(t0.elapsed());
@@ -68,7 +71,7 @@ impl Generation {
 
     /// Greedy decoding: `steps` tokens, each chosen from the last logits, `forward(token)` run
     /// for each but the last (the last chosen token is not fed back).
-    fn decode<E>(
+    pub(crate) fn decode<E>(
         &mut self,
         steps: usize,
         mut forward: impl FnMut(i32, usize) -> Result<Vec<f32>, E>,
@@ -611,7 +614,7 @@ pub(crate) fn eager_tokens<B: Backend>(
 
 /// A decoder whose steps have shapes that depend only on how many tokens they take: see the
 /// module documentation.
-pub trait FixedShapeDecoder<B: Backend> {
+pub trait FixedShapeDecoder<B: Backend>: Sync {
     type Cache: FixedShapeCache<B>;
 
     /// The numeric contract the model was made for (ADR 0006), if it was made for one: a
@@ -805,7 +808,7 @@ pub trait FixedShapeDecoder<B: Backend> {
 
 /// The host's rows of `tokens` after `history` for `model`, `c` rows (those past the tokens
 /// zero), or nothing for a decoder that takes none.
-fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+pub(crate) fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
     model: &M,
     history: &[i32],
     tokens: &[i32],
@@ -813,18 +816,62 @@ fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
 ) -> Option<Vec<f32>> {
     let width = model.host_rows();
     (width > 0).then(|| {
-        let t0 = std::time::Instant::now();
         let mut rows = model.host_input(history, tokens);
         assert_eq!(rows.len(), tokens.len() * width, "a row of {width} a token");
         rows.resize(c * width, 0.0);
-        // The profile mode's `host inputs` column for the replay these rows go to.
-        burn_tt::profile::host_inputs_took(t0.elapsed());
         rows
     })
 }
 
+/// A chunk's inputs: its tokens, first position and last row, and the host's `rows` of its tokens
+/// where the model takes them.
+fn chunk_payloads(prompt: &[i32], chunk: Chunk, rows: Option<Vec<f32>>) -> Vec<InputPayload> {
+    let tokens = padded(prompt, chunk)
+        .into_iter()
+        .map(|t| t as u32)
+        .collect();
+    let mut inputs = chunk_inputs(tokens, chunk);
+    inputs.extend(rows.map(InputPayload::F32));
+    inputs
+}
+
+/// `each(chunk, its host rows)` for a prompt's `chunks` in order, a chunk's rows ([`host_rows`])
+/// made while the chunk before it runs: made between two chunks, the cards wait for them (Qwen4's
+/// 256 rows, 7.5 ms with a warm page cache, `qwen4_host`, 2026-12-20). What `each` still waits for is
+/// the profile mode's `host inputs` column.
+fn with_rows_ahead<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+    model: &M,
+    prompt: &[i32],
+    chunks: &[Chunk],
+    mut each: impl FnMut(Chunk, Option<Vec<f32>>) -> Result<(), GenerateError>,
+) -> Result<(), GenerateError> {
+    if model.host_rows() == 0 {
+        return chunks.iter().try_for_each(|&chunk| each(chunk, None));
+    }
+    let rows = |chunk: Chunk| {
+        let fed = &prompt[chunk.start..chunk.start + chunk.n];
+        host_rows(model, &prompt[..chunk.start], fed, chunk.c)
+    };
+    std::thread::scope(|scope| {
+        let make = |i: usize| {
+            let chunk = *chunks.get(i)?;
+            Some(scope.spawn(move || rows(chunk)))
+        };
+        let mut ahead = make(0);
+        for (i, &chunk) in chunks.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let made = ahead.take().expect("every chunk's rows are begun");
+            let made = made.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            burn_tt::profile::host_inputs_took(t0.elapsed());
+            ahead = make(i + 1);
+            each(chunk, made)?;
+        }
+        Ok(())
+    })
+}
+
 /// [`host_rows`] as a tensor `[1, c, width]` on `device`.
-fn host_tensor<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+pub(crate) fn host_tensor<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
     model: &M,
     history: &[i32],
     tokens: &[i32],
@@ -1058,7 +1105,7 @@ impl Shapes {
     }
 
     /// Sorted and checked: every chunk and step length a shape the cache can take.
-    fn checked(&self) -> Result<Shapes, GenerateError> {
+    pub(crate) fn checked(&self) -> Result<Shapes, GenerateError> {
         let sorted = |v: &[usize]| {
             let mut v = v.to_vec();
             v.sort_unstable();
@@ -1165,7 +1212,7 @@ pub(crate) fn check_request(
     Ok(())
 }
 
-fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
+pub(crate) fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
     Tensor::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
 }
 
@@ -1393,7 +1440,7 @@ pub(crate) fn chunk_inputs(tokens: Vec<u32>, chunk: Chunk) -> Vec<InputPayload> 
     ]
 }
 
-fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
+pub(crate) fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
     match out.into_iter().next() {
         Some(OutputPayload::Bits(v)) if !v.is_empty() => Ok(v[0] as i32),
         other => Err(GenerateError::Refused(format!(
@@ -1402,7 +1449,7 @@ fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
     }
 }
 
-fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError> {
+pub(crate) fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError> {
     match out.into_iter().next() {
         Some(OutputPayload::F32(v)) => Ok(v),
         other => Err(GenerateError::Refused(format!(
@@ -1859,27 +1906,14 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         self.model.prefetch_host_rows(prompt);
         let mut out = None;
         self.start_prompt()?;
-        for chunk in schedule(prompt.len(), &self.shapes.chunks) {
+        let chunks = schedule(prompt.len(), &self.shapes.chunks);
+        with_rows_ahead(self.model, prompt, &chunks, |chunk, rows| {
             let trace = self.chunk_trace(chunk)?;
-            out = Some(trace.run_outputs(self.chunk_payloads(prompt, chunk), &[0])?);
-        }
+            out = Some(trace.run_outputs(chunk_payloads(prompt, chunk, rows), &[0])?);
+            Ok(())
+        })?;
         *self.history.lock().unwrap() = prompt.to_vec();
         logits(out.expect("a chunk").outputs)
-    }
-
-    /// A chunk's inputs: its tokens, first position and last row, and the host's rows of its
-    /// tokens where the model takes them.
-    fn chunk_payloads(&self, prompt: &[i32], chunk: Chunk) -> Vec<InputPayload> {
-        let tokens = padded(prompt, chunk)
-            .into_iter()
-            .map(|t| t as u32)
-            .collect();
-        let mut inputs = chunk_inputs(tokens, chunk);
-        let fed = &prompt[chunk.start..chunk.start + chunk.n];
-        inputs.extend(
-            host_rows(self.model, &prompt[..chunk.start], fed, chunk.c).map(InputPayload::F32),
-        );
-        inputs
     }
 
     /// A step's inputs: its token and position, and the host's row of the token where the model
@@ -1903,7 +1937,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 )));
             }
             history.truncate(position);
+            let t0 = std::time::Instant::now();
             inputs.extend(host_rows(self.model, &history, &[token], 1).map(InputPayload::F32));
+            burn_tt::profile::host_inputs_took(t0.elapsed());
             history.push(token);
         }
         Ok(inputs)
@@ -2045,18 +2081,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         check_request(prompt, 1, self.shapes.max_len)?;
         self.model.prefetch_host_rows(prompt);
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        let last = chunks.len() - 1;
+        let last = chunks.last().map(|chunk| chunk.start);
         *self.history.lock().unwrap() = prompt.to_vec();
         self.start_prompt()?;
-        for (i, chunk) in chunks.into_iter().enumerate() {
+        let mut picked = None;
+        with_rows_ahead(self.model, prompt, &chunks, |chunk, rows| {
             let trace = self.chunk_trace(chunk)?;
-            let inputs = self.chunk_payloads(prompt, chunk);
-            if i == last {
-                return self.pick(trace, inputs, sampler, draws);
+            let inputs = chunk_payloads(prompt, chunk, rows);
+            if Some(chunk.start) == last {
+                picked = Some(self.pick(trace, inputs, sampler, draws)?);
+            } else {
+                trace.run_outputs(inputs, &[])?;
             }
-            trace.run_outputs(inputs, &[])?;
-        }
-        unreachable!("a prompt has a chunk")
+            Ok(())
+        })?;
+        Ok(picked.expect("a prompt has a chunk"))
     }
 
     /// One token at `position`: the next token the sampler chooses, on the card (`u` its draw),
@@ -2160,7 +2199,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
 /// `f` timed as a build event named `label` (`burn_tt::startup::note`), with the tensors it made
 /// and kept beside their sources (`burn_tt::kept_made`): what a warm-up is for, and what a capture
 /// should no longer make.
-fn noted<R>(label: String, f: impl FnOnce() -> R) -> R {
+pub(crate) fn noted<R>(label: String, f: impl FnOnce() -> R) -> R {
     let (transposes, derived) = burn_tt::kept_made();
     let at = std::time::Instant::now();
     let r = f();
@@ -2180,6 +2219,46 @@ fn noted<R>(label: String, f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chunk's rows made while the chunk before it runs are the rows made just before it: every
+    /// chunk once, in order, each after its own history. An error ends the prompt at its chunk.
+    #[test]
+    fn rows_made_ahead_are_the_rows_made_in_turn() {
+        use crate::qwen4::{model::Qwen4, QWEN4_TOY};
+        use burn_flex::{Flex, FlexDevice};
+        let model = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+        let vocab = QWEN4_TOY.mixer.vocab;
+        let prompt: Vec<i32> = (0..21).map(|i| ((7 + 31 * i * i) % vocab) as i32).collect();
+        let chunks = schedule(prompt.len(), &[4, 8]);
+        assert_eq!(chunks.len(), 3);
+        let fed = |c: Chunk| &prompt[c.start..c.start + c.n];
+        let mut got = Vec::new();
+        with_rows_ahead(&model, &prompt, &chunks, |chunk, rows| {
+            got.push((chunk, rows));
+            Ok(())
+        })
+        .unwrap();
+        let in_turn = |c: Chunk| host_rows(&model, &prompt[..c.start], fed(c), c.c);
+        let want: Vec<_> = chunks.iter().map(|&c| (c, in_turn(c))).collect();
+        assert!(want.iter().all(|(_, rows)| rows.is_some()));
+        assert_eq!(got, want);
+        // The control: a chunk's rows do depend on the tokens before it.
+        assert_ne!(
+            host_rows(&model, &[], fed(chunks[1]), chunks[1].c),
+            want[1].1
+        );
+
+        let mut calls = 0;
+        let stopped = with_rows_ahead(&model, &prompt, &chunks, |_, _| {
+            calls += 1;
+            match calls {
+                2 => Err(GenerateError::Refused("the second chunk".into())),
+                _ => Ok(()),
+            }
+        });
+        assert!(stopped.is_err());
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn a_prompt_is_fed_by_the_smallest_chunk_that_covers_it() {
