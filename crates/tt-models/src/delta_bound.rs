@@ -478,6 +478,447 @@ pub fn chunkwise_head_with(
     (out, s)
 }
 
+/// The units of the fused chunkwise op's parts (`burn_tt::delta_wy`), apart so each part's share
+/// of the bound can be told (the others [`Units::F64`]).
+#[derive(Clone, Copy, Debug)]
+pub struct WyUnits {
+    /// `A = (beta K) K^T`'s product.
+    pub a: Units,
+    /// `P = Q K^T`'s product.
+    pub p: Units,
+    /// The recurrence's four products.
+    pub rec: Units,
+    /// Element-wise operations and `exp`.
+    pub elem: Units,
+    /// One `SFPMAD` of the solve: its product's and its sum's relative rounding, each.
+    pub solve: f64,
+}
+
+impl WyUnits {
+    /// The card: every product the Matrix Unit's ([`Units::CARD_HIFI4`]), the solve `SFPMAD`'s
+    /// (the product kept to four bits past FP32's, the sum rounded once: `2^-23` covers each).
+    pub const CARD: WyUnits = WyUnits {
+        a: Units::CARD_HIFI4,
+        p: Units::CARD_HIFI4,
+        rec: Units::CARD_HIFI4,
+        elem: Units::CARD_HIFI4,
+        solve: f32::EPSILON as f64,
+    };
+
+    /// No error anywhere but f64's own.
+    pub const F64: WyUnits = WyUnits {
+        a: Units::F64,
+        p: Units::F64,
+        rec: Units::F64,
+        elem: Units::F64,
+        solve: 0.0,
+    };
+}
+
+impl Units {
+    /// An f64 evaluation (every bound is at least f64's unit).
+    pub const F64: Units = Units {
+        input: 0.0,
+        acc: 0.0,
+        elem: 0.0,
+        exp: 0.0,
+        term: 0.0,
+    };
+
+    /// A product summed on the SFPU, one `SFPMAD` a term, operands F32 as they are.
+    pub const CARD_SFPU: Units = Units {
+        input: 0.0,
+        acc: 2.0 * f32::EPSILON as f64,
+        elem: f32::EPSILON as f64,
+        exp: 1.3e-7,
+        term: 0.0,
+    };
+
+    /// What a product's error is at most, relative to the sum of its `k` terms' magnitudes.
+    fn product(&self, k: usize) -> f64 {
+        (1.0 + self.input.max(F64_UNIT)).powi(2)
+            * (1.0 + gamma(k, self.acc.max(F64_UNIT)))
+            * (1.0 + self.term)
+            - 1.0
+    }
+}
+
+/// What flushes to zero lose at most in an element of the op's results, over the largest
+/// magnitude it handles: a subnormal operand read as zero loses `2^-126` of the factor beside
+/// it, a subnormal result `2^-126`, and an element sums at most 160 terms (`Qg S + P V'` of a
+/// 128-row state), `160 2^-126 < 1.9e-36`. See [`flushed`].
+const FLUSH: f64 = 1.0e-35;
+
+/// [`FLUSH`] of operands up to the largest of `uppers`.
+fn flushed(uppers: &[&[f64]]) -> f64 {
+    let largest = uppers.iter().flat_map(|u| u.iter().copied());
+    FLUSH * (1.0 + largest.fold(0f64, f64::max))
+}
+
+/// `a b` of row-major `a` `[r, k]` and `b` `[k, c]`.
+fn product(a: &[f64], b: &[f64], k: usize) -> Vec<f64> {
+    let (r, c) = (a.len() / k, b.len() / k);
+    let mut out = vec![0.0; r * c];
+    for i in 0..r {
+        for j in 0..k {
+            let x = a[i * k + j];
+            if x != 0.0 {
+                for (o, y) in out[i * c..(i + 1) * c].iter_mut().zip(&b[j * c..]) {
+                    *o += x * y;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn abs(a: &[f64]) -> Vec<f64> {
+    a.iter().map(|x| x.abs()).collect()
+}
+
+fn sum2(a: &[f64], b: &[f64]) -> Vec<f64> {
+    a.iter().zip(b).map(|(x, y)| x + y).collect()
+}
+
+/// `(I + a)^-1` of a strictly lower `a` (`[c, c]`) in f64 by forward substitution.
+fn unit_lower_inverse_f64(a: &[f64], c: usize) -> Vec<f64> {
+    let mut t = vec![0.0; c * c];
+    for i in 0..c {
+        t[i * c + i] = 1.0;
+        for j in 0..i {
+            let x = a[i * c + j];
+            for m in 0..=j {
+                t[i * c + m] -= x * t[j * c + m];
+            }
+        }
+    }
+    t
+}
+
+/// The fixed point of `e = |T| (rhs + coef (upper + e))`, `T` unit lower and `coef` strictly
+/// lower triangular (`[c, c]`), so row `i` of `e` needs earlier rows' alone: row by row.
+fn solve_error(t: &[f64], rhs: &[f64], coef: &[f64], upper: &[f64], c: usize) -> Vec<f64> {
+    let w = rhs.len() / c;
+    let (mut e, mut load) = (vec![0.0; rhs.len()], rhs.to_vec());
+    for i in 0..c {
+        for j in 0..i {
+            for x in 0..w {
+                load[i * w + x] += coef[i * c + j] * (upper[j * w + x] + e[j * w + x]);
+            }
+        }
+        for j in 0..=i {
+            for x in 0..w {
+                e[i * w + x] += t[i * c + j].abs() * load[j * w + x];
+            }
+        }
+    }
+    e
+}
+
+/// What the fused op solves `(I + A) Y = X` to (`tt_kernels::sfpu::solve`) with its bound, `a`
+/// strictly lower. The computed `Y'` solves `(I + A + D) Y' = X + R` exactly, its row `i` being
+/// `x_i` less its terms by one `SFPMAD` each: `|D_ij| <= e_A + gamma_33 |A_ij|`, `|R_i| <= e_X +
+/// gamma_32 |x_i|` (two roundings of `unit` the first term's, one more each after). So `Y' - Y =
+/// T (R - D Y')`, `T` the exact inverse, whose own size is the growth: for alike keys
+/// `(I + A)^-1` is small where `(I - |A|)^-1`, a running bound's, grows as `1.9^32`.
+pub fn unit_lower_solve(a: &Bounded, x: &Bounded, unit: f64) -> Bounded {
+    let c = a.rows;
+    let t = unit_lower_inverse_f64(&a.v, c);
+    let v = product(&t, &x.v, c);
+    let g = gamma(c + 1, unit.max(F64_UNIT));
+    let coef: Vec<f64> = (0..c * c).map(|i| a.e[i] + g * a.upper(i)).collect();
+    let up = abs(&v);
+    let solved = |flush: f64| {
+        let rhs: Vec<f64> = (0..x.v.len())
+            .map(|i| x.e[i] + g * x.upper(i) + flush)
+            .collect();
+        solve_error(&t, &rhs, &coef, &up, c)
+    };
+    // What a flush loses is of `Y'`, which is within `e` of `v`.
+    let first = sum2(&up, &solved(flushed(&[&up])));
+    let e = solved(2.0 * flushed(&[&first]));
+    Bounded {
+        rows: c,
+        cols: x.cols,
+        v,
+        e,
+    }
+}
+
+/// One block's operands of the fused op, one value head: `a` `[c, c]` strictly lower, `rw`, `qg`
+/// `[c, kd]`, `ru` `[c, vd]`, `p` `[c, c]`, `kdt` `[kd, c]`, `gamma` `[1, 1]`.
+#[derive(Clone, Debug)]
+pub struct WyOperands {
+    pub a: Bounded,
+    pub rw: Bounded,
+    pub ru: Bounded,
+    pub qg: Bounded,
+    pub p: Bounded,
+    pub kdt: Bounded,
+    pub gamma: Bounded,
+}
+
+/// The fused op's operands of one block (`qwen35::delta_wy_wide`, step for step) from its rows of
+/// `q`, `k`, `v`, `g` and `beta`, with their errors.
+pub fn wy_operands(
+    q: &Bounded,
+    k: &Bounded,
+    v: &Bounded,
+    g: &Bounded,
+    beta: &Bounded,
+    u: &WyUnits,
+) -> WyOperands {
+    let c = q.rows;
+    let mut big_g = Bounded::zeros(c, 1);
+    for i in 0..c {
+        let here = g.rows_of(i, 1);
+        let next = if i == 0 {
+            here
+        } else {
+            big_g.rows_of(i - 1, 1).add(&here, u.elem)
+        };
+        big_g.v[i] = next.v[0];
+        big_g.e[i] = next.e[0];
+    }
+    let spread = |by_row: bool| {
+        let at = |x: usize| if by_row { x / c } else { x % c };
+        Bounded {
+            rows: c,
+            cols: c,
+            v: (0..c * c).map(|x| big_g.v[at(x)]).collect(),
+            e: (0..c * c).map(|x| big_g.e[at(x)]).collect(),
+        }
+    };
+    let diff = spread(true).sub(&spread(false), u.elem);
+    let strict = diff.keep(|i, j| i > j).exp(u.elem).keep(|i, j| i > j);
+    let lower = diff.keep(|i, j| i >= j).exp(u.elem).keep(|i, j| i >= j);
+    let kt = k.t();
+    let kbeta = k.scale_rows(beta, u.elem);
+    let grow = big_g.exp(u.elem);
+    let last = big_g.rows_of(c - 1, 1);
+    let lasts = Bounded {
+        rows: c,
+        cols: 1,
+        v: vec![last.v[0]; c],
+        e: vec![last.e[0]; c],
+    };
+    let tail = lasts.sub(&big_g, u.elem).exp(u.elem);
+    WyOperands {
+        a: kbeta.matmul(&kt, u.a).mul(&strict, u.elem),
+        rw: kbeta.scale_rows(&grow, u.elem),
+        ru: v.scale_rows(beta, u.elem),
+        qg: q.scale_rows(&grow, u.elem),
+        p: q.matmul(&kt, u.p).mul(&lower, u.elem),
+        kdt: k.scale_rows(&tail, u.elem).t(),
+        gamma: last.exp(u.elem),
+    }
+}
+
+/// The fused op's state of one value head and what it may be off by. Each block adds a local
+/// error, and a later block carries it by the block's own exact linear map `Phi = gamma I - Kd^T
+/// W`; the maps' product is taken before its magnitudes, so the bound grows across blocks as the
+/// rule itself does (it contracts: `Phi` is a product of `exp(g)(I - beta k k^T)`), not as a chain
+/// of absolute values.
+#[derive(Clone, Debug)]
+pub struct WyState {
+    kd: usize,
+    vd: usize,
+    v: Vec<f64>,
+    /// Each earlier block's local error and the product of the maps of the blocks since.
+    local: Vec<(Vec<f64>, Vec<f64>)>,
+}
+
+impl WyState {
+    /// An exact state `[kd, vd]`.
+    pub fn exact(s: &Bounded) -> Self {
+        assert!(s.e.iter().all(|&e| e == 0.0), "an exact state");
+        Self {
+            kd: s.rows,
+            vd: s.cols,
+            v: s.v.clone(),
+            local: Vec::new(),
+        }
+    }
+
+    /// `|m (S' - S)|`'s bound for an `m` `[r, kd]` (`None`: the identity).
+    fn carried(&self, m: Option<&[f64]>) -> Vec<f64> {
+        let rows = m.map_or(self.kd, |m| m.len() / self.kd);
+        let mut e = vec![0.0; rows * self.vd];
+        for (map, local) in &self.local {
+            let map = match m {
+                Some(m) => abs(&product(m, map, self.kd)),
+                None => abs(map),
+            };
+            e = sum2(&e, &product(&map, local, self.kd));
+        }
+        e
+    }
+
+    pub fn bounded(&self) -> Bounded {
+        Bounded {
+            rows: self.kd,
+            cols: self.vd,
+            v: self.v.clone(),
+            e: self.carried(None),
+        }
+    }
+
+    /// One block of the fused op: its outputs `[c, vd]` with their bound, the state moved on.
+    ///
+    /// With `S'` the computed state, `W'`, `U'` the computed solves (`(I + A')[W' | U'] = [Rw' |
+    /// Ru'] + rho`, [`unit_lower_solve`]), `X0 = T (Ru - Rw S')` and `X' = U' - W' S'`:
+    /// - `X' - X0 = T (e_Ru + e_Rw S' + rho_u + rho_w S' - e_A X')`: the solve's and `A`'s errors
+    ///   act on `V'`, a residual, not on `W` and `U` apart;
+    /// - the op's `V'` is `X'` with its product's and difference's roundings; its distance from
+    ///   `X0` is the local error `l`, and `X0 = V'_exact - W (S' - S)`;
+    /// - the outputs are off by `(Qg - P W)(S' - S) + P l + e_Qg S' + e_P V'` and the fused
+    ///   product's rounding, the state by `Phi (S' - S) + Kd^T l + e_Kd V' + e_gamma S'` and its
+    ///   product's and two element-wise operations'.
+    pub fn block(&mut self, x: &WyOperands, u: &WyUnits) -> Bounded {
+        let (c, kd, vd) = (x.a.rows, self.kd, self.vd);
+        let upper = |b: &Bounded| (0..b.v.len()).map(|i| b.upper(i)).collect::<Vec<_>>();
+        let elem = u.elem.elem.max(F64_UNIT);
+        let t = unit_lower_inverse_f64(&x.a.v, c);
+        let w = unit_lower_solve(&x.a, &x.rw, u.solve);
+        let s_up = sum2(&abs(&self.v), &self.carried(None));
+        // `X0`'s value at the exact state, and its largest at the computed one.
+        let rws = product(&x.rw.v, &self.v, kd);
+        let rhs: Vec<f64> = x.ru.v.iter().zip(&rws).map(|(a, b)| a - b).collect();
+        let fresh = product(&t, &rhs, c);
+        let fresh_up = sum2(&abs(&fresh), &self.carried(Some(&w.v)));
+        // `rho_w S'` and `rho_u`: the solves' backward errors, `A`'s own part apart (on `X'`).
+        let g = gamma(c + 1, u.solve.max(F64_UNIT));
+        let a_up = upper(&x.a);
+        let w_up = upper(&w);
+        let u_hat = unit_lower_solve(&x.a, &x.ru, u.solve);
+        let rho = |r: &Bounded, y: &[f64]| -> Vec<f64> {
+            let flush = flushed(&[y, &upper(r)]);
+            product(&a_up, y, c)
+                .iter()
+                .enumerate()
+                .map(|(i, ay)| r.e[i] + g * (r.upper(i) + ay) + flush)
+                .collect()
+        };
+        let load = sum2(
+            &rho(&x.ru, &upper(&u_hat)),
+            &product(&rho(&x.rw, &w_up), &s_up, kd),
+        );
+        let mut local = solve_error(&t, &load, &x.a.e, &fresh_up, c);
+        let ws = product(&w_up, &s_up, kd);
+        let rec = u.rec.product(kd);
+        let flush = flushed(&[
+            &s_up,
+            &fresh_up,
+            &w_up,
+            &upper(&x.qg),
+            &upper(&x.p),
+            &upper(&x.kdt),
+        ]);
+        for i in 0..c * vd {
+            let m = rec * ws[i] + flush;
+            local[i] += m + elem * (fresh_up[i] + local[i] + m);
+        }
+        let v_up = sum2(&fresh_up, &local);
+        // The outputs.
+        let pw = product(&x.p.v, &w.v, c);
+        let psi: Vec<f64> = x.qg.v.iter().zip(&pw).map(|(a, b)| a - b).collect();
+        let mut oe = self.carried(Some(&psi));
+        let fused = u.rec.product(kd + c);
+        for part in [
+            product(&abs(&x.p.v), &local, c),
+            product(&x.qg.e, &s_up, kd),
+            product(&x.p.e, &v_up, c),
+            product(&upper(&x.qg), &s_up, kd)
+                .iter()
+                .zip(product(&upper(&x.p), &v_up, c))
+                .map(|(a, b)| fused * (a + b) + flush)
+                .collect(),
+        ] {
+            oe = sum2(&oe, &part);
+        }
+        let out = Bounded {
+            rows: c,
+            cols: vd,
+            v: sum2(&product(&x.qg.v, &self.v, kd), &product(&x.p.v, &fresh, c)),
+            e: oe,
+        };
+        // The state.
+        let gamma_v = x.gamma.v[0];
+        let gamma_up = x.gamma.upper(0);
+        let kw = product(&x.kdt.v, &w.v, c);
+        let phi: Vec<f64> = (0..kd * kd)
+            .map(|i| if i / kd == i % kd { gamma_v } else { 0.0 } - kw[i])
+            .collect();
+        let grown = product(&upper(&x.kdt), &v_up, c);
+        let kept = product(&abs(&x.kdt.v), &local, c);
+        let off = product(&x.kdt.e, &v_up, c);
+        let outer = u.rec.product(c);
+        let new: Vec<f64> = (0..kd * vd)
+            .map(|i| {
+                let decayed = gamma_up * s_up[i];
+                let sum = decayed * (1.0 + elem) + grown[i] * (1.0 + outer);
+                kept[i]
+                    + off[i]
+                    + x.gamma.e[0] * s_up[i]
+                    + elem * decayed
+                    + outer * grown[i]
+                    + elem * sum
+                    + flush
+            })
+            .collect();
+        let decayed: Vec<f64> = self.v.iter().map(|s| gamma_v * s).collect();
+        self.v = sum2(&decayed, &product(&x.kdt.v, &fresh, c));
+        for (map, _) in &mut self.local {
+            *map = product(&phi, map, kd);
+        }
+        let eye = (0..kd * kd)
+            .map(|i| f64::from(u8::from(i / kd == i % kd)))
+            .collect();
+        self.local.push((eye, new));
+        out
+    }
+}
+
+/// One value head of the fused chunkwise rule (`qwen35::delta_wy_wide` then `burn_tt::delta_wy`)
+/// over blocks of `block` rows (the last padded with rows of 0, as the card's are): the outputs
+/// `[t, vd]` and the state after, with their bounds. Shapes as [`chunkwise_head`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn wy_head(
+    s: &Bounded,
+    q: &Bounded,
+    k: &Bounded,
+    v: &Bounded,
+    g: &Bounded,
+    beta: &Bounded,
+    block: usize,
+    u: &WyUnits,
+) -> (Bounded, Bounded) {
+    let t = q.rows;
+    let mut st = WyState::exact(s);
+    let (mut ov, mut oe) = (Vec::new(), Vec::new());
+    for start in (0..t).step_by(block) {
+        let c = block.min(t - start);
+        let rows = |x: &Bounded| {
+            let mut b = x.rows_of(start, c);
+            b.rows = block;
+            b.v.resize(block * x.cols, 0.0);
+            b.e.resize(block * x.cols, 0.0);
+            b
+        };
+        let x = wy_operands(&rows(q), &rows(k), &rows(v), &rows(g), &rows(beta), u);
+        let out = st.block(&x, u);
+        ov.extend_from_slice(&out.v[..c * s.cols]);
+        oe.extend_from_slice(&out.e[..c * s.cols]);
+    }
+    let out = Bounded {
+        rows: t,
+        cols: s.cols,
+        v: ov,
+        e: oe,
+    };
+    (out, st.bounded())
+}
+
 /// The token-at-a-time rule in f64 for one value head (the exact value to f64's rounding, a
 /// cross-check of [`chunkwise_head`]'s): the outputs `[t, vd]` and the state after.
 #[allow(clippy::too_many_arguments)]
@@ -511,4 +952,70 @@ pub fn sequential_head(
         }
     }
     (out, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uniform(seed: u64, n: usize, lo: f64, hi: f64) -> Vec<f64> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                f64::from((lo + (hi - lo) * ((x >> 40) as f64 / (1u64 << 24) as f64)) as f32)
+            })
+            .collect()
+    }
+
+    fn unit_rows(mut v: Vec<f64>, w: usize) -> Vec<f64> {
+        for r in v.chunks_mut(w) {
+            let n = r.iter().map(|x| x * x).sum::<f64>().sqrt();
+            r.iter_mut().for_each(|x| *x = f64::from((*x / n) as f32));
+        }
+        v
+    }
+
+    /// [`wy_head`] in f64 is the token-at-a-time rule (to f64's rounding), alike keys, padding, a
+    /// row whose decay underflows and one that does not decay among them.
+    #[test]
+    fn the_fused_form_is_the_token_rule_in_f64() {
+        let (t, kd, vd) = (70, 32, 16);
+        for mix in [0.0, 0.95] {
+            let shared = uniform(1, kd, -1.0, 1.0);
+            let k = uniform(2, t * kd, -1.0, 1.0)
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (1.0 - mix) * x + mix * shared[i % kd])
+                .collect();
+            let (k, q) = (
+                unit_rows(k, kd),
+                unit_rows(uniform(3, t * kd, -1.0, 1.0), kd),
+            );
+            let (v, s) = (
+                uniform(4, t * vd, -1.0, 1.0),
+                uniform(5, kd * vd, -0.3, 0.3),
+            );
+            let (mut g, beta) = (uniform(6, t, -0.1, 0.0), uniform(7, t, 0.9, 1.0));
+            (g[3], g[4]) = (-200.0, 0.0);
+            let b = |r, c, v: &Vec<f64>| Bounded::exact(r, c, v.clone());
+            let (o, st) = wy_head(
+                &b(kd, vd, &s),
+                &b(t, kd, &q),
+                &b(t, kd, &k),
+                &b(t, vd, &v),
+                &b(t, 1, &g),
+                &b(t, 1, &beta),
+                32,
+                &WyUnits::F64,
+            );
+            let (wo, ws) = sequential_head(&s, &q, &k, &v, &g, &beta, kd, vd);
+            let off =
+                |a: &[f64], b: &[f64]| a.iter().zip(b).fold(0f64, |m, (x, y)| m.max((x - y).abs()));
+            assert!(off(&o.v, &wo) < 1e-12, "{} {}", mix, off(&o.v, &wo));
+            assert!(off(&st.v, &ws) < 1e-12, "{} {}", mix, off(&st.v, &ws));
+        }
+    }
 }

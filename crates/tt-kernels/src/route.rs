@@ -12,7 +12,8 @@
 //! **Capacity.** `P = ceil(t k / 32) + E` pages, fixed by the shapes and never by the data, so a
 //! captured trace replays it with whatever ids it finds. The pages used are at most
 //! `ceil(t k / 32) + E - ceil(E / 32)` (each nonempty expert wastes at most 31 slots), so the last
-//! page is always unused: the slot of a pick not on the card.
+//! page is always unused: the slot of a pick not on the card. Used pages come first, in ascending
+//! expert; every page past them names [`Unused`]'s block.
 
 use crate::index::Repeats;
 use crate::session::Session;

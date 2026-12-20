@@ -425,7 +425,7 @@ fn measure<T: tt_device::Transport>(s: &mut Session<T>, path: Path, c: &Case) ->
 
 /// The same two paths with one unit reading: whether a face row costs its mover's work (the same
 /// here as over the grid) or the card's GDDR under 120 units of 64-byte reads (dearer there).
-/// `docs/plans/mover-read-cost.md`, phase 0.
+/// `docs/learnings/performance-log.md`, "What one read costs the mover".
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),

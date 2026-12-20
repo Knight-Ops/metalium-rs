@@ -12706,6 +12706,80 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
+        self.matmul_grouped_skipping(a, b, pid, block, mode, fidelity, out_elem, None)
+    }
+
+    /// [`Session::matmul_grouped`] with the pages that name block `skip` or past it taken to hold
+    /// no tokens (`docs/plans/operand-reuse.md` R1): they read nothing and their rows are
+    /// undefined, but the last page's (the slot a pick not on the card reads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_skipping(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        skip: Option<usize>,
+    ) -> Result<DramTensor, TensorError> {
+        let (tensor::Work { out: c, jobs, desc }, units, _) =
+            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip)?;
+        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
+        // and `N` the result's in both modes.
+        self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
+        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+            Ok(()) => {
+                c.set_pad(tensor::Pad::Undefined);
+                Ok(c)
+            }
+            Err(e) => {
+                if let Ok(d) = self.dram_state() {
+                    d.alloc.free(&c.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// What [`Session::matmul_grouped_skipping`] would read and write, unit by unit, were the pages'
+    /// ids `pid_values` (one a page, as the card finds them): its jobs built and not run, each
+    /// indexed gather resolved by its page's id (`tensor::grouped_bytes`). The host's count of
+    /// `docs/plans/operand-reuse.md` R1; a capture's own (`profile_mode::OpBytes`) reads
+    /// every id as 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_bytes(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        skip: Option<usize>,
+        pid_values: &[u32],
+    ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
+        let (work, units, slot) =
+            self.grouped_work(a, b, pid, block, mode, fidelity, tensor::Elem::F32, skip)?;
+        let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
+        self.dram_state()?.alloc.free(&work.out.placement);
+        Ok(bytes)
+    }
+
+    /// A grouped product's work, its units and the indices' slot, not submitted.
+    #[allow(clippy::too_many_arguments)]
+    fn grouped_work(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        skip: Option<usize>,
+    ) -> Result<(tensor::Work, usize, u64), TensorError> {
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
@@ -12747,6 +12821,7 @@ impl<T: Transport> Session<T> {
                 units,
                 slot,
                 out,
+                skip,
             )
         });
         crate::l1::set_arena_end(arena_was);
@@ -12758,22 +12833,7 @@ impl<T: Transport> Session<T> {
             top: planned.top.max(end),
             need: planned.need + tt_isa::dm::TILE_SLOT,
         });
-        let tensor::Work { out: c, jobs, desc } = work?;
-        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
-        // and `N` the result's in both modes.
-        self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
-        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
-            Ok(()) => {
-                c.set_pad(tensor::Pad::Undefined);
-                Ok(c)
-            }
-            Err(e) => {
-                if let Ok(d) = self.dram_state() {
-                    d.alloc.free(&c.placement);
-                }
-                Err(e)
-            }
-        }
+        Ok((work?, units, slot))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13136,12 +13196,15 @@ impl<T: Transport> Session<T> {
     /// The chunkwise delta rule's in-order part over `items`' value heads and blocks, as one op
     /// ([`crate::delta_blocks::delta_blocks`]): each block's outputs into whole tiles of the returned
     /// `[out_rows, out_cols]` F32 tensor (padding undefined), each head's state into `s_out` where
-    /// given (`s` itself, in place), else into a new tensor, returned second. One head a job, a unit
-    /// a head while there are units.
+    /// given (`s` itself, in place), else into a new tensor, returned second. `operands` are
+    /// `[s, w, u, qg, p, kdt, gamma, a]`, `w` and `u` the right-hand sides the op solves `W` and `U`
+    /// from. A head's value columns may be split over several jobs
+    /// ([`crate::delta_blocks::slices`]: as many as divide its tiles while every job has a unit),
+    /// each job a slice's state, `U` and outputs, bit for bit the head's own columns there.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_blocks_with(
         &mut self,
-        operands: [&DramTensor; 7],
+        operands: [&DramTensor; 8],
         s_out: Option<&DramTensor>,
         items: &[crate::delta_blocks::Item],
         out_dims: [usize; 2],
@@ -13152,7 +13215,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         let [kd, vd] = dims;
         let work = items.len() * 3 * (kd / 32) * (vd / 32);
-        let units = self.spread_for(work).min(items.len()).max(1);
+        let spread = self.spread_for(work).max(1);
+        let n = crate::delta_blocks::slices(items.len(), [kd, vd], spread);
+        let items = &crate::delta_blocks::sliced(items, vd, n)[..];
+        let dims = [kd, vd / n];
+        let units = spread.min(items.len()).max(1);
         let (work, fresh) = self.dram_state().and_then(|s| {
             crate::delta_blocks::delta_blocks(
                 &mut s.alloc,
@@ -13166,11 +13233,14 @@ impl<T: Transport> Session<T> {
             )
         })?;
         let units = units.min(work.jobs.len()).max(1);
-        // Four products a block and head, `W S`, `Qg S`, `P V'` and `Kd^T V'`: `2 32 kd vd` each
-        // but `P V'`'s `2 32 32 vd`.
+        // Four products a block and job, `W S`, `Qg S`, `P V'` and `Kd^T V'`: `2 32 kd vd` each
+        // but `P V'`'s `2 32 32 vd` (`vd` a job's); the forward substitution's
+        // `2 (32 31 / 2) (kd + vd)` beside them (on the SFPU).
         let blocks: usize = items.iter().map(|it| it.blocks.len()).sum();
         let b = crate::delta_blocks::BLOCK as u64;
-        let per = 2 * b * vd as u64 * (3 * kd as u64 + b);
+        let (kd, jvd) = (kd as u64, dims[1] as u64);
+        let solved = b * (b - 1) * (kd + jvd);
+        let per = 2 * b * jvd * (3 * kd + b) + solved;
         self.note_flops(blocks as u64 * per);
         match self.execute_on(work, units, budget) {
             Ok(out) => {

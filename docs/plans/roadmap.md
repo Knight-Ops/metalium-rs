@@ -110,10 +110,9 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   The card runs 2.4x over the estimate, so R1-R4 leave 12-15 s at 2,048 rows unless that gap closes (§4.4). The gap is explained (§4.5):
   ~23.5 us an op and 0.19 us for every read inside an entry, so about a quarter of a row's time is units reading face rows
   one by one. R6 (BF16 `A`, HiFi2) is parked: three quarters of a page is its reads, not its arithmetic (`step382`).
-- [ ] **What one read costs the mover** ([mover-read-cost.md](mover-read-cost.md), spec 2026-12-19). Phase 0 ran on card 0
-  (2026-12-20, runs 1797726158, 1797726390, 1797726411). On one unit a 64-byte `SELECT_ROWS` read takes 217 cycles and a bare
-  loop 99.6 (cap 8), so ~117 are the mover's software. The bare loop on all 120 units is not measured yet: its units did not
-  overlap (1,152-byte reads added up to 1,283-2,048 GB/s, above the card's 512). It decides whether GDDR can serve a faster loop.
+- [x] **What one read costs the mover** (2026-12-20): killed for face rows. 120 units reading 64 bytes at a time get ~45 GB/s with a bare loop
+  as with `SELECT_ROWS`, so a cheaper read in the mover saves nothing ([log](../learnings/performance-log.md#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0)). Reading
+  rows whole is what is left (row layout, next item).
 - [ ] **Row layout for row-routed activations** ([row-layout.md](row-layout.md), spec 2026-12-19, awaiting the
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
@@ -671,6 +670,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **One target directory a feature set** (`CARGO_TARGET_DIR` per `--profile` / `--feature` in `xtask/src/silicon.rs`): ~2 min rebuilds today.
 - [ ] **Weights loaded once a session** (a 1.7B reload costs 60-90 s a run).
 - [ ] **One command a change:** pick and run the affected gates on card 0, ttsim spikes first.
+- [x] **Decide the fused delta rule on the card** ([compute-bound-prefill.md](compute-bound-prefill.md) Q3): kept. Four layers
+  prefill 12.8% faster on card 0 (2026-12-19); on two cards the whole model's agreement in 32-row chunks passes and an 8k
+  prefill takes 41.88 s against 47.76, main's other changes included (2026-12-20). The knob `TT_DELTA_WY` and the
+  products' route are deleted.
 - [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`. **Make it predict time** (owner, 2026-12-17; after Qwen4's 6.13a runs at blocks of 64 and of 4 are in; on 6.13a the
   dummy counted +17% entries for WY where the card ran 11% faster, because the token-at-a-time op's cost is its in-L1
   loop, which entries do not price):
@@ -719,6 +722,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     the block residual: 1,016 tokens in 19.03 s, -33.4%);
     the 8K-token target (2-3 s) needs chunks of hundreds of rows, so a trace that does not grow with rows
     ([inkling-codesign-loop.md](inkling-codesign-loop.md)).
+  - [ ] **Grouped experts' unused pages skipped: the prefill gain** ([operand-reuse.md](operand-reuse.md) R1; built, its
+    gates passed on card 0, `1797717840`): time both models' prefill before and after.
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
   - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,

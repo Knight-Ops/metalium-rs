@@ -62,7 +62,7 @@ mod views;
 pub use error::TtError;
 pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMode};
 pub use numerics::{numerics, with_numerics, Numerics};
-pub use ops::delta_rule::{delta_blocks, delta_rule};
+pub use ops::delta_rule::{delta_rule, delta_wy};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
@@ -92,6 +92,8 @@ pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,
     strictly, with_report, OpStat, Report, ServerStat,
 };
+#[doc(hidden)]
+pub use server::one_card_unused;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BufferId,
     CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine,

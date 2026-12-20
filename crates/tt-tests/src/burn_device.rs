@@ -769,10 +769,11 @@ fn sim_chips_factory(
             block: usize,
             mode: tt_kernels::tensor::Routed,
             fidelity: Option<tt_kernels::matmul::Fidelity>,
+            skip: Option<usize>,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             let f = fidelity.unwrap_or(self.config.fidelity);
             self.buffers
-                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f)
+                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f, skip)
         }
         fn route_pages(
             &mut self,
@@ -784,7 +785,7 @@ fn sim_chips_factory(
                 &mut self.session,
                 ids,
                 experts,
-                tt_kernels::route::Unused::LastExpert,
+                burn_tt::one_card_unused(halves),
                 halves.then_some(experts / 2),
             )
         }
@@ -856,7 +857,7 @@ fn sim_chips_factory(
         }
         fn delta_blocks(
             &mut self,
-            operands: [burn_tt::BufferId; 7],
+            operands: [burn_tt::BufferId; 8],
             in_place: bool,
             items: &[tt_kernels::delta_blocks::Item],
             out: [usize; 2],
