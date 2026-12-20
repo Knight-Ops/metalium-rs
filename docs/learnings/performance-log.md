@@ -609,6 +609,21 @@ Gates: `step245_measured_block` (`a_measurement_in_a_full_cache_times_every_cand
 
 The refusal for copying over the capture is closed by the second repair, but it was seen once and no gate reproduces it.
 
+On card 0 with a quiet host, two takes of two builds each (four layers, 256-row chunks, a new choices file a build: `1797792082`,
+`1797792278`; `1797793959`, `1797794159`): no candidate skipped and no product unmeasured in any of the four, and one capture a build scattered
+among the decode step's programs and taken again, as designed.
+
+**Both takes missed their filed line**, which asked two builds for equally fast blocks:
+
+- **The first** allowed no refused capture at all, and could not compare two blocks that were not both timed in one build. It was refiled: each
+  build's own choice within 3% of the other's.
+- **The second** missed on one product of 14: `[32, 4, 66]` got `8x2x8` at 46.48 us in one build and `8x3x7` at 48.02 us in the other, 3.3% apart.
+
+**A limit of the search, which main has too:** it can stop at a slightly slower block. It climbs from the fastest candidates to their
+direct neighbours while a step gains 1%. `8x2x8` is diagonal to `8x3x7`, so a climb that ends at `8x3x7` need not have timed it. It was the
+faster one in both takes. That product runs once an attention layer, so the miss costs about 8 us of a 388 ms chunk on a
+20-layer stage (0.002%). The search is left as it is.
+
 ## Qwen4-35B-A3B: a layer pipeline over the two cards (2026-12-20, cards 0 and 1)
 
 Layers 0-19 whole on card 0 and 20-39 on card 1, a prompt's chunks overlapped, against every layer on both cards with the experts dealt by id. Performance contract, 8,192 tokens in 256-row chunks,
