@@ -40,6 +40,9 @@
 //!   a later list's placement could evict an earlier list's programs of the same op, and its
 //!   own placement be refused after partners' lists were queued, which then wait forever.
 //! * **Invalidated** whenever the tile is reset ([`ProgramCache::clear`]).
+//! * **Settled** by a segmented trace replayed again and again ([`ProgramCache::settle`]): its replay
+//!   leaves the programs it found, so what its walk records (pins, use order, fences, counters) is
+//!   the same each time, kept once and put back whole.
 //! * **Fenced** where a copy queued behind what is in flight took a program's place
 //!   ([`ProgramCache::restore_queued`]: a segmented trace's B-mover copies): the bytes of what it
 //!   evicted that it does not cover are given to nothing until [`ProgramCache::unpin_all`], since a
@@ -63,6 +66,28 @@ pub struct CacheStats {
     pub held_evicted_bytes: u64,
     /// Programs too large to admit.
     pub bypassed: u64,
+}
+
+impl CacheStats {
+    fn each(self, o: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        CacheStats {
+            hits: f(self.hits, o.hits),
+            misses: f(self.misses, o.misses),
+            bytes_uploaded: f(self.bytes_uploaded, o.bytes_uploaded),
+            evictions: f(self.evictions, o.evictions),
+            held_evictions: f(self.held_evictions, o.held_evictions),
+            held_evicted_bytes: f(self.held_evicted_bytes, o.held_evicted_bytes),
+            bypassed: f(self.bypassed, o.bypassed),
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        self.each(before, |a, b| a - b)
+    }
+
+    fn add(&mut self, more: Self) {
+        *self = self.each(more, |a, b| a + b);
+    }
 }
 
 /// What a placement or a restore did, as an [`Event`] records it.
@@ -286,6 +311,7 @@ pub enum CacheError {
     Full { bytes: u64 },
 }
 
+#[derive(Clone)]
 struct Resident {
     words: Arc<[u32]>,
     hash: u64,
@@ -301,7 +327,47 @@ struct Resident {
     reserved: bool,
 }
 
+/// What one replay of a segmented trace does to a cache that the same trace's last replay left, with
+/// nothing between ([`ProgramCache::settle`]): all of it relative, so each such replay repeats it.
+/// A few words a resident program, and the cache's region bounds those.
+#[derive(Clone, Debug)]
+pub struct Settled {
+    /// The cache's [`ProgramCache::edits`] it holds at, and only there.
+    edits: u64,
+    /// For each resident, by index: how far past the clock the replay last used it, none if never.
+    uses: Vec<Option<u64>>,
+    clock: u64,
+    changes: u64,
+    stats: CacheStats,
+    /// The free ranges and the fences while the replay runs.
+    free: BTreeMap<u64, u64>,
+    fenced: Vec<(u64, u64)>,
+}
+
+impl Settled {
+    /// The bytes it keeps on the host, about.
+    pub fn host_bytes(&self) -> u64 {
+        (self.uses.len() * 16 + (self.free.len() + self.fenced.len()) * 16) as u64
+    }
+
+    /// For a gate: the same with its last used program's use forgotten and its fences dropped, as a
+    /// wrong record would have it.
+    #[doc(hidden)]
+    pub fn probe_wrong(&mut self) {
+        if let Some(u) = self.uses.iter_mut().rev().find(|u| u.is_some()) {
+            *u = None;
+        }
+        self.fenced.clear();
+    }
+}
+
+/// A cache before a replay's walk, for [`ProgramCache::settle`].
+pub struct Before {
+    cache: ProgramCache,
+}
+
 /// One tile's program cache: see the module documentation.
+#[derive(Clone)]
 pub struct ProgramCache {
     region: Region,
     /// Free byte ranges, `offset -> bytes`, coalesced.
@@ -316,6 +382,15 @@ pub struct ProgramCache {
     /// Moved on whenever a program may have left or lost its holds (an eviction, a
     /// release, a clear): a trace restored at the same count needs no restoring.
     changes: u64,
+    /// Moved on by every call that may change what is resident, held, protected, reserved or last
+    /// used: at the same count the cache is as it was, but for what [`ProgramCache::unpin_all`]
+    /// and [`ProgramCache::replay_settled`] do, which repeat themselves.
+    edits: u64,
+    /// Nothing is pinned or fenced ([`ProgramCache::unpin_all`] ran last).
+    idle: bool,
+    /// Whether anything may be protected: [`ProgramCache::protected_across`] costs nothing where
+    /// nothing is.
+    any_protected: bool,
     /// Every call, while logging ([`ProgramCache::set_log`]).
     log: Option<Vec<Event>>,
     /// Byte ranges `(offset, bytes)` taken out of `free` though nothing resident covers them: what
@@ -361,6 +436,9 @@ impl ProgramCache {
             stats: CacheStats::default(),
             clears: 0,
             changes: 0,
+            edits: 0,
+            idle: true,
+            any_protected: false,
             log: None,
             fenced: Vec::new(),
             reserving: false,
@@ -461,6 +539,8 @@ impl ProgramCache {
         h: u64,
         held_too: bool,
     ) -> Result<Placed, CacheError> {
+        self.edits += 1;
+        self.idle = false;
         if !self.admits(words.len()) {
             self.stats.bypassed += 1;
             return Ok(Placed::Bypass);
@@ -561,6 +641,7 @@ impl ProgramCache {
     /// both, rather than rebuilt (a restore evicts many; a rebuild a time cost a 120-unit
     /// generation tens of milliseconds, `docs/plans/roadmap.md` item 1a).
     fn evict(&mut self, i: usize) {
+        self.edits += 1;
         let last = self.resident.len() - 1;
         let r = self.resident.swap_remove(i);
         if let Some(v) = self.by_hash.get_mut(&r.hash) {
@@ -591,6 +672,7 @@ impl ProgramCache {
     /// placed after it, until [`ProgramCache::release`]. Returns whether one
     /// is there.
     pub fn hold(&mut self, at: u64) -> bool {
+        self.edits += 1;
         self.note(|c| Event::Hold {
             hash: c.hash_at(at),
             at,
@@ -620,6 +702,7 @@ impl ProgramCache {
 
     /// One trace no longer names the program at `at`.
     pub fn release(&mut self, at: u64) {
+        self.edits += 1;
         self.note(|c| Event::Release {
             hash: c.hash_at(at),
             at,
@@ -639,6 +722,8 @@ impl ProgramCache {
     /// The capture in progress holds the program at `at`: it stays until
     /// [`ProgramCache::unprotect_all`].
     pub fn protect(&mut self, at: u64) {
+        self.edits += 1;
+        self.any_protected = true;
         self.note(|c| Event::Protect {
             hash: c.hash_at(at),
             at,
@@ -651,6 +736,8 @@ impl ProgramCache {
     /// The capture ended: its programs are held as any trace's are.
     pub fn unprotect_all(&mut self) {
         self.note(|_| Event::UnprotectAll);
+        self.edits += 1;
+        self.any_protected = false;
         for r in &mut self.resident {
             r.protected = false;
         }
@@ -695,6 +782,8 @@ impl ProgramCache {
         evict: bool,
     ) -> Result<Placed, CacheError> {
         let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
+        self.edits += 1;
+        self.idle = false;
         self.clock += 1;
         let hit = self.by_hash.get(&h).and_then(|v| {
             v.iter().copied().find(|&i| {
@@ -780,6 +869,8 @@ impl ProgramCache {
         at: u64,
     ) -> Result<Placed, CacheError> {
         let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
+        self.edits += 1;
+        self.idle = false;
         self.clock += 1;
         let hit = self.by_hash.get(&h).and_then(|v| {
             v.iter().copied().find(|&i| {
@@ -881,8 +972,126 @@ impl ProgramCache {
         self.fenced = kept;
     }
 
+    /// The count that says whether anything but the same trace's replay touched the cache.
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    /// The cache as it is before a replay's walk, for [`ProgramCache::settle`] after it.
+    pub fn before(&self) -> Before {
+        Before {
+            cache: ProgramCache {
+                log: None,
+                ..self.clone()
+            },
+        }
+    }
+
+    /// What the walk since `before` did, if a replay that finds the cache as this one leaves it
+    /// would do exactly the same: the walk began with nothing in flight, and the programs resident,
+    /// their addresses and holds are what they were. `None` otherwise (the trace's first replay
+    /// after anything else used the cache), and while logging: a log holds every call.
+    pub fn settle(&self, before: &Before) -> Option<Settled> {
+        let b = &before.cache;
+        let programs = |c: &ProgramCache| {
+            let mut v: Vec<_> = c
+                .resident
+                .iter()
+                .map(|r| (r.at, r.hash, r.words.len(), r.held, r.protected, r.reserved))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        if !b.idle || b.any_protected || b.any_reserved || self.log.is_some() {
+            return None;
+        }
+        if b.clears != self.clears || programs(b) != programs(self) {
+            return None;
+        }
+        Some(Settled {
+            edits: self.edits,
+            uses: self
+                .resident
+                .iter()
+                .map(|r| r.last_use.checked_sub(b.clock).filter(|&d| d > 0))
+                .collect(),
+            clock: self.clock - b.clock,
+            changes: self.changes - b.changes,
+            stats: self.stats.since(b.stats),
+            free: self.free.clone(),
+            fenced: self.fenced.clone(),
+        })
+    }
+
+    /// Would [`ProgramCache::replay_settled`] take `s`: nothing touched the cache since the replay
+    /// it records, and nothing of it is in flight.
+    pub fn is_settled(&self, s: &Settled) -> bool {
+        self.edits == s.edits && self.idle && self.log.is_none()
+    }
+
+    /// Record a replay of the trace `s` is of, as its walk would ([`ProgramCache::is_settled`]
+    /// first): the programs it used pinned and last used in its order, its fences up.
+    pub fn replay_settled(&mut self, s: &Settled) {
+        assert!(
+            self.is_settled(s),
+            "a settled replay of a cache since touched"
+        );
+        for (r, used) in self.resident.iter_mut().zip(&s.uses) {
+            if let Some(d) = used {
+                r.last_use = self.clock + d;
+                r.pinned = true;
+            }
+        }
+        self.clock += s.clock;
+        self.changes += s.changes;
+        self.stats.add(s.stats);
+        self.free.clone_from(&s.free);
+        self.fenced.clone_from(&s.fenced);
+        self.idle = false;
+    }
+
+    /// How `self` and `other` differ in anything a later call could tell, by name; the order
+    /// residents lie in is not.
+    pub fn differs(&self, other: &ProgramCache) -> Option<&'static str> {
+        let programs = |c: &ProgramCache| {
+            let mut v: Vec<_> = c
+                .resident
+                .iter()
+                .map(|r| {
+                    let flags = (r.held, r.pinned, r.protected, r.reserved);
+                    (r.at, r.hash, r.words.len(), r.last_use, flags)
+                })
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let fences = |c: &ProgramCache| {
+            let mut v = BTreeMap::new();
+            c.fenced
+                .iter()
+                .for_each(|&(at, len)| release(&mut v, at, len));
+            v
+        };
+        let what = [
+            (programs(self) != programs(other), "the resident programs"),
+            (self.free != other.free, "the free ranges"),
+            (fences(self) != fences(other), "the fenced ranges"),
+            (self.clock != other.clock, "the clock"),
+            (
+                (self.clears, self.changes) != (other.clears, other.changes),
+                "the change counts",
+            ),
+            (self.stats != other.stats, "the counters"),
+            (self.idle != other.idle, "whether anything is in flight"),
+        ];
+        what.into_iter().find(|w| w.0).map(|w| w.1)
+    }
+
     /// Does a program the capture in progress protects lie in `[at, at + bytes)`?
     pub fn protected_across(&self, at: u64, bytes: u64) -> bool {
+        if !self.any_protected {
+            return false;
+        }
         self.resident.iter().any(|r| {
             let len = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
             r.protected && r.at < at + bytes && at < r.at + len
@@ -897,6 +1106,7 @@ impl ProgramCache {
     /// Nothing in flight names any program any more: the fenced bytes are free again too.
     pub fn unpin_all(&mut self) {
         self.note(|_| Event::UnpinAll);
+        self.idle = true;
         for r in &mut self.resident {
             r.pinned = false;
         }
@@ -911,6 +1121,7 @@ impl ProgramCache {
     /// resident together until every unit's lists are queued.
     pub fn set_reserving(&mut self, on: bool) {
         self.note(|_| Event::Reserving(on));
+        self.edits += 1;
         self.reserving = on;
         self.any_reserved |= on;
     }
@@ -921,6 +1132,7 @@ impl ProgramCache {
             return;
         }
         self.note(|_| Event::UnreserveAll);
+        self.edits += 1;
         (self.reserving, self.any_reserved) = (false, false);
         for r in &mut self.resident {
             r.reserved = false;
@@ -971,6 +1183,7 @@ impl ProgramCache {
         let mut resized = ProgramCache::new(region);
         resized.stats = self.stats;
         (resized.clears, resized.changes) = (self.clears, self.changes);
+        resized.edits = self.edits + 1;
         resized.log = self.log.take();
         *self = resized;
     }
@@ -980,11 +1193,13 @@ impl ProgramCache {
     pub fn clear(&mut self) {
         self.note(|_| Event::Clear);
         let (stats, clears, changes) = (self.stats, self.clears + 1, self.changes + 1);
+        let edits = self.edits + 1;
         let log = self.log.take();
         *self = ProgramCache::new(self.region);
         self.stats = stats;
         self.clears = clears;
         self.changes = changes;
+        self.edits = edits;
         self.log = log;
     }
 
@@ -1666,6 +1881,150 @@ mod tests {
         c.set_log(true);
         c.unreserve_all();
         assert!(c.take_log().is_empty());
+    }
+
+    /// A segmented trace: its first programs, each clear of the others, then copies over them and
+    /// each other, at addresses of their own.
+    type Traced = (Vec<(u64, Arc<[u32]>, u64)>, Vec<(u64, Arc<[u32]>, u64)>);
+
+    fn random_trace(r: &mut impl FnMut(u64) -> u64, base: u64, bytes: u64, tag: u32) -> Traced {
+        let made = |tag: u32, at: u64, len: u64| {
+            let words: Arc<[u32]> = prog(tag, len as usize / 4).into();
+            let h = hash(&words);
+            (base + at, words, h)
+        };
+        let (mut first, mut at, mut n) = (Vec::new(), 0, tag);
+        loop {
+            at += 16 * r(4);
+            let len = 16 * (1 + r(8));
+            if at + len > bytes {
+                break;
+            }
+            n += 1;
+            first.push(made(n, at, len));
+            at += len;
+        }
+        let mut copies: Vec<(u64, Arc<[u32]>, u64)> = Vec::new();
+        for _ in 0..3 + r(20) {
+            // Some copied twice: the stream copies back what it copied over.
+            if !copies.is_empty() && r(3) == 0 {
+                copies.push(copies[r(copies.len() as u64) as usize].clone());
+                continue;
+            }
+            let len = 16 * (1 + r(8));
+            n += 1;
+            copies.push(made(n, 16 * r((bytes - len) / 16 + 1), len));
+        }
+        (first, copies)
+    }
+
+    fn walk(c: &mut ProgramCache, t: &Traced) {
+        for (at, words, h) in t.0.iter().chain(&t.1) {
+            c.restore_queued(words, *h, *at).unwrap();
+        }
+    }
+
+    /// The kept record of a trace's replay against its walk, over random traces, replays in a row
+    /// and everything else a cache is asked between them.
+    #[test]
+    fn a_settled_replay_records_what_its_walk_does() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut r = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let (mut kept, mut again) = (0, 0);
+        for round in 0..300u32 {
+            let bytes = 16 * (32 + r(64));
+            let mut c = ProgramCache::new(region(bytes));
+            let traces = [1, 2]
+                .map(|k| random_trace(&mut r, c.region().base, bytes, round % 7 * 64 + k * 1000));
+            let mut settled: [Option<Settled>; 2] = [None, None];
+            let mut walked: [Option<u64>; 2] = [None, None];
+            for step in 0..40 {
+                let k = (r(8) == 0) as usize;
+                if let Some(s) = settled[k].as_ref().filter(|s| c.is_settled(s)) {
+                    let mut by_walk = c.clone();
+                    walk(&mut by_walk, &traces[k]);
+                    c.replay_settled(s);
+                    assert_eq!(by_walk.differs(&c), None, "round {round}, step {step}");
+                    assert!(s.host_bytes() <= bytes * 4, "bounded by the region");
+                    kept += 1;
+                } else {
+                    let before = (walked[k] == Some(c.edits())).then(|| c.before());
+                    again += before.is_some() as u32;
+                    walk(&mut c, &traces[k]);
+                    walked[k] = Some(c.edits());
+                    settled[k] = before.and_then(|b| c.settle(&b));
+                }
+                // In flight, nothing may be settled: the next replay's fences add to these.
+                assert!(settled.iter().flatten().all(|s| !c.is_settled(s)));
+                if r(12) != 0 {
+                    c.unpin_all();
+                }
+                let (edits, programs, op) = (c.edits(), c.resident.len(), r(14));
+                match op {
+                    0 => drop(c.place(&prog(50_000 + r(40) as u32, 4 * (1 + r(8) as usize)))),
+                    1 => c.clear(),
+                    2 => c.clear_unheld(),
+                    3 => {
+                        c.unpin_all();
+                        c.clear_unprotected();
+                    }
+                    4 => {
+                        let at = c.resident.first().map_or(0, |p| p.at);
+                        c.hold(at);
+                        c.release(at);
+                    }
+                    5 => {
+                        let at = c.resident.first().map_or(0, |p| p.at);
+                        c.protect(at);
+                        assert!(settled.iter().flatten().all(|s| !c.is_settled(s)));
+                        c.unprotect_all();
+                    }
+                    _ => continue,
+                }
+                // Clearing what nothing holds may find nothing: the cache is untouched then.
+                assert_eq!(
+                    edits != c.edits(),
+                    !(2..=3).contains(&op) || programs != c.resident.len()
+                );
+                assert!(
+                    edits == c.edits() || settled.iter().flatten().all(|s| !c.is_settled(s)),
+                    "a cache that was touched is walked again"
+                );
+            }
+        }
+        assert!(kept > 1000 && again > 300, "{kept} kept, {again} recorded");
+    }
+
+    /// The check's control: a record with one use forgotten and no fences is told from the walk.
+    #[test]
+    fn a_wrong_settled_record_differs_from_the_walk() {
+        let mut c = ProgramCache::new(region(0x100));
+        let base = c.region().base;
+        let p = |tag, at, words| {
+            let w: Arc<[u32]> = prog(tag, words).into();
+            (base + at, w.clone(), hash(&w))
+        };
+        // The second program lies over half of the first: the other half is fenced.
+        let t: Traced = (vec![p(1, 0, 32)], vec![p(2, 0x40, 16)]);
+        walk(&mut c, &t);
+        c.unpin_all();
+        let before = c.before();
+        walk(&mut c, &t);
+        let mut s = c.settle(&before).expect("the same programs again");
+        c.unpin_all();
+        let mut by_walk = c.clone();
+        walk(&mut by_walk, &t);
+        let mut right = c.clone();
+        right.replay_settled(&s);
+        assert_eq!(by_walk.differs(&right), None);
+        s.probe_wrong();
+        c.replay_settled(&s);
+        assert_eq!(by_walk.differs(&c), Some("the resident programs"));
     }
 }
 

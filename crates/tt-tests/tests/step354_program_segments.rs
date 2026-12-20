@@ -17,6 +17,11 @@
 //! - **With the host restoring** the first segment's programs (`Session::set_mover_restore(false)`)
 //!   the same holds: the copies in the stream read the program store either way.
 //!
+//! - **Replays in a row keep their records** (`ProgramCache::settle`): from the third on the host
+//!   does not walk the trace's programs again, each kept record checked against the walk
+//!   (`check_replay_records`). An eager op, the other trace's replay or a cleared cache between two
+//!   makes the next one walk, and every output stays the eager one.
+//!
 //! Watched failing (the simulator only: on silicon a wrong program can hang a core): with the
 //! copies left out of the stream (`probe_skip_stream_restore`), a replay runs what the first
 //! segment left at the later segments' addresses, and its outputs are not the eager ones, or the
@@ -239,6 +244,166 @@ fn a_trace_whose_programs_outgrow_the_cache_replays_as_the_eager_ops() {
             "{} copies of {} bytes a replay; replays against eager: {:?}",
             run.copies, run.copy_bytes, run.same
         );
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Trace `a` replayed `n` times in a row, each on a new input: the replays whose records were kept.
+fn in_a_row<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    a: tt_kernels::trace::TraceId,
+    (xa, ya): (&DramTensor, &[DramTensor]),
+    wants: &[(Vec<f32>, Vec<Vec<u32>>)],
+    n: usize,
+) -> Result<u64, TensorError> {
+    let kept = s.kept_replays();
+    for (x, want) in wants.iter().cycle().take(n) {
+        s.write(xa, x)?;
+        s.replay(a)?;
+        assert!(outputs(s, ya) == *want, "a replay against the eager ops");
+    }
+    Ok(s.kept_replays() - kept)
+}
+
+/// Both traces captured in the cut cache, and for each of three inputs the segmented one's eager
+/// outputs.
+#[allow(clippy::type_complexity)]
+fn captured<T: tt_device::Transport>(
+    s: &mut Session<T>,
+) -> (
+    [tt_kernels::trace::TraceId; 2],
+    [DramTensor; 2],
+    Vec<DramTensor>,
+    Vec<(Vec<f32>, Vec<Vec<u32>>)>,
+) {
+    let cache = (2 * program_bytes(s, ops_a) / 3).next_multiple_of(16);
+    s.limit_program_cache(cache).unwrap();
+    let wants = [2u64, 3, 4]
+        .map(|seed| {
+            let v = values(seed, N);
+            let x = s.upload(&v, 1, N).unwrap();
+            let y = ops_a(s, &x);
+            (v, outputs(s, &y))
+        })
+        .to_vec();
+    let inputs = [(); 2].map(|_| s.upload(&values(1, N), 1, N).unwrap());
+    s.begin_trace().unwrap();
+    let ya = ops_a(s, &inputs[0]);
+    let a = s.end_trace().unwrap();
+    s.begin_trace().unwrap();
+    let _ = ops_b(s, &inputs[1]);
+    let b = s.end_trace().unwrap();
+    assert!(
+        s.trace_footprint(a).unwrap()[0]
+            .clone()
+            .unwrap()
+            .stream_restores
+            > 0,
+        "the trace copied no program"
+    );
+    ([a, b], inputs, ya, wants)
+}
+
+#[test]
+fn replays_in_a_row_keep_their_records_and_anything_between_walks_them() {
+    open(|s| {
+        tt_kernels::session::check_replay_records(true);
+        let ([a, b], [xa, _xb], ya, wants) = captured(s);
+        let io = (&xa, &ya[..]);
+        // The first walks from whatever the capture left, the second from where the first ended.
+        assert_eq!(in_a_row(s, a, io, &wants, 6).unwrap(), 4, "in a row");
+        s.replay(b).unwrap();
+        assert_eq!(
+            in_a_row(s, a, io, &wants, 4).unwrap(),
+            2,
+            "after b's replay"
+        );
+        // Eager ops, which place programs over the trace's and then run from the cache.
+        let x = s.upload(&wants[1].0, 1, N).unwrap();
+        let y = ops_a(s, &x);
+        assert!(
+            outputs(s, &y) == wants[1].1,
+            "the eager ops after the replays"
+        );
+        assert_eq!(in_a_row(s, a, io, &wants, 4).unwrap(), 2, "after eager ops");
+        s.clear_unprotected_programs().unwrap();
+        assert_eq!(
+            in_a_row(s, a, io, &wants, 4).unwrap(),
+            2,
+            "after the cache was cleared"
+        );
+        // The eager ops place their programs by the records the kept replays left.
+        let y = ops_a(s, &x);
+        assert!(
+            outputs(s, &y) == wants[1].1,
+            "the eager ops after kept replays"
+        );
+        // b between every two: never two in a row.
+        for _ in 0..3 {
+            assert_eq!(in_a_row(s, a, io, &wants, 1).unwrap(), 0, "b between");
+            s.replay(b).unwrap();
+        }
+        s.release_trace(a).unwrap();
+        s.release_trace(b).unwrap();
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A replay that fails leaves no kept record behind: its unit's mover is started again, which makes
+/// the trace stale, so it is refused by name instead of replayed on what the failure left; the ops,
+/// and the trace captured again, are right.
+#[test]
+fn a_failed_replay_s_records_are_never_used_again() {
+    use tt_device::tlb::WindowKind;
+    open(|s| {
+        tt_kernels::session::check_replay_records(true);
+        let ([a, b], [xa, _xb], ya, wants) = captured(s);
+        assert_eq!(in_a_row(s, a, (&xa, &ya), &wants, 4).unwrap(), 2);
+        s.sync().unwrap();
+        // The mover's queue stopped on an error, as a refused entry stops it.
+        let tile = s.tile();
+        let dev = s.device();
+        let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
+        let mut stop = |at, value| dev.write32(&w, tile, at, value).unwrap();
+        stop(tt_isa::dm::QUEUE_ERROR_AT, 1);
+        stop(tt_isa::dm::QUEUE_ERROR, tt_isa::dm::error::OP);
+        let failed = s.replay(a).and_then(|()| s.sync());
+        assert!(failed.is_err(), "the stopped queue was not reported");
+        let kept = s.kept_replays();
+        match s.replay(a) {
+            Err(TensorError::Trace(TraceError::Stale)) => {}
+            other => panic!("replayed after a failure: {other:?}"),
+        }
+        assert_eq!(s.kept_replays(), kept, "a kept record used after a failure");
+        s.release_trace(a).unwrap();
+        s.release_trace(b).unwrap();
+        let x = s.upload(&wants[2].0, 1, N).unwrap();
+        let y = ops_a(s, &x);
+        assert!(
+            outputs(s, &y) == wants[2].1,
+            "the eager ops after a failure"
+        );
+        let x = s.upload(&wants[0].0, 1, N).unwrap();
+        s.begin_trace().unwrap();
+        let y = ops_a(s, &x);
+        let again = s.end_trace().unwrap();
+        assert_eq!(in_a_row(s, again, (&x, &y), &wants, 5).unwrap(), 3);
+        s.release_trace(again).unwrap();
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_wrong_kept_record_is_refused_by_the_check() {
+    open(|s| {
+        tt_kernels::session::check_replay_records(true);
+        tt_kernels::session::probe_wrong_replay_records(true);
+        let ([a, _], [xa, _xb], ya, wants) = captured(s);
+        let io = (&xa, &ya[..]);
+        assert_eq!(in_a_row(s, a, io, &wants, 2).unwrap(), 0, "both walked");
+        let e = in_a_row(s, a, io, &wants, 1).expect_err("the wrong record was not caught");
+        assert!(e.to_string().contains("kept program records"), "{e}");
+        eprintln!("refused: {e}");
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }
