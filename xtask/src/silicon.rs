@@ -121,6 +121,10 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 /// Gates that need longer than the default limit, by `binary::test`, with the least time each
 /// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
 const LONG: &[(&str, u64)] = &[
+    // Seven ways of reading at 1, 64 and 120 units, each weight packed on the host twice a session
+    // (docs/plans/operand-reuse.md R1b): not yet run; generous until measured. Not in `SMOKE`: a
+    // timing that decides once, whose products `step383_grouped_reads` checks there.
+    ("step382_page_compute::pages_read_at_once", 900),
     // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
     // generous until measured, so a slow first run is not killed holding both cards.
     (
@@ -624,7 +628,7 @@ pub const SMOKE: &[&str] = &[
     // read nothing, and nothing in the layer reads their rows.
     "step381_skipped_pages::",
     // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
-    "step382_page_compute::",
+    "step382_page_compute::a_page_computes_for",
     // A grouped product's pages rotated, and read while they compute: today's bits (R1b).
     "step383_grouped_reads::",
     "step384_grouped_experts_reuse::",

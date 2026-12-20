@@ -16770,7 +16770,12 @@ mod tests {
             Routed::Rows => (block * 32, [4 * block * 32, other]),
         };
         let a = DramTensor::alloc(&mut alloc, PAGES * 32, k).unwrap();
-        let b = DramTensor::alloc_elem(&mut alloc, br, bc, b).unwrap();
+        let mut b = DramTensor::alloc_elem(&mut alloc, br, bc, b).unwrap();
+        if reads.by_column {
+            let slot = tt_isa::dm::TILE_SLOT;
+            let laid = alloc.alloc_laid([br / 32, bc / 32], slot, tensor::Layout::ByColumn);
+            b.placement = laid.unwrap();
+        }
         let pid = DramTensor::alloc_elem(&mut alloc, PAGES, 1, Elem::I32).unwrap();
         let route = crate::matmul::SrcRoute::edges(a.format(), b.format()).unwrap();
         let slot = (crate::l1::arena().end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
@@ -16826,12 +16831,13 @@ mod tests {
             (Routed::Rows, [36, 2304]),
             (Routed::Columns, [35, 2304]),
         ] {
-            for rotated in [false, true] {
-                let what = format!("{mode:?} {shape:?} rotated {rotated}");
+            for (rotated, by_column) in [(false, false), (true, false), (true, true)] {
+                let what = format!("{mode:?} {shape:?} rotated {rotated} by column {by_column}");
                 let reads = GroupedReads {
                     rotated,
                     overlapped: true,
                     ids_once: rotated,
+                    by_column,
                 };
                 let steps = grouped_jobs(mode, shape, bfp8, reads);
                 let jobs = steps.iter().filter(|s| is_gather(s)).count();

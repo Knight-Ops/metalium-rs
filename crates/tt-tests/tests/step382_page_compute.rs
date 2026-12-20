@@ -24,7 +24,9 @@
 //! A page each of different experts on 1, 64 and 120 units, over the 65-block weight one of two
 //! cards holds, read in each way of [`READS`]. One unit gives the unit's limit, 120 the card's, and
 //! 64 is what R1 leaves a 128-row chunk. Each time is a trace of [`ROUNDS`] pages a unit less one of
-//! one, over the rounds between. In every arm the timed trace's own result is the exact integer
+//! one, over the rounds between. `gate` and `up` are stored as the model stores them, a tile a channel
+//! (their columns are no multiple of 8), and laid by column for the arms that read by column; `down`
+//! is by column already. In every arm the timed trace's own result is the exact integer
 //! product of each page's expert, and is **not** the product of the ids moved by one expert (the
 //! control); each arm is the schedule it names (`Session::pipelined_blocks`).
 //!
@@ -35,7 +37,9 @@ use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::TileChoice;
-use tt_kernels::tensor::{probe_skip_block_gathers, DramTensor, Elem, GroupedReads, Pad, Routed};
+use tt_kernels::tensor::{
+    probe_skip_block_gathers, DramTensor, Elem, GroupedReads, Layout, Pad, Routed,
+};
 use tt_tests::backend::{with_session, Sess};
 use tt_tests::bench::{replay_us, report, Stats};
 use tt_tests::grouped::{bfp8_slot, values, weight, Shape};
@@ -342,7 +346,7 @@ fn a_page_computes_for() {
 
 /// How the units read their pages ([`pages_read_at_once`]), and ms a page predicted at 1, 64 and 120
 /// units (`docs/plans/operand-reuse.md` R1b).
-const READS: [(&str, GroupedReads, [f64; 3]); 3] = [
+const READS: [(&str, GroupedReads, [f64; 3]); 7] = [
     ("today", TODAY, [2.29, 2.65, 4.09]),
     (
         "rotated",
@@ -351,6 +355,43 @@ const READS: [(&str, GroupedReads, [f64; 3]); 3] = [
             ..TODAY
         },
         [2.29, 2.29, 3.29],
+    ),
+    (
+        "by column",
+        GroupedReads {
+            by_column: true,
+            ..TODAY
+        },
+        [1.07, 3.35, 5.69],
+    ),
+    (
+        "rotated, by column",
+        GroupedReads {
+            rotated: true,
+            by_column: true,
+            ..TODAY
+        },
+        [1.07, 2.03, 3.20],
+    ),
+    (
+        "rotated, by column, ids once",
+        GroupedReads {
+            rotated: true,
+            by_column: true,
+            ids_once: true,
+            ..TODAY
+        },
+        [0.94, 1.93, 3.15],
+    ),
+    (
+        "all",
+        GroupedReads {
+            rotated: true,
+            overlapped: true,
+            by_column: true,
+            ids_once: true,
+        },
+        [0.60, 1.49, 2.83],
     ),
     (
         "rotated, overlapped",
@@ -366,6 +407,7 @@ const TODAY: GroupedReads = GroupedReads {
     rotated: false,
     overlapped: false,
     ids_once: false,
+    by_column: false,
 };
 /// Units reading at once, and the experts of the weight beside its zero block; off the card
 /// (`--ignored`, by hand) few of each.
@@ -449,12 +491,22 @@ fn pages_read_at_once() {
                 };
                 // As the model stores them: `gate` and `up` a tile a channel (their columns no
                 // multiple of 8), `down` by column.
-                let b = s.upload_bfp(bv, br, bc, BfpFormat::Bfp8).unwrap();
+                let [as_stored, by_column] = {
+                    let stored = s.upload_bfp(bv, br, bc, BfpFormat::Bfp8).unwrap();
+                    let laid = s
+                        .upload_bfp_laid(bv, br, bc, BfpFormat::Bfp8, Layout::ByColumn)
+                        .unwrap();
+                    [stored, DramTensor::from_bfp(laid)]
+                };
                 let a = [1, ROUNDS].map(|rounds| {
                     let rows = units * rounds * 32;
                     s.upload(&av[..rows * k], rows, k).unwrap()
                 });
                 for (w, (way, reads, _)) in READS.iter().enumerate() {
+                    let b = match reads.by_column {
+                        true => &by_column,
+                        false => &as_stored,
+                    };
                     let mut us = [0.0; 2];
                     let mut read = [0; 2];
                     for (i, rounds) in [1, ROUNDS].into_iter().enumerate() {
@@ -463,7 +515,7 @@ fn pages_read_at_once() {
                         let (a, block, mode) = (&a[i], shape.block, shape.mode);
                         read[i] = s
                             .matmul_grouped_reading_bytes(
-                                a, &b, &ids, block, mode, f, None, &pid, *reads,
+                                a, b, &ids, block, mode, f, None, &pid, *reads,
                             )
                             .unwrap()
                             .iter()
@@ -474,7 +526,7 @@ fn pages_read_at_once() {
                         let c = s
                             .matmul_grouped_reading(
                                 a,
-                                &b,
+                                b,
                                 &ids,
                                 block,
                                 mode,
@@ -519,7 +571,7 @@ fn pages_read_at_once() {
                     pages[w][0] += times * ms;
                     pages[w][1] += times * bytes;
                 }
-                for t in a.into_iter().chain([b]) {
+                for t in a.into_iter().chain([as_stored, by_column]) {
                     s.free(t).unwrap();
                 }
             }

@@ -3737,6 +3737,7 @@ pub(crate) fn matmul_dram_prefetching_into(
         )));
     }
     let plan = crate::tile_op::matmul::Plan {
+        b_by_column: false,
         tiles: [mt, kt, nt],
         m,
         block: [mc, nc],
@@ -4619,6 +4620,13 @@ pub(crate) fn matmul_grouped(
     // `1797668322`). Pages go to units in turn but the last ([`page_unit`]), a unit's pages one
     // after another.
     let block_tiles = blocks([mt, nt], [mc, nc], 1);
+    if reads.by_column && (b.placement.layout() != Layout::ByColumn || kc < kt) {
+        return Err(TensorError::Shape(format!(
+            "a grouped matmul reading its B by column: [{k}, {n}] blocks of a weight laid {:?}, \
+             {kc} of {kt} K tiles a block",
+            b.placement.layout()
+        )));
+    }
     let overlapped = reads.overlapped && {
         let fits = match kc < kt {
             true => Err(format!("its {kt} K tiles do not fit a block whole")),
@@ -4635,6 +4643,7 @@ pub(crate) fn matmul_grouped(
         .map(|j| j..(j + block_tiles[1]).min(nt))
         .collect();
     let plan = crate::tile_op::matmul::Plan {
+        b_by_column: reads.by_column,
         tiles: [mt, kt, nt],
         m: 32,
         block: block_tiles,
@@ -4826,6 +4835,9 @@ pub struct GroupedReads {
     /// A page's id read once, by its first job, not by each: its slot is outside the arena and the
     /// page stays on its unit.
     pub ids_once: bool,
+    /// A `B` laid by column read by column ([`record::REF_L1_BY_COLUMN`]): each column of a job's
+    /// block in pieces of up to 16 KiB, not a tile a request. Refused over any other layout.
+    pub by_column: bool,
 }
 
 /// Whether two sets of `B` and result slots for `[mt, kt, nt]` blocks fit the arena beside one `A`
@@ -5001,6 +5013,7 @@ fn routed_row_jobs(
                 staging,
                 resident_a: false,
                 allow_mop: false,
+                b_by_column: false,
             }
         }
         Routed::Columns => {
@@ -6467,6 +6480,7 @@ pub(crate) fn matmul_dram_batched_limited(
         }
     }
     let plan = crate::tile_op::matmul::Plan {
+        b_by_column: false,
         tiles: [mt, kt, nt],
         m,
         block: blocks([mt, nt], [mc, nc], per_item),

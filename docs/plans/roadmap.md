@@ -716,8 +716,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     binds 2,048-row chunks), then both models' prefill sections before and after. Next: R2 as held runs (counted,
     not built), and skipping the unused pages' math.
   - [ ] **A grouped product's reads: a column a request, and during the compute** ([operand-reuse.md](operand-reuse.md)
-    R1b; designed, not built): predicted 6-7% of Inkling's 128- and 256-row chunks, 1-4% at 1,024 and more. `step382`
-    with 1, 64 and 120 units reading decides it.
+    R1b; built but off, reached from `step382` and `step383` alone, not yet on a card): predicted 6-7% of Inkling's
+    128- and 256-row chunks, 1-4% at 1,024 and more. `step382` with 1, 64 and 120 units reading decides it.
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
   - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,

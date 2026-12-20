@@ -732,7 +732,7 @@ beside this section's bound (nothing in step):
   saves 0.12 and 0.22 ms a visit: 0.4 and 0.3 s of an 8k prefill, not 1.1 and 0.8.
 - **Retry if 128 or 256 rows stays the default.**
 
-**As built: rotation and overlap (2026-12-20), reached only from `step382` and `step383`** (`tensor::GroupedReads`,
+**As built (2026-12-20), reached only from `step382` and `step383`** (`tensor::GroupedReads`,
 `Session::matmul_grouped_reading`; every model keeps today's reads):
 - **The waits.** `l1_footprint` now models where a `GATHER_INDEXED` lands, for these gathers alone, so a job waits for the
   pack of the one before it and not for its writes. The host test `the_overlap_waits_for_every_slot_it_reuses` checks each
@@ -740,11 +740,32 @@ beside this section's bound (nothing in step):
   misses a reused result slot, and a missing drain between pages.
 - **L1.** The builder plans and checks the two sets. Where they do not fit it keeps one and says so once on standard error
   (an F32 `B` does not fit; BFP8 does).
-- **On ttsim** every way gives today's bits, fresh and replayed, with and without skipped pages.
+- **Larger requests** (a commit of their own, so rotation and overlap can ship alone): `GroupedReads::by_column` reads a
+  weight stored by column a column's piece at a time, and refuses any other weight. `step382` stores its own weights both
+  ways. The layout rule (4 above) is not built: no model's stored weight changes.
+- **On ttsim** every way gives today's bits, fresh and replayed, with and without skipped pages. By column the host counts
+  the same bytes in fewer requests; the other ways make today's requests, and one id read a page where asked.
 
-**Gates.** The grouped product over a by-column weight equals the interleaved one bit for bit, in both modes, each job
-order, with and without a skip; the host counts the same bytes in fewer requests. Negative controls: the ids moved by
-one expert; the gathers marked by column with the kernels left by row. For decode: step268, step280 and step310 with a
+**Decode keeps its longer wait; what that can cost (2026-12-20, from the jobs the builder makes, not timed).** Decode's
+routed products also wait for a job's results to be written, not only packed, before the next gather on the same slots.
+Counted at the models' shapes, 8 picks, BFP8 experts and an F32 `A`:
+
+| Product | Units | Jobs a unit | Waits for a write a unit, a visit | Visits a step | At most, ms a step |
+|---|--:|--:|--:|--:|--:|
+| Inkling `gate` and `up`, joined | 96 | 4 | 3 | 48 | 0.23 |
+| Qwen4 `gate` and `up`, joined | 96 | 2 | 1 | 40 | 0.06 |
+| `down`, either model | 72 / 64 | 8 parts of one product | 6 | 48 / 40 | ~0 |
+
+- The last column takes 1.6 us a wait, an upper estimate of writing a job's one or two F32 tiles. For Inkling that is
+  under 0.4% of a ~62 ms step.
+- `down` is streamed over two halves, and only its last part writes results, so its other waits have no write to wait for.
+- `gate` and `up` run one job at a time, so their reads also wait for the compute before them. That is separate from this
+  wait, and modelling the footprint alone would not remove it.
+- Nothing changes in decode here.
+
+**Gates.** `step383` for the above; its negative control is the ids moved by one expert. `step382` checks every arm's
+product on the card too. Not built: the gathers marked by column with the kernels left by row. If the layout rule is
+built, for decode: step268, step280 and step310 with a
 column count that is not a multiple of 8, then Inkling's two-card decode, timed and bit for bit. Mover gates only if the
 firmware changes after all.
 

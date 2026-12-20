@@ -52,6 +52,9 @@ pub enum Schedule {
         staging: Staging,
         resident_a: bool,
         allow_mop: bool,
+        /// `B` laid by column taken into L1 by column ([`Mma::b_by_column`]) though `A` is not
+        /// packed: a grouped product's pages (`tensor::GroupedReads::by_column`).
+        b_by_column: bool,
     },
     /// One output tile a job, `K` in blocks of `k_block`, each block's partial through the
     /// result in GDDR ([`Combine::GddrPartials`]).
@@ -152,7 +155,15 @@ pub fn matmul(
             packed: packed.is_some(),
             b_by_column: !b.transposed
                 && b.at.col_tiles != 0
-                && (packed.is_some() || matches!(schedule, Schedule::BlockStream { .. })),
+                && (packed.is_some()
+                    || matches!(
+                        schedule,
+                        Schedule::BlockStream { .. }
+                            | Schedule::Blocks {
+                                b_by_column: true,
+                                ..
+                            }
+                    )),
             b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
             kt: k.div_ceil(32),
             schedule,
@@ -689,6 +700,8 @@ pub(crate) struct Plan {
     /// `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`] and
     /// [`Staging::SlotsBesideA`]: [`Staging::SlotsHalf`] moves `A` between halves.
     pub(crate) resident_a: bool,
+    /// [`Schedule::Blocks`]'s: a `B` laid by column read by column though `A` is not packed.
+    pub(crate) b_by_column: bool,
     /// The output's columns, one run a job in dealing order, when [`thin_runs`]
     /// deals them (instead of `block`'s width).
     pub(crate) col_runs: Option<Vec<std::ops::Range<usize>>>,
@@ -761,6 +774,7 @@ impl Plan {
                 staging: self.staging,
                 resident_a: self.resident_a,
                 allow_mop: self.allow_mop,
+                b_by_column: self.b_by_column,
             }
         };
         let elem = |f: Option<TileFormat>| f.map_or(Elem::F32, Elem::Packed);
