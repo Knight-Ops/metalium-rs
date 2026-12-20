@@ -377,8 +377,9 @@ pub struct LinkHealth {
 pub struct Mover {
     link: Link,
     seq: [u32; 2],
-    /// Whether each direction's end has a queue loaded (queue mode and
-    /// host-posted sends do not mix in one start).
+    /// Whether each direction's end has a queue loaded: no host-posted send
+    /// follows a queue in one start (a queue may follow posted sends once
+    /// they are acknowledged).
     queued: [bool; 2],
     /// The NoC both ends issue on (`mover::queue::NOC`).
     niu: Niu,
@@ -1204,7 +1205,8 @@ impl Mover {
     /// transfer to send. Returns [`mover::queue::ISSUED`], the count the
     /// list starts after: its first entry goes once the doorbell passes it.
     ///
-    /// Never after a host-posted send in that direction. A list may be
+    /// After host-posted sends in that direction only once every one is
+    /// acknowledged (its numbers go on from theirs). A list may be
     /// reloaded only while the end is idle -- its old doorbell not ahead of
     /// what it has sent -- so nothing pending is dropped or sent from the wrong
     /// list. A new doorbell already past it sends from the new list at once:
@@ -1239,12 +1241,7 @@ impl Mover {
         list: &[Entry],
         limit: u32,
     ) -> Result<u32> {
-        let (_, i) = self.end(dir);
-        if self.seq[i] != 0 {
-            return Err(LinkError::Invalid(
-                "a queue never follows a host-posted send in its direction",
-            ));
-        }
+        self.queue_may_follow_posts(d, w, dir)?;
         if list.is_empty() || list.len() > mover::queue::MAX as usize {
             return Err(LinkError::Invalid("a queue holds 1..=queue::MAX transfers"));
         }
@@ -1271,6 +1268,29 @@ impl Mover {
             (&bytes, &pieces),
             |_| limit,
         )
+    }
+
+    /// A queue (loaded or streamed) may start in `dir`: its sends number on from the end's `SENT`
+    /// and wait for `ACKED == SENT`, so host-posted sends before it are harmless once every one
+    /// is acknowledged (a mesh's bring-up proof, `crate::mesh`); after it none is taken
+    /// ([`Mover::post`]), so only the first queue asks.
+    pub(crate) fn queue_may_follow_posts<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+    ) -> Result<()> {
+        let (tile, i) = self.end(dir);
+        if self.seq[i] != 0 && !self.queued[i] {
+            let acked = d.read32(w, tile.coord(), mover::ACKED)?;
+            if acked != self.seq[i] {
+                return Err(LinkError::Invalid(
+                    "a queue follows host-posted sends in its direction only once every one \
+                     is acknowledged",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Check and encode each entry of a list, as the mover would read it

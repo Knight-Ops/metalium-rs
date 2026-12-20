@@ -3779,6 +3779,7 @@ pub(crate) fn matmul_dram_prefetching_into(
             0
         },
         resident_a: reads.resident_a && staging == Staging::Slots,
+        b_by_column: false,
         col_runs,
         unpack_b: reads.unpack_b && route.unpacks_transposed_b(),
         packed_a: reads.packed_a.map(DramTensor::tensor_ref),
@@ -4658,6 +4659,13 @@ pub(crate) fn matmul_grouped(
     // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
     // `1797668322`). Pages go to units in turn but the last ([`page_unit`]), a unit's pages one
     // after another.
+    //
+    // A `B` laid by column is read by column, each of a job's columns in pieces of up to 16 KiB
+    // where it read a tile a request, and the page's id once, by its first job: 0.38 (one unit
+    // reading) to 0.77 (120) of a page's time at Qwen4's shapes (card 0, `1797737273`;
+    // `docs/plans/operand-reuse.md` §4.3).
+    // `K` whole only: a `K` block is a part of a column.
+    let by_column = b.placement.layout() == Layout::ByColumn && kc == kt;
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m: 32,
@@ -4670,6 +4678,7 @@ pub(crate) fn matmul_grouped(
         allow_mop: false,
         thin: 0,
         resident_a: true,
+        b_by_column: by_column,
         col_runs: None,
         unpack_b: false,
         packed_a: None,
@@ -4702,7 +4711,8 @@ pub(crate) fn matmul_grouped(
             .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
             .and_then(|tile| {
                 let skip = skip.filter(|_| p + 1 < pages);
-                let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
+                let of = [p, block, bound];
+                let page = route_gathers(page, pid, of, mode, idx_slot, skip, by_column)?;
                 per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)
             });
@@ -4953,6 +4963,7 @@ fn routed_row_jobs(
                 cols: Some(cut),
                 staging,
                 resident_a: false,
+                b_by_column: false,
                 allow_mop: false,
             }
         }
@@ -4999,7 +5010,7 @@ fn routed_row_jobs(
     )?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let (jobs, tile) = op.jobs_described(units, Overlap::Off, first)?;
-    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None)?;
+    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, None, false)?;
     Ok((jobs, tile))
 }
 
@@ -5085,8 +5096,9 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
 
 /// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
 /// `k` blocks stand for the chosen ones), each job reading the index's tile into `idx_slot` before
-/// its first: see [`matmul_routed`]. With `skip`, an index at or past it reads nothing
-/// ([`matmul_grouped`]).
+/// its first, or with `ids_once` the first job alone (the jobs run on one unit, in order, and the
+/// slot is outside the arena): see [`matmul_routed`]. With `skip`, an index at or past it reads
+/// nothing ([`matmul_grouped`]).
 fn route_gathers(
     mut jobs: Vec<Job>,
     ids: &DramTensor,
@@ -5094,6 +5106,7 @@ fn route_gathers(
     mode: Routed,
     idx_slot: u64,
     skip: Option<usize>,
+    ids_once: bool,
 ) -> Result<Vec<Job>> {
     let ct = ids.grid()[1];
     let refs = ids.tensor_ref().encode();
@@ -5117,8 +5130,9 @@ fn route_gathers(
     let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let block = block as u32;
     let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
+    let mut first = true;
     for job in &mut jobs {
-        let mut first = true;
+        first |= !ids_once;
         for step in job.iter_mut() {
             let entries = match step {
                 Step::List { entries, .. } => entries,
@@ -6645,6 +6659,7 @@ pub(crate) fn matmul_dram_batched_limited(
         // (decode-matmul-bandwidth P1), and their padding claims stay as they were.
         thin: 0,
         resident_a: false,
+        b_by_column: false,
         col_runs: None,
         unpack_b: unpack_b && route.unpacks_transposed_b(),
         packed_a: None,
@@ -14493,6 +14508,112 @@ mod tests {
             }
         }
         count
+    }
+
+    /// What reading a by-column weight by column costs a grouped product beside reading it a tile a
+    /// request, at Qwen4's shapes on one of two cards (256-row chunk) and for Inkling's `down`: the
+    /// same L1 addresses, jobs, bytes and number of programs, of nearly the same words, for fewer
+    /// requests. `--nocapture` prints the table.
+    #[test]
+    fn by_column_pages_take_the_same_l1_and_programs() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use std::collections::BTreeSet;
+        use tt_isa::dm::record;
+        use tt_isa::format::TileFormat;
+        let units = 120;
+        let slot = TileFormat::BFP8.slot_bytes();
+        let route = SrcRoute::edges(TileFormat::FP32, TileFormat::BFP8).unwrap();
+        for (name, mode, held, hidden, ff, pages) in [
+            ("qwen4 gate", super::Routed::Columns, 128, 2048, 512, 192),
+            ("qwen4 down", super::Routed::Rows, 128, 2048, 512, 192),
+            ("inkling down", super::Routed::Rows, 64, 2304, 1152, 128),
+        ] {
+            let pid: Vec<u32> = (0..pages).map(|p: usize| p.min(held) as u32).collect();
+            let [was, now] = [super::Layout::Interleaved, super::Layout::ByColumn].map(|layout| {
+                let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+                let (k, [br, bc]) = match mode {
+                    super::Routed::Columns => (hidden, [hidden, (held + 1) * ff]),
+                    super::Routed::Rows => (ff, [(held + 1) * ff, hidden]),
+                };
+                let elem = Elem::Packed(TileFormat::BFP8);
+                let mut b = DramTensor::alloc_elem(&mut alloc, br, bc, elem).unwrap();
+                b.placement = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
+                let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
+                let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+                let out = crate::matmul::Out::Fp32;
+                let (f, skip) = (Fidelity::HiFi4, Some(held));
+                let work = super::matmul_grouped(
+                    &mut alloc,
+                    &a,
+                    &b,
+                    &ids,
+                    ff / 32,
+                    mode,
+                    route,
+                    f,
+                    units,
+                    0,
+                    out,
+                    skip,
+                )
+                .unwrap();
+                let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
+                for step in work.jobs.iter().flatten() {
+                    match step {
+                        Step::Kernel { roles, loops, .. } => {
+                            for (t, (ins, loops)) in roles.iter().zip(loops.iter()).enumerate() {
+                                let code = crate::code::Code {
+                                    ins: ins.clone(),
+                                    loops: loops.clone(),
+                                };
+                                programs.insert((t, code.stored().unwrap().0));
+                            }
+                        }
+                        Step::List { entries, .. } => {
+                            let mut i = 0;
+                            while i < entries.len() {
+                                let e = entries[i];
+                                if e[0] == record::GATHER_INDEXED {
+                                    at.insert([e[2], e[3]]);
+                                }
+                                i += record::len(e[0]).max(1);
+                            }
+                        }
+                        Step::Transfer { .. } => {}
+                    }
+                }
+                let words: usize = programs.iter().map(|(_, w)| w.len()).sum();
+                let jobs = work.jobs.iter().filter(|j| !j.is_empty()).count();
+                let read = super::grouped_bytes(&work.jobs, units, &pid, 0);
+                let sum = |f: fn(&crate::profile_mode::OpBytes) -> u64| read.iter().map(f).sum();
+                let counts: [u64; 4] = [
+                    sum(|u| u.a),
+                    sum(|u| u.b),
+                    sum(|u| u.read),
+                    sum(|u| u.reads),
+                ];
+                println!(
+                    "{name}, {layout:?}: {jobs} jobs, {} programs of {} bytes, A and B at {at:x?}; \
+                     reads A {} B {} ids {} bytes in {} requests",
+                    programs.len(),
+                    words * 4,
+                    counts[0],
+                    counts[1],
+                    counts[2] - counts[0] - counts[1],
+                    counts[3],
+                );
+                (jobs, programs.len(), words, at, counts)
+            });
+            assert_eq!((was.0, was.1, &was.3), (now.0, now.1, &now.3), "{name}");
+            assert_eq!(was.4[..2], now.4[..2], "{name}: the operands' bytes");
+            assert!(
+                now.2 * 10 <= was.2 * 11,
+                "{name}: {} words, {}",
+                was.2,
+                now.2
+            );
+            assert!(2 * now.4[3] < was.4[3], "{name}: fewer requests");
+        }
     }
 
     /// `step350`'s many-page shapes (12 pages on 8 units): each page's later blocks hold its `A`,

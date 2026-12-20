@@ -25,10 +25,13 @@ pub enum DmError {
     Invalid(u32),
     /// The mover refused the descriptor with this code.
     Mover(u32),
-    /// Not finished within the deadline.
+    /// Not finished within the deadline. `stuck`: what the list it waited on held and the tile's
+    /// credit words, read on the time-out path only ([`DataMover::stuck_list`]); empty where it
+    /// was not read.
     TimedOut {
         seq: u32,
         done: u32,
+        stuck: String,
     },
     /// B did not reach its prologue.
     NotStarted,
@@ -77,8 +80,12 @@ impl std::fmt::Display for DmError {
                 "the data mover refused the descriptor (code {c}, {})",
                 tt_isa::dm::error::name(*c)
             ),
-            DmError::TimedOut { seq, done } => {
-                write!(f, "descriptor {seq} did not finish (last finished: {done})")
+            DmError::TimedOut { seq, done, stuck } => {
+                write!(f, "descriptor {seq} did not finish (last finished: {done})")?;
+                if !stuck.is_empty() {
+                    write!(f, "; {stuck}")?;
+                }
+                Ok(())
             }
             DmError::NotStarted => write!(f, "RISCV B did not start the data mover"),
             DmError::WriteNoc { mover, noc } => {
@@ -1056,11 +1063,96 @@ impl<N: NocId> DataMover<N> {
                 if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
                     self.dump_stall(d, w);
                 }
-                return Err(DmError::TimedOut { seq: number, done });
+                eprintln!(
+                    "data mover: list {number} on tile ({}, {}) timed out (last finished {done}); reading the list and the credit words",
+                    self.tile.x(),
+                    self.tile.y()
+                );
+                let stuck = self.stuck_list(d, w, done);
+                eprintln!("data mover: {stuck}");
+                return Err(DmError::TimedOut {
+                    seq: number,
+                    done,
+                    stuck,
+                });
             }
             d.tick(CYCLES_PER_POLL);
             ticks += CYCLES_PER_POLL as u64;
         }
+    }
+
+    /// The list a time-out waited on, as the tile holds it, and the tile's credit words: read on the
+    /// time-out path only, so a hang names what it waits for (a `WAIT_CREDIT` and the word it polls,
+    /// a `CALL`, a barrier) where the queue's numbers alone do not. The list after `done` is the
+    /// one running: the mover counts a list done only once it has finished.
+    fn stuck_list<T: Transport>(&self, d: &mut Device<T>, w: &Window, done: u32) -> String {
+        use tt_isa::dm::op;
+        let running = done.wrapping_add(1);
+        let Some(&(_, first, n)) = self.in_flight.iter().find(|f| f.0 == running) else {
+            return format!("list {running} is not one this host queued");
+        };
+        let name = |code: u32| match code {
+            op::READ => "READ".to_string(),
+            op::WRITE => "WRITE".to_string(),
+            op::WAIT => "WAIT".to_string(),
+            op::BARRIER => "BARRIER".to_string(),
+            op::CALL => "CALL".to_string(),
+            op::PAIR => "PAIR".to_string(),
+            op::PAIR_CALL => "PAIR_CALL".to_string(),
+            op::CREDIT => "CREDIT".to_string(),
+            op::WAIT_CREDIT => "WAIT_CREDIT".to_string(),
+            c => format!("{c:#x}"),
+        };
+        // The credit word an address names, if it is one.
+        let word = |a: u32| {
+            (0..dm::CREDIT_WORDS)
+                .find(|&i| dm::credit_word(i) == a)
+                .map_or_else(|| format!("{a:#x}"), |i| format!("credit {i}"))
+        };
+        let shown = n.min(6);
+        let mut entries = Vec::new();
+        for e in 0..shown {
+            let at = self.mover.list + (first + e) as u64 * dm::ENTRY_BYTES;
+            let words: Vec<u32> = (0..8)
+                .map(|k| d.read32(w, self.tile, at + 4 * k).unwrap_or(u32::MAX))
+                .collect();
+            entries.push(match words[0] {
+                op::WAIT_CREDIT | op::CREDIT => {
+                    format!("{} {} {:#x}", name(words[0]), word(words[1]), words[2])
+                }
+                c => format!(
+                    "{} {}",
+                    name(c),
+                    words[1..]
+                        .iter()
+                        .map(|v| format!("{v:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            });
+        }
+        let credits: Vec<String> = (0..dm::CREDIT_WORDS)
+            .map(
+                |i| match d.read32(w, self.tile, dm::credit_word(i) as u64) {
+                    Ok(v) => format!("{v:#x}"),
+                    Err(_) => "?".into(),
+                },
+            )
+            .collect();
+        format!(
+            "list {running} ({n} entries{}) on tile ({}, {}): [{}]; credit words {credits:?}",
+            if n > shown { ", the first 6 shown" } else { "" },
+            self.tile.x(),
+            self.tile.y(),
+            entries.join("; ")
+        )
+    }
+
+    /// The last list number queued and the last the mover finished: two reads, for a failure's
+    /// report ([`crate::mesh::Mesh::diagnose`]), never on the normal path.
+    pub fn queue_state<T: Transport>(&self, d: &mut Device<T>, w: &Window) -> Result<(u32, u32)> {
+        let done = d.read32(w, self.tile, self.mover.at(dm::QUEUE_DONE))?;
+        Ok((self.head, done))
     }
 
     /// A stalled tile's state, on stderr (`TT_STALL_DUMP=1`, a development switch read when a
@@ -1170,6 +1262,7 @@ impl<N: NocId> DataMover<N> {
                 return Err(DmError::TimedOut {
                     seq: self.seq,
                     done,
+                    stuck: String::new(),
                 });
             }
             d.tick(CYCLES_PER_POLL);

@@ -333,7 +333,7 @@ these products run on 24-48 units, and no rate is claimed.
 | 2,048 | 3 / 2 | 6.37 | 8.24 | **0.36 s** |
 
 **Many units reading at once, in six other ways** (card 0, `1797732712`, HiFi4, F32 `A`, a page each; every product exact).
-The code is on branch `operand-reuse-grouped-by-column` (`bf322585`), not on main. ms a page, and the card's GB/s:
+The timings are from branch `operand-reuse-grouped-by-column`; only reading by column, with the id once, was kept. ms a page, and the card's GB/s:
 
 | How pages are read | 1 unit | 64 units | 120 units |
 |---|--:|--:|--:|
@@ -348,7 +348,29 @@ The code is on branch `operand-reuse-grouped-by-column` (`bf322585`), not on mai
 - **64 units read almost as fast as one; 120 do not.** There the card's GDDR binds, so larger requests and overlap gain less.
 - **Rotation and overlap are killed** ([failed-approaches](../learnings/failed-approaches.md)). The line was set on the whole set
   before the run: 0.69 ms a page at 64 units, and it saved 0.588.
-- **By column carries most of the gain alone** (-21% at 64 units, -13% at 120) with no second set of slots. Not decided.
+- **By column carries most of the gain alone** (-21% at 64 units, -13% at 120) with no second set of slots.
+
+**At Qwen4's shapes** (card 0, `1797737273`, the same forms; blocks of 16 columns, two a channel, stored by column). ms a page:
+
+| How pages are read | 1 unit | 8 | 64 | 120 | A 256-row visit, timed whole |
+|---|--:|--:|--:|--:|--:|
+| A tile a request, an id a job | 0.927 | 0.927 | 0.973 | 1.689 | 3.188 |
+| Rotated | 0.928 | 0.928 | 0.938 | 1.551 | 2.639 |
+| By column | 0.370 | 0.389 | 0.768 | 1.339 | 2.274 |
+| By column, rotated | 0.371 | 0.372 | 0.707 | 1.313 | 2.031 |
+| **By column, an id a page (built)** | 0.349 | 0.365 | 0.742 | 1.295 | 2.213 |
+
+`gate` over 160 pages took 1.101 ms, against 1.027 in the model's profile (`1797728200`).
+
+**Built 2026-12-20: a grouped product reads a weight by column wherever it is stored by column** (`tensor::matmul_grouped`,
+`step383`). No option. A weight stored interleaved is read as before.
+- **Who gets it:** all three of Qwen4's products, on one card and on two. Of Inkling's, `down` everywhere, and `gate` and `up` only
+  in the plain one-card layout: with a zero block their columns are no multiple of 8, so they are stored interleaved.
+- **What it costs: nothing counted.** The same L1 addresses, number of programs, program bytes and operand bytes, in about an
+  eighth of the requests (`by_column_pages_take_the_same_l1_and_programs`).
+- **Decode is untouched.** Its routed products are other code, and the grouped form starts at 32 rows.
+- **On the card:** Qwen4's first four layers on card 0, a 2,040-token prefill 3.9% faster, decode +0.33%. The two runs with it differ
+  by 4.4%, so the size is uncertain ([log](../learnings/performance-log.md#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0)).
 
 ### 4.4 From the card's baseline (R0 measured, 42.34 s)
 

@@ -737,6 +737,14 @@ pub struct TracePlan {
     pub footprint: Vec<Option<tt_kernels::trace::UnitFootprint>>,
 }
 
+impl TracePlan {
+    /// `cost`'s estimate of one replay, barriers included (a plan's `est_us`).
+    pub fn est_us(&self, cost: &CostModel) -> f64 {
+        let ops = self.ops.iter().enumerate();
+        ops.map(|(i, op)| OpRow::of(i, op, cost).est_us).sum()
+    }
+}
+
 /// The capture notes of a build (`startup::Note`s whose label begins `capture refused` or is
 /// `capture spread`), each with the trace whose capture met it: the next `capture <name>` note
 /// after it (a generator notes a capture once it is done).
