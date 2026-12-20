@@ -3161,6 +3161,17 @@ impl TraceSamples {
     pub fn covered(&self) -> usize {
         self.samples.iter().filter(|s| !s.is_empty()).count()
     }
+
+    /// The replays in which the window passes over every op once, if it moves (a segmented trace
+    /// profiled with windows): the window starts where the last ended and wraps to the first op,
+    /// so these replays stamp each op exactly once. 1 for a trace stamped whole.
+    pub fn windows(&self) -> usize {
+        if self.segmented {
+            windows(&self.stamps)
+        } else {
+            1
+        }
+    }
 }
 
 /// The words the math role pushed as a table shows them. Fused code (`tt_isa::ttinsn`) pushes by

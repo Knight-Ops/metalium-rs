@@ -277,6 +277,24 @@ const ROW_CLOCKS_APART: u32 = (145 + 48) + (10 * 7 + 2 * 6 + 30) + 33 * 4 + 62 *
 /// them beyond the twins' 90% (or 10%) point with a chance of 0.1^8: 1 in 10^6 for the chain.
 const TWIN_REPLAYS: usize = 8;
 
+/// Why op `k`'s stamped replays tell its launching fewer times than they stamped it
+/// ([`TraceSamples::launching`]): `(stamped, unit 0's rows, rows without both clocks or stamps,
+/// told)`. The rest of the rows were dropped because two replays of the same work fetched for
+/// different lengths.
+fn told_of(t: &tt_kernels::profile_mode::TraceSamples, k: usize) -> (usize, usize, usize, usize) {
+    let rows = &t.waits[k].unit0;
+    let unclocked = rows
+        .iter()
+        .filter(|u| u.clocks.apart().is_none() || u.stamped.is_none())
+        .count();
+    (
+        t.samples[k].len(),
+        rows.len(),
+        unclocked,
+        t.launching(k).len(),
+    )
+}
+
 #[test]
 fn the_movers_own_sums_fit_what_its_stamps_say() {
     keep_barriers();
@@ -297,11 +315,30 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
                 if t.covered() == ops && (!totals || told >= Some(TWIN_REPLAYS)) {
                     break;
                 }
-                assert!(
-                    t.replays < 128,
-                    "{} of {ops} covered, the least told {told:?} times",
-                    t.covered()
-                );
+                // The window passes every op once in `windows` replays, so TWIN_REPLAYS tellings
+                // take TWIN_REPLAYS passes when no replay is lost. An op may lose as many of its
+                // replays as it keeps (a replay is lost where unit 0's row has no clocks, or where
+                // two replays of the same work fetched for different lengths); losing more is a
+                // fault to explain, so the failure says where each short op's replays went.
+                let windows = t.windows();
+                let cap = (windows * 2 * TWIN_REPLAYS) as u32;
+                if t.replays >= cap {
+                    let mut histogram = std::collections::BTreeMap::<usize, usize>::new();
+                    for k in 0..ops {
+                        *histogram.entry(t.launching(k).len()).or_default() += 1;
+                    }
+                    let short: Vec<_> = (0..ops)
+                        .map(|k| (k, told_of(t, k)))
+                        .filter(|(_, (.., told))| *told < TWIN_REPLAYS)
+                        .collect();
+                    panic!(
+                        "{} of {ops} covered after {} replays ({windows} a pass), the least told \
+                         {told:?} times; ops by times told: {histogram:?}; short ops as (op, \
+                         (stamped, unit 0 rows, rows without clocks, told)): {short:?}",
+                        t.covered(),
+                        t.replays
+                    );
+                }
             }
             (ops, profile_mode(d, None).unwrap().unwrap())
         };
