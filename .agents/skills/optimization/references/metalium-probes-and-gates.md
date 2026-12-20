@@ -53,6 +53,8 @@ Use these probes to bound headroom before implementing complex changes:
 | `TT_PROBE_FREE_OPS=<label1,label2,...>` | Omits named Burn op labels (from `ops.tsv`, e.g., `float_add,tt_silu_mul`) from traced execution | Measures the exact end-to-end upper bound of fusing or eliminating a class of small ops before implementing fusion. |
 | `TT_CONTRACT_PIPELINE_SKIP=a\|a-senders\|senders\|all` | Skips specified gathers in the performance-contract pipeline probe (`silicon_probe_performance_contract`) | Separates compute ceiling from A/B gather and multicast-sender bottlenecks in GEMM kernels. |
 | `TT_PROBE_BARRIERS=<dir>` | Dumps barrier analysis at the end of trace capture | Identifies redundant or expensive cross-unit barriers and pruning opportunities. |
+| `TT_PROBE_REPLAY_WALK=1` | Walks a segmented trace's program records at every replay, as before they were kept | The other arm of an A/B on what the host does before a replay's `CALL`. Same traces, same block cache. |
+| `TT_CHECK_REPLAY_RECORDS=1` | Checks every kept record against its walk and refuses the replay where they differ (on in debug builds) | An untimed run before timing a change to the program cache or to replays. |
 | `TT_SPACE_REPORT=1` | Prints `Session::space_report` per captured op | Diagnoses L1/GDDR residency pressure, arena caps, and spill causes. |
 
 ---

@@ -500,6 +500,9 @@ pub const SMOKE: &[&str] = &[
     // A capture leaves the program slots alone, and the eager runtime writes them again after
     // one (decode-to-bandwidth.md Phase 8, P2).
     "step222_programs_for_traces::",
+    // A trace with more programs than the cache, replayed in a row with its records kept, after
+    // anything else used the cache, and after a failed replay (compute-bound-prefill.md Q2).
+    "step354_program_segments::",
     // A grouped-query mask read as a block of whole tile rows, not a row gather
     // (long-context.md D3).
     "step227_block_broadcast::",
