@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
 | [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
 | [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
 | [Inkling 2 Mini: a 512-row chunk's layers timed on the card](#inkling-2-mini-a-512-row-chunks-layers-timed-on-the-card-2026-12-20-cards-0-and-1) | 2026-12-20 | a sliding layer 29.7 ms, a full layer 63.3 ms; the position bias ~5.9 ms of the sliding one; the profile covered one layer of six |
@@ -573,6 +574,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
+
+A grouped product reads an expert weight stored by column in pieces of up to 16 KiB, where it read a tile a request, and a page's id
+once ([operand-reuse.md](../plans/operand-reuse.md) §4.3, PR #134).
+
+Release, performance contract, card 0, first four layers, 2,048-position cache, 256-row chunks, Auto blocks. B is `0a4612a1`, A the main
+before it (`5a159e96`). Each prefill is the median of 5, host-timed.
+
+| Run | Arm | Prefill, 2,040 tokens (p10-p90) | Decode step |
+|---|---|--:|--:|
+| `1797746481` | B, by column | 994.2 ms (978.8-1,018.8) | 8.022 ms |
+| `1797746591` | A | 1,010.2 ms (998.9-1,044.6) | 7.990 ms |
+| `1797746729` | A | 1,015.2 ms (978.8-1,051.9) | 8.008 ms |
+| `1797746845` | B, by column | 951.6 ms (948.6-987.8) | 8.029 ms |
+
+- **Prefill -3.9%** (the arms' means, 972.9 against 1,012.7 ms); -3.3% was predicted. The slower B is 1.6% under the faster A.
+- **The sign is solid, the size is not.** The two B runs differ by 4.4%. The host was not quiet, but the known extra load (another
+  session's test) fell on the last run, a B run and the fastest of the four, so it does not explain the gain.
+- **Decode +0.33%**, inside the 1% allowed. Its products do not use this code.
+- **The same 32 greedy tokens** in all four runs. Gates first: 21 of 21 (`1797746040`).
+- **Not the whole model.** One card holds all 256 experts with no zero block, so every page is read. Two cards and an 8k prefill are
+  not timed.
 
 ## What one read costs the mover, and what 120 units can read: a cheaper face-row read killed (2026-12-20, card 0)
 
