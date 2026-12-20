@@ -9411,6 +9411,7 @@ impl<T: Transport> Session<T> {
                     distinct_read: o.distinct[0],
                     distinct_write: o.distinct[1],
                     programs: o.programs.clone(),
+                    other_card: o.desc.agent.is_some(),
                     load: crate::profile_mode::entries::Entries::of(&o.unit_bytes, o.entries.len()),
                 })
                 .collect();

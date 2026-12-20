@@ -273,10 +273,10 @@ impl ProfileReport {
             "\n| op | label | what | units | busiest unit's entries | mean | B | NC | B run | NC run \
              | most of them | span us |\n|--:|---|---|--:|--:|--:|--:|--:|--:|--:|---|--:|"
         );
+        let parts = t.breakdowns();
         for (i, o) in ops.into_iter().take(25) {
             let e = &o.load;
-            let span = t
-                .breakdowns()
+            let span = parts
                 .get(i)
                 .and_then(Option::as_ref)
                 .map_or("not sampled".into(), |b| format!("{:.1}", self.us(b.span)));

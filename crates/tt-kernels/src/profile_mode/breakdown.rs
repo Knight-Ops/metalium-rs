@@ -25,11 +25,12 @@ pub enum Part {
     Release,
     Barrier,
     Data,
+    OtherCard,
     Unexplained,
 }
 
 impl Part {
-    pub const ALL: [Part; 13] = [
+    pub const ALL: [Part; 14] = [
         Part::Launch,
         Part::Trace,
         Part::Issue,
@@ -42,6 +43,7 @@ impl Part {
         Part::Release,
         Part::Barrier,
         Part::Data,
+        Part::OtherCard,
         Part::Unexplained,
     ];
 
@@ -60,6 +62,7 @@ impl Part {
             Part::Release => "release",
             Part::Barrier => "barrier",
             Part::Data => "data",
+            Part::OtherCard => "other_card",
             Part::Unexplained => "unexplained",
         }
     }
@@ -87,6 +90,9 @@ impl Part {
                  are not told apart"
             }
             Part::Data => "moving data, each entry stamped (the `full` detail)",
+            Part::OtherCard => {
+                "in an exchange with the other card, and in no stamp: waiting for what it sends"
+            }
             Part::Unexplained => "in no stamp: a remainder, not a measurement",
         }
     }
@@ -144,6 +150,14 @@ impl Breakdown {
         }
     }
 
+    /// An exchange with the other card does nothing but wait for it: what no stamp covers of its
+    /// span is that wait.
+    fn of_exchange(mut self) -> Breakdown {
+        let left = std::mem::take(&mut self.parts[Part::Unexplained as usize]);
+        self.parts[Part::OtherCard as usize] += left;
+        self
+    }
+
     pub fn part(&self, p: Part) -> u64 {
         self.parts[p as usize]
     }
@@ -163,12 +177,15 @@ impl TraceSamples {
     pub fn breakdowns(&self) -> Vec<Option<Breakdown>> {
         self.samples
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
+                let exchange = self.ops.get(i).is_some_and(|o| o.other_card);
                 let span = super::median(s.iter().map(|t| t.span).collect());
                 s.iter()
                     .filter(|t| t.span == span)
                     .max_by_key(|t| t.release.is_some())
                     .map(Breakdown::of)
+                    .map(|b| if exchange { b.of_exchange() } else { b })
             })
             .collect()
     }
@@ -423,5 +440,29 @@ mod tests {
         sums(&b);
         assert_eq!((b.part(Part::Data), b.part(Part::Issue)), (2, 0));
         assert_eq!(b.over, 0);
+    }
+
+    /// An exchange's remainder is its wait for the other card; any other op's stays unexplained.
+    #[test]
+    fn an_exchanges_remainder_is_the_other_cards() {
+        let time = OpTime {
+            span: 100,
+            barrier: 10,
+            ..OpTime::default()
+        };
+        let of = |other_card| {
+            let t = TraceSamples {
+                ops: vec![OpInfo {
+                    other_card,
+                    ..OpInfo::default()
+                }],
+                samples: vec![vec![time]],
+                ..TraceSamples::default()
+            };
+            let b = t.breakdowns()[0].unwrap();
+            (b.part(Part::OtherCard), b.part(Part::Unexplained))
+        };
+        assert_eq!(of(true), (90, 0));
+        assert_eq!(of(false), (0, 90));
     }
 }

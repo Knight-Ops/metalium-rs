@@ -52,6 +52,7 @@ pub mod breakdown;
 pub mod entries;
 pub mod limits;
 pub mod replays;
+pub mod units;
 
 /// The `READ_BYTES` marks a prefetch `GATHER` (`tt_isa::dm::record::GATHER_PREFETCH`) stamps: when
 /// it is queued and when its last read is issued, which may be under a later op.
@@ -2008,6 +2009,9 @@ pub struct OpInfo {
     pub programs: Vec<u64>,
     /// Its movers' entries over the trace's units.
     pub load: entries::Entries,
+    /// It waits for the other card: its tensors are moved by the Ethernet cores
+    /// (`graph::OpDesc::agent`).
+    pub other_card: bool,
 }
 
 impl OpInfo {
@@ -4409,7 +4413,7 @@ impl ProfileReport {
     /// programs put back before it, and the host's time around it (microseconds).
     pub fn replays_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\treplay\tlo\thi\testimated\toverflowed\twall_us\twall_max_us\twall_max_unit\tlead_us\tops\tspans_us\trestore_mover_bytes\trestore_host_bytes\thost_us\tdrain_us\treloads\treload_units",
+            "source\treplay\tlo\thi\testimated\toverflowed\twall_us\twall_max_us\twall_max_unit\tlead_us\tops\tspans_us\trestore_mover_bytes\trestore_host_bytes\thost_us\tdrain_us\treloads\treload_units\ttrace_ops",
         );
         for p in replays::Phase::ALL {
             let _ = write!(out, "\thost_{}_us", p.name());
@@ -4421,7 +4425,7 @@ impl ProfileReport {
             for (n, r) in t.replay_records.iter().enumerate() {
                 let _ = write!(
                     out,
-                    "{source}\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}",
+                    "{source}\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}",
                     r.lo,
                     r.hi,
                     r.estimated,
@@ -4442,6 +4446,7 @@ impl ProfileReport {
                     r.drain_us,
                     r.reloads,
                     r.reload_units,
+                    t.ops.len(),
                 );
                 for us in r.phases {
                     let _ = write!(out, "\t{us:.1}");
@@ -4564,6 +4569,7 @@ impl ProfileReport {
                     .zip(&t.samples)
                     .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
             );
+            self.units_table(&mut out, t, self.replay_wall_us(id));
             self.reloads_table(&mut out, t, name);
             self.phases_table(&mut out, t);
             self.entries_table(&mut out, t);
@@ -4636,6 +4642,9 @@ impl ProfileReport {
         }
         out.push_str("\tl1_reads\tpeer_reads\tpeer_bytes\tprogram_reads\tprogram_bytes");
         out.push_str("\tentries\tentries_busiest\tentries_median\tentries_mean");
+        out.push_str(
+            "\teffective_units\tidle_pct\tother_card_pct\tunused_pct\tuneven_pct\tslowest_had",
+        );
         for c in entries::Core::ALL {
             let c = c.name();
             let _ = write!(
@@ -4655,7 +4664,8 @@ impl ProfileReport {
                        n: usize,
                        t: &OpTime,
                        (push, drain, words): (u64, u64, u64),
-                       issued: Option<u64>| {
+                       issued: Option<u64>,
+                       used: Option<&units::Use>| {
             let b = &o.bytes;
             let (issued, issued_gbps) = match issued {
                 Some(i) => (i.to_string(), format!("{:.1}", gbps(i, self.us(t.span)))),
@@ -4726,6 +4736,17 @@ impl ProfileReport {
                 e.all.median,
                 e.mean(&e.all)
             );
+            match used {
+                Some(u) => {
+                    let there = (u.span as f64 * f64::from(u.units)).max(1.0);
+                    let _ = write!(out, "\t{:.2}", u.effective);
+                    for x in [u.idle, u.other_card, u.unused, u.uneven] {
+                        let _ = write!(out, "\t{:.2}", 100.0 * x / there);
+                    }
+                    let _ = write!(out, "\t{}", u.cause.name());
+                }
+                None => out.push_str("\t\t\t\t\t\t"),
+            }
             for c in entries::Core::ALL {
                 let (held, run) = (&e.core[c as usize], &e.steps[c as usize]);
                 let _ = write!(
@@ -4757,6 +4778,7 @@ impl ProfileReport {
                 &s.time,
                 totals,
                 None,
+                None,
             );
         }
         for (&id, t) in &self.traces {
@@ -4764,6 +4786,7 @@ impl ProfileReport {
             let units = t.unit_medians();
             let reads = t.read_medians();
             let parts = t.breakdowns();
+            let uses = t.uses();
             for (i, (o, m)) in t.ops.iter().zip(t.medians()).enumerate() {
                 if let (Some(m), Some(parts)) = (m, &parts[i]) {
                     let totals = units[i]
@@ -4779,6 +4802,7 @@ impl ProfileReport {
                         &m,
                         totals,
                         reads[i].map(|r| r.iter().sum()),
+                        uses[i].as_ref(),
                     );
                 }
             }
