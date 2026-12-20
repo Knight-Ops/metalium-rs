@@ -560,7 +560,7 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     products 36 ops 26.3 ms, mixed movement and element-wise 90 ops 12.8 ms, other 20 ops 0.6 ms. Movement is ~52 ms
     (the named layout copies above are its largest ~35).
   - **Projection if every item meets its estimate** (four layers, one card, 512 rows): Q3's gathers 26 → ~2 (whole
-    tiles, bit for bit: `step355::the_whole_tile_inverse_is_the_split_one_bit_for_bit`), router 40 → ~5, staircase
+    tiles, bit for bit: `step355::the_whole_tile_inverse_is_the_split_one_bit_for_bit`, a gate since deleted), router 40 → ~5, staircase
     32 → 0 (landed), products 47 → ~20, movement 52 → ~25 (D1's strided copies plus tile-granular cat/reshape/select),
     element-wise and mixed 34 → ~15, route_pages 15 → ~3, the rest ~3: **~73 ms**, about 3.4× today. ×10 for 40 layers
     gives ~0.73 s a 512-token chunk, ~12 s for 8k tokens. That meets M1 but not M2 (≤3 s for 8k needs ~19 ms here).
@@ -691,7 +691,7 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     firmware lint with and without `profile`, and a Qwen4 128-row prefill pass.
   - **Inkling, one card BFP4, 1,024 rows: the program cache** (dummy plan 2026-12-19, `q11-inkling-c1024/plan.log`,
     main `0e057299` in worktree q11; one card BFP4 is the Inkling loop's screening configuration, chosen to reach the
-    walls quickly, **not a two-card ceiling**: Inkling ships on two cards, each holding half the layers). The
+    walls quickly, **not a two-card ceiling**: Inkling ships on two cards, each running every layer with half the experts). The
     scattered capture is refused at unit (5, 2): 206,992 of 245,760 bytes held, an 18,240-byte largest run against a
     27,008-byte list; the capture's own programs there 228,800 bytes (`float_matmul` 99,120, `rms_norm` 28,576,
     `row_products` 21,856, attention partials 16,464). The same blocked-matmul growth as above.
@@ -899,6 +899,13 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on
   one unit, 2.9 ms a layer (profile 1797605275): count per unit, prefix over units, then scatter in parallel.
+  - **The scatter is dealt over the units (2026-12-20, measured on the card).** `Repeats::Unordered`: each slot is one
+    pick's except the spare row, which is restored after every unit is done, so the order does not show. `SCATTER_ROWS`
+    kept more than 32 picks on one unit to let the last of a repeated index win. One call in `route_pages` uses the new
+    form; gate `step387`.
+  - Measured alone, with its restore (`1797728071`): 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512
+    ([log](../learnings/performance-log.md#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1)). By arithmetic ~1.3 s of Inkling's 8k prefill at 512 rows and ~1.0 s
+    of Qwen4's; the next whole-model run includes it.
 - [ ] **Q9. The router's exact logits at prefill (T).** `tensor::sum_products_columns` reads each chunk of the router
   weight's column and of `x`'s tile column once per token: 2.18 GB and 10 ms a layer at 512 rows (16% of the chunk,
   profile 1797605275). Order the work as (output column, `x` tile column, chunk, token), with the 32 tokens' running sums

@@ -10675,11 +10675,31 @@ impl<T: Transport> Session<T> {
         values: tensor::BlockOperand<'_>,
         column: bool,
     ) -> Result<(), TensorError> {
+        self.scatter_rows_with(
+            dst,
+            indices,
+            values,
+            column,
+            crate::index::Repeats::LastWins,
+        )
+    }
+
+    /// [`Session::scatter_rows_into`] with a choice of what a repeated index means
+    /// ([`crate::index::Repeats`]): `Unordered` runs more than 32 indices on many units, and the
+    /// caller answers for any row two of them name.
+    pub fn scatter_rows_with(
+        &mut self,
+        dst: &DramTensor,
+        indices: &DramTensor,
+        values: tensor::BlockOperand<'_>,
+        column: bool,
+        repeats: crate::index::Repeats,
+    ) -> Result<(), TensorError> {
         self.drop_twin(dst)?;
         let n = if column { indices.rows } else { indices.cols };
         let tiles = values.dims[0].div_ceil(32) * values.dims[1].div_ceil(32);
         let units = self.spread_for(crate::index::scatter_rows_work(dst, n, tiles));
-        let jobs = crate::index::scatter_rows_jobs(dst, indices, values, column, units)?;
+        let jobs = crate::index::scatter_rows_jobs(dst, indices, values, column, repeats, units)?;
         // In place, but `dst`'s rows are only written (`record::SCATTER_ROWS`), never read.
         let desc = crate::graph::OpDesc::new("scatter_rows", [indices, values.tensor], [dst]);
         self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;

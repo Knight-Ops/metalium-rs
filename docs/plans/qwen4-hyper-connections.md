@@ -56,19 +56,55 @@ batch is then checked by one sectioned dummy plan at the same conditions.
      (A × ~22) re-read `A` the same way. That is the R3 item, whose options are a BF16 `A` (ADR 0006's inference
      default), `A` read once and shared across its column groups, and split-`K` for `K ≫ N` like `down`. It is
      priced there, not here.
-2. **(a) The norm as one op, its scale computed at load.**
-   - Grouped RMSNorm (branch `grouped-norm`, `115e73e3`, gate `step359`) on the prefill path, with `1 + w` computed
-     once at load. That removes the 9 slice ops, the `cat` and the scale's pass, for one pass.
-   - **Bits:** the grouped norm divides by the root, where main multiplies by the reciprocal (`sqrt().recip()`). So
-     it is bit for bit only against the branch's composition, not main's, and its gate says so. Against main it is
-     held to its derived bound.
-   - **Predicted:** ~235 → ~55 µs a read at 256 rows (−14 ms). Per row, unchanged at 1,024.
-3. **(c) `down` and `inject` as one product.** Both read `xn` with `K` = 8192, so one product of N = 256 + 4 reads it
-   once. The review's claim that `inject` runs on one unit does not hold: it is fused into the 120-unit mean op.
-   **Predicted:** −2 to −3 ms at 256 rows.
-4. **(d) The write as one op, with no `cat`.** `x[:, s·H:(s+1)·H] += w[:, s] · y` for the 4 streams in one
-   element-wise op: `y` as a row broadcast and `w`'s column `s` as a column broadcast (R1's views, #107), `x` written
-   once. **Predicted:** ~133 → ~65 µs a write (−5.5 ms at 256 rows).
+2. **(a) The norm as one op, its scale computed at load. Built; card checks pending.**
+   - **What exists:** `115e73e3` (branch `grouped-norm`) is built and gated on ttsim (`step359`, smoke entry):
+     - `Session::grouped_rms_norm` runs `row_statistic_apply`'s programs over each 2,048-column group of a tile row.
+       It reads the group where it lies (`READ_RUN` from the group's first tile), with gamma's tiles under the group.
+     - `burn_tt::grouped_rms_norm` is the model-level hook (card, mesh, two cards, ttsim engine).
+     - `GroupedNorm::forward` takes it first, at **any row count**, so prefill as well as decode. Groups that aren't
+       whole tiles return `None`, logged once.
+   - **Left to do:**
+     1. **`1 + w` at load:** today `forward` computes `weight.add_scalar(1.0)` on every call, one SFPU op a read, 80 a
+        chunk, ~21 µs each by the op term. Fold it into the stored scale once: `GroupedNorm` keeps `scale = 1 + w`,
+        set when the weights are loaded or quantized (`storage_plan`), and `forward` reads it.
+     2. **Bring the branch to main** (it's on `65a6345c`).
+     3. **The held card checks:** `step359`, step12 reduced and `step305_qwen4` on card 0.
+   - **Bits:** the hook divides by the root, where main's composition multiplies by the reciprocal. `115e73e3`
+     changed the composition to divide too, so card and host agree bit for bit. Against today's main it is a
+     rounding change inside the norm, under the performance contract, held to Qwen4's agreement thresholds with
+     batch 1's run.
+   - **Predicted** (pricing with ~0.20 µs a read and 21 µs an op): 11 ops a read become 1, so −210 µs of op time a
+     read, and the slices' reads go. About **−17 to −20 ms a 256-row chunk**; per row, about the same at 1,024.
+3. **(c) `down` and `inject` as one product: dropped.** By time it gains nothing: `inject` is already fused into the
+   120-unit mean op, and the merged product reads `xn` in one-tile entries either way (census `auto-picks.md`).
+4. **(d) The write as one op, with no `cat`.** `x'[:, s·H + h] = x[:, s·H + h] + w[:, s] · y[:, h]` for the 4 streams.
+   - **Today:** 9 ops a write: 4 one-column repacks of `w`, 4 products `y · w_s` (each writes 2.1 MB), the `cat`
+     (8.4 MB) and the add.
+   - **As one element-wise op over `x`'s `[t, S·H]` tiles,** each output tile column `c` needs two operands that
+     aren't plain broadcasts:
+     - `y`'s tile column `c mod (H/32)`: `y` repeated `S` times across the columns, a **column-periodic** read.
+       `READ_RUN` already reads by period (`tt_isa::dm::record`).
+     - `w`'s column `c div (H/32)`, broadcast across the tile's 32 columns. With `w` laid so stream `s` sits in
+       column 0 of tile column `s` (one small repack of `[t, S]` to `[t, 32·S]`, the four tiny repacks merged into
+       one), this is a **column-block** read: tile column `c div (H/32)`, broadcast from column 0, which the
+       unpacker's column broadcast already does.
+   - **The change:** both are views over a split column dimension, `[t, S, H/32]`.
+     - `y`'s strides are `(row, 0, 1)`; `w`'s are `(row, 1, 0)` with the column broadcast.
+     - This extends R1's `Strided` views (#107), which today take a zero stride on a whole dimension, to a column
+       dimension split in two.
+     - The element-wise op reads each with `READ_RUN` by period or by block, and `x + w ⊙ y` becomes one fused op of
+       two operations.
+   - **Bits:** the same products and the same sum as today's `y · w_s` then add, in the same order, so it is bit
+     for bit against the composition.
+   - **Gate:**
+     - a ttsim gate against the composition, bit for bit, at Qwen4's widths and at ragged rows;
+     - negative controls: `w`'s columns swapped, and `y`'s period off by one tile;
+     - smoke entry; step12 on card 0.
+   - **Predicted:** 9 ops → 2 (the `w` repack and the fused write): −147 µs of op time a write, and ~25 MB moved
+     against ~50. About **−12 to −14 ms a 256-row chunk** (80 writes).
+
+**Batch 1 by time** (a and d): about −30 to −34 ms a 256-row chunk, against ~−41 to −46 in the census's ranking with
+the merged product. On the card, expect less: the census's own figures are a model.
 
 ### Batch 2: a rounding change, with its agreement run
 

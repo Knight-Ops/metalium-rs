@@ -75,6 +75,31 @@ cargo xtask bench-diff target/silicon/bench/<before>.jsonl target/silicon/bench/
 
 ---
 
+### Screening on a few layers (`TT_GEN_LAYERS=n`)
+
+`inkling_traced_generation` and `qwen4_traced_generation` take `TT_GEN_LAYERS=n`: the model's first `n` layers at the
+real cache and chunk (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`), where a whole-model run takes half an hour or more.
+
+- It runs the fewest prefixes that tell the kinds of layer apart (Inkling `6`: 1, 5 and 6 layers, the sixth a
+  full-attention one; Qwen4 `4`: 1, 2, 3 and 4) and solves for ms a layer by kind and the ms outside the layers
+  (`tt_tests::layer_screen`). Inkling runs 1 to 6 layers so: a model stops before its loop or contains it.
+- **It screens a change and never replaces the whole model's number.** A few layers' programs fit a unit's program cache
+  where the whole model's are paged or refused, and they leave L1 and GDDR the whole model does not. Inkling's looped
+  layers also take messages that its first six do not.
+- **How good it is** (8,192-token prefill, 128-row chunks, two cards, one run each, 2026-12-19):
+
+  | | Projected | Whole model | Off |
+  |---|--:|--:|--:|
+  | Inkling, before R0 (`1797718455`) | 46.21 s | 50.06 s | -7.7% |
+  | Inkling, R0 (`1797718925`) | 38.11 s | 42.34 s | -10.0% |
+  | Inkling, R0's saving | 8.10 s (-17.5%) | 7.72 s (-15.4%) | 5% in seconds |
+  | Qwen4 (`1797719367`) | 53.22 s | 47.76 s | **+11.4%**, not explained |
+
+  So rank changes worth 5% or more of a prefill with it, compare **seconds saved** rather than percentages, and take no
+  absolute time from it. Only Inkling's saving has been checked against the whole model.
+- **Do not use its decode split.** Qwen4's two cards projected 66.5 and 84.7 ms a step from the same run: the differences
+  between prefixes are a few ms and the steps' noise is of that order.
+
 ## 5. Mandatory Verification Gates Before Landing
 
 Choose every gate touched by your change:
