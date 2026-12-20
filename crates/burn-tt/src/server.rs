@@ -5024,7 +5024,8 @@ pub(crate) fn matmul_routed(
 /// (`docs/plans/operand-reuse.md` R1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Zeros {
-    /// Nowhere (`[E0..E]`): an unused page names the last expert, any valid block, and reads it.
+    /// Nowhere (`[E0..E]`): on one card an unused page names the experts' count, past the weight's
+    /// blocks, which only a product that skips it may be given.
     #[default]
     None,
     /// After the last expert (`[E0..E, Z]`): a layer that is whole on one card.
@@ -5034,11 +5035,13 @@ pub enum Zeros {
     Halves,
 }
 
-/// What a one-card engine's route table names for an unused page.
+/// What a one-card engine's route table names for an unused page: the layout's last zero block, or
+/// with none the experts' count, past the weight's blocks. Either way a grouped product skips those
+/// pages (`docs/plans/operand-reuse.md` R1; [`crate::ops::Pages::unused`]).
 pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
     match zeros {
         Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,
-        Zeros::None => tt_kernels::route::Unused::LastExpert,
+        Zeros::None => tt_kernels::route::Unused::Skipped,
     }
 }
 

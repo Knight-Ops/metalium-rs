@@ -5246,8 +5246,9 @@ pub struct Pages<B: burn_backend::Backend> {
     pub picks: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
     /// `[t, k]`: each pick's slot; a pick not on this card the last slot, which no pick takes.
     pub slots: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
-    /// The zero block an unused page names, for [`matmul_grouped`]'s `skip`; `None` on experts
-    /// with no zero block, where an unused page names the last expert.
+    /// The block an unused page names, for [`matmul_grouped`]'s `skip`: the zero block of a halves
+    /// layout, or on one card's experts with no zero block their count, past the weight's blocks
+    /// (`tt_kernels::route::Unused::Skipped`), which only a product skipping it may be given.
     pub unused: Option<usize>,
 }
 
@@ -5280,9 +5281,11 @@ pub fn route_pages<B: burn_backend::Backend>(
     let p = (t * k).div_ceil(32) + held;
     let n = 32 * p;
     let shapes = [[p, 1], [1, n], [1, n], [t, k]];
-    // The zero block past the experts, past a card's own half, or on one card past the second half.
+    // The zero block past the experts, past a card's own half, or on one card past the second half;
+    // on one card with no zero block the experts' count, past the weight's blocks
+    // (`one_card_unused`), every product skipping it.
     let unused = match zeros {
-        crate::Zeros::None => None,
+        crate::Zeros::None => (cards < 2).then_some(experts),
         crate::Zeros::Last => Some(experts),
         crate::Zeros::Halves => Some(if cards >= 2 { held } else { experts + 1 }),
     };
