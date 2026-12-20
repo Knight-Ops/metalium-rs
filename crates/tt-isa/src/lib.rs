@@ -29,6 +29,7 @@ pub mod matrix;
 pub mod noc;
 pub mod numerics;
 pub mod packer;
+pub mod perf;
 /// Checked thread-local scalar register arithmetic.
 pub mod scalar;
 pub mod sfpu;

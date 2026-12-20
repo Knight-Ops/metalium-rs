@@ -20,12 +20,17 @@ ttinsn-experiment = []
 # role runners stamp their lists, entries and kernels when the host asks. Off by default: without it
 # the stamping code, and every check of whether to stamp, is compiled out, so ordinary runs pay
 # nothing. The mover reports it (`dm::caps::STAMPS`), and the host refuses to profile without it.
-profile = []
+profile = ["tt-isa/profile"]
 
 [[bin]]
 name = "ttinsn_t1"
 path = "src/bin/ttinsn_t1.rs"
 required-features = ["ttinsn-experiment"]
+
+[[bin]]
+name = "counter_probe_b"
+path = "src/bin/counter_probe_b.rs"
+required-features = ["profile"]
 
 [dependencies]
 tt-isa = { path = "../tt-isa" }

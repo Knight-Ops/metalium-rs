@@ -237,7 +237,9 @@ is measured.
   scored 0.
 - **The card's sort takes axes of up to 1,024** (`tt_kernels::sfpu::sort::MAX_AXIS`). At 8,192 positions there are
   2,048 groups, so the threshold is found by tournament (`kth_largest`): each 1,024-wide part keeps its 512 largest,
-  which together hold the row's 512 largest.
+  which together hold the row's 512 largest. On the card this and the ties are one op since 2026-12-20
+  (`burn_tt::leave_out`, `sfpu/choose.rs`): a bisection, no sort, for rows of up to `choose::MAX_TILES` packed tiles and
+  budgets up to 2,047. The tournament is what other backends and other shapes take.
 - [x] Host model and selection (`qsa.rs` tests against a plain sort with ties; at once against token by token past
   the range; the fixed schedule against eager; negative control: the dense budget's logits differ by 2.4e-2, against
   1.2e-7 agreement).

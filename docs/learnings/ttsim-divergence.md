@@ -494,3 +494,14 @@ the rejected Wormhole word, not this measured Blackhole mode. Mode 2 is a delay
 and is not a handover; its silicon matrix consumer timed out. These remain
 silicon-only semantic gates; simulator refusal does not establish hardware
 failure.
+
+### Hardware performance counters (`probe_counters`, 2026-12-20)
+
+Read by the tile's own RISCV B (the `counter_probe_b` image, built only with the `profile` feature), one forked child
+a register (`tt_isa::perf`). ttsim answers the wall clock,
+`DBG_FEATURE_DISABLE` (`0xFFB1_2068`) and, on both NoC interfaces, counters 1 (write acknowledgements), 2 (read
+responses) and 16 to 31 (requests outstanding by transaction id). It ends the process on every register of the five
+debug-block banks, on the L1 mux register (`0xFFB1_2218`) and on interface counters 3, 5, 8, 50 and 51 (words received,
+reads sent, words written, reads and words served). So the simulator can gate how a counter is sampled, and only a
+card what a bank or a word count says. Nothing is known yet of the banks on our cards: the first-access tests are in
+the same file.

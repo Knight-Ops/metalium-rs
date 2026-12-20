@@ -3248,6 +3248,30 @@ fn clear_nc_log<T: Transport>(
     dev.write32(window, tile, tt_isa::dm::Mover::NC.at(tt_isa::dm::TRACE), 0)
 }
 
+/// Read B's rows (`tt_isa::dm::b_totals`) and empty the table.
+fn take_totals<T: Transport>(
+    dev: &mut Device<T>,
+    w: &tt_device::Window,
+    tile: NocCoord<Noc0>,
+) -> Result<crate::profile_mode::waits::UnitRows, TransportError> {
+    use tt_isa::dm::{b_totals as bt, BATCH_LOG};
+    let mut head = [0u8; 8];
+    dev.read(w, tile, BATCH_LOG, &mut head)?;
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let (used, lost) = (word(&head[..4]).min(bt::ROWS), word(&head[4..]));
+    if used == 0 && lost == 0 {
+        return Ok(Default::default());
+    }
+    let mut bytes = vec![0u8; (used * bt::ROW_WORDS * 4) as usize];
+    dev.read(w, tile, bt::row(0), &mut bytes)?;
+    dev.write(w, tile, BATCH_LOG, &[0; 8])?;
+    let words: Vec<u32> = bytes.chunks_exact(4).map(word).collect();
+    Ok(crate::profile_mode::waits::UnitRows {
+        rows: crate::profile_mode::waits::Row::parse(&words),
+        lost,
+    })
+}
+
 /// RISCV NC's entry log on `tile` (`tt_isa::dm::nc_log`): its record words and the records it
 /// lost, read and emptied for the next. Read while NC is between lists (after a sync).
 fn take_nc_log<T: Transport>(
@@ -3937,7 +3961,7 @@ impl<T: Transport> Session<T> {
                 let count = tt_isa::mailbox::role::Mailbox::of(role).batch_count();
                 dev.write32(r.window(), unit.tile, count, 0)?;
             }
-            dev.write32(r.window(), unit.tile, tt_isa::dm::BATCH_LOG, 0)?;
+            dev.write(r.window(), unit.tile, tt_isa::dm::BATCH_LOG, &[0; 8])?;
             // NC's entry log starts empty and disarmed: B arms it pair by pair
             // (`dm::trace_mode::NC_LOG`).
             clear_nc_log(dev, r.window(), unit.tile)?;
@@ -4149,6 +4173,13 @@ impl<T: Transport> Session<T> {
             }
             _ => events,
         };
+        // B's own sums (`dm::b_totals`), in the same log under the other details.
+        if let Some(pr) = profiler.as_mut() {
+            if pr.options.counts_totals() && units[u].mover.is_some() {
+                let rows = take_totals(dev, r.window(), tile)?;
+                pr.rows(u, rows);
+            }
+        }
         if profiler.is_some() {
             // The profile mode attributes them ([`Session::profile_collect`]) and keeps no raw stream.
             if profile_drained.len() <= u {
@@ -6566,6 +6597,7 @@ impl<T: Transport> Session<T> {
                 distinct: [0; 2],
                 reuse: Default::default(),
                 traffic: Default::default(),
+                made_by: Vec::new(),
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -8632,8 +8664,12 @@ impl<T: Transport> Session<T> {
                 )
                 .map(|(at, len)| (at, at + len))
                 .collect();
-            for (op, traffic) in ops.iter_mut().zip(sources.finish(given_back)) {
+            let made_by = sources.made_by();
+            for ((op, traffic), made_by) in
+                ops.iter_mut().zip(sources.finish(given_back)).zip(made_by)
+            {
                 op.traffic = traffic;
+                op.made_by = made_by;
             }
         }
         // What the capture deferred is the session's to give back now.
@@ -9909,6 +9945,7 @@ impl<T: Transport> Session<T> {
                     distinct_write: o.distinct[1],
                     reuse: o.reuse,
                     traffic: o.traffic,
+                    made_by: o.made_by.clone(),
                     products: o.products.clone(),
                     programs: o.programs.clone(),
                     other_card: o.desc.agent.is_some(),
@@ -12559,6 +12596,63 @@ impl<T: Transport> Session<T> {
             .and_then(|work| self.execute_on(work, 1, RESET_BUDGET));
         self.free(partials)?;
         let out = chosen?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// The columns each row of the F32 `scores` (`[rows, cols]`, whole tiles) leaves out when it
+    /// keeps its `k` best among its first `limits[r]` (I32 `[rows, 1]`), of equals the earliest, as
+    /// a Bool `[rows, cols]` ([`tensor::leave_out_rows`], `crate::sfpu::choose`): three ops, the
+    /// rows packed, a job a row, and its result's rows put back.
+    pub fn leave_out(
+        &mut self,
+        scores: &DramTensor,
+        limits: &DramTensor,
+        k: usize,
+    ) -> Result<DramTensor, TensorError> {
+        let packed = self.leave_out_rows(scores, limits, k)?;
+        let units = self.units.len();
+        let [rows, cols] = [scores.rows, scores.cols];
+        let work = self
+            .dram_state()
+            .and_then(|d| tensor::unpack_rows(&mut d.alloc, &packed, rows, cols, units));
+        let out = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        self.free(packed)?;
+        out
+    }
+
+    /// [`Session::leave_out`]'s result in the packed rows' form: its first two ops.
+    pub fn leave_out_rows(
+        &mut self,
+        scores: &DramTensor,
+        limits: &DramTensor,
+        k: usize,
+    ) -> Result<DramTensor, TensorError> {
+        let dense = self.leave_out_packed(scores)?;
+        let out = self.leave_out_dense(&dense, scores.cols, limits, k);
+        self.free(dense)?;
+        out
+    }
+
+    /// [`Session::leave_out_rows`]' first op: `scores`' rows packed dense ([`tensor::pack_rows`]).
+    pub fn leave_out_packed(&mut self, scores: &DramTensor) -> Result<DramTensor, TensorError> {
+        let units = self.units.len();
+        let work = tensor::pack_rows(&mut self.dram_state()?.alloc, scores, units)?;
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// [`Session::leave_out_rows`]' second op, of rows already packed.
+    pub fn leave_out_dense(
+        &mut self,
+        dense: &DramTensor,
+        cols: usize,
+        limits: &DramTensor,
+        k: usize,
+    ) -> Result<DramTensor, TensorError> {
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = tensor::leave_out_rows(alloc, dense, cols, limits, k)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }

@@ -737,6 +737,16 @@ pub trait Engine {
     fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The columns each row of `a` leaves out keeping its `k` best of its first `limits[r]`, a Bool
+    /// `[rows, cols]` left on the device (`tt_kernels::session::Session::leave_out`).
+    fn leave_out(
+        &mut self,
+        _a: BufferId,
+        _limits: BufferId,
+        _k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A routed product: `a` against the blocks of `b` that `ids`' row names
     /// (`tt_kernels::session::Session::matmul_routed`), at `fidelity` or the engine's own.
     #[allow(clippy::too_many_arguments)]
@@ -2994,6 +3004,18 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn leave_out<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
+        let c = s.leave_out(&ta, &tl, k).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed<T: tt_device::Transport>(
         &mut self,
@@ -4941,6 +4963,24 @@ pub(crate) fn top_k_ids(
     )
 }
 
+/// The columns each row of `a` (`[rows, cols]`) leaves out on the device, without waiting
+/// (`Engine::leave_out`).
+pub(crate) fn leave_out(
+    device: TtDevice,
+    a: BufferId,
+    limits: BufferId,
+    [rows, cols]: [usize; 2],
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "leave_out",
+        device,
+        [rows, cols],
+        move || format!("what {rows} rows of {cols} leave out keeping {k}"),
+        move |engine, ids| engine.leave_out(ids.get(a)?, ids.get(limits)?, k),
+    )
+}
+
 /// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
 /// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
 /// row `i` of the result row `i` of `a`'s (`Engine::matmul_routed`).
@@ -4984,7 +5024,8 @@ pub(crate) fn matmul_routed(
 /// (`docs/plans/operand-reuse.md` R1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Zeros {
-    /// Nowhere (`[E0..E]`): an unused page names the last expert, any valid block, and reads it.
+    /// Nowhere (`[E0..E]`): on one card an unused page names the experts' count, past the weight's
+    /// blocks, which only a product that skips it may be given.
     #[default]
     None,
     /// After the last expert (`[E0..E, Z]`): a layer that is whole on one card.
@@ -4994,11 +5035,13 @@ pub enum Zeros {
     Halves,
 }
 
-/// What a one-card engine's route table names for an unused page.
+/// What a one-card engine's route table names for an unused page: the layout's last zero block, or
+/// with none the experts' count, past the weight's blocks. Either way a grouped product skips those
+/// pages (`docs/plans/operand-reuse.md` R1; [`crate::ops::Pages::unused`]).
 pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
     match zeros {
         Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,
-        Zeros::None => tt_kernels::route::Unused::LastExpert,
+        Zeros::None => tt_kernels::route::Unused::Skipped,
     }
 }
 
@@ -6382,6 +6425,15 @@ where
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.top_k_ids(&mut *self.session, a, k)
+    }
+    fn leave_out(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.leave_out(&mut *self.session, a, limits, k)
     }
     fn matmul_routed(
         &mut self,
@@ -7874,6 +7926,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
+    }
+    fn leave_out(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.leave_out(self.fabric.chips[0].session(), a, limits, k)
     }
     fn matmul_routed(
         &mut self,

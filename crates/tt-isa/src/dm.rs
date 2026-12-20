@@ -135,6 +135,9 @@ pub mod trace_mode {
     /// unit 0's sight of the count through its multicast to each unit's sight of the release.
     /// The profile mode's release detail (`tt_kernels::profile_mode::Detail::Release`).
     pub const RELEASE: u32 = 1 << 10;
+    /// Flag: B keeps its totals ([`super::b_totals`]), one row a barrier inside the window. Not with
+    /// [`NC_LOG`] or the batch tables, whose log the rows lie in.
+    pub const TOTALS: u32 = 1 << 11;
 
     /// Is an entry headed by `op` stamped in `OPS` mode?
     pub const fn ops_stamped(op: u32) -> bool {
@@ -1007,6 +1010,60 @@ pub mod nc {
         let lui_t0 = (target as u32) | (5 << 7) | 0x37;
         let jalr_x0_t0 = (5 << 15) | 0x67;
         [lui_t0, jalr_x0_t0]
+    }
+}
+
+/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
+/// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do,
+/// and no entry pays for them but those that wait or loop. Word 0 counts the rows and word 1 the rows that did not fit; the host zeroes
+/// both when it reads them.
+pub mod b_totals {
+    /// One of a row's sums, in the order they lie in it. All but the last are tile cycles of which
+    /// none is in two sums, nor in an entry the `OPS` mode stamps.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub enum What {
+        /// Waiting for its reads to land, before an entry that needs them.
+        Land = 0,
+        /// Waiting for room under its cap of reads in flight: the memory is behind.
+        Room = 1,
+        /// Crediting other tiles, and waiting for their credits (with the prefetch it issues
+        /// meanwhile).
+        Credits = 2,
+        /// Copying words within its L1.
+        Copy = 3,
+        /// Rearranging tiles value by value as it reads them.
+        Rearrange = 4,
+        /// Its other loops over a tile: fills, picks, tilizing.
+        Loops = 5,
+        /// Finding the NoC's command register still busy with its last request, before it could
+        /// issue the next: the network is behind, under the cap of reads in flight. Not the
+        /// read-back after a request, which only a clock around every one would tell.
+        Register = 6,
+        /// In a [`super::op::RELEASED`], for results NC has not written out yet: it, or the memory it
+        /// writes to, is behind.
+        Written = 7,
+        /// In a [`super::op::RELEASED`], for results the compute cores have not packed yet
+        /// (`crate::dataflow::Release::Packed`): they are behind. Right after [`What::Written`]: the
+        /// mover adds one for it.
+        Packed = 8,
+        /// Expanding records and issuing their moves, less what the sums above count inside them.
+        Records = 9,
+        /// Not cycles: the words [`What::Copy`] copied.
+        Words = 10,
+    }
+    /// How many sums a row has, and how many of them are cycles.
+    pub const COUNT: usize = 11;
+    pub const CYCLES: usize = 10;
+    pub const HEADER_WORDS: u32 = 2;
+    /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the last one released B,
+    /// the clock when it reached this one, then the sums.
+    pub const ROW_WORDS: u32 = 3 + COUNT as u32;
+    pub const ROWS: u32 = (super::BATCH_LOG_WORDS - HEADER_WORDS) / ROW_WORDS;
+    /// In a row's first word: B only waited here, for barriers of ops it had no share of.
+    pub const SAT_OUT: u32 = 1 << 31;
+
+    pub const fn row(k: u32) -> u64 {
+        super::BATCH_LOG + 4 * (HEADER_WORDS + k * ROW_WORDS) as u64
     }
 }
 

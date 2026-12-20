@@ -127,8 +127,7 @@ fn model(ids: &[u32], shape: RouteShape, reversed: bool, short: bool) -> Table {
         }
     }
     let unused = match shape.unused {
-        Unused::ZeroBlock => e,
-        Unused::LastExpert => e - 1,
+        Unused::ZeroBlock | Unused::Skipped => e,
     } as u32;
     let mut table = Table {
         page_ids: vec![unused; p],
@@ -187,7 +186,7 @@ fn one_card(t: usize) -> RouteShape {
         tokens: t,
         k: 8,
         experts: 128,
-        unused: Unused::LastExpert,
+        unused: Unused::Skipped,
     }
 }
 

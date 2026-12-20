@@ -13,6 +13,12 @@
 //! * **Every unit's own stamps are attributed op by op.** Each unit's barriers line up with its
 //!   stream in every replay, every covered op has its units' times, and unit 0's work and wait
 //!   at each op are, sample by sample, that op's span.
+//! * **What B did in each op, from its own sums** (`ProfileOptions::totals`, `waits.tsv`): every op of
+//!   a windowed trace is told on every unit that ran it, the window's first op too; each row,
+//!   less how far its two clocks stand from the stamps of its own barriers in the same replay, is
+//!   to the cycle the stamped work of its op on its unit, and that distance is no more than the
+//!   code between them can take (`ROW_CLOCKS_APART`); and no unit's parts exceed its time. Its control: with the
+//!   sums off, no op is told.
 //! * **The windows stitch to the whole.** On a trace short enough to stamp whole, the per-op spans
 //!   stitched from windows sum to what whole-trace profiles measure, within the spread of those.
 //! * **A measured block choice times what an unprofiled build runs.** A captured product's
@@ -192,8 +198,8 @@ fn a_long_trace_is_covered_window_by_window() {
                 assert!(sum(|m| m.fetch) > 0, "the replay's fetches are stamped");
                 assert!(sum(|m| m.writer) > 0, "B's waits for NC are stamped");
                 assert_eq!(sum(|m| m.prefetch), 0, "a plain `WAIT` is no prefetch's");
-                // The per-op floor: a pair's start, a chunk's patch and the reads issued ahead
-                // are stamped apart from the data, and `control` is its three parts.
+                // The per-op floor: a pair's start and the reads issued ahead are stamped apart
+                // from the data, and `control` is its three parts.
                 eprintln!(
                     "pair start {} patch {} read ahead {} poke {} launch {} cb {} cycles",
                     sum(|m| m.pair_start),
@@ -204,7 +210,10 @@ fn a_long_trace_is_covered_window_by_window() {
                     sum(|m| m.cb)
                 );
                 assert!(sum(|m| m.pair_start) > 0, "a pair's start is stamped");
-                assert!(sum(|m| m.patch) > 0, "a chunk's patch is stamped");
+                // No chunk is patched: the mover adds a replay's bases to each entry as it runs it,
+                // and the patch pass and its stamp are gone (`trace_mode::PATCH` is kept only so
+                // older dumps still read).
+                assert_eq!(sum(|m| m.patch), 0, "no firmware stamps a chunk's patch");
                 assert!(sum(|m| m.read_ahead) > 0, "reads issued ahead are stamped");
                 assert!(p.summary().contains("The per-op floor"), "the floor table");
                 for m in &medians {
@@ -251,6 +260,190 @@ fn a_long_trace_is_covered_window_by_window() {
         }
         assert!(replays > 1, "a 600-op trace needs more than one window");
         profile_mode(d, None).unwrap();
+    });
+}
+
+/// The most a row's two clocks can stand from its barriers' stamps, in cycles, with L1 free:
+/// counted along the profile image's code, 145 instructions from the arrival's stamp to its clock
+/// and 48 from the release's clock to its stamp. No fence and no wait lies on either path. At the
+/// latencies of `BabyRISCV/README.md`:
+/// - a cycle an instruction;
+/// - 41 loads: 10 from L1, 7 cycles more each, the two clocks, 6 more, the others 1 more;
+/// - 33 branches, calls and returns, 4 more each if all are mispredicted;
+/// - 62 lines of 16 bytes of code, 8 cycles each if every one is fetched from L1.
+const ROW_CLOCKS_APART: u32 = (145 + 48) + (10 * 7 + 2 * 6 + 30) + 33 * 4 + 62 * 8;
+
+/// Replays of every op the check of identical ops needs. An op that is like its twins has all of
+/// them beyond the twins' 90% (or 10%) point with a chance of 0.1^8: 1 in 10^6 for the chain.
+const TWIN_REPLAYS: usize = 8;
+
+/// Why op `k`'s stamped replays tell its launching fewer times than they stamped it
+/// ([`TraceSamples::launching`]): `(stamped, unit 0's rows, rows without both clocks or stamps,
+/// told)`. The rest of the rows were dropped because two replays of the same work fetched for
+/// different lengths.
+fn told_of(t: &tt_kernels::profile_mode::TraceSamples, k: usize) -> (usize, usize, usize, usize) {
+    let rows = &t.waits[k].unit0;
+    let unclocked = rows
+        .iter()
+        .filter(|u| u.clocks.apart().is_none() || u.stamped.is_none())
+        .count();
+    (
+        t.samples[k].len(),
+        rows.len(),
+        unclocked,
+        t.launching(k).len(),
+    )
+}
+
+#[test]
+fn the_movers_own_sums_fit_what_its_stamps_say() {
+    keep_barriers();
+    with_device(every_tile(), |d| {
+        let told = |totals: bool| {
+            let options = ProfileOptions {
+                totals,
+                ..ProfileOptions::default()
+            };
+            profile_mode(d, Some(options)).unwrap();
+            let trace = traced_chain(&d, 100);
+            let ops = trace.ops().unwrap().len();
+            loop {
+                trace.run(inputs()).unwrap();
+                let p = report(&d);
+                let (_, t) = p.device.traces.iter().next().expect("the trace is known");
+                let told = (0..ops).map(|k| t.launching(k).len()).min();
+                if t.covered() == ops && (!totals || told >= Some(TWIN_REPLAYS)) {
+                    break;
+                }
+                // The window passes every op once in `windows` replays, so TWIN_REPLAYS tellings
+                // take TWIN_REPLAYS passes when no replay is lost. An op may lose as many of its
+                // replays as it keeps (a replay is lost where unit 0's row has no clocks, or where
+                // two replays of the same work fetched for different lengths); losing more is a
+                // fault to explain, so the failure says where each short op's replays went.
+                let windows = t.windows();
+                let cap = (windows * 2 * TWIN_REPLAYS) as u32;
+                if t.replays >= cap {
+                    let mut histogram = std::collections::BTreeMap::<usize, usize>::new();
+                    for k in 0..ops {
+                        *histogram.entry(t.launching(k).len()).or_default() += 1;
+                    }
+                    let short: Vec<_> = (0..ops)
+                        .map(|k| (k, told_of(t, k)))
+                        .filter(|(_, (.., told))| *told < TWIN_REPLAYS)
+                        .collect();
+                    panic!(
+                        "{} of {ops} covered after {} replays ({windows} a pass), the least told \
+                         {told:?} times; ops by times told: {histogram:?}; short ops as (op, \
+                         (stamped, unit 0 rows, rows without clocks, told)): {short:?}",
+                        t.covered(),
+                        t.replays
+                    );
+                }
+            }
+            (ops, profile_mode(d, None).unwrap().unwrap())
+        };
+        let (ops, p) = told(true);
+        let (_, t) = p.device.traces.iter().next().unwrap();
+        eprintln!("{}", p.device.waits_summary(&|id| id.to_string()));
+        assert_eq!((t.rows_lost, t.rows_unmatched), (0, 0));
+        assert!(t.replays > 1, "one window: no window's first op to tell");
+        // Each row's clocks against the stamps of the same barriers: one unit, one replay.
+        let (mut released, mut arrived, mut apart) = (Vec::new(), Vec::new(), Vec::new());
+        let mut first_of_window = 0;
+        for (k, w) in t.waits.iter().enumerate() {
+            let m = w
+                .middle()
+                .unwrap_or_else(|| panic!("op {k} of {ops} is not told"));
+            assert!(m.busy > 0 && m.stamped.is_some(), "op {k}: {m:?}");
+            for s in &w.slowest {
+                assert!(
+                    s.rest() >= Some(0),
+                    "op {k}: more in its parts than in all: {s:?}"
+                );
+                arrived.extend(s.clocks.arrived_after);
+                released.extend(s.clocks.released_before);
+                first_of_window += usize::from(s.clocks.released_before.is_none());
+                let Some(d) = s.clocks.apart() else { continue };
+                apart.push(d);
+                // Less its distance, a row is the stamps' own time of that op on that unit.
+                let work = s.busy - u64::from(d);
+                assert!(
+                    t.units[k]
+                        .iter()
+                        .any(|u| u.unit == s.unit && u.work == work),
+                    "op {k}: no stamped work of {work} cycles on unit {}: {s:?}",
+                    s.unit
+                );
+            }
+        }
+        for (what, v) in [
+            ("the release's clock before its stamp", &mut released),
+            ("the arrival's clock after its stamp", &mut arrived),
+            ("both", &mut apart),
+        ] {
+            v.sort_unstable();
+            let at = |q: usize| v[(v.len() - 1) * q / 100];
+            eprintln!(
+                "{what}: {} rows, least {} median {} 99% {} worst {} cycles",
+                v.len(),
+                at(0),
+                at(50),
+                at(99),
+                at(100)
+            );
+        }
+        eprintln!("{first_of_window} rows of a window's first op, whose release is not stamped");
+        // Over every unit, not only the slowest.
+        let (k, far) = t
+            .waits
+            .iter()
+            .enumerate()
+            .filter_map(|(k, w)| Some((k, w.furthest?)))
+            .max_by_key(|(_, w)| w.clocks.apart())
+            .expect("a row between two stamps");
+        eprintln!("the furthest of all units: op {k}, {far:?}");
+        assert!(first_of_window > 0, "no window's first op to tell");
+        assert!(
+            far.clocks.apart() <= Some(ROW_CLOCKS_APART),
+            "op {k}: {far:?} beyond {ROW_CLOCKS_APART} cycles"
+        );
+
+        // The stamps read by the reader of the ops' own times say the same, to the cycle: no
+        // stamped entry lies in another, so neither counts a cycle the other leaves out.
+        let check = t.cross_check();
+        eprintln!("{check:?}");
+        assert!(check.compared > 0, "no op both readers told");
+        assert_eq!(check.differ, 0, "{check:?}");
+
+        // Ops that do the same split alike. Launching is the part that waits least; a lost stamp
+        // left open charges it with the rest of its op. Every op fetches a piece of the trace, so
+        // the fetch is taken out of its launching. Left out: the trace's ends.
+        for twin in 0..2 {
+            let launching: Vec<(usize, Vec<u64>)> = (2..ops - 2)
+                .filter(|k| k % 2 == twin)
+                .map(|k| (k, t.launching(k)))
+                .collect();
+            assert!(launching.len() >= 20, "{} ops alike", launching.len());
+            let twins = Twins::of(&launching).expect("replays to compare");
+            let [least, low, median, high, worst] = twins.at;
+            eprintln!(
+                "launching in {} ops alike: least {least} 10% {low} median {median} 90% {high} \
+                 worst {worst} cycles",
+                launching.len()
+            );
+            let unlike: Vec<_> = launching
+                .iter()
+                .filter(|(k, _)| twins.unlike.contains(k))
+                .collect();
+            assert!(
+                unlike.is_empty(),
+                "ops that launch unlike their twins in every replay: {unlike:?}"
+            );
+        }
+
+        // The negative control.
+        let (_, p) = told(false);
+        assert!(!p.device.has_waits(), "the sums are off");
     });
 }
 
@@ -342,7 +535,16 @@ fn without_the_window_a_long_trace_overflows() {
         let (_, t) = p.device.traces.iter().next().unwrap();
         assert_eq!((t.replays, t.overflowed), (3, 3), "every replay overflowed");
         assert_eq!(t.covered(), 0, "and none was attributed");
-        assert!(p.summary().contains("(3 overflowed)"));
+        // Unit 0 overflowed too, so no replay's spans were timed from it alone (that would have
+        // covered its ops).
+        assert_eq!(t.spans_only, 0, "unit 0's stamps outran the buffer as well");
+        assert!(
+            p.summary().contains(
+                "3 replays (3 overflowed, 0 of them timed on unit 0 alone), 0 ops covered"
+            ),
+            "{}",
+            p.summary()
+        );
         // Each is still recorded, with the units that overflowed, and its ops are named as never
         // stamped (a trace stored unwindowed is still segmented).
         assert_eq!(t.replay_records.len(), 3);
@@ -438,6 +640,7 @@ fn a_measured_block_choice_times_what_an_unprofiled_build_runs() {
 
 /// How far a role's time and one of B's may stand out of the protocol's order though the events
 /// were in order (B stamps a credit's end after publishing it).
+use tt_kernels::profile_mode::waits::Twins;
 use tt_kernels::profile_mode::CROSS_CORE_SLACK;
 
 /// A streamed pair's batches on every unit, against the credit protocol's own order.

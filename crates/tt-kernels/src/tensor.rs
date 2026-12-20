@@ -2767,7 +2767,7 @@ pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<W
     pack_rows(alloc, t, units)
 }
 
-/// [`pack_row`] of each of `t`'s rows (`[rows, K]`, one tile row, `K` whole tiles) in one op: row
+/// [`pack_row`] of each of `t`'s rows (`[rows, K]`, `K` whole tiles) in one op: row
 /// `r`'s packed row is the `ceil(K / 1024)` tiles from tile `r ceil(K / 1024)` of the result (laid
 /// as [`packed_row_tensor`] lays one), a product's packed `A` for that row alone (a routed product
 /// of several rows, [`matmul_routed_rows`]). Row `r` of each of `t`'s tiles is read from its first
@@ -2775,6 +2775,55 @@ pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<W
 /// [`pack_row`] moves row 0's: for one row, [`pack_row`]'s jobs exactly.
 pub fn pack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
     pack_rows_to(Some(alloc), t, None, units)
+}
+
+/// [`pack_rows`] undone: `dense`'s `rows` packed rows of `cols` (whole tiles) datums as a
+/// `[rows, cols]` tensor of the same element type, its rows past the last undefined. Data movement
+/// only, bit for bit.
+pub fn unpack_rows(
+    alloc: &mut DramAlloc,
+    dense: &DramTensor,
+    rows: usize,
+    cols: usize,
+    units: usize,
+) -> Result<Work> {
+    let row_bytes = face_row_bytes(dense, UNPACK_ROWS)?;
+    let face = 16 * row_bytes;
+    let (kt, s) = (cols / 32, cols.div_ceil(1024));
+    if rows == 0 || cols == 0 || cols % 32 != 0 || dense.grid() != [rows * s, 1] {
+        return Err(TensorError::Shape(format!(
+            "[{}, {}] is not {rows} packed rows of {cols} (whole tiles)",
+            dense.rows, dense.cols
+        )));
+    }
+    let out = DramTensor::alloc_elem(alloc, rows, cols, dense.elem)?;
+    let jobs = face_row_jobs(
+        dense,
+        rows * kt,
+        |item| (item / kt * s * 32 + item % kt, 0),
+        |item, half| {
+            let (r, kk) = (item / kt, item % kt);
+            let in_tile = (r % 32) as u64;
+            let f = 2 * (in_tile / 16) + half;
+            Some((
+                out.tile(r / 32, kk),
+                TILE_DATA + f * face + (in_tile % 16) * row_bytes,
+            ))
+        },
+        None,
+        units,
+        UNPACK_ROWS,
+    );
+    let jobs = match jobs {
+        Ok(jobs) => jobs,
+        Err(e) => {
+            alloc.free(&out.placement);
+            return Err(e);
+        }
+    };
+    out.set_pad(Pad::Undefined);
+    let desc = crate::graph::OpDesc::new("unpack_rows", [dense], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// [`pack_row`] of `t` into `out`, a packed row already made for it ([`packed_row_tensor`] of
@@ -2801,9 +2850,9 @@ fn pack_rows_to(
     units: usize,
 ) -> Result<Work> {
     let row_bytes = face_row_bytes(t, "a packed row")?;
-    if !(1..=32).contains(&t.rows) || t.cols % 32 != 0 {
+    if t.rows == 0 || t.cols % 32 != 0 {
         return Err(TensorError::Shape(format!(
-            "packed rows are [1 to 32, K] with K whole tiles, not [{}, {}]",
+            "packed rows are [rows, K] with K whole tiles, not [{}, {}]",
             t.rows, t.cols
         )));
     }
@@ -2849,7 +2898,7 @@ fn pack_rows_to(
 fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
     let ok = match t.elem {
         Elem::F32 | Elem::BF16 => true,
-        Elem::I32 | Elem::Bool => what == SPLIT_ROW,
+        Elem::I32 | Elem::Bool => [SPLIT_ROW, UNPACK_ROWS].contains(&what),
         _ => false,
     };
     if !ok {
@@ -2863,6 +2912,7 @@ fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
 }
 
 const SPLIT_ROW: &str = "split row";
+const UNPACK_ROWS: &str = "unpacked rows";
 
 /// Where a face row half goes ([`face_row_jobs`]'s `dst`): a slot's range and the byte offset
 /// inside it.
@@ -4587,6 +4637,8 @@ pub(crate) fn matmul_routed_joined(
 /// ([`record::GATHER_INDEXED`]'s skip word) and its rows of the result are undefined, its kernels
 /// run on what their slots hold. The last page, always unused, is still read and computed as named:
 /// its last row is the slot every pick not on the card reads (a zero row against a zero weight).
+/// Unless `skip` is `b`'s blocks (`route::Unused::Skipped`: one card, no zero block, no pick off
+/// the card): then its id names no block and it is skipped as the others are.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
@@ -4710,7 +4762,7 @@ pub(crate) fn matmul_grouped(
         let built = plan
             .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
             .and_then(|tile| {
-                let skip = skip.filter(|_| p + 1 < pages);
+                let skip = skip.filter(|&s| p + 1 < pages || s == bound);
                 let of = [p, block, bound];
                 let page = route_gathers(page, pid, of, mode, idx_slot, skip, by_column)?;
                 per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
@@ -10395,6 +10447,96 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
             Err(e)
         }
     }
+}
+
+/// The columns each row leaves out when it keeps its `k` best ([`crate::sfpu::choose`]): `dense` is
+/// [`pack_rows`]' result for rows of `cols` whole-tile F32 scores, `limits` an I32 `[rows, 1]`, row
+/// `r`'s complete columns its first `limits[r]`. The result is a Bool in `dense`'s form, 1 where a
+/// complete column is left out, its padding undefined. One job a row.
+pub fn leave_out_rows(
+    alloc: &mut DramAlloc,
+    dense: &DramTensor,
+    cols: usize,
+    limits: &DramTensor,
+    k: usize,
+) -> Result<Work> {
+    use crate::sfpu::choose;
+    use tt_isa::dm::{op, TILE_DATA};
+    dense.expect("a choice's scores", Elem::F32)?;
+    limits.expect("a choice's limits", Elem::I32)?;
+    let (rows, n) = (limits.rows, choose::tiles(cols));
+    if cols == 0
+        || n > choose::MAX_TILES
+        || !(1..2048).contains(&k)
+        || rows == 0
+        || limits.cols != 1
+        || dense.grid() != [rows * n, 1]
+    {
+        return Err(TensorError::Shape(format!(
+            "the {k} best of {cols} columns a row: dense scores [{}, {}] and limits [{}, {}]; 1 to \
+             2,047 of at most {} columns",
+            dense.rows,
+            dense.cols,
+            limits.rows,
+            limits.cols,
+            1024 * choose::MAX_TILES
+        )));
+    }
+    let layout = choose::plan_layout_in(n, crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (roles, loops) = choose::roles(&layout, cols, k);
+    let (roles, loops) = (Arc::new(roles), Arc::new(loops));
+    let out = DramTensor {
+        elem: Elem::Bool,
+        placement: alloc.alloc_slots(rows * n, TILE_SLOT)?,
+        pad: std::cell::Cell::new(Pad::Undefined),
+        ..*dense
+    };
+    let run = |what: u32, t: &DramTensor, r: usize, at: u64| {
+        let t = t.tensor_ref().encode();
+        [
+            [what, (r * n) as u32, n as u32, at as u32, 0, 1, 0, 0],
+            t[0],
+            t[1],
+        ]
+    };
+    let jobs = (0..rows)
+        .map(|r| {
+            let mut gather = run(record::READ_RUN, dense, r, layout.in_at).to_vec();
+            // The face row that holds row `r`'s limit, to the slot's first.
+            let (from, in_tile) = (limits.tile(r / 32, 0), r % 32);
+            gather.push([
+                op::READ,
+                from.channel().index() as u32,
+                (r % tt_isa::dram::PORTS as usize) as u32,
+                (from.offset() + TILE_DATA) as u32
+                    + (in_tile / 16 * 2048 + in_tile % 16 * 64) as u32,
+                (layout.limit_at + TILE_DATA) as u32,
+                64,
+                0,
+                0,
+            ]);
+            vec![
+                Step::List {
+                    what: "choice gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: roles.clone(),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: loops.clone(),
+                    half: None,
+                },
+                Step::List {
+                    what: "choice write",
+                    entries: run(record::WRITE_RUN, &out, r, layout.out_at).to_vec(),
+                },
+            ]
+        })
+        .collect();
+    let desc = crate::graph::OpDesc::new("leave out", [dense, limits], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Whether [`top_k_pick_normalize`] takes a router's `[rows, cols]` scores and `k`: one top-k job

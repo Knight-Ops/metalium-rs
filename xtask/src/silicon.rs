@@ -452,6 +452,10 @@ pub const SMOKE: &[&str] = &[
     // fixed cache's write of one row a head, not the whole cache (roadmap Track 2 item 6, step 6).
     "step189_scatter_rows::",
     "step387_unordered_row_scatter::",
+    // A row's k best without a sort, as Qwen4's QSA indexer chooses key groups.
+    "step391_leave_out::each_row",
+    "step391_leave_out::the_mask_s_rows",
+    "step391_leave_out::burn_s_op",
     // A matmul reads only the rows of `A`'s last tile row it uses (decode-matmul-bandwidth P1).
     "step190_thin_matmul::",
     // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model (P3).
@@ -660,6 +664,9 @@ pub const SMOKE: &[&str] = &[
     // interleaved weight's bits, and the exact product.
     "step383_grouped_by_column::",
     "step384_grouped_experts_reuse::",
+    // ... and on one card with no zero block: unused pages name a block past the weight's and are
+    // skipped, the last page too (`route::Unused::Skipped`).
+    "step410_one_card_skipped_pages::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

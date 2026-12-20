@@ -30,6 +30,7 @@
 
 pub mod approx;
 pub mod chain;
+pub mod choose;
 pub mod integer;
 pub mod interp;
 pub mod kernel;
