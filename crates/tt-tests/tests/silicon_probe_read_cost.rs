@@ -1,5 +1,5 @@
 //! What one read costs RISCV B, on one unit and on every unit at once, and what it could cost
-//! (`docs/plans/mover-read-cost.md`, phase 0).
+//! (`docs/learnings/performance-log.md`, "What one read costs the mover").
 //!
 //! `cargo xtask bench --release --device 0 --filter silicon_probe_read_cost`
 //!

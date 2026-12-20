@@ -1,6 +1,6 @@
 //! What `silicon_probe_read_cost` runs on a card's units: the shipped records' lists, the bare loop's
 //! tables, and the bytes each must leave in L1. Shared with the simulator gate (`step386`), which runs
-//! the same lists on one unit first (`docs/plans/mover-read-cost.md`, phase 0).
+//! the same lists on one unit first (`docs/learnings/performance-log.md`, "What one read costs the mover").
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;

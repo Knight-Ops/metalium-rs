@@ -110,10 +110,9 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   The card runs 2.4x over the estimate, so R1-R4 leave 12-15 s at 2,048 rows unless that gap closes (§4.4). The gap is explained (§4.5):
   ~23.5 us an op and 0.19 us for every read inside an entry, so about a quarter of a row's time is units reading face rows
   one by one. R6 (BF16 `A`, HiFi2) is parked: three quarters of a page is its reads, not its arithmetic (`step382`).
-- [ ] **What one read costs the mover** ([mover-read-cost.md](mover-read-cost.md), spec 2026-12-19). Phase 0 ran on card 0
-  (2026-12-20, runs 1797726158, 1797726390, 1797726411). On one unit a 64-byte `SELECT_ROWS` read takes 217 cycles and a bare
-  loop 99.6 (cap 8), so ~117 are the mover's software. The bare loop on all 120 units is not measured yet: its units did not
-  overlap (1,152-byte reads added up to 1,283-2,048 GB/s, above the card's 512). It decides whether GDDR can serve a faster loop.
+- [x] **What one read costs the mover** (2026-12-20): killed for face rows. 120 units reading 64 bytes at a time get ~45 GB/s with a bare loop
+  as with `SELECT_ROWS`, so a cheaper read in the mover saves nothing ([log](../learnings/performance-log.md#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0)). Reading
+  rows whole is what is left (row layout, next item).
 - [ ] **Row layout for row-routed activations** ([row-layout.md](row-layout.md), spec 2026-12-19, awaiting the
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms

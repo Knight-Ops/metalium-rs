@@ -841,12 +841,13 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on
   one unit, 2.9 ms a layer (profile 1797605275): count per unit, prefix over units, then scatter in parallel.
-  - **The scatter is dealt over the units (2026-12-20, ttsim only, no card time yet).** `Repeats::Unordered`: each slot is one
+  - **The scatter is dealt over the units (2026-12-20, measured on the card).** `Repeats::Unordered`: each slot is one
     pick's except the spare row, which is restored after every unit is done, so the order does not show. `SCATTER_ROWS`
     kept more than 32 picks on one unit to let the last of a repeated index win. One call in `route_pages` uses the new
     form; gate `step387`.
-  - Predicted: 446 us a layer (measured, profile `1797668322`, 128 rows) to under ~100; ~1.8 ms (modelled, 512 rows) to
-    under ~200 us. At most ~1.3 s of Inkling's 8k prefill at 512 rows and ~1.0 s of Qwen4's.
+  - Measured alone, with its restore (`1797728071`): 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512
+    ([log](../learnings/performance-log.md#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1)). By arithmetic ~1.3 s of Inkling's 8k prefill at 512 rows and ~1.0 s
+    of Qwen4's; the next whole-model run includes it.
 - [ ] **Q9. The router's exact logits at prefill (T).** `tensor::sum_products_columns` reads each chunk of the router
   weight's column and of `x`'s tile column once per token: 2.18 GB and 10 ms a layer at 512 rows (16% of the chunk,
   profile 1797605275). Order the work as (output column, `x` tile column, chunk, token), with the 32 tokens' running sums
