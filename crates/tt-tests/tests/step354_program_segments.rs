@@ -404,6 +404,9 @@ fn a_wrong_kept_record_is_refused_by_the_check() {
         let e = in_a_row(s, a, io, &wants, 1).expect_err("the wrong record was not caught");
         assert!(e.to_string().contains("kept program records"), "{e}");
         eprintln!("refused: {e}");
+        // Refused once its `CALL`s were queued: the replay itself, whose programs were right, is
+        // waited for, so that no card is left reading when the process ends.
+        s.sync().unwrap();
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }
