@@ -246,6 +246,9 @@ impl Profile {
         if self.device.has_waits() {
             std::fs::write(dir.join("waits.tsv"), self.device.waits_tsv(&name))?;
         }
+        if self.device.traces.values().any(|t| !t.raw.units.is_empty()) {
+            std::fs::write(dir.join("stamps.tsv"), self.device.raw_tsv(&name))?;
+        }
         std::fs::write(dir.join("trace.json"), self.device.chrome_trace(&name))
     }
 }

@@ -270,6 +270,19 @@ fn a_long_trace_is_covered_window_by_window() {
 /// - 62 lines of 16 bytes of code, 8 cycles each if every one is fetched from L1.
 const ROW_CLOCKS_APART: u32 = (145 + 48) + (10 * 7 + 2 * 6 + 30) + 33 * 4 + 62 * 8;
 
+/// Replays of every op the check of identical ops needs. An op that is like its twins has all of
+/// them beyond the twins' 90% (or 10%) point with a chance of 0.1^8: 1 in 10^6 for the chain.
+const TWIN_REPLAYS: usize = 8;
+
+/// The cycles unit 0 spent launching in an op, for each replay that stamped it whole.
+fn stamped_on_unit0(w: &OpWork) -> impl Iterator<Item = u64> + '_ {
+    w.unit0
+        .iter()
+        .filter(|u| u.clocks.apart().is_some())
+        .filter_map(|u| u.stamped)
+        .map(|s| s[Stamped::Control as usize])
+}
+
 #[test]
 fn the_movers_own_sums_fit_what_its_stamps_say() {
     keep_barriers();
@@ -286,10 +299,15 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
                 trace.run(inputs()).unwrap();
                 let p = report(&d);
                 let (_, t) = p.device.traces.iter().next().expect("the trace is known");
-                if t.covered() == ops {
+                let told = t.waits.iter().map(|w| stamped_on_unit0(w).count()).min();
+                if t.covered() == ops && (!totals || told >= Some(TWIN_REPLAYS)) {
                     break;
                 }
-                assert!(t.replays < 64, "{} of {ops} covered", t.covered());
+                assert!(
+                    t.replays < 128,
+                    "{} of {ops} covered, the least told {told:?} times",
+                    t.covered()
+                );
             }
             (ops, profile_mode(d, None).unwrap().unwrap())
         };
@@ -358,6 +376,44 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
             far.clocks.apart() <= Some(ROW_CLOCKS_APART),
             "op {k}: {far:?} beyond {ROW_CLOCKS_APART} cycles"
         );
+
+        // The stamps read by the reader of the ops' own times say the same, to the cycle: no
+        // stamped entry lies in another, so neither counts a cycle the other leaves out.
+        let check = t.cross_check();
+        eprintln!("{check:?}");
+        assert!(check.compared > 0, "no op both readers told");
+        assert_eq!(check.differ, 0, "{check:?}");
+
+        // Ops that do the same split alike. Launching is the part that waits least; a lost stamp
+        // left open charges it with the rest of its op. Left out: the trace's ends, and ops in
+        // which a piece of the trace is fetched.
+        for twin in 0..2 {
+            let launching: Vec<(usize, Vec<u64>)> = (2..ops - 2)
+                .filter(|k| k % 2 == twin)
+                .filter(|&k| t.samples[k].iter().all(|s| s.fetch + s.patch == 0))
+                .map(|k| (k, stamped_on_unit0(&t.waits[k]).collect()))
+                .collect();
+            assert!(launching.len() >= 20, "{} ops alike", launching.len());
+            let mut all: Vec<u64> = launching.iter().flat_map(|(_, v)| v.clone()).collect();
+            all.sort_unstable();
+            let at = |q: usize| all[(all.len() - 1) * q / 100];
+            eprintln!(
+                "launching in {} ops alike: least {} 10% {} median {} 90% {} worst {} cycles",
+                launching.len(),
+                at(0),
+                at(10),
+                at(50),
+                at(90),
+                at(100)
+            );
+            for (k, v) in &launching {
+                let (least, most) = (v.iter().min().unwrap(), v.iter().max().unwrap());
+                assert!(
+                    *least <= at(90) && *most >= at(10),
+                    "op {k} launches unlike its twins in every replay: {v:?}"
+                );
+            }
+        }
 
         // The negative control.
         let (_, p) = told(false);
@@ -549,6 +605,7 @@ fn a_measured_block_choice_times_what_an_unprofiled_build_runs() {
 
 /// How far a role's time and one of B's may stand out of the protocol's order though the events
 /// were in order (B stamps a credit's end after publishing it).
+use tt_kernels::profile_mode::waits::{OpWork, Stamped};
 use tt_kernels::profile_mode::CROSS_CORE_SLACK;
 
 /// A streamed pair's batches on every unit, against the credit protocol's own order.

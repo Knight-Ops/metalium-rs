@@ -11,6 +11,8 @@
 //!   rows fills it, counts the others as lost, and leaves the words after the table alone.
 //! - **The negative control**: the same list without the flag leaves the table empty.
 //!
+//! - **Rows without reads wait for none.**
+//!
 //! Waits for GDDR are zero here: the simulator's reads land at once (divergence row 72). They are a
 //! card's to check.
 #![cfg(feature = "profile")]
@@ -104,6 +106,10 @@ fn a_row_holds_what_the_mover_did_before_its_barrier() {
         assert!(cycles(1) > 0 && cycles(2) > 6 * cycles(1), "{rows:?}");
         assert_eq!((cycles(3), cycles(4)), (0, 0));
         assert!(of(4, What::Loops) > 0 && of(3, What::Loops) == 0);
+        // No read was issued after the first barrier, so none waited for room.
+        for k in 1..5 {
+            assert_eq!(of(k, What::Room), 0, "row {k}");
+        }
         for (k, r) in rows.iter().enumerate().skip(1) {
             let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
             let busy = r.arrived.wrapping_sub(r.released);

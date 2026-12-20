@@ -2434,6 +2434,8 @@ pub struct TraceSamples {
     pub release_incomplete: u32,
     /// Per op, what B did in it on every unit ([`waits`]).
     pub waits: Vec<waits::OpWork>,
+    /// The trace's window with the most stamps, as read.
+    pub raw: waits::RawWindow,
     /// B's rows that did not fit its table, and units' replays whose rows match no barrier.
     pub rows_lost: u64,
     pub rows_unmatched: u32,
@@ -2803,6 +2805,9 @@ impl Profiler {
                     ..Default::default()
                 });
                 t.see_rows(&rows, units, &overflow);
+                if overflow.is_empty() {
+                    t.keep_raw(lo, hi, units, &rows);
+                }
                 self.last_replay = Some(trace);
             }
         }

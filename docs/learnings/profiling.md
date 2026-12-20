@@ -35,6 +35,13 @@ A few words used below:
 report says how many ops were covered. Shares are of the covered time. Never compare the totals of two
 profiles that covered different ops; run more replays, or use the comparison below.
 
+An op can be too big to record at all: it has more stamps than the buffer holds, and the op after it goes missing with it. Such
+ops tend to be the worst ones, because thousands of tiny moves are what fills the buffer. In the example below, three ops
+out of 850 were missing, and one of them was the longest op of the chunk. It belongs to a step that widens a mask. A
+fix for that step was expected to save 5.5 ms, from profiles that could not show this op. On the card it saved 9.4 ms. The
+mover's own counts (see "What is the data mover doing while an op runs?") need no stamps, so that table includes
+these ops and says how many there are.
+
 **A profile slows the run down.** Recording and reading the stamps back nearly doubled the wall time of the prefill used as
 the example here. The times of single ops are still the card's own. To say how fast something is, or how much faster it
 became, use a run without `--profile`.
@@ -194,8 +201,15 @@ a line, with the mean over all units beside the slowest one. If the slowest unit
 that is the first thing to fix.
 
 **Single moves are not timed one by one.** Timing each would slow the mover's tightest loop. They are what is left when everything else
-is taken away, together with the time the mover needs to step through its list. If that line is large, count the moves
+is taken away, together with the time the mover needs to step through its list, to read back each request it sends, and to wait until the
+network has taken the one before. If that line is large, count the moves
 ("the mover's own work") before drawing a conclusion.
+
+Two separate readers turn the stamps into times, and the report says how often they disagree. It should be never. The folder also
+keeps one stretch of raw stamps per trace in `stamps.tsv`, so a mistake in reading them can be corrected without a new run.
+
+The checks of the profile itself need a card: `cargo xtask silicon --release --feature profile --device 0 --filter
+silicon_profile_mode`.
 
 The counting costs the mover some time of its own. `TT_PROFILE_TOTALS=0` turns it off, so the same run with and without it shows
 how much.

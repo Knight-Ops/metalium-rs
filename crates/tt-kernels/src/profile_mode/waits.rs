@@ -157,39 +157,41 @@ impl UnitWork {
 }
 
 /// The cycles of `events` inside a stamped entry between the clocks `from` and `to`: entries within
-/// entries once, barriers never.
+/// entries once, as the outer one's, and barriers never.
+///
+/// The timestamper drops and repeats stamps written back to back, so an end closes only a begin of
+/// its own kind, and a begin replaces an open one of its kind, whose end was lost (as the ops' own
+/// classes are read). What a lost stamp leaves untold is in [`UnitWork::rest`].
 fn stamped(events: &[TraceEvent], from: u32, to: u32) -> [u64; Stamped::COUNT] {
     let span = to.wrapping_sub(from);
-    let (mut depth, mut since) = (0u32, 0u32);
-    let (mut kind, mut sum) = (Stamped::Control, [0u64; Stamped::COUNT]);
+    let mut open: Vec<(u32, u32)> = Vec::new();
+    let mut told: Vec<(u32, u32, Stamped)> = Vec::new();
     for (event, t) in events.iter().filter_map(mover) {
         let at = (t as u32).wrapping_sub(from);
-        if at > span {
+        let Event::Entry { begin, op, arg } = event else {
+            continue;
+        };
+        if at > span || op == op::BARRIER {
             continue;
         }
-        match event {
-            Event::Entry {
-                op: op::BARRIER, ..
-            } => {}
-            Event::Entry {
-                begin: true,
-                op,
-                arg,
-            } => {
-                if depth == 0 {
-                    since = at;
-                    kind = Stamped::of(op, arg);
-                }
-                depth += 1;
-            }
-            Event::Entry { begin: false, .. } if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    sum[kind as usize] += u64::from(at - since);
-                }
-            }
-            _ => {}
+        let kind = op | arg << 8;
+        let since = open
+            .iter()
+            .position(|&(k, _)| k == kind)
+            .map(|i| open.swap_remove(i).1);
+        match (begin, since) {
+            (true, _) => open.push((kind, at)),
+            (false, Some(since)) => told.push((since, at, Stamped::of(op, arg))),
+            (false, None) => {}
         }
+    }
+    // The outer of two that begin together first.
+    told.sort_by_key(|&(since, until, _)| (since, std::cmp::Reverse(until)));
+    let mut sum = [0u64; Stamped::COUNT];
+    let mut done = 0;
+    for (since, until, kind) in told {
+        sum[kind as usize] += u64::from(until.saturating_sub(since.max(done)));
+        done = done.max(until);
     }
     sum
 }
@@ -237,6 +239,36 @@ pub struct OpWork {
     pub units: u64,
     /// The unit and replay whose clocks stood furthest from its stamps ([`Clocks::apart`]).
     pub furthest: Option<UnitWork>,
+    /// Unit 0's, replay by replay: whose stamps the ops' own times are read from
+    /// ([`TraceSamples::cross_check`]).
+    pub unit0: Vec<UnitWork>,
+}
+
+/// The stamps as this module reads them against how the ops' own times do, on unit 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrossCheck {
+    /// Ops' replays that both read.
+    pub compared: usize,
+    pub differ: usize,
+    /// The op furthest apart, and by how many cycles in all its classes.
+    pub worst: Option<(usize, u64)>,
+}
+
+/// One replay's stamps on every unit, and the rows of sums beside them, as they were read: the
+/// window of a trace with the most stamps, kept so that a fault in reading them can be put right
+/// without the card.
+#[derive(Clone, Debug, Default)]
+pub struct RawWindow {
+    pub lo: u32,
+    pub hi: u32,
+    pub units: Vec<Vec<TraceEvent>>,
+    pub rows: Vec<UnitRows>,
+}
+
+impl RawWindow {
+    fn stamps(&self) -> usize {
+        self.units.iter().map(Vec::len).sum()
+    }
 }
 
 impl OpWork {
@@ -244,6 +276,9 @@ impl OpWork {
         self.slowest
             .extend(replay.iter().max_by_key(|w| w.busy).copied());
         for w in replay {
+            if w.unit == 0 {
+                self.unit0.push(*w);
+            }
             self.sum.busy += w.busy;
             for (s, v) in self.sum.sums.iter_mut().zip(w.sums) {
                 *s += v;
@@ -271,6 +306,63 @@ impl TraceSamples {
             .iter()
             .map(|s| (!s.is_empty()).then(|| median(s.iter().map(|o| o.span).collect())))
             .collect()
+    }
+
+    /// Keep a replay's stamps if they are the most of one window so far.
+    pub(super) fn keep_raw(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        units: &[Vec<TraceEvent>],
+        rows: &[UnitRows],
+    ) {
+        if units.iter().map(Vec::len).sum::<usize>() > self.raw.stamps() {
+            self.raw = RawWindow {
+                lo,
+                hi,
+                units: units.to_vec(),
+                rows: rows.to_vec(),
+            };
+        }
+    }
+
+    /// Unit 0's stamped parts against the ops' own classes, which another reader makes of the same
+    /// stamps: in a replay both told, known by the work to the cycle, each class is the same.
+    pub fn cross_check(&self) -> CrossCheck {
+        let mut out = CrossCheck::default();
+        for (k, (w, samples)) in self.waits.iter().zip(&self.samples).enumerate() {
+            for u in &w.unit0 {
+                let (Some(apart), Some(s)) = (u.clocks.apart(), u.stamped) else {
+                    continue;
+                };
+                let part = |p: Stamped| s[p as usize];
+                let least = samples
+                    .iter()
+                    .filter(|o| o.span.saturating_sub(o.barrier) == u.busy - u64::from(apart))
+                    .map(|o| {
+                        // A `KERNEL` entry posts and waits: it is in `launch` there.
+                        let rest = o.kernels
+                            + o.launch
+                            + o.poke
+                            + o.pair_start
+                            + o.patch
+                            + o.fetch
+                            + o.read_ahead;
+                        part(Stamped::Slots).abs_diff(o.cb)
+                            + part(Stamped::Writer).abs_diff(o.writer)
+                            + part(Stamped::Ahead).abs_diff(o.prefetch)
+                            + (part(Stamped::Compute) + part(Stamped::Control)).abs_diff(rest)
+                    })
+                    .min();
+                let Some(d) = least else { continue };
+                out.compared += 1;
+                out.differ += usize::from(d > 0);
+                if d > out.worst.map_or(0, |(_, w)| w) {
+                    out.worst = Some((k, d));
+                }
+            }
+        }
+        out
     }
 
     /// One replay's rows, by unit.
@@ -346,7 +438,7 @@ const PARTS: [(&str, &str, bt::What); bt::CYCLES] = [
     ("loops", "fills, picks and tilizing", bt::What::Loops),
     (
         "records",
-        "expanding records and issuing them",
+        "expanding records and issuing them, with each request's read-back and any wait for the NoC to take it",
         bt::What::Records,
     ),
 ];
@@ -467,12 +559,13 @@ impl ProfileReport {
             let spans = t.op_spans();
             let mut all = Parts::default();
             let mut classes: BTreeMap<(&str, &str), Parts> = BTreeMap::new();
-            let mut twice = 0usize;
+            let (mut twice, mut untimed) = (0usize, 0usize);
             for (k, w) in t.waits.iter().enumerate() {
-                let (Some(m), Some(span)) = (w.middle(), spans[k]) else {
-                    continue;
-                };
-                twice += usize::from(m.rest() < Some(0));
+                let Some(m) = w.middle() else { continue };
+                // No replay stamped it, but the rows need no stamp: its slowest unit's time.
+                untimed += usize::from(spans[k].is_none());
+                let span = spans[k].unwrap_or(m.busy);
+                twice += usize::from(m.rest().is_some_and(|r| r < 0));
                 all.add(&m, span);
                 classes
                     .entry((t.ops[k].label, t.ops[k].what))
@@ -502,7 +595,10 @@ impl ProfileReport {
             for (_, what, p) in STAMPED {
                 line(what, all.stamped[p as usize]);
             }
-            line("single moves, and stepping through the list", all.rest);
+            line(
+                "single moves, with each request's read-back and any wait for the NoC to take it, and stepping through the list",
+                all.rest,
+            );
             if all.blind != 0 {
                 line("not told apart: the stamps were lost", all.blind);
             }
@@ -532,7 +628,24 @@ impl ProfileReport {
                     ms(p.blind),
                 );
             }
+            let check = t.cross_check();
+            let _ = writeln!(
+                out,
+                "\nThe stamps read twice, by two readers: {} times an op ran on unit 0, {} of them \
+                 read differently{}.",
+                check.compared,
+                check.differ,
+                check.worst.map_or(String::new(), |(k, d)| format!(
+                    " (the furthest, op {k}, by {:.2} us)",
+                    self.us(d)
+                ))
+            );
             for (n, what) in [
+                (
+                    untimed as u64,
+                    "ops have no stamps, which did not fit one buffer: their time is their slowest \
+                     unit's, by the sums",
+                ),
                 (
                     t.rows_lost,
                     "rows did not fit the table: their ops are missing above",
@@ -554,13 +667,41 @@ impl ProfileReport {
         out
     }
 
+    /// The stamps each trace keeps ([`RawWindow`]): `stamp` lines hold a unit's event (its token and
+    /// its clock), `row` lines a row of sums.
+    pub fn raw_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
+        let mut out = String::from("source\tlo\thi\tunit\tkind\ttoken or barrier\tcycles\tsums\n");
+        for (&id, t) in &self.traces {
+            let head = format!("{}\t{}\t{}", name(id), t.raw.lo, t.raw.hi);
+            for (u, events) in t.raw.units.iter().enumerate() {
+                for e in events {
+                    let _ = writeln!(out, "{head}\t{u}\tstamp\t{:#x}\t{}\t", e.token, e.cycles);
+                }
+            }
+            for (u, rows) in t.raw.rows.iter().enumerate() {
+                for r in &rows.rows {
+                    let _ = writeln!(
+                        out,
+                        "{head}\t{u}\trow\t{}{}\t{} {}\t{:?}",
+                        r.barrier,
+                        if r.sat_out { " sat out" } else { "" },
+                        r.released,
+                        r.arrived,
+                        r.sums
+                    );
+                }
+            }
+        }
+        out
+    }
+
     /// Ops whose parts exceed their time, over every trace and replay.
     pub fn waits_counted_twice(&self) -> usize {
         self.traces
             .values()
             .flat_map(|t| &t.waits)
             .flat_map(|w| &w.slowest)
-            .filter(|w| w.rest() < Some(0))
+            .filter(|w| w.rest().is_some_and(|r| r < 0))
             .count()
     }
 }
@@ -665,6 +806,45 @@ mod tests {
         assert_eq!(unit_work(7, &[row(5, 0, 1, 0)], &seq, None), None);
         // So is an arrival where the unit sat out.
         assert_eq!(unit_work(7, &[row(4, 0, 1, 0)], &seq, None), None);
+    }
+
+    #[test]
+    fn a_lost_or_repeated_stamp_charges_nothing_that_follows() {
+        use ev::{ENTRY_BEGIN as BEGIN, ENTRY_END as END};
+        let sums = |events: &[(u32, u32, u64)]| {
+            let e: Vec<_> = events.iter().map(|&(v, o, t)| entry(v, o, t)).collect();
+            let s = stamped(&e, 0, 1000);
+            (s[Stamped::Control as usize], s[Stamped::Slots as usize])
+        };
+        let whole = [
+            (BEGIN, op::LAUNCH, 10),
+            (END, op::LAUNCH, 30),
+            (BEGIN, op::CB, 100),
+            (END, op::CB, 160),
+            (BEGIN, op::LAUNCH, 900),
+            (END, op::LAUNCH, 910),
+        ];
+        assert_eq!(sums(&whole), (30, 60));
+        // Each stamp lost in turn: its own entry goes untold and the others keep their time.
+        let left = [(10, 60), (10, 60), (30, 0), (30, 0), (20, 60), (20, 60)];
+        for (lost, left) in left.into_iter().enumerate() {
+            let mut e = whole.to_vec();
+            e.remove(lost);
+            assert_eq!(sums(&e), left, "stamp {lost} lost");
+        }
+        // Each stamp repeated, at the same clock or the next: at most that cycle moves.
+        for again in 0..whole.len() {
+            for later in [0, 1] {
+                let mut e = whole.to_vec();
+                let (event, op, t) = e[again];
+                e.insert(again + 1, (event, op, t + later));
+                let (control, slots) = sums(&e);
+                assert!(
+                    control <= 30 && slots <= 60 && control + slots + later >= 90,
+                    "stamp {again} repeated: {control} {slots}"
+                );
+            }
+        }
     }
 
     #[test]
