@@ -125,6 +125,8 @@ const LONG: &[(&str, u64)] = &[
     // (docs/plans/operand-reuse.md R1b): not yet run; generous until measured. Not in `SMOKE`: a
     // timing that decides once, whose products `step383_grouped_reads` checks there.
     ("step382_page_compute::pages_read_at_once", 900),
+    // Five ways at Qwen4's shapes and four unit counts: not yet run; generous until measured.
+    ("step382_page_compute::qwen4_pages_read_at_once", 900),
     // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
     // generous until measured, so a slow first run is not killed holding both cards.
     (

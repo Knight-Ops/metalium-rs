@@ -30,6 +30,15 @@
 //! product of each page's expert, and is **not** the product of the ids moved by one expert (the
 //! control); each arm is the schedule it names (`Session::pipelined_blocks`).
 //!
+//! # At Qwen4's shapes (`qwen4_pages_read_at_once`)
+//!
+//! Qwen4's blocks are 16 columns, two a channel, and its weights are by column: job `j` of every page
+//! reads the same two channels, whichever expert it is. Inkling's 36-column blocks do not, so the
+//! times above need not hold. The ways of [`QWEN4_READS`], at 1, 8, 64 and 120 units, over the
+//! 129-block weights one of two cards holds, page `p` on unit `p` with ascending experts, as a
+//! route table deals them. Three lines, set before the run, are judged only if `gate` whole (160
+//! pages, every one read, as before R1) takes what the model's profile says within 10%.
+//!
 //! `cargo xtask silicon --release --device 0 --filter step382_page_compute`
 
 use tt_isa::format::TileFormat;
@@ -431,11 +440,23 @@ fn experts_of(units: usize, rounds: usize) -> Vec<u32> {
 }
 
 /// Whether `got` is the exact product of every page's row `page % 32` by the block of `b` its id
-/// names, at every 37th column and the last.
-fn is_exactly_of(got: &[f32], shape: Shape, a: &[f32], b: &[f32], pid: &[u32]) -> bool {
+/// names, at every 37th column and the last. A page that names block `skip` or past is not
+/// looked at, but the last always is.
+fn is_exactly_of(
+    got: &[f32],
+    shape: Shape,
+    a: &[f32],
+    b: &[f32],
+    pid: &[u32],
+    skip: Option<usize>,
+) -> bool {
     let (k, n, bc) = (shape.a_cols(), shape.out_cols(), shape.b_dims()[1]);
     assert_eq!(got.len(), pid.len() * 32 * n);
+    let defined = |p: usize, e: u32| p + 1 == pid.len() || skip.is_none_or(|s| (e as usize) < s);
     pid.iter().enumerate().all(|(p, &e)| {
+        if !defined(p, e) {
+            return true;
+        }
         let i = p * 32 + p % 32;
         let first = e as usize * shape.block * 32;
         (0..n).step_by(37).chain([n - 1]).all(|j| {
@@ -547,13 +568,13 @@ fn pages_read_at_once() {
                         let got = s.download(&c).unwrap();
                         let av = &av[..pid.len() * 32 * k];
                         assert!(
-                            is_exactly_of(&got, shape, av, bv, &pid),
+                            is_exactly_of(&got, shape, av, bv, &pid, None),
                             "{mode:?}, {units} units, {way}: the exact product"
                         );
                         let moved: Vec<u32> =
                             pid.iter().map(|e| (e + 1) % EXPERTS as u32).collect();
                         assert!(
-                            !is_exactly_of(&got, shape, av, bv, &moved),
+                            !is_exactly_of(&got, shape, av, bv, &moved, None),
                             "{mode:?}, {units} units, {way}: the ids choose the experts"
                         );
                         s.free(c).unwrap();
@@ -614,4 +635,288 @@ fn pages_read_at_once() {
             }
         });
     }
+}
+
+/// The ways timed at Qwen4's shapes. Overlap is left out (killed, `1797732712`).
+const QWEN4_READS: [(&str, GroupedReads); 5] = [
+    ("today", TODAY),
+    (
+        "rotated",
+        GroupedReads {
+            rotated: true,
+            ..TODAY
+        },
+    ),
+    (
+        "by column",
+        GroupedReads {
+            by_column: true,
+            ..TODAY
+        },
+    ),
+    (
+        "rotated, by column",
+        GroupedReads {
+            rotated: true,
+            by_column: true,
+            ..TODAY
+        },
+    ),
+    (
+        "by column, ids once",
+        GroupedReads {
+            by_column: true,
+            ids_once: true,
+            ..TODAY
+        },
+    ),
+];
+const QWEN4_HIDDEN: usize = 2048;
+const QWEN4_FF: usize = 512;
+/// The experts one of two cards holds, beside a zero block.
+const QWEN4_EXPERTS: usize = if cfg!(feature = "silicon") { 128 } else { 3 };
+/// Units reading at once: one; a 256-row chunk's short last round; R1's 128-row round of Inkling;
+/// a full round.
+const QWEN4_UNITS: [usize; 4] = if cfg!(feature = "silicon") {
+    [1, 8, 64, 120]
+} else {
+    [1, 2, 2, 3]
+};
+/// `[pages, pages that hold tokens]` of a 128-row chunk, whose `gate` the profile timed, and of a
+/// 256-row one: `ceil(8 t / 32) + E`, and the experts 4 and 8 picks each on average reach.
+const QWEN4_CHUNKS: [[usize; 2]; 2] = if cfg!(feature = "silicon") {
+    [[160, 126], [192, 128]]
+} else {
+    [[4, 2], [5, 3]]
+};
+/// `gate` in Qwen4's 128-row chunk, every page read (profile `1797728200`, card 0: the mean span of
+/// its 8 samples), and how near this test must come before any way is judged.
+const QWEN4_GATE_MS: f64 = 1.027;
+const QWEN4_GATE_WITHIN: f64 = 0.10;
+/// By column goes ahead from this many seconds of an 8,192-token prefill at 256 rows on two cards.
+const QWEN4_BY_COLUMN_S: f64 = 0.5;
+/// Rotation is open again from this share of a full round, on top of by column.
+const QWEN4_ROTATION: f64 = 0.10;
+
+/// [`with_session`], and the numbers `f` gives. A session runs in a forked child, whose memory the
+/// test never sees, so they come back through a file.
+fn session_giving(tile: TileChoice, f: impl FnOnce(&mut Sess<'_>) -> Vec<f64>) -> Vec<f64> {
+    let path = std::env::temp_dir().join(format!("tt-step382-{}", std::process::id()));
+    with_session(tile, |s| {
+        let lines: Vec<String> = f(s).iter().map(f64::to_string).collect();
+        std::fs::write(&path, lines.join("\n")).unwrap();
+    });
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    text.lines().map(|x| x.parse().unwrap()).collect()
+}
+
+/// `pid`'s product as `reads` says: its median replay in us, after its result was checked to be the
+/// exact product of the experts named and not that of the ids moved by one.
+fn timed_exactly(
+    s: &mut Sess<'_>,
+    shape: Shape,
+    [a, b]: [&DramTensor; 2],
+    [av, bv]: [&[f32]; 2],
+    pid: &[u32],
+    skip: Option<usize>,
+    (way, reads): (&str, GroupedReads),
+) -> f64 {
+    let what = format!("{:?}, {} pages, {way}", shape.mode, pid.len());
+    let ids = s.upload_bits(pid, pid.len(), 1, Elem::I32).unwrap();
+    let (block, mode, f) = (shape.block, shape.mode, Fidelity::HiFi4);
+    s.begin_trace().unwrap();
+    let c = s
+        .matmul_grouped_reading(a, b, &ids, block, mode, f, Elem::F32, skip, reads)
+        .unwrap();
+    let trace = s.end_trace().unwrap();
+    let us = replay_us(s, trace, REPLAYS[0], REPLAYS[1]);
+    s.release_trace(trace).unwrap();
+    let got = s.download(&c).unwrap();
+    let av = &av[..pid.len() * 32 * shape.a_cols()];
+    assert!(
+        is_exactly_of(&got, shape, av, bv, pid, skip),
+        "{what}: the exact product"
+    );
+    let experts = shape.experts as u32;
+    let moved: Vec<u32> = pid
+        .iter()
+        .map(|&e| if e < experts { (e + 1) % experts } else { e })
+        .collect();
+    assert!(
+        !is_exactly_of(&got, shape, av, bv, &moved, skip),
+        "{what}: the ids choose the experts"
+    );
+    s.free(c).unwrap();
+    s.free(ids).unwrap();
+    us
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "a timing, silicon tier: cargo xtask silicon --release --device 0 --filter step382_page_compute::qwen4"
+)]
+fn qwen4_pages_read_at_once() {
+    const WAYS: usize = QWEN4_READS.len();
+    let whole = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| (2.0 * x).round()).collect() };
+    let full = QWEN4_UNITS[QWEN4_UNITS.len() - 1];
+    // `gate`, `up` and `down` together.
+    let mut page_ms = [[0.0f64; WAYS]; QWEN4_UNITS.len()];
+    let mut visit_ms = [0.0f64; WAYS];
+    let mut gate_ms = 0.0;
+    for mode in [Routed::Columns, Routed::Rows] {
+        let shape = Shape {
+            mode,
+            experts: QWEN4_EXPERTS,
+            block: QWEN4_FF / 32,
+            other: QWEN4_HIDDEN,
+        };
+        // `up` is `gate` again.
+        let times = if mode == Routed::Columns { 2.0 } else { 1.0 };
+        let k = shape.a_cols();
+        let [br, bc] = shape.b_dims();
+        let most = (full * ROUNDS).max(QWEN4_CHUNKS[1][0]);
+        let (av, bv) = (whole(values(51, most * 32 * k)), whole(shape.b_values(53)));
+        let mut alone = [0.0f64; WAYS];
+        for (at, units) in QWEN4_UNITS.into_iter().enumerate() {
+            let (av, bv) = (&av[..], &bv[..]);
+            // A page's ms each way; then, on all the units, `[a 256-row op, gate at 128 rows]` each
+            // way (the second only of today's `gate`, else 0).
+            let ms = session_giving(TileChoice::Count(units), |s| {
+                let (mut pages, mut ops) = (Vec::new(), Vec::new());
+                s.set_batching(true).unwrap();
+                let b = s.upload_bfp(bv, br, bc, BfpFormat::Bfp8).unwrap();
+                let laid = s.stored_layout(b.grid()).unwrap();
+                assert_eq!(laid, Layout::ByColumn, "as the model stores it");
+                let of = |s: &mut Sess<'_>, pid: &[u32], skip, way| {
+                    let a = s
+                        .upload(&av[..pid.len() * 32 * k], pid.len() * 32, k)
+                        .unwrap();
+                    let us = timed_exactly(s, shape, [&a, &b], [av, bv], pid, skip, way);
+                    s.free(a).unwrap();
+                    us
+                };
+                for (w, way) in QWEN4_READS.into_iter().enumerate() {
+                    // A round's experts ascend over its units; a unit's differ round to round.
+                    let experts = |rounds: usize| -> Vec<u32> {
+                        (0..units * rounds)
+                            .map(|p| ((p + 7 * (p / units)) % QWEN4_EXPERTS) as u32)
+                            .collect()
+                    };
+                    let us = of(s, &experts(ROUNDS), None, way) - of(s, &experts(1), None, way);
+                    let ms = us / (ROUNDS - 1) as f64 / 1e3;
+                    println!(
+                        "MEASURE qwen4 {mode:?}, {units} units, {}: {ms:.3} ms a page",
+                        way.0
+                    );
+                    pages.push(ms);
+                    if units != full {
+                        continue;
+                    }
+                    // A whole op as a chunk runs it. One of one page has a replay's start and
+                    // the op's ends, and a page.
+                    let ends = of(s, &[0], None, way) / 1e3 - alone[w];
+                    let mut op = |[pages, used]: [usize; 2], skip| {
+                        let pid: Vec<u32> = (0..pages)
+                            .map(|p| if p < used { p } else { QWEN4_EXPERTS } as u32)
+                            .collect();
+                        of(s, &pid, skip, way) / 1e3 - ends
+                    };
+                    ops.push(op(QWEN4_CHUNKS[1], Some(QWEN4_EXPERTS)));
+                    ops.push(match (w, mode) {
+                        (0, Routed::Columns) => op(QWEN4_CHUNKS[0], None),
+                        _ => 0.0,
+                    });
+                }
+                s.free(b).unwrap();
+                pages.extend(ops);
+                pages
+            });
+            let whole_ops = if units == full { 2 * WAYS } else { 0 };
+            assert_eq!(ms.len(), WAYS + whole_ops, "every number came back");
+            for w in 0..WAYS {
+                page_ms[at][w] += times * ms[w];
+                if units == 1 {
+                    alone[w] = ms[w];
+                }
+                if units == full {
+                    visit_ms[w] += times * ms[WAYS + 2 * w];
+                    gate_ms += ms[WAYS + 2 * w + 1];
+                }
+            }
+        }
+    }
+    for (units, ms) in QWEN4_UNITS.iter().zip(&page_ms) {
+        for ((way, _), ms) in QWEN4_READS.iter().zip(ms) {
+            println!("MEASURE qwen4, {units} units, {way}: gate + up + down {ms:.3} ms a page");
+            report(
+                &format!("qwen4 expert page {way}, {units} units"),
+                "ms",
+                "host",
+                Stats::of([*ms]),
+            );
+        }
+    }
+    // Off the card the times mean nothing.
+    if !cfg!(feature = "silicon") {
+        return;
+    }
+    let off = gate_ms / QWEN4_GATE_MS - 1.0;
+    println!(
+        "MEASURE qwen4, the check: gate over 160 pages, all read, {gate_ms:.3} ms against the \
+         profile's {QWEN4_GATE_MS}, {:+.0}%: {}",
+        100.0 * off,
+        if off.abs() <= QWEN4_GATE_WITHIN {
+            "near enough to judge"
+        } else {
+            "NOT near enough: judge no way below"
+        }
+    );
+    let [_, short, middle, round] = page_ms;
+    // Pages that hold tokens, over the rounds they take: 128 on two cards; all 256 on a pipeline's
+    // card, whose last 16 and the last page (always read) lie between 8 and 64 units.
+    let two = |w: usize| round[w] + short[w];
+    let pipeline = |w: usize| {
+        let last = short[w] + (middle[w] - short[w]) * (17.0 - 8.0) / (64.0 - 8.0);
+        2.0 * round[w] + last
+    };
+    let saved = |f: &dyn Fn(usize) -> f64, w: usize, visits: f64| (f(0) - f(w)) * visits / 1e3;
+    for (w, (way, _)) in QWEN4_READS.iter().enumerate() {
+        println!(
+            "MEASURE qwen4, {way}: a visit {:.3} ms by rounds, {:.3} timed whole; of an 8k prefill \
+             it saves, two cards: {:.2} s at 256 rows ({:.2} by the whole op), {:.2} at 512; a \
+             pipeline card of 20 layers: {:.2} at 256, {:.2} at 512",
+            two(w),
+            visit_ms[w],
+            saved(&two, w, 40.0 * 32.0),
+            saved(&|w| visit_ms[w], w, 40.0 * 32.0),
+            saved(&two, w, 40.0 * 16.0),
+            saved(&pipeline, w, 20.0 * 32.0),
+            saved(&pipeline, w, 20.0 * 16.0),
+        );
+    }
+    if off.abs() > QWEN4_GATE_WITHIN {
+        return;
+    }
+    let best = saved(&two, 2, 1280.0).max(saved(&two, 4, 1280.0));
+    println!(
+        "MEASURE qwen4, the by-column line: {best:.2} s against {QWEN4_BY_COLUMN_S}: {}",
+        if best >= QWEN4_BY_COLUMN_S {
+            "goes ahead"
+        } else {
+            "killed"
+        }
+    );
+    let rotation = 1.0 - round[3] / round[2];
+    println!(
+        "MEASURE qwen4, the rotation line: {:.1}% off a full round by column against {:.0}%: {}",
+        100.0 * rotation,
+        100.0 * QWEN4_ROTATION,
+        if rotation >= QWEN4_ROTATION {
+            "open again"
+        } else {
+            "stays killed"
+        }
+    );
 }
