@@ -509,6 +509,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   widening's entries also cost `Tt` 6.2 ms, Q8: `Tt` -4 to -6 ms once gone); Q7 the delta rule as one joined op is
   the largest and riskiest (-6 to -9 ms, prefill -25 to -40%). Four layers on card 0 (10.7 ms, ~50 s a run) are the
   loop's fast proxy. Found: the free-op probe frees load-time ops and breaks Qwen4's load.
+  **The key selection is one op (2026-12-20):** four layers at an 8,704 cache, decode 10.76 -> 8.92 ms a step, 8k
+  prefill -4.2% ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0)). Open: the whole
+  model's time and its agreement with transformers.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
