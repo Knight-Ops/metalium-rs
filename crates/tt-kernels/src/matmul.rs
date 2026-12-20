@@ -1172,6 +1172,56 @@ pub(crate) fn k_stream_requirements(
     req
 }
 
+/// What blocks under [`Staging::SlotsBesideA`] need: one `A` of `mt * kt` tiles, and two sets of
+/// `B`'s `kt * nt` tiles and `mt * nt` output slots, with the plain kernel's two semaphores. `nt`
+/// is the **widest** block's, whatever the block laid in it: a narrower one's second set, placed
+/// by its own width, would lie on the first set of the block before it, still computing.
+pub(crate) fn beside_requirements(
+    [mt, kt, nt]: [usize; 3],
+    slots: Slots,
+) -> crate::l1::Requirements {
+    use crate::l1::{Endpoint, Requirements};
+    use tt_isa::dm::TILE_SLOT;
+    let mut req = Requirements::new(1);
+    let mut ring = |name, page: u64, pages: usize, from, to| {
+        req.cb(
+            name,
+            page,
+            pages as u32,
+            tt_isa::dram::ALIGN,
+            from,
+            to,
+            0..1,
+        )
+    };
+    ring(
+        "matmul A",
+        slots.a,
+        mt * kt,
+        Endpoint::Mover,
+        Endpoint::Unpack,
+    );
+    for name in STREAM_B {
+        ring(name, slots.b, kt * nt, Endpoint::Mover, Endpoint::Unpack);
+    }
+    for name in STREAM_OUT {
+        ring(name, TILE_SLOT, mt * nt, Endpoint::Pack, Endpoint::Mover);
+    }
+    MatmulSemaphores::declare(&mut req, 0..1);
+    req
+}
+
+/// [`slots_layout`] of a `[mt, kt, nt]` block in set `half` of [`beside_requirements`].
+pub(crate) fn beside_layout(
+    tiles: [usize; 3],
+    slots: Slots,
+    half: u8,
+    l1: &crate::l1::Placed,
+) -> Layout {
+    let h = usize::from(half % 2);
+    slots_layout_named(tiles, slots, l1, [STREAM_B[h], STREAM_OUT[h]])
+}
+
 const STREAM_B: [&str; 2] = ["matmul B, half 0", "matmul B, half 1"];
 const STREAM_OUT: [&str; 2] = ["matmul out, half 0", "matmul out, half 1"];
 
@@ -3726,6 +3776,11 @@ pub enum Staging {
     /// second block can be staged in the other half ([`Layout::shifted`] by
     /// [`half`]) while this one computes (checklist 9.15).
     SlotsHalf,
+    /// [`Staging::Slots`] with one `A`, held, and two sets of `B` and output slots beside it, a
+    /// unit's blocks alternating: the next block's `B` is read while this one computes
+    /// ([`beside_requirements`]; `docs/plans/operand-reuse.md` R1b). For a unit's blocks that
+    /// share their `A`; a block that reads another `A` must wait for the ones before it.
+    SlotsBesideA,
 }
 
 pub use crate::l1::half;
@@ -3779,14 +3834,16 @@ pub fn plan_layout_route(
 ) -> Result<Layout, crate::runtime::RunError> {
     use crate::runtime::RunError;
     match staging {
-        Staging::Slots | Staging::SlotsHalf => {
+        Staging::Slots | Staging::SlotsHalf | Staging::SlotsBesideA => {
             return planned_slots([mt, kt, nt], in_fmt, staging, mt * kt, false, slots)
         }
         Staging::Host => {}
     }
     let (img, align, out_stride, out_skip) = match staging {
         Staging::Host => (tile_image_bytes(in_fmt), 16, 1024 * 4, 0),
-        Staging::Slots | Staging::SlotsHalf => unreachable!("planned by plan_slots"),
+        Staging::Slots | Staging::SlotsHalf | Staging::SlotsBesideA => {
+            unreachable!("planned by plan_slots")
+        }
     };
     let a_bytes = (mt * kt) as u64 * img;
     let b_at = (MATMUL_STAGE + a_bytes).next_multiple_of(align);
@@ -4048,17 +4105,19 @@ fn plan_slots(
 
 /// A slot staging's layout of `[mt, kt, nt]` tiles where its requirements
 /// ([`matmul_requirements_placed`]) were placed.
-pub(crate) fn slots_layout(
+pub(crate) fn slots_layout(tiles: [usize; 3], slots: Slots, l1: &crate::l1::Placed) -> Layout {
+    slots_layout_named(tiles, slots, l1, ["matmul B", "matmul out"])
+}
+
+/// [`slots_layout`] over the `B` and output rings of these names.
+fn slots_layout_named(
     [mt, kt, nt]: [usize; 3],
     slots: Slots,
     l1: &crate::l1::Placed,
+    [b, out]: [&'static str; 2],
 ) -> Layout {
     use tt_isa::dm::{TILE_DATA, TILE_SLOT};
-    let (a_at, b_at, out_at) = (
-        l1.addr("matmul A"),
-        l1.addr("matmul B"),
-        l1.addr("matmul out"),
-    );
+    let (a_at, b_at, out_at) = (l1.addr("matmul A"), l1.addr(b), l1.addr(out));
     let mut outputs = Vec::with_capacity(mt * nt);
     for i in 0..mt {
         for j in 0..nt {

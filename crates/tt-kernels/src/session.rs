@@ -2322,7 +2322,17 @@ fn close_segment(cur: &mut Segment, out: &mut Vec<Segment>) {
 /// footprint only waits more). `None` when an entry's footprint is not
 /// modelled -- anything but GDDR moves, fills and the move records -- which
 /// keeps a region's slot reuse waiting for NC's release.
-fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Range<u64>>> {
+///
+/// An indexed gather ([`record::GATHER_INDEXED`](tt_isa::dm::record::GATHER_INDEXED)) is modelled
+/// only where `indexed`: its index moves what it reads of `B` in GDDR, never where a tile lands,
+/// so it lands where the gather in its header does (`the_overlap_waits_for_every_slot_it_reuses`
+/// holds that against the records' expansion). Elsewhere it is `None`, as before it was modelled:
+/// decode's routed products keep the waits they were measured with ([`lands`]).
+fn l1_footprint(
+    entries: &[[u32; 8]],
+    gather: bool,
+    indexed: bool,
+) -> Option<Vec<std::ops::Range<u64>>> {
     use tt_isa::dm::{op, record, Entry, Transform, TILE_SLOT};
     let slots = |at: u32, n: u64| at as u64..at as u64 + n * TILE_SLOT;
     let mut ranges = Vec::new();
@@ -2335,7 +2345,9 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
             match head[0] {
                 record::READ_RUN if gather => ranges.push(slots(head[3], head[2] as u64)),
                 record::WRITE_RUN if !gather => ranges.push(slots(head[3], head[2] as u64)),
-                record::GATHER if gather => {
+                kind if gather
+                    && (kind == record::GATHER || indexed && kind == record::GATHER_INDEXED) =>
+                {
                     let kt = record::gather_kt(head[1]) as u64;
                     // A resident `A` is not written: its slots hold what an earlier gather read.
                     // A packed operand's tiles are slots of its format in L1
@@ -2400,6 +2412,13 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
         }
     }
     Some(merged)
+}
+
+/// Where a block's gather list lands ([`l1_footprint`]): an indexed gather's place is named only for
+/// the blocks staged in two sets of slots beside one `A` ([`tensor::BESIDE_A_GATHER`]). A list
+/// renamed by what was joined onto it is not one, and waits for NC's release.
+fn lands(gather: &(&'static str, Vec<[u32; 8]>)) -> Option<Vec<std::ops::Range<u64>>> {
+    l1_footprint(&gather.1, true, gather.0 == tensor::BESIDE_A_GATHER)
 }
 
 /// Whether two sorted, merged footprints share a byte (unknown ones do).
@@ -2549,6 +2568,16 @@ fn lead_with(seg: &mut Segment, entry: [u32; 8]) -> bool {
 /// A unit's steps as ownership regions and control lists, for a program cache
 /// of `cache` bytes (`Session::limit_program_cache`).
 fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, TensorError> {
+    streaming_segments_landing(steps, cache, lands)
+}
+
+/// [`streaming_segments`] with where a block's gather lands given by `lands`: a wrong one is the
+/// tests' negative control.
+fn streaming_segments_landing(
+    steps: Vec<Step>,
+    cache: u64,
+    lands: impl Fn(&(&'static str, Vec<[u32; 8]>)) -> Option<Vec<std::ops::Range<u64>>>,
+) -> Result<Vec<Segment>, TensorError> {
     use crate::channel::Channel;
     use tt_isa::dataflow::{Action, Stream};
     use tt_isa::dm::op;
@@ -2628,11 +2657,9 @@ fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, Tens
             .enumerate()
             .map(|(index, block)| {
                 (
-                    (index >= depth)
-                        .then(|| l1_footprint(&block.gather.1, true))
-                        .flatten(),
+                    (index >= depth).then(|| lands(&block.gather)).flatten(),
                     (index + depth < batches)
-                        .then(|| l1_footprint(&block.scatter.1, false))
+                        .then(|| l1_footprint(&block.scatter.1, false, false))
                         .flatten(),
                 )
             })
@@ -12704,8 +12731,29 @@ impl<T: Transport> Session<T> {
         out_elem: tensor::Elem,
         skip: Option<usize>,
     ) -> Result<DramTensor, TensorError> {
+        let reads = tensor::GroupedReads::default();
+        self.matmul_grouped_reading(a, b, pid, block, mode, fidelity, out_elem, skip, reads)
+    }
+
+    /// [`Session::matmul_grouped_skipping`] with each unit reading its pages as `reads` says: the
+    /// same product bit for bit. For `step382` and `step383`, which compare them
+    /// (`docs/plans/operand-reuse.md` R1b); no model asks for other than the default.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_reading(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        skip: Option<usize>,
+        reads: tensor::GroupedReads,
+    ) -> Result<DramTensor, TensorError> {
         let (tensor::Work { out: c, jobs, desc }, units, _) =
-            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip)?;
+            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip, reads)?;
         // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
         // and `N` the result's in both modes.
         self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
@@ -12740,8 +12788,28 @@ impl<T: Transport> Session<T> {
         skip: Option<usize>,
         pid_values: &[u32],
     ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
+        let reads = tensor::GroupedReads::default();
+        self.matmul_grouped_reading_bytes(a, b, pid, block, mode, fidelity, skip, pid_values, reads)
+    }
+
+    /// [`Session::matmul_grouped_bytes`] of [`Session::matmul_grouped_reading`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_reading_bytes(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        skip: Option<usize>,
+        pid_values: &[u32],
+        reads: tensor::GroupedReads,
+    ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
+        let elem = tensor::Elem::F32;
         let (work, units, slot) =
-            self.grouped_work(a, b, pid, block, mode, fidelity, tensor::Elem::F32, skip)?;
+            self.grouped_work(a, b, pid, block, mode, fidelity, elem, skip, reads)?;
         let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
         self.dram_state()?.alloc.free(&work.out.placement);
         Ok(bytes)
@@ -12759,6 +12827,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         out_elem: tensor::Elem,
         skip: Option<usize>,
+        reads: tensor::GroupedReads,
     ) -> Result<(tensor::Work, usize, u64), TensorError> {
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
@@ -12802,6 +12871,7 @@ impl<T: Transport> Session<T> {
                 slot,
                 out,
                 skip,
+                reads,
             )
         });
         crate::l1::set_arena_end(arena_was);
@@ -16594,6 +16664,265 @@ mod tests {
             }
         }
         assert_eq!(waits(dependent.concat()), [[1, 0], [2, 0]]);
+    }
+
+    /// What a unit's gathers could land on while it is still in use: each batch's landings, expanded
+    /// record by record, against the operand slots of every batch not known packed and the result
+    /// slots of every batch not known released when its gather starts. `steps` are what `segments`
+    /// were made of. Independent of `l1_footprint`: it reads no header but for the held `A`.
+    fn landed_in_use(steps: &[Step], segments: &[super::Segment]) -> Vec<String> {
+        use crate::channel::Channel;
+        use tt_isa::dataflow::{Action, Stream};
+        use tt_isa::dm::{record, Entry, TILE_SLOT};
+        type Ranges = Vec<std::ops::Range<u64>>;
+        let touched = |entries: &[[u32; 8]]| -> Ranges {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < entries.len() {
+                let n = record::len(entries[i][0]).max(1);
+                let mut one = |e: [u32; 8]| {
+                    if let Entry::Move { descriptor, .. } = Entry::decode(u32::MAX, e).unwrap() {
+                        let at = descriptor.l1 as u64;
+                        out.push(at..at + descriptor.range.len());
+                    }
+                    Ok(())
+                };
+                match n {
+                    1 => one(entries[i]).unwrap(),
+                    _ => record::expand(&entries[i..i + n], one).unwrap(),
+                }
+                i += n;
+            }
+            out
+        };
+        let meet = |a: &Ranges, b: &Ranges| {
+            a.iter()
+                .any(|x| b.iter().any(|y| x.start < y.end && y.start < x.end))
+        };
+        // Each batch's landings, its kernel's operand slots (the held `A` with them) and its results.
+        let mut batches: Vec<[Ranges; 3]> = Vec::new();
+        for w in steps.windows(3) {
+            if let [Step::List { entries: g, .. }, Step::Kernel { .. }, Step::List { entries: s, .. }] =
+                w
+            {
+                let lands = touched(g);
+                // Not the id's tile: the mover alone reads it, before it reads the next.
+                let mut reads = Vec::new();
+                let mut i = 0;
+                while i < g.len() {
+                    if g[i][0] == record::GATHER_INDEXED {
+                        reads.extend(touched(&g[i..i + record::len(g[i][0])]));
+                        let tiles = (g[i][5] * record::gather_kt(g[i][1])) as u64;
+                        reads.push(g[i][2] as u64..g[i][2] as u64 + tiles * TILE_SLOT);
+                    }
+                    i += record::len(g[i][0]).max(1);
+                }
+                batches.push([lands, reads, touched(s)]);
+            }
+        }
+        let mut found = Vec::new();
+        let mut first = 0;
+        for segment in segments.iter().filter(|s| s.streaming) {
+            let depth = segment.entries[0][3] as u16;
+            let push = Channel::local(0, Stream::Input, depth).credit(Action::Push);
+            let reader = &segment.entries[1..1 + segment.entries[0][1] as usize];
+            let (mut at, mut packed, mut released) = (0, 0, 0);
+            for e in reader {
+                if e[0] == op::RELEASED {
+                    packed = packed.max(e[1] as usize);
+                    if e[2] == 0 {
+                        released = released.max(e[1] as usize);
+                    }
+                }
+                if *e == push {
+                    let lands = &batches[first + at][0];
+                    for j in 0..at {
+                        let [_, reads, results] = &batches[first + j];
+                        if j >= packed && meet(lands, reads) {
+                            found.push(format!("batch {at} on the operands of {j}"));
+                        }
+                        if j >= released && meet(lands, results) {
+                            found.push(format!("batch {at} on the results of {j}"));
+                        }
+                    }
+                    at += 1;
+                }
+            }
+            assert_eq!(at, segment.kernel_roles.len(), "every batch is pushed");
+            first += at;
+        }
+        assert_eq!(first, batches.len(), "every batch is in a region");
+        found
+    }
+
+    /// The jobs of a grouped product of 3 pages on one unit, as its session builds them.
+    fn grouped_jobs(
+        mode: crate::tensor::Routed,
+        [block, other]: [usize; 2],
+        b: crate::tensor::Elem,
+        reads: crate::tensor::GroupedReads,
+    ) -> Vec<Step> {
+        use crate::tensor::{self, DramAlloc, DramTensor, Elem, Routed};
+        const PAGES: usize = 3;
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let (k, [br, bc]) = match mode {
+            Routed::Columns => (other, [other, 4 * block * 32]),
+            Routed::Rows => (block * 32, [4 * block * 32, other]),
+        };
+        let a = DramTensor::alloc(&mut alloc, PAGES * 32, k).unwrap();
+        let b = DramTensor::alloc_elem(&mut alloc, br, bc, b).unwrap();
+        let pid = DramTensor::alloc_elem(&mut alloc, PAGES, 1, Elem::I32).unwrap();
+        let route = crate::matmul::SrcRoute::edges(a.format(), b.format()).unwrap();
+        let slot = (crate::l1::arena().end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let was = crate::l1::set_arena_end(slot);
+        let work = tensor::matmul_grouped(
+            &mut alloc,
+            &a,
+            &b,
+            &pid,
+            block,
+            mode,
+            route,
+            crate::matmul::Fidelity::HiFi4,
+            1,
+            slot,
+            crate::matmul::Out::Fp32,
+            None,
+            reads,
+        );
+        crate::l1::set_arena_end(was);
+        work.unwrap().jobs.concat()
+    }
+
+    /// The overlapped grouped product (`docs/plans/operand-reuse.md` R1b) reads a job's `B` while
+    /// the job before computes and NC writes the one before that: no gather lands on a slot still
+    /// in use, held against the records' own expansion (`landed_in_use`), at Inkling 2 Mini's
+    /// shapes and at one whose last block is narrower. Its waits are for packing alone, which is
+    /// what the modelled footprint buys.
+    ///
+    /// Negative controls: results laid on the `B` slots the next job but one fills are waited for
+    /// with the right footprint, and caught with one that does not see the gather land there; and a
+    /// page's `A`, without the pages' break, is caught landing on the one the page before computes
+    /// from.
+    #[test]
+    fn the_overlap_waits_for_every_slot_it_reuses() {
+        use crate::tensor::{Elem, GroupedReads, Routed, BESIDE_A_GATHER};
+        use tt_isa::dm::record;
+        let cache = tt_isa::l1::PROGRAM_CACHE.len();
+        let bfp8 = Elem::Packed(tt_isa::format::TileFormat::BFP8);
+        // The releases waited for, and the packs.
+        let waits = |segments: &[super::Segment]| {
+            let mut n = [0, 0];
+            for e in segments.iter().flat_map(|s| &s.entries) {
+                if e[0] == op::RELEASED {
+                    n[e[2] as usize] += 1;
+                }
+            }
+            n
+        };
+        let is_gather = |s: &Step| matches!(s, Step::List { what, .. } if *what == BESIDE_A_GATHER);
+        for (mode, shape) in [
+            (Routed::Columns, [36, 2304]),
+            (Routed::Rows, [36, 2304]),
+            (Routed::Columns, [35, 2304]),
+        ] {
+            for rotated in [false, true] {
+                let what = format!("{mode:?} {shape:?} rotated {rotated}");
+                let reads = GroupedReads {
+                    rotated,
+                    overlapped: true,
+                };
+                let steps = grouped_jobs(mode, shape, bfp8, reads);
+                let jobs = steps.iter().filter(|s| is_gather(s)).count();
+                let segments = streaming_segments(steps.clone(), cache).unwrap();
+                let overlapped: usize = segments
+                    .iter()
+                    .filter(|s| s.streaming && s.entries[0][3] == 2)
+                    .map(|s| s.kernel_roles.len())
+                    .sum();
+                assert!(jobs > 9 && overlapped == jobs, "{what}: two sets of slots");
+                assert_eq!(landed_in_use(&steps, &segments), [""; 0], "{what}");
+                let [released, packed] = waits(&segments);
+                assert_eq!(released, 0, "{what}: no gather waits for a write");
+                assert!(packed > 0, "{what}: each waits for the pack before it");
+
+                // Results on the `B` slots of their own set.
+                let mut aliased = steps.clone();
+                for i in 0..aliased.len() - 2 {
+                    if !is_gather(&aliased[i]) {
+                        continue;
+                    }
+                    let Step::List { entries, .. } = &aliased[i] else {
+                        unreachable!()
+                    };
+                    let b_at = entries
+                        .iter()
+                        .find(|e| e[0] == record::GATHER_INDEXED)
+                        .unwrap()[3];
+                    let Step::List { entries, .. } = &mut aliased[i + 2] else {
+                        panic!("{what}: a scatter after its kernel");
+                    };
+                    assert_eq!(entries[0][0], record::SCATTER, "{what}");
+                    entries[0][1] = b_at;
+                }
+                let right = streaming_segments(aliased.clone(), cache).unwrap();
+                assert_eq!(landed_in_use(&aliased, &right), [""; 0], "{what}: aliased");
+                assert!(waits(&right)[0] > 0, "{what}: a write is waited for");
+                let wrong =
+                    super::streaming_segments_landing(aliased.clone(), cache, |_| Some(Vec::new()))
+                        .unwrap();
+                let found = landed_in_use(&aliased, &wrong);
+                assert!(
+                    found.iter().any(|f| f == "batch 2 on the results of 0"),
+                    "{what}: a wrong footprint is caught: {found:?}"
+                );
+
+                // No break between the pages.
+                let mut joined = steps;
+                joined.retain(
+                    |s| !matches!(s, Step::List { what, .. } if *what == "grouped pages' break"),
+                );
+                let segments = streaming_segments(joined.clone(), cache).unwrap();
+                let found = landed_in_use(&joined, &segments);
+                assert!(
+                    found.iter().any(|f| f.contains("on the operands of")),
+                    "{what}: a missing break is caught"
+                );
+            }
+        }
+    }
+
+    /// A grouped product asked to overlap keeps one set of slots where two do not fit: an F32 `B`'s
+    /// two blocks beside its `A`, where BFP8 ones fit.
+    #[test]
+    fn an_overlap_that_does_not_fit_keeps_one_set_of_slots() {
+        use crate::tensor::{Elem, GroupedReads, Routed};
+        let reads = GroupedReads {
+            overlapped: true,
+            ..Default::default()
+        };
+        let bfp8 = Elem::Packed(tt_isa::format::TileFormat::BFP8);
+        for (b, two) in [(bfp8, true), (Elem::F32, false)] {
+            let steps = grouped_jobs(Routed::Columns, [36, 2304], b, reads);
+            let halves: Vec<Option<u8>> = steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Kernel { half, .. } => Some(*half),
+                    _ => None,
+                })
+                .collect();
+            assert!(!halves.is_empty());
+            assert!(halves.iter().all(|h| h.is_some() == two), "{b:?}");
+            if !two {
+                let asked = streaming_segments(steps, tt_isa::l1::PROGRAM_CACHE.len()).unwrap();
+                let today = grouped_jobs(Routed::Columns, [36, 2304], b, GroupedReads::default());
+                let today = streaming_segments(today, tt_isa::l1::PROGRAM_CACHE.len()).unwrap();
+                let words = |s: &[super::Segment]| -> Vec<_> {
+                    s.iter().map(|s| s.entries.clone()).collect()
+                };
+                assert_eq!(words(&asked), words(&today), "as if not asked");
+            }
+        }
     }
 
     /// The streamed packets' words, pinned: the in-core streams' credits,

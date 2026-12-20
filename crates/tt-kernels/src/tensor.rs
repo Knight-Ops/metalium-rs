@@ -4544,6 +4544,7 @@ pub(crate) fn matmul_routed_joined(
 /// ([`record::GATHER_INDEXED`]'s skip word) and its rows of the result are undefined, its kernels
 /// run on what their slots hold. The last page, always unused, is still read and computed as named:
 /// its last row is the slot every pick not on the card reads (a zero row against a zero weight).
+/// `reads` chooses how a unit reads its pages ([`GroupedReads`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
@@ -4558,6 +4559,7 @@ pub(crate) fn matmul_grouped(
     idx_slot: u64,
     out: matmul::Out,
     skip: Option<usize>,
+    reads: GroupedReads,
 ) -> Result<Work> {
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a grouped matmul", edge(route.packed_a()))?;
@@ -4616,12 +4618,31 @@ pub(crate) fn matmul_grouped(
     // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
     // `1797668322`). Pages go to units in turn but the last ([`page_unit`]), a unit's pages one
     // after another.
+    let block_tiles = blocks([mt, nt], [mc, nc], 1);
+    let overlapped = reads.overlapped && {
+        let fits = match kc < kt {
+            true => Err(format!("its {kt} K tiles do not fit a block whole")),
+            false => fits_beside([mt, kt, block_tiles[1]], route.slots()),
+        };
+        if let Err(why) = &fits {
+            overlap_refused([mt, kt, block_tiles[1]], why);
+        }
+        fits.is_ok()
+    };
+    // A page's column blocks, in order, a job each.
+    let runs: Vec<std::ops::Range<usize>> = (0..nt)
+        .step_by(block_tiles[1])
+        .map(|j| j..(j + block_tiles[1]).min(nt))
+        .collect();
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m: 32,
-        block: blocks([mt, nt], [mc, nc], 1),
+        block: block_tiles,
         k_block: kc,
-        staging: Staging::Slots,
+        staging: match overlapped {
+            true => Staging::SlotsBesideA,
+            false => Staging::Slots,
+        },
         units: 1,
         route,
         fidelity,
@@ -4656,14 +4677,25 @@ pub(crate) fn matmul_grouped(
         // The page's jobs as one unit's (the plan's one unit: its later blocks hold `A`), then
         // routed to its block.
         let mut page = Vec::new();
-        let built = plan
-            .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
-            .and_then(|tile| {
-                let skip = skip.filter(|_| p + 1 < pages);
-                let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
-                per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
-                Ok(tile)
-            });
+        // Rotated before the jobs are built, so that the page's first job, whichever it is, is the
+        // one that reads `A`.
+        let col_runs = (reads.rotated && kc == kt).then(|| {
+            let mut runs = runs.clone();
+            let first = p % runs.len();
+            runs.rotate_left(first);
+            runs
+        });
+        let built = crate::tile_op::matmul::Plan {
+            col_runs,
+            ..plan.clone()
+        }
+        .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
+        .and_then(|tile| {
+            let skip = skip.filter(|_| p + 1 < pages);
+            let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
+            per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
+            Ok(tile)
+        });
         match built {
             Ok(tile) => desc = desc.with_tile(tile),
             Err(e) => {
@@ -4682,9 +4714,13 @@ pub(crate) fn matmul_grouped(
         }
     }
     // As in [`matmul_routed_joined`]: a job holding its `A` resident while the job before on its
-    // unit, another page's, may still compute from that slot waits for it.
+    // unit, another page's, may still compute from that slot waits for it. Overlapped, so does
+    // every page: its first job's `A` lands where the page before's last job computes from.
     for g in (units..jobs.len()).rev() {
-        if page_of[g] != page_of[g - units] && holds_a(&jobs[g]) {
+        if page_of[g] != page_of[g - units]
+            && !jobs[g].is_empty()
+            && (overlapped || holds_a(&jobs[g]))
+        {
             jobs[g].insert(
                 0,
                 Step::List {
@@ -4759,6 +4795,48 @@ pub(crate) fn grouped_bytes(
         }
     }
     per_unit
+}
+
+/// The gather lists of blocks in two sets of slots beside one `A`
+/// ([`matmul::Staging::SlotsBesideA`]), by which the session knows to wait by the slots their
+/// indexed gathers land in, not for every write before them (`session::l1_footprint`). Decode's
+/// routed products read through the same record and keep the longer wait.
+pub(crate) const BESIDE_A_GATHER: &str = "overlapped matmul gather";
+
+/// How a grouped product's units read their pages ([`matmul_grouped`];
+/// `docs/plans/operand-reuse.md` R1b). Each is the same product bit for bit: only when and where a
+/// unit reads changes. All off by default, and chosen by `step382` alone until the card decides.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GroupedReads {
+    /// Page `p`'s jobs start at its job `p`, in turn, so that units that start together read
+    /// different channels.
+    pub rotated: bool,
+    /// Two sets of `B` and result slots beside the page's one `A`
+    /// ([`matmul::Staging::SlotsBesideA`]): a job's `B` is read while the job before computes.
+    /// One set, said once on standard error, where two do not fit a unit's L1.
+    pub overlapped: bool,
+}
+
+/// Whether two sets of `B` and result slots for `[mt, kt, nt]` blocks fit the arena beside one `A`
+/// ([`matmul::beside_requirements`]), or why they do not.
+fn fits_beside(tiles: [usize; 3], slots: matmul::Slots) -> std::result::Result<(), String> {
+    let req = matmul::beside_requirements(tiles, slots);
+    let arena = crate::l1::arena();
+    let plan = crate::l1::unnoted(|| req.plan(arena)).map_err(|e| e.to_string())?;
+    crate::l1::check(&req, &plan, arena)
+}
+
+/// Say once a shape that a grouped product asked to overlap reads its jobs one at a time.
+fn overlap_refused(tiles: [usize; 3], why: &str) {
+    static SAID: std::sync::Mutex<Vec<[usize; 3]>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&tiles) {
+        said.push(tiles);
+        eprintln!(
+            "tt-kernels: a grouped product's {tiles:?}-tile blocks keep one set of slots, each \
+             read after the last computes: {why}"
+        );
+    }
 }
 
 static PARTS_ALIASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -13946,6 +14024,7 @@ mod tests {
                 0,
                 crate::matmul::Out::Fp32,
                 None,
+                super::GroupedReads::default(),
             )
             .unwrap();
             // Each indexed gather as the gather its index (any valid block) makes.
@@ -14075,6 +14154,7 @@ mod tests {
                         0,
                         crate::matmul::Out::Fp32,
                         skip,
+                        super::GroupedReads::default(),
                     )
                     .unwrap();
                     let counted = super::grouped_bytes(&work.jobs, units, &pid, 0);
@@ -14261,6 +14341,7 @@ mod tests {
                 0,
                 crate::matmul::Out::Fp32,
                 None,
+                super::GroupedReads::default(),
             )
             .unwrap();
             let held = work.jobs.iter().filter(|j| super::holds_a(j)).count();

@@ -337,6 +337,11 @@ pub trait Microkernel {
         let _ = o;
         None
     }
+    /// Whether the body places its two sets of slots itself, so that a pipelined run
+    /// ([`Blocks::pipelined`]) is given the whole arena, not half of it.
+    fn places_halves(&self) -> bool {
+        false
+    }
     /// Whether operand `o`'s slots keep its tiles from a unit's run to its next, so that a run
     /// needing the same tiles in the same slots reads none.
     fn holds(&self, o: usize) -> bool {
@@ -350,7 +355,8 @@ pub trait Microkernel {
 pub struct Blocks<'a> {
     pub rows: usize,
     pub cols: Cols<'a>,
-    /// Consecutive blocks of a unit staged in alternating halves of the arena.
+    /// Consecutive blocks of a unit staged in alternating halves of the arena, or in two sets of
+    /// slots the body places ([`Microkernel::places_halves`]).
     pub pipelined: bool,
 }
 

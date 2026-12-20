@@ -19,13 +19,23 @@
 //! the read form finds each operand once a page (the control: a count that could not see a read
 //! would pass the first two); and no form runs faster than its `MVMUL`s alone take.
 //!
+//! # Many units reading at once (`pages_read_at_once`, R1b)
+//!
+//! A page each of different experts on 1, 64 and 120 units, over the 65-block weight one of two
+//! cards holds, read in each way of [`READS`]. One unit gives the unit's limit, 120 the card's, and
+//! 64 is what R1 leaves a 128-row chunk. Each time is a trace of [`ROUNDS`] pages a unit less one of
+//! one, over the rounds between. In every arm the timed trace's own result is the exact integer
+//! product of each page's expert, and is **not** the product of the ids moved by one expert (the
+//! control); each arm is the schedule it names (`Session::pipelined_blocks`).
+//!
 //! `cargo xtask silicon --release --device 0 --filter step382_page_compute`
 
 use tt_isa::format::TileFormat;
+use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::TileChoice;
-use tt_kernels::tensor::{probe_skip_block_gathers, DramTensor, Elem, Pad, Routed};
+use tt_kernels::tensor::{probe_skip_block_gathers, DramTensor, Elem, GroupedReads, Pad, Routed};
 use tt_tests::backend::{with_session, Sess};
 use tt_tests::bench::{replay_us, report, Stats};
 use tt_tests::grouped::{bfp8_slot, values, weight, Shape};
@@ -328,4 +338,229 @@ fn a_page_computes_for() {
             }
         }
     });
+}
+
+/// How the units read their pages ([`pages_read_at_once`]), and ms a page predicted at 1, 64 and 120
+/// units (`docs/plans/operand-reuse.md` R1b).
+const READS: [(&str, GroupedReads, [f64; 3]); 3] = [
+    (
+        "today",
+        GroupedReads {
+            rotated: false,
+            overlapped: false,
+        },
+        [2.29, 2.65, 4.09],
+    ),
+    (
+        "rotated",
+        GroupedReads {
+            rotated: true,
+            overlapped: false,
+        },
+        [2.29, 2.29, 3.29],
+    ),
+    (
+        "rotated, overlapped",
+        GroupedReads {
+            rotated: true,
+            overlapped: true,
+        },
+        [1.78, 1.78, 2.77],
+    ),
+];
+/// Units reading at once, and the experts of the weight beside its zero block; off the card
+/// (`--ignored`, by hand) few of each.
+const UNITS: [usize; 3] = if cfg!(feature = "silicon") {
+    [1, 64, 120]
+} else {
+    [1, 2, 4]
+};
+const EXPERTS: usize = if cfg!(feature = "silicon") { 64 } else { 3 };
+/// Pages a unit of the longer trace.
+const ROUNDS: usize = if cfg!(feature = "silicon") { 5 } else { 2 };
+/// What the best way must save a page at 64 units, in ms: 5% of a 662 ms chunk over its 48 visits.
+const KILL_MS: f64 = 0.69;
+
+/// The experts of `rounds` pages a unit: a round's all different while there are enough, and a
+/// unit's different from round to round.
+fn experts_of(units: usize, rounds: usize) -> Vec<u32> {
+    (0..units * rounds)
+        .map(|p| ((p + 7 * (p / units)) % EXPERTS) as u32)
+        .collect()
+}
+
+/// Whether `got` is the exact product of every page's row `page % 32` by the block of `b` its id
+/// names, at every 37th column and the last.
+fn is_exactly_of(got: &[f32], shape: Shape, a: &[f32], b: &[f32], pid: &[u32]) -> bool {
+    let (k, n, bc) = (shape.a_cols(), shape.out_cols(), shape.b_dims()[1]);
+    assert_eq!(got.len(), pid.len() * 32 * n);
+    pid.iter().enumerate().all(|(p, &e)| {
+        let i = p * 32 + p % 32;
+        let first = e as usize * shape.block * 32;
+        (0..n).step_by(37).chain([n - 1]).all(|j| {
+            let at = |q: usize| match shape.mode {
+                Routed::Columns => q * bc + first + j,
+                Routed::Rows => (first + q) * bc + j,
+            };
+            let exact: f32 = (0..k).map(|q| a[i * k + q] * b[at(q)]).sum();
+            got[i * n + j] == exact
+        })
+    })
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "a timing, silicon tier: cargo xtask silicon --release --device 0 --filter step382_page_compute"
+)]
+fn pages_read_at_once() {
+    // Small integers, as `a_page_computes_for`'s: exact in BFP8 and in every partial sum.
+    let whole = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| (2.0 * x).round()).collect() };
+    let shapes = [Routed::Columns, Routed::Rows].map(|mode| Shape {
+        mode,
+        experts: EXPERTS,
+        block: FF / 32,
+        other: HIDDEN,
+    });
+    let host: Vec<[Vec<f32>; 2]> = shapes
+        .iter()
+        .map(|shape| {
+            let most = UNITS[UNITS.len() - 1] * ROUNDS;
+            [
+                whole(values(51, most * 32 * shape.a_cols())),
+                whole(shape.b_values(53)),
+            ]
+        })
+        .collect();
+    for (at, units) in UNITS.into_iter().enumerate() {
+        let host = &host;
+        with_session(TileChoice::Count(units), |s| {
+            s.set_batching(true).unwrap();
+            let f = Fidelity::HiFi4;
+            // `[ms a page, bytes a page]` of each way, `gate`, `up` and `down` together.
+            let mut pages = vec![[0.0f64; 2]; READS.len()];
+            for (shape, [av, bv]) in shapes.iter().zip(host) {
+                let shape = *shape;
+                let k = shape.a_cols();
+                let [br, bc] = shape.b_dims();
+                // `up` is `gate` again.
+                let times = match shape.mode {
+                    Routed::Columns => 2.0,
+                    Routed::Rows => 1.0,
+                };
+                // As the model stores them: `gate` and `up` a tile a channel (their columns no
+                // multiple of 8), `down` by column.
+                let b = s.upload_bfp(bv, br, bc, BfpFormat::Bfp8).unwrap();
+                let a = [1, ROUNDS].map(|rounds| {
+                    let rows = units * rounds * 32;
+                    s.upload(&av[..rows * k], rows, k).unwrap()
+                });
+                for (w, (way, reads, _)) in READS.iter().enumerate() {
+                    let mut us = [0.0; 2];
+                    let mut read = [0; 2];
+                    for (i, rounds) in [1, ROUNDS].into_iter().enumerate() {
+                        let pid = experts_of(units, rounds);
+                        let ids = s.upload_bits(&pid, pid.len(), 1, Elem::I32).unwrap();
+                        let (a, block, mode) = (&a[i], shape.block, shape.mode);
+                        read[i] = s
+                            .matmul_grouped_reading_bytes(
+                                a, &b, &ids, block, mode, f, None, &pid, *reads,
+                            )
+                            .unwrap()
+                            .iter()
+                            .map(|u| u.read)
+                            .sum();
+                        let before = s.pipelined_blocks();
+                        s.begin_trace().unwrap();
+                        let c = s
+                            .matmul_grouped_reading(
+                                a,
+                                &b,
+                                &ids,
+                                block,
+                                mode,
+                                f,
+                                Elem::F32,
+                                None,
+                                *reads,
+                            )
+                            .unwrap();
+                        let trace = s.end_trace().unwrap();
+                        assert_eq!(
+                            s.pipelined_blocks() > before,
+                            reads.overlapped,
+                            "{way}: the schedule it names"
+                        );
+                        us[i] = replay_us(s, trace, REPLAYS[0], REPLAYS[1]);
+                        s.release_trace(trace).unwrap();
+                        let got = s.download(&c).unwrap();
+                        let av = &av[..pid.len() * 32 * k];
+                        assert!(
+                            is_exactly_of(&got, shape, av, bv, &pid),
+                            "{mode:?}, {units} units, {way}: the exact product"
+                        );
+                        let moved: Vec<u32> =
+                            pid.iter().map(|e| (e + 1) % EXPERTS as u32).collect();
+                        assert!(
+                            !is_exactly_of(&got, shape, av, bv, &moved),
+                            "{mode:?}, {units} units, {way}: the ids choose the experts"
+                        );
+                        s.free(c).unwrap();
+                        s.free(ids).unwrap();
+                    }
+                    let more = (ROUNDS - 1) as f64;
+                    let ms = (us[1] - us[0]) / more / 1e3;
+                    let bytes = (read[1] - read[0]) as f64 / more / units as f64;
+                    println!(
+                        "MEASURE at once {:?}, {units} units, {way}: {ms:.3} ms a page, {:.2} GB/s \
+                         a unit",
+                        shape.mode,
+                        bytes / ms / 1e6,
+                    );
+                    pages[w][0] += times * ms;
+                    pages[w][1] += times * bytes;
+                }
+                for t in a.into_iter().chain([b]) {
+                    s.free(t).unwrap();
+                }
+            }
+            let today = pages[0][0];
+            for ((way, _, predicted), [ms, bytes]) in READS.iter().zip(&pages) {
+                let rate = bytes / ms / 1e6;
+                println!(
+                    "MEASURE at once, {units} units, {way}: gate + up + down {ms:.3} ms a page \
+                     (predicted {:.2}), {:.3} under today's, {rate:.2} GB/s a unit, {:.0} GB/s \
+                     the card",
+                    predicted[at],
+                    today - ms,
+                    rate * units as f64,
+                );
+                report(
+                    &format!("expert page {way}, {units} units"),
+                    "ms",
+                    "host",
+                    Stats::of([*ms]),
+                );
+            }
+            // Off the card the times mean nothing.
+            if cfg!(feature = "silicon") && units == 64 {
+                let (way, best) = READS
+                    .iter()
+                    .zip(&pages)
+                    .map(|(r, p)| (r.0, p[0]))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                println!(
+                    "MEASURE at once, the line: {way} saves {:.3} ms a page at 64 units against \
+                     {KILL_MS}: {}",
+                    today - best,
+                    if today - best < KILL_MS {
+                        "killed"
+                    } else {
+                        "kept"
+                    },
+                );
+            }
+        });
+    }
 }

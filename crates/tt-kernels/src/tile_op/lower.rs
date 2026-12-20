@@ -626,9 +626,10 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                 live,
                 half,
             };
-            // A chain's halves are the body's own buffers; only a pipelined run is staged in a
-            // half of the arena.
+            // A chain's halves are the body's own buffers, and so may a pipelined run's be; else
+            // it is staged in a half of the arena.
             let staged = match combine {
+                Combine::InDst if op.body.places_halves() => None,
                 Combine::InDst => half,
                 Combine::L1Halves { .. } | Combine::GddrPartials { .. } => None,
             };

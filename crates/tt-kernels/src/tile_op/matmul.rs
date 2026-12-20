@@ -44,7 +44,8 @@ pub enum Schedule {
     BlockStream { tiles: [usize; 3] },
     /// `K` whole in `Dst` ([`Combine::InDst`]): `[mc, nc]` blocks, or one tile row's columns in
     /// the runs `cols` deals (`tensor::thin_runs`), staged in alternating halves under
-    /// [`Staging::SlotsHalf`]; `A` held across a unit's blocks where `resident_a` (or packed).
+    /// [`Staging::SlotsHalf`], or in two sets of `B` and output slots beside one `A` under
+    /// [`Staging::SlotsBesideA`]; `A` held across a unit's blocks where `resident_a` (or packed).
     Blocks {
         block: [usize; 2],
         cols: Option<Vec<Range<usize>>>,
@@ -242,6 +243,7 @@ fn cols_of(cols: &Option<Vec<Range<usize>>>, every: usize) -> Cols<'_> {
 enum Shape {
     BlockStream([usize; 3], Slots),
     Slots([usize; 3], usize, bool, Slots),
+    BesideA([usize; 3], Slots),
     KBlock(usize, usize, Slots),
     Stream(usize, usize, u64),
 }
@@ -259,6 +261,18 @@ impl Mma {
             ),
             false => (mt * kt, self.route.slots(), false),
         }
+    }
+
+    /// A block of `tiles` as wide as the schedule's widest ([`matmul::beside_requirements`]).
+    fn widest(&self, [mt, kt, nt]: [usize; 3]) -> [usize; 3] {
+        let most = match &self.schedule {
+            Schedule::Blocks {
+                cols: Some(runs), ..
+            } => runs.iter().map(Range::len).max().unwrap_or(nt),
+            Schedule::Blocks { block, .. } => block[1],
+            _ => nt,
+        };
+        [mt, kt, most.max(nt)]
     }
 
     /// A K block's `A` slots: a packed `A`'s, or one a term.
@@ -283,6 +297,10 @@ impl Microkernel for Mma {
     fn lists(&self, _chunked: bool) -> [&'static str; 2] {
         match self.schedule {
             Schedule::BlockStream { .. } => ["blocked matmul gather", "blocked matmul scatter"],
+            Schedule::Blocks {
+                staging: Staging::SlotsBesideA,
+                ..
+            } => [tensor::BESIDE_A_GATHER, "matmul scatter"],
             Schedule::Blocks { .. } => ["matmul gather", "matmul scatter"],
             Schedule::KBlocks { .. } => ["K-block matmul gather", "K-block matmul scatter"],
             Schedule::Stream { .. } => ["streamed matmul gather", "streamed matmul scatter"],
@@ -300,6 +318,10 @@ impl Microkernel for Mma {
         };
         let shape = match &self.schedule {
             Schedule::BlockStream { tiles } => Shape::BlockStream(*tiles, self.route.slots()),
+            Schedule::Blocks {
+                staging: Staging::SlotsBesideA,
+                ..
+            } => Shape::BesideA(self.widest(chunk.tiles), self.route.slots()),
             Schedule::Blocks { staging, .. } => {
                 let (a_slots, slots, top_b) = self.slots(chunk.tiles, *staging);
                 Shape::Slots(chunk.tiles, a_slots, top_b, slots)
@@ -317,6 +339,7 @@ impl Microkernel for Mma {
             Shape::Slots(tiles, a_slots, top_b, slots) => {
                 matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
             }
+            Shape::BesideA(tiles, slots) => matmul::beside_requirements(tiles, slots),
             Shape::KBlock(count, a_slots, slots) => {
                 matmul::k_block_requirements(count, a_slots, slots)
             }
@@ -400,13 +423,17 @@ impl Microkernel for Mma {
                     "slot staging must fit the operand image"
                 );
                 let (_, slots, _) = self.slots(tiles, *staging);
+                let beside = *staging == Staging::SlotsBesideA;
                 let matmul::Layout {
                     a_at,
                     b_at,
                     mut outputs,
                     sems,
                     init,
-                } = matmul::slots_layout(tiles, slots, l1);
+                } = match beside {
+                    true => matmul::beside_layout(tiles, slots, half.unwrap_or(0), l1),
+                    false => matmul::slots_layout(tiles, slots, l1),
+                };
                 if self.b_by_column {
                     let [_, kt, nt] = tiles;
                     for (o, out) in outputs.iter_mut().enumerate() {
@@ -436,6 +463,12 @@ impl Microkernel for Mma {
                 let variant = half.map_or(0, |h| 1 + u32::from(h))
                     | if self.packed { 0x40 } else { 0 }
                     | if self.b_by_column { 0x100 } else { 0 }
+                    // Two sets beside one `A`, placed by the widest block.
+                    | if beside {
+                        1 << 31 | (self.widest(tiles)[2] as u32) << 20
+                    } else {
+                        0
+                    }
                     | runs.map_or(0, |n| 0x200 | (n as u32) << 12);
                 let (roles, mop) = matmul::kernel_programs(
                     tiles,
@@ -588,7 +621,7 @@ impl Microkernel for Mma {
             } => Blocks {
                 rows: block[0],
                 cols: cols_of(cols, block[1]),
-                pipelined: *staging == Staging::SlotsHalf,
+                pipelined: matches!(staging, Staging::SlotsHalf | Staging::SlotsBesideA),
             },
             Schedule::KBlocks { .. } => Blocks {
                 rows: 1,
@@ -605,6 +638,16 @@ impl Microkernel for Mma {
 
     fn transposes(&self, o: usize) -> bool {
         o == 1 && self.unpack_b
+    }
+
+    fn places_halves(&self) -> bool {
+        matches!(
+            self.schedule,
+            Schedule::Blocks {
+                staging: Staging::SlotsBesideA,
+                ..
+            }
+        )
     }
 
     fn by_column(&self, o: usize) -> bool {
@@ -643,8 +686,8 @@ pub(crate) struct Plan {
     /// [`thin_rows`] of `op(A)`, set on the gathers of its last tile row.
     pub(crate) thin: u32,
     /// Mark a block [`record::GATHER_A_RESIDENT`] when its unit's previous block of the same
-    /// `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`]:
-    /// [`Staging::SlotsHalf`] moves `A` between halves.
+    /// `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`] and
+    /// [`Staging::SlotsBesideA`]: [`Staging::SlotsHalf`] moves `A` between halves.
     pub(crate) resident_a: bool,
     /// The output's columns, one run a job in dealing order, when [`thin_runs`]
     /// deals them (instead of `block`'s width).

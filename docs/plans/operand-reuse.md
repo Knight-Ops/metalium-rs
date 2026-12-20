@@ -643,10 +643,10 @@ and two such halves (474 KB each) do not fit. Here both sets share the held `A`:
    1/256 more slots. Here that is four empty columns in 2,344: 332 KB a weight, 16 MB a card, 0.17%. One copy, and a
    relative bound, so it does not grow faster than the model. First list every stored weight the rule would move.
 5. **The order of a page's jobs.** Every unit runs its page's jobs in the same order, and job `j` reads the same two or
-   four channels on each. Started together, 65 units would share half the channels or fewer. So page `p` starts at job
-   `5p mod 18`. Each output tile is computed as before. `down` reads four channels a job in step today, so this may help
-   without the rest. To settle in the build: the page's first job reads `A` and the others hold it, so the blocks must be
-   reordered before they are lowered, not the finished jobs.
+   four channels on each. Started together, 65 units would share half the channels or fewer. So page `p` starts at its
+   job `p` (as built; `5p mod 18`, the first draft, spreads the channels no better). Each output tile is computed as
+   before. `down` reads four channels a job in step today, so this may help without the rest. The blocks are reordered
+   before they are lowered (`Plan::col_runs`), so the page's first job, whichever it is, is the one that reads `A`.
 6. **The ids read once a page, not once a job:** 0.137 ms a page becomes ~0.01. The slot is outside the arena, and a page
    stays on its unit.
 7. **Two sets of `B` and result slots beside one `A`,** so a job is read while the one before computes (above).
@@ -707,6 +707,40 @@ the card. Predicted ms a page (one unit: the measured page or the model; 64 and 
 - If rotation, or rotation and overlap, gives most of the best arm's gain, keep only that.
 - If 64 units by column without rotation are no slower than today, the units do not stay in step, and the bound is the
   better estimate.
+
+**Splitting pages over units: not built, no arm (2026-12-19, on paper).** Pages go to units in turn, so the busiest unit
+may hold one more than the mean. R1 already makes most of those extra pages unused ones. The Inkling session simulated
+the grouped products of an 8k prefill by page, with R1 and `step382`'s page times. Seconds, and the same as ms a visit
+beside this section's bound (nothing in step):
+
+| Rows | Its R1 | Split evenly | Two slot sets | Both | Its ms a visit: R1 / two sets / both | Here: today / rotated + overlap / all |
+|---|--:|--:|--:|--:|--:|--:|
+| 128 | 7.0 | 4.3 | 5.4 | 4.3 | 2.28 / 1.76 / 1.40 | 2.29 / 1.78 / 1.41 |
+| 256 | 4.6 | 2.4 | 2.9 | 2.1 | 2.99 / 1.89 / 1.37 | 2.97 / 2.33 / 1.41 |
+| 512 | 2.3 | 1.8 | 1.6 | 1.6 | 2.99 / 2.08 / 2.08 | 2.97 / 2.33 / 2.08 |
+| 1,024 | 2.0 | 1.5 | 1.4 | 1.3 | 5.2 / 3.6 / 3.4 | 5.27 / 4.11 / 3.50 |
+| 2,048 | 1.6 | 1.4 | 1.2 | 1.2 | 8.3 / 6.2 / 6.2 | 8.24 / 6.44 / 6.28 |
+
+- **The models agree** on today's visit at every size, on two slot sets at 128 and 2,048 rows, and on the floor: its
+  "both" and this section's "all" are the card's GDDR limit. They differ on two sets at 256-1,024 rows, where this one is
+  0.25-0.5 ms higher. There the busiest unit also holds an unused page, charged here as ~0.55 ms of compute after the
+  pages' drain.
+- **Two slot sets are the main fix.** After them an even split adds 1.1 s at 128 rows, 0.8 at 256, and nearly nothing
+  from 512 up.
+- **Its even split is the mean, which no fixed deal reaches with R1,** since which pages are used is known only at run
+  time. Each unit given a run of consecutive jobs leaves 2.05 ms at 128 rows and 2.66 at 256 without overlap, and with it
+  saves 0.12 and 0.22 ms a visit: 0.4 and 0.3 s of an 8k prefill, not 1.1 and 0.8.
+- **Retry if 128 or 256 rows stays the default.**
+
+**As built: rotation and overlap (2026-12-20), reached only from `step382` and `step383`** (`tensor::GroupedReads`,
+`Session::matmul_grouped_reading`; every model keeps today's reads):
+- **The waits.** `l1_footprint` now models where a `GATHER_INDEXED` lands, for these gathers alone, so a job waits for the
+  pack of the one before it and not for its writes. The host test `the_overlap_waits_for_every_slot_it_reuses` checks each
+  gather, expanded record by record, against every slot still in use, at Inkling's shapes. It catches a footprint that
+  misses a reused result slot, and a missing drain between pages.
+- **L1.** The builder plans and checks the two sets. Where they do not fit it keeps one and says so once on standard error
+  (an F32 `B` does not fit; BFP8 does).
+- **On ttsim** every way gives today's bits, fresh and replayed, with and without skipped pages.
 
 **Gates.** The grouped product over a by-column weight equals the interleaved one bit for bit, in both modes, each job
 order, with and without a skip; the host counts the same bytes in fewer requests. Negative controls: the ids moved by

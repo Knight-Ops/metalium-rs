@@ -625,6 +625,8 @@ pub const SMOKE: &[&str] = &[
     "step381_skipped_pages::",
     // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
     "step382_page_compute::",
+    // A grouped product's pages rotated, and read while they compute: today's bits (R1b).
+    "step383_grouped_reads::",
     "step384_grouped_experts_reuse::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
