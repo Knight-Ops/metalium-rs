@@ -479,6 +479,24 @@ pub mod mover {
     /// Events recorded so far. The host zeroes it to empty the ring; the
     /// mover stops recording when the ring is full rather than wrapping.
     pub const TRACE_COUNT: u64 = M + 0x20;
+    /// Where an anomaly ([`error::RECORD_SEQ`], [`error::ACK_SEQ`]) cancels its
+    /// card's waits: [`signal_word`] of a Tensix tile on this chip, whose
+    /// `dataflow::ABORT` word E1 writes [`ANOMALY_ABORT`] into, once, before it
+    /// stops; zero, none (the mailbox's state at start, so before the host
+    /// names one -- a mesh's bring-up proof -- an anomaly only stops E1, and
+    /// the proof names its code). Set by the host while E1 runs; read by E1
+    /// on the anomaly's path only.
+    pub const ABORT_TILE: u64 = M + 0x24;
+    /// Nonzero (a negative control's only): an anomaly is taken as the image
+    /// before the receiver's checks took it -- any whole record not the last
+    /// is forwarded, any acknowledgement not the last is copied -- and not
+    /// counted. Read on the anomaly's path only, so it costs a checked run
+    /// nothing.
+    #[doc(hidden)]
+    pub const PROBE_LEGACY_ACCEPT: u64 = M + 0x28;
+    /// The code E1 writes into [`ABORT_TILE`]'s `dataflow::ABORT` word: a
+    /// credit wait there fails with it as its error.
+    pub const ANOMALY_ABORT: u32 = 0x5E_E1_A0;
 
     /// Send descriptor. `SEND_SEQ` is written last and is nonzero.
     pub const SEND_SEQ: u64 = M + 0x40;
@@ -502,14 +520,62 @@ pub mod mover {
     /// Where the partner's record lands: eight words, `seq` in word 0 *and*
     /// word 7, so a record whose two 16-byte halves have not both arrived is
     /// not mistaken for a whole one.
+    ///
+    /// **Which records are taken** (queue mode and host-posted sends): only
+    /// once words 0 and 7 agree. Then `0` is empty, [`RECEIVED`] is idle (the
+    /// last one, seen again: ignored, not counted), and only
+    /// [`next_seq`]`(RECEIVED)` is forwarded. Anything else -- an earlier
+    /// session's record (every session starts at a random number,
+    /// `tt_kernels::link::Mover::start`), a duplicate of an older one, one
+    /// that skips ahead -- is an anomaly ([`error::RECORD_SEQ`]).
     pub const INBOX: u64 = M + 0x100;
-    /// Where the partner's acknowledgement lands: `seq` in word 0.
+    /// Where the partner's acknowledgement lands: `seq` in word 0. `0` is
+    /// empty, [`ACKED`] idle, and only [`SENT`] (the send outstanding) is
+    /// taken; anything else is an anomaly ([`error::ACK_SEQ`]).
     pub const ACK: u64 = M + 0x140;
     /// Local staging for the outgoing record and acknowledgement. The TX queue
     /// may re-read them for resends, so each is only rewritten after the next
     /// handshake has proved the last one arrived.
     pub const RECORD_STAGE: u64 = M + 0x180;
     pub const ACK_STAGE: u64 = M + 0x1C0;
+    /// The 16-byte unit [`ANOMALY_ABORT`] is written from, at the abort
+    /// word's offset in its unit (a NoC write's addresses are congruent mod
+    /// 16).
+    pub const ABORT_STAGE: u64 = M + 0x1D0;
+
+    /// The sequence number after `s`: one more, skipping 0 (0 is an empty
+    /// [`INBOX`] or [`ACK`]). Every send of a mover numbers on from the last
+    /// this way, host-posted and queued alike.
+    pub const fn next_seq(s: u32) -> u32 {
+        match s.wrapping_add(1) {
+            0 => 1,
+            n => n,
+        }
+    }
+
+    /// `s` advanced by `n` sends ([`next_seq`] `n` times). `s` is never 0
+    /// once a mover has started, but 0 advances as 1 would be reached from it.
+    pub const fn seq_advance(s: u32, n: u32) -> u32 {
+        let t = s.wrapping_add(n);
+        // Passing 0 (`t < s`, or landing on it) skips it.
+        if n != 0 && (t < s || t == 0) {
+            t.wrapping_add(1)
+        } else {
+            t
+        }
+    }
+
+    /// The sends from after `from` up to and including `to` ([`next_seq`]
+    /// steps): what `SENT` advanced by. Fewer than 2^32 - 1 of them.
+    pub const fn seq_count(from: u32, to: u32) -> u32 {
+        let d = to.wrapping_sub(from);
+        // A range that wrapped stepped over 0, which no send is numbered.
+        if to < from && from != 0 {
+            d - 1
+        } else {
+            d
+        }
+    }
 
     pub const RECORD_BYTES: usize = 32;
     /// Words of a record: seq, len, dst x, dst y, dst addr, signal (word 5,
@@ -600,6 +666,17 @@ pub mod mover {
         /// Ring mode: a configuration or descriptor out of range (depth,
         /// slot size, list length, a page or piece past its slot).
         pub const RING: u32 = 10;
+        /// A whole record ([`super::INBOX`]) neither empty, the last one
+        /// ([`super::RECEIVED`]), nor the next ([`super::next_seq`]): an
+        /// earlier session's, an older one's, or one ahead. Counted in
+        /// [`super::queue::ANOMALIES`] (its `[expected, got]` in
+        /// `ANOMALY_PREV` / `ANOMALY_OLD`), and [`super::ABORT_TILE`] aborted.
+        pub const RECORD_SEQ: u32 = 11;
+        /// An acknowledgement ([`super::ACK`]) neither empty, the last one
+        /// ([`super::ACKED`]), nor the send outstanding ([`super::SENT`]): a
+        /// stale one, one of no send, or one ahead. Counted and aborted as
+        /// [`RECORD_SEQ`].
+        pub const ACK_SEQ: u32 = 12;
 
         /// An `ERROR` code's name, for reports (`mover::event` codes share
         /// some numbers: this names `ERROR` words only).
@@ -616,6 +693,8 @@ pub mod mover {
                 NOC_INHERITED => "NOC_INHERITED",
                 RING_ORDER => "RING_ORDER",
                 RING => "RING",
+                RECORD_SEQ => "RECORD_SEQ",
+                ACK_SEQ => "ACK_SEQ",
                 _ => "unknown",
             }
         }
@@ -697,8 +776,16 @@ pub mod mover {
         /// Signals whose returned old value was not the previous one plus
         /// one: where this E1 is a word's only incrementer, an increment lost
         /// (the old value repeats) or a write over the word by someone else.
+        /// Also a record or acknowledgement out of sequence
+        /// ([`super::error::RECORD_SEQ`], [`super::error::ACK_SEQ`]), which
+        /// stops E1 as well (its `ERROR` says which). A mesh's exchange op
+        /// takes its arrivals back off the word it is signalled on, so there a
+        /// receiver's signal anomalies are routine: only `ERROR` tells a
+        /// sequence anomaly.
         pub const ANOMALIES: u64 = M + 0x25C;
-        /// The first anomaly: the previous old value and the one returned.
+        /// The first signal anomaly: the previous old value and the one
+        /// returned; once a sequence anomaly stopped E1 (`ERROR`), the number
+        /// it expected and the one that came, written over them.
         pub const ANOMALY_PREV: u64 = M + 0x260;
         pub const ANOMALY_OLD: u64 = M + 0x264;
         /// Which NoC E1 issues every request on, set by the host before E1
@@ -1003,8 +1090,34 @@ pub mod mover {
         assert!(TX_STAGE + MAX_LEN as u64 <= RX_LAND);
         assert!(RX_LAND + MAX_LEN as u64 <= TRACE_RING);
         assert!(TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES <= super::BUFFERS.end);
-        assert!(TRACE_COUNT + 4 <= SEND_SEQ);
+        assert!(TRACE_COUNT + 4 <= ABORT_TILE && PROBE_LEGACY_ACCEPT + 4 <= SEND_SEQ);
+        assert!(ABORT_STAGE % 16 == 0 && ABORT_STAGE >= ACK_STAGE + 16);
+        assert!(ABORT_STAGE + 16 <= queue::LEN);
         assert!(INBOX % 16 == 0 && ACK % 16 == 0 && RECORD_STAGE % 16 == 0);
         assert!(ACK_STAGE % 16 == 0 && TX_STAGE % 16 == 0 && RX_LAND % 16 == 0);
     };
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sequence_numbers_skip_zero_across_the_wrap() {
+            assert_eq!(next_seq(1), 2);
+            assert_eq!(next_seq(u32::MAX - 1), u32::MAX);
+            assert_eq!(next_seq(u32::MAX), 1);
+            assert_eq!(next_seq(0), 1);
+            for s in [1, 7, u32::MAX - 3, u32::MAX - 1, u32::MAX] {
+                let mut t = s;
+                for n in 0..6 {
+                    assert_eq!(seq_advance(s, n), t, "{s:#x} + {n}");
+                    assert_eq!(seq_count(s, t), n, "{s:#x}..={t:#x}");
+                    assert_ne!(t, 0);
+                    t = next_seq(t);
+                }
+            }
+            assert_eq!(seq_advance(0, 3), 3);
+            assert_eq!(seq_count(0, 3), 3);
+        }
+    }
 }
