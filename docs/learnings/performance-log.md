@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept](#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | ~90 ops with four sorts are one kernel: decode 10.76 -> 8.92 ms (-17.1%), 8k prefill 3,212 -> 3,078 ms (-4.2%); the mask fix under it, timed apart, prefill -6.2% |
 | [Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept](#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a page without picks names a block past the last and is skipped: 8k prefill 4,790 -> 4,638 ms (-3.2%), decode flat; one-card layers with no zero block only |
 | [Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept](#qwen4-35b-a3b-short-reductions-over-a-long-row-split-over-the-units-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a decode step's softmax over an 8,704 cache folded by many units, not one: decode 11.21 -> 10.76 ms (-4.05%), prefill +0.24% |
 | [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
@@ -580,6 +581,43 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept (2026-12-20, card 0)
+
+Past 2,051 positions each query of Qwen4's attention keeps its 512 best groups of 4 keys. That was about 90 ops: a tournament of
+sorts for the 512th largest score, then comparisons, a count and a running count for the ties. Now one kernel
+(`sfpu/choose.rs`, `burn_tt::leave_out`) bisects each row's scores for the 512th largest and cuts the ties by position, with no
+sort, one query row a job. The same flags, bit for bit.
+
+Four layers (one of them attention), card 0, performance contract, cache 8,704, 256-row chunks, Auto blocks, A B B A on a quiet
+host. Both arms are main `322e7b33` with the mask fix below.
+
+| | sort | one op | change |
+|---|---|---|---|
+| decode step, ms | 10.783, 10.737 | 8.889, 8.953 | **-17.1%** |
+| prefill of 8,192 tokens, ms | 3,221.0, 3,203.0 | 3,079.9, 3,075.3 | **-4.2%** |
+| ops in a decode step's capture | 753 | 633 | -120 |
+| ops in a chunk's capture | 1,607 | 1,486 | -121 |
+| program bytes on the fullest unit, a chunk | 243,484 | 242,792 | of 245,760 |
+| program bytes restored over two prefills, MB | 589.9 | 483.5 | -18% |
+
+Runs `1797797698`, `1797798101` (sort), `1797797845`, `1797798001` (one op). All four gave the same tokens. On the one-op arm the four
+layers agree with burn-flex while selecting, eagerly and traced (`step305_qwen4::past_the_dense_range`, two gates, `1797798193`).
+
+**Against the filing.** Prefill was filed at -4.3 ms a chunk (-3.3 to -4.6) and came in at about -4.2. Decode was filed at -2.15 ms a step
+(-1.9 to -2.3) and came in at -1.84, just short of the range. These runs time whole steps, not ops, so they do not show where the
+other 0.3 ms is. A profile of the new step would.
+
+The op alone, card 0, on 120 units (`step391_leave_out`, `1797794375`): 19.9 us for one query row over 2,176 scores, 34.1 us for 32 rows.
+
+**The mask fix** (`fb9ab6d9`, under both arms above) was timed on its own earlier, the same four layers and conditions, on main
+`5bade089`, A B B A. The flags are spread over each group's 4 keys by a row select, not by an expand that pads 4 columns to 32:
+8,192-token prefill 4,862.7, 4,850.1 -> 4,556.4, 4,554.0 ms (**-6.2%**), decode 11.156, 11.164 -> 11.125, 11.117 ms (-0.3%), the same
+tokens (`1797770714`, `1797771464` against `1797770966`, `1797771215`). Its agreement with burn-flex was checked together with the one
+op, in the run above.
+
+**Not run:** the whole model, and its agreement with transformers (`silicon_tp_qwen4`).
+
+Gates: `step391_leave_out`, `step359_qsa_mask_expand`, `step305_qwen4`.
 ## Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept (2026-12-20, card 0)
 
 A chunk's picks are laid in pages of one expert each, and most layouts leave pages without picks. Such a page skips its weights only

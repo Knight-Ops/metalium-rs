@@ -505,6 +505,7 @@ fn summary(plan: &Json, whole: &BTreeMap<String, Json>) -> String {
         s += &traffic(t);
         s += &layers(t);
         let whole = whole.get(t.get("trace").str()).unwrap_or(t);
+        s += &pairs(whole);
         s += &copies(whole);
         let mut by = std::collections::BTreeMap::<&str, usize>::new();
         for p in whole
@@ -591,6 +592,85 @@ fn layers(t: &Json) -> String {
         "| all | | | | {:.1} | {:.1} | {:.1} | {:.1} |\n",
         all[0], all[1], all[2], all[3]
     )
+}
+
+/// Which op reads back what which other wrote (`tt_kernels::profile_mode::pairs`), the largest
+/// over the whole model first.
+fn pairs(t: &Json) -> String {
+    let ops: BTreeMap<u64, &Json> = t
+        .get("op_rows")
+        .arr()
+        .iter()
+        .map(|o| (o.get("index").num() as u64, o))
+        .collect();
+    // As `tt_kernels::profile_mode::pairs::name`: without the layer, a long joined op cut short.
+    let name = |o: &Json| {
+        let (section, label) = (o.get("section").str(), o.get("label").str());
+        let part = match section.split_once("].") {
+            Some((layer, part)) if layer.contains('[') => part,
+            _ => section.split('[').next().unwrap_or(section),
+        };
+        let parts: Vec<&str> = label.split(" + ").collect();
+        let label = match parts[..] {
+            [first, _, _, .., last] => format!("{first} + ... + {last} ({} parts)", parts.len()),
+            _ => label.to_string(),
+        };
+        match part {
+            "" => label,
+            part => format!("{part}: {label}"),
+        }
+    };
+    // How many, bytes once, bytes again, bytes over the whole model's layers.
+    let mut by: BTreeMap<(String, String), [f64; 4]> = BTreeMap::new();
+    for reader in ops.values() {
+        let times = t
+            .get("layers")
+            .arr()
+            .iter()
+            .find(|l| {
+                let layer = format!("{}[", l.get("kind").str());
+                reader.get("section").str().starts_with(&layer)
+            })
+            .map_or(1.0, |l| l.get("of").num() / l.get("here").num());
+        for p in reader.get("made_by").arr() {
+            let [writer, once, again] = p.arr() else {
+                continue;
+            };
+            let Some(writer) = ops.get(&(writer.num() as u64)) else {
+                continue;
+            };
+            let s = by.entry((name(writer), name(reader))).or_default();
+            let bytes = once.num() + again.num();
+            // What exceeds all the writer wrote was read before, wherever an index points.
+            let most = match writer.get("gddr_write").num() {
+                wrote if wrote > 0.0 => once.num().min(wrote),
+                _ => once.num(),
+            };
+            for (s, x) in s.iter_mut().zip([1.0, most, bytes - most, bytes * times]) {
+                *s += x;
+            }
+        }
+    }
+    if by.is_empty() {
+        return String::new();
+    }
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1[3].total_cmp(&a.1[3]));
+    let mut s = format!(
+        "\n{}: who reads back what who wrote, the largest first. A value with several readers is in several \
+         rows. What an index on the card may skip is counted as read, so such a row is the most it can be.\n\n| written by | read by | pairs | MB read | of it again | whole model, MB |\n\
+         |---|---|--:|--:|--:|--:|\n",
+        t.get("trace").str()
+    );
+    for ((writer, reader), [n, once, again, model]) in rows.iter().take(20) {
+        s += &format!(
+            "| {writer} | {reader} | {n} | {:.1} | {:.1} | {:.1} |\n",
+            (once + again) / 1e6,
+            again / 1e6,
+            model / 1e6
+        );
+    }
+    s
 }
 
 /// The ops that only move data and read it more than four times over
@@ -1585,6 +1665,38 @@ mod tests {
 
     /// The budget file parses; a limit holds or names what is over; a missing metric fails; the
     /// notes that refuse a capture are counted; a growth rule compares two configurations.
+    /// A pair is named by its part of the layer, whatever the kind of layer, and scaled by the
+    /// reader's. **Control:** ops that read nobody's values give no table.
+    #[test]
+    fn pairs_are_summed_over_the_kinds_of_layer() {
+        let op = |index: u32, label: &str, section: &str, made_by: &str| {
+            format!(
+                r#"{{"index": {index}, "label": "{label}", "section": "{section}", "gddr_write": 800000,
+                    "made_by": [{made_by}]}}"#
+            )
+        };
+        let table = |first: &str, second: &str| {
+            let ops = [
+                op(0, "w + x + y + z", "a[1/10].in", ""),
+                op(1, "r", "a[1/10].in", first),
+                op(2, "w + x + y + z", "b[3/6].in", ""),
+                op(3, "r", "b[3/6].in", second),
+            ];
+            let t = format!(
+                r#"{{"trace": "T", "layers": [{{"kind": "a", "here": 1, "of": 10}},
+                    {{"kind": "b", "here": 3, "of": 6}}], "op_rows": [{}]}}"#,
+                ops.join(",")
+            );
+            pairs(&json::parse(&t).unwrap())
+        };
+        let s = table("[0, 1000000, 0]", "[2, 1000000, 500000]");
+        assert!(
+            s.contains("| in: w + ... + z (4 parts) | in: r | 2 | 2.5 | 0.9 | 13.0 |"),
+            "{s}"
+        );
+        assert_eq!(table("", ""), "");
+    }
+
     #[test]
     fn budgets_hold_or_name_what_is_over() {
         let text = "# a comment\n\

@@ -230,6 +230,22 @@ plan of the example, which comes to 39.8 ms because its trace is not quite the o
 
 A value written by one op and read by the next is the kind that joining two ops can save.
 
+**Which op reads back what which other wrote?** The table "who reads back what who wrote" names the pairs, the largest over the whole
+model first. Both the report and the plan have it. From the example, inside the experts:
+
+| written by | read by | MB a layer | what it shows |
+|---|---|--:|---|
+| the step before the experts | gathering each expert's rows | 83.9 | the value is only 2.1 MB: it is read 40 times over |
+| that gathering | the gate product | 83.9 | every page is read, those without a token too |
+| that gathering | the up product | 83.9 | the same rows, read a second time by another op |
+
+The first row says what to look at: the gathering fills 10,240 slots, and only 2,048 of them hold a token. The profile puts a time on it:
+2.0 ms in every layer, 7% of the chunk.
+
+Read such a table with two things in mind. The write is saved only if every op that reads the value stops reading it from memory, so look
+for its other rows. And some ops can skip what an index on the card marks as empty. Neither a plan nor a profile knows what was skipped, so their figures are
+the most it can be. (In this example nothing is skipped.)
+
 Two smaller tables say how much of this could go away at all:
 
 - **Read again.** Of the 4.94 GB of second reads, 2.56 GB are products whose rows several units need, so each has to get its copy.

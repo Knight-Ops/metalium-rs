@@ -27,6 +27,11 @@ name = "ttinsn_t1"
 path = "src/bin/ttinsn_t1.rs"
 required-features = ["ttinsn-experiment"]
 
+[[bin]]
+name = "counter_probe_b"
+path = "src/bin/counter_probe_b.rs"
+required-features = ["profile"]
+
 [dependencies]
 tt-isa = { path = "../tt-isa" }
 
