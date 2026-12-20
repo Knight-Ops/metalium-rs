@@ -1,7 +1,7 @@
 # What one read costs the mover
 
-Status: **spec, 2026-12-19. No mover change is built.** Phase 0 (a card-0 microbenchmark) compiles, and its image passes `step386` on ttsim; its card run needs the owner's
-approval to run. It decides whether the rest goes ahead.
+Status: **spec, 2026-12-19. No mover change is built.** Phase 0 ran in part on 2026-12-20 and has not decided: its all-unit bound was
+wrong and is to be run again ([what was measured](#phase-0-so-far)).
 
 Scope: RISCV B's read records for every model (`tt-isa`, `tt-firmware`). The question: a read costs B ~250 cycles of software. Can a
 record be checked once and its reads then issued at 100 cycles or less, without the card ever trusting an unchecked read?
@@ -35,7 +35,11 @@ The grouped rows are counted by whole pages, from `step382`'s page times; the ot
 - **Decode** is not priced here. It shares the code, so it is a regression check (section 5).
 
 **All of it assumes the card's GDDR can serve 120 units at that rate, which is not known.** 100 cycles a face row on 120 units is ~104 GB/s of
-64-byte reads. The most measured is 35 (`step357`).
+64-byte reads. The most measured is 46 (`SELECT_ROWS`, `1797726158`).
+
+**Measured since, and lower:** a model's selects cost ~210 cycles a read, not 256, so a fall to 100 saves at most ~70% of the table: ~3.3-4.6 s
+of selects and gathers, not 4.7-6.5 ([why](#phase-0-so-far)). That is an upper bound: it needs the card's GDDR to serve ~100 cycles on every
+unit, and a layer pipeline, R5 and row layout would each remove some of the same reads.
 
 ## 2. Where the cycles go
 
@@ -45,7 +49,7 @@ The grouped rows are counted by whole pages, from `step382`'s page times; the ot
 | The same, address stepped in registers | 90 / 95 | the issue alone |
 | The same, only changed registers written (X6) | 69 / 89 | |
 | `GATHER`, and `GATHER_INDEXED` once its index is read: a gathered tile | 215 (`1795725757`, 2,112 B, one unit); ~253 in a grouped product (`step382`) | before the one-loop change: issue ~95, checks ~4-20, expansion ~149 |
-| `SELECT_ROWS`: a face row | 239-422 on 96-120 units (`step357`); ~245 implied by the profile | never taken apart |
+| `SELECT_ROWS`: a face row | 217 on one unit, 224 on 120 (`1797726158`); 209-213 in Inkling's large selects | never taken apart |
 | Row gather: one `READ` entry a face row | 359 on one unit; 401-413 on 120; 760 at 524k face rows | `exec` ~312, of it decode and checks ~95; list loop ~59 |
 
 What the code says about the two unsplit paths (read, not timed):
@@ -131,6 +135,29 @@ first. Every landed byte is compared, and a changed index or request must be cau
 | Bare loop at 150 cycles or less | build phase 1 |
 | Between 150 and 80% of `SELECT_ROWS`' figure | re-price section 1 at the measured rate; build only if it still saves 1 s at 2,048 rows |
 | Above 80% of it | **killed for face rows:** the card's GDDR binds, not B |
+
+#### Phase 0 so far
+
+Card 0, release, 2026-12-20, cycles a 64-byte read a unit:
+
+| Units | `SELECT_ROWS`, cap 8 | Cap 32 | Bare loop, a select's reads, cap 8 | Cap 32 |
+|--:|--:|--:|--:|--:|
+| 1 | 217 | 209 | 99.6 | 88.8 |
+| 8 | 217 | 209 | 99.6 | 88.8 |
+| 32 | 218 | 210 | 99.6 | 88.9 |
+| 120 | 224 | 375 | **void** | **void** |
+
+- **`SELECT_ROWS` (`1797726158`)** is timed by the host over units that start at one barrier. At cap 8 all units cost 3% more than one: the mover's
+  software binds. At cap 32 all units are 67% slower than at cap 8.
+- **The bare loop on 120 units (`1797726411`) is void.** It printed 113 cycles, which would have meant "build". The same run put 1,152-byte reads at
+  1,283 and 2,048 GB/s, over the card's 512, so the units did not all read at once. Each was timed by its own clock. It is now timed
+  by the host from the first start to the last end, a rate above the card's peak fails the run, and the 1,152-byte reads must reach 400 GB/s.
+- **`GATHER_INDEXED` did not run:** the host refused its list, which named a BFP8 slot in the tensor reference (only the gather's flags can).
+  `step386` now runs both lists on ttsim and checks every unit's.
+- **`step357`'s 325-422 on 120 units is its own work's shape.** It divides by the average unit; on the busiest unit the figures are 297-338. With one
+  record a unit it is 239. The rest appears when a unit has two or more records, so reads overlap writes; that this is
+  the cause is not shown. Inkling's 107 MB selects take 209-213 cycles a read in the data phase on 120 units (profile `1797668322`, 128-row
+  chunks), ~240 with the wait for the slowest unit.
 
 **Phase 1: `SELECT_ROWS`** with the endpoint table and its own loop, checks kept. **Size first:** `cargo xtask fw-size` with the `profile` feature, on the
 tree with every other pending change to B merged, before anything else is built or measured. If it does not fit, stop and make room. Kill if a face row is not at least 20% cheaper on all units.
