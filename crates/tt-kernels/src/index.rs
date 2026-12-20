@@ -404,10 +404,10 @@ pub(crate) fn select_dense_jobs(
                 idx as u32,
                 count,
                 rows as u32,
-                j0 as u32,
+                (j0 / 32) as u32,
                 cols as u32,
                 rows_at as u32,
-                record::SELECT_ROWS_DENSE,
+                record::SELECT_ROWS_DENSE | ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT,
             ],
         ];
         read.extend(dense_ref);
