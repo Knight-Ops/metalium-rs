@@ -449,6 +449,8 @@ pub const SMOKE: &[&str] = &[
     // fixed cache's write of one row a head, not the whole cache (roadmap Track 2 item 6, step 6).
     "step189_scatter_rows::",
     "step387_unordered_row_scatter::",
+    // A row's k best without a sort, as Qwen4's QSA indexer chooses key groups.
+    "step391_leave_out::each_row",
     // A matmul reads only the rows of `A`'s last tile row it uses (decode-matmul-bandwidth P1).
     "step190_thin_matmul::",
     // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model (P3).

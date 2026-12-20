@@ -10013,6 +10013,95 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
     }
 }
 
+/// The columns each row leaves out when it keeps its `k` best ([`crate::sfpu::choose`]): `dense` is
+/// [`pack_rows`]' result for rows of `cols` whole-tile F32 scores, `limits` an I32 `[rows, 1]`, row
+/// `r`'s complete columns its first `limits[r]`. The result is a Bool in `dense`'s form, 1 where a
+/// complete column is left out, its padding undefined. One job a row.
+pub fn leave_out_rows(
+    alloc: &mut DramAlloc,
+    dense: &DramTensor,
+    cols: usize,
+    limits: &DramTensor,
+    k: usize,
+) -> Result<Work> {
+    use crate::sfpu::choose;
+    use tt_isa::dm::{op, TILE_DATA};
+    dense.expect("a choice's scores", Elem::F32)?;
+    limits.expect("a choice's limits", Elem::I32)?;
+    let (rows, n) = (limits.rows, choose::tiles(cols));
+    if cols == 0
+        || n > choose::MAX_TILES
+        || !(1..2048).contains(&k)
+        || !(1..=32).contains(&rows)
+        || limits.cols != 1
+        || dense.grid() != [rows * n, 1]
+    {
+        return Err(TensorError::Shape(format!(
+            "the {k} best of {cols} columns a row: dense scores [{}, {}] and limits [{}, {}]; 1 to \
+             2,047 of at most {} columns, 1 to 32 rows",
+            dense.rows,
+            dense.cols,
+            limits.rows,
+            limits.cols,
+            1024 * choose::MAX_TILES
+        )));
+    }
+    let layout = choose::plan_layout_in(n, crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (roles, loops) = choose::roles(&layout, cols, k);
+    let (roles, loops) = (Arc::new(roles), Arc::new(loops));
+    let out = DramTensor {
+        elem: Elem::Bool,
+        placement: alloc.alloc_slots(rows * n, TILE_SLOT)?,
+        pad: std::cell::Cell::new(Pad::Undefined),
+        ..*dense
+    };
+    let run = |what: u32, t: &DramTensor, r: usize, at: u64| {
+        let t = t.tensor_ref().encode();
+        [
+            [what, (r * n) as u32, n as u32, at as u32, 0, 1, 0, 0],
+            t[0],
+            t[1],
+        ]
+    };
+    let jobs = (0..rows)
+        .map(|r| {
+            let mut gather = run(record::READ_RUN, dense, r, layout.in_at).to_vec();
+            // The face row that holds row `r`'s limit, to the slot's first.
+            let from = limits.tile(0, 0);
+            gather.push([
+                op::READ,
+                from.channel().index() as u32,
+                (r % tt_isa::dram::PORTS as usize) as u32,
+                (from.offset() + TILE_DATA) as u32 + (r / 16 * 2048 + r % 16 * 64) as u32,
+                (layout.limit_at + TILE_DATA) as u32,
+                64,
+                0,
+                0,
+            ]);
+            vec![
+                Step::List {
+                    what: "choice gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: roles.clone(),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: loops.clone(),
+                    half: None,
+                },
+                Step::List {
+                    what: "choice write",
+                    entries: run(record::WRITE_RUN, &out, r, layout.out_at).to_vec(),
+                },
+            ]
+        })
+        .collect();
+    let desc = crate::graph::OpDesc::new("leave out", [dense, limits], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
 /// Whether [`top_k_pick_normalize`] takes a router's `[rows, cols]` scores and `k`: one top-k job
 /// (at most four rows) over a row [`top_k_ids`] takes in one op, and a pick
 /// [`pick_normalize_fits`] takes.
