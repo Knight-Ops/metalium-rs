@@ -138,6 +138,13 @@ library takes internally.
 - **The gate.** `fork::tests::a_thread_start_lock_held_at_the_fork_is_not_inherited` makes
   2,000 forks while three threads a core start and end threads. With the probe disabled, it
   fails in two of three runs, with children killed by its alarm at forks 564 and 757.
+- **Stdout's and stderr's locks (2026-12-20).** The test harness holds `io::stdout`'s lock while it
+  prints a test's result. A child forked at that moment ran its closure and then waited forever in
+  its last `io::stdout().flush()`. Any `fork_scope` gate could stall this way. Reproduced with a
+  parent thread printing without pause: 5 of 40 children hung, all five with that stack. It is the
+  likely cause of a CI failure of the gate above ("fork 1 ... killed by signal 14"), where the fork
+  came as five other tests ended. `fork_once` now holds both locks across the fork; the gate is
+  `an_output_lock_held_at_the_fork_is_not_inherited`.
 - **Finding the next one.** `ptrace_scope` is 1 here, so gdb cannot attach to a hung test.
   Run with `ulimit -c unlimited`, send the stalled child `SIGABRT`, then open the core from
   `/var/lib/apport/coredump/` with `gdb -batch -ex "thread apply all bt" <binary> <core>`.

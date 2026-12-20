@@ -517,6 +517,14 @@ pub struct TracePlan {
     pub footprint: Vec<Option<tt_kernels::trace::UnitFootprint>>,
 }
 
+impl TracePlan {
+    /// `cost`'s estimate of one replay, barriers included (a plan's `est_us`).
+    pub fn est_us(&self, cost: &CostModel) -> f64 {
+        let ops = self.ops.iter().enumerate();
+        ops.map(|(i, op)| OpRow::of(i, op, cost).est_us).sum()
+    }
+}
+
 /// The capture notes of a build (`startup::Note`s whose label begins `capture refused` or is
 /// `capture spread`), each with the trace whose capture met it: the next `capture <name>` note
 /// after it (a generator notes a capture once it is done).
@@ -634,6 +642,8 @@ pub fn write_plan(
                     "cache_bytes": f.cache_bytes,
                     "stream_restores": f.stream_restores,
                     "stream_restore_bytes": f.stream_restore_bytes,
+                    "store_by_residue_bytes": f.store_by_residue_bytes,
+                    "store_by_hash_bytes": f.store_by_hash_bytes,
                 })
             })
             .collect();
@@ -651,6 +661,17 @@ pub fn write_plan(
             .filter(|(n, _, _)| n.as_deref() == Some(t.name.as_str()))
             .map(|(_, l, d)| json!({ "kind": l, "detail": d }))
             .collect();
+        // What the program stores would hold keyed by hash once across the card's units.
+        let store_by_hash_card: u64 = {
+            let mut seen = std::collections::HashSet::new();
+            t.footprint
+                .iter()
+                .flatten()
+                .flat_map(|f| &f.store_hashes)
+                .filter(|(h, _)| seen.insert(*h))
+                .map(|&(_, b)| u64::from(b))
+                .sum()
+        };
         let summary = json!({
             "trace": t.name,
             "id": t.id,
@@ -671,6 +692,11 @@ pub fn write_plan(
             // (`Session::set_program_segments`): summed over units.
             "stream_restores": t.footprint.iter().flatten().map(|f| u64::from(f.stream_restores)).sum::<u64>(),
             "stream_restore_bytes": t.footprint.iter().flatten().map(|f| f.stream_restore_bytes).sum::<u64>(),
+            // What the program stores would hold keyed by `(hash, address % 64)` a unit, and by hash a
+            // unit.
+            "store_by_residue_bytes": t.footprint.iter().flatten().map(|f| f.store_by_residue_bytes).sum::<u64>(),
+            "store_by_hash_bytes": t.footprint.iter().flatten().map(|f| f.store_by_hash_bytes).sum::<u64>(),
+            "store_by_hash_card_bytes": store_by_hash_card,
             "gddr_read": sum(|r| r.gddr_read),
             "gddr_write": sum(|r| r.gddr_write),
             "l1_bytes": sum(|r| r.l1_bytes),

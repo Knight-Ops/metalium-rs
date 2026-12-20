@@ -117,6 +117,11 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
   a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
+- [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
+  - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
+  - [ ] Inkling's six-layer chunk at 512 rows timed with it (Inkling's card work is on hold).
+  - [ ] A limit an op instead of one for the trace, for tensors written and read on the same unit only. Estimated 7.8 GB of
+    29.6 kept on that chunk, against 5.7. Needs a gate that a peer's write after a pruned barrier cannot land on one.
 - [ ] **A probe.** `[2048,2048]@[2048,16384]` and `[2048,8192]@[8192,2048]` on a grid rectangle (8x8, 8x12, 10x12), BF16-HiFi2 and BF16 x BFP8 LoFi:
   - `A` multicast along rows and `B` down columns from one sender per strip (`WRITE_L1_MCAST`, credit-gated);
   - uniform blocks, a unit running one job fewer where they do not divide the grid;
@@ -719,6 +724,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     ([inkling-codesign-loop.md](inkling-codesign-loop.md)).
   - [ ] **Grouped experts' unused pages skipped: the prefill gain** ([operand-reuse.md](operand-reuse.md) R1; built, its
     gates passed on card 0, `1797717840`): time both models' prefill before and after.
+  - [x] **Grouped products read a by-column weight by column** ([operand-reuse.md](operand-reuse.md) §4.3, `step383`): kept
+    2026-12-20. Qwen4's first four layers on card 0: prefill -3.9% (the size uncertain), decode +0.33%. The whole model is not timed.
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
   - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,
@@ -744,6 +751,13 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     once its whole list is written, the host polling both senders meanwhile instead of overlapping other work, and
     each sender's refills cost ~1 ms of host writes a replay (estimate, ttsim). Prefill chunks replay often, so the
     first silicon run measures both against the replay's time.
+  - [ ] **The first mesh exchange hung after a card-by-card reset** (2026-12-20, run `1797738405`): one card reset
+    apart from the other leaves a link's TT-link sequence numbers out of step, and the receiver drops what the other
+    sends as duplicates ([silicon-operating-notes.md](../learnings/silicon-operating-notes.md), "Reset both cards in
+    one call"). Built (branch `fix/link-bringup`): `cargo xtask card-reset` resets both cards in one call (a retry: card 0, then card 1) and checks
+    the four ends' sequence numbers; `Mesh::new` proves both directions of both links before the first exchange and
+    refuses by name (`MeshError::LinkProof`); ttsim gate `step396_link_bringup` passes. Still to run:
+    `silicon_link_bringup` in its three modes (`fresh`, `stale`, `single`) on cards 0 and 1.
 
 ## Parked or decided against
 

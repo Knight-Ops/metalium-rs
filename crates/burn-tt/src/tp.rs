@@ -3452,6 +3452,11 @@ impl<T: Transport> Engine for TpEngine<T>
 where
     Session<T>: Send,
 {
+    /// Both cards' exchange state when an op first fails ([`Mesh::diagnose`]).
+    fn failure_context(&mut self) -> Option<String> {
+        Some(self.mesh.diagnose())
+    }
+
     fn matmul_mode(&self) -> MatmulMode {
         MatmulMode::Fast
     }
