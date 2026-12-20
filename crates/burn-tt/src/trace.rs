@@ -821,6 +821,44 @@ impl TracedInference {
         server::run_generic_trace(self.device, self.id, in_pairs, out_pairs)
     }
 
+    /// What a replay on `device` is asked for (`crate::mesh_pair::run_slot`): the trace's number, the
+    /// inputs given, by buffer, and the outputs `which` names.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn on(
+        &self,
+        device: TtDevice,
+        inputs: Vec<Option<server::InputPayload>>,
+        which: &[usize],
+    ) -> Result<
+        (
+            u64,
+            Vec<(BufferId, server::InputPayload)>,
+            Vec<(BufferId, server::OutputKind)>,
+        ),
+        TtError,
+    > {
+        if self.device != device || inputs.len() != self.inputs.len() {
+            return Err(TtError::Device(format!(
+                "{} inputs on {device} for a trace of {} on {}",
+                inputs.len(),
+                self.inputs.len(),
+                self.device
+            )));
+        }
+        let inputs = self.inputs.iter().zip(inputs);
+        let inputs = inputs.filter_map(|(&b, p)| p.map(|p| (b, p))).collect();
+        let outputs = which
+            .iter()
+            .map(|&i| {
+                self.outputs
+                    .get(i)
+                    .map(|&(id, kind, _)| (id, kind))
+                    .ok_or_else(|| TtError::Device(format!("output {i} of {}", self.outputs.len())))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((self.id, inputs, outputs))
+    }
+
     /// [`TracedInference::run_timed`] with every unit's data mover stamping the replay's
     /// entries (`tt_kernels::profile`): where a replay's device time goes, op by op when
     /// read beside [`TracedInference::ops`]. Each unit's buffer holds 1,024 events, so

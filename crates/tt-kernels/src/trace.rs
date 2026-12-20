@@ -673,6 +673,12 @@ pub(crate) struct UnitTrace {
     pub(crate) stream_copies: Vec<u32>,
     /// The program segments its capture began ([`UnitCapture::program_segments`]).
     pub(crate) program_segments: u32,
+    /// The program cache's edit count ([`crate::program_cache::ProgramCache::edits`]) after a
+    /// segmented trace's last replay: a replay that still finds it begins where that one ended.
+    pub(crate) walked: Option<u64>,
+    /// What such a replay does, kept from the first that did: it need not be walked again
+    /// (`Session::replay`). Released with the trace.
+    pub(crate) settled: Option<SettledReplay>,
     /// As [`UnitCapture::sections`].
     pub(crate) sections: Vec<u32>,
     /// What the unit's stream and its sections are made of, and their GDDR bytes.
@@ -681,6 +687,13 @@ pub(crate) struct UnitTrace {
     pub(crate) gddr_bytes: u64,
     /// Its stream's `BARRIER` entries: `[arrivals, wait-only, the barriers both stand for]`.
     pub(crate) barriers: [u32; 3],
+}
+
+/// A segmented trace's replay on one unit, straight after its last one: the first segment's
+/// programs its B mover copies back, and what the host records of the whole replay.
+pub(crate) struct SettledReplay {
+    pub(crate) reads: Vec<[u32; 8]>,
+    pub(crate) records: crate::program_cache::Settled,
 }
 
 /// A finished trace: see the module documentation.

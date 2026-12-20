@@ -1,155 +1,126 @@
-# A layer pipeline over the two cards (prefill)
+# A layer pipeline over the two cards
 
-Status: **spec, 2026-12-20. Nothing is built, and nothing here was measured as a pipeline.** The owner decides before anything is. Sources: this
-session's Inkling study and the Qwen4 session's, both on paper; measured inputs carry a run ID.
+Status: **built for Qwen4, off by default; the whole model's 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%** (2026-12-20). Today's path, every layer on both cards with the routed experts dealt
+by id (`Topology::TensorParallel`), stays the default and is unchanged.
 
-Today both cards run every layer together. Only the routed experts are split between them; attention, the router, the norms and the rest run
-twice, on the same bits. This spec gives each card half the layers instead, and passes chunks of the prompt from one to the other.
+Each card holds half the layers, whole. A prompt's chunks overlap: while card 1 runs a chunk's later layers, card 0 runs the next chunk's earlier ones. A decode
+step is the two stages in turn.
 
-## 1. What it is worth
+## The design
 
-| 8k prefill, 512-row chunks | Today's design | Pipeline | |
+- **Stages** (`tt_models::pipeline::StagedDecoder`). A stage is a run of layers with the cache of those layers alone. Qwen4: layers 0-19 with the embedding and the
+  n-gram rows on card 0, 20-39 with the last read and the head on card 1 (`Qwen4::stage_for_inference`). No weight is held twice.
+- **Choosing it.** At load: a model loaded as stages runs in a `TracedPipeline`, a model loaded whole in a `TracedGenerator`. Nothing selects it by default.
+- **The schedule** (`Schedule`) knows nothing of the model: a list of stages and their cards gives time slots, one stage a card a slot. 16 chunks take Qwen4 17 slots. It allows
+  looped models; Inkling's eight stages take 69 slots for 16 chunks. `Schedule::check` refuses a visit before its input or before the previous chunk's visit of
+  the same stage, and one whose input was overwritten.
+- **A slot** (`burn_tt::mesh_pair::run_slot`) is one job on the pair's serving thread; each card writes its inputs, replays its own trace and waits on its own host
+  thread (`Mesh::each_card`). It ends when both cards have finished.
+- **The hop** (`mesh_pair::send_into`) is an eager one-way exchange between slots, both cards idle, into the next stage's captured input buffer: four streams of 2,048 in
+  F32, 8 MiB for 256 rows. It is in no trace.
+- **The host's rows of a chunk** (Qwen4's n-gram rows, 7.5 ms a 256-row chunk) are made on a second thread while the slot before it runs; made between slots, both cards waited for them.
+- **What a slot loses** is the stages' difference plus the hop. `TracedPipeline::slot_times` gives both, and the replays' overlap.
+- **Experts** are whole on their layer's card with one zero block past the last (`Zeros::Last`), which the route table's unused pages name, so that a grouped product skips them
+  (`operand-reuse.md` R1).
+
+## Evidence
+
+| Claim | Gate |
+|---|---|
+| The hop is a copy, either way; swapped buffers are caught | `step388` (ttsim) |
+| Overlapped stages are the stages in turn bit for bit; a hop left out or two chunks' slots exchanged are caught | `step388` (ttsim) |
+| Every one-slot move of Qwen4's schedule is refused | `tt_models::pipeline` |
+| Two stages cut at any layer compute the whole toy model bit for bit; stale streams are caught | `qwen4::model` (burn-flex) |
+| One zero block past the experts changes no bit; a skipped expert is caught | `step352` (ttsim) |
+| The real first four layers build as two stages within the program cache and go through the schedule's slots | `step388`, ignored (dummy cards) |
+| The four layers' logits are one card's bit for bit | `silicon_pipeline_qwen4` (cards, `1797748403`) |
+| The whole model is within the tensor-parallel gate's floors | `silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers` (cards, `1797763148`) |
+
+## Measured: the whole model
+
+8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, one lock, one build (`bdb269d8`: main `5bade089` with this branch, #116, #134 and #136), two prefills and 93
+decode steps an arm. Two pairs, the second in the other order: today `1797754379`, `1797764599`; pipeline `1797755719`, `1797763694`.
+
+| | Today, two cards | Pipeline | |
 |---|--:|--:|--:|
-| Inkling, as main is now | 26.6 s | 15.1-17.3 s | -35 to -43% |
-| Inkling, with #113 (operand reuse) and the split scatter too | 23.6 s | ~13.8 s | -42% |
-| Qwen4, with its ranked fixes | 25.5 s | ~16.5 s | -35% |
+| 8k prefill | 27.56, 27.69 s | **16.21, 16.25 s** | -41.2%, -41.3% |
+| Decode step | 84.13, 84.16 ms | 84.31, 84.35 ms | +0.22%, +0.22% |
+| Load, build (first pair) | 114 s, 1,094 s | 111 s, 626 s | |
 
-- **All are modelled.** Inkling's base is six layers timed on the cards and projected to the model (the chunk ladder, 2026-12-19); Qwen4's comes from
-  a model calibrated at 128 rows.
-- **It does not reach M2 (3 s) alone.** Inkling's traffic floor, with every planned byte cut, is ~3.9 s for its 40 sliding visits today and ~2.9 s
-  with the pipeline; the 8 full layers and all other time come on top.
-- **Why it wins.** In an Inkling sliding layer at 512 rows, 16.3 of 23.3 modelled ms run on both cards. In Qwen4, 66% of a DeltaNet layer and 87% of a
-  full one do. A pipeline also halves the fixed cost of ops, which no split inside a layer can: ~4.3 ms of those 23.3 for Inkling, 5.7 of 20.1 for a
-  Qwen4 DeltaNet layer at 256 rows.
-- **The alternative,** splitting attention, the DeltaNet and the dense products inside each layer, is worth ~7.8 s for Qwen4 against ~11.7 for the pipeline
-  (256 rows), with ~8 more exchanges a layer. For Inkling, attention by head saves ~3.3 ms of a 29.3 ms layer.
+The first pair ran under one lock. The second's two arms ran under two, about 10 minutes apart, both cards reset before each: a fault in the card script stopped it between them.
 
-## 2. Decision needed: where the experts live
+- **The two cards are even:** a full slot is card 0's 484 ms beside card 1's 473. Over the prefill the stages' difference costs 0.34 s, the hops 43 ms, the host between slots 12 ms.
+- **Room:** 1.37 and 1.41 GB of GDDR free on the fullest channels, chunk traces of 1.60 and 1.55 GB, 63,837 and 58,788 program restores a chunk, one capture refused and repeated a card.
+- **Four layers times ten is not forty.** 33 of the 125 ms four layers take a chunk come once (the n-gram rows, masks, embedding, head, and a replay's start): a layer is 23.1 ms. Scaling all of it
+  predicted 20.8 s.
+- The greedy tokens are today's up to the 25th and then differ: the two sum the experts' halves in another order.
+- **Hidden behind the card today, not at 3 s:** after a replay's `CALL` the host still records every program the stream copies back, ~165 ms a chunk a card (an estimate from four layers' 27.8 ms,
+  `1797753313`). The card runs meanwhile, so it costs nothing at 484 ms a slot; it would at M2's.
 
-Nothing may be held twice, so prefill and decode must agree on which card holds which expert.
+**512-row chunks, measured once, not a default** (cache 8,704, the shortest they can have for this prompt; `1797766069`): 8k prefill 14.09 s, -13% against 256 rows; a full slot is 818 ms beside
+795; decode 84.54 ms; the same 32 tokens as at 256 rows. 0.98 and 1.05 GB of GDDR stay free on the fullest channels, the chunk traces take 3.34 and 3.24 GB, with 156,299 and 150,858 program restores a chunk.
 
-| | **By layer** | **By id** (today's) |
-|---|---|---|
-| A card holds | every expert of its own layers | half the experts of every layer |
-| Dense weights and caches | its own layers' only; frees ~2.1 GB a card for Qwen4 | both cards, as today |
-| Prefill | cards independent, one hop between stages | each card also runs its expert half for the other's layer, two exchanges a layer pair, in lockstep |
-| Inkling 8k, pipeline alone | 15.1 s | 17.3 s |
-| Decode | one card at a time for each token | untouched; caches copied across once after the prefill |
-| Batched decode | two half-batches, one on each card: nothing lost | untouched |
+Part of that comes back off through the cache's length. On four layers, 256-row chunks over 8,704 positions instead of 8,448 take 2,778 ms against 2,499 (+11%): card 1, which has the attention layer,
+goes from 74 to 82 ms a chunk and from 5,806 to 10,627 program restores, card 0 stays at 50. 512 rows over 8,704 take 2,336 ms (`1797767377`, `1797767522`, `1797767667`, one run each). The cause is open.
 
-**What "by layer" costs a single request's decode.** One card sits idle at any moment, so the best possible step is longer. Floors at 487 GB/s, with each
-card reading only the experts it needs:
+**Agreement** (`1797763148`; 128 teacher-forced positions, 32-row chunks, cache 64, against HuggingFace's tokens and burn-flex's emulated model):
 
-| ms a step | By id | By id, if the dense weights were split as well | By layer | Measured today |
-|---|--:|--:|--:|--:|
-| Qwen4 | 6.5 | 3.8 | 7.6 | 62.7 short context, 85.5 at 8k |
-| Inkling (1k context) | 8.7 | 6.0 | 12.0 | 55.7 |
-
-**By layer caps a single request at one card's bandwidth.** The owner's target is decode at 90-95% of GDDR bandwidth at batch 1. By layer, each card can meet that only
-while the other waits, so the pair never passes half of its combined bandwidth, however good the kernels become. At 95% the best steps are 8.0 ms for Qwen4 and 12.7 for
-Inkling, against 6.9 and 9.2 by id.
-
-Both models are 6 to 10 times over any of these floors, so "by layer" is expected to be neutral **today**: 40-48 exchanges fewer a step, against routed ops
-that do all the picks. The cost appears only as decode nears its target of 90-95% of bandwidth.
-
-**Recommendation**
-- **Qwen4: by layer.** It is simpler, faster and frees memory; its floor rises 17%. Kill it if decode gets slower on the card.
-- **Inkling: by id,** unless the owner accepts a floor 38% higher (8.7 -> 12.0 ms). It costs ~2 s of the 8k gain, and is harder to build (section 4).
-
-## 3. The design, for both models
-
-**A model is a list of stages.** A stage is a run of layers on one card. One scheduler, which knows nothing of the model, takes the stages and their cards and
-fills time slots, one stage a card a slot.
-
-| | Stages of a chunk | Hops a chunk |
-|---|---|--:|
-| Qwen4 | A: layers 0-19, B: 20-39 | 1 |
-| Inkling | A: 0-5, A: 6-11, B: 12-17, A: 6-11, B: 12-17, A: 6-11, B: 12-17, B: 18-23 | 5 |
-
-Inkling runs layers 6-17 three times. Each stage has five sliding layers and one full one (5, 11, 17, 23), so the cards are balanced. So are Qwen4's: five full
-and 15 DeltaNet layers each.
-
-**The schedule.** Chunk `c` starts Inkling's eight stages in slots `4c + (0, 1, 2, 3, 5, 6, 7, 8)`:
-
-| Slot (chunk 2 entering) | 8 | 9 | 10 | 11 | 12 |
-|---|---|---|---|---|---|
-| Card A | c2: 0-5 | c2: 6-11, pass 1 | c1: 6-11, pass 3 | c2: 6-11, pass 2 | c3: 0-5 |
-| Card B | c0: 18-23 | c1: 12-17, pass 2 | c2: 12-17, pass 1 | c1: 12-17, pass 3 | c1: 18-23 |
-
-- **Order.** A visit needs the previous chunk's keys, values and convolution states of **that visit** only. Chunk `c + 1` runs each stage exactly four slots after
-  chunk `c`, so they are always there. Each pass of the loop has its own.
-- **Length.** 16 chunks take 69 slots, where 64 is perfect. Qwen4 takes 17 stages of half a model for 16 chunks.
-
-**Engines.** `burn-tt` already has what this needs: `mesh_pair` serves two joined cards as two Burn devices on one thread, for data-parallel training. Each stage is
-captured on its own device as an ordinary trace, so `TpEngine`, whose one op stream runs on both cards, is not touched, and no other model changes.
-
-- **New in `tt-models`:** stages on the decoder trait, the scheduler in `generate.rs`, loading each layer to its card. Under "by id", also the pair traces of section 4.
-- **New in `burn-tt`:** a hop. `exchange_many` already takes a different list of tensors each way and skips an empty one in code; no gate runs it one way.
-- **Memory.** A card's chunk traces cover half the visits, so about half today's bytes. L1 sees one stage at a time.
-- **The program cache is tight and is a risk.** A six-layer, 512-row Inkling capture, which is one stage, holds 231 of a unit's 246 KB, beside the decode steps' traces (run
-  `1797720631`).
-  - **Refusals.** The first attempt is refused and retaken from an empty cache, which then fits. That happens at one layer too (223 KB), so fewer layers a stage do not avoid it. A
-    chunk capture took 66-92 s there with its refused attempt; the log does not split the two.
-  - **Inkling needs four stage traces a card.** They have the same shapes, so they should share most programs, but only if each gets the same L1 addresses and blocks.
-    If not, each replay restores its programs from GDDR. Phase 2 must show none restored. Qwen4 needs one trace a card, so this cannot arise between stages.
-
-**Hops.**
-
-| | Tensors a chunk | Bytes a chunk, 512 rows, F32 | Time a chunk |
+| | Pipeline | Today, two cards (`1797734515`) | Floor |
 |---|--:|--:|--:|
-| Qwen4 | 4 streams of 2,048 | 16 MiB | 0.8-1.9 ms |
-| Inkling | 11 of 2,304 (A to B: 3, 2, 2; B to A: 2, 2) | 52 MB | 2.4-5.8 ms |
+| Top-1 | 94.53% | 95.31% | 94.09% |
+| Top-5 | 100% | | |
+| Mean PCC | 0.992206 | 0.992758 | 0.987340 |
+| Least PCC | 0.929236 | | |
 
-- **Rates:** 9-11 GB/s measured for megabyte tensors through GDDR (107 us for 1.18 MB, profile `1797668322`), 22 GB/s for 64-256 KiB. BF16 would halve the bytes.
-- **Under 1% of a chunk either way,** so a hop can simply run between slots with both cards waiting. Nothing faster needs building.
-- **The exchange-list limit no longer applies.** The Qwen4 study counts it (two-card chunks to ~256 rows) as a reason for the pipeline. Lists that do not fit have been
-  streamed since 2026-12-18 (`Mesh::replay`, gated on silicon); the cost of that at a whole model's 512 rows is still unmeasured.
+- **Top-1 is less than one position above its floor:** one position is 0.78 points, and the pipeline gets one fewer right than today's path.
+- **It says nothing of overlapped chunks:** each prompt is one 32-row chunk. The overlap check below covers those.
 
-## 4. What "by id" adds
+**The two checks over a real text** (`silicon_pipeline_qwen4`, 8,448 tokens of this repository's prose), both passed on `c89e9b25`:
 
-Both cards run a pair trace: card A's layer and card B's layer together, with each card's expert half for both. The layers must be of the same kind, which both models'
-stages allow.
+- **The overlap:** all forty layers, 2,048 and 8,192 tokens in 256-row chunks, overlapped against one chunk at a time: the last logits and those of 32 forced steps after, bit for bit. Two chunks'
+  second stages exchanged must change them. **0 of 8,194,560 logits differ at either length**; the exchange changes all 248,320 after the prompt and 7,946,237 of 7,946,240 of the steps'
+  (`1797773680`).
+- **The quality:** 2,048 positions after 2,048 tokens, teacher-forced, on the pipeline and on today's path. They are decode steps, so they judge the prefill only by the state it leaves. With `d` the
+  pipeline's mean negative log-likelihood of the text's next token less today's, and SE from 32 blocks of 64 positions: `d + 2 SE <= 0.01` nats passes, `d - 2 SE > 0.01` fails, anything else is
+  open and asks for more positions. Top-1 may be at most 32 positions behind. **Passed** (`1797774744`): 1.94794 nats against 1.94881, `d` = -0.00087, SE 0.00381 (0.00390 were every position its own);
+  top-1 at 1,168 positions against 1,164, lost at 18 and won at 22.
 
-- **Four pair traces** cover Inkling's steady state, one for each slot of the four.
-- **Filling and draining are unsolved.** Then only one card has a chunk, yet the other must still run its expert half. Either more traces (up to eight, each holding GDDR), or a dummy
-  chunk, whose writes would spoil the convolution states decode starts from.
-- **Its page packing is worse:** picks are spread over two half-tables of pages a visit, as today.
+## Measured: Qwen4's first four layers
 
-## 5. Short prompts
+8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, one run an arm (two prefills, 93 decode steps). Main with #114, #116 and #134 (`1797750088`, `1797750306`,
+`1797750474`). The 32 greedy tokens are the same in all three.
 
-Inkling, 512-row chunks, modelled:
+| | Today, two cards | One card | Pipeline |
+|---|--:|--:|--:|
+| 8k prefill | 4,165 ms | 4,429 ms | **2,529 ms** (-39%) |
+| Decode step | 11.66 ms | 11.11 ms | **13.00 ms** (+11%) |
 
-| Prompt | Today's design | By layer | By id |
-|--:|--:|--:|--:|
-| 512 | 1.67 s | 1.76 s | 2.00 s |
-| 1,024 | 3.33 | 2.41 | 2.75 |
-| 2,048 | 6.66 | 4.17 | 4.75 |
-| 8,192 | 26.6 | 15.1 | 17.3 |
+- **The replays overlap fully.** A full slot is card 0's 50.3 ms inside card 1's 75.1; the hop after it takes 1.2 ms. Here card 1 has the one attention layer, so card 0 waits 25 ms a slot;
+  twenty layers a card are 15 DeltaNet and 5 attention layers each.
+- **Today's arm still makes its host rows between chunks** (~0.24 s of its prefill); without that the gain would be nearer 35%.
+- **The pipeline costs a decode step 1.9 ms over one card**, whatever the number of layers. The work is the same (756 ops in two traces, 752 in one). The hop is 0.40 ms, a second replay's start and
+  sync ~0.22, the two slots' time outside write, replay and read at most ~0.45. ~0.8 ms is unexplained.
+- **Room,** counted on dummy cards with twenty layers a card (before #116): at 256 rows 1.36 and 1.42 GB of GDDR are free on the fullest channel, at 512 rows 1.01 and 1.09. The program cache is the tight
+  one: 1.7 to 3.1 KB free on the fullest unit, and ~60,000 program restores a 256-row chunk, ~155,000 a 512-row one.
 
-A single chunk is 6-20% slower; two or more win. Cutting a 512-token prompt into 128-row chunks does not help: the smaller chunks cost more than the overlap saves.
+## Why, and what would kill it
 
-## 6. The test that could kill it
+- Four layers timed on one card holding all their experts took 1.04 times as long as on both cards as today (`1797730011`, `1797730364`; one-run prefixes, good to ~7%). With each card
+  on its own chunk, that projects an 8k prefill about 45% shorter. It does not reach M2 (3 s) alone.
+- **It caps one request's decode at one card's bandwidth:** one card waits at any moment. At 95% of bandwidth the best Qwen4 step is 8.0 ms, against 6.9 with the experts by id. Today's step is
+  6 to 10 times over either.
+- A prompt of one chunk gains nothing.
+- **Kill it if,** on the whole model: the 8k prefill gains under 20%; or a decode step is over 1% slower; or agreement with the reference model is under its recorded floors.
 
-`T1` is a few layers on one card holding all their experts; `T2` the same layers on two cards as today. The 8k time changes by `T1/T2` times 0.54 for Inkling (69 slots for 128), 0.53 for Qwen4.
+## Steps
 
-| `T1/T2` | Inkling | Decision |
-|--:|--:|---|
-| up to 1.3 | -30% or better | build |
-| 1.3-1.5 | -19 to -30% | weigh against the splits inside a layer |
-| over 1.5 | under -19% | kill |
-
-- **Predicted:** 1.05 for Inkling by layer (1.20 if the expert work simply doubles), 1.2-1.3 for Qwen4.
-- **It runs on Qwen4,** four layers at 256 rows (`TT_GEN_LAYERS=4`, #123); that session has it queued. The same run answers decode: "by layer" needs `T1 <= T2` a step.
-- **Inkling needs no run for this decision.** Later, the same tool can time six of its layers on one card: ~6.8 GB of BFP8 experts.
-
-## 7. Phases
-
-1. **The kill test** (Qwen4 session).
-2. **Hop and scheduler.** On ttsim: a one-way `exchange_many`, eager and in a trace, and one with each card's buffers swapped as the control. On the host: the scheduler on both models' stage lists, every
-   visit after the previous chunk's, no card used twice in a slot; a schedule with one slot moved must fail. On the dummy: one card's stage traces captured together, then replayed
-   in turn with no program restored.
-3. **Qwen4, by layer,** four layers and then the model. Tokens and logits held to the base model (ADR 0008), since the experts are then summed in one card's order, not two halves'. Kill if
-   the 8k prefill gains under 20%, or a decode step is over 1% slower.
-4. **Inkling,** once its hold is lifted, in the form the owner picks in section 2.
-
-Not covered: more than two cards, and batched decode's own schedule.
+- [x] The hop, the slot and the schedule, with their controls
+- [x] Qwen4's stages and their traced generator
+- [x] Four layers on the cards: logits, then each slot's overlap, difference and hop, then time against today (each two-card process starts from both cards reset in one call, with the link's four ends read)
+- [x] The whole model against the kill lines
+  - [x] The 8k prefill gains 20% or more: 41.2%
+  - [x] A decode step at most 1% slower: +0.22% in both pairs, one in each order
+  - [x] Agreement within the tensor-parallel gate's floors: top-1 94.53% (floor 94.09%), mean PCC 0.992206 (floor 0.987340)
+  - [x] All forty layers with chunks overlapped against the same chunks one at a time, bit for bit, at 2,048 and 8,192 tokens
+  - [x] The likelihood of a real text's next token, 2,048 positions, at most 0.01 nats above today's path's: -0.00087, SE 0.00381
+- [ ] Inkling (its experts by id or by layer is undecided: by layer raises its decode floor 38%, 8.7 to 12.0 ms)

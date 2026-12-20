@@ -822,6 +822,23 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
         let cache = (largest_candidate(s, (&a, &b), &listed) + 1024).next_multiple_of(16);
         s.limit_program_cache(cache).unwrap();
 
+        // A segmented trace of its own, replayed until its program records are kept: the
+        // measurement must end them.
+        modelled(s);
+        s.begin_trace().unwrap();
+        long_prefix(s, &x);
+        let own = chain(s, &a, &b);
+        let own_id = s.end_trace().unwrap();
+        let replayed = |s: &mut Session<_>, what: &str| {
+            let kept = s.kept_replays();
+            s.replay(own_id).unwrap();
+            same(&s.download(&own).unwrap(), &want, what);
+            s.kept_replays() - kept
+        };
+        replayed(s, "the first replay");
+        replayed(s, "the second");
+        assert!(replayed(s, "the third") > 0, "no record was kept");
+
         measuring(s, &a, &b).unwrap();
         let before = scored().len();
         let (paused, copied, ok) = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
@@ -829,6 +846,8 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
             copied > 0,
             "the capture began no segment: nothing is tested"
         );
+        let after = replayed(s, "the replay after a measurement");
+        assert_eq!(after, 0, "a record from before the measurement was used");
         let timed = scored()[before..].to_vec();
         for c in &listed {
             assert!(timed.contains(c), "{c:?} did not capture");

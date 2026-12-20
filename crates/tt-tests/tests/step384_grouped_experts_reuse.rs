@@ -27,7 +27,7 @@ const TOKENS: usize = 70;
 const LAYOUT: ExpertLayout = ExpertLayout {
     experts: EXPERTS,
     ff: FF,
-    halves: true,
+    zeros: burn_tt::Zeros::Halves,
 };
 
 /// Distinct experts a token, ascending, uneven: expert 0 in every row (70 picks, several pages), expert 7 in none.
