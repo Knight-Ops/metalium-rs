@@ -743,7 +743,7 @@ safe image 33,152 of 43,008 bytes.
   control's 0.75 a step) moves into the products the same way. The lever is the stream's rate under the small ops (the
   products reach about 391 GB/s; the target is 460-486).
 
-### The put-back: what the fit leaves out goes back where it still fits (2026-12-20, host only)
+### The put-back: what the fit leaves out goes back where it still fits (2026-12-20, card 0)
 
 The fit leaves classes out, costliest first, until the rest fit the region, and used to stop there. On a 512-row chunk of
 Inkling 2 Mini's first six layers that kept 19 of the region's 96 KiB in use on average. `Plan::put_back` now walks what was
@@ -767,7 +767,18 @@ is resident. It adds to the plan the fit alone chooses: nothing that plan holds 
   | Qwen4, four layers, 256-row chunk, cache 8,448 | 80.08 ms | 77.98 ms |
   | Qwen4, four layers, decode step at 8,448 | 13.28 ms | 13.27 ms |
   | Qwen4, four layers, decode step at 64 | 9.86 ms | 9.85 ms |
-- **Not measured on a card yet.** What is left out after this is bound by the region's size: one limit for the whole trace, set by
+- **On card 0** (`7b1915b0`, Qwen4's first four layers on one card, 8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, A B B A in one binary,
+  two prefills and 93 decode steps an arm):
+
+  | | Without | With |
+  |---|--:|--:|
+  | Prefill | 4,480.6 / 4,499.2 ms | 4,442.1 / 4,432.8 ms (**-1.17%**) |
+  | Decode step | 11.153 / 11.150 ms | 11.126 / 11.115 ms (-0.28%) |
+
+  Runs `1797757315`, `1797757643` without, `1797757424`, `1797757534` with; the same 32 tokens in all four. -0.7% was predicted from the traffic: 511 MB fewer read and 407 MB fewer
+  written a chunk are worth at most 2.1 ms of ~138 at the card's full rates, and 1.6 came, give or take 0.5 (two arms of one kind are up to 0.6 apart a chunk). 12 card 0 gates (57 tests) pass,
+  the MNIST regression against its golden among them. Inkling and the whole model have not been timed with it.
+- What is left out after this is bound by the region's size: one limit for the whole trace, set by
   its neediest op ([roadmap](../plans/roadmap.md)).
 
 ### Later phases
