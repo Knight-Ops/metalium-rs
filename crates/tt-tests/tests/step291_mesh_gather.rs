@@ -304,9 +304,27 @@ fn a_withheld_half_is_reported_not_hung() {
         mesh.sync().unwrap();
         mesh.park_receiver(1).unwrap();
         let got = mesh.exchange([&own[0], &own[1]]).unwrap();
+        let err = mesh
+            .card(1)
+            .sync()
+            .expect_err("card 1 waited for nothing and said nothing");
+        // The time-out names what it waited for: the exchange's credit wait on ARRIVED.
+        let why = err.to_string();
+        eprintln!("{why}");
+        let diagnosis = mesh.diagnose();
+        eprintln!("{diagnosis}");
         assert!(
-            mesh.card(1).sync().is_err(),
-            "card 1 waited for nothing and said nothing"
+            why.contains("WAIT_CREDIT")
+                && why.contains(&format!("credit {}", tt_kernels::mesh::ARRIVED)),
+            "the time-out names its credit wait: {why}"
+        );
+        assert!(
+            diagnosis.contains("card 0's unit 0 BELL")
+                && diagnosis.contains("card 1's unit 0 BELL")
+                && diagnosis.contains("unit 0's queued lists [4 mesh exchange]")
+                && diagnosis.contains("link 0's receiver on card 1 (E1 at")
+                && diagnosis.contains("link 1's sender on card 1 (E1 at"),
+            "both cards' exchange state: {diagnosis}"
         );
         let _ = got;
     });

@@ -51,6 +51,9 @@ pub enum Schedule {
         staging: Staging,
         resident_a: bool,
         allow_mop: bool,
+        /// A `B` laid by column is taken into L1 by column ([`Mma::b_by_column`]) though `A` is
+        /// not packed: a grouped product's pages (`tensor::matmul_grouped`).
+        b_by_column: bool,
     },
     /// One output tile a job, `K` in blocks of `k_block`, each block's partial through the
     /// result in GDDR ([`Combine::GddrPartials`]).
@@ -151,7 +154,15 @@ pub fn matmul(
             packed: packed.is_some(),
             b_by_column: !b.transposed
                 && b.at.col_tiles != 0
-                && (packed.is_some() || matches!(schedule, Schedule::BlockStream { .. })),
+                && (packed.is_some()
+                    || matches!(
+                        schedule,
+                        Schedule::BlockStream { .. }
+                            | Schedule::Blocks {
+                                b_by_column: true,
+                                ..
+                            }
+                    )),
             b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
             kt: k.div_ceil(32),
             schedule,
@@ -212,10 +223,10 @@ struct Mma {
     unpack_b: bool,
     /// `A` read from its packed row (`matmul::packed_a_pairs`).
     packed: bool,
-    /// A one-row product's `B` laid by column (`tensor::Layout::ByColumn`), taken into L1 by
-    /// column: tile `(kk, j)` at `b_at + (j * kt + kk) * slot`, each column one run read in large
-    /// pieces (`tt_isa::dm::record::REF_L1_BY_COLUMN`, which the gathers carry where this does).
-    /// The pairs name the same tiles in the same order, so the sum is the same.
+    /// A one-row product's or a grouped one's `B` laid by column (`tensor::Layout::ByColumn`),
+    /// taken into L1 by column: tile `(kk, j)` at `b_at + (j * kt + kk) * slot`, each column one
+    /// run read in large pieces (`tt_isa::dm::record::REF_L1_BY_COLUMN`, which the gathers carry
+    /// where this does). The pairs name the same tiles in the same order, so the sum is the same.
     b_by_column: bool,
     /// A one-row product's transposed `B`, one tile row of a tensor interleaved over this many
     /// channels ([`b_runs`]), taken into L1 a channel's run after another: `K` tile `kk` at
@@ -646,6 +657,8 @@ pub(crate) struct Plan {
     /// `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`]:
     /// [`Staging::SlotsHalf`] moves `A` between halves.
     pub(crate) resident_a: bool,
+    /// [`Schedule::Blocks`]'s: a `B` laid by column read by column though `A` is not packed.
+    pub(crate) b_by_column: bool,
     /// The output's columns, one run a job in dealing order, when [`thin_runs`]
     /// deals them (instead of `block`'s width).
     pub(crate) col_runs: Option<Vec<std::ops::Range<usize>>>,
@@ -717,6 +730,7 @@ impl Plan {
                 cols: self.col_runs.clone(),
                 staging: self.staging,
                 resident_a: self.resident_a,
+                b_by_column: self.b_by_column,
                 allow_mop: self.allow_mop,
             }
         };

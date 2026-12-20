@@ -12,6 +12,8 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
+| [A segmented trace replayed in a row keeps its program records](#a-segmented-trace-replayed-in-a-row-keeps-its-program-records-2026-12-20-card-0) | 2026-12-20 | the host's walk before every chunk gone from a prompt's third on: Qwen4's four layers, 8k prefill -10.3% at a cache of 8,448, -14.3% at 8,704 |
 | [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
 | [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
 | [Inkling 2 Mini: a 512-row chunk's layers timed on the card](#inkling-2-mini-a-512-row-chunks-layers-timed-on-the-card-2026-12-20-cards-0-and-1) | 2026-12-20 | a sliding layer 29.7 ms, a full layer 63.3 ms; the position bias ~5.9 ms of the sliding one; the profile covered one layer of six |
@@ -292,6 +294,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-12-20 | `1797757315`, `1797757643` against `1797757424`, `1797757534` (card 0) | Planned residency puts back what its fit left out where it still fits (`7b1915b0`), Qwen4's first four layers on one card, 256-row chunks at a cache of 8,448 ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md)) | 8,192-token prefill -1.17% (4,490 -> 4,437 ms), decode -0.28%, the same tokens; no whole-model run |
 | 2026-12-19 | `1797704771` (timing), `1797704822` (multicast probe), `1797704693` (controls) (card 0, `all` job, `perrun/chain` `54c9817f`) | Persistent chain, handoff design 2 (gather to root) and 2b (by grid row, then root) ([per-run-overhead.md](../plans/per-run-overhead.md) §12.7), same chain and contract, bits equal to today's trace in every form: today's trace 171.0 us; design 2 up front **85.9** (handoff 6.99 us a hop: gather 4.73, row multicast and release 2.26), streamed **124.9** (1.37x today, within 1.3x of the 106 us bytes term; handoff past compute 1.62); 2b 91.2 / 127.7. Design 1's multicasts serialise linearly: 2.96 us a round for one sender, 233.4 for 72 (x78.7) | None (experiment) |
 | 2026-12-19 | `1797692455` against `1797665929` (two cards); profile `1797668322`; gates silicon_tp_inkling BFP8 (both), step332 (ttsim) | Inkling 2 Mini's traced lengths rounded to whole flash blocks of 256 (`18e2c882`; cache 8,320 -> 8,448), BFP8, 128-row chunks, performance contract: prefill 8,192 tokens 81.12 -> 73.32 s (-9.6%), 1,016 -9.9%; decode -0.5% | Inkling prefill at 8k |
 | 2026-12-19 | `1797687268` against `1797665929` (two cards); profile `1797655780`; gates step278 + trace_footprint (card 0), silicon_tp_inkling (both) | Inkling 2 Mini's BF16 embedding table and head kept BF16 on the device (`f1987b3e`), BFP8, 128-row chunks at cache 8,320, performance contract: decode 57.75 -> 56.00 ms (-3.0%), prefill flat | Inkling decode over two cards |
@@ -572,6 +575,53 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
+
+A grouped product reads an expert weight stored by column in pieces of up to 16 KiB, where it read a tile a request, and a page's id
+once ([operand-reuse.md](../plans/operand-reuse.md) §4.3, PR #134).
+
+Release, performance contract, card 0, first four layers, 2,048-position cache, 256-row chunks, Auto blocks. B is `0a4612a1`, A the main
+before it (`5a159e96`). Each prefill is the median of 5, host-timed.
+
+| Run | Arm | Prefill, 2,040 tokens (p10-p90) | Decode step |
+|---|---|--:|--:|
+| `1797746481` | B, by column | 994.2 ms (978.8-1,018.8) | 8.022 ms |
+| `1797746591` | A | 1,010.2 ms (998.9-1,044.6) | 7.990 ms |
+| `1797746729` | A | 1,015.2 ms (978.8-1,051.9) | 8.008 ms |
+| `1797746845` | B, by column | 951.6 ms (948.6-987.8) | 8.029 ms |
+
+- **Prefill -3.9%** (the arms' means, 972.9 against 1,012.7 ms); -3.3% was predicted. The slower B is 1.6% under the faster A.
+- **The sign is solid, the size is not.** The two B runs differ by 4.4%. The host was not quiet, but the known extra load (another
+  session's test) fell on the last run, a B run and the fastest of the four, so it does not explain the gain.
+- **Decode +0.33%**, inside the 1% allowed. Its products do not use this code.
+- **The same 32 greedy tokens** in all four runs. Gates first: 21 of 21 (`1797746040`).
+- **Not the whole model.** One card holds all 256 experts with no zero block, so every page is read. Two cards and an 8k prefill are
+  not timed.
+
+## A segmented trace replayed in a row keeps its program records (2026-12-20, card 0)
+
+A trace with more programs than the cache holds has its first segment's programs put back at every replay. The host walked each of them on every unit before
+the first `CALL`, the card idle, and every copy the stream makes after it. A replay straight after the same trace's last one does the same as that one did, so
+the second keeps what it did and the third on put it back whole (`ProgramCache::settle`, `c0ca01d2`). Anything else that touches the cache walks again.
+
+Qwen4's first four layers, 8,192 tokens in 256-row chunks, performance contract, Auto blocks, host-timed, two prefills and 93 decode steps a run, one binary
+(`TT_PROBE_REPLAY_WALK=1` is the walking arm), the same tokens in every run:
+
+| Cache | Walking | Records kept | | Saved a kept chunk |
+|--:|--:|--:|--:|--:|
+| 8,448 (A B B A) | 4,448 / 4,421 ms | 3,977 / 3,978 ms | **-10.3%** | 15.2 ms |
+| 8,704 (one run each) | 4,710 ms | 4,034 ms | -14.3% | 22.5 ms |
+
+Decode 11.08 / 11.07 against 11.07 / 11.09 ms: +0.05% (the step's trace has no segments). Runs `1797768528`, `1797768647`, `1797768766`, `1797768888`; `1797769008`,
+`1797769129`. A run before them checked every kept record against its walk on the card's own replays (`1797768411`).
+
+- **Filed 0.71 s (0.6 to 0.8), measured 0.46 s.** The walk times it came from were profiled at a cache of 8,704 (`1797753313`: scan 4.4 and restore 21.6 ms), and it was filed for 8,448. At
+  8,704 the card saves what the profile said.
+- **Most of what 256 more cache positions cost was this walk:** +6.2% walking, +1.4% with the records kept. The opposite was filed (at least +7% staying). Why the longer cache's
+  walk is longer is open.
+- The records after the `CALL` (24.6 -> 0.23 ms a chunk of host time on a dummy card) save nothing here: the card is still running. They would count once a chunk is shorter than they are.
+- Not measured: 512-row chunks on a card, the two-card pipeline on cards (its records passed the check on two dummies), whole models.
 
 ## What one read costs the mover, and what 120 units can read: a cheaper face-row read killed (2026-12-20, card 0)
 
