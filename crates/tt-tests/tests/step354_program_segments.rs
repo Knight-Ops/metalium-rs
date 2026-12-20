@@ -186,6 +186,11 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     let yb = ops_b(s, &xb);
     let b = s.end_trace().unwrap();
     let fa = s.trace_footprint(a).unwrap()[0].clone().unwrap();
+    let (calls, stores) = s.probe_trace_calls(a).unwrap()[0].clone().unwrap();
+    eprintln!(
+        "a: {} CALLs, its program store in {stores} pieces",
+        calls.len()
+    );
     let fb = s.trace_footprint(b).unwrap()[0].clone().unwrap();
     eprintln!(
         "a: {} programs, {} bytes, {} copies of {} bytes in its stream; b: {} programs, {} copies",
@@ -300,4 +305,23 @@ fn without_the_copies_a_replay_runs_an_earlier_segment_s_programs() {
         assert!(!e.contains("panicked"), "the control passed: {e}");
         eprintln!("the simulator refused the wrong programs: {e}");
     }
+}
+
+/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`, trace-records.md
+/// T-S): each copy's `READ` names its program's piece, each piece of the stream its own `CALL`.
+/// The replays are still the eager ops, bit for bit.
+#[test]
+fn in_pieces_the_trace_still_replays_as_the_eager_ops() {
+    open(|s| {
+        s.set_trace_piece_bytes(Some(4096));
+        let run = segmented(s);
+        assert!(run.copies > 0, "the trace copied no program");
+        assert!(
+            run.same.iter().all(|&x| x),
+            "replays against eager: {:?}",
+            run.same
+        );
+        assert!(run.eager_after, "the eager ops after the replays");
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }

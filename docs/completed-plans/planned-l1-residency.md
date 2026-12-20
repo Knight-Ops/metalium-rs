@@ -743,6 +743,44 @@ safe image 33,152 of 43,008 bytes.
   control's 0.75 a step) moves into the products the same way. The lever is the stream's rate under the small ops (the
   products reach about 391 GB/s; the target is 460-486).
 
+### The put-back: what the fit leaves out goes back where it still fits (2026-12-20, card 0)
+
+The fit leaves classes out, costliest first, until the rest fit the region, and used to stop there. On a 512-row chunk of
+Inkling 2 Mini's first six layers that kept 19 of the region's 96 KiB in use on average. `Plan::put_back` now walks what was
+left out for `Room`, the most GDDR bytes spared a byte held an op first, and places each class wherever it fits beside what
+is resident. It adds to the plan the fit alone chooses: nothing that plan holds leaves or moves.
+
+- **Filling every candidate and then choosing was wrong.** The candidate that spared the most once filled held more bytes in fewer tensors, and the
+  small ones it gave up had spared barriers. Qwen4's decode step (four layers, two cards) read 1.5-1.9% fewer bytes but kept 10-15 more barriers, and the
+  plan's estimate rose 2.6-3.3%. Bytes spared are not time: compare a plan's barriers too.
+- **Never a tensor read on two units.** A write that fans out to its readers cost more than the traffic it spared in a
+  prefill chunk (slice 7's kill, [failed-approaches.md](../learnings/failed-approaches.md)).
+- **Pinning:** under a period a class goes back whole, at one address. A pinned candidate whose repeats hold different tensors at one
+  op fails the periodicity check; it now drops the pinning claim instead of being refused.
+- **The gate on plans** (`plan_models::the_put_back_slows_no_qwen4_plan` and its Inkling twin, dummy cards, weights needed, so not in CI) fails if any trace's
+  estimate rises. Run both with a change to `residency.rs`.
+- **Dry run** (dummy engine, two cards). The estimates are the unfitted cost model's (a flat 25 us a barrier run): structure, not card times:
+
+  | Plan | Base | With the put-back |
+  |---|--:|--:|
+  | Inkling, six layers, 512-row chunk, cache 9,216 | 164.3 ms | 160.1 ms |
+  | Qwen4, four layers, 256-row chunk, cache 8,448 | 80.08 ms | 77.98 ms |
+  | Qwen4, four layers, decode step at 8,448 | 13.28 ms | 13.27 ms |
+  | Qwen4, four layers, decode step at 64 | 9.86 ms | 9.85 ms |
+- **On card 0** (`7b1915b0`, Qwen4's first four layers on one card, 8,192 tokens in 256-row chunks, cache 8,448, performance contract, host-timed, A B B A in one binary,
+  two prefills and 93 decode steps an arm):
+
+  | | Without | With |
+  |---|--:|--:|
+  | Prefill | 4,480.6 / 4,499.2 ms | 4,442.1 / 4,432.8 ms (**-1.17%**) |
+  | Decode step | 11.153 / 11.150 ms | 11.126 / 11.115 ms (-0.28%) |
+
+  Runs `1797757315`, `1797757643` without, `1797757424`, `1797757534` with; the same 32 tokens in all four. -0.7% was predicted from the traffic: 511 MB fewer read and 407 MB fewer
+  written a chunk are worth at most 2.1 ms of ~138 at the card's full rates, and 1.6 came, give or take 0.5 (two arms of one kind are up to 0.6 apart a chunk). 12 card 0 gates (57 tests) pass,
+  the MNIST regression against its golden among them. Inkling and the whole model have not been timed with it.
+- What is left out after this is bound by the region's size: one limit for the whole trace, set by
+  its neediest op ([roadmap](../plans/roadmap.md)).
+
 ### Later phases
 
 5. **Sub-traces on the plan** (`layer-sub-traces.md`, 5b): one stored layer whose only arguments are GDDR references.

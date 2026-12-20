@@ -40,6 +40,12 @@ pub enum PowArg {
 
 /// What a device can do for the backend, on its server thread.
 pub trait Engine {
+    /// What the engine can say about the devices when an op first fails (a two-card mesh: both
+    /// cards' exchange state, `tt_kernels::mesh::Mesh::diagnose`): read on that failure only,
+    /// printed beside it. `None` for a card on its own.
+    fn failure_context(&mut self) -> Option<String> {
+        None
+    }
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
@@ -3314,6 +3320,13 @@ pub(crate) fn sort_planes(
                             device,
                             cause: Arc::new(e),
                         });
+                        if ids.failed.is_none() {
+                            if let Some(context) = engine.failure_context() {
+                                eprintln!(
+                                    "burn-tt: the first failure ({why}), the devices: {context}"
+                                );
+                            }
+                        }
                         ids.failed.get_or_insert_with(|| why.clone());
                         ids.map.insert(keys, Err(why.clone()));
                         if let Some(id) = indices {
@@ -4179,6 +4192,11 @@ fn submit(
                     })
                 });
                 if let Err(why) = &made {
+                    if ids.failed.is_none() {
+                        if let Some(context) = engine.failure_context() {
+                            eprintln!("burn-tt: the first failure ({why}), the devices: {context}");
+                        }
+                    }
                     ids.failed.get_or_insert_with(|| why.clone());
                 }
                 ids.map.insert(id, made);
@@ -4230,6 +4248,13 @@ fn submit_many(
                             device,
                             cause: Arc::new(e),
                         });
+                        if map.failed.is_none() {
+                            if let Some(context) = engine.failure_context() {
+                                eprintln!(
+                                    "burn-tt: the first failure ({why}), the devices: {context}"
+                                );
+                            }
+                        }
                         map.failed.get_or_insert_with(|| why.clone());
                         for &id in &ids {
                             map.map.insert(id, Err(why.clone()));
