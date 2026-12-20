@@ -493,6 +493,23 @@ fn summary(plan: &Json) -> String {
     }
     for t in plan.get("traces").arr() {
         s += &entry_path(t);
+        let mut by = std::collections::BTreeMap::<&str, usize>::new();
+        for p in t
+            .get("op_rows")
+            .arr()
+            .iter()
+            .flat_map(|o| o.get("products").arr())
+        {
+            *by.entry(p.get("by").str()).or_default() += 1;
+        }
+        if !by.is_empty() {
+            let by: Vec<String> = by.iter().map(|(b, n)| format!("{b} {n}")).collect();
+            s += &format!(
+                "\n{}: who chose each product's block: {}.\n",
+                t.get("trace").str(),
+                by.join("; ")
+            );
+        }
         let missed = t.get("in_no_op").num();
         if missed != 0.0 {
             s += &format!(

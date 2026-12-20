@@ -288,6 +288,9 @@ pub struct OpBytes {
     pub channel_reads: [u32; CHANNELS],
     pub ahead_channel_reads: [u32; CHANNELS],
     pub channel_writes: [u64; CHANNELS],
+    /// Moves to or from places an index on the card chooses (`trace::placed_by_index`): in `read`,
+    /// `write` and their counts, and in no figure by channel, endpoint or address.
+    pub hidden: Hidden,
     /// `listed` by the core that steps through it and by kind ([`entries::Kinds`]).
     pub slots: [[u32; entries::Kind::COUNT]; 2],
     /// What each core runs with its records expanded.
@@ -298,6 +301,16 @@ pub struct OpBytes {
     pub batches: u32,
     /// Tile products: each `GATHER`'s rows by terms by columns, in whole tiles.
     pub products: u64,
+}
+
+/// What [`OpBytes`] knows the size of and not the place ([`OpBytes::hidden`]). An upper bound: an
+/// index that repeats writes its row once, and a page marked empty is not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hidden {
+    pub reads: u64,
+    pub read: u64,
+    pub writes: u64,
+    pub write: u64,
 }
 
 /// The largest request, in bytes, of each size class of [`OpBytes::sizes`]: a 64-byte read, a tile
@@ -318,7 +331,7 @@ pub struct Touched {
 /// How an op goes back to the same memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reuse {
-    /// Different GDDR addresses its reads begin at.
+    /// Different GDDR addresses its reads begin at, of those known ([`OpBytes::hidden`]).
     pub addresses: u64,
     /// The address read most: how often, the bytes of its first read and its channel.
     pub hottest: u64,
@@ -413,6 +426,10 @@ impl OpBytes {
         }
         self.peer_reads += o.peer_reads;
         self.peer_bytes += o.peer_bytes;
+        self.hidden.reads += o.hidden.reads;
+        self.hidden.read += o.hidden.read;
+        self.hidden.writes += o.hidden.writes;
+        self.hidden.write += o.hidden.write;
         for c in 0..CHANNELS {
             self.channel_reads[c] += o.channel_reads[c];
             self.ahead_channel_reads[c] += o.ahead_channel_reads[c];
@@ -427,6 +444,15 @@ impl OpBytes {
     /// `read` less the programs copied back: what it reads of its tensors.
     pub fn tensor_read(&self) -> u64 {
         self.read - self.program_bytes
+    }
+
+    /// Of [`Self::tensor_read`] and `write`, the bytes whose addresses are known: what distinct
+    /// bytes are counted of.
+    pub fn placed(&self) -> [u64; 2] {
+        [
+            self.tensor_read() - self.hidden.read,
+            self.write - self.hidden.write,
+        ]
     }
 
     /// Of `endpoint`, what was read in the op's own span: less what was read ahead.
@@ -505,7 +531,9 @@ impl OpBytes {
                 // A gather's `A` slots, from its header: `rows x kt` slots from `a_at`. One with
                 // `A` resident reads only `B` (a packed `A`'s tiles are a `READ_RUN` of their
                 // own, counted as reads, not as `A`).
-                let a_slots = (head[0] == record::GATHER).then(|| {
+                let by_index = crate::trace::placed_by_index(head[0]);
+                let gathers = matches!(head[0], record::GATHER | record::GATHER_INDEXED);
+                let a_slots = gathers.then(|| {
                     let (a_at, rows, kt) = (
                         head[2] as u64,
                         head[5] as u64,
@@ -518,24 +546,41 @@ impl OpBytes {
                         record::gather_a_tile_format(head[1]).map_or(TILE_SLOT, |f| f.slot_bytes());
                     a_at..a_at + rows * kt * slot
                 });
-                let _ = record::expand(rec, |e| {
+                let emit = |e: [u32; 8]| {
                     self.steps[core as usize] += 1;
-                    let len = self.entry(e, on);
-                    if let Some(t) = touched.as_deref_mut() {
+                    let of_a = a_slots.as_ref().is_some_and(|a| a.contains(&(e[4] as u64)));
+                    // An indexed gather's index moves its `B` alone.
+                    let placed = !by_index || of_a;
+                    let len = self.entry(e, on, placed);
+                    if let (Some(t), true) = (touched.as_deref_mut(), placed) {
                         t.see(&e);
                     }
-                    if len > 0 {
-                        match &a_slots {
-                            Some(a) if a.contains(&(e[4] as u64)) => self.a += len,
-                            Some(_) => self.b += len,
-                            None => {}
+                    if len > 0 && head[0] == record::GATHER {
+                        match of_a {
+                            true => self.a += len,
+                            false => self.b += len,
                         }
                     }
                     Ok(())
-                });
+                };
+                let _ = if head[0] == record::SCATTER_ROWS {
+                    // All-zero indices would be one row written once. Different ones, not a run
+                    // upwards (a whole tile row in one write: the same bytes).
+                    let (bound, mut seen) = (head[3], Vec::new());
+                    let index = |at: u32| {
+                        let k = seen.iter().position(|&s| s == at).unwrap_or_else(|| {
+                            seen.push(at);
+                            seen.len() - 1
+                        });
+                        bound.saturating_sub(1 + k as u32)
+                    };
+                    record::expand_writes(rec, index, emit)
+                } else {
+                    record::expand(rec, emit)
+                };
             } else {
                 self.steps[core as usize] += 1;
-                self.entry(head, on);
+                self.entry(head, on, true);
                 if let Some(t) = touched.as_deref_mut() {
                     t.see(&head);
                 }
@@ -545,7 +590,8 @@ impl OpBytes {
     }
 
     /// Count one plain entry: the bytes it reads from GDDR (returned), or writes.
-    fn entry(&mut self, e: [u32; 8], on: Option<(u32, u32)>) -> u64 {
+    /// `placed`: whether `e`'s GDDR address is the one the card will use ([`Self::hidden`]).
+    fn entry(&mut self, e: [u32; 8], on: Option<(u32, u32)>, placed: bool) -> u64 {
         match e[0] {
             // A transposed or broadcast read is one tile slot, its length in the same word.
             op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => {
@@ -557,6 +603,11 @@ impl OpBytes {
                 }
                 let class = READ_SIZES.iter().position(|&s| e[5] <= s);
                 self.sizes[class.unwrap_or(READ_SIZES.len() - 1)] += 1;
+                if !placed {
+                    self.hidden.reads += 1;
+                    self.hidden.read += e[5] as u64;
+                    return e[5] as u64;
+                }
                 let all = tt_isa::dram::Dram::from_usable_mask(u8::MAX);
                 if let Some(ch) = u8::try_from(e[1]).ok().and_then(|c| all.channel(c)) {
                     let port =
@@ -569,7 +620,10 @@ impl OpBytes {
             op::WRITE => {
                 self.write += e[5] as u64;
                 self.writes += 1;
-                if let Some(c) = self.channel_writes.get_mut(e[1] as usize) {
+                if !placed {
+                    self.hidden.writes += 1;
+                    self.hidden.write += e[5] as u64;
+                } else if let Some(c) = self.channel_writes.get_mut(e[1] as usize) {
                     *c += e[5] as u64;
                 }
                 0
@@ -4683,6 +4737,7 @@ impl ProfileReport {
             self.channels_table(&mut out, t);
             self.hot_table(&mut out, t);
             self.rereads_table(&mut out, t);
+            self.hidden_table(&mut out, t);
             self.sizes_table(&mut out, t);
             let spans: Vec<Option<u64>> =
                 medians.iter().map(|m| m.as_ref().map(|m| m.span)).collect();
@@ -4772,6 +4827,7 @@ impl ProfileReport {
         out.push_str("\tlaunches\tbatches\ttile_products\tslowest_unit\tslowest_work_us");
         out.push_str("\tslowest_best_us\tslowest_best_limit\tslowest_pieces\tslowest_products");
         out.push_str("\tproducts_modelled_us\tproducts");
+        out.push_str("\thidden_reads\thidden_read_bytes\thidden_writes\thidden_write_bytes");
         out.push('\n');
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
         let mut row = |source: &str,
@@ -4905,6 +4961,8 @@ impl ProfileReport {
             }
             let modelled = products::modelled_us(o).map_or(String::new(), |us| format!("{us:.3}"));
             let _ = write!(out, "\t{modelled}\t{}", products::names(o));
+            let h = &b.hidden;
+            let _ = write!(out, "\t{}\t{}\t{}\t{}", h.reads, h.read, h.writes, h.write);
             out.push('\n');
         };
         for (i, s) in self.eager.iter().enumerate() {

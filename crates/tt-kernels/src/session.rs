@@ -1506,10 +1506,13 @@ pub enum HostStage {
     ReplayCatchUp,
     /// A replay's start on its units: each unit's `CALL` written to its mover.
     ReplayCall,
+    /// A replay's host bookkeeping after its last `CALL`: what each unit's cache holds once the
+    /// trace has copied its own programs in. The card runs the trace meanwhile.
+    ReplayRecords,
 }
 
 impl HostStage {
-    pub const ALL: [HostStage; 21] = [
+    pub const ALL: [HostStage; 22] = [
         HostStage::Enqueue,
         HostStage::Segments,
         HostStage::Ensure,
@@ -1531,6 +1534,7 @@ impl HostStage {
         HostStage::ReplayScan,
         HostStage::ReplayCatchUp,
         HostStage::ReplayCall,
+        HostStage::ReplayRecords,
     ];
 
     /// The stage whose time this one's is part of, `None` for one that is part of no other. Only
@@ -1550,7 +1554,11 @@ impl HostStage {
             | S::List
             | S::Barrier
             | S::Drain => Some(S::Enqueue),
-            S::ReplayTwins | S::ReplayCheck | S::ReplayCatchUp | S::ReplayCall => Some(S::Replay),
+            S::ReplayTwins
+            | S::ReplayCheck
+            | S::ReplayCatchUp
+            | S::ReplayCall
+            | S::ReplayRecords => Some(S::Replay),
             S::ReplayEnsure | S::ReplayScan | S::Restore => Some(S::ReplayCheck),
             S::RestoreDrain | S::RestoreQueue => Some(S::Restore),
         }
@@ -1612,6 +1620,7 @@ impl HostTimes {
             (us(S::Restore) - us(S::RestoreDrain) - us(S::RestoreQueue)).max(0.0);
         p[P::CatchUp as usize] = us(S::ReplayCatchUp);
         p[P::Call as usize] = us(S::ReplayCall);
+        p[P::Records as usize] = us(S::ReplayRecords);
         p
     }
 }
@@ -8055,6 +8064,7 @@ impl<T: Transport> Session<T> {
                 wait[tt_isa::dm::BARRIER_STANDS_FOR] = ops - uc.barriers_accounted;
                 uc.barriers_accounted = ops;
                 uc.stream.push(wait);
+                uc.closing += 1;
             }
         }
         let held: Vec<Vec<(u64, u64)>> = capture
@@ -8770,6 +8780,8 @@ impl<T: Transport> Session<T> {
             sections: uc.sections.clone(),
             composition,
             top_level_entries: top as u32,
+            top_level_padding: (top - uc.stream.len()) as u32,
+            closing_entries: uc.closing,
             gddr_bytes: range.len(),
             barriers: barrier_entries(&uc.stream),
             stream: region,
@@ -8888,10 +8900,7 @@ impl<T: Transport> Session<T> {
         };
         let barrier_base = self.barriers;
         let ran: Vec<bool> = calls.iter().map(Option::is_some).collect();
-        let Session {
-            dev, units, traces, ..
-        } = self;
-        let t = &traces[&id.0];
+        let Session { dev, units, .. } = self;
         if let Some(w) = window {
             for unit in units.iter() {
                 if let (Some(r), Some(_)) = (unit.resident.as_ref(), unit.mover.as_ref()) {
@@ -8928,6 +8937,10 @@ impl<T: Transport> Session<T> {
             // the host.
             r.forget_tile_state();
         }
+        self.stage(HostStage::ReplayCall, start_calls);
+        let records = self.mark();
+        let Session { units, traces, .. } = self;
+        let t = &traces[&id.0];
         // A segmented trace's copies, in the order its stream makes them: what the unit's cache
         // holds once it has run, what it evicts fenced while it may still run. Host bookkeeping
         // only, done once every unit's `CALL` is queued: between the `CALL`s it held each later
@@ -8947,7 +8960,7 @@ impl<T: Transport> Session<T> {
                 }
             }
         }
-        self.stage(HostStage::ReplayCall, start_calls);
+        self.stage(HostStage::ReplayRecords, records);
         // The arrivals the capture counted: each captured barrier's units.
         self.barriers = self.barriers.wrapping_add(barriers);
         if barriers > 0 {
@@ -9277,7 +9290,7 @@ impl<T: Transport> Session<T> {
         // over what a paused capture protects (`Session::paused`), which it still runs.
         let segmented = !ut.stream_programs.is_empty();
         if segmented {
-            let scan = std::time::Instant::now();
+            let scan = profiled.then(std::time::Instant::now);
             let cache = &self.units[u].programs;
             let crossed = ut
                 .programs
@@ -9292,7 +9305,7 @@ impl<T: Transport> Session<T> {
                      paused capture protects"
                 )));
             }
-            if profiled {
+            if let Some(scan) = scan {
                 let now = self.dev.traffic();
                 self.stage(HostStage::ReplayScan, (scan, now));
             }
@@ -9603,6 +9616,8 @@ impl<T: Transport> Session<T> {
                 Some(trace::UnitFootprint {
                     stream: ut.composition.clone(),
                     top_level_entries: ut.top_level_entries,
+                    top_level_padding: ut.top_level_padding,
+                    closing_entries: ut.closing_entries,
                     gddr_bytes: ut.gddr_bytes,
                     program_store_bytes: ut
                         .program_store
@@ -15021,19 +15036,7 @@ impl<T: Transport> Session<T> {
                 Ok::<_, TensorError>((chosen.0, [auto, median(&chosen.2)]))
             })
         });
-        let (choice, times) = match timed.and_then(|r| r).and_then(|r| r) {
-            Ok((c, t)) => (c, Some(t)),
-            Err(e) => {
-                // Not silent: the product then runs `Auto`'s block for the rest of the process.
-                eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {:?} on {} units not measured ({e}); it runs \
-                     Auto's block {:?}",
-                    q.tiles, q.units, first.block
-                );
-                (first, None)
-            }
-        };
-        tensor::note_measured(q, Some(choice), times);
+        tensor::note_measurement(q, first, timed.and_then(|r| r).and_then(|r| r));
     }
 
     /// Run `f` with the profile mode, or a bare profile, suspended: nothing `f` runs is stamped,

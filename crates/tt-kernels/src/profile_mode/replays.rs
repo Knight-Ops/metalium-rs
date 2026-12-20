@@ -21,13 +21,14 @@ pub enum Phase {
     Queue,
     CatchUp,
     Call,
+    Records,
     Other,
     Card,
     Stamps,
 }
 
 impl Phase {
-    pub const ALL: [Phase; 12] = [
+    pub const ALL: [Phase; 13] = [
         Phase::Between,
         Phase::Twins,
         Phase::Ensure,
@@ -37,6 +38,7 @@ impl Phase {
         Phase::Queue,
         Phase::CatchUp,
         Phase::Call,
+        Phase::Records,
         Phase::Other,
         Phase::Card,
         Phase::Stamps,
@@ -54,6 +56,7 @@ impl Phase {
             Phase::Queue => "restore_queue",
             Phase::CatchUp => "catch_up",
             Phase::Call => "call",
+            Phase::Records => "records",
             Phase::Other => "other",
             Phase::Card => "card",
             Phase::Stamps => "stamps",
@@ -76,9 +79,31 @@ impl Phase {
             Phase::Queue => "queueing the copies that put programs back",
             Phase::CatchUp => "units that sat out barriers told to wait for them",
             Phase::Call => "starting the trace on every unit",
+            Phase::Records => {
+                "the host's own records of the programs the trace copies in as it runs, made after the \
+                 last unit was started"
+            }
             Phase::Other => "the rest of starting the replay: a remainder",
             Phase::Card => "waiting for the card to finish",
             Phase::Stamps => "reading the profile's stamps back, which only a profiled run pays",
+        }
+    }
+
+    /// What the card does meanwhile. A profiled replay runs alone, so nothing of the replay before it
+    /// is left: the card is idle until the trace starts, but for the copies that put programs back.
+    pub const fn card(self) -> &'static str {
+        match self {
+            Phase::Between
+            | Phase::Twins
+            | Phase::Ensure
+            | Phase::Scan
+            | Phase::Restore
+            | Phase::Queue
+            | Phase::CatchUp
+            | Phase::Other
+            | Phase::Stamps => "idle",
+            Phase::Drain | Phase::Records | Phase::Card => "running",
+            Phase::Call => "starting",
         }
     }
 }
@@ -159,8 +184,8 @@ impl ProfileReport {
              column counts). The phases follow one another, so they add up. `lead`: of the replays \
              that put programs back, the part after unit 0 had its first list, which it waited \
              through.\n\n\
-             | phase | all {} replays, ms in total | {} that put programs back | of it, lead | {} \
-             that did not |\n|---|--:|--:|--:|--:|",
+             | phase | the card | all {} replays, ms in total | {} that put programs back | of it, \
+             lead | {} that did not |\n|---|---|--:|--:|--:|--:|",
             all.len(),
             back.len(),
             rest.len(),
@@ -173,8 +198,9 @@ impl ProfileReport {
             }
             let _ = writeln!(
                 out,
-                "| {} | {:.1} | {:.3} | {:.3} | {:.3} |",
+                "| {} | {} | {:.1} | {:.3} | {:.3} | {:.3} |",
                 p.name(),
+                p.card(),
                 total / 1e3,
                 mean(&back, &|r| r.phases[i]),
                 mean(&back, &|r| r.lead_phases[i]),
@@ -184,7 +210,7 @@ impl ProfileReport {
         let sum = |v: &Phases| v.iter().sum::<f64>();
         let _ = writeln!(
             out,
-            "| sum | {:.1} | {:.3} | {:.3} | {:.3} |",
+            "| sum | | {:.1} | {:.3} | {:.3} | {:.3} |",
             all.iter().map(|r| sum(&r.phases)).sum::<f64>() / 1e3,
             mean(&back, &|r| sum(&r.phases)),
             mean(&back, &|r| sum(&r.lead_phases)),
@@ -193,10 +219,41 @@ impl ProfileReport {
         let lead = |v: &[&super::ReplayRecord]| mean(v, &|r| self.us(r.lead.unwrap_or(0)));
         let _ = writeln!(
             out,
-            "| unit 0's wait before the replay, on the card | | | {:.3} | {:.3} |\n",
+            "| unit 0's wait before the replay, on the card | | | | {:.3} | {:.3} |\n",
             lead(&back),
             lead(&rest),
         );
+        // The two sides of one wait: what the host was doing, and how long the card waited.
+        if !back.is_empty() {
+            let steps: Vec<(Phase, f64)> = Phase::ALL
+                .into_iter()
+                .filter(|p| p.card() == "idle")
+                .map(|p| (p, mean(&back, &|r| r.lead_phases[p as usize])))
+                .filter(|(_, ms)| *ms >= 0.05)
+                .collect();
+            let named: Vec<String> = steps
+                .iter()
+                .map(|(p, ms)| format!("{} {ms:.1}", p.name()))
+                .collect();
+            let _ = writeln!(
+                out,
+                "Before its first op the card sat idle for {:.1} ms a replay that put programs back. The \
+                 host's steps in that time add up to {:.1} ms: {}.",
+                lead(&back),
+                steps.iter().map(|(_, ms)| ms).sum::<f64>(),
+                if named.is_empty() { "none over 0.05 ms".into() } else { named.join(", ") },
+            );
+        }
+        let every: Vec<_> = all.iter().collect();
+        let after = mean(&every, &|r| r.phases[Phase::Records as usize]);
+        if after > 0.0 {
+            let _ = writeln!(
+                out,
+                "After the last unit was started the host still worked for {after:.1} ms a replay, \
+                 while the card ran. A run is not held back by it until a replay takes less than that."
+            );
+        }
+        out.push('\n');
         for p in Phase::ALL {
             if all.iter().any(|r| r.phases[p as usize] > 0.0) {
                 let _ = writeln!(out, "- `{}`: {}.", p.name(), p.meaning());
@@ -318,6 +375,7 @@ mod tests {
         let mut phases = Phases::default();
         phases[Phase::Between as usize] = 2000.0;
         phases[Phase::Restore as usize] = restore_us;
+        phases[Phase::Records as usize] = 1000.0;
         phases[Phase::Card as usize] = 5000.0;
         let mut lead_phases = Phases::default();
         lead_phases[Phase::Restore as usize] = restore_us;
@@ -373,14 +431,25 @@ mod tests {
         let mut out = String::new();
         report.phases_table(&mut out, &t);
         assert!(
-            out.contains("| restore | 1.0 | 1.000 | 1.000 | 0.000 |"),
+            out.contains("| restore | idle | 1.0 | 1.000 | 1.000 | 0.000 |"),
             "{out}"
         );
         assert!(
-            out.contains("| sum | 29.0 | 8.000 | 1.000 | 7.000 |"),
+            out.contains("| sum | | 33.0 | 9.000 | 1.000 | 8.000 |"),
             "{out}"
         );
-        assert!(out.contains("on the card | | | 1.000 | 0.000 |"), "{out}");
+        assert!(out.contains("on the card | | | | 1.000 | 0.000 |"), "{out}");
+        assert!(
+            out.contains("idle for 1.0 ms a replay that put programs back"),
+            "{out}"
+        );
+        assert!(out.contains("add up to 1.0 ms: restore 1.0."), "{out}");
+        // The host's work under a running card is not in the card's wait.
+        assert!(
+            out.contains("| records | running | 4.0 | 1.000 | 0.000 | 1.000 |"),
+            "{out}"
+        );
+        assert!(out.contains("still worked for 1.0 ms a replay"), "{out}");
         let mut out = String::new();
         report.reloads_table(&mut out, &t, &|id| format!("T{id}"));
         assert!(out.contains("1 of 4 replays began"), "{out}");

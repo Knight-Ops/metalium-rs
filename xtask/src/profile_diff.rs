@@ -63,6 +63,8 @@ struct Op {
     read: f64,
     write: f64,
     reads: f64,
+    /// Of `read`, the bytes whose addresses are known: what `distinct` is counted of.
+    placed: f64,
     /// Distinct bytes read and written, where recorded.
     distinct: Option<[f64; 2]>,
 }
@@ -213,6 +215,7 @@ fn profile(ops: &Tsv, replays: &Tsv) -> BTreeMap<String, Trace> {
             read: n("read_bytes") - n("program_bytes"),
             write: n("write_bytes"),
             reads: n("reads"),
+            placed: n("read_bytes") - n("program_bytes") - n("hidden_read_bytes"),
             distinct: distinct.map(|(r, w)| [r, w]),
         });
     }
@@ -346,6 +349,7 @@ struct Side {
     us: f64,
     read: f64,
     write: f64,
+    placed: f64,
     distinct: Option<[f64; 2]>,
     names: Vec<String>,
 }
@@ -376,6 +380,7 @@ impl Side {
             us: known.iter().fold(0.0, |s, o| s + o.span_us),
             read: known.iter().fold(0.0, |s, o| s + o.read),
             write: known.iter().fold(0.0, |s, o| s + o.write),
+            placed: known.iter().fold(0.0, |s, o| s + o.placed),
             distinct,
             names,
         }
@@ -406,7 +411,7 @@ impl Side {
 
     fn times_over(&self) -> String {
         match self.distinct {
-            Some([r, _]) if r > 0.0 => format!("{:.1}", self.read / r),
+            Some([r, _]) if r > 0.0 => format!("{:.1}", self.placed / r),
             Some(_) => "-".into(),
             None => "not recorded".into(),
         }
@@ -485,11 +490,11 @@ fn because(old: &Side, new: &Side) -> String {
         new.us
     );
     match new.distinct {
-        Some([r, _]) if r > 0.0 && new.read > 2.0 * r => {
+        Some([r, _]) if r > 0.0 && new.placed > 2.0 * r => {
             s += &format!(
                 " They are the same {:.1} MB, {:.1} times over.",
                 mb(r),
-                new.read / r
+                new.placed / r
             );
         }
         None if new.write > 0.0 && new.read > 4.0 * new.write => {

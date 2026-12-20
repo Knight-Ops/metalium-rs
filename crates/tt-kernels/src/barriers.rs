@@ -243,10 +243,7 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 out.push(Access::Unknown);
                 return;
             };
-            if matches!(
-                head[0],
-                record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
-            ) {
+            if crate::trace::placed_by_index(head[0]) {
                 indexed(rec, out);
             } else if head[0] != record::POKE_RUN
                 && record::expand(rec, |w| {

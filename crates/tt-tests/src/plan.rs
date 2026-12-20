@@ -406,6 +406,8 @@ pub struct OpRow {
     pub gddr_write_distinct: u64,
     /// How its reads go back to the same memory.
     pub reuse: tt_kernels::profile_mode::Reuse,
+    /// What it moves at rows an index on the card chooses: counted at most, addresses not known.
+    pub hidden: tt_kernels::profile_mode::Hidden,
     /// How its products were cut into work.
     pub products: Vec<tt_kernels::tensor::ProductPlan>,
     /// GDDR reads and bytes (read and written) by channel.
@@ -479,6 +481,7 @@ impl OpRow {
             gddr_read_distinct: op.distinct[0],
             gddr_write_distinct: op.distinct[1],
             reuse: op.reuse,
+            hidden: op.bytes.hidden,
             products: op.products.clone(),
             channels: core::array::from_fn(|c| {
                 let bytes: u64 = op.bytes.endpoint[c].iter().sum();
@@ -567,7 +570,7 @@ impl OpRow {
                     "block": p.block,
                     "chunks": p.chunks,
                     "jobs": p.jobs,
-                    "by": p.by,
+                    "by": p.by.to_string(),
                     "model_us": p.model_ns.map(|n| n as f64 / 1e3),
                     "tied": p.tied,
                     "fewest": rival(&p.fewest),
@@ -579,6 +582,13 @@ impl OpRow {
         v["hottest_reads"] = serde_json::json!(self.reuse.hottest);
         v["hottest_bytes"] = serde_json::json!(self.reuse.hottest_bytes);
         v["hottest_channel"] = serde_json::json!(self.reuse.hottest_channel);
+        // Moves at rows an index on the card chooses: in no figure by address or channel.
+        v["addresses_not_known"] = serde_json::json!({
+            "reads": self.hidden.reads,
+            "read": self.hidden.read,
+            "writes": self.hidden.writes,
+            "write": self.hidden.write,
+        });
         v["read_back"] = serde_json::json!(self.reuse.read_back);
         v["channel_reads"] = serde_json::json!(self.channels.map(|c| c.0));
         v["channel_bytes"] = serde_json::json!(self.channels.map(|c| c.1));
@@ -765,8 +775,8 @@ pub fn write_plan(
                 })
             })
             .collect();
-        // Each unit's slots by core and kind, summed over the ops: what its `entries` hold less the
-        // padding.
+        // Each unit's slots by core and kind, summed over the ops: what its `entries` hold less its
+        // own stream's padding and closing wait.
         let mut kinds =
             vec![tt_kernels::profile_mode::entries::Kinds::default(); t.footprint.len()];
         for (u, b) in t.ops.iter().flat_map(|op| &op.unit_bytes) {
@@ -786,10 +796,13 @@ pub fn write_plan(
                     "entries": f.stream.entries,
                     "padding": f.stream.padding,
                     "in_no_op": i64::from(f.stream.entries)
-                        - i64::from(f.stream.padding)
+                        - i64::from(f.top_level_padding)
+                        - i64::from(f.closing_entries)
                         - counted as i64,
                     "kinds": kinds_json(&kinds[u]),
                     "top_level_entries": f.top_level_entries,
+                    "top_level_padding": f.top_level_padding,
+                    "closing_entries": f.closing_entries,
                     "gddr_bytes": f.gddr_bytes,
                     "program_store_bytes": f.program_store_bytes,
                     "programs": f.programs,

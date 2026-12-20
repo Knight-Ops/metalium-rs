@@ -226,7 +226,8 @@ pub fn excess_bytes(o: &OpInfo) -> u64 {
         0 => 0,
         distinct => moved.saturating_sub(distinct),
     };
-    of(o.bytes.tensor_read(), o.distinct_read) + of(o.bytes.write, o.distinct_write)
+    let [read, write] = o.bytes.placed();
+    of(read, o.distinct_read) + of(write, o.distinct_write)
 }
 
 /// How often an op reads one address before [`ProfileReport`] lists it: more than eight times a unit
@@ -238,9 +239,10 @@ pub const REREAD: f64 = 2.0;
 
 /// Whether an op reads or writes the same bytes more than [`REREAD`] times over.
 pub fn rereads(o: &OpInfo) -> bool {
+    let [read, write] = o.bytes.placed();
     [
-        times_over(o.bytes.tensor_read(), o.distinct_read),
-        times_over(o.bytes.write, o.distinct_write),
+        times_over(read, o.distinct_read),
+        times_over(write, o.distinct_write),
     ]
     .into_iter()
     .flatten()
@@ -464,7 +466,8 @@ impl ProfileReport {
             t.ops.len(),
         );
         for (i, o) in hot.into_iter().take(25) {
-            let (r, reads) = (&o.reuse, o.bytes.reads - o.bytes.program_reads);
+            let reads = o.bytes.reads - o.bytes.program_reads - o.bytes.hidden.reads;
+            let r = &o.reuse;
             let _ = writeln!(
                 out,
                 "| {i} | {} | {} | {reads} | {} | {:.1} | {} | {} | {} |",
@@ -519,17 +522,58 @@ impl ProfileReport {
             times_over(moved, distinct).map_or("-".to_string(), |t| format!("{t:.1}"))
         };
         for (i, o) in ops.into_iter().take(25) {
+            let [read, write] = o.bytes.placed();
             let _ = writeln!(
                 out,
                 "| {i} | {} | {} | {:.2} | {:.2} | {} | {:.2} | {:.2} | {} |",
                 named(o.label),
                 o.what,
-                o.bytes.tensor_read() as f64 / 1e6,
+                read as f64 / 1e6,
                 o.distinct_read as f64 / 1e6,
-                times(o.bytes.tensor_read(), o.distinct_read),
-                o.bytes.write as f64 / 1e6,
+                times(read, o.distinct_read),
+                write as f64 / 1e6,
                 o.distinct_write as f64 / 1e6,
-                times(o.bytes.write, o.distinct_write),
+                times(write, o.distinct_write),
+            );
+        }
+    }
+
+    /// The ops that move rows or blocks an index on the card chooses: how much is counted, where is
+    /// not, so the tables by channel and by address leave these moves out.
+    pub(super) fn hidden_table(&self, out: &mut String, t: &TraceSamples) {
+        let mut ops: Vec<(usize, &OpInfo)> = t
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.bytes.hidden != Default::default())
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        ops.sort_by_key(|(_, o)| std::cmp::Reverse(o.bytes.hidden.read + o.bytes.hidden.write));
+        let _ = writeln!(
+            out,
+            "\nIndices held on the card, addresses not known: {} of {} ops move rows or blocks that \
+             an index on the card chooses. How much they move is counted, at most (an index that \
+             repeats is written once, an empty page is not read). Where is not known here, so these \
+             moves are in no table by channel, by address or of the same bytes moved again.\n\n\
+             | op | label | what | reads | read MB | bytes a read | writes | write MB |\n\
+             |--:|---|---|--:|--:|--:|--:|--:|",
+            ops.len(),
+            t.ops.len(),
+        );
+        for (i, o) in ops.into_iter().take(25) {
+            let h = &o.bytes.hidden;
+            let _ = writeln!(
+                out,
+                "| {i} | {} | {} | {} | {:.2} | {:.0} | {} | {:.2} |",
+                named(o.label),
+                o.what,
+                h.reads,
+                h.read as f64 / 1e6,
+                h.read as f64 / h.reads.max(1) as f64,
+                h.writes,
+                h.write as f64 / 1e6,
             );
         }
     }
@@ -906,5 +950,120 @@ mod tests {
             (16_386, 57_344, 64)
         );
         assert_eq!((r.hottest_channel, r.read_back), (0, 64));
+    }
+
+    /// Records whose rows or block an index on the card chooses, at indices that are not zero: what
+    /// is counted is what the mover moves at those indices, no channel or address is claimed for
+    /// it, and an indexed gather's `A`, which no index moves, keeps its place. **Controls:** the
+    /// mover's own addresses differ from the host's at index 0, which would have been claimed; and
+    /// a repeated index writes less than is counted, never more.
+    #[test]
+    fn rows_an_index_chooses_are_counted_and_not_placed() {
+        use tt_isa::dm::{face_index, record, TILE_SLOT};
+        const IDX: u32 = 0x3_0000;
+        let x = record::TensorRef {
+            n: 8,
+            channels: core::array::from_fn(|c| c as u8),
+            base: [0x10_0000; 8],
+            ct: 2,
+            ..Default::default()
+        };
+        let [x0, x1] = x.encode();
+        let word = |r: u32| IDX + 16 + 4 * face_index(0, r as usize) as u32;
+        // What the mover emits when its L1 holds `ids`.
+        let mover = |rec: &[[u32; 8]], ids: &[u32], write: bool| {
+            let index = |at| {
+                let r = (0..32).find(|&r| word(r) == at).expect("an index's word");
+                ids[r as usize]
+            };
+            let mut out: Vec<[u32; 8]> = Vec::new();
+            let emit = |e| {
+                out.push(e);
+                Ok(())
+            };
+            match write {
+                true => record::expand_writes(rec, index, emit),
+                false => record::expand_reads(rec, index, emit),
+            }
+            .unwrap();
+            out
+        };
+        let count = |rec: &[[u32; 8]]| {
+            let (mut b, mut t) = (OpBytes::default(), Touched::default());
+            b.count_on(rec, None, Core::B, Some(&mut t));
+            (b, t)
+        };
+        let bytes = |moves: &[[u32; 8]]| moves.iter().map(|e| u64::from(e[5])).sum::<u64>();
+        let places = |moves: &[[u32; 8]]| {
+            let mut p: Vec<_> = moves.iter().map(|e| (e[1], e[3])).collect();
+            p.sort_unstable();
+            p.dedup();
+            p
+        };
+        // Rows of every tile row and channel, no two alike.
+        let ids: Vec<u32> = (0..32).map(|r| (r * 37 + 5) % 256).collect();
+        let zeros = [0; 32];
+
+        let select = [
+            [record::SELECT_ROWS, IDX, 32, 256, 0, 2, 0x2_0000, 0],
+            x0,
+            x1,
+        ];
+        let (b, mut t) = count(&select);
+        let moved = mover(&select, &ids, false);
+        assert_eq!((b.reads, b.read), (moved.len() as u64, bytes(&moved)));
+        assert_eq!((b.hidden.reads, b.hidden.read), (b.reads, b.read));
+        assert_eq!((b.channel_reads, b.placed()), ([0; CHANNELS], [0, 0]));
+        assert_eq!((t.reuse(), t.distinct()), (Reuse::default(), [0, 0]));
+        assert!(places(&moved).len() > 8 * places(&mover(&select, &zeros, false)).len());
+
+        let scatter = [
+            [record::SCATTER_ROWS, IDX, 32, 256, 0, 2, 0x2_0000, 0],
+            x0,
+            x1,
+        ];
+        let (b, t) = count(&scatter);
+        let moved = mover(&scatter, &ids, true);
+        assert_eq!((b.writes, b.write), (moved.len() as u64, bytes(&moved)));
+        assert_eq!((b.hidden.writes, b.hidden.write), (b.writes, b.write));
+        assert_eq!((b.channel_writes, t.distinct()), ([0; CHANNELS], [0, 0]));
+        // A run of rows goes as whole tiles: fewer writes of the same bytes.
+        let run: Vec<u32> = (64..96).collect();
+        assert_eq!(bytes(&mover(&scatter, &run, true)), b.write);
+        // The host's own expansion, and any repeat, write less.
+        assert_eq!(bytes(&mover(&scatter, &zeros, true)), b.write / 32);
+
+        let kt = 2;
+        let gather = [
+            [
+                record::GATHER_INDEXED,
+                kt << 8,
+                0x2_0000,
+                0x6_0000,
+                0,
+                1,
+                0,
+                2,
+            ],
+            x0,
+            x1,
+            x0,
+            x1,
+            [IDX, 7, kt, 4, record::GATHER_INDEXED_ROWS, 0, 0, 0],
+        ];
+        let (b, t) = count(&gather);
+        let moved = mover(
+            &gather,
+            &{
+                let mut i = zeros;
+                i[7] = 3;
+                i
+            },
+            false,
+        );
+        assert_eq!((b.reads, b.read), (moved.len() as u64, bytes(&moved)));
+        let (a, kt) = (u64::from(kt) * TILE_SLOT, u64::from(kt));
+        assert_eq!((b.hidden.reads, b.hidden.read), (2 * kt, 2 * a));
+        assert_eq!((b.placed(), t.distinct()), ([a, 0], [a, 0]));
     }
 }

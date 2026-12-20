@@ -66,6 +66,25 @@ impl ProfileReport {
         }
         let over = |o: &(usize, f64, f64, Option<f64>)| o.3.map_or(0.0, |m| o.1 - m);
         ops.sort_by(|a, b| over(b).total_cmp(&over(a)));
+        let mut sources = std::collections::BTreeMap::<_, (usize, f64)>::new();
+        for (i, span, ..) in &ops {
+            let products = &t.ops[*i].products;
+            for p in products {
+                let e = sources.entry(p.by).or_default();
+                e.0 += 1;
+                // An op of several products is shared out evenly: their own times are not known.
+                e.1 += span / products.len() as f64;
+            }
+        }
+        let sources: Vec<String> = sources
+            .iter()
+            .map(|(by, (n, us))| format!("{by}: {n} products in {us:.1} us of ops"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "\nWho chose each product's block (an op of several is shared out evenly). {}.",
+            sources.join("; ")
+        );
         let modelled: Vec<_> = ops.iter().filter_map(|o| Some((o.1, o.3?))).collect();
         let _ = writeln!(
             out,
@@ -130,7 +149,7 @@ impl ProfileReport {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::tensor::{ProductPlan, Rival};
+    use crate::tensor::{BlockSource, ProductPlan, Rival};
 
     /// Qwen4's inject product, 8 x 256 x 1 tiles in blocks of 1 x 3 x 1 on eight units: 86 chunks a
     /// job, 394 us of work, 4.6 us a chunk, where the model said 299.6 and 14 other blocks tied.
@@ -145,7 +164,7 @@ mod tests {
             block: [1, 3, 1],
             chunks: 86,
             jobs: 8,
-            by: "model",
+            by: BlockSource::Unmeasured,
             model_ns: Some(299_600),
             tied: 15,
             fewest: Some(Rival {
@@ -188,8 +207,12 @@ mod tests {
         assert!(
             out.contains(
                 "| 0 | inject | 400.0 | 299.6 | 1.3 | 8x256x1 | block stream | 1x3x1 | 86 | 1 | \
-                 4.58 | model | 15 | 1x128x1, 2 chunks, 299.6 us | - |"
+                 4.58 | planner, not measured | 15 | 1x128x1, 2 chunks, 299.6 us | - |"
             ),
+            "{out}"
+        );
+        assert!(
+            out.contains("planner, not measured: 1 products in 400.0 us of ops"),
             "{out}"
         );
         assert!(!out.contains("| 1 | other |"), "{out}");
