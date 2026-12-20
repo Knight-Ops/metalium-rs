@@ -2156,6 +2156,60 @@ enum Pending {
 /// catch-up list before a replay and the replay's own list.
 const WINDOW_EVENTS: u32 = (tt_isa::mailbox::TRACE_BUFFER_BYTES / 16) as u32 - 96;
 
+/// The end of the window that starts timing at op `first` of a trace whose ops stamp `stamps` events
+/// on their busiest units: the most ops whose stamps, with the op before the first, fit the buffer.
+fn window_end(stamps: &[u32], first: usize) -> usize {
+    let mut events = if first == 0 { 4 } else { stamps[first - 1] };
+    let mut end = first;
+    while end < stamps.len() && events + stamps[end] <= WINDOW_EVENTS {
+        events += stamps[end];
+        end += 1;
+    }
+    end.max(first + 1).min(stamps.len())
+}
+
+/// The replays that stamp every op of such a trace once: its windows.
+fn windows(stamps: &[u32]) -> usize {
+    let (mut first, mut n) = (0, 0);
+    while first < stamps.len() {
+        first = window_end(stamps, first);
+        n += 1;
+    }
+    n
+}
+
+/// The share of a replay's time on the card under which a profile says that it is partial
+/// ([`ProfileReport::thin_coverage`]).
+pub const COVERED_SHARE: f64 = 0.9;
+
+/// A trace its profile covers too little of ([`ProfileReport::thin_coverage`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThinCoverage {
+    pub trace: u64,
+    /// The covered ops' spans over the replay's time on the card.
+    pub share: f64,
+    pub covered: usize,
+    pub ops: usize,
+    pub replays: usize,
+    /// The replays that would stamp every op once.
+    pub needed: usize,
+}
+
+impl std::fmt::Display for ThinCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this profile covers {:.0}% of the replay's time on the card ({} of {} ops); {} replays \
+             were stamped and one pass takes {}.",
+            100.0 * self.share,
+            self.covered,
+            self.ops,
+            self.replays,
+            self.needed
+        )
+    }
+}
+
 /// The profile mode's state in a session: see the module documentation.
 #[derive(Debug)]
 pub struct Profiler {
@@ -2235,13 +2289,7 @@ impl Profiler {
         }
         let first = t.cursor;
         let lo = first.saturating_sub(1);
-        let mut events = if first == 0 { 4 } else { t.stamps[lo] };
-        let mut end = first;
-        while end < n && events + t.stamps[end] <= WINDOW_EVENTS {
-            events += t.stamps[end];
-            end += 1;
-        }
-        let end = end.max(first + 1).min(n);
+        let end = window_end(&t.stamps, first);
         t.cursor = if end >= n { 0 } else { end };
         self.pending = Some(Pending::Replay {
             trace,
@@ -4264,6 +4312,29 @@ impl ProfileReport {
         (!v.is_empty()).then(|| self.us(median(v)))
     }
 
+    /// The traces whose covered spans are under [`COVERED_SHARE`] of their replay's time on the
+    /// card: what such a trace's tables leave out is larger than what they explain. A trace whose
+    /// replays were never timed whole has no share, and is not named.
+    pub fn thin_coverage(&self) -> Vec<ThinCoverage> {
+        let of = |(&trace, t): (&u64, &TraceSamples)| {
+            let walls: Vec<u64> = t.replay_records.iter().filter_map(|r| r.wall).collect();
+            if walls.is_empty() || !t.segmented {
+                return None;
+            }
+            let spans: u64 = t.medians().iter().flatten().map(|m| m.span).sum();
+            let share = spans as f64 / median(walls).max(1) as f64;
+            (share < COVERED_SHARE).then(|| ThinCoverage {
+                trace,
+                share,
+                covered: t.covered(),
+                ops: t.ops.len(),
+                replays: t.replays as usize,
+                needed: windows(&t.stamps),
+            })
+        };
+        self.traces.iter().filter_map(of).collect()
+    }
+
     /// The report as markdown: eager ops by label, then each trace by label and its costliest ops.
     /// `name` names a trace by its session id.
     pub fn summary(&self, name: &dyn Fn(u64) -> String) -> String {
@@ -4297,6 +4368,7 @@ impl ProfileReport {
                     .join(", ")
             );
         }
+        let thin = self.thin_coverage();
         for (&id, t) in &self.traces {
             let medians = t.medians();
             let sum: u64 = medians.iter().flatten().map(|m| m.span).sum();
@@ -4322,6 +4394,9 @@ impl ProfileReport {
                 t.stamps.iter().max().copied().unwrap_or(0),
                 t.unit_mismatches,
             );
+            if let Some(thin) = thin.iter().find(|c| c.trace == id) {
+                let _ = writeln!(out, "**Warning: {thin}**\n");
+            }
             self.wall_lines(&mut out, t, sum);
             let rows = by_label(
                 t.ops
@@ -6160,6 +6235,8 @@ mod tests {
         assert!(s.contains("**151.0 us** on unit 0"), "{s}");
         assert!(s.contains("**1.0 us** is in no covered span"), "{s}");
         assert!(!s.contains("Ops no replay stamped"), "{s}");
+        assert!(report.thin_coverage().is_empty(), "150 of 151 us");
+        assert!(!s.contains("Warning"), "{s}");
         let tsv = report.replays_tsv(&|_| "T".into());
         assert_eq!(tsv.lines().count(), 2, "{tsv}");
         assert!(
@@ -6168,6 +6245,52 @@ mod tests {
             ),
             "{tsv}"
         );
+    }
+
+    /// A profile that stopped after one window of three says so, with the replays it would take.
+    /// **Control:** once every op is stamped, it says nothing.
+    #[test]
+    fn a_partial_profile_says_what_it_covers() {
+        let mut p = three_ops();
+        p.traces.get_mut(&7).unwrap().stamps = vec![WINDOW_EVENTS - 4, WINDOW_EVENTS, 9];
+        assert_eq!(windows(&p.traces[&7].stamps), 3);
+        let seen: Vec<u32> = (0..3)
+            .map(|_| {
+                let w = p.next_window(7);
+                p.pending = None;
+                w >> 16
+            })
+            .collect();
+        assert_eq!(seen, [1, 2, 3], "the windows counted are the windows taken");
+        p.next_window(7);
+        p.drained(&[replay(), replay()]);
+        // `replay` stamps all three ops, the window only the first.
+        for ops in &mut p.traces.get_mut(&7).unwrap().samples[1..] {
+            ops.clear();
+        }
+        let report = |p: &Profiler| ProfileReport {
+            ticks_per_us: 1.0,
+            traces: p.traces.clone(),
+            ..Default::default()
+        };
+        let thin = report(&p).thin_coverage();
+        assert_eq!(thin.len(), 1);
+        assert_eq!(
+            (thin[0].trace, thin[0].covered, thin[0].ops),
+            (7, p.traces[&7].covered(), 3)
+        );
+        assert_eq!((thin[0].replays, thin[0].needed), (1, 3));
+        assert!(thin[0].share < COVERED_SHARE, "{thin:?}");
+        let s = report(&p).summary(&|_| "T".into());
+        assert!(s.contains("**Warning: this profile covers"), "{s}");
+        assert!(
+            s.contains("1 replays were stamped and one pass takes 3"),
+            "{s}"
+        );
+        let mut whole = three_ops();
+        whole.next_window(7);
+        whole.drained(&[replay(), replay()]);
+        assert!(report(&whole).thin_coverage().is_empty());
     }
 
     /// The negative control: a replay whose stamps outran unit 0's buffer attributes nothing (its

@@ -13,7 +13,7 @@
 //!
 //! Modes (`read_loop::mode`): the mover's default issue (every initiator register),
 //! the X6 fast path, and a replay of requests the host encoded into a table (the
-//! thinnest interpreter there is), and the mover's own decode and validation
+//! thinnest interpreter there is), once or many times over, and the mover's own decode and validation
 //! of shipped list entries without its loop (`mode::DECODED`).
 
 #![no_std]
@@ -101,19 +101,26 @@ fn repetition(m: u32, count: u32, txn: TxnId) {
                 }
             }
         }
-        mode::TABLE => {
-            for i in 0..count as u64 {
-                let at = rl::TABLE + i * rl::TABLE_STRIDE;
-                noc::issue_dram_on::<false>(
-                    rd(at),
-                    rd(at + 4),
-                    rd(at + 8),
-                    rd(at + 12),
-                    rd(at + 16),
-                    rd(at + 20),
-                    rd(at + 24),
-                    txn,
-                );
+        mode::TABLE | mode::TABLE_LOOP => {
+            let passes = if m == mode::TABLE_LOOP {
+                rd(rl::PASSES)
+            } else {
+                1
+            };
+            for _ in 0..passes {
+                for i in 0..count as u64 {
+                    let at = rl::TABLE + i * rl::TABLE_STRIDE;
+                    noc::issue_dram_on::<false>(
+                        rd(at),
+                        rd(at + 4),
+                        rd(at + 8),
+                        rd(at + 12),
+                        rd(at + 16),
+                        rd(at + 20),
+                        rd(at + 24),
+                        txn,
+                    );
+                }
             }
         }
         _ => {
@@ -144,7 +151,8 @@ pub extern "Rust" fn firmware_main() -> ! {
             finish(0xBAD);
             spin()
         };
-        if reps == 0 || reps > rl::MAX_REPS || count == 0 || count > rl::TABLE_MAX {
+        let no_passes = m == mode::TABLE_LOOP && rd(rl::PASSES) == 0;
+        if reps == 0 || reps > rl::MAX_REPS || count == 0 || count > rl::TABLE_MAX || no_passes {
             finish(0xBAD);
             spin()
         }
