@@ -174,6 +174,32 @@ open: it has not been run.*
 
 What it cannot tell: how long the product alone took when other work was joined to it. The measured time is the whole op's.
 
+## What is the data mover doing while an op runs?
+
+Many ops compute little or nothing: they cut, join and reorder tensors. Their time is the mover's, and knowing only when
+the op began and ended does not say what the mover was busy with. So the mover keeps count itself, on every unit, and the
+report has one table that adds up to the ops' whole time, then the ten classes of ops that took the most.
+
+| if most of the time is | then | and not |
+|---|---|---|
+| waiting for its reads, or for room for more reads | the memory is behind: fewer bytes, or fewer and larger reads | a faster mover |
+| copying words, rearranging tiles | the op's plan makes the mover do work the memory or the compute cores could do: read straight into place, or transpose while computing | more bandwidth |
+| issuing moves | too many small moves: merge them | more bandwidth |
+| waiting for other units | the work is handed from unit to unit, and the one before is late | a change to this unit's list |
+| waiting for the compute cores | the mover is not the cause: look at the product's block and its launches | any change to the mover |
+| the barrier | the slowest unit is done and the others are told | anything inside the op |
+
+The table follows the unit that finished last in each op, because the op is over when that unit is. `waits.tsv` has every op on
+a line, with the mean over all units beside the slowest one. If the slowest unit is far above the mean, the work is uneven, and
+that is the first thing to fix.
+
+**Single moves are not timed one by one.** Timing each would slow the mover's tightest loop. They are what is left when everything else
+is taken away, together with the time the mover needs to step through its list. If that line is large, count the moves
+("the mover's own work") before drawing a conclusion.
+
+The counting costs the mover some time of its own. `TT_PROFILE_TOTALS=0` turns it off, so the same run with and without it shows
+how much.
+
 ## Is everything coming from one memory channel?
 
 Eight channels answer at once only if the reads are spread over them. The report names ops whose busiest channel alone needs
@@ -325,8 +351,8 @@ about 6.3 us for one with a barrier of its own (a point where every unit waits f
 
 ## What none of this can see
 
-The profile knows when each step began and ended. It does not see inside a step: whether the math engine was computing or
-stalled, or whether the mover was waiting for memory or working through its list.
+The profile knows when each step began and ended, and what the mover did meanwhile. It does not see inside the compute cores:
+whether the math engine was computing or stalled.
 
 The chip has hardware counters that can answer part of this, and they are not used yet. They have a limit that matters here. Many
 of our waits are loops in which a processor keeps asking "is it done?". To the hardware that processor is busy, so a counter of

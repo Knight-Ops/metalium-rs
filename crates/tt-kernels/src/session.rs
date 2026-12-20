@@ -3248,6 +3248,30 @@ fn clear_nc_log<T: Transport>(
     dev.write32(window, tile, tt_isa::dm::Mover::NC.at(tt_isa::dm::TRACE), 0)
 }
 
+/// Read B's rows (`tt_isa::dm::b_totals`) and empty the table.
+fn take_totals<T: Transport>(
+    dev: &mut Device<T>,
+    w: &tt_device::Window,
+    tile: NocCoord<Noc0>,
+) -> Result<crate::profile_mode::waits::UnitRows, TransportError> {
+    use tt_isa::dm::{b_totals as bt, BATCH_LOG};
+    let mut head = [0u8; 8];
+    dev.read(w, tile, BATCH_LOG, &mut head)?;
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let (used, lost) = (word(&head[..4]).min(bt::ROWS), word(&head[4..]));
+    if used == 0 && lost == 0 {
+        return Ok(Default::default());
+    }
+    let mut bytes = vec![0u8; (used * bt::ROW_WORDS * 4) as usize];
+    dev.read(w, tile, bt::row(0), &mut bytes)?;
+    dev.write(w, tile, BATCH_LOG, &[0; 8])?;
+    let words: Vec<u32> = bytes.chunks_exact(4).map(word).collect();
+    Ok(crate::profile_mode::waits::UnitRows {
+        rows: crate::profile_mode::waits::Row::parse(&words),
+        lost,
+    })
+}
+
 /// RISCV NC's entry log on `tile` (`tt_isa::dm::nc_log`): its record words and the records it
 /// lost, read and emptied for the next. Read while NC is between lists (after a sync).
 fn take_nc_log<T: Transport>(
@@ -3937,7 +3961,7 @@ impl<T: Transport> Session<T> {
                 let count = tt_isa::mailbox::role::Mailbox::of(role).batch_count();
                 dev.write32(r.window(), unit.tile, count, 0)?;
             }
-            dev.write32(r.window(), unit.tile, tt_isa::dm::BATCH_LOG, 0)?;
+            dev.write(r.window(), unit.tile, tt_isa::dm::BATCH_LOG, &[0; 8])?;
             // NC's entry log starts empty and disarmed: B arms it pair by pair
             // (`dm::trace_mode::NC_LOG`).
             clear_nc_log(dev, r.window(), unit.tile)?;
@@ -4149,6 +4173,13 @@ impl<T: Transport> Session<T> {
             }
             _ => events,
         };
+        // B's own sums (`dm::b_totals`), in the same log under the other details.
+        if let Some(pr) = profiler.as_mut() {
+            if pr.options.counts_totals() && units[u].mover.is_some() {
+                let rows = take_totals(dev, r.window(), tile)?;
+                pr.rows(u, rows);
+            }
+        }
         if profiler.is_some() {
             // The profile mode attributes them ([`Session::profile_collect`]) and keeps no raw stream.
             if profile_drained.len() <= u {

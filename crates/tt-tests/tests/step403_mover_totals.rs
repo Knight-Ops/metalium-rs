@@ -1,0 +1,201 @@
+//! Step 403: RISCV B's sums of what it did between its barriers (`tt_isa::dm::b_totals`), one row a
+//! barrier in a table in L1, in a `profile` image.
+//!
+//! - **A copy's words and cycles are in the row of the barrier after it**, and in no other: rows
+//!   beside it, of the same list, have none. Twice the words take about twice the cycles.
+//! - **Fills are counted as loops**, not as copies, and **a credit as a credit**.
+//! - **A record's tiles rearranged are counted once**: as rearranging, and not again in the record's
+//!   own time. The same record reading its tiles as they lie has no rearranging.
+//! - **The parts fit in the time**: no row's sums exceed the time between its two clocks.
+//! - **Rows that do not fit are counted**, never written: a list of more barriers than the table has
+//!   rows fills it, counts the others as lost, and leaves the words after the table alone.
+//! - **The negative control**: the same list without the flag leaves the table empty.
+//!
+//! Waits for GDDR are zero here: the simulator's reads land at once (divergence row 72). They are a
+//! card's to check.
+#![cfg(feature = "profile")]
+
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
+use tt_isa::dm::b_totals::{self as bt, What};
+use tt_isa::dm::{self, op, record, Mover};
+use tt_isa::noc::Noc0;
+use tt_kernels::dm::{DataMover, L1Writes};
+use tt_kernels::profile_mode::waits::Row;
+use tt_tests::backend::GATE_TILE;
+use tt_tests::harness::{in_device, tile, Dev};
+
+const SRC: u32 = tt_isa::l1::DATA.base as u32 + 0x1_0000;
+const DST: u32 = SRC + (32 << 10);
+
+fn start(d: &mut Dev<'_>, w: &Window) -> DataMover<Noc0> {
+    let dram = d.dram_grid(w).unwrap();
+    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+    let b = DataMover::start_on(d, w, t, &dram, Mover::B, tt_firmware_images::DM_B.1).unwrap();
+    d.write32(w, t, dm::BARRIER_COUNTER, 0).unwrap();
+    d.write(w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+    b
+}
+
+/// The tile alone at its barrier number `n`, from 1.
+fn barrier(n: u32) -> [u32; 8] {
+    let (x, y) = GATE_TILE;
+    [op::BARRIER, n, x as u32, y as u32, 0, 0, 0, 0]
+}
+
+fn copy(words: u32) -> [u32; 8] {
+    [op::COPY_WORDS, SRC, DST, words, 4, 4, 0, 0]
+}
+
+/// The table's rows and how many were lost.
+fn rows(d: &mut Dev<'_>, w: &Window) -> (Vec<Row>, u32) {
+    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+    let used = d.read32(w, t, dm::BATCH_LOG).unwrap();
+    let lost = d.read32(w, t, dm::BATCH_LOG + 4).unwrap();
+    let words: Vec<u32> = (0..used * bt::ROW_WORDS)
+        .map(|k| d.read32(w, t, bt::row(0) + 4 * k as u64).unwrap())
+        .collect();
+    (Row::parse(&words), lost)
+}
+
+/// Run `list` with the sums asked for, and nothing stamped: the simulator has no timestamper.
+fn run(d: &mut Dev<'_>, w: &Window, b: &mut DataMover<Noc0>, list: &[[u32; 8]], on: bool) {
+    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+    let word = if on { dm::trace_mode::TOTALS } else { 0 };
+    d.write32(w, t, Mover::B.at(dm::TRACE), word).unwrap();
+    for part in list.chunks(dm::LIST_MAX as usize) {
+        b.run_list(d, w, part).unwrap();
+    }
+}
+
+#[test]
+fn a_row_holds_what_the_mover_did_before_its_barrier() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let mut b = start(d, &w);
+        d.l1_write(&w, t, SRC as u64, &[7; 8192]).unwrap();
+        let list = |from: u32| {
+            [
+                barrier(from),
+                copy(256),
+                barrier(from + 1),
+                copy(1024),
+                copy(1024),
+                barrier(from + 2),
+                barrier(from + 3),
+                [op::FILL, 0x3f80_0000, 0, DST, 0, 0, 0, 0],
+                barrier(from + 4),
+            ]
+        };
+        // The negative control first: without the flag B writes no row.
+        run(d, &w, &mut b, &list(1), false);
+        assert_eq!(rows(d, &w), (Vec::new(), 0));
+
+        run(d, &w, &mut b, &list(6), true);
+        let (rows, lost) = rows(d, &w);
+        eprintln!("{rows:#?}");
+        assert_eq!((rows.len(), lost), (5, 0));
+        let of = |k: usize, what: What| rows[k].sums[what as usize];
+        // The first row's time began in the list before.
+        let words: Vec<u32> = (1..5).map(|k| of(k, What::Words)).collect();
+        assert_eq!(words, [256, 2048, 0, 0]);
+        let cycles = |k| of(k, What::Copy);
+        assert!(cycles(1) > 0 && cycles(2) > 6 * cycles(1), "{rows:?}");
+        assert_eq!((cycles(3), cycles(4)), (0, 0));
+        assert!(of(4, What::Loops) > 0 && of(3, What::Loops) == 0);
+        for (k, r) in rows.iter().enumerate().skip(1) {
+            let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
+            let busy = r.arrived.wrapping_sub(r.released);
+            assert!(parts <= busy, "row {k}: {parts} of {busy}");
+            assert!(!r.sat_out);
+        }
+        b.stop(d, &w).unwrap();
+    });
+}
+
+#[test]
+fn a_record_and_a_credit_are_each_in_their_own_sum() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let mut b = start(d, &w);
+        // A credit may land only where the host allows it: the last words of this tile's own data.
+        let end = tt_isa::l1::DATA.end;
+        b.set_l1_writes(L1Writes {
+            tiles: vec![GATE_TILE],
+            window: end - 256..end,
+            ..Default::default()
+        })
+        .unwrap();
+        const TILES: u32 = 4;
+        let x = record::TensorRef {
+            n: 8,
+            channels: std::array::from_fn(|c| c as u8),
+            base: [(300 << 20) + 0x200_0000; 8],
+            first: 0,
+            ct: TILES,
+            col_tiles: 0,
+            slot: 0,
+        }
+        .encode();
+        // Four tiles of a row: as they lie, and (flag bit 3) as a transpose's, down a column.
+        let read = |flags: u32, ct: u32| {
+            [
+                [record::READ_RUN, 0, TILES, DST, flags, ct, 0, 0],
+                x[0],
+                x[1],
+            ]
+        };
+        let (tx, ty) = GATE_TILE;
+        let word = end as u32 - 64;
+        let credit = [op::CREDIT, tx as u32, ty as u32, word, 1, 0, 0, 0];
+        let mut list = vec![barrier(1)];
+        list.extend(read(0, TILES));
+        list.push(barrier(2));
+        list.extend(read(8, 1));
+        list.push(barrier(3));
+        list.push(credit);
+        list.push(barrier(4));
+        run(d, &w, &mut b, &list, true);
+        let (rows, lost) = rows(d, &w);
+        eprintln!("{rows:#?}");
+        assert_eq!((rows.len(), lost), (4, 0));
+        let of = |k: usize, what: What| rows[k].sums[what as usize];
+        assert!(of(1, What::Records) > 0 && of(1, What::Rearrange) == 0);
+        // Each tile rearranged is over a thousand words moved one by one; what is left to the record
+        // is its expansion and its four reads, as in the row before.
+        assert!(of(2, What::Rearrange) > TILES * 1024);
+        assert!(of(2, What::Records) > 0 && of(2, What::Records) < 4 * of(1, What::Records));
+        assert!(of(3, What::Credits) > 0 && of(3, What::Records) == 0);
+        assert_eq!(of(1, What::Credits) + of(2, What::Credits), 0);
+        for (k, r) in rows.iter().enumerate().skip(1) {
+            let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
+            let busy = r.arrived.wrapping_sub(r.released);
+            assert!(parts <= busy, "row {k}: {parts} of {busy}");
+        }
+        b.stop(d, &w).unwrap();
+    });
+}
+
+#[test]
+fn rows_past_the_table_are_counted_and_not_written() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let mut b = start(d, &w);
+        let end = bt::row(bt::ROWS);
+        assert!(end <= dm::BATCH_LOG_END);
+        let tail: Vec<u64> = (end..dm::BATCH_LOG_END).step_by(4).collect();
+        for &at in &tail {
+            d.write32(&w, t, at, 0xA5A5_A5A5).unwrap();
+        }
+        let list: Vec<_> = (1..=bt::ROWS + 9).map(barrier).collect();
+        run(d, &w, &mut b, &list, true);
+        let (rows, lost) = rows(d, &w);
+        assert_eq!((rows.len() as u32, lost), (bt::ROWS, 9));
+        for &at in &tail {
+            assert_eq!(d.read32(&w, t, at).unwrap(), 0xA5A5_A5A5, "{at:#x}");
+        }
+        b.stop(d, &w).unwrap();
+    });
+}

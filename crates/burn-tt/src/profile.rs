@@ -33,6 +33,9 @@
 //!   reading ahead, its own units still at work, and the card's capacity left unused once some
 //!   of them wait at its barrier (`summary.md` has the sum: an upper bound on reading ahead from
 //!   freed units).
+//! * `waits.tsv`: what every trace op's data mover did, on the unit that worked longest and on the
+//!   mean unit, from sums it kept itself (`tt_kernels::profile_mode::waits`; `summary.md` has a table
+//!   that adds up to the ops' whole time). `TT_PROFILE_TOTALS=0` turns it off.
 //! * `trace.json`: the same as a Perfetto/Chrome trace, spans named by Burn op, with the card's
 //!   GDDR read rate as a counter beside each trace's ops.
 //! * `entries.tsv` (`TT_PROFILE_DETAIL=full` only): every trace op's entries on unit 0 by kind,
@@ -240,6 +243,9 @@ impl Profile {
         {
             std::fs::write(dir.join("release.tsv"), self.device.release_tsv(&name))?;
         }
+        if self.device.has_waits() {
+            std::fs::write(dir.join("waits.tsv"), self.device.waits_tsv(&name))?;
+        }
         std::fs::write(dir.join("trace.json"), self.device.chrome_trace(&name))
     }
 }
@@ -312,7 +318,8 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 
 /// The profile mode's settings from the environment: `TT_PROFILE_DETAIL=full` for every entry,
 /// `pipeline` for each streamed batch's steps, `release` for each barrier's release taken apart, `TT_PROFILE_PUSH=0` for no math-role push totals
-/// (`ProfileOptions::push`).
+/// (`ProfileOptions::push`), `TT_PROFILE_TOTALS=0` for no sums of what the data mover did
+/// (`ProfileOptions::totals`).
 pub fn options_from_env() -> ProfileOptions {
     ProfileOptions {
         detail: match std::env::var("TT_PROFILE_DETAIL").as_deref() {
@@ -322,6 +329,7 @@ pub fn options_from_env() -> ProfileOptions {
             _ => Detail::Ops,
         },
         push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),
+        totals: std::env::var("TT_PROFILE_TOTALS").as_deref() != Ok("0"),
         ..ProfileOptions::default()
     }
 }

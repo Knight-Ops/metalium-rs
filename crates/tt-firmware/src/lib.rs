@@ -596,6 +596,11 @@ pub mod noc {
         *noc1_used() = false;
         // SAFETY: as `in_flight`; nothing else runs yet.
         unsafe { READ_BYTES = 0 };
+        #[cfg(feature = "profile")]
+        // SAFETY: as above.
+        unsafe {
+            ROOM = [0; 16]
+        };
     }
 
     /// This tile's own coordinate as `niu` names it (`NOC_ID_LOGICAL`,
@@ -617,6 +622,25 @@ pub mod noc {
     /// What the in-flight caps have cost since `reset`, over every ID.
     pub fn stalls() -> Stalls {
         *stalls_mut()
+    }
+
+    /// The part of [`Stalls::cycles`] under each ID, in a `profile` image ([`room`]).
+    #[cfg(feature = "profile")]
+    #[link_section = ".local"]
+    static mut ROOM: [u32; 16] = [0; 16];
+
+    /// Add `cycles` of waiting for room under `txn`'s cap ([`room`]).
+    #[cfg(feature = "profile")]
+    fn count_room(txn: TxnId, cycles: u32) {
+        // SAFETY: as `in_flight`.
+        unsafe { ROOM[txn.index()] = ROOM[txn.index()].wrapping_add(cycles) };
+    }
+
+    /// The cycles `txn`'s requests have waited for room since `reset`, wrapping.
+    #[cfg(feature = "profile")]
+    pub fn room(txn: TxnId) -> u32 {
+        // SAFETY: as `in_flight`.
+        unsafe { ROOM[txn.index()] }
     }
 
     /// `txn`'s requests in flight on `niu` (the low 8 bits of its counter).
@@ -660,10 +684,14 @@ pub mod noc {
     fn make_room(niu: Niu, txn: TxnId) {
         let st = stalls_mut();
         let t0 = st.clock.map_or(0, |c| c());
+        #[cfg(feature = "profile")]
+        let cycles = st.cycles;
         if in_flight(niu, txn).before_issue(|| outstanding(niu, txn)) != 0 {
             st.count = st.count.wrapping_add(1);
             if let Some(c) = st.clock {
                 st.cycles = st.cycles.wrapping_add(c().wrapping_sub(t0));
+                #[cfg(feature = "profile")]
+                count_room(txn, st.cycles.wrapping_sub(cycles));
             }
         }
     }
@@ -874,6 +902,8 @@ pub mod noc {
     fn refill_batch(batch: &mut Batch, txn: TxnId) {
         let st = stalls_mut();
         let t0 = st.clock.map_or(0, |c| c());
+        #[cfg(feature = "profile")]
+        let cycles = st.cycles;
         let full = batch.refill(in_flight(Niu::Noc0, txn), fence_initiator_1, || {
             outstanding(Niu::Noc0, txn)
         });
@@ -881,6 +911,8 @@ pub mod noc {
             st.count = st.count.wrapping_add(1);
             if let Some(c) = st.clock {
                 st.cycles = st.cycles.wrapping_add(c().wrapping_sub(t0));
+                #[cfg(feature = "profile")]
+                count_room(txn, st.cycles.wrapping_sub(cycles));
             }
         }
     }

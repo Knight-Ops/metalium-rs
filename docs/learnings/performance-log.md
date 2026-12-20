@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [A segmented trace replayed in a row keeps its program records](#a-segmented-trace-replayed-in-a-row-keeps-its-program-records-2026-12-20-card-0) | 2026-12-20 | the host's walk before every chunk gone from a prompt's third on: Qwen4's four layers, 8k prefill -10.3% at a cache of 8,448, -14.3% at 8,704 |
+| [The profiler's tables cost an ordinary prefill 0.2%](#the-profilers-tables-cost-an-ordinary-prefill-02-2026-12-20-card-0) | 2026-12-20 | with nothing being profiled: +0.23%, the same arm twice 0.24% |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
 | [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
 | [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
@@ -599,6 +600,18 @@ Decode 11.08 / 11.07 against 11.07 / 11.09 ms: +0.05% (the step's trace has no s
   walk is longer is open.
 - The records after the `CALL` (24.6 -> 0.23 ms a chunk of host time on a dummy card) save nothing here: the card is still running. They would count once a chunk is shorter than they are.
 - Not measured: 512-row chunks on a card, the two-card pipeline on cards (its records passed the check on two dummies), whole models.
+## The profiler's tables cost an ordinary prefill 0.2% (2026-12-20, card 0)
+
+What the profile's extra tables need (labels, counters, host timers) is in the code every op runs through, also when nothing
+is being profiled. Qwen4-35B-A3B, four layers, 8,192 tokens in chunks of 256, release, no `--profile`, median of 6 prefills an arm:
+
+| arm | main `5bade089` | branch `26f721cc` |
+|---|--:|--:|
+| first pair | 4,804.7 ms (`1797780180`) | 4,821.7 ms (`1797780312`) |
+| second pair | 4,804.7 ms (`1797780575`) | 4,810.1 ms (`1797780443`) |
+
+Branch +0.23%; the branch against itself 0.24%, main against itself 0.00%. The traces sent to the card were the same, entry for entry.
+
 ## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
 
 A grouped product reads an expert weight stored by column in pieces of up to 16 KiB, where it read a tile a request, and a page's id

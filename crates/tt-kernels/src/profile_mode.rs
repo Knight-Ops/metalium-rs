@@ -58,6 +58,7 @@ pub mod products;
 pub mod replays;
 pub mod traffic;
 pub mod units;
+pub mod waits;
 
 /// The `READ_BYTES` marks a prefetch `GATHER` (`tt_isa::dm::record::GATHER_PREFETCH`) stamps: when
 /// it is queued and when its last read is issued, which may be under a later op.
@@ -103,6 +104,9 @@ pub struct ProfileOptions {
     /// (`tt_isa::mailbox::trace_word::PUSH`), which the mover stamps after the kernel's
     /// `ROLES_DONE`: [`UnitTime::push`]. Three mover stamps a kernel, no role stamps.
     pub push: bool,
+    /// Have B add up what it did between its barriers (`tt_isa::dm::b_totals`, [`waits`]), in
+    /// [`Detail::Ops`] and [`Detail::Release`]. No stamps.
+    pub totals: bool,
 }
 
 impl Default for ProfileOptions {
@@ -112,6 +116,7 @@ impl Default for ProfileOptions {
             roles: false,
             window: true,
             push: true,
+            totals: true,
         }
     }
 }
@@ -121,12 +126,19 @@ impl ProfileOptions {
     /// stamps (`trace_mode::CREDITS`) and NC's entry log (`trace_mode::NC_LOG`).
     pub fn trace_mode(&self) -> u32 {
         use tt_isa::dm::trace_mode as m;
-        match self.detail {
+        let detail = match self.detail {
             Detail::Ops => m::OPS,
             Detail::Pipeline => m::OPS | m::CREDITS | m::NC_LOG,
             Detail::Full => m::FULL,
             Detail::Release => m::OPS | m::RELEASE,
-        }
+        };
+        detail | if self.counts_totals() { m::TOTALS } else { 0 }
+    }
+
+    /// Whether B keeps its sums: the other details stamp what the sums count, or use the log the
+    /// rows lie in.
+    pub fn counts_totals(&self) -> bool {
+        self.totals && matches!(self.detail, Detail::Ops | Detail::Release)
     }
 
     /// Events an entry headed by `op` may stamp, at most: its begin and end, the one event a
@@ -2420,6 +2432,11 @@ pub struct TraceSamples {
     /// matmul fed by prefetch, arrives outside the op's entries): their last unit is unknown, and
     /// unit 0 alone would pass its wait for their work off as the release's `sight`.
     pub release_incomplete: u32,
+    /// Per op, what B did in it on every unit ([`waits`]).
+    pub waits: Vec<waits::OpWork>,
+    /// B's rows that did not fit its table, and units' replays whose rows match no barrier.
+    pub rows_lost: u64,
+    pub rows_unmatched: u32,
     /// [`Detail::Full`]: per op, unit 0's entries by kind ([`attribute_entries`]), summed over the
     /// replays that stamped it (`samples[k].len()` of them).
     pub entries: Vec<EntryCosts>,
@@ -2607,6 +2624,8 @@ pub struct Profiler {
     eager_overflowed: BTreeMap<&'static str, u32>,
     /// The units whose stamps since the last attribution outran their buffer.
     overflow: Vec<u16>,
+    /// B's rows since the last attribution, by unit ([`waits`]).
+    rows: Vec<waits::UnitRows>,
     traces: BTreeMap<u64, TraceSamples>,
     pending: Option<Pending>,
     /// The trace whose replay was last attributed, for the host's side of its record.
@@ -2622,6 +2641,7 @@ impl Profiler {
             eager: Vec::new(),
             eager_overflowed: BTreeMap::new(),
             overflow: Vec::new(),
+            rows: Vec::new(),
             traces: BTreeMap::new(),
             pending: None,
             last_replay: None,
@@ -2643,6 +2663,7 @@ impl Profiler {
                 samples: vec![Vec::new(); ops.len()],
                 units: vec![Vec::new(); ops.len()],
                 releases: vec![Vec::new(); ops.len()],
+                waits: vec![waits::OpWork::default(); ops.len()],
                 reads: vec![Vec::new(); ops.len()],
                 pipes: vec![Vec::new(); ops.len()],
                 pipe_batches: vec![Vec::new(); ops.len()],
@@ -2730,6 +2751,15 @@ impl Profiler {
         }
     }
 
+    /// Unit `unit`'s rows, read with its stamps: for what is attributed next.
+    pub(crate) fn rows(&mut self, unit: usize, read: waits::UnitRows) {
+        if self.rows.len() <= unit {
+            self.rows.resize(unit + 1, waits::UnitRows::default());
+        }
+        self.rows[unit].rows.extend(read.rows);
+        self.rows[unit].lost += read.lost;
+    }
+
     pub(crate) fn expecting_replay(&self) -> bool {
         matches!(self.pending, Some(Pending::Replay { .. }))
     }
@@ -2739,6 +2769,8 @@ impl Profiler {
     pub(crate) fn drained(&mut self, units: &[Vec<TraceEvent>]) {
         let detail = self.options.detail;
         let mut overflow = std::mem::take(&mut self.overflow);
+        // An eager op's rows are dropped with it: its barriers are not a trace's.
+        let rows = std::mem::take(&mut self.rows);
         // Every replay is recorded whole, overflowed or not: an overflowed unit's stream is empty,
         // so the others still give their walls.
         if let Some(Pending::Replay { trace, lo, hi, .. }) = self.pending {
@@ -2770,6 +2802,7 @@ impl Profiler {
                     lead: unit0.map(|(l, _)| l),
                     ..Default::default()
                 });
+                t.see_rows(&rows, units, &overflow);
                 self.last_replay = Some(trace);
             }
         }
@@ -4842,6 +4875,7 @@ impl ProfileReport {
             }
             out.push('\n');
         }
+        out.push_str(&self.waits_summary(name));
         if let Some(release) = self.release_summary(name) {
             out.push_str(&release);
         }

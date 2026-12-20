@@ -13,6 +13,10 @@
 //! * **Every unit's own stamps are attributed op by op.** Each unit's barriers line up with its
 //!   stream in every replay, every covered op has its units' times, and unit 0's work and wait
 //!   at each op are, sample by sample, that op's span.
+//! * **What B did in each op, from its own sums** (`ProfileOptions::totals`, `waits.tsv`): every op of
+//!   a windowed trace is told on every unit that ran it, the window's first op too; each unit's time
+//!   is, op by op, what its stamps say; and no unit's parts exceed its time. Its control: with the
+//!   sums off, no op is told.
 //! * **The windows stitch to the whole.** On a trace short enough to stamp whole, the per-op spans
 //!   stitched from windows sum to what whole-trace profiles measure, within the spread of those.
 //! * **A measured block choice times what an unprofiled build runs.** A captured product's
@@ -251,6 +255,68 @@ fn a_long_trace_is_covered_window_by_window() {
         }
         assert!(replays > 1, "a 600-op trace needs more than one window");
         profile_mode(d, None).unwrap();
+    });
+}
+
+#[test]
+fn the_movers_own_sums_fit_what_its_stamps_say() {
+    keep_barriers();
+    with_device(every_tile(), |d| {
+        let told = |totals: bool| {
+            let options = ProfileOptions {
+                totals,
+                ..ProfileOptions::default()
+            };
+            profile_mode(d, Some(options)).unwrap();
+            let trace = traced_chain(&d, 100);
+            let ops = trace.ops().unwrap().len();
+            loop {
+                trace.run(inputs()).unwrap();
+                let p = report(&d);
+                let (_, t) = p.device.traces.iter().next().expect("the trace is known");
+                if t.covered() == ops {
+                    break;
+                }
+                assert!(t.replays < 64, "{} of {ops} covered", t.covered());
+            }
+            (ops, profile_mode(d, None).unwrap().unwrap())
+        };
+        let (ops, p) = told(true);
+        let (_, t) = p.device.traces.iter().next().unwrap();
+        eprintln!("{}", p.device.waits_summary(&|id| id.to_string()));
+        assert_eq!((t.rows_lost, t.rows_unmatched), (0, 0));
+        assert!(t.replays > 1, "one window: no window's first op to tell");
+        let mut worst = 0i64;
+        for (k, w) in t.waits.iter().enumerate() {
+            let m = w
+                .middle()
+                .unwrap_or_else(|| panic!("op {k} of {ops} is not told"));
+            assert!(m.busy > 0 && m.stamped.is_some(), "op {k}: {m:?}");
+            for s in &w.slowest {
+                assert!(
+                    s.rest() >= Some(0),
+                    "op {k}: more in its parts than in all: {s:?}"
+                );
+            }
+            // Beside the stamps: the same unit's work in the same op.
+            let stamped: Vec<u64> = t.units[k]
+                .iter()
+                .filter(|u| u.unit == m.unit)
+                .map(|u| u.work)
+                .collect();
+            let near = stamped
+                .iter()
+                .map(|&w| (w as i64 - m.busy as i64).abs())
+                .min();
+            worst = worst.max(near.unwrap_or(i64::MAX));
+        }
+        eprintln!("the sums' time against the stamps', at worst {worst} cycles");
+        // The stamps and the row's clocks are a few dozen instructions apart.
+        assert!(worst < 500, "{worst} cycles");
+
+        // The negative control.
+        let (_, p) = told(false);
+        assert!(!p.device.has_waits(), "the sums are off");
     });
 }
 
