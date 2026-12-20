@@ -937,6 +937,53 @@ forces a retarget.
 - **Until a build has the fix:** never `tt-smi -r` one card while the other runs a job (`/mnt/nvme/tt-lock.sh`'s
   rules: reset only under `all`).
 
+## Reset both cards in one call: TT-link sequence numbers across a reset (2026-12-20, cards 0 and 1)
+
+The mesh's E1 movers send over TX/RX queue 2 in TT-link mode: every packet carries an 8-bit sequence number, a
+sender resends until acknowledged, and a receiver drops a packet whose number it does not expect as a duplicate while
+acknowledging with the number it does expect (`vendor/tt-isa-documentation/BlackholeA0/EthernetTile/EthernetTxRx.md`,
+TX Queues and `ETH_RXQ_LOCAL_RX_SEQ_NUM`/`PACKET_DROP_CNT`). A card reset restarts its own ends at 0 and nothing else.
+
+- **Mechanism.** Card 0 reset (`tt-smi -r 0000:01:00.0`) and card 1 afterwards in a separate call, after two-card
+  traffic: card 1, still old, resends its last packets into the fresh card 0, which accepts them; then card 1 restarts
+  at sequence 0 while card 0's RX queue 2 expects N > 0. Everything card 1 sends is dropped as a duplicate, yet card 0's
+  acknowledgements ("I expect N") make card 1 take it as delivered, so nothing is resent. The first mesh exchange hangs:
+  card 0's unit waits on `ARRIVED` for ever and the data mover's 1 s deadline fires (`descriptor N did not finish`).
+- **The rule in one sentence:** a card reset while its peer keeps running takes the peer's old packets and then
+  ignores as many new ones.
+- **Evidence.** Run `1797738405` (the stall), `1797738867` (the ends' queue registers read where it left them,
+  `silicon_probe_e1_queues`). Step 2, `1797738949`-`1797739009`: 5 of 5 exchanges pass with no reset after a stall,
+  since the numbers line up again. Step 3, the reset orders after two-card traffic, then an exchange (source:
+  `/mnt/nvme/metalium-rs-trace/target/session-2026-12-18/fx-step3/`, `run.log` and `*-e1q.txt`):
+
+  | order | tries (runs) | exchange | stale side after the reset |
+  |---|---|---|---|
+  | card 0 then card 1, two calls | 3 (1797744325, 745003, 745615) | 3/3 stall | card 0 expects card 1's sends since card 1's reset (4/1, 8/2, 8/0) |
+  | card 1 then card 0 | 3 (1797744523, 745210, 745488) | 3/3 stall | card 1 expects 8/2 |
+  | one call | 8 (1797744407, 744610, 744886, 745094, 745297, 745372, 745702, 745977) | 8/8 ok | all ends 0, but the previously stale card dropped 6-77 resends during the call |
+  | 0,1,0,1 (two pairs) | 2 (1797744810, 745902) | 2/2 ok | all 0, no drops |
+
+  A single card's reset after two-card traffic sets the same trap for the next two-card run.
+- **Rule: reset both cards with `cargo xtask card-reset`** under `tt-lock.sh all` (also `reset-cards`). It resets both
+  in one `tt-smi -r <bdf> <bdf>` call, then reads RX queue 2's `LOCAL_RX_SEQ_NUM`, `REMOTE_RX_SEQ_NUM` and
+  `PACKET_DROP_CNT` at the four ends of the two links (`crates/tt-kmd/examples/link_seq.rs`: a write-free open, no
+  `Session`, no E1) and prints them. While an end does not expect 0 it resets again, at most twice more, as the second
+  pair of the table (card 0, then card 1, a call each, nothing between), reads again, and then refuses by name (link,
+  card, E1, what it expects). Under one card's lock it resets that card alone and says the links will be refused.
+- **Bring-up proof.** `Mesh::new` (`tt_kernels::mesh`) no longer trusts the links: before the first exchange can be
+  issued, each sender sends a payload no earlier proof carried to the other card's landing buffer as a host-posted
+  send, the receiver acknowledges it back over the same link, and the host checks the record arrived, the
+  acknowledgement came back and the landing buffer holds the payload, both links within `LINK_PROOF_BOUND` (250 ms).
+  No firmware change: the exchanges' queues number their sends on from the proof's. A failed direction is refused
+  (`MeshError::LinkProof`), e.g. `link 1, card 1 -> card 0: packets dropped as duplicates (receiver expects S,
+  dropped D); the proof did not arrive within 250 ms (...); reset both cards in one call (cargo xtask card-reset); the
+  four ends: ...`. Gates: `step396_link_bringup` (ttsim: order, and forged lost directions, since ttsim models neither
+  resets nor the sequence registers, divergence rows 56 and 62), `silicon_link_bringup` (`TT_LINK_BRINGUP=fresh` after
+  `card-reset`; `stale` after a two-call reset and `single` after card 0's reset alone: refused by name).
+- **A stalled exchange's report.** A data-mover time-out names the list and the credit it waits on (`WAIT_CREDIT
+  credit 7`, `ARRIVED`), and `Mesh::diagnose` (burn-tt prints it at a TP engine's first failure) adds each card's
+  exchange words and the four ends' TT-link state (`expects`, `acked`, `dropped`), read on the failure path only.
+
 ## Matmul accumulation: the Matrix Unit's group adder (2026-10-11, card 0 and ttsim)
 
 Found by two of Burn's `conv3d` tests (`test_conv3d_groups`, `test_conv3d_complex`: `arange` operands, outputs of
