@@ -1776,13 +1776,18 @@ pub(crate) fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) 
 const EXPAND_CHUNK_ROWS: usize = 1 << 20;
 
 /// `tensor` broadcast to `shape` as a view that moves nothing (`Strided::broadcast`, read-in-place
-/// R1): an F32 tensor already on the device. A consumer that reads a broadcast where it lies takes
+/// R1): an F32, I32 or Bool tensor (four bytes an element) already on the device. A consumer that reads a broadcast where it lies takes
 /// the tensor it repeats (`TtTensor::as_broadcast`); any other makes it a matrix by [`expanded`]'s
 /// copy, as before. `None` where the shapes do not broadcast or the tensor is not such a tensor.
 fn broadcast_view(tensor: &TtTensor, shape: &burn_backend::Shape) -> Option<TtTensor> {
     let from = tensor.shape().to_vec();
     let to = shape.to_vec();
-    if from == to || to.len() < from.len() || to.contains(&0) || tensor.dtype() != DType::F32 {
+    let dtype = tensor.dtype();
+    if from == to
+        || to.len() < from.len()
+        || to.contains(&0)
+        || !matches!(dtype, DType::F32 | DType::I32 | DType::Bool(_))
+    {
         return None;
     }
     let pad = to.len() - from.len();
@@ -1809,7 +1814,7 @@ fn broadcast_view(tensor: &TtTensor, shape: &burn_backend::Shape) -> Option<TtTe
     Some(TtTensor::view(
         v.broadcast(&from, &to),
         shape.clone(),
-        DType::F32,
+        dtype,
         tensor.device,
     ))
 }
@@ -8166,8 +8171,11 @@ pub mod int {
     }
 
     /// Broadcast I32 bytes with the native copier.
+    /// A broadcast view ([`super::broadcast_view`]), as `float_expand`'s: an element-wise op reads
+    /// it in place; any other consumer makes it a matrix by `expanded`'s copy.
     pub fn int_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-        expanded(&tensor, shape, "int_expand")
+        super::broadcast_view(&tensor, &shape)
+            .unwrap_or_else(|| expanded(&tensor, shape, "int_expand"))
     }
 
     /// As `float_reshape`: a view where the stored matrix is kept or the strides
@@ -8488,8 +8496,10 @@ pub mod bool {
     }
 
     /// Broadcast Boolean bytes with the native copier.
+    /// As `int_expand`: a broadcast view where the device holds the tensor.
     pub fn bool_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-        expanded(&tensor, shape, "bool_expand")
+        super::broadcast_view(&tensor, &shape)
+            .unwrap_or_else(|| expanded(&tensor, shape, "bool_expand"))
     }
 
     /// Convert device Boolean 0/1 to F32 without reading back.
