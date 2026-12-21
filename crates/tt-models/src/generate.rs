@@ -1442,6 +1442,18 @@ pub(crate) fn input<B: TracedBackend, const D: usize>(t: &Tensor<B, D, Int>) -> 
     t
 }
 
+/// Evict unprotected programs from `device`'s program caches before a chunk capture
+/// (`burn_tt::clear_unprotected_programs`), so the chunk packs from base 0 and can begin a
+/// program segment on its first attempt instead of hitting `TtError::ProgramsScattered` midway
+/// through and re-capturing the whole chunk. Engines without a program cache
+/// (`TtError::Unsupported`) are skipped.
+pub(crate) fn clear_unprotected_programs(device: &TtDevice) -> Result<(), GenerateError> {
+    match burn_tt::clear_unprotected_programs(*device) {
+        Ok(()) | Err(TtError::Unsupported { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// `capture` run with a chunk's traces reusing their own intermediates' GDDR
 /// (`burn_tt::set_capture_reuse`, `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it
 /// off): a long chunk's scores are held a layer at a time, not every layer's, and their L1
@@ -1813,6 +1825,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let mut inputs = vec![&tp, &sp, &lp];
             inputs.extend(rp.as_ref());
             let probe = PROBE_REFUSE_CHUNKS_FROM.load(std::sync::atomic::Ordering::Relaxed);
+            if c < probe {
+                clear_unprotected_programs(device)?;
+            }
             let got = noted(format!("capture {:?}", Key::Chunk { c, len }), || {
                 if c >= probe {
                     return Err(burn_tt::TtError::Device(format!(

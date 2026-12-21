@@ -1271,6 +1271,15 @@ pub fn set_capture_reuse(device: TtDevice, on: bool) -> Result<bool, TtError> {
     server::run(device, move |e, _| e.set_capture_reuse(on))
 }
 
+/// Evict every unit's unprotected programs on `device`, including those live traces hold
+/// (`Session::clear_unprotected_programs`; replays restore their own): lets the next capture pack
+/// its programs from the cache base and begin a program segment without first hitting
+/// [`TtError::ProgramsScattered`]. Dev-facing.
+#[doc(hidden)]
+pub fn clear_unprotected_programs(device: TtDevice) -> Result<(), TtError> {
+    server::run(device, |e, _| e.clear_unprotected_programs())
+}
+
 /// Keep `bytes` at the top of each unit's L1 arena for a persistent region in every trace captured
 /// on `device` from here on (`Session::set_l1_region`; 0 keeps none): the captured ops plan below
 /// it, and a capture with an op that does not is refused by name.
