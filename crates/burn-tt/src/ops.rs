@@ -5239,7 +5239,7 @@ pub fn matmul_routed<B: burn_backend::Backend>(
 pub struct Pages<B: burn_backend::Backend> {
     /// `[P, 1]`: each page's expert block, a grouped product's `pid`.
     pub ids: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
-    /// `[32 P]`: each slot's token row (an unused slot's, 0).
+    /// `[32 P]`: each slot's token row (an unused slot's, any token's).
     pub rows: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
     /// `[32 P]`: each slot's flat pick `token k + j` (an unused slot's, `t k`: the caller's zero
     /// weight past the picks).

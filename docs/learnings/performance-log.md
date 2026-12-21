@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept](#qwen4-35b-a3b-the-moe-dispatch-reads-each-picks-row-in-one-piece-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | a dense copy of the tokens' rows and one read a pick: the op 2.11 -> 0.91 ms at 256 rows, 8k prefill -5.0%, decode flat |
 | [The mover: a list's plain read takes the records' checked request, kept](#the-mover-a-lists-plain-read-takes-the-records-checked-request-kept-2026-12-20-card-0) | 2026-12-20 | a plain read costs RISCV B 194 cycles alone, not 396: Qwen4's four layers, 8k prefill 3,534 -> 3,425 ms (-3.0%), decode flat |
 | [Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model](#qwen4-35b-a3b-the-layer-pipeline-with-the-key-selection-and-the-measured-blocks-the-whole-model-2026-12-20-cards-0-and-1) | 2026-12-20 | 8k prefill 16.21 -> 12.98 -> 12.24 s at 256 rows, 9.88 s at 512; decode 84.3 -> 61.8 ms; blocks pinned from files, not the default |
 | [Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept](#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | ~90 ops with four sorts are one kernel: decode 10.76 -> 8.92 ms (-17.1%), 8k prefill 3,212 -> 3,078 ms (-4.2%); the mask fix under it, timed apart, prefill -6.2% |
@@ -585,6 +586,50 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept (2026-12-21, card 0)
+
+The experts' dispatch gathers each page slot's token row of `x` (`x.select(0, pages.rows)`, 10,240 slots at 256 rows, 80% of them
+empty). By face rows that is two 64-byte reads a tile column of each pick: 1.31 M reads a layer. Now a row select picked four times or
+more a row (`tt_kernels::index::dense_pays`) copies its table dense, one row a tile row (`index::dense_rows_jobs`), and the mover reads
+each pick's 2,048 datums in pieces of up to 4 KB (`record::SELECT_ROWS_DENSE`) into a row-major block that it lays out as tiles
+(`op::TILIZE`). Bit for bit. Unused slots now name the tokens in turn: on token 0 two channels carried most reads (+0.5 ms at 256 rows).
+Performance contract, release, host-timed.
+
+**The op alone** (`step368_dense_select::how_long_a_dispatch_takes`, card 0, 120 units, 2,048 columns, F32; `1797806044`):
+
+| Rows | Face rows | Dense, slots in turn | Filed | Dense, slots on token 0 |
+|--:|--:|--:|--:|--:|
+| 256 | 2.107 ms | **0.908** | 0.63 to 0.78 | 1.408 |
+| 512 | 2.601 | **1.087** | 0.86 to 1.04 | 1.667 |
+| 1,024 | 3.544 | **1.537** | 1.3 to 1.6 | 2.012 |
+
+Over the filing at 256 and 512 rows by a nearly fixed cost: from 256 to 1,024 rows the time grows 0.63 ms where 0.68 to 0.78 was filed, and
+the excess falls with size. A profiled run (`1797812948`) did not split the copy from the gather: the profile mode records burn-tt's ops, and
+the gate drives the session directly. Each timed dispatch carries a host sync and two op launches.
+
+**Qwen4, first four layers** (card 0, 8,192 tokens in 256-row chunks, cache 8,704, Auto blocks, two prefills and 93 decode steps a run,
+A main `9fe8be15`, B with the dense dispatch `c9ef7f68`):
+
+| Run | Arm | Prefill | Decode step |
+|---|---|--:|--:|
+| `1797812486` | A | 2,933.4 ms | 8.916 ms |
+| `1797812625` | B | 2,776.5 ms | 8.860 ms |
+| `1797812761` | B | 2,791.5 ms | 8.943 ms |
+| `1797812858` | A | 2,930.1 ms | 8.917 ms |
+
+- **Prefill -147.7 ms, -5.0%**; -120 to -165 was filed. Every B under both A's. That is 1.15 ms a layer a chunk; the op alone said 1.20.
+- **Decode flat** (+0.0%): decode's experts are routed products, no select.
+- **The same tokens** in all four runs. Chunk capture ops 1,486 -> 1,495 (the dense copies; +8 filed), decode's 633 unchanged; fullest
+  unit 242,792 of 245,760 program bytes in both; restored program bytes equal; 13 MB less GDDR free (the copy).
+- **Gates.** step12_mnist's single-card tests 7/7 on B (the routing changes for every F32 row select and gather where it pays). Burn
+  conformance: 3,025 run, 50 expected failures, none unexpected. The whole model on two cards in 32-row chunks, the one silicon gate whose
+  tensor-parallel path reaches the select (`silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers`): top-1 95.31%,
+  top-5 100%, as before.
+- **Not run on a card:** Inkling's MoE, which takes the same path (Inkling card work is on hold); its coverage is the op's bit-exact
+  gates and this Qwen4 A/B.
+- **The mover's room.** The first form grew `dm_b` by 464 bytes and overflowed its profiled image; the host now names the slot and the
+  first column, and the dense and face reads share one loop: +152 bytes over main's plain image.
 
 ## The mover: a list's plain read takes the records' checked request, kept (2026-12-20, card 0)
 
