@@ -9,9 +9,9 @@
 //! every row masks, and blocks the card chooses (a sliding window's index), against fewer jobs (the
 //! rounds reached: jobs under the items). And bit for bit the composition (`set_attention_rows(false)`).
 //!
-//! **Negative control** (run by hand, the result recorded here): with the block left out of the
-//! grouping key (any `rounds` items in order a job, its later rounds computing on the first round's
-//! block), every case fails.
+//! **Negative control** (run by hand, 2026-12-21, on main `d3e16b1a`): with the block left out of
+//! the grouping key (any `rounds` items in order a job, its later rounds computing on the first
+//! round's block), both tests fail on their first case's bits ("rounds against one round a job").
 
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};

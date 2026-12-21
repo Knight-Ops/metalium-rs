@@ -102,6 +102,27 @@ Against 47.76 s, that is −3% to −13%. The indexer's share is not in it, and 
 This is ahead of #122's (d) (−12 to −14 ms a 256-row chunk), because at 8k the attention layers are ~40% of the
 prefill.
 
+## 4a. The flash op screened at Qwen4's chunk (2026-12-21, card 0)
+
+The attention core alone at a 1,024-row chunk at position 4,096 (q `[1, 2, 8192, 256]`, a BF16 cache of 9,216),
+every unit, the performance contract, timed as trace replays (`silicon_bench_tensix_ops::
+qwen4_attention_core_at_a_chunk`; an eager meter and a one-unit meter were each wrong, 40-110x and 46x):
+
+| Form | Before K/V reuse (`1797872768`) | With it (`1797877368`) |
+|---|--:|--:|
+| Composed (the model's `attention`, the mask repeated over the groups) | 19.79 ms | 19.63 ms |
+| `attention_partials`, all 36 blocks | 21.03 ms | 10.55 ms |
+| `attention_partials`, the 20 live blocks | 12.58 ms | 6.25 ms |
+| The 20 live blocks and their combine (no sink) | | 15.77 ms |
+
+- **K/V reuse** (`tt_kernels::attention::attention_partials`): each 32-row job read its block of keys and values,
+  so a 256-key block was read 256 times a key/value head. The items of one block now share a job of up to 8
+  rounds, the block read by the first. Predicted 7-10 / 4-6 ms; measured just above. Bit for bit
+  (`step366_partials_rounds`).
+- **The combine now costs more than the partials:** ~9.5 ms of the 15.77, against 4-6 on paper. Next after the
+  adoption: the combine folded into the op (a running maximum and sum across the blocks).
+- The flash path's 32x32 corner differs from the composed one by at most 8.5e-6.
+
 ## 5. On paper: two levers the screen will rank
 
 **(a) The `k`-th value without a full sort.**
