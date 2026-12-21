@@ -378,6 +378,13 @@ pub fn profile_mode(
     server::run(device, move |e, _| e.profile_mode(options))
 }
 
+/// The host's time reading profile stamps back, every session of the process, since it began
+/// (`tt_kernels::profile_mode::readback_took`): zero without the profile mode. A profiled run's
+/// walls include it; take it before and after what is timed.
+pub fn readback_took() -> Duration {
+    tt_kernels::profile_mode::readback_took()
+}
+
 /// What `device`'s profile mode has recorded so far, if it is on.
 pub fn profile_report(device: TtDevice) -> Result<Option<Profile>, TtError> {
     server::run(device, |e, _| e.profile_report())
