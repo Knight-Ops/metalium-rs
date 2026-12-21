@@ -365,6 +365,35 @@ not the cost. The host's own bookkeeping was, about a sixth of the whole prefill
 Work the host does after it has started the last unit is listed too, with the card `running`. It costs nothing while a replay takes
 longer than that work, and becomes the limit once the replay is faster.
 
+## Why was a capture refused for room in the program store?
+
+A unit's program store is small (240 KiB), and a long capture can fill it. When one does, the capture normally carries
+on: it starts a new segment, and its replays copy the later programs in as they run. A capture is refused only when it
+cannot do even that, and the refusal says why in two parts.
+
+**Who has the room.** The store's bytes are split four ways:
+- the capture's own programs;
+- other traces' programs (evictable, since their next replay puts them back);
+- programs that queued work is still running;
+- free bytes.
+
+Next to that it gives the largest free run and what the refused list needed, so you can tell a full store from a
+fragmented one. A per-op table then shows which of the capture's ops own its share. That table covers the whole
+capture, including programs placed before a measured block choice paused it.
+
+**Why no segment was begun.** One of:
+- segments are off (a measured candidate's capture turns them off);
+- lists were still queued on the unit;
+- the capture's programs are scattered and its caches were not cleared for it, with what reset that;
+- the repair is turned off for a test.
+
+A scattered capture is retried once in cleared caches, and only then does a scattered refusal begin a segment.
+
+In one Qwen4 build the capture held 241 KB of the store's 245.8 KB, every byte its own. The refused list needed 4.6 KB
+and the largest free run was 4.5 KB. The per-op table, reset by the block measurements, showed only 19 KB of the 241,
+which made the store look as if another trace held it. The cause was a scattered capture on a tree where only a capture
+that already had segments could begin one.
+
 ## Why did one bigger op lose to several small ones?
 
 Joining ops saves their fixed costs, but the joined op can cost more elsewhere. Compare two profiles:

@@ -1196,6 +1196,8 @@ pub struct Session<T: Transport> {
     /// Every unit's program cache was cleared for the capture in progress, or the next
     /// ([`Session::clear_unprotected_programs`]): its programs lie as packed as they will get.
     cleared: bool,
+    /// Why [`Session::cleared`] is false, for a refusal that begins no segment.
+    uncleared: &'static str,
     /// Per paused capture ([`Session::paused`]), outermost first, each unit's program addresses it
     /// protects: a capture run while it is paused (a measurement's) ends with
     /// [`ProgramCache::unprotect_all`], and these are protected again, so nothing the paused capture
@@ -1999,6 +2001,21 @@ struct ProgramMeter {
 
 static PROGRAM_METER: std::sync::Mutex<Option<ProgramMeter>> = std::sync::Mutex::new(None);
 
+/// The program meters of the capture in progress, taken for a capture paused
+/// ([`Session::paused`]): what it runs begins captures of its own, which reset them.
+fn program_meters_take() -> (Option<ProgramMeter>, Option<OpPrograms>) {
+    (
+        PROGRAM_METER.lock().unwrap().take(),
+        OP_PROGRAMS.lock().unwrap().take(),
+    )
+}
+
+/// Put back what [`program_meters_take`] took.
+fn program_meters_put((meter, ops): (Option<ProgramMeter>, Option<OpPrograms>)) {
+    *PROGRAM_METER.lock().unwrap() = meter;
+    *OP_PROGRAMS.lock().unwrap() = ops;
+}
+
 /// Start the program meter afresh (a capture begins).
 fn program_meter_reset() {
     *PROGRAM_METER.lock().unwrap() = Some(ProgramMeter::default());
@@ -2250,16 +2267,30 @@ fn place_programs<T: Transport>(
     let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
          {needed} bytes in {} programs; the capture in progress holds {} of its {} bytes, and \
-         the largest run it leaves is {} bytes (traces hold {}); the capture's programs there, \
+         the largest run it leaves is {} bytes ({}); the capture's programs there, \
          {metered} bytes, by op (`{label}` refused): {}",
         seen.len(),
         room.protected,
         room.region,
         room.largest,
-        room.held,
+        room.who(),
         largest.join(", ")
     );
     Err(PlaceError::Failed(room_refusal(&room, needed, why)))
+}
+
+/// `refused`, a capture's list refused for room, with why no program segment was begun
+/// ([`Session::segment_break`]).
+fn no_segment(refused: TensorError, why: &str) -> TensorError {
+    match refused {
+        TensorError::Trace(TraceError::ProgramsCrowded(d)) => {
+            TraceError::ProgramsCrowded(format!("{d}; no program segment begun: {why}")).into()
+        }
+        TensorError::Trace(TraceError::ProgramsScattered(d)) => {
+            TraceError::ProgramsScattered(format!("{d}; no program segment begun: {why}")).into()
+        }
+        other => other,
+    }
 }
 
 /// Why a capture's list did not fit a unit's program cache (`room`, the list needing `needed`
@@ -3734,6 +3765,7 @@ impl<T: Transport> Session<T> {
             trace_piece_bytes: None,
             program_segments: true,
             cleared: false,
+            uncleared: "no clear since the session opened",
             paused_protected: Vec::new(),
             mover_restored_bytes: 0,
             kept_replays: 0,
@@ -7184,8 +7216,8 @@ impl<T: Transport> Session<T> {
         };
         // Refused with the unit drained, for the capture's own programs: a new program segment
         // makes them evictable, and the list is placed again.
-        if !self.segment_break(u, &refused) {
-            return Err(refused);
+        if let Err(why) = self.segment_break(u, &refused) {
+            return Err(no_segment(refused, &why));
         }
         let Session {
             dev,
@@ -7216,21 +7248,39 @@ impl<T: Transport> Session<T> {
     /// unit is drained -- and, the first time, the programs it holds there are kept as the ones a
     /// replay restores before it begins (`trace::UnitCapture::program_segments`). False, and
     /// nothing done, outside a capture, with segments off ([`Session::set_program_segments`]) or
-    /// for any other refusal.
-    fn segment_break(&mut self, u: usize, refused: &TensorError) -> bool {
-        if !self.program_segments || !self.units[u].queued.is_empty() {
-            return false;
+    /// for any other refusal: why, for the refusal to say.
+    fn segment_break(&mut self, u: usize, refused: &TensorError) -> Result<(), String> {
+        if !self.program_segments {
+            return Err(
+                "program segments are off (`Session::set_program_segments`, or a \
+                        measured candidate's capture)"
+                    .into(),
+            );
+        }
+        let queued = self.units[u].queued.len();
+        if queued > 0 {
+            return Err(format!("{queued} lists are still queued on the unit"));
         }
         let cleared = self.cleared && !unrepaired(UNREPAIRED_SCATTERED);
+        let uncleared = match self.cleared {
+            true => "the repair is off (`probe_unrepaired`)",
+            false => self.uncleared,
+        };
         let Some(c) = self.capture.as_mut() else {
-            return false;
+            return Err("no capture is in progress".into());
         };
         let uc = &mut c.units[u];
         match refused {
             TensorError::Trace(TraceError::ProgramsCrowded(_)) => {}
             TensorError::Trace(TraceError::ProgramsScattered(_))
                 if cleared || uc.program_segments > 0 => {}
-            _ => return false,
+            TensorError::Trace(TraceError::ProgramsScattered(_)) => {
+                return Err(format!(
+                    "scattered, the capture has begun none, and its caches were not cleared for \
+                     it ({uncleared}): taken again in cleared caches, it begins one"
+                ))
+            }
+            _ => return Err("refused for something other than room".into()),
         }
         let cache = &mut self.units[u].programs;
         if uc.program_segments == 0 {
@@ -7257,7 +7307,7 @@ impl<T: Transport> Session<T> {
                 cache.protect(at);
             }
         }
-        true
+        Ok(())
     }
 
     /// An op whose units hand each other data by credits (`linked`): every unit's lists' programs
@@ -7755,10 +7805,9 @@ impl<T: Transport> Session<T> {
                 Err(CacheError::Full { .. })
                     if !segmented
                         && unit.programs.room().protected > 0
-                        && self.segment_break(
-                            u,
-                            &TraceError::ProgramsCrowded(String::new()).into(),
-                        ) =>
+                        && self
+                            .segment_break(u, &TraceError::ProgramsCrowded(String::new()).into())
+                            .is_ok() =>
                 {
                     segmented = true;
                     continue;
@@ -8172,6 +8221,7 @@ impl<T: Transport> Session<T> {
     pub fn end_trace(&mut self) -> Result<TraceId, TensorError> {
         let result = self.end_trace_inner();
         self.cleared = false;
+        self.uncleared = "a capture ended since the last clear";
         for unit in &mut self.units {
             unit.programs.unprotect_all();
         }
@@ -16163,8 +16213,10 @@ impl<T: Transport> Session<T> {
         let arena_end = crate::l1::arena().end;
         let ring_end = crate::l1::set_ring_end(None);
         let mover_arena = self.mover_arena;
-        // What `f` captures ends with captures of its own.
-        let cleared = self.cleared;
+        // What `f` captures ends with captures of its own, and begins them with the program
+        // meters afresh: the paused capture's are put back after it.
+        let (cleared, uncleared) = (self.cleared, self.uncleared);
+        let meters = program_meters_take();
         let barriers = self.barriers;
         let generations: Vec<Option<u32>> = self
             .units
@@ -16188,7 +16240,8 @@ impl<T: Transport> Session<T> {
         let restored = self.set_mover_arena(tt_isa::l1::DATA);
         let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
         self.paused_protected.pop();
-        self.cleared = cleared;
+        (self.cleared, self.uncleared) = (cleared, uncleared);
+        program_meters_put(meters);
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);
         }
@@ -17507,6 +17560,7 @@ mod tests {
                 held: protected,
                 protected,
                 largest,
+                ..Room::default()
             };
             match room_refusal(&room, needed, String::new()) {
                 TensorError::Trace(TraceError::ProgramsScattered(_)) => "scattered",
