@@ -709,3 +709,74 @@ fn an_index_outside_the_table_is_an_error_through_burn() {
         assert!(err.contains("code 11"), "{err}");
     });
 }
+
+/// A select on the row dimension of a tensor whose earlier dimensions are all one (`[1, r, c]` on
+/// dim 1, `[1, 1, r, c]` on dim 2: a convolution's state rows, a cache's positions) is the stored
+/// matrix's rows, so it takes one row select through free views, not the element-wise gather
+/// (`gather_flat`: the whole table restacked one element a row, then a check and a pick of
+/// single elements; Qwen4's n-gram state, 9 rows of `[1, 1033, 8192]`, wrote 1.09 GB). Bit for
+/// bit the host's indexing. The negative control: `[2, r, c]` on dim 1 is not the stored
+/// matrix's rows, still takes the element-wise gather (its check and its pick), and is still the
+/// host's indexing. Watched failing: without the route, the leading-ones cases ran two.
+#[test]
+fn a_row_select_behind_leading_ones_takes_the_row_select() {
+    with_device(Config::default(), |d| {
+        let (r, c) = (37usize, 70usize);
+        let idx: Vec<u32> = vec![36, 0, 5, 5, 20, 33, 1, 36, 2];
+        let ids = || {
+            Tensor::<TtBackend, 1, Int>::from_data(
+                TensorData::new(
+                    idx.iter().map(|&i| i as i32).collect::<Vec<_>>(),
+                    [idx.len()],
+                ),
+                &d,
+            )
+            .add_scalar(0)
+        };
+        let bits_of = |t: Vec<f32>| t.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let selects = |shape: &[usize], dim: usize, bits: &[u32]| {
+            let before = (ran("select_rows"), ran("gather_indexed"));
+            let got = match shape.len() {
+                3 => {
+                    let t = Tensor::<TtBackend, 3>::from_data(
+                        TensorData::new(floats_of(bits), [shape[0], shape[1], shape[2]]),
+                        &d,
+                    )
+                    .to_device(&d);
+                    t.select(dim, ids()).into_data().to_vec::<f32>().unwrap()
+                }
+                _ => {
+                    let t = Tensor::<TtBackend, 4>::from_data(
+                        TensorData::new(floats_of(bits), [shape[0], shape[1], shape[2], shape[3]]),
+                        &d,
+                    )
+                    .to_device(&d);
+                    t.select(dim, ids()).into_data().to_vec::<f32>().unwrap()
+                }
+            };
+            let ran_now = (
+                ran("select_rows") - before.0,
+                ran("gather_indexed") - before.1,
+            );
+            (bits_of(got), ran_now)
+        };
+        for shape in [vec![1, r, c], vec![1, 1, r, c]] {
+            let bits = raw_bits(shape.len() as u64 * 7 + 1, r * c);
+            let (got, (rows, gathers)) = selects(&shape, shape.len() - 2, &bits);
+            assert_eq!(
+                (rows, gathers),
+                (1, 0),
+                "{shape:?}: the row select ran once and the gather did not"
+            );
+            assert_bits(&got, &expected(&bits, c, &idx), &format!("{shape:?}"));
+        }
+        // `[2, r, c]` on dim 1: each of the two blocks' rows, element by element.
+        let bits = raw_bits(99, 2 * r * c);
+        let (got, (rows, _)) = selects(&[2, r, c], 1, &bits);
+        assert_eq!(rows, 2, "[2, r, c] takes the element-wise gather");
+        let want: Vec<u32> = (0..2)
+            .flat_map(|b| expected(&bits[b * r * c..(b + 1) * r * c], c, &idx))
+            .collect();
+        assert_bits(&got, &want, "[2, r, c] on dim 1");
+    });
+}

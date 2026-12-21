@@ -1314,9 +1314,24 @@ fn select_rows_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor>
 fn select_native(tensor: TtTensor, dim: usize, indices: TtTensor) -> TtTensor {
     let mut shape = tensor.shape().to_vec();
     assert!(dim < shape.len() && indices.shape().num_dims() == 1);
-    if dim == 0 {
-        if let Some(rows) = select_rows_native(&tensor, &indices) {
-            return rows;
+    // The rows of the stored matrix (`[1, .., 1, rows, cols]`, `dim` the rows): a free view onto
+    // `[rows, cols]`, the row select, and a free view back, where the staged gather would expand
+    // the indices to the whole result and write it element by element (a `[1, 1033, 8192]`
+    // state's 9 rows: 1.09 GB written).
+    if dim + 2 == shape.len() && shape[..dim].iter().all(|&d| d == 1) {
+        // Only where the view is free (resident, not transposed); rank 2 is the matrix itself.
+        let view = tensor.dram().is_some_and(|d| !d.transposed) && tensor.is_storable();
+        let matrix = match (dim, view) {
+            (0, _) => Some(tensor.clone()),
+            (_, true) => Some(reshaped(
+                tensor.clone(),
+                [shape[dim], shape[dim + 1]].into(),
+            )),
+            (_, false) => None,
+        };
+        if let Some(rows) = matrix.and_then(|m| select_rows_native(&m, &indices)) {
+            shape[dim] = indices.shape().num_elements();
+            return reshaped(rows, shape.into());
         }
     }
     shape[dim] = indices.shape().num_elements();
