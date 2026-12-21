@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept](#qwen4-35b-a3b-the-hyper-connection-streams-norm-as-one-grouped-norm-and-the-row-statistic-looped-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `burn_tt::rms_norm_grouped`: 8k prefill 2,939 -> 2,834 ms (-3.6%), decode flat, same tokens; the row statistic's programs 19.5 -> 4.2 KB a unit |
 | [Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept](#qwen4-35b-a3b-the-moe-dispatch-reads-each-picks-row-in-one-piece-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | a dense copy of the tokens' rows and one read a pick: the op 2.11 -> 0.91 ms at 256 rows, 8k prefill -5.0%, decode flat |
 | [The mover: a list's plain read takes the records' checked request, kept](#the-mover-a-lists-plain-read-takes-the-records-checked-request-kept-2026-12-20-card-0) | 2026-12-20 | a plain read costs RISCV B 194 cycles alone, not 396: Qwen4's four layers, 8k prefill 3,534 -> 3,425 ms (-3.0%), decode flat |
 | [Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model](#qwen4-35b-a3b-the-layer-pipeline-with-the-key-selection-and-the-measured-blocks-the-whole-model-2026-12-20-cards-0-and-1) | 2026-12-20 | 8k prefill 16.21 -> 12.98 -> 12.24 s at 256 rows, 9.88 s at 512; decode 84.3 -> 61.8 ms; blocks pinned from files, not the default |
@@ -586,6 +587,38 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept (2026-12-21, card 0)
+
+Two changes. **The grouped norm** (`burn_tt::rms_norm_grouped`, `Session::rms_norm_grouped_as`, gate `step370_grouped_rms_norm`):
+an RMS norm over groups of a row's columns with a scale a column, one job a tile row and a group, no barrier between the
+statistic, the division and the scale. Qwen4's hyper-connection norm (four streams of 2,048 side by side) ran as ~10 ops a norm
+(four statistic chains on 8 units, the products, a `cat` repack of 140 us, the scale). **The row statistic looped**
+(`sfpu::reduce::roles_code` in `tensor::statistic_roles`): every row statistic (`sfpu_rms`, `row_statistic_apply`, grouped or not)
+was unrolled over its row's tiles, 997 + 3,801 + 72 words (~19.5 KB) for 64 tiles on every unit it ran on; the middle tiles'
+block is now stored once (1,042 words), the same addresses and math programs, bit for bit.
+
+Four layers, card 0, performance contract, cache 8,704, 256-row chunks, A B B A, A on main `9fe8be15` (both arms without #145):
+
+| | composed | grouped, looped | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 2,945.1, 2,933.1 | 2,835.0, 2,832.5 | **-3.6%** (filed -95 to -145 ms) |
+| decode step, ms | 8.899, 8.954 | 8.955, 8.909 | 0.0% |
+
+Runs `1797820996`, `1797821320` (composed), `1797821092`, `1797821222` (grouped), all four with the same tokens; step305's four
+tests and step12_mnist's seven single-card tests passed on the grouped arm. Chunk ops 1,486 -> 1,138 (the replayed trace); its
+fullest unit's programs 242,792 -> 243,736 of 245,760 bytes; restored program bytes 47.4 -> 50.6 MB a run (two prefills).
+
+**What it took.** The first run (`1797817098`, +9.5%) never ran the op: the native path checked the whole row (8,192 columns)
+against one statistic job's 4,096, not the group, and fell back silently to a composition with three ~400 us repack copies a
+norm. A refused grouped norm is now said once a shape on stderr (`burn_tt::rms_norm_grouped_refusals`). The second run's chunk
+capture failed (`ProgramsScattered`): the op's unrolled statistic put 23,136 bytes on each of 96 units. Looping the statistic
+fixed it; a host plan (`cargo xtask plan`, dummy cards) put the fullest unit at 243,288 against main's 244,016 before the card.
+
+**Not run:** the whole model, Qwen3.5 on a card (the looped statistic changes its norms too; its ttsim gates and conformance pass).
+
+Gates (ttsim): `step370_grouped_rms_norm`, `step311_row_stat_apply`, `step210_rms_divide`, `step221_l1_map`,
+`step222_programs_for_traces`, `step313_row_twins`; conformance unchanged.
 
 ## Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept (2026-12-21, card 0)
 

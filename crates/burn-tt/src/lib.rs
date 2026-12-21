@@ -66,7 +66,9 @@ pub use ops::delta_rule::{delta_rule, delta_wy};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
-pub use ops::norm::{rms_norm, rms_norm_count};
+pub use ops::norm::{
+    rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
+};
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};

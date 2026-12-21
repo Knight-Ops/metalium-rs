@@ -722,6 +722,21 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.rms_norm(&mut self.session, a, gamma, eps)
         }
+        fn rms_norm_grouped(
+            &mut self,
+            a: burn_tt::BufferId,
+            gamma: Option<burn_tt::BufferId>,
+            group: usize,
+            eps: f32,
+            bf16: bool,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let out = match bf16 {
+                true => tt_kernels::tensor::Elem::BF16,
+                false => tt_kernels::tensor::Elem::F32,
+            };
+            self.buffers
+                .rms_norm_grouped(&mut self.session, a, gamma, group, eps, out)
+        }
         fn argmax_row(
             &mut self,
             a: burn_tt::BufferId,
