@@ -7123,6 +7123,10 @@ pub mod module {
             (DType::BF16, DType::BF16) => tt_kernels::tensor::Elem::BF16,
             (a, b) => return refuse(&format!("keys and values of {a:?} and {b:?}")),
         };
+        // Its sums are another association than the composition's: the performance contract's.
+        if !crate::numerics::reorders(device) {
+            return refuse("the reference contract, which composes bit for bit");
+        }
         if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
             || crate::matmul_mode::fidelity_override().is_some()
             || !crate::server::supports_batched_layout(device)

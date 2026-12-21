@@ -1160,7 +1160,7 @@ impl<B: Backend> Qwen4<B> {
                     let mask = unselected.as_ref().unwrap_or(mask);
                     drop(index_section);
                     let _s = section::<B>(&dev, "attn.core");
-                    let (y, k, v) = attn.forward_fixed(m, h, &at_all.rope, a, b, write, mask);
+                    let (y, k, v) = attn.forward_fixed(m, h, &at_all.rope, a, b, write, mask, true);
                     kv_new.extend([k, v]);
                     y
                 }
