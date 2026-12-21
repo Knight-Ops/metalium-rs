@@ -172,6 +172,9 @@ pub struct ReplayHost {
     pub lead: Phases,
     pub reloads: Vec<Reload>,
     pub room: Option<CacheRoom>,
+    /// The units whose programs went back by a record of the same trace's last replay (kept), by
+    /// what an earlier replay did from the same cache another trace left (moved), and walked.
+    pub unit_records: [u32; 3],
 }
 
 /// The bytes `ranges` cover, each byte once. Sorts them.

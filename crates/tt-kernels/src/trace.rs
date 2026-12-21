@@ -717,6 +717,11 @@ pub(crate) struct UnitTrace {
     /// What such a replay does, kept from the first that did: it need not be walked again
     /// (`Session::replay`). Released with the trace.
     pub(crate) settled: Option<SettledReplay>,
+    /// What its replays did where another trace's left the cache, by where they found it, the
+    /// latest few: a replay that finds the cache so again takes the same without a walk
+    /// (`Session::restore_programs`). A server alternating prefills and decode steps finds it so
+    /// from its second request on.
+    pub(crate) transitions: Vec<TransitReplay>,
     /// As [`UnitCapture::sections`].
     pub(crate) sections: Vec<u32>,
     /// What the unit's stream and its sections are made of, and their GDDR bytes.
@@ -735,6 +740,17 @@ pub(crate) struct SettledReplay {
     pub(crate) reads: Vec<[u32; 8]>,
     pub(crate) records: crate::program_cache::Settled,
 }
+
+/// A replay on one unit from a cache another trace's left: the programs its B mover copies back,
+/// and the cache it leaves ([`crate::program_cache::Transition`]).
+pub(crate) struct TransitReplay {
+    pub(crate) reads: Vec<[u32; 8]>,
+    pub(crate) record: crate::program_cache::Transition,
+}
+
+/// How many [`UnitTrace::transitions`] a unit's trace keeps: one for each trace a replay may
+/// follow, a few.
+pub(crate) const TRANSITIONS: usize = 4;
 
 /// A finished trace: see the module documentation.
 pub(crate) struct Trace {
