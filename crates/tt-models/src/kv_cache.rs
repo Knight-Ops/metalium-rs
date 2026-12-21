@@ -354,6 +354,31 @@ impl<B: Backend> FixedCache<B> {
         c: usize,
         len: usize,
     ) -> (FixedWrite<B>, Tensor<B, 1, Int>) {
+        self.chunk_write_masked(start, c, len, None)
+    }
+
+    /// [`Self::chunk_write_within`] with its causal mask (`[1, 1, c, len]`) taken from another
+    /// cache's write of the same chunk over the same `len` positions, rather than built again: the
+    /// mask depends only on the chunk's positions and `len`, so it is the same value for value
+    /// (a model with a second cache beside its keys and values, as Qwen4's indexer keys).
+    pub fn chunk_write_sharing(
+        &self,
+        start: Tensor<B, 1, Int>,
+        c: usize,
+        len: usize,
+        later: Tensor<B, 4, Bool>,
+    ) -> FixedWrite<B> {
+        assert_eq!(later.dims(), [1, 1, c, len], "a shared causal mask's shape");
+        self.chunk_write_masked(start, c, len, Some(later)).0
+    }
+
+    fn chunk_write_masked(
+        &self,
+        start: Tensor<B, 1, Int>,
+        c: usize,
+        len: usize,
+        later: Option<Tensor<B, 4, Bool>>,
+    ) -> (FixedWrite<B>, Tensor<B, 1, Int>) {
         let max_len = self.max_len;
         assert!(
             c <= len && len <= max_len,
@@ -362,16 +387,18 @@ impl<B: Backend> FixedCache<B> {
         let layout = self.layout;
         let positions = self.positions.clone();
         let own = start.expand([c]) + positions.clone().narrow(0, 0, c);
-        let attended = if len == max_len {
-            positions.clone()
-        } else {
-            positions.clone().narrow(0, 0, len)
-        };
-        let later = attended
-            .reshape([1, len])
-            .expand([c, len])
-            .greater(own.clone().reshape([c, 1]).expand([c, len]))
-            .reshape([1, 1, c, len]);
+        let later = later.unwrap_or_else(|| {
+            let attended = if len == max_len {
+                positions.clone()
+            } else {
+                positions.clone().narrow(0, 0, len)
+            };
+            attended
+                .reshape([1, len])
+                .expand([c, len])
+                .greater(own.clone().reshape([c, 1]).expand([c, len]))
+                .reshape([1, 1, c, len])
+        });
         let rows = match (layout, &self.blocks) {
             // A batch's sequences all at one start: each block's rows at the chunk's positions,
             // block by block, in the order a `[n, c]` (position-major) or `[n kv_heads, c]`
@@ -487,6 +514,67 @@ impl<B: Backend> FixedWrite<B> {
     pub fn later(&self) -> Tensor<B, 4, Bool> {
         match self {
             FixedWrite::Masked { later, .. } => later.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_flex::{Flex, FlexDevice};
+
+    type B = Flex;
+
+    /// A write given another cache's causal mask of the same chunk ([`FixedCache::chunk_write_sharing`])
+    /// is the write that builds its own: the same rows and the same mask, whatever the two caches'
+    /// layouts. And each query's count of visible positions (what its mask leaves) is
+    /// `min(own + 1, len)`, as Qwen4's indexer now takes it, with padding rows at or past `len`.
+    #[test]
+    fn a_shared_mask_is_the_write_s_own_and_visible_is_own_plus_one() {
+        let d = FlexDevice;
+        let kv = FixedCache::<B>::zeros(1, 2, 8, 96, DType::F32, &d);
+        let keys = FixedCache::<B>::zeros_in(
+            1,
+            CacheLayout::PositionMajor {
+                kv_heads: 1,
+                head_dim: 8,
+            },
+            96,
+            DType::F32,
+            &d,
+        );
+        for (start, c, len) in [
+            (0i64, 32usize, 64usize),
+            (32, 32, 64),
+            (40, 32, 64),
+            (0, 32, 96),
+            (64, 32, 96),
+        ] {
+            let s = Tensor::<B, 1, Int>::from_data([start], &d);
+            let (attend, own) = kv.chunk_write_within(s.clone(), c, len);
+            let (built, _) = keys.chunk_write_within(s.clone(), c, len);
+            let shared = keys.chunk_write_sharing(s.clone(), c, len, attend.later());
+            let (
+                FixedWrite::Masked {
+                    rows: r0,
+                    later: l0,
+                    ..
+                },
+                FixedWrite::Masked {
+                    rows: r1,
+                    later: l1,
+                    ..
+                },
+            ) = (&built, &shared);
+            r0.clone()
+                .into_data()
+                .assert_eq(&r1.clone().into_data(), true);
+            l0.clone()
+                .into_data()
+                .assert_eq(&l1.clone().into_data(), true);
+            let counted = l0.clone().bool_not().int().sum_dim(3).reshape([c]);
+            let visible = own.add_scalar(1).clamp_max(len as i64);
+            counted.into_data().assert_eq(&visible.into_data(), true);
         }
     }
 }

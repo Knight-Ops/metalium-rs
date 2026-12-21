@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
 | [Qwen4-35B-A3B: a select of the rows behind leading ones takes the row select, four layers, kept](#qwen4-35b-a3b-a-select-of-the-rows-behind-leading-ones-takes-the-row-select-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the n-gram state's `select(1, rows)` took the element gather (1.09 GB written, 7.7 ms a chunk); one row select: 8k steady prefill -57.8 ms (-3.6%), decode flat, same tokens |
 | [Qwen4-35B-A3B: a prompt's n-gram rows convert through a 256-entry table, four layers, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-convert-through-a-256-entry-table-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the first chunk waits on the host for its rows; each byte indexed, not computed: 8k steady prefill -32 ms by median (-1.7%), -19 ms by p10 (-1.0%); a fresh cold prompt still waits ~140 ms |
 | [Qwen4-35B-A3B: DeltaNet's output token-major by whole tiles and its gated norm as one grouped norm, four layers, kept](#qwen4-35b-a3b-deltanets-output-token-major-by-whole-tiles-and-its-gated-norm-as-one-grouped-norm-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | prompt chunks: 8k prefill 2,518 -> 2,454 ms (-2.5%); decode +0.65% (from a tile row of tokens only) |
@@ -592,6 +593,28 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept (2026-12-21, card 0)
+
+A prompt chunk's indexer keys were written by a second `FixedCache::chunk_write_within`, which built the `[1, 1, t, len]`
+causal mask again (a compare of every position with every row's own, 1,024 x 9,216 a chunk) for one reader: each query's
+count of visible positions, `later.bool_not().int().sum_dim(3)`, in every attention layer. `chunk_write_sharing` takes the
+attention write's mask, which depends only on the chunk's positions and `len`, and the count is `min(own + 1, len)`, made
+once a pass and only where the pass selects. The same values (the reference contract holds bit for bit).
+
+Four layers, card 0, performance contract, 8,192-token prompts in 1,024-row chunks, five prefills each followed by eight
+decode steps, unprofiled, A B B A; A main `d3e16b1a`:
+
+| | main | the shared mask | change |
+|---|---|---|---|
+| steady prefill, median of four, ms | 1,465.1, 1,466.0 | 1,446.2, 1,449.7 | **-17.6 ms (-1.2%)** (filed -20 to -40) |
+| decode step, ms | 8.66, 8.70 | 8.60, 8.63 | -0.07 ms (-0.8%) |
+
+Runs `1797876598`, `1797877231` (main), `1797876854`, `1797877106`; the generation's tokens the same in all four. Under the
+filed range because main's integer and Boolean `expand`s are already broadcast views: the mask's two expands cost nothing
+before this, and what it removes is the compare, once a pass, and the not, cast and sum, once an attention layer (four ops
+over 9.4M elements in these four layers, one of them attention: ~2.2 ms a chunk). The whole model has ten attention layers,
+so about 1 + 30 such ops a chunk: an estimated ~0.13 s of its 8k prefill, not measured.
 
 ## Qwen4-35B-A3B: a select of the rows behind leading ones takes the row select, four layers, kept (2026-12-21, card 0)
 

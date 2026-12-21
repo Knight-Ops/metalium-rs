@@ -1024,9 +1024,28 @@ impl<B: Backend> Qwen4<B> {
         let index = cache.index_keys.as_ref().map(|keys| {
             let write = match &at {
                 At::Step(position) => keys.step_write_within(position.clone(), len),
-                At::Chunk { start, .. } => keys.chunk_write_within(start.clone(), t, len).0,
+                // The keys' and values' write's causal mask: the same chunk over the same
+                // positions, not built again.
+                At::Chunk { start, .. } => match &at_all.attend {
+                    Some((attend, _)) => {
+                        keys.chunk_write_sharing(start.clone(), t, len, attend.later())
+                    }
+                    None => keys.chunk_write_within(start.clone(), t, len).0,
+                },
             };
             (write, keys.state())
+        });
+        // Each query's visible positions, those its causal mask leaves: its own and every one
+        // before it, at most `len` (a padding row at or past `len` sees them all). Once a pass,
+        // only where the pass selects.
+        let visible = index.as_ref().filter(|_| sparse).map(|_| {
+            let own = match &at {
+                At::Step(position) => position.clone(),
+                At::Chunk { start, .. } => {
+                    start.clone().expand([t]) + cache.hybrid.positions().clone().narrow(0, 0, t)
+                }
+            };
+            own.add_scalar(1).clamp_max(len as i64)
         });
         // The groups whose last row the pass writes (6.12): of rows `s .. s + t`, at most
         // `ceil(t / c)` groups from `s / c` on, whatever the alignment, all below the cache's end.
@@ -1124,9 +1143,7 @@ impl<B: Backend> Qwen4<B> {
                             pooled_new.push(pooled.clone());
                             index_new.push(new);
                             q.map(|q| {
-                                // Each query's visible positions: those its causal mask leaves.
-                                let later = index_write.later();
-                                let visible = later.bool_not().int().sum_dim(3).reshape([t]);
+                                let visible = visible.clone().expect("a selecting pass");
                                 let grouped = pooled.slice([0..1, 0..1, 0..len / c, 0..d]);
                                 let skip = indexer.unselected(cfg, q, grouped, len, visible);
                                 let [_, _, rows, _] = mask.dims();
