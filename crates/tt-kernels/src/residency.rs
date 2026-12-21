@@ -413,18 +413,23 @@ impl Graph {
 pub(crate) fn signatures(c: &Capture) -> Vec<String> {
     let calls: Vec<crate::trace::CallIndex> =
         c.units.iter().map(crate::trace::CallIndex::of).collect();
-    c.ops
-        .iter()
-        .map(|op| {
-            let per_unit: Vec<u64> = op
-                .entries
-                .iter()
-                .zip(&calls)
-                .map(|(r, calls)| r.len() as u64 + calls.sections_in(r))
-                .collect();
-            format!("{}|{}|{per_unit:?}", op.label, op.what)
-        })
-        .collect()
+    signatures_with_calls(c, &calls)
+}
+
+fn signatures_with_calls(c: &Capture, calls: &[crate::trace::CallIndex]) -> Vec<String> {
+    crate::barriers::parallel_map(&c.ops, |op| {
+        let mut s =
+            String::with_capacity(op.label.len() + op.what.len() + op.entries.len() * 5 + 4);
+        let _ = write!(s, "{}|{}|[", op.label, op.what);
+        for (i, (r, calls)) in op.entries.iter().zip(calls).enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let _ = write!(s, "{}", r.len() as u64 + calls.sections_in(r));
+        }
+        s.push(']');
+        s
+    })
 }
 
 /// Unit stream `uc`'s entries `r`, with the sections of the `PAIR_CALL`s among them.
@@ -466,8 +471,10 @@ impl Period {
 pub fn period(signatures: &[impl PartialEq]) -> Option<Period> {
     let n = signatures.len();
     let matches = |p: usize| {
-        (0..n - p)
-            .filter(|&k| signatures[k] == signatures[k + p])
+        signatures[..n - p]
+            .iter()
+            .zip(&signatures[p..])
+            .filter(|(a, b)| a == b)
             .count()
     };
     let p = (1..n / 2).max_by_key(|&p| (matches(p), std::cmp::Reverse(p)))?;
@@ -500,6 +507,21 @@ pub fn period(signatures: &[impl PartialEq]) -> Option<Period> {
     })
 }
 
+/// [`period`], interning each distinct signature to a `u32` ID first so the lag scan compares
+/// `u32`s instead of long strings.
+fn period_hashed<T: Eq + std::hash::Hash>(signatures: &[T]) -> Option<Period> {
+    let mut intern: std::collections::HashMap<&T, u32> =
+        std::collections::HashMap::with_capacity(signatures.len());
+    let ids: Vec<u32> = signatures
+        .iter()
+        .map(|s| {
+            let next = u32::try_from(intern.len()).expect("signature count fits in u32");
+            *intern.entry(s).or_insert(next)
+        })
+        .collect();
+    period(&ids)
+}
+
 /// One channel's share of a tensor's slots.
 #[derive(Copy, Clone)]
 struct Extent {
@@ -511,6 +533,25 @@ struct Extent {
     slot_bytes: u64,
 }
 
+/// One channel's live GDDR extents: pairwise disjoint `[base, end)` ranges.
+struct ChannelIndex {
+    extents: BTreeMap<u64, Extent>,
+    /// Conservative bounding box of all non-empty extents in `extents`: any offset outside
+    /// `[min_base, max_end)` misses without touching the map.
+    min_base: u64,
+    max_end: u64,
+}
+
+impl ChannelIndex {
+    fn new() -> Self {
+        ChannelIndex {
+            extents: BTreeMap::new(),
+            min_base: u64::MAX,
+            max_end: 0,
+        }
+    }
+}
+
 /// Which GDDR slots belong to which of a capture's tensors: each address, the latest allocation
 /// that holds it. A capture that reuses its tensors' GDDR allocates a tensor over the slots of one
 /// it freed, whose last reader was already queued (`docs/plans/long-context.md` 1.G); grown op by
@@ -519,7 +560,7 @@ struct Extent {
 #[derive(Default)]
 pub(crate) struct Index {
     /// Per chip channel index, by start.
-    channels: BTreeMap<u8, BTreeMap<u64, Extent>>,
+    channels: Vec<ChannelIndex>,
     /// How many of the allocations it holds.
     len: usize,
 }
@@ -539,20 +580,30 @@ impl Index {
         for (tensor, p) in allocs.iter().enumerate().skip(self.len) {
             let n = p.extents().count();
             for (pos, (c, base, bytes)) in p.extents().enumerate() {
-                let extents = self.channels.entry(c).or_default();
-                let dead: Vec<u64> = extents
-                    .range(..base + bytes)
+                let ci = usize::from(c);
+                if ci >= self.channels.len() {
+                    self.channels.resize_with(ci + 1, ChannelIndex::new);
+                }
+                let ch = &mut self.channels[ci];
+                let end = base + bytes;
+                let dead: Vec<u64> = ch
+                    .extents
+                    .range(..end)
                     .rev()
                     .take_while(|(_, e)| e.end > base)
                     .map(|(&start, _)| start)
                     .collect();
                 for start in dead {
-                    extents.remove(&start);
+                    ch.extents.remove(&start);
                 }
-                extents.insert(
+                if bytes > 0 {
+                    ch.min_base = ch.min_base.min(base);
+                    ch.max_end = ch.max_end.max(end);
+                }
+                ch.extents.insert(
                     base,
                     Extent {
-                        end: base + bytes,
+                        end,
                         tensor,
                         pos,
                         n,
@@ -565,21 +616,262 @@ impl Index {
     }
 
     /// The tensor and tile GDDR `(channel, offset)` is in.
+    #[cfg(test)]
     fn find(&self, channel: u32, offset: u32) -> Option<(usize, u32)> {
         self.locate(channel, offset).map(|(t, tile, _)| (t, tile))
     }
 
+    /// Like [`Index::find`], using a caller-owned per-channel 1-entry cache valid while `self` is
+    /// not mutated.
+    fn find_cached(
+        &self,
+        channel: u32,
+        offset: u32,
+        cache: &mut [Option<(u64, Extent)>; 16],
+    ) -> Option<(usize, u32)> {
+        let ci = channel as usize;
+        let at = u64::from(offset);
+        if let Some(Some((start, e))) = cache.get(ci) {
+            if *start <= at && at < e.end {
+                let slot = ((at - *start) / e.slot_bytes) as usize;
+                return Some((e.tensor, (slot * e.n + e.pos) as u32));
+            }
+        }
+        let ch = self.channels.get(ci)?;
+        if at < ch.min_base || at >= ch.max_end {
+            return None;
+        }
+        let (&start, &e) = ch.extents.range(..=at).next_back()?;
+        if at >= e.end {
+            return None;
+        }
+        if let Some(slot) = cache.get_mut(ci) {
+            *slot = Some((start, e));
+        }
+        let slot = ((at - start) / e.slot_bytes) as usize;
+        Some((e.tensor, (slot * e.n + e.pos) as u32))
+    }
+
     /// [`Index::find`], and the byte of the tile's slot.
     pub(crate) fn locate(&self, channel: u32, offset: u32) -> Option<(usize, u32, u64)> {
+        let ch = self.channels.get(channel as usize)?;
         let at = u64::from(offset);
-        let (&start, e) = self
-            .channels
-            .get(&u8::try_from(channel).ok()?)?
-            .range(..=at)
-            .next_back()?;
+        if at < ch.min_base || at >= ch.max_end {
+            return None;
+        }
+        let (&start, e) = ch.extents.range(..=at).next_back()?;
+        if at >= e.end {
+            return None;
+        }
         let slot = ((at - start) / e.slot_bytes) as usize;
         let byte = (at - start) % e.slot_bytes;
-        (at < e.end).then(|| (e.tensor, (slot * e.n + e.pos) as u32, byte))
+        Some((e.tensor, (slot * e.n + e.pos) as u32, byte))
+    }
+}
+
+/// An extent with its exact `[born, died)` lifetime in allocation-count units (`1..=allocs.len()`).
+#[derive(Copy, Clone)]
+struct TimedExtent {
+    base: u64,
+    extent: Extent,
+    born: usize,
+    died: usize,
+}
+
+/// Immutable history of [`Index::extend`] over `allocs`, built once so worker threads can
+/// reconstruct the exact live [`Index`] at any op's allocation prefix without replaying from 0.
+struct TimedIndex {
+    channels: Vec<Vec<TimedExtent>>,
+}
+
+impl TimedIndex {
+    fn build(allocs: &[Placement]) -> Self {
+        let mut channels: Vec<Vec<TimedExtent>> = Vec::new();
+        let mut active: Vec<BTreeMap<u64, usize>> = Vec::new();
+        for (tensor, p) in allocs.iter().enumerate() {
+            let born = tensor + 1;
+            let n = p.extents().count();
+            for (pos, (c, base, bytes)) in p.extents().enumerate() {
+                let ci = usize::from(c);
+                if ci >= channels.len() {
+                    channels.resize_with(ci + 1, Vec::new);
+                    active.resize_with(ci + 1, BTreeMap::new);
+                }
+                let list = &mut channels[ci];
+                let map = &mut active[ci];
+                let end = base + bytes;
+                let dead: Vec<u64> = map
+                    .range(..end)
+                    .rev()
+                    .take_while(|(_, &idx)| list[idx].extent.end > base)
+                    .map(|(&start, _)| start)
+                    .collect();
+                for start in dead {
+                    if let Some(idx) = map.remove(&start) {
+                        list[idx].died = born;
+                    }
+                }
+                let idx = list.len();
+                list.push(TimedExtent {
+                    base,
+                    extent: Extent {
+                        end,
+                        tensor,
+                        pos,
+                        n,
+                        slot_bytes: p.slot_bytes(),
+                    },
+                    born,
+                    died: usize::MAX,
+                });
+                if let Some(old_idx) = map.insert(base, idx) {
+                    list[old_idx].died = born;
+                }
+            }
+        }
+        TimedIndex { channels }
+    }
+
+    /// Reconstruct the exact [`Index`] after `allocs_len` allocations.
+    fn snapshot_at(&self, allocs_len: usize) -> Index {
+        let channels = self
+            .channels
+            .iter()
+            .map(|list| {
+                let mut ch = ChannelIndex::new();
+                for e in list {
+                    if e.born <= allocs_len && allocs_len < e.died {
+                        if e.extent.end > e.base {
+                            ch.min_base = ch.min_base.min(e.base);
+                            ch.max_end = ch.max_end.max(e.extent.end);
+                        }
+                        ch.extents.insert(e.base, e.extent);
+                    }
+                }
+                ch
+            })
+            .collect();
+        Index {
+            channels,
+            len: allocs_len,
+        }
+    }
+}
+
+struct UnitTensorUse {
+    tensor: usize,
+    plain: bool,
+    bytes: [u64; 2],
+    reads: Vec<u32>,
+    writes: Vec<u32>,
+}
+
+/// Per-unit accumulator for one op: records each tensor touched on a unit in first-touch order
+/// without hitting `BTreeMap`/`BTreeSet` inside the hot per-move expansion loop.
+#[derive(Default)]
+struct UnitUses {
+    items: Vec<UnitTensorUse>,
+    by_tensor: Option<std::collections::HashMap<usize, usize>>,
+    last: usize,
+}
+
+impl UnitUses {
+    #[inline]
+    fn record(&mut self, tensor: usize, tile: u32, write: bool, len: u64, whole: bool) {
+        let idx = if let Some(it) = self.items.get(self.last) {
+            if it.tensor == tensor {
+                self.last
+            } else {
+                self.find_or_insert(tensor)
+            }
+        } else {
+            self.find_or_insert(tensor)
+        };
+        self.last = idx;
+        let it = &mut self.items[idx];
+        it.plain &= whole;
+        it.bytes[usize::from(write)] += len;
+        let tiles = if write { &mut it.writes } else { &mut it.reads };
+        if tiles.last() != Some(&tile) {
+            tiles.push(tile);
+        }
+    }
+
+    #[cold]
+    fn find_or_insert(&mut self, tensor: usize) -> usize {
+        if let Some(map) = &mut self.by_tensor {
+            if let Some(&idx) = map.get(&tensor) {
+                return idx;
+            }
+            let idx = self.items.len();
+            self.items.push(UnitTensorUse {
+                tensor,
+                plain: true,
+                bytes: [0, 0],
+                reads: Vec::new(),
+                writes: Vec::new(),
+            });
+            map.insert(tensor, idx);
+            return idx;
+        }
+        if let Some(idx) = self.items.iter().position(|it| it.tensor == tensor) {
+            return idx;
+        }
+        let idx = self.items.len();
+        self.items.push(UnitTensorUse {
+            tensor,
+            plain: true,
+            bytes: [0, 0],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        });
+        if self.items.len() >= 16 {
+            let map: std::collections::HashMap<usize, usize> = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (it.tensor, i))
+                .collect();
+            self.by_tensor = Some(map);
+        }
+        idx
+    }
+
+    fn merge_into(
+        &mut self,
+        op: usize,
+        unit: usize,
+        uses: &mut BTreeMap<usize, Use>,
+        mut order: Option<&mut Vec<usize>>,
+    ) {
+        for it in self.items.drain(..) {
+            let use_ = match uses.entry(it.tensor) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    if let Some(ord) = order.as_deref_mut() {
+                        ord.push(it.tensor);
+                    }
+                    e.insert(Use {
+                        op,
+                        plain: true,
+                        ..Use::default()
+                    })
+                }
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            };
+            use_.plain &= it.plain;
+            use_.bytes[0] += it.bytes[0];
+            use_.bytes[1] += it.bytes[1];
+            if !it.reads.is_empty() {
+                use_.reads.entry(unit).or_default().extend(it.reads);
+            }
+            if !it.writes.is_empty() {
+                use_.writes.entry(unit).or_default().extend(it.writes);
+            }
+        }
+        if let Some(m) = &mut self.by_tensor {
+            m.clear();
+        }
+        self.last = 0;
     }
 }
 
@@ -591,7 +883,7 @@ fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool)) -> u64 {
     while i < entries.len() {
         let head = entries[i][0];
         let n = record::len(head);
-        if record::is_record(head) {
+        if n > 1 {
             let whole = plain(Some(entries[i]), entries[i]);
             let ok = i + n <= entries.len()
                 && record::expand(&entries[i..i + n], |w| {
@@ -600,12 +892,32 @@ fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool)) -> u64 {
                 })
                 .is_ok();
             unread += u64::from(!ok);
+            i += n;
         } else {
-            f(entries[i], plain(None, entries[i]));
+            f(entries[i], matches!(head, op::READ | op::WRITE));
+            i += 1;
         }
-        i += n.max(1);
     }
     unread
+}
+
+fn worker_threads(ops: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(ops / 64)
+        .max(1)
+}
+
+/// Non-decreasing allocation prefix length at each op (matching sequential `Index::extend`).
+fn op_alloc_prefixes(c: &Capture, allocs_len: usize) -> Vec<usize> {
+    let mut prefix = 0usize;
+    c.ops
+        .iter()
+        .map(|rec| {
+            prefix = prefix.max(rec.allocs.min(allocs_len));
+            prefix
+        })
+        .collect()
 }
 
 /// Whether move `w`, plain or expanded from the record `head`, is one [`Applied::rewrite`]
@@ -639,144 +951,208 @@ impl Graph {
     }
 
     fn from_capture_as(c: &Capture, allocs: &[Placement], by_owner: bool) -> Graph {
-        // Lists read ahead that lie outside their op's entries: (op, unit, range).
-        let moved: Vec<(usize, usize, std::ops::Range<usize>)> = c
-            .ops
+        Self::from_capture_as_threads(c, allocs, by_owner, worker_threads(c.ops.len()))
+    }
+
+    fn from_capture_as_threads(
+        c: &Capture,
+        allocs: &[Placement],
+        by_owner: bool,
+        threads: usize,
+    ) -> Graph {
+        // Lists read ahead that lie outside their op's entries, pre-indexed by unit and sorted by
+        // `r.start` so each op finds holes in O(log M_u + holes) instead of scanning all moved.
+        let moved_by_unit: Vec<Vec<(usize, std::ops::Range<usize>)>> = if by_owner {
+            let mut per_unit: Vec<Vec<(usize, std::ops::Range<usize>)>> =
+                vec![Vec::new(); c.units.len()];
+            for (k, op) in c.ops.iter().enumerate() {
+                for (u, r) in &op.ahead {
+                    let own = &op.entries[*u];
+                    if !(own.start <= r.start && r.end <= own.end) {
+                        per_unit[*u].push((k, r.clone()));
+                    }
+                }
+            }
+            for list in &mut per_unit {
+                list.sort_by_key(|(_, r)| r.start);
+            }
+            per_unit
+        } else {
+            Vec::new()
+        };
+        let internal_serials: std::collections::HashSet<u64> = c
+            .freed
             .iter()
-            .enumerate()
-            .flat_map(|(k, op)| {
-                op.ahead
-                    .iter()
-                    .filter(|(u, r)| {
-                        let own = &op.entries[*u];
-                        !(own.start <= r.start && r.end <= own.end)
-                    })
-                    .map(move |(u, r)| (k, *u, r.clone()))
-            })
+            .chain(&c.pooled)
+            .filter(|f| f.owned())
+            .map(Placement::serial)
             .collect();
-        // Grown op by op: with reuse, a later tensor takes an earlier one's slots.
-        let mut index = Index::default();
         let mut tensors: Vec<Tensor> = allocs
             .iter()
             .map(|p| Tensor {
                 tiles: p.tiles(),
                 slot_bytes: p.slot_bytes(),
-                internal: c
-                    .freed
-                    .iter()
-                    .chain(&c.pooled)
-                    .any(|f| f.owned() && f.same_serial(p)),
+                internal: internal_serials.contains(&p.serial()),
                 agent: false,
                 uses: Vec::new(),
             })
             .collect();
-        let mut unattributed = 0;
-        let signatures = signatures(c);
+        if c.ops.is_empty() {
+            return Graph {
+                ops: Vec::new(),
+                tensors,
+                unattributed: 0,
+            };
+        }
         let calls: Vec<crate::trace::CallIndex> =
             c.units.iter().map(crate::trace::CallIndex::of).collect();
-        let mut ops = Vec::with_capacity(c.ops.len());
-        for (k, rec) in c.ops.iter().enumerate() {
-            index.extend(&allocs[..rec.allocs.min(allocs.len())]);
-            let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
-            let mut order: Vec<usize> = Vec::new();
-            let mut external = [0u64; 2];
-            for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
-                // What unit `u` ran for op `k`: its entries, less what other ops' lists moved
-                // among them, and its own lists moved elsewhere (by owner); or its entries.
-                let ranges: Vec<std::ops::Range<usize>> = if by_owner {
-                    let mut holes: Vec<&std::ops::Range<usize>> = moved
-                        .iter()
-                        .filter(|(j, v, r)| {
-                            *j != k && *v == u && own.start <= r.start && r.end <= own.end
-                        })
-                        .map(|(.., r)| r)
-                        .collect();
-                    holes.sort_by_key(|r| r.start);
-                    let mut out = Vec::new();
-                    let mut from = own.start;
-                    for r in holes {
-                        out.push(from..r.start);
-                        from = r.end;
-                    }
-                    out.push(from..own.end);
-                    out.extend(
-                        moved
-                            .iter()
-                            .filter(|(j, v, _)| *j == k && *v == u)
-                            .map(|(.., r)| r.clone()),
-                    );
-                    out
-                } else {
-                    vec![own.clone()]
-                };
-                let mut access = |w: [u32; 8], whole: bool| {
-                    let write = match w[0] {
-                        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
-                        op::WRITE => true,
-                        _ => return,
+        let signatures = signatures_with_calls(c, &calls);
+        let op_allocs = op_alloc_prefixes(c, allocs.len());
+        let max_allocs = op_allocs.last().copied().unwrap_or(0);
+        let timed = TimedIndex::build(&allocs[..max_allocs]);
+        let threads = threads.min(c.ops.len()).max(1);
+        type OpExpansion = (BTreeMap<usize, Use>, Vec<usize>, [u64; 2], u64, Vec<usize>);
+        let expand_chunk = |lo: usize, hi: usize| -> Vec<OpExpansion> {
+            let mut index = timed.snapshot_at(op_allocs[lo]);
+            let mut unit_uses = UnitUses::default();
+            let mut out = Vec::with_capacity(hi - lo);
+            for k in lo..hi {
+                let rec = &c.ops[k];
+                index.extend(&allocs[..op_allocs[k]]);
+                let mut cache = [None; 16];
+                let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
+                let mut order: Vec<usize> = Vec::new();
+                let mut external = [0u64; 2];
+                let mut op_unattributed = 0u64;
+                for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
+                    // What unit `u` ran for op `k`: its entries, less what other ops' lists moved
+                    // among them, and its own lists moved elsewhere (by owner); or its entries.
+                    let mut access = |w: [u32; 8], whole: bool| {
+                        let write = match w[0] {
+                            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
+                            op::WRITE => true,
+                            _ => return,
+                        };
+                        let (channel, offset, len) = (w[1], w[3], u64::from(w[5]));
+                        match index.find_cached(channel, offset, &mut cache) {
+                            Some((t, tile)) => unit_uses.record(t, tile, write, len, whole),
+                            None => external[usize::from(write)] += len,
+                        }
                     };
-                    let (channel, offset, len) = (w[1], w[3], u64::from(w[5]));
-                    match index.find(channel, offset) {
-                        Some((t, tile)) => {
-                            if !uses.contains_key(&t) {
-                                order.push(t);
-                            }
-                            let use_ = uses.entry(t).or_insert_with(|| Use {
-                                op: k,
-                                plain: true,
-                                ..Use::default()
-                            });
-                            use_.plain &= whole;
-                            let side = if write {
-                                &mut use_.writes
-                            } else {
-                                &mut use_.reads
-                            };
-                            side.entry(u).or_default().insert(tile);
-                            use_.bytes[usize::from(write)] += len;
-                        }
-                        None => external[usize::from(write)] += len,
-                    }
-                };
-                for range in ranges {
-                    let stream = &uc.stream[range.clone()];
-                    let mut i = 0;
-                    while i < stream.len() {
-                        if stream[i][0] == op::PAIR_CALL {
-                            if let Some(p) = calls[u].get(range.start + i) {
-                                for section in uc.pending_sections.iter().skip(2 * p).take(2) {
-                                    unattributed += walk(section, &mut access);
+                    let mut scan_range = |range: std::ops::Range<usize>| {
+                        let stream = &uc.stream[range.clone()];
+                        let mut i = 0;
+                        while i < stream.len() {
+                            let head = stream[i][0];
+                            if head == op::PAIR_CALL {
+                                if let Some(p) = calls[u].get(range.start + i) {
+                                    for section in uc.pending_sections.iter().skip(2 * p).take(2) {
+                                        op_unattributed += walk(section, &mut access);
+                                    }
                                 }
+                                i += 1;
+                                continue;
                             }
-                            i += 1;
-                            continue;
+                            let n = record::len(head);
+                            if n > 1 {
+                                op_unattributed +=
+                                    walk(&stream[i..(i + n).min(stream.len())], &mut access);
+                                i += n;
+                            } else {
+                                if matches!(
+                                    head,
+                                    op::READ
+                                        | op::READ_TRANSPOSED
+                                        | op::READ_BROADCAST_COL
+                                        | op::WRITE
+                                ) {
+                                    access(stream[i], matches!(head, op::READ | op::WRITE));
+                                }
+                                i += 1;
+                            }
                         }
-                        let n = record::len(stream[i][0]).max(1);
-                        unattributed += walk(&stream[i..(i + n).min(stream.len())], &mut access);
-                        i += n;
+                    };
+                    if by_owner {
+                        let list = &moved_by_unit[u];
+                        let start = list.partition_point(|(_, r)| r.start < own.start);
+                        let mut from = own.start;
+                        for (j, r) in &list[start..] {
+                            if r.start > own.end {
+                                break;
+                            }
+                            if *j != k && own.start <= r.start && r.end <= own.end {
+                                scan_range(from..r.start);
+                                from = r.end;
+                            }
+                        }
+                        scan_range(from..own.end);
+                        for (v, r) in &rec.ahead {
+                            if *v == u && !(own.start <= r.start && r.end <= own.end) {
+                                scan_range(r.clone());
+                            }
+                        }
+                    } else {
+                        scan_range(own.clone());
+                    }
+                    unit_uses.merge_into(k, u, &mut uses, Some(&mut order));
+                }
+                // An op whose tensors an agent outside the session's movers moves (the mesh's E1s,
+                // `OpDesc::moved_by`) reads and writes them in GDDR, unseen by the streams walked
+                // above: each stays there, never resident and never dropped.
+                let mut agent_tensors = Vec::new();
+                if rec.desc.agent.is_some() {
+                    for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
+                        for &(channel, base, _) in &d.gddr {
+                            let at = u32::try_from(base).ok();
+                            if let Some((t, _)) =
+                                at.and_then(|o| index.find_cached(channel.into(), o, &mut cache))
+                            {
+                                agent_tensors.push(t);
+                            }
+                        }
                     }
                 }
+                out.push((uses, order, external, op_unattributed, agent_tensors));
             }
+            out
+        };
+        let chunks: Vec<Vec<OpExpansion>> = if threads == 1 {
+            vec![expand_chunk(0, c.ops.len())]
+        } else {
+            let n = c.ops.len();
+            let expand = &expand_chunk;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let lo = t * n / threads;
+                        let hi = (t + 1) * n / threads;
+                        scope.spawn(move || expand(lo, hi))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a residency graph thread"))
+                    .collect()
+            })
+        };
+        let mut unattributed = 0u64;
+        let mut ops = Vec::with_capacity(c.ops.len());
+        let mut sig_iter = signatures.into_iter();
+        for (k, (uses, order, external, op_unattributed, agent_tensors)) in
+            chunks.into_iter().flatten().enumerate()
+        {
+            unattributed += op_unattributed;
             for (t, use_) in uses {
                 tensors[t].uses.push(use_);
             }
-            // An op whose tensors an agent outside the session's movers moves (the mesh's E1s,
-            // `OpDesc::moved_by`) reads and writes them in GDDR, unseen by the streams walked
-            // above: each stays there, never resident and never dropped.
-            if rec.desc.agent.is_some() {
-                for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
-                    for &(channel, base, _) in &d.gddr {
-                        let at = u32::try_from(base).ok();
-                        if let Some((t, _)) = at.and_then(|o| index.find(channel.into(), o)) {
-                            tensors[t].agent = true;
-                        }
-                    }
-                }
+            for t in agent_tensors {
+                tensors[t].agent = true;
             }
+            let rec = &c.ops[k];
             ops.push(Op {
                 label: rec.label,
                 what: rec.what,
-                signature: signatures[k].clone(),
+                signature: sig_iter.next().expect("one signature per op"),
                 l1_top: rec.l1_top,
                 l1_need: rec.l1_need,
                 tensors: order,
@@ -1075,7 +1451,8 @@ impl Plan {
         put_back: bool,
     ) -> Plan {
         let period = crate::startup::timed(crate::startup::Stage::Period, || {
-            period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>())
+            let sigs: Vec<&str> = g.ops.iter().map(|o| o.signature.as_str()).collect();
+            period_hashed(&sigs)
         });
         let make = |period, leave| Self::make_inner(g, budget, rows, &capable, period, leave);
         let pinned = make(period, LeaveOut::Longest);
@@ -1473,16 +1850,37 @@ impl Plan {
                 return Err(Hazard::OutOfRegion { tensor: t });
             }
         }
-        for (i, &(a, oa, ba, (sa, ea))) in resident.iter().enumerate() {
-            for &(b, ob, bb, (sb, eb)) in &resident[i + 1..] {
-                let bytes_meet = oa < ob + bb && ob < oa + ba;
-                let lives_meet = sa <= eb && sb <= ea;
-                if bytes_meet && lives_meet {
-                    return Err(Hazard::Overlap {
-                        a,
-                        b,
-                        op: sa.max(sb),
-                    });
+        // Fast O(R log R) sweep to prove no overlaps; if one is found, run the exact O(R^2) scan
+        // below so the reported `(a, b, op)` matches the canonical tensor-index order.
+        let mut by_start: Vec<(usize, usize, u64, u64)> = resident
+            .iter()
+            .map(|&(_, o, b, (s, e))| (s, e, o, o + b))
+            .collect();
+        by_start.sort_unstable_by_key(|&(s, ..)| s);
+        let mut has_overlap = false;
+        'sweep: for (i, &(sa, ea, oa, oa_end)) in by_start.iter().enumerate() {
+            for &(sb, eb, ob, ob_end) in &by_start[i + 1..] {
+                if sb > ea {
+                    break;
+                }
+                if sa <= eb && oa < ob_end && ob < oa_end {
+                    has_overlap = true;
+                    break 'sweep;
+                }
+            }
+        }
+        if has_overlap {
+            for (i, &(a, oa, ba, (sa, ea))) in resident.iter().enumerate() {
+                for &(b, ob, bb, (sb, eb)) in &resident[i + 1..] {
+                    let bytes_meet = oa < ob + bb && ob < oa + ba;
+                    let lives_meet = sa <= eb && sb <= ea;
+                    if bytes_meet && lives_meet {
+                        return Err(Hazard::Overlap {
+                            a,
+                            b,
+                            op: sa.max(sb),
+                        });
+                    }
                 }
             }
         }
@@ -1762,7 +2160,17 @@ impl Plan {
 ///
 /// A record that touches a resident tensor is rewritten whole, so all its moves must; anything
 /// else is a planned capture that is not its plan's, refused by name.
-#[derive(Clone, Debug)]
+/// The prefix of `allocs` already verified by [`Applied::check_op`] for an ongoing capture, keyed
+/// by its boundary serials and op index so reusing an `Applied` across captures re-checks from 0.
+#[derive(Default, Debug)]
+struct CheckedAllocs {
+    first_serial: u64,
+    last_serial: u64,
+    len: usize,
+    last_k: usize,
+}
+
+#[derive(Debug)]
 pub struct Applied {
     pub graph: Graph,
     pub plan: Plan,
@@ -1778,9 +2186,28 @@ pub struct Applied {
     /// The (op, unit) lists that move a resident or dropped tensor in the plan pass, made when
     /// first asked ([`Applied::touches`]; forgotten when the plan changes).
     touched: std::sync::OnceLock<BTreeSet<(usize, usize)>>,
+    /// Prefix of `allocs` already validated during the current capture's [`Applied::check_op`]
+    /// sequence, avoiding O(ops * allocs) re-scans.
+    checked_allocs: std::sync::Mutex<CheckedAllocs>,
     /// What the L2 graph's passes decided for the planned capture's tile ops
     /// ([`crate::graph::Decisions`]): none yet (G0).
     pub decisions: std::sync::Arc<crate::graph::Decisions>,
+}
+
+impl Clone for Applied {
+    fn clone(&self) -> Self {
+        Applied {
+            graph: self.graph.clone(),
+            plan: self.plan.clone(),
+            shapes: self.shapes.clone(),
+            region_base: self.region_base,
+            coords: self.coords.clone(),
+            holds: self.holds.clone(),
+            touched: self.touched.clone(),
+            checked_allocs: Default::default(),
+            decisions: self.decisions.clone(),
+        }
+    }
 }
 
 impl Applied {
@@ -1825,6 +2252,7 @@ impl Applied {
             coords,
             holds,
             touched: Default::default(),
+            checked_allocs: Default::default(),
             decisions: Default::default(),
         })
     }
@@ -1849,6 +2277,10 @@ impl Applied {
     /// Forget what [`Applied::touches`] found: the plan changed.
     pub(crate) fn forget_touches(&mut self) {
         self.touched = Default::default();
+        *self
+            .checked_allocs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = CheckedAllocs::default();
     }
 
     /// Whether op `k`, about to be queued as `queues` (each unit's steps, before
@@ -1873,13 +2305,50 @@ impl Applied {
                 self.graph.tensors.len()
             ));
         }
-        if let Some(t) = (0..allocs.len()).find(|&t| {
+        let start = if k == 0 || allocs.is_empty() {
+            0
+        } else {
+            let guard = self
+                .checked_allocs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len > 0
+                && guard.len <= allocs.len()
+                && k > guard.last_k
+                && allocs[0].serial() == guard.first_serial
+                && allocs[guard.len - 1].serial() == guard.last_serial
+            {
+                guard.len
+            } else {
+                0
+            }
+        };
+        if let Some(t) = (start..allocs.len()).find(|&t| {
             let want = &self.graph.tensors[t];
             allocs[t].tiles() != want.tiles || allocs[t].slot_bytes() != want.slot_bytes
         }) {
             return Err(format!("op {k}: tensor {t} is not the plan's"));
         }
+        {
+            let mut guard = self
+                .checked_allocs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let (Some(first), Some(last)) = (allocs.first(), allocs.last()) {
+                *guard = CheckedAllocs {
+                    first_serial: first.serial(),
+                    last_serial: last.serial(),
+                    len: allocs.len(),
+                    last_k: k,
+                };
+            } else {
+                guard.len = 0;
+                guard.last_k = k;
+            }
+        }
         let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
+        let mut unit_uses = UnitUses::default();
+        let mut cache = [None; 16];
         let mut unread = 0;
         for (u, steps) in queues.iter().enumerate() {
             let mut access = |w: [u32; 8], whole: bool| {
@@ -1888,20 +2357,8 @@ impl Applied {
                     op::WRITE => true,
                     _ => return,
                 };
-                if let Some((t, tile)) = index.find(w[1], w[3]) {
-                    let use_ = uses.entry(t).or_insert_with(|| Use {
-                        op: k,
-                        plain: true,
-                        ..Use::default()
-                    });
-                    use_.plain &= whole;
-                    let side = if write {
-                        &mut use_.writes
-                    } else {
-                        &mut use_.reads
-                    };
-                    side.entry(u).or_default().insert(tile);
-                    use_.bytes[usize::from(write)] += u64::from(w[5]);
+                if let Some((t, tile)) = index.find_cached(w[1], w[3], &mut cache) {
+                    unit_uses.record(t, tile, write, u64::from(w[5]), whole);
                 }
             };
             for step in steps {
@@ -1916,12 +2373,17 @@ impl Applied {
                     Step::Kernel { .. } => {}
                 }
             }
+            unit_uses.merge_into(k, u, &mut uses, None);
         }
         let want = self.graph.ops.get(k).map_or(&[][..], |o| &o.tensors[..]);
         let same = unread == 0
             && uses.len() == want.len()
             && want.iter().all(|&t| {
-                let planned = self.graph.tensors[t].uses.iter().find(|w| w.op == k);
+                let tensor_uses = &self.graph.tensors[t].uses;
+                let planned = tensor_uses
+                    .binary_search_by_key(&k, |w| w.op)
+                    .ok()
+                    .map(|i| &tensor_uses[i]);
                 planned.is_some_and(|w| uses.get(&t).is_some_and(|got| got == w))
             });
         if same {
@@ -1935,6 +2397,15 @@ impl Applied {
     /// ops laid out alike, the same tensors allocated in order, nothing stopped the rewrite, and no
     /// resident tensor moved through GDDR (its graph, read off the streams as the plan pass's was).
     pub(crate) fn verify(&self, c: &Capture, allocs: &[Placement]) -> Result<(), String> {
+        self.verify_threads(c, allocs, worker_threads(c.ops.len()))
+    }
+
+    fn verify_threads(
+        &self,
+        c: &Capture,
+        allocs: &[Placement],
+        threads: usize,
+    ) -> Result<(), String> {
         if let Some(why) = &c.plan_mismatch {
             return Err(why.clone());
         }
@@ -1961,16 +2432,208 @@ impl Applied {
         }) {
             return Err(format!("tensor {t} is not the plan's"));
         }
-        let g = Graph::from_capture(c, allocs);
+        if c.ops.is_empty() {
+            return Ok(());
+        }
+        let tracked: Vec<bool> = (0..allocs.len())
+            .map(|t| self.resident(t) || self.dropped(t))
+            .collect();
+        if !tracked.iter().any(|&b| b) {
+            return Ok(());
+        }
+        let op_allocs = op_alloc_prefixes(c, allocs.len());
+        let max_allocs = op_allocs.last().copied().unwrap_or(0);
+        let timed = TimedIndex::build(&allocs[..max_allocs]);
+        // Birth/death events for resident and dropped extents only; their `died` steps were
+        // computed against every allocation so reuse by non-resident tensors kills them at the
+        // exact allocation index where `Index::extend` would drop them.
+        struct LiveEvent {
+            step: usize,
+            birth: bool,
+            channel: u8,
+            base: u64,
+            end: u64,
+            tensor: usize,
+        }
+        let mut events: Vec<LiveEvent> = Vec::new();
+        for (ci, list) in timed.channels.iter().enumerate() {
+            let channel = ci as u8;
+            for e in list {
+                if !tracked[e.extent.tensor] || e.born >= e.died {
+                    continue;
+                }
+                events.push(LiveEvent {
+                    step: e.born,
+                    birth: true,
+                    channel,
+                    base: e.base,
+                    end: e.extent.end,
+                    tensor: e.extent.tensor,
+                });
+                if e.died <= max_allocs {
+                    events.push(LiveEvent {
+                        step: e.died,
+                        birth: false,
+                        channel,
+                        base: e.base,
+                        end: e.extent.end,
+                        tensor: e.extent.tensor,
+                    });
+                }
+            }
+        }
+        events.sort_unstable_by_key(|ev| (ev.step, ev.birth));
+        let calls: Vec<crate::trace::CallIndex> =
+            c.units.iter().map(crate::trace::CallIndex::of).collect();
+        let n_channels = timed.channels.len();
+        let threads = threads.min(c.ops.len()).max(1);
+        let scan_chunk = |lo: usize, hi: usize| -> BTreeMap<usize, usize> {
+            let init_step = op_allocs[lo];
+            let mut live_channels: Vec<BTreeMap<u64, (u64, usize)>> =
+                vec![BTreeMap::new(); n_channels];
+            let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); n_channels];
+            let mut dirty: Vec<bool> = vec![false; n_channels];
+            let mut live_count = 0usize;
+            for (ci, list) in timed.channels.iter().enumerate() {
+                for e in list {
+                    if tracked[e.extent.tensor] && e.born <= init_step && init_step < e.died {
+                        live_channels[ci].insert(e.base, (e.extent.end, e.extent.tensor));
+                        live_count += 1;
+                    }
+                }
+                if let (Some((&min_b, _)), Some((_, &(max_e, _)))) = (
+                    live_channels[ci].first_key_value(),
+                    live_channels[ci].last_key_value(),
+                ) {
+                    bounds[ci] = (min_b, max_e);
+                }
+            }
+            let mut ev_idx = events.partition_point(|ev| ev.step <= init_step);
+            let mut first_hit: BTreeMap<usize, usize> = BTreeMap::new();
+            for k in lo..hi {
+                let cur_step = op_allocs[k];
+                let mut any_dirty = false;
+                while ev_idx < events.len() && events[ev_idx].step <= cur_step {
+                    let ev = &events[ev_idx];
+                    ev_idx += 1;
+                    let ci = usize::from(ev.channel);
+                    if ev.birth {
+                        if live_channels[ci]
+                            .insert(ev.base, (ev.end, ev.tensor))
+                            .is_none()
+                        {
+                            live_count += 1;
+                        }
+                    } else if live_channels[ci].remove(&ev.base).is_some() {
+                        live_count -= 1;
+                    }
+                    dirty[ci] = true;
+                    any_dirty = true;
+                }
+                if any_dirty {
+                    for ci in 0..n_channels {
+                        if dirty[ci] {
+                            dirty[ci] = false;
+                            bounds[ci] = match (
+                                live_channels[ci].first_key_value(),
+                                live_channels[ci].last_key_value(),
+                            ) {
+                                (Some((&min_b, _)), Some((_, &(max_e, _)))) => (min_b, max_e),
+                                _ => (u64::MAX, 0),
+                            };
+                        }
+                    }
+                }
+                if live_count == 0 {
+                    continue;
+                }
+                let rec = &c.ops[k];
+                let mut check_move = |w: [u32; 8], _whole: bool| {
+                    if !matches!(
+                        w[0],
+                        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
+                    ) {
+                        return;
+                    }
+                    let ci = w[1] as usize;
+                    if let Some(&(min_b, max_e)) = bounds.get(ci) {
+                        let at = u64::from(w[3]);
+                        if at >= min_b && at < max_e {
+                            if let Some((_, &(end, t))) = live_channels[ci].range(..=at).next_back()
+                            {
+                                if at < end {
+                                    first_hit.entry(t).or_insert(k);
+                                }
+                            }
+                        }
+                    }
+                };
+                for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
+                    let stream = &uc.stream[own.clone()];
+                    let mut i = 0;
+                    while i < stream.len() {
+                        let head = stream[i][0];
+                        if head == op::PAIR_CALL {
+                            if let Some(p) = calls[u].get(own.start + i) {
+                                for section in uc.pending_sections.iter().skip(2 * p).take(2) {
+                                    walk(section, &mut check_move);
+                                }
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        let n = record::len(head);
+                        if n > 1 {
+                            walk(&stream[i..(i + n).min(stream.len())], &mut check_move);
+                            i += n;
+                        } else {
+                            if matches!(
+                                head,
+                                op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
+                            ) {
+                                check_move(stream[i], true);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            first_hit
+        };
+        let chunk_hits: Vec<BTreeMap<usize, usize>> = if threads == 1 {
+            vec![scan_chunk(0, c.ops.len())]
+        } else {
+            let n = c.ops.len();
+            let scan = &scan_chunk;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let lo = t * n / threads;
+                        let hi = (t + 1) * n / threads;
+                        scope.spawn(move || scan(lo, hi))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a residency verify thread"))
+                    .collect()
+            })
+        };
+        let mut first_hit: BTreeMap<usize, usize> = BTreeMap::new();
+        for hits in chunk_hits {
+            for (t, k) in hits {
+                first_hit.entry(t).or_insert(k);
+            }
+        }
         if let Some(t) = self
             .plan
             .resident()
             .chain(self.plan.dropped.iter().copied())
-            .find(|&t| !g.tensors[t].uses.is_empty())
+            .find(|t| first_hit.contains_key(t))
         {
             return Err(format!(
                 "resident tensor {t} still moves through GDDR, at op {}",
-                g.tensors[t].uses[0].op
+                first_hit[&t]
             ));
         }
         Ok(())
@@ -4276,5 +4939,570 @@ mod tests {
             "b's second slot, once b is allocated"
         );
         assert_eq!(index.find(at(&p).0, at(&p).1), Some((2, 0)));
+    }
+
+    /// `period_hashed` produces the exact same `Period` as `period` over empty, short, periodic,
+    /// tied, and random long-string sequences.
+    #[test]
+    fn period_hashed_matches_period() {
+        let cases: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["a".into()],
+            vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            vec!["a".into(); 10],
+            ["h", "a", "b", "c", "a", "b", "c", "a", "b", "c", "t"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ];
+        for sigs in cases {
+            assert_eq!(period_hashed(&sigs), period(&sigs), "{sigs:?}");
+        }
+        // Long (~600-byte) repeating and partially perturbed signatures.
+        let mut s = 0x517cc1b727220a95u64;
+        let mut next = move |m: u64| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) % m.max(1)
+        };
+        for seed in 0..40 {
+            let body = 3 + (seed % 7);
+            let repeats = 2 + (seed % 5);
+            let pad = "x".repeat(580);
+            let mut sigs = vec![format!("head|{pad}")];
+            for r in 0..repeats {
+                for j in 0..body {
+                    let vary = if next(12) == 0 { r } else { 0 };
+                    sigs.push(format!("op_{j}_{vary}|{pad}|[1, 2, 3, {j}]"));
+                }
+            }
+            sigs.push(format!("tail|{pad}"));
+            let refs: Vec<&str> = sigs.iter().map(String::as_str).collect();
+            assert_eq!(period_hashed(&refs), period(&refs), "seed {seed}");
+        }
+    }
+
+    /// `TimedIndex::snapshot_at(L)` matches sequential `Index::extend(&log[..L])` at every prefix
+    /// `L` across pool reuse (splitting, coalescing, and partial overlaps) and `find_cached`.
+    #[test]
+    fn timed_index_snapshots_match_sequential_under_pool_reuse() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_log();
+        alloc.start_pool();
+        let n = alloc.channel_count();
+        let a = alloc.alloc(n).unwrap();
+        let b = alloc.alloc(2 * n).unwrap();
+        let c = alloc.alloc(n).unwrap();
+        assert!(alloc.give_to_pool(&a) && alloc.give_to_pool(&b));
+        // Coalesced over `a` + `b`.
+        let d = alloc.alloc(3 * n).unwrap();
+        assert!(alloc.give_to_pool(&d));
+        // Split back into smaller allocations over `d`.
+        let e = alloc.alloc(n).unwrap();
+        let f = alloc.alloc(n).unwrap();
+        assert!(alloc.give_to_pool(&c));
+        let g = alloc.alloc(2 * n).unwrap();
+        let _keep = (e, f, g);
+        let log = alloc.take_log();
+        let timed = TimedIndex::build(&log);
+
+        // Collect all probe points: bases, midpoints, ends, and out-of-bounds offsets.
+        let mut probes: Vec<(u32, u32)> = vec![(0, 0), (0, u32::MAX), (99, 0)];
+        for p in &log {
+            for (ch, base, bytes) in p.extents() {
+                let ch = u32::from(ch);
+                probes.push((ch, base.saturating_sub(16) as u32));
+                probes.push((ch, base as u32));
+                probes.push((ch, (base + 64) as u32));
+                probes.push((ch, (base + bytes - 1) as u32));
+                probes.push((ch, (base + bytes) as u32));
+            }
+        }
+
+        let mut seq = Index::default();
+        for l in 0..=log.len() {
+            seq.extend(&log[..l]);
+            let snap = timed.snapshot_at(l);
+            let mut cache = [None; 16];
+            for &(ch, off) in &probes {
+                let want = seq.locate(ch, off);
+                assert_eq!(snap.locate(ch, off), want, "L={l} ch={ch} off={off:#x}");
+                assert_eq!(
+                    snap.find_cached(ch, off, &mut cache),
+                    want.map(|(t, tile, _)| (t, tile)),
+                    "cached L={l} ch={ch} off={off:#x}"
+                );
+            }
+        }
+    }
+
+    fn make_test_op_one(
+        label: &'static str,
+        what: &'static str,
+        range: std::ops::Range<usize>,
+        allocs: usize,
+        shape: u64,
+    ) -> crate::trace::OpRecord {
+        make_test_op(
+            label,
+            what,
+            std::iter::once(range).collect::<Vec<_>>(),
+            allocs,
+            shape,
+        )
+    }
+
+    fn make_test_op(
+        label: &'static str,
+        what: &'static str,
+        entries: impl Into<Vec<std::ops::Range<usize>>>,
+        allocs: usize,
+        shape: u64,
+    ) -> crate::trace::OpRecord {
+        crate::trace::OpRecord {
+            what,
+            label,
+            section: "",
+            sections_crossed: 0,
+            entries: entries.into(),
+            barrier: true,
+            stamps: [0; crate::profile_mode::DETAILS],
+            stamps_over: [0; crate::profile_mode::DETAILS],
+            bytes: Default::default(),
+            unit_bytes: Vec::new(),
+            ahead: Vec::new(),
+            ahead_waits: Vec::new(),
+            l1_top: tt_isa::l1::DATA.base + 4096,
+            l1_need: tt_isa::l1::DATA.base + 4096,
+            shape,
+            allocs,
+            writes_unread: Vec::new(),
+            programs: Vec::new(),
+            distinct: [0; 2],
+            reuse: Default::default(),
+            traffic: Default::default(),
+            made_by: Vec::new(),
+            products: Vec::new(),
+            desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
+            cost: Default::default(),
+        }
+    }
+
+    fn make_test_capture(
+        units: Vec<UnitCapture>,
+        ops: Vec<crate::trace::OpRecord>,
+        freed: Vec<Placement>,
+        pooled: Vec<Placement>,
+    ) -> Capture {
+        Capture {
+            epoch: 0,
+            serial: 0,
+            barriers_base: 0,
+            barriers: 0,
+            barrier_ops: 0,
+            units,
+            freed,
+            ops,
+            failed: None,
+            measured: Default::default(),
+            scattered: false,
+            crowded: false,
+            weight_anchor: None,
+            weight_units: 0,
+            unit_anchors: Vec::new(),
+            written: Vec::new(),
+            region_base: None,
+            applied: None,
+            plan_mismatch: None,
+            planned: false,
+            plan_pass: false,
+            plan_key: None,
+            discard_if_planned: false,
+            index: Default::default(),
+            reuse: false,
+            pooled,
+            pool: Vec::new(),
+        }
+    }
+
+    fn assert_same_graph(a: &Graph, b: &Graph, what: &str) {
+        assert_eq!(a.unattributed, b.unattributed, "{what}: unattributed");
+        assert_eq!(a.ops.len(), b.ops.len(), "{what}: ops len");
+        for (k, (oa, ob)) in a.ops.iter().zip(&b.ops).enumerate() {
+            assert_eq!(oa.label, ob.label, "{what}: op {k} label");
+            assert_eq!(oa.what, ob.what, "{what}: op {k} what");
+            assert_eq!(oa.signature, ob.signature, "{what}: op {k} signature");
+            assert_eq!(oa.l1_top, ob.l1_top, "{what}: op {k} l1_top");
+            assert_eq!(oa.l1_need, ob.l1_need, "{what}: op {k} l1_need");
+            assert_eq!(oa.tensors, ob.tensors, "{what}: op {k} tensors");
+            assert_eq!(oa.external, ob.external, "{what}: op {k} external");
+        }
+        assert_eq!(a.tensors.len(), b.tensors.len(), "{what}: tensors len");
+        for (t, (ta, tb)) in a.tensors.iter().zip(&b.tensors).enumerate() {
+            assert_eq!(ta.tiles, tb.tiles, "{what}: tensor {t} tiles");
+            assert_eq!(
+                ta.slot_bytes, tb.slot_bytes,
+                "{what}: tensor {t} slot_bytes"
+            );
+            assert_eq!(ta.internal, tb.internal, "{what}: tensor {t} internal");
+            assert_eq!(ta.agent, tb.agent, "{what}: tensor {t} agent");
+            assert_eq!(ta.uses, tb.uses, "{what}: tensor {t} uses");
+        }
+    }
+
+    /// Parallel `Graph::from_capture_as_threads` (4 threads) matches sequential (1 thread) with
+    /// pool reuse, `PAIR_CALL` sections, `by_owner = true` holes and ahead ranges, external moves,
+    /// and an agent op.
+    #[test]
+    fn parallel_from_capture_matches_sequential_with_reuse_and_by_owner() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let ext = alloc.alloc(alloc.channel_count()).unwrap();
+        alloc.start_log();
+        alloc.start_pool();
+        let n = alloc.channel_count();
+        let t0 = alloc.alloc(n).unwrap();
+        let t1 = alloc.alloc(n).unwrap();
+        assert!(alloc.give_to_pool(&t0));
+        // `t2` reuses `t0`'s GDDR slots.
+        let t2 = alloc.alloc(n).unwrap();
+        let t3 = alloc.alloc(n).unwrap();
+        let log = alloc.take_log();
+        let addr = |p: &Placement| {
+            let (c, base, _) = p.extents().next().unwrap();
+            (u32::from(c), base as u32)
+        };
+        let (ec, eo) = addr(&ext);
+        let (c0, o0) = addr(&t0);
+        let (c1, o1) = addr(&t1);
+        let (c2, o2) = addr(&t2);
+        let (c3, o3) = addr(&t3);
+        assert_eq!((c0, o0), (c2, o2), "t2 reuses t0's slots");
+
+        let read = |c: u32, o: u32| [op::READ, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
+        let write = |c: u32, o: u32| [op::WRITE, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
+        let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+
+        // Unit 0: op 0 writes t0 (and holds op 2's moved-ahead read of ext inside its range),
+        // op 1 reads t0 + writes t1 via PAIR_CALL, op 2 reads t1 + writes t2 (after reuse),
+        // op 3 reads t2 + writes t3 (with agent touching t3).
+        let u0 = UnitCapture {
+            stream: vec![
+                write(c0, o0),
+                read(ec, eo), // op 2's ahead range sitting inside op 0's entries
+                wait,
+                [op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0],
+                read(c1, o1),
+                write(c2, o2),
+                read(c2, o2),
+                write(c3, o3),
+            ],
+            pair_calls: vec![3],
+            sections: vec![1, 1],
+            pending_sections: vec![vec![read(c0, o0)], vec![write(c1, o1)]],
+            ..Default::default()
+        };
+        let u1 = UnitCapture {
+            stream: vec![wait, read(c0, o0), read(c1, o1), read(c2, o2)],
+            ..Default::default()
+        };
+        let mut op0 = make_test_op("l0", "w0", vec![0..3, 0..1], 1, 1);
+        let op1 = make_test_op("l1", "w1", vec![3..4, 1..2], 2, 2);
+        let mut op2 = make_test_op("l2", "w2", vec![4..6, 2..3], 3, 3);
+        op2.ahead.push((0, 1..2)); // moved inside op0 on unit 0
+        let mut op3 = make_test_op("l3", "w3", vec![6..8, 3..4], 4, 4);
+        let mut desc = crate::graph::OpDesc::test();
+        desc.agent = Some("e1");
+        desc.writes.push(crate::graph::Declared::of(&t3));
+        op3.desc = std::sync::Arc::new(desc);
+        op0.label = "head";
+
+        let c = make_test_capture(
+            vec![u0, u1],
+            vec![op0, op1, op2, op3],
+            vec![t1.clone()],
+            vec![t0.clone()],
+        );
+
+        // Verify signatures match format! reference.
+        let sigs = signatures(&c);
+        assert_eq!(sigs[0], "head|w0|[3, 1]");
+        assert_eq!(sigs[1], "l1|w1|[3, 1]"); // 1 PAIR_CALL + 2 section entries on u0
+
+        for by_owner in [false, true] {
+            let g1 = Graph::from_capture_as_threads(&c, &log, by_owner, 1);
+            let g4 = Graph::from_capture_as_threads(&c, &log, by_owner, 4);
+            assert_same_graph(&g1, &g4, &format!("by_owner={by_owner}"));
+            // Internal: t0 (pooled) and t1 (freed) are internal; t2 and t3 are not.
+            assert!(g4.tensors[0].internal && g4.tensors[1].internal);
+            assert!(!g4.tensors[2].internal && !g4.tensors[3].internal);
+            // Reuse: op 0/1 touch t0; op 2/3 touch t2 at the same GDDR offset.
+            assert_eq!(
+                g4.tensors[0].uses.iter().map(|u| u.op).collect::<Vec<_>>(),
+                [0, 1]
+            );
+            assert_eq!(
+                g4.tensors[2].uses.iter().map(|u| u.op).collect::<Vec<_>>(),
+                [2, 3]
+            );
+            // Agent mark on t3 only.
+            assert!(!g4.tensors[0].agent && g4.tensors[3].agent);
+            // External read of `ext` moves from op 0 (stream order) to op 2 (by_owner).
+            if by_owner {
+                assert_eq!(g4.ops[0].external[0], 0);
+                assert_eq!(g4.ops[2].external[0], SLOT);
+            } else {
+                assert_eq!(g4.ops[0].external[0], SLOT);
+                assert_eq!(g4.ops[2].external[0], 0);
+            }
+        }
+    }
+
+    /// Lean `Applied::verify` matches full-graph verification across clean planned captures, pool
+    /// reuse of resident slots by non-resident tensors, leaked resident/dropped moves (including
+    /// inside `PAIR_CALL`), and multi-thread chunking.
+    #[test]
+    fn lean_verify_matches_full_graph_with_reuse_and_dropped() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_log();
+        alloc.start_pool();
+        let n = alloc.channel_count();
+        let t0 = alloc.alloc(n).unwrap(); // resident
+        let t1 = alloc.alloc(n).unwrap(); // dropped (never read)
+        assert!(alloc.give_to_pool(&t0));
+        let t2 = alloc.alloc(n).unwrap(); // non-resident output reusing t0's GDDR slots!
+        let log = alloc.take_log();
+        let addr = |p: &Placement| {
+            let (c, base, _) = p.extents().next().unwrap();
+            (u32::from(c), base as u32)
+        };
+        let (c0, o0) = addr(&t0);
+        let (c1, o1) = addr(&t1);
+        let (c2, o2) = addr(&t2);
+        assert_eq!((c0, o0), (c2, o2), "t2 reuses t0's slots");
+
+        let read = |c: u32, o: u32| [op::READ, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
+        let write = |c: u32, o: u32| [op::WRITE, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
+        let l1_op = [op::WRITE_L1, 1, 2, 0x4_0000, 0x4_0000, SLOT as u32, 0, 0];
+
+        // Plan pass: op 0 writes t0 and t1; op 1 reads t0; op 2 writes t2 (output); op 3 reads t2.
+        let plan_cap = make_test_capture(
+            vec![UnitCapture {
+                stream: vec![
+                    write(c0, o0),
+                    write(c1, o1),
+                    read(c0, o0),
+                    write(c2, o2),
+                    read(c2, o2),
+                ],
+                ..Default::default()
+            }],
+            vec![
+                make_test_op_one("a", "w", 0..2, 2, 10),
+                make_test_op_one("b", "r", 2..3, 2, 20),
+                make_test_op_one("c", "w", 3..4, 3, 30),
+                make_test_op_one("d", "r", 4..5, 3, 40),
+            ],
+            vec![t1.clone()],
+            vec![t0.clone()],
+        );
+        let g = Graph::from_capture(&plan_cap, &log);
+        let plan = Plan::make_rows(&g, 96 << 10, Rows::Held(2), |_, u| u.plain);
+        assert!(matches!(plan.place[0], Place::Resident { .. }));
+        assert!(plan.dropped.contains(&1));
+        assert_eq!(plan.place[2], Place::Gddr(Reason::Output));
+        let applied = Applied::new(
+            g,
+            plan,
+            vec![10, 20, 30, 40],
+            tt_isa::l1::DATA.end - (96 << 10),
+            vec![(1, 2)],
+        )
+        .unwrap();
+
+        let reference_verify = |c: &Capture| -> Result<(), String> {
+            let gg = Graph::from_capture(c, &log);
+            if let Some(t) = applied
+                .plan
+                .resident()
+                .chain(applied.plan.dropped.iter().copied())
+                .find(|&t| !gg.tensors[t].uses.is_empty())
+            {
+                return Err(format!(
+                    "resident tensor {t} still moves through GDDR, at op {}",
+                    gg.tensors[t].uses[0].op
+                ));
+            }
+            Ok(())
+        };
+
+        // 1) Clean planned capture: t0/t1 moves replaced by L1; t2 still moves through GDDR at the
+        //    SAME address t0 used to occupy, after t2 overwrote t0 -> must pass.
+        let clean = make_test_capture(
+            vec![UnitCapture {
+                stream: vec![l1_op, l1_op, write(c2, o2), read(c2, o2)],
+                ..Default::default()
+            }],
+            vec![
+                make_test_op_one("a", "w", 0..1, 2, 10),
+                make_test_op_one("b", "r", 1..2, 2, 20),
+                make_test_op_one("c", "w", 2..3, 3, 30),
+                make_test_op_one("d", "r", 3..4, 3, 40),
+            ],
+            vec![t1.clone()],
+            vec![t0.clone()],
+        );
+        assert_eq!(applied.verify_threads(&clean, &log, 1), Ok(()));
+        assert_eq!(applied.verify_threads(&clean, &log, 4), Ok(()));
+        assert_eq!(reference_verify(&clean), Ok(()));
+
+        // 2) Dropped tensor t1 leaks at op 0, resident tensor t0 leaks at op 1 via PAIR_CALL:
+        //    resident() comes before dropped, so t0 at op 1 must be reported.
+        let both_leak = make_test_capture(
+            vec![UnitCapture {
+                stream: vec![
+                    write(c1, o1),
+                    [op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0],
+                    write(c2, o2),
+                    read(c2, o2),
+                ],
+                pair_calls: vec![1],
+                sections: vec![1, 0],
+                pending_sections: vec![vec![read(c0, o0)], vec![]],
+                ..Default::default()
+            }],
+            vec![
+                make_test_op_one("a", "w", 0..1, 2, 10),
+                make_test_op_one("b", "r", 1..2, 2, 20),
+                make_test_op_one("c", "w", 2..3, 3, 30),
+                make_test_op_one("d", "r", 3..4, 3, 40),
+            ],
+            vec![t1.clone()],
+            vec![t0.clone()],
+        );
+        let want_err = reference_verify(&both_leak);
+        assert_eq!(
+            want_err,
+            Err("resident tensor 0 still moves through GDDR, at op 1".into())
+        );
+        assert_eq!(applied.verify_threads(&both_leak, &log, 1), want_err);
+        assert_eq!(applied.verify_threads(&both_leak, &log, 4), want_err);
+
+        // 3) Only dropped tensor t1 leaks at op 2 (still live at allocs=3): reported.
+        let dropped_leak = make_test_capture(
+            vec![UnitCapture {
+                stream: vec![l1_op, l1_op, write(c1, o1), read(c2, o2)],
+                ..Default::default()
+            }],
+            vec![
+                make_test_op_one("a", "w", 0..1, 2, 10),
+                make_test_op_one("b", "r", 1..2, 2, 20),
+                make_test_op_one("c", "w", 2..3, 3, 30),
+                make_test_op_one("d", "r", 3..4, 3, 40),
+            ],
+            vec![t1.clone()],
+            vec![t0.clone()],
+        );
+        let want_err = reference_verify(&dropped_leak);
+        assert_eq!(
+            want_err,
+            Err("resident tensor 1 still moves through GDDR, at op 2".into())
+        );
+        assert_eq!(applied.verify_threads(&dropped_leak, &log, 1), want_err);
+        assert_eq!(applied.verify_threads(&dropped_leak, &log, 4), want_err);
+    }
+
+    /// `Applied::check_op` skips already-verified `allocs` prefixes within one capture, catches
+    /// newly allocated mismatches, and re-checks from 0 when reused on a new capture or cloned.
+    #[test]
+    fn check_op_incremental_allocs_and_reuse_across_captures() {
+        use crate::tensor::Step;
+
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_log();
+        let n = alloc.channel_count();
+        let t0 = alloc.alloc(n).unwrap();
+        let t1 = alloc.alloc(2 * n).unwrap();
+        let log = alloc.take_log();
+        let addr = |p: &Placement| {
+            let (c, base, _) = p.extents().next().unwrap();
+            (u32::from(c), base as u32)
+        };
+        let (c0, o0) = addr(&t0);
+        let (c1, o1) = addr(&t1);
+        let w0 = [op::WRITE, c0, 0, o0, 0x4_0000, SLOT as u32, 0, 0];
+        let r0 = [op::READ, c0, 0, o0, 0x4_0000, SLOT as u32, 0, 0];
+        let w1 = [op::WRITE, c1, 0, o1, 0x4_0000, SLOT as u32, 0, 0];
+
+        let plan_cap = make_test_capture(
+            vec![UnitCapture {
+                stream: vec![w0, r0, w1],
+                ..Default::default()
+            }],
+            vec![
+                make_test_op_one("a", "w", 0..1, 1, 1),
+                make_test_op_one("b", "rw", 1..3, 2, 2),
+            ],
+            vec![t0.clone()],
+            vec![],
+        );
+        let g = Graph::from_capture(&plan_cap, &log);
+        let plan = Plan::make_rows(&g, 96 << 10, Rows::Held(2), |_, u| u.plain);
+        let applied = Applied::new(
+            g,
+            plan,
+            vec![1, 2],
+            tt_isa::l1::DATA.end - (96 << 10),
+            vec![(1, 2)],
+        )
+        .unwrap();
+
+        let step = |entries: Vec<[u32; 8]>| {
+            vec![vec![Step::List {
+                what: "test",
+                entries,
+            }]]
+        };
+
+        // First capture: op 0 with log[..1], then op 1 with log[..2].
+        let mut idx = Index::default();
+        idx.extend(&log[..1]);
+        applied
+            .check_op(&idx, &log[..1], 0, &step(vec![w0]))
+            .unwrap();
+        idx.extend(&log[..2]);
+        applied
+            .check_op(&idx, &log[..2], 1, &step(vec![r0, w1]))
+            .unwrap();
+
+        // New allocation mismatch at op 1 (wrong tiles on tensor 1) must be caught.
+        let bad_t1 = alloc.alloc(n).unwrap(); // n tiles instead of 2*n
+        let bad_log = vec![log[0].clone(), bad_t1];
+        let mut bad_idx = Index::default();
+        bad_idx.extend(&bad_log);
+        let err = applied
+            .check_op(&bad_idx, &bad_log, 1, &step(vec![r0, w1]))
+            .unwrap_err();
+        assert_eq!(err, "op 1: tensor 1 is not the plan's");
+
+        // Reusing the same `Applied` on a new capture starting at k = 0 with a bad tensor 0
+        // must re-check from 0 and reject it.
+        let bad_t0 = alloc.alloc(2 * n).unwrap();
+        let bad_first = vec![bad_t0];
+        let mut bad_idx0 = Index::default();
+        bad_idx0.extend(&bad_first);
+        let err = applied
+            .check_op(&bad_idx0, &bad_first, 0, &step(vec![w0]))
+            .unwrap_err();
+        assert_eq!(err, "op 0: tensor 0 is not the plan's");
+
+        // Cloning resets the cached prefix.
+        let cloned = applied.clone();
+        assert_eq!(
+            cloned
+                .check_op(&bad_idx0, &bad_first, 0, &step(vec![w0]))
+                .unwrap_err(),
+            "op 0: tensor 0 is not the plan's"
+        );
     }
 }
