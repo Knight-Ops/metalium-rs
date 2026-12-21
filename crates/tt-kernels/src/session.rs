@@ -8720,6 +8720,7 @@ impl<T: Transport> Session<T> {
             analyse,
             store,
             measured,
+            gddr_free: self.dram.as_ref().map_or(0, |d| d.alloc.free_bytes_total()),
             ..Default::default()
         };
         for f in feet.iter().flatten() {

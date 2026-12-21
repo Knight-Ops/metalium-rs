@@ -324,6 +324,30 @@ fn traffic_json(rows: &[OpRow]) -> serde_json::Value {
     })
 }
 
+/// Entries by op label (every slot it adds to the streams: `OpRow::listed`), most first, with its
+/// in-L1 copy entries: here, and scaled to the whole model by each op's layer
+/// (`burn_tt::profile::layer`, `TT_SECTIONS=1`; once a replay without). What a chunk's streams are
+/// made of, a label at a time: the plan's "entries a row" table.
+fn entries_by_label(rows: &[OpRow]) -> serde_json::Value {
+    use tt_kernels::profile_mode::layers;
+    let mut by: std::collections::BTreeMap<&str, (u64, f64, u64)> = Default::default();
+    for r in rows {
+        let s = by.entry(r.label.as_str()).or_default();
+        s.0 += r.listed;
+        s.1 += r.listed as f64 * layers::times(&r.section);
+        s.2 += r.copies;
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+    v.into_iter()
+        .map(|(label, (here, whole, copies))| {
+            serde_json::json!({
+                "label": label, "entries": here, "whole_model": whole.round(), "copies": copies
+            })
+        })
+        .collect()
+}
+
 /// The trace's ops, estimate and GDDR bytes by kind of layer (`burn_tt::profile::layer`), with how
 /// many of that kind this run and the whole model have. Empty where no op names its layer.
 fn layers_json(rows: &[OpRow]) -> serde_json::Value {
@@ -930,6 +954,8 @@ pub fn write_plan(
             "top_level": record.map(|r| r.top_level),
             "gddr_bytes": record.map(|r| r.gddr_bytes),
             "program_store_bytes": record.map(|r| r.program_store_bytes),
+            "gddr_free": record.map(|r| r.gddr_free),
+            "entries_by_label": entries_by_label(&rows),
             "programs_max": record.map(|r| r.programs_max),
             "cache_held_bytes_max": held_max.0,
             "cache_bytes": held_max.1,

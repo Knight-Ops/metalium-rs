@@ -142,6 +142,9 @@ pub struct TraceRecord {
     pub segments_max: u32,
     pub copy_bytes: u64,
     pub copy_bytes_max: u64,
+    /// GDDR bytes left free on the card's channels once it was stored: the room a larger chunk's
+    /// streams could take (the plan's "largest chunk at this context").
+    pub gddr_free: u64,
     pub measured: Measured,
 }
 

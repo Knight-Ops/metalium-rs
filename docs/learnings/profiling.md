@@ -436,6 +436,27 @@ and the largest free run was 4.5 KB. The per-op table, reset by the block measur
 which made the store look as if another trace held it. The cause was a scattered capture on a tree where only a capture
 that already had segments could begin one.
 
+## How large a chunk will fit, and what are its streams made of?
+
+A chunk's trace is stored in GDDR as one stream of entries per unit, and the stream grows with the chunk's rows. The
+weights, caches and programs do not grow with it. So the largest chunk a card can hold at a given context is
+the GDDR left over, divided by the stream's bytes a row. The plan answers this before a card is asked.
+`cargo xtask plan` prints, for each chunk trace:
+
+- its streams' bytes and entries a row;
+- the GDDR left once the trace was stored;
+- **the largest chunk at this context**, for the layers the run had.
+
+With layer marks (`TT_SECTIONS=1`) it also prints the stream a row scaled to the whole model's layers, and the rows
+each GB of room holds. A run of four layers leaves far more GDDR free than the whole model would, so for the whole
+model, take the room the whole model leaves (a silicon run says it) and divide by that figure.
+
+The table under that line says which ops the entries come from, a label at a time: its entries a row, its share,
+how many of them are in-L1 copies, and the same scaled to the whole model. On Qwen4's prefill at 8k, reshapes,
+repeats, cats and expands are about a third of the whole model's entries, most of them in the DeltaNet layers. Ops
+that become views, or that read their input in place, remove their entries from every chunk. That raises the largest
+chunk, and it also cuts the time the movers spend reading the streams (about 32 bytes an entry, every replay).
+
 ## Why did one bigger op lose to several small ones?
 
 Joining ops saves their fixed costs, but the joined op can cost more elsewhere. Compare two profiles:

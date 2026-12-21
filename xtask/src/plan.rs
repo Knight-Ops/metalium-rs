@@ -502,6 +502,7 @@ fn summary(plan: &Json, whole: &BTreeMap<String, Json>) -> String {
     }
     for t in plan.get("traces").arr() {
         s += &entry_path(t);
+        s += &chunk_room(t);
         s += &traffic(t);
         s += &layers(t);
         let whole = whole.get(t.get("trace").str()).unwrap_or(t);
@@ -556,6 +557,74 @@ fn summary(plan: &Json, whole: &BTreeMap<String, Json>) -> String {
 
 /// `tt_kernels::profile_mode::CARD_READ_GBPS`.
 const CARD_GBPS: f64 = 512.0;
+
+/// A chunk trace's rows, from its name (`Chunk { c: 256, len: 8704 }`, the generation drivers').
+fn chunk_rows(name: &str) -> Option<f64> {
+    let at = name.find("c: ")? + 3;
+    let digits: String = name[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok().filter(|&c: &f64| c > 0.0)
+}
+
+/// What a chunk's streams are made of, a row at a time and by label, and the largest chunk the
+/// GDDR left once it was stored would hold: its streams grow with the rows, all else stays. Scaled
+/// to the whole model by its layers where the run marked them (`TT_SECTIONS=1`), as a stream a row
+/// and the rows each GB of room holds: the room a whole model leaves is the card's, not this run's.
+fn chunk_room(t: &Json) -> String {
+    let name = t.get("trace").str();
+    let Some(rows) = chunk_rows(name) else {
+        return String::new();
+    };
+    let (entries, stream) = (t.get("entries").num(), t.get("gddr_bytes").num());
+    if entries == 0.0 || stream == 0.0 {
+        return String::new();
+    }
+    let labels = t.get("entries_by_label").arr();
+    let sum = |k: &str| labels.iter().map(|l| l.get(k).num()).sum::<f64>();
+    let (counted, whole, copies) = (sum("entries"), sum("whole_model"), sum("copies"));
+    let free = t.get("gddr_free").num();
+    let mut s = format!(
+        "\n{name}: its streams take {:.1} MB, {:.0} entries and {:.0} KB a row. With {:.2} GB of GDDR \
+         left once it was stored, the largest chunk at this context is about **{:.0} rows** with this \
+         run's layers (the streams grow with the rows; the weights, caches and programs do not).",
+        stream / 1e6,
+        entries / rows,
+        stream / rows / 1e3,
+        free / 1e9,
+        rows * (stream + free) / stream,
+    );
+    if counted > 0.0 && (whole - counted).abs() > 0.5 {
+        let a_row = stream / rows * whole / counted;
+        s += &format!(
+            " Scaled to the whole model's layers, the streams take {:.2} MB a row: each GB of room \
+             left after the whole model's weights and caches holds about {:.0} rows.",
+            a_row / 1e6,
+            1e9 / a_row
+        );
+    }
+    s += "\n\n| label | entries a row | share | of them copies | whole model, a row |\n\
+          |---|--:|--:|--:|--:|\n";
+    for l in labels.iter().take(15) {
+        let e = l.get("entries").num();
+        s += &format!(
+            "| {} | {:.0} | {:.1}% | {:.0} | {:.0} |\n",
+            l.get("label").str(),
+            e / rows,
+            100.0 * e / entries,
+            l.get("copies").num() / rows,
+            l.get("whole_model").num() / rows
+        );
+    }
+    s + &format!(
+        "| all ({} labels) | {:.0} | | {:.0} | {:.0} |\n",
+        labels.len(),
+        entries / rows,
+        copies / rows,
+        whole / rows
+    )
+}
 
 /// The trace's estimate and traffic scaled from this run's layers to the whole model's.
 fn layers(t: &Json) -> String {
@@ -1622,6 +1691,32 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chunk trace says how many rows its streams cost and where they come from; the largest
+    /// chunk is the rows the free GDDR and its own streams would hold. A trace that is not a
+    /// chunk, or has no streams, says nothing.
+    #[test]
+    fn a_chunk_trace_names_its_entries_a_row_and_the_largest_chunk() {
+        assert_eq!(chunk_rows("Chunk { c: 256, len: 8704 }"), Some(256.0));
+        assert_eq!(chunk_rows("Step(8704)"), None);
+        let t = crate::json::parse(
+            r#"{"trace": "Chunk { c: 256, len: 8704 }", "entries": 2560, "gddr_bytes": 1000000,
+                "gddr_free": 3000000, "entries_by_label": [
+                  {"label": "float_reshape", "entries": 1536, "whole_model": 15360, "copies": 1280},
+                  {"label": "matmul", "entries": 1024, "whole_model": 1024, "copies": 0}]}"#,
+        )
+        .unwrap();
+        let s = chunk_room(&t);
+        assert!(s.contains("10 entries and 4 KB a row"), "{s}");
+        assert!(s.contains("about **1024 rows**"), "{s}");
+        assert!(s.contains("| float_reshape | 6 | 60.0% | 5 | 60 |"), "{s}");
+        assert!(s.contains("| all (2 labels) | 10 | | 5 | 64 |"), "{s}");
+        // 16,384 counted whole-model entries of 2,560: 6.4 times 3,906 B a row, 25 KB; 40,000 rows a GB.
+        assert!(s.contains("the streams take 0.03 MB a row"), "{s}");
+        assert!(s.contains("holds about 40000 rows"), "{s}");
+        let step = crate::json::parse(r#"{"trace": "Step(8704)", "entries": 10}"#).unwrap();
+        assert_eq!(chunk_room(&step), "");
+    }
 
     /// What the summary says of a trace's ops comes from the trace's own file: `plan.json` has
     /// none. An op with kernels is not warned about, nor rows an index on the card picks.
