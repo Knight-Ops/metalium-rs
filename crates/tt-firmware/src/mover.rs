@@ -3044,7 +3044,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     set_read_txn(TXN);
     // SAFETY: as `pump_slot`; before the first list.
     unsafe { READ_TABLE = dm::ReadTable::new(usable) };
-    *pump_slot() = None;
+    empty_pump_slot();
     // SAFETY: as `pump_slot`.
     unsafe {
         PUMP_ERROR = 0;
@@ -3087,7 +3087,7 @@ pub extern "Rust" fn firmware_main() -> ! {
             continue;
         }
         list_settings();
-        let result = if rd(M.at(dm::OP)) == op::SHARED && M == dm::Mover::NC {
+        let result = if nc_shared_taken() {
             let address = rd(M.at(dm::L1_ADDR)) as u64;
             let count = rd(M.at(dm::LEN));
             if count == 0
@@ -3102,7 +3102,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 run_entries(me, usable, address, count)
             }
         } else if rd(M.at(dm::OP)) == op::CALL && M == dm::Mover::NC {
-            let since = nc_clock();
+            let since = nc_take_pair();
             let r = call(
                 me,
                 usable,
@@ -3140,8 +3140,174 @@ pub extern "Rust" fn firmware_main() -> ! {
         wr(M.at(dm::ERROR), result.err().unwrap_or(dm::error::NONE));
         // The data is in L1 (a read) or acknowledged by the DRAM tile (a write,
         // response-marked) before DONE is published.
-        publish();
+        nc_pair_done();
         wr(M.at(dm::DONE), seq);
         publish();
+    }
+}
+
+/// The counter table NC took up ([`dm::nc_counters`]), in local data RAM: its generation, the
+/// reads' count (0 under a refused table or none), the reads, and whether the pair being run was
+/// sampled as it was taken.
+#[link_section = ".local"]
+static mut COUNTERS: (u32, u32, [u32; dm::nc_counters::MAX_READS as usize], bool) =
+    (0, 0, [0; dm::nc_counters::MAX_READS as usize], false);
+
+/// NC, as it takes a pair: the clock [`nc_clock`] gives, and first, in a profile image whose entry
+/// log B armed for the pair, a `BEGIN` sample ([`dm::nc_counters`]). One line where `nc_clock()`
+/// was, so no code of B's or of an ordinary image moves.
+#[inline(always)]
+fn nc_take_pair() -> u32 {
+    if STAMPS && IS_NC {
+        nc_begin_sample();
+    }
+    nc_clock()
+}
+
+/// [`nc_take_pair`]'s sample, out of line: one call at each of its two places.
+#[cold]
+#[inline(never)]
+fn nc_begin_sample() {
+    let n = if nc_log_armed() { nc_counters_ready() } else { 0 };
+    // SAFETY: one core, no interrupts.
+    unsafe { COUNTERS.3 = n != 0 };
+    if n != 0 {
+        nc_sample(dm::nc_counters::BEGIN, n);
+    }
+}
+
+/// Is NC's section a list of entries ([`op::SHARED`])? If so, it is a pair taken, as a [`op::CALL`]
+/// is ([`nc_take_pair`]): both arm NC's log through B's `begin_pair`, so both are sampled.
+#[inline(always)]
+fn nc_shared_taken() -> bool {
+    let shared = rd(M.at(dm::OP)) == op::SHARED && M == dm::Mover::NC;
+    if shared {
+        nc_take_pair();
+    }
+    shared
+}
+
+/// Before DONE is published: [`publish`], and first, if the pair was sampled as it was taken, an
+/// `END` sample, once its writes have landed (the caller's `settle_end` waited for them).
+#[inline(always)]
+fn nc_pair_done() {
+    if STAMPS && IS_NC {
+        nc_end_sample();
+    }
+    publish();
+}
+
+/// [`nc_pair_done`]'s sample, out of line, if the pair was sampled as it was taken.
+#[cold]
+#[inline(never)]
+fn nc_end_sample() {
+    // SAFETY: one core, no interrupts.
+    if unsafe { COUNTERS.3 } {
+        unsafe { COUNTERS.3 = false };
+        nc_sample(dm::nc_counters::END_KIND, unsafe { COUNTERS.1 });
+    }
+}
+
+/// The reads' count of the table at [`dm::nc_counters::TABLE`], taking up a new generation first:
+/// every access checked before any is made, then the writes in order, each checked again as it is
+/// made (the host may not change a table it has published, but its words are read twice). The
+/// answers are [`dm::nc_counters::check`]'s, made on the words as they are read, so no copy of the
+/// table is kept but its reads. 0 if there is none, or it was refused.
+#[cold]
+#[inline(never)]
+fn nc_counters_ready() -> u32 {
+    use dm::nc_counters as c;
+    publish();
+    let generation = rd(c::GENERATION);
+    if generation == 0 {
+        return 0;
+    }
+    // SAFETY: one core, no interrupts; nothing else holds the table while it is taken up.
+    let t = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
+    if generation == t.0 {
+        return t.1;
+    }
+    let counts = rd(c::COUNTS);
+    let (n, m) = (counts & 0xff, counts >> 8);
+    let write_at = |j: u32| c::WRITES + 8 * j as u64;
+    let mut refused = if n == 0 || n > c::MAX_READS || m > c::MAX_WRITES {
+        c::BAD_COUNTS
+    } else {
+        0
+    };
+    let mut i = 0;
+    while refused == 0 && i < n {
+        let r = rd(c::READS + 4 * i as u64);
+        if let Some(slot) = t.2.get_mut(i as usize) {
+            *slot = r;
+        }
+        if !c::readable(r) {
+            refused = 1 + i;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while refused == 0 && j < m {
+        if !nc_writable(rd(write_at(j))) {
+            refused = 1 + n + j;
+        }
+        j += 1;
+    }
+    let mut j = 0;
+    while refused == 0 && j < m {
+        let a = rd(write_at(j));
+        if !nc_writable(a) {
+            refused = 1 + n + j;
+            break;
+        }
+        wr(u64::from(a), rd(write_at(j) + 4));
+        j += 1;
+    }
+    let n = if refused == 0 { n } else { 0 };
+    *t = (generation, n, t.2, false);
+    wr(c::REFUSED, refused);
+    wr(c::LOADED, generation);
+    n
+}
+
+/// [`dm::nc_counters::writable`], once in the image for [`nc_counters_ready`]'s two loops.
+#[inline(never)]
+fn nc_writable(a: u32) -> bool {
+    dm::nc_counters::writable(a)
+}
+
+/// Log a sample of kind `kind`: the clock, then the table's `n` reads ([`dm::nc_counters`]), or
+/// count it lost if the log is full.
+#[cold]
+#[inline(never)]
+fn nc_sample(kind: u32, n: u32) {
+    use dm::nc_log as l;
+    let now = wall_clock();
+    publish();
+    let used = rd(dm::nc::LOG);
+    let lost = rd(dm::nc::LOG + 4);
+    let words = 2 + n;
+    if l::HEADER_WORDS + used + words > dm::nc::LOG_WORDS {
+        wr(dm::nc::LOG + 4, lost + 1);
+        return;
+    }
+    let at = dm::nc::LOG + 4 * (l::HEADER_WORDS + used) as u64;
+    wr(at, l::record(l::tag(kind, n), now));
+    wr(at + 4, now);
+    // SAFETY: as `nc_counters_ready`.
+    let reads = unsafe { &*core::ptr::addr_of!(COUNTERS.2) };
+    for (i, &r) in reads[..n as usize].iter().enumerate() {
+        wr(at + 8 + 4 * i as u64, rd(u64::from(r)));
+    }
+    wr(dm::nc::LOG, used + words);
+}
+
+/// At start: no prefetch pending, and in NC's profile image no counter table taken up (local data
+/// RAM is not zeroed on the simulator). One line where the slot was emptied, so nothing moves.
+#[inline(always)]
+fn empty_pump_slot() {
+    *pump_slot() = None;
+    if STAMPS && IS_NC {
+        unsafe { COUNTERS = (0, 0, [0; dm::nc_counters::MAX_READS as usize], false) };
     }
 }

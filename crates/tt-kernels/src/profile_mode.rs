@@ -108,6 +108,163 @@ pub struct ProfileOptions {
     /// Have B add up what it did between its barriers (`tt_isa::dm::b_totals`, [`waits`]), in
     /// [`Detail::Ops`] and [`Detail::Release`]. No stamps.
     pub totals: bool,
+    /// [`Detail::Pipeline`]: the tile counters RISCV NC samples at each pair it is logged for
+    /// ([`CounterTable`], [`NcCounts`]). None by default.
+    pub counters: Option<CounterTable>,
+}
+
+/// What RISCV NC samples at each pair ([`tt_isa::dm::nc_counters`]): up to
+/// [`tt_isa::dm::nc_counters::MAX_READS`] words to read, and the writes that arm the banks, made
+/// once when NC takes the table up. Built only through [`CounterTable::new`], which checks every
+/// access as NC will.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterTable {
+    reads: [u32; tt_isa::dm::nc_counters::MAX_READS as usize],
+    writes: [[u32; 2]; tt_isa::dm::nc_counters::MAX_WRITES as usize],
+    counts: u32,
+    /// What each read counts, as the summary names it ([`CounterTable::named`]); empty where the
+    /// table was made from addresses.
+    names: [&'static str; tt_isa::dm::nc_counters::MAX_READS as usize],
+}
+
+impl CounterTable {
+    /// A table of `reads` and `writes`, or what [`tt_isa::dm::nc_counters::check`] refuses.
+    pub fn new(reads: &[u64], writes: &[(u64, u32)]) -> Result<Self, u32> {
+        use tt_isa::dm::nc_counters as c;
+        let mut table = CounterTable {
+            reads: [0; c::MAX_READS as usize],
+            writes: [[0; 2]; c::MAX_WRITES as usize],
+            counts: c::counts(reads.len() as u32, writes.len() as u32),
+            names: [""; c::MAX_READS as usize],
+        };
+        if reads.len() > table.reads.len() || writes.len() > table.writes.len() {
+            return Err(c::BAD_COUNTS);
+        }
+        for (r, &a) in table.reads.iter_mut().zip(reads) {
+            *r = u32::try_from(a).map_err(|_| c::BAD_COUNTS)?;
+        }
+        for (w, &(a, v)) in table.writes.iter_mut().zip(writes) {
+            *w = [u32::try_from(a).map_err(|_| c::BAD_COUNTS)?, v];
+        }
+        match c::check(table.counts, &table.reads, &table.writes) {
+            0 => Ok(table),
+            refused => Err(refused),
+        }
+    }
+
+    /// The tile's wall clock's low word, then one counter of each bank `counters` name, then the
+    /// NoC counters `niu` names (`(noc, index)`), with the writes that start each bank under the
+    /// counter's select. One counter a bank (a bank shows one select at a time), and none of the L1
+    /// bank's: choosing its ports writes [`tt_isa::perf::L1_MUX`], which no card has been seen to
+    /// take yet. Unpack's selects are 0 to 10 and Pack's 11 to 18 (`tt_isa::perf`).
+    pub fn of_counters(counters: &[tt_isa::perf::Counter], niu: &[(u8, u8)]) -> Result<Self, u32> {
+        use tt_isa::perf::{self, Bank};
+        let mut reads = vec![tt_isa::tensix::timestamper::WALL_CLOCK_L];
+        let mut writes = Vec::new();
+        for (i, c) in counters.iter().enumerate() {
+            let own = match c.bank {
+                Bank::Unpack => c.select <= 10,
+                Bank::Pack => (11..=18).contains(&c.select),
+                Bank::L1 => false,
+                Bank::Threads | Bank::Math => true,
+            };
+            if !own || c.mux.is_some() || counters[..i].iter().any(|o| o.bank == c.bank) {
+                return Err(tt_isa::dm::nc_counters::BAD_COUNTS);
+            }
+            let r = c.bank.regs();
+            reads.push(r.count);
+            writes.extend([
+                (r.period, perf::PERIOD_MAX),
+                (r.mode, c.mode_word()),
+                (r.control, 0),
+                (r.control, perf::START),
+            ]);
+        }
+        reads.extend(
+            niu.iter()
+                .map(|&(noc, index)| perf::niu::counter(noc, index)),
+        );
+        CounterTable::new(&reads, &writes)
+    }
+
+    /// A set by name, for `TT_PROFILE_COUNTERS`: the tile's wall clock and, at most one a bank,
+    /// the counters that tell an op's kinds of time apart. `compute`: the matrix unit busy, math
+    /// with its operands, T1's next instruction held back. `pack`: math (either unit) busy, the
+    /// packer busy, T2 held back. `unpack`: math busy, unpacker A busy, T0 held back. `noc`: the
+    /// 64-byte words NoC 0 brought in, and each NoC's write acknowledgements and words sent.
+    pub fn named(set: &str) -> Result<Self, String> {
+        use tt_isa::perf::{niu, Counter};
+        let (counters, niu_reads, names): (&[Counter], &[(u8, u8)], &[&'static str]) = match set {
+            "compute" => (
+                &[Counter::FPU, Counter::SOURCE_READY, Counter::STALLED[1]],
+                &[],
+                &["FPU busy", "math had operands", "T1 held back"],
+            ),
+            "pack" => (
+                &[Counter::MATH, Counter::PACKER, Counter::STALLED[2]],
+                &[],
+                &["math busy", "packer busy", "T2 held back"],
+            ),
+            "unpack" => (
+                &[Counter::MATH, Counter::UNPACK_A, Counter::STALLED[0]],
+                &[],
+                &["math busy", "unpacker A busy", "T0 held back"],
+            ),
+            "noc" => (
+                &[],
+                &[
+                    (0, niu::READ_WORDS),
+                    (0, niu::WRITE_ACKS),
+                    (0, niu::WRITE_WORDS_SENT),
+                    (1, niu::WRITE_ACKS),
+                    (1, niu::WRITE_WORDS_SENT),
+                ],
+                &[
+                    "NoC0 words read",
+                    "NoC0 write acks",
+                    "NoC0 words sent",
+                    "NoC1 write acks",
+                    "NoC1 words sent",
+                ],
+            ),
+            other => {
+                return Err(format!(
+                    "no counter set {other:?}: compute, pack, unpack or noc"
+                ))
+            }
+        };
+        let mut table = CounterTable::of_counters(counters, niu_reads)
+            .map_err(|e| format!("counter set {set:?} refused at {e}"))?;
+        table.names[0] = "cycles";
+        for (n, &name) in table.names[1..].iter_mut().zip(names) {
+            *n = name;
+        }
+        Ok(table)
+    }
+
+    /// What each read counts ([`CounterTable::named`]), the wall clock's first.
+    pub fn names(&self) -> &[&'static str] {
+        &self.names[..(self.counts & 0xff) as usize]
+    }
+
+    /// The words read at each sample, in order.
+    pub fn reads(&self) -> &[u32] {
+        &self.reads[..(self.counts & 0xff) as usize]
+    }
+
+    /// The writes made when NC takes the table up, in order.
+    pub fn writes(&self) -> &[[u32; 2]] {
+        &self.writes[..(self.counts >> 8) as usize]
+    }
+
+    /// The table's words from [`tt_isa::dm::nc_counters::COUNTS`] on: the counts, the reads, the
+    /// writes.
+    pub fn words(&self) -> Vec<u32> {
+        let mut w = vec![self.counts];
+        w.extend(self.reads);
+        w.extend(self.writes.iter().flatten());
+        w
+    }
 }
 
 impl Default for ProfileOptions {
@@ -118,6 +275,7 @@ impl Default for ProfileOptions {
             window: true,
             push: true,
             totals: true,
+            counters: None,
         }
     }
 }
@@ -1498,6 +1656,108 @@ pub struct NcStats {
     pub other: u64,
     /// Between lists: from a list's end to the next list's start.
     pub idle: u64,
+    /// The tile's counters over its pairs, where a table was set ([`NcCounts`]).
+    pub counters: NcCounts,
+}
+
+/// What a tile's counters counted over one unit's pairs of one op ([`tt_isa::dm::nc_counters`]):
+/// NC read them as it took each pair and once the pair's writes had landed. Sums over pairs (and,
+/// added, over units and replays), each read's in the table's order; the greatest distances seen
+/// from B's own stamps of the same pair, which say how well the samples bound the op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NcCounts {
+    /// Pairs sampled at both ends.
+    pub pairs: u64,
+    /// Samples whose other end was not in the log (it was full, or the window cut the pair).
+    pub unpaired: u64,
+    /// NC's clock from each pair's first sample to its last.
+    pub cycles: u64,
+    /// The reads' differences, each over its pair (as `u32`s, which wrap).
+    pub deltas: [u64; tt_isa::dm::nc_counters::MAX_READS as usize],
+    /// The most cycles from B's stamp of a pair's start (its begin) to NC's first sample of it.
+    pub begin_after: Option<u64>,
+    /// The most cycles from NC's last sample of a pair to the end of B's stamped wait for it: B's
+    /// lag in seeing NC done, not a miss. NC samples last immediately before it publishes `DONE`
+    /// (the mover's `nc_pair_done`), so the end sample is NC's own end by construction; B sees
+    /// `DONE` at its next poll, which can follow a turn of pumping its prefetch.
+    pub end_before: Option<u64>,
+    /// Pairs whose first sample lies more than [`COUNTER_MISS_CYCLES`] after B's start of the pair:
+    /// NC took it up late, so its counts may begin with what ran before.
+    pub misses: u64,
+    /// The most any pair lost to NC's late start, in millionths of the pair's window (its cycles
+    /// from B's start to NC's last sample): the most a share undercounts the op's own start by.
+    pub lost_ppm: u64,
+    /// Units with a pair sampled at both ends (1 for one unit's op; added, over units and replays).
+    pub units: u64,
+}
+
+impl NcCounts {
+    /// One unit's samples on one op, `(kind, time, values)` in order, with B's stamps of each pair's
+    /// start and of each of its waits for its writer's end.
+    pub fn of(samples: &[(u32, u64, Vec<u32>)], starts: &[u64], writer_ends: &[u64]) -> NcCounts {
+        use tt_isa::dm::nc_counters::{BEGIN, END_KIND};
+        let mut c = NcCounts::default();
+        let mut open: Option<(u64, &[u32])> = None;
+        // A stamp is the pair's own only if it follows the sample before.
+        let mut since = 0;
+        // The open pair's begin bound.
+        let mut begun = 0;
+        for (kind, t, v) in samples {
+            let after = since;
+            since = *t;
+            match *kind {
+                BEGIN => {
+                    c.unpaired += u64::from(open.is_some());
+                    open = Some((*t, v));
+                    begun = 0;
+                    if let Some(&s) = starts.iter().rev().find(|&&s| s <= *t && s > after) {
+                        c.begin_after = c.begin_after.max(Some(t - s));
+                        begun = t - s;
+                    }
+                }
+                END_KIND => {
+                    let Some((b, before)) = open.take().filter(|(_, b)| b.len() == v.len()) else {
+                        c.unpaired += 1;
+                        continue;
+                    };
+                    c.pairs += 1;
+                    c.cycles += t.saturating_sub(b);
+                    for (d, (&x, &y)) in c.deltas.iter_mut().zip(before.iter().zip(v)) {
+                        *d += u64::from(y.wrapping_sub(x));
+                    }
+                    let next = samples
+                        .iter()
+                        .map(|s| s.1)
+                        .find(|&s| s > *t)
+                        .unwrap_or(u64::MAX);
+                    if let Some(&w) = writer_ends.iter().find(|&&w| w >= *t && w < next) {
+                        c.end_before = c.end_before.max(Some(w - t));
+                    }
+                    c.misses += u64::from(begun > COUNTER_MISS_CYCLES);
+                    let window = begun + t.saturating_sub(b);
+                    c.lost_ppm = c.lost_ppm.max(begun * 1_000_000 / window.max(1));
+                }
+                _ => {}
+            }
+        }
+        c.unpaired += u64::from(open.is_some());
+        c.units = u64::from(c.pairs > 0);
+        c
+    }
+
+    pub fn add(&mut self, o: &NcCounts) {
+        self.pairs += o.pairs;
+        self.unpaired += o.unpaired;
+        self.cycles += o.cycles;
+        for (d, x) in self.deltas.iter_mut().zip(o.deltas) {
+            *d += x;
+        }
+        self.begin_after = self.begin_after.max(o.begin_after);
+        self.end_before = self.end_before.max(o.end_before);
+        self.misses += o.misses;
+        self.lost_ppm = self.lost_ppm.max(o.lost_ppm);
+        self.units += o.units;
+    }
 }
 
 impl NcStats {
@@ -1575,6 +1835,7 @@ impl NcStats {
         self.write += o.write;
         self.other += o.other;
         self.idle += o.idle;
+        self.counters.add(&o.counters);
     }
 }
 
@@ -1852,6 +2113,39 @@ pub fn splice_nc_log(events: Vec<TraceEvent>, log: &[u32], lost: u32, now: u64) 
     while i < log.len() {
         let w = log[i];
         let tag = l::tag_of(w);
+        // A counter sample (`tt_isa::dm::nc_counters`): its clock's low word, as an anchor's, then
+        // its values, each put in the stream as two halves at the sample's time.
+        if let Some(n) = tt_isa::dm::nc_counters::sample(tag) {
+            let n = n as usize;
+            let Some(words) = log.get(i + 1..i + 2 + n) else {
+                break;
+            };
+            let full = (now & !0xFFFF_FFFF) | u64::from(words[0]);
+            let cycles = if full > now {
+                full.saturating_sub(1 << 32)
+            } else {
+                full
+            };
+            at = Some(cycles);
+            records.push(TraceEvent {
+                token: ev::token_with(ev::MOVER, ev::NC_RECORD, tag),
+                cycles,
+            });
+            for &v in &words[1..] {
+                for (high, bits) in [(0, v & 0xFFFF), (1 << 16, v >> 16)] {
+                    records.push(TraceEvent {
+                        token: ev::token_with(
+                            ev::MOVER,
+                            tt_isa::dm::nc_counters::VALUE_EVENT,
+                            high | bits,
+                        ),
+                        cycles,
+                    });
+                }
+            }
+            i += 2 + n;
+            continue;
+        }
         let cycles = if l::kind(tag) == l::ANCHOR {
             let Some(&low) = log.get(i + 1) else {
                 break;
@@ -1896,6 +2190,29 @@ pub fn splice_nc_log(events: Vec<TraceEvent>, log: &[u32], lost: u32, now: u64) 
         out.push(e);
     }
     out.extend(nc);
+    out
+}
+
+/// The counter samples in one unit's NC entry log (its words after the header,
+/// [`tt_isa::dm::nc_counters`]): `(kind, clock, values)` in order, the clock the counter's low
+/// word and the values the table's reads (the clock first, if the table reads it). The rest of the
+/// log is skipped; a sample cut short by the log's end is left out.
+pub fn nc_samples(log: &[u32]) -> Vec<(u32, u32, Vec<u32>)> {
+    use tt_isa::dm::nc_log as l;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < log.len() {
+        let tag = l::tag_of(log[i]);
+        if let Some(n) = tt_isa::dm::nc_counters::sample(tag) {
+            let Some(words) = log.get(i + 1..i + 2 + n as usize) else {
+                break;
+            };
+            out.push((l::kind(tag), words[0], words[1..].to_vec()));
+            i += 2 + n as usize;
+        } else {
+            i += if l::kind(tag) == l::ANCHOR { 2 } else { 1 };
+        }
+    }
     out
 }
 
@@ -1989,6 +2306,11 @@ pub fn unit_pipes(
     // NC's records since the last barrier, `(tag, time)`, and those its log lost.
     let mut nc: Vec<(u32, u64)> = Vec::new();
     let mut nc_lost = 0u64;
+    // NC's counter samples since the last barrier, `(kind, time, values)`, the one being read and
+    // the values it still lacks, and B's stamps of each pair's start and of its writer wait's end.
+    let mut samples: Vec<(u32, u64, Vec<u32>)> = Vec::new();
+    let mut sample_left = 0usize;
+    let (mut starts, mut writer_ends) = (Vec::new(), Vec::new());
     // A table being read: its batches, why it cannot be used (if it cannot), and its times so far.
     let mut table: Option<(usize, Option<usize>, Vec<u64>)> = None;
     // The run totals after a table's times: the index in `batches` of its pair's last batch, if
@@ -2061,6 +2383,33 @@ pub fn unit_pipes(
                         } else {
                             x.credit += d;
                         }
+                    }
+                }
+            }
+            Event::Entry { begin, op, arg }
+                if !begin && op | arg << 8 == tt_isa::dm::trace_mode::WRITER_WAIT =>
+            {
+                writer_ends.push(t)
+            }
+            Event::Entry { begin, op, arg }
+                if begin && op | arg << 8 == tt_isa::dm::trace_mode::PAIR_START =>
+            {
+                starts.push(t)
+            }
+            Event::NcRecord { tag } if tt_isa::dm::nc_counters::sample(tag).is_some() => {
+                let n = tt_isa::dm::nc_counters::sample(tag).unwrap_or(0) as usize;
+                samples.push((tt_isa::dm::nc_log::kind(tag), t, Vec::with_capacity(n)));
+                sample_left = 2 * n;
+            }
+            Event::NcValue { high, bits } if sample_left > 0 => {
+                sample_left -= 1;
+                if let Some((_, _, v)) = samples.last_mut() {
+                    if high {
+                        if let Some(x) = v.last_mut() {
+                            *x |= bits << 16;
+                        }
+                    } else {
+                        v.push(bits);
                     }
                 }
             }
@@ -2159,7 +2508,13 @@ pub fn unit_pipes(
                 ..
             } => {
                 totals = None;
-                let logged = NcStats::of(&std::mem::take(&mut nc), std::mem::take(&mut nc_lost));
+                let mut logged =
+                    NcStats::of(&std::mem::take(&mut nc), std::mem::take(&mut nc_lost));
+                logged.counters = NcCounts::of(
+                    &std::mem::take(&mut samples),
+                    &std::mem::take(&mut starts),
+                    &std::mem::take(&mut writer_ends),
+                );
                 open = Some((
                     t,
                     std::mem::take(&mut batches),
@@ -2185,7 +2540,10 @@ pub fn unit_pipes(
         if hi == 0 || (lo <= count && count < hi) {
             let (arrive, release, batches, drops, logged) = pairs.next()?;
             if let (Some(k), Some(s)) = (b.arrival_of, since) {
-                if !batches.is_empty() || logged.records > 0 {
+                if !batches.is_empty()
+                    || logged.records > 0
+                    || logged.counters != NcCounts::default()
+                {
                     out.ops.push((k as usize, s, arrive, batches, logged));
                 }
                 if drops > 0 {
@@ -2477,6 +2835,14 @@ pub struct TraceSamples {
     /// [`Detail::Pipeline`]: per op, the first replay's batches on every unit that streamed some,
     /// `(unit, since, arrive, batches)`.
     pub pipe_batches: Vec<Vec<UnitBatches>>,
+    /// [`ProfileOptions::counters`]: per op, NC's counts summed over its units and the replays
+    /// that logged it ([`NcCounts`]).
+    pub counters: Vec<NcCounts>,
+    /// Per op, the units that ran it, summed over the same replays: [`NcCounts::units`] of these
+    /// were sampled.
+    pub counter_runs: Vec<u64>,
+    /// Per op, the distinct units sampled over every replay.
+    pub counter_units: Vec<std::collections::BTreeSet<u16>>,
     /// [`Detail::Pipeline`]: pairs whose batches could not be told, by reason
     /// ([`UnitPipes::dropped`], [`DROP_REASONS`]).
     pub pipe_dropped: [u32; DROP_REASONS.len()],
@@ -2660,6 +3026,12 @@ pub struct Profiler {
     last_replay: Option<u64>,
     counter_at_start: u64,
     host_at_start: std::time::Instant,
+    /// Per unit with a mover, at the last report: the counter table generation its NC took up and
+    /// what NC refused of it ([`tt_isa::dm::nc_counters::LOADED`], `REFUSED`).
+    pub(crate) counter_status: Vec<(u16, u32, u32)>,
+    /// The generation the counter table was given at the profile's start: a unit that starts
+    /// later is given the same ([`CounterTable`]).
+    pub(crate) counter_generation: u32,
 }
 
 impl Profiler {
@@ -2675,6 +3047,8 @@ impl Profiler {
             last_replay: None,
             counter_at_start,
             host_at_start: std::time::Instant::now(),
+            counter_status: Vec::new(),
+            counter_generation: 0,
         }
     }
 
@@ -2695,6 +3069,9 @@ impl Profiler {
                 reads: vec![Vec::new(); ops.len()],
                 pipes: vec![Vec::new(); ops.len()],
                 pipe_batches: vec![Vec::new(); ops.len()],
+                counters: vec![NcCounts::default(); ops.len()],
+                counter_runs: vec![0; ops.len()],
+                counter_units: vec![std::collections::BTreeSet::new(); ops.len()],
                 pipe_dropped_ops: vec![0; ops.len()],
                 entries: vec![EntryCosts::new(); ops.len()],
                 ops,
@@ -2992,6 +3369,11 @@ impl Profiler {
             eager: self.eager.clone(),
             eager_overflowed: self.eager_overflowed.clone(),
             traces: self.traces.clone(),
+            counter_status: self.counter_status.clone(),
+            counter_names: self
+                .options
+                .counters
+                .map_or(Vec::new(), |c| c.names().to_vec()),
         }
     }
 }
@@ -3008,7 +3390,18 @@ pub struct ProfileReport {
     pub eager_overflowed: BTreeMap<&'static str, u32>,
     /// By the session's trace id.
     pub traces: BTreeMap<u64, TraceSamples>,
+    /// With [`ProfileOptions::counters`]: per unit with a mover, the table generation its NC took
+    /// up and what it refused of it (0 for nothing).
+    pub counter_status: Vec<(u16, u32, u32)>,
+    /// What each counter read counts, in the table's order ([`CounterTable::names`]).
+    pub counter_names: Vec<&'static str>,
 }
+
+/// A pair whose first sample lies further than this after B's start of the pair, in cycles, is a
+/// miss ([`NcCounts::misses`]): its counts may hold another op's. Above NC's ordinary pick-up of a
+/// pair, which takes 300-450 cycles (B arms the log, NC polls for it: 215,075 of 215,284 pairs over
+/// 300 and none over 452 in a Qwen4 chunk, `1797821426`), so a miss is a pair taken up late.
+pub const COUNTER_MISS_CYCLES: u64 = 1_000;
 
 /// `bytes` moved in `us` microseconds, in GB/s (`0` for no time).
 fn gbps(bytes: u64, us: f64) -> f64 {
@@ -3060,6 +3453,19 @@ impl TraceSamples {
                 }
             }
             for (k, since, arrive, batches, nc) in found.ops {
+                if let Some(c) = self.counters.get_mut(k) {
+                    c.add(&nc.counters);
+                }
+                if let Some(r) = self.counter_runs.get_mut(k) {
+                    *r += 1;
+                }
+                if let Some(s) = self
+                    .counter_units
+                    .get_mut(k)
+                    .filter(|_| nc.counters.pairs > 0)
+                {
+                    s.insert(u as u16);
+                }
                 let stats = PipeStats::of(since, arrive, &batches).with_nc(nc);
                 let (sample, kept) = by_op.entry(k).or_default();
                 sample.sum.add(&stats);
@@ -4049,6 +4455,137 @@ impl ProfileReport {
         }
     }
 
+    /// [`ProfileOptions::counters`]: a trace's tile counters by label, as shares of NC's cycles
+    /// between its samples (units and replays summed), with how far the samples lay from B's
+    /// stamps of the same boundaries.
+    fn counter_table(&self, out: &mut String, t: &TraceSamples) {
+        if t.counters.iter().all(|c| c.pairs == 0) || self.counter_names.len() < 2 {
+            return;
+        }
+        let names = &self.counter_names[1..];
+        type Row = (u64, NcCounts, u64, std::collections::BTreeSet<u16>);
+        let mut labels: BTreeMap<&str, Row> = BTreeMap::new();
+        let mut all = NcCounts::default();
+        let mut runs = 0;
+        let mut distinct: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+        for (((o, c), r), us) in t
+            .ops
+            .iter()
+            .zip(&t.counters)
+            .zip(&t.counter_runs)
+            .zip(&t.counter_units)
+        {
+            if c.pairs == 0 && c.unpaired == 0 {
+                continue;
+            }
+            let e = labels.entry(o.label).or_default();
+            e.0 += 1;
+            e.1.add(c);
+            e.2 += r;
+            e.3.extend(us);
+            all.add(c);
+            runs += r;
+            distinct.extend(us);
+        }
+        // The units that streamed any op of the trace in the replays kept.
+        let streamed = t
+            .pipe_batches
+            .iter()
+            .flat_map(|b| b.iter().map(|u| u.0))
+            .collect::<std::collections::BTreeSet<u16>>()
+            .len();
+        let _ = write!(
+            out,
+            "\nTile counters, read by RISCV NC as it took each op's writer section and once its writes \
+             had landed (`TT_PROFILE_COUNTERS`): each a share of NC's cycles between the two, units and \
+             replays summed. A share is of NC's window, from taking the writer section to its writes \
+             landed, not of the op's compute. {} pairs, {} samples unpaired. NC's first sample lay at \
+             most {} cycles after B's start of its pair, and {} pairs had it over {} (NC took the pair \
+             late: their counts may begin with what ran before). The most any pair lost to that late \
+             start was {:.2}% of its window, the most a share below undercounts the op's own start by \
+             (`worst lost %` a label). NC samples last just before it \
+             publishes that it is done; B saw that up to {} cycles later (its poll, which can follow a \
+             turn of its prefetch: not in the counts). Coverage: {} unit-op samples of {} that ran \
+             these ops, on {} distinct units of the {} that streamed any; a unit not sampled is not in \
+             the counts.\n\n| label | ops | units sampled of run | distinct units | pairs | cycles |",
+            all.pairs,
+            all.unpaired,
+            all.begin_after.map_or("-".into(), |c| c.to_string()),
+            all.misses,
+            COUNTER_MISS_CYCLES,
+            all.lost_ppm as f64 / 1e4,
+            all.end_before.map_or("-".into(), |c| c.to_string()),
+            all.units,
+            runs,
+            distinct.len(),
+            streamed,
+        );
+        for n in names {
+            let _ = write!(out, " {n} % |");
+        }
+        let _ = write!(out, " misses | worst lost % |\n|---|--:|--:|--:|--:|--:|");
+        for _ in names {
+            out.push_str("--:|");
+        }
+        out.push_str("--:|--:|\n");
+        let mut rows: Vec<_> = labels.into_iter().collect();
+        rows.sort_by_key(|(_, (_, c, _, _))| std::cmp::Reverse(c.cycles));
+        for (label, (ops, c, run, us)) in rows {
+            let _ = write!(
+                out,
+                "| {} | {ops} | {} of {run} | {} | {} | {} |",
+                named(label),
+                c.units,
+                us.len(),
+                c.pairs,
+                c.cycles
+            );
+            for d in &c.deltas[1..=names.len()] {
+                let _ = write!(out, " {:.1} |", 100.0 * *d as f64 / c.cycles.max(1) as f64);
+            }
+            let _ = writeln!(out, " {} | {:.2} |", c.misses, c.lost_ppm as f64 / 1e4);
+        }
+    }
+
+    /// [`ProfileOptions::counters`]: every trace op's units from the first replay that logged it,
+    /// one line a unit: NC's pairs, its cycles between samples, each counter's count, and the
+    /// farthest its samples lay from B's stamps (cycles).
+    pub fn counters_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
+        let mut out = String::from("source\tindex\tlabel\twhat\tunit\tpairs\tunpaired\tcycles");
+        for n in self.counter_names.iter().skip(1) {
+            let _ = write!(out, "\t{}", n.replace(' ', "_"));
+        }
+        out.push_str("\tbegin_after\tend_before\tmisses\n");
+        for (&id, t) in &self.traces {
+            let source = name(id);
+            for (i, (o, units)) in t.ops.iter().zip(&t.pipe_batches).enumerate() {
+                for (u, _, _, _, nc) in units {
+                    let c = &nc.counters;
+                    if c.pairs == 0 && c.unpaired == 0 {
+                        continue;
+                    }
+                    let _ = write!(
+                        out,
+                        "{source}\t{i}\t{}\t{}\t{u}\t{}\t{}\t{}",
+                        o.label, o.what, c.pairs, c.unpaired, c.cycles
+                    );
+                    for d in &c.deltas[1..self.counter_names.len().max(1)] {
+                        let _ = write!(out, "\t{d}");
+                    }
+                    let o = |v: Option<u64>| v.map_or(String::new(), |v| v.to_string());
+                    let _ = writeln!(
+                        out,
+                        "\t{}\t{}\t{}",
+                        o(c.begin_after),
+                        o(c.end_before),
+                        c.misses
+                    );
+                }
+            }
+        }
+        out
+    }
+
     fn pipeline_table(&self, out: &mut String, t: &TraceSamples) {
         if t.pipes.iter().all(Vec::is_empty) {
             return;
@@ -4939,6 +5476,7 @@ impl ProfileReport {
             self.products_table(&mut out, t, &medians);
             self.push_table(&mut out, t);
             self.pipeline_table(&mut out, t);
+            self.counter_table(&mut out, t);
             let mut top: Vec<(usize, &OpTime)> = medians
                 .iter()
                 .enumerate()
@@ -5787,6 +6325,7 @@ mod tests {
                 write: 30,
                 other: 2,
                 idle: 0,
+                counters: NcCounts::default(),
             }
         );
         assert_eq!(s.busy(), 424 - 200);
@@ -5896,6 +6435,138 @@ mod tests {
         assert_eq!(late[0].cycles, (1 << 32) + 0xFFFF_FF00);
         // An empty log leaves the stamps as they were.
         assert_eq!(splice_nc_log(vec![ev_at(7)], &[], 0, 9), vec![ev_at(7)]);
+    }
+
+    /// NC's counter samples (`tt_isa::dm::nc_counters`) are placed by their own clock word, carry
+    /// their values as halves in order, and leave the entry records' times as they were; per op,
+    /// each pair's two samples give the counts' differences (across a wrap too), its time, and how
+    /// far each stood from B's stamps of the same pair.
+    #[test]
+    fn a_counter_sample_rides_the_stream_and_pairs_by_op() {
+        use tt_isa::dm::nc_counters::{BEGIN, END_KIND, VALUE_EVENT};
+        use tt_isa::dm::nc_log::*;
+        let low = 0x1000u32;
+        let log = vec![
+            record(tag(BEGIN, 2), low),
+            low,
+            0xFFFF_FFF0,
+            0x0001_2345,
+            record(tag(ANCHOR, 0), low + 8),
+            low + 8,
+            record(tag(WRITE, 0), low + 0x20),
+            record(tag(END, 0), low + 0x60),
+            record(tag(END_KIND, 2), low + 0x64),
+            low + 0x64,
+            0x0000_0010,
+            0x0001_2345 + 700,
+        ];
+        let now = (5u64 << 32) + 0x10_0000;
+        let base = (5u64 << 32) + u64::from(low);
+        let out = splice_nc_log(Vec::new(), &log, 0, now);
+        let got: Vec<(Event, u64)> = out
+            .iter()
+            .map(|x| (Event::decode(x.token), x.cycles))
+            .collect();
+        let half = |high, bits| Event::NcValue { high, bits };
+        assert_eq!(
+            got,
+            vec![
+                (Event::NcRecord { tag: tag(BEGIN, 2) }, base),
+                (half(false, 0xFFF0), base),
+                (half(true, 0xFFFF), base),
+                (half(false, 0x2345), base),
+                (half(true, 0x0001), base),
+                (
+                    Event::NcRecord {
+                        tag: tag(ANCHOR, 0)
+                    },
+                    base + 8
+                ),
+                (Event::NcRecord { tag: tag(WRITE, 0) }, base + 0x20),
+                (Event::NcRecord { tag: tag(END, 0) }, base + 0x60),
+                (
+                    Event::NcRecord {
+                        tag: tag(END_KIND, 2)
+                    },
+                    base + 0x64
+                ),
+                (half(false, 0x0010), base + 0x64),
+                (half(true, 0), base + 0x64),
+                (half(false, (0x2345 + 700) & 0xFFFF), base + 0x64),
+                (half(true, (0x0001_2345 + 700) >> 16), base + 0x64),
+            ]
+        );
+        assert_eq!(ev::split(out[1].token).1, VALUE_EVENT);
+        // A sample cut short by the log's end is left out, with what follows.
+        assert!(splice_nc_log(Vec::new(), &log[..3], 0, now).is_empty());
+
+        let samples = vec![
+            (BEGIN, 1000, vec![0xFFFF_FFF0, 50]),
+            (END_KIND, 1600, vec![0x10, 750]),
+            (BEGIN, 2000, vec![7, 7]),
+            (END_KIND, 2100, vec![9, 17]),
+            // Its pair's end was lost.
+            (BEGIN, 3000, vec![0, 0]),
+        ];
+        let c = NcCounts::of(&samples, &[900, 1950], &[1640, 2110]);
+        assert_eq!((c.pairs, c.unpaired, c.cycles), (2, 1, 600 + 100));
+        assert_eq!(&c.deltas[..2], &[0x20 + 2, 700 + 10]);
+        assert_eq!((c.begin_after, c.end_before), (Some(100), Some(40)));
+        // Added over units, the greatest distances are kept.
+        let mut sum = c;
+        sum.add(&NcCounts {
+            begin_after: Some(5),
+            end_before: Some(90),
+            ..c
+        });
+        assert_eq!(
+            (sum.pairs, sum.begin_after, sum.end_before),
+            (4, Some(100), Some(90))
+        );
+        assert_eq!(c.misses, 0);
+        // The most a pair lost to NC's late start: the second's 50 of its 150 cycles.
+        assert_eq!(c.lost_ppm, 50 * 1_000_000 / 150);
+        // A first sample further than the miss line after B's start marks its pair; B seeing NC's
+        // end late is B's poll, told as `end_before`, not a miss. The same pairs, later.
+        let late: Vec<_> = samples[..4]
+            .iter()
+            .map(|(k, t, v)| (*k, t + 5000, v.clone()))
+            .collect();
+        let far = NcCounts::of(
+            &late,
+            &[6000 - COUNTER_MISS_CYCLES - 1, 6950],
+            &[6640, 7100 + COUNTER_MISS_CYCLES],
+        );
+        assert_eq!((far.pairs, far.misses), (2, 1));
+        let both = NcCounts::of(
+            &late,
+            &[6000 - COUNTER_MISS_CYCLES - 1, 6950],
+            &[6640, 7100 + COUNTER_MISS_CYCLES + 1],
+        );
+        assert_eq!(
+            (both.misses, both.end_before),
+            (1, Some(COUNTER_MISS_CYCLES + 1))
+        );
+    }
+
+    /// Each named set takes one counter a bank, names every read, and refuses an unknown name.
+    #[test]
+    fn named_counter_sets_name_their_reads() {
+        for (set, reads) in [("compute", 4), ("pack", 4), ("unpack", 4), ("noc", 6)] {
+            let t = CounterTable::named(set).unwrap();
+            assert_eq!(t.reads().len(), reads, "{set}");
+            assert_eq!(t.names().len(), reads, "{set}");
+            assert_eq!(t.names()[0], "cycles");
+            assert!(t.names().iter().all(|n| !n.is_empty()), "{set}");
+        }
+        assert_eq!(
+            CounterTable::named("compute").unwrap().names()[1..],
+            ["FPU busy", "math had operands", "T1 held back"]
+        );
+        assert!(CounterTable::named("l1").unwrap_err().contains("compute"));
+        // A table made from addresses has no names but the count of its reads.
+        let raw = CounterTable::new(&[tt_isa::tensix::timestamper::WALL_CLOCK_L], &[]).unwrap();
+        assert_eq!(raw.names(), [""]);
     }
 
     /// The two batches' role times: T0's wait, ready and pop, then T2's wait, reserved and push.
