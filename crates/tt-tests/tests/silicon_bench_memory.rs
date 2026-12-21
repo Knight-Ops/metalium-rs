@@ -2764,3 +2764,136 @@ fn copy_pipeline() {
         }
     });
 }
+
+/// What one face row costs the movers when rows are picked by an index the card holds
+/// (`record::SCATTER_ROWS` on NC, `record::SELECT_ROWS` on B), against the same bytes as whole
+/// tiles and against plain 64-byte entries: the screen for writing a product's rows where an index
+/// says (`docs/learnings/silicon-operating-notes.md`, the movers' per-entry costs). One unit, NC's
+/// writes on NoC #1 as a session sends them; `X` interleaved over every channel, 8 tile columns
+/// a record, 32 indices.
+/// - `scattered`: 32 distinct rows from 32 tile rows, 512 face-row writes a record.
+/// - `whole tile row`: rows `64..96`, the record's tile form: 8 writes of 4 KiB, the same bytes.
+/// - `one row`: all 32 indices one row, written once: 16 writes, and the record's whole loop.
+/// - `plain`: the 512 writes of `scattered` as `op::WRITE` entries of a list.
+/// - B's `SELECT_ROWS` of `scattered`'s rows: 512 face-row reads.
+#[test]
+#[ignore = "benchmark"]
+fn row_moves_per_face_row() {
+    use tt_isa::dm::record::{self, TensorRef};
+    const COLS: u32 = 8;
+    const RECORDS: usize = 64;
+    const BOUND: u32 = 32 * 32;
+    let (idx_at, stage_at) = (L1, L1 + dm::TILE_SLOT as u32);
+    let base = (BASE + (96 << 20)) as u32;
+    let rows_of = |pattern: &str| -> Vec<u32> {
+        (0..32u32)
+            .map(|r| match pattern {
+                "scattered" => (r * 37 + 5) % 32 * 32 + r % 32,
+                "whole tile row" => 64 + r,
+                _ => 100,
+            })
+            .collect()
+    };
+    let x_of = |one: &One<'_>| {
+        let mut x = TensorRef {
+            ct: COLS,
+            ..Default::default()
+        };
+        for (i, ch) in one.dram.channels().enumerate() {
+            x.n += 1;
+            x.channels[i] = ch.index();
+            x.base[i] = base;
+        }
+        x
+    };
+    // The index tile: index `r` at `(0, r)`.
+    let put_indices = |one: &mut One<'_>, rows: &[u32]| {
+        let t = one.m.tile();
+        for (r, &v) in rows.iter().enumerate() {
+            let at = idx_at + 16 + ((r as u32 / 16) * 256 + r as u32 % 16) * 4;
+            one.d.write32(&one.w, t, at as u64, v).unwrap();
+        }
+    };
+    let record_list = |head: u32, x: &TensorRef| -> Vec<Entry> {
+        let [m0, m1] = x.encode();
+        let rec = [head, idx_at, 32, BOUND, 0, COLS, stage_at, 0];
+        (0..RECORDS).flat_map(|_| [rec, m0, m1]).collect()
+    };
+    let per = |one: &One<'_>, what: &str, cycles: Stats, moves: f64| {
+        report(
+            &format!("{what}, per face row"),
+            "cycles",
+            "device",
+            cycles.map(|c| c / moves),
+        );
+        report(
+            &format!("{what}, per face row"),
+            "us",
+            "device",
+            cycles.map(|c| one.c.cycles_to_us(c) / moves),
+        );
+    };
+    on_card(|d| {
+        one_tile_on(d, (dm::Mover::NC, tt_firmware_images::DM_NC.1), |one| {
+            one.m.set_write_noc(one.d, &one.w, WriteNoc::Noc1).unwrap();
+            let x = x_of(one);
+            for (pattern, moves) in [
+                ("scattered", 32 * COLS * 2),
+                ("whole tile row", 32 * COLS * 2),
+                ("one row", COLS * 2),
+            ] {
+                put_indices(one, &rows_of(pattern));
+                let list = record_list(record::SCATTER_ROWS, &x);
+                let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
+                report(
+                    &format!("NC SCATTER_ROWS {pattern}, {RECORDS} records"),
+                    "cycles",
+                    "device",
+                    cycles,
+                );
+                per(
+                    one,
+                    &format!("NC SCATTER_ROWS {pattern}"),
+                    cycles,
+                    (RECORDS as u32 * moves) as f64,
+                );
+            }
+            // The same writes `scattered` makes, as plain entries (as the record emits them).
+            let rows = rows_of("scattered");
+            let mut plain = Vec::new();
+            record::expand_writes(
+                &record_list(record::SCATTER_ROWS, &x)[..3],
+                |at| {
+                    let r = (at - idx_at - 16) / 4;
+                    rows[(r / 256 * 16 + r % 256) as usize]
+                },
+                |e| {
+                    plain.push(e);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(plain.len(), 32 * COLS as usize * 2);
+            plain.truncate(480);
+            let cycles = list_cycles(one.d, &one.w, &mut one.m, &plain);
+            per(
+                one,
+                "NC plain 64-byte WRITE entries",
+                cycles,
+                plain.len() as f64,
+            );
+        });
+        one_tile_on(d, (dm::Mover::B, tt_firmware_images::DM_B.1), |one| {
+            let x = x_of(one);
+            put_indices(one, &rows_of("scattered"));
+            let list = record_list(record::SELECT_ROWS, &x);
+            let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
+            per(
+                one,
+                "B SELECT_ROWS scattered",
+                cycles,
+                (RECORDS as u32 * 32 * COLS * 2) as f64,
+            );
+        });
+    });
+}

@@ -1528,6 +1528,11 @@ Small moves are bound by the movers' entries, not by GDDR. What a decode step's 
   (`index::select_taps_jobs`). Spread a ragged fill across units, or avoid it.
 - **A `SCATTER_ROWS` write entry: ~0.37 us to issue on NC.** 64 face-row writes on a unit took ~24 us; split over 16
   units (`record::scatter_rows_range`), the op took 8.8 us.
+  Measured again on 2026-12-21 (card 0, `1797843062`, `silicon_bench_memory::row_moves_per_face_row`, one unit, NoC #1):
+  a face-row write inside a `SCATTER_ROWS` record is **~325 cycles (0.24 us)** and the record itself ~2,200 cycles (its
+  entries, the fence that makes its indices visible, the checks and repeat scan, the cursor). A write costs a request,
+  not bytes: the record's whole-tile-row form writes 4 KiB for ~255 cycles. A plain 64-byte `WRITE` entry in a list is
+  426 cycles; B's `SELECT_ROWS` face-row read (the planned read path) 220.
 - **A repack of 32 one-row reads a unit:** ~38 us with each read into one slot before its copy. It was 31-33 us with
   the reads in flight together, and no faster with each read cut from 4,160 to 1,152 bytes (31.0 us on 74 KB,
   `1792298755`). Neither the reads' latency nor their bytes bounds it: it is ~96 entries a unit (32 reads, 64
