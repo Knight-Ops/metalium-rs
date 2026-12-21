@@ -2763,9 +2763,11 @@ fn inkling_traced_generation() {
             report(&format!("{name}, decode step, traced"), "ms", "host", steps);
             // `TT_GEN_PREFILLS=n`: n prefills of a `TT_GEN_PREFILL_LEN`-token prompt (default 56: the
             // prompt set's tokens, end to end, repeated; seven chunks of 8 in the 64-position cache),
-            // each timed to its first token: the prefill's number, and under `--profile` enough chunk
-            // replays for its windows to stamp a whole chunk (~13 entries a replay). `TT_GEN_DEEP=k`:
-            // each prefill then decodes k more tokens, timed as decode steps after the prompt.
+            // each timed to its first token: the first and the steady median are reported apart
+            // (`report_prefills`; 3 or more for a steady median of two), and under `--profile`
+            // enough chunk replays for its windows to stamp a whole chunk (~13 entries a replay).
+            // `TT_GEN_DEEP=k`: each prefill then decodes k more tokens, timed as decode steps after
+            // the prompt.
             let prefills: usize =
                 std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
             // `TT_GEN_PREFILL_LEN` may list several lengths ("56,120,248"): each its own prefills,
@@ -2790,18 +2792,8 @@ fn inkling_traced_generation() {
                     first.push(run.times[0].as_secs_f64() * 1e3);
                     after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
                 }
-                let first = Stats::of(first);
-                screen.took(
-                    &format!("prefill of {prefill_len} tokens"),
-                    layers,
-                    first.median,
-                );
-                report(
-                    &format!("{name}, prefill of {prefill_len} tokens, traced"),
-                    "ms",
-                    "host",
-                    first,
-                );
+                let steady = report_prefills(&name, prefill_len, &first);
+                screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
                 if deep > 0 {
                     report(
                         &format!("{name}, decode step after {prefill_len} tokens, traced"),
@@ -3180,7 +3172,8 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
             report(&format!("{name}, decode step, traced"), "ms", "host", steps);
             // `TT_GEN_PREFILLS=n`: n prefills of a `TT_GEN_PREFILL_LEN`-token prompt (default 56: the
             // prompt set's tokens end to end, repeated; chunks of 16 and 8 in the 64-position cache),
-            // each timed to its first token. Several lengths ("56,1016") are each their own prefills.
+            // each timed to its first token, the first and the steady median reported apart
+            // (`report_prefills`). Several lengths ("56,1016") are each their own prefills.
             let prefills: usize =
                 std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
             for &prefill_len in list(env("TT_GEN_PREFILL_LEN", "56"))
@@ -3198,26 +3191,31 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                     .cycle()
                     .take(prefill_len)
                     .collect();
+                // `TT_GEN_DEEP=k`: each prefill then decodes k more tokens, so that prefills and
+                // decode steps alternate as a server's requests do (a prefill after decode steps
+                // finds the program caches as they left them).
+                let deep: usize = env("TT_GEN_DEEP", "0").parse().unwrap();
+                let mut after = Vec::new();
                 let first: Vec<f64> = (0..prefills)
                     .map(|_| {
                         evict();
-                        g.generate_tokens(&prompt, 1).unwrap().times[0].as_secs_f64() * 1e3
+                        let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
+                        after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+                        run.times[0].as_secs_f64() * 1e3
                     })
                     .collect();
                 let what = format!("{prefills} prefills of {prefill_len} tokens");
                 put_back = restored(put_back, &what);
-                let first = Stats::of(first);
-                screen.took(
-                    &format!("prefill of {prefill_len} tokens"),
-                    layers,
-                    first.median,
-                );
-                report(
-                    &format!("{name}, prefill of {prefill_len} tokens, traced"),
-                    "ms",
-                    "host",
-                    first,
-                );
+                let steady = report_prefills(&name, prefill_len, &first);
+                screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
+                if deep > 0 {
+                    report(
+                        &format!("{name}, decode step after {prefill_len} tokens, traced"),
+                        "ms",
+                        "host",
+                        Stats::of(after),
+                    );
+                }
             }
             // Long contexts: a prompt of each length, then `new` tokens; the prefill, every decode
             // step, and the last 16 (the deepest positions).
@@ -3280,4 +3278,29 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
     });
     tt_kernels::tensor::probe_skip_weight_reads(false);
     probe_free_ops_done();
+}
+
+/// Reports `times`, a run's prefills of `len` tokens in order, ms: the first apart, and the steady
+/// prefill, the median of the others (of the one there is, with a single prefill). A trace's first
+/// replays settle its program restores on the host (`Session::restore_programs`: 0.3 s of a
+/// 1,024-row chunked 8k prefill), which a median of two would report as the prefill. Three or more
+/// prefills give a steady median of two. Returns the steady median.
+fn report_prefills(name: &str, len: usize, times: &[f64]) -> f64 {
+    let steady = Stats::of(times.iter().skip(usize::from(times.len() > 1)).copied());
+    let median = steady.median;
+    if times.len() > 1 {
+        report(
+            &format!("{name}, first prefill of {len} tokens, traced"),
+            "ms",
+            "host",
+            Stats::of([times[0]]),
+        );
+    }
+    report(
+        &format!("{name}, prefill of {len} tokens, traced"),
+        "ms",
+        "host",
+        steady,
+    );
+    median
 }
