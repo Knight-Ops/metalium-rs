@@ -570,6 +570,11 @@ impl ProfileReport {
         for (p, ..) in PARTS {
             let _ = write!(out, "\tmean_{p}_us");
         }
+        // The unit's requests, from the trace (`mover::Requests`).
+        out.push_str(
+            "\treads_to_64\treads_to_1024\treads_to_tile\treads_larger\tplain_reads\tl1_moves\
+             \tcopies\tcredits",
+        );
         out.push('\n');
         for (&id, t) in &self.traces {
             let source = name(id);
@@ -608,6 +613,16 @@ impl ProfileReport {
                 let _ = write!(out, "\t{:.3}", mean(w.sum.busy));
                 for (.., p) in PARTS {
                     let _ = write!(out, "\t{:.3}", mean(w.sum.sums[p as usize]));
+                }
+                match mover::Requests::on(o, m.unit) {
+                    Some(r) => {
+                        for v in r.sizes {
+                            let _ = write!(out, "\t{v}");
+                        }
+                        let plain: u64 = r.plain.iter().sum();
+                        let _ = write!(out, "\t{plain}\t{}\t{}\t{}", r.l1, r.copies, r.credits);
+                    }
+                    None => out.push_str(&"\t".repeat(8)),
                 }
                 out.push('\n');
             }
@@ -697,6 +712,7 @@ impl ProfileReport {
                     ms(p.blind),
                 );
             }
+            self.requests_table(&mut out, t);
             let check = t.cross_check();
             let _ = writeln!(
                 out,
