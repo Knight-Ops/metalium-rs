@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
 | [Qwen4-35B-A3B: a select of the rows behind leading ones takes the row select, four layers, kept](#qwen4-35b-a3b-a-select-of-the-rows-behind-leading-ones-takes-the-row-select-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the n-gram state's `select(1, rows)` took the element gather (1.09 GB written, 7.7 ms a chunk); one row select: 8k steady prefill -57.8 ms (-3.6%), decode flat, same tokens |
 | [Qwen4-35B-A3B: a prompt's n-gram rows convert through a 256-entry table, four layers, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-convert-through-a-256-entry-table-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the first chunk waits on the host for its rows; each byte indexed, not computed: 8k steady prefill -32 ms by median (-1.7%), -19 ms by p10 (-1.0%); a fresh cold prompt still waits ~140 ms |
@@ -596,6 +597,36 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept (2026-12-21, cards 0 and 1)
+
+The 4L pipeline's decode step had grown by 0.8 ms, all of it on stage 0: the input write 0.30 -> 0.75 ms and the replay
+3.75 -> 4.36 ms. Stage 1 was flat. The run-to-run block choices were pinned, and a card split of #176-#179 found #178.
+Its step-time change was one: `Session::enqueue_work_inner` built an enqueue's per-unit segments on scoped threads (up to
+`available_parallelism()`, 12 here) whenever the op had 8 units and 64 steps. Two small enqueues of every stage-0 step
+were just over that line, 64 units and 64 steps each: the n-gram rows' upload (the input write) and their twin's repack
+(`pack_row`, `Session::refresh_twins`, inside the replay). Each took ~420 us threaded against ~50 on one thread. Stage 1
+has no host inputs, so neither runs there.
+
+A meter on every enqueue at the threshold (a local patch, removed) found the threads slower at every size, big ones
+included: 4,109 enqueues of a build took 8.72 s threaded against 2.46 s on one thread (`softmax_rows`, 41,472 steps, 28.6
+against 10.6 ms; the largest `bfp compress`, 1.49M steps, 877 against 326 ms). So the threading is deleted, not tuned
+([failed-approaches.md](failed-approaches.md)). #178's build gain came from its store path, which stays.
+
+Blocks pinned (one block file in every arm), unprofiled, one run an arm; A main `7c19523e`:
+
+| | main | one thread | change |
+|---|---|---|---|
+| 4L pipeline, two cards: stage-0 input write, ms | 0.725 | 0.327 | -0.40 |
+| stage-0 replay, ms | 4.311 | 3.792 | -0.52 |
+| decode step, ms | 11.126 | 10.299 | **-0.83 (-7.4%)** |
+| build, s | 100.6 | 92.4 | -8.2 (-8.1%) |
+| 4L traced generation, one card: decode step, ms | 8.609 | 8.609 | 0 |
+| build, s | 98.4 | 91.8 | -6.6 (-6.7%) |
+
+Runs `1797893287` / `1797893462` (pipeline), `1797893628` / `1797893799` (one card); the tokens the same in all four.
+The split and the meter: `1797884239` / `1797884420` (#177 / #178), `1797889247` / `1797889630` (#178 with and without
+the threads), `1797890295` / `1797890483` (the meter). Performance contract.
 
 ## Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept (2026-12-21, card 0)
 
