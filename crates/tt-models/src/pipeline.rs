@@ -17,10 +17,10 @@ use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
 use crate::generate::{
-    check_request, chunk_inputs, float, float_input, greedy, host_rows, host_tensor, ids, index,
-    input, logits, noted, padded, schedule, token, try_read, with_chunk_reuse, CatchUp, Chunk,
-    FixedShapeCache, FixedShapeDecoder, GenerateError, Generation, Key, Shapes, Tokens,
-    TracedBackend,
+    check_request, chunk_inputs, clear_unprotected_programs, float, float_input, greedy, host_rows,
+    host_tensor, ids, index, input, logits, noted, padded, schedule, token, try_read,
+    with_chunk_reuse, CatchUp, Chunk, FixedShapeCache, FixedShapeDecoder, GenerateError,
+    Generation, Key, Shapes, Tokens, TracedBackend,
 };
 
 /// One stage of one chunk.
@@ -308,7 +308,10 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         models: [&'m M; 2],
         shapes: &Shapes,
         devices: [TtDevice; 2],
-    ) -> Result<Self, GenerateError> {
+    ) -> Result<Self, GenerateError>
+    where
+        M::Cache: Send,
+    {
         let ends = models.map(|m| m.ends());
         if ends != [[true, false], [false, true]] || models[0].width() != models[1].width() {
             return Err(GenerateError::Refused(format!(
@@ -326,15 +329,46 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             ));
         }
         let shapes = shapes.rounded(|l| models[0].length_block(l)).checked()?;
+        // Propagate each model's contract (or any caller-scoped `with_numerics` when the model
+        // leaves it to the device) into the thread that builds its stage: `with_numerics` is
+        // thread-local.
+        let numerics = [0, 1].map(|s| {
+            models[s]
+                .numerics()
+                .or_else(|| burn_tt::numerics(devices[s]).ok())
+        });
         let stage = |s: usize| {
             let build = || Stage::build(models[s], s, &shapes, &devices[s]);
-            match models[s].numerics() {
-                Some(numerics) => burn_tt::with_numerics(numerics, build),
+            match numerics[s] {
+                Some(n) => burn_tt::with_numerics(n, build),
                 None => build(),
             }
         };
+        // `burn_tt::profile::section` (`TT_SECTIONS=1`) uses a process-wide current section name,
+        // and two stages on the same `TtDevice` would collide on its single capture slot; build
+        // sequentially in those cases and concurrently across the two cards otherwise.
+        let stages = if devices[0] == devices[1] || burn_tt::profile::sections_on() {
+            [stage(0)?, stage(1)?]
+        } else {
+            let [s0, s1] = std::thread::scope(|scope| {
+                let h0 = std::thread::Builder::new()
+                    .name("pipeline stage 0".into())
+                    .spawn_scoped(scope, || stage(0))
+                    .expect("spawn pipeline stage 0 thread");
+                let h1 = std::thread::Builder::new()
+                    .name("pipeline stage 1".into())
+                    .spawn_scoped(scope, || stage(1))
+                    .expect("spawn pipeline stage 1 thread");
+                let r0 = h0.join();
+                let r1 = h1.join();
+                let r0 = r0.unwrap_or_else(|e| std::panic::resume_unwind(e));
+                let r1 = r1.unwrap_or_else(|e| std::panic::resume_unwind(e));
+                [r0, r1]
+            });
+            [s0?, s1?]
+        };
         Ok(Self {
-            stages: [stage(0)?, stage(1)?],
+            stages,
             devices,
             shapes,
             history: Mutex::new(Vec::new()),
@@ -673,6 +707,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             }
             held.extend(rows.as_ref().map(float_input));
             let inputs: Vec<&TtTensor> = held.iter().collect();
+            if matches!(key, Key::Chunk { .. }) {
+                clear_unprotected_programs(device)?;
+            }
             noted(format!("stage {s}, capture {key:?}"), || {
                 set.capture(key, &inputs, || {
                     let (y, state) = pass(key, &fed, &at, &rows, &cache);
@@ -870,5 +907,466 @@ mod tests {
             }),
             Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
         );
+    }
+
+    mod parallel_build {
+        use super::*;
+        use crate::generate::TracedGenerator;
+        use burn_tt::{attach, AttachGuard, BufferId, Elem, Engine, Numerics, TtBackend, TtError};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use std::sync::{Arc, Condvar};
+
+        static NEXT_CHIP: AtomicU16 = AtomicU16::new(200);
+
+        fn fresh_device() -> TtDevice {
+            TtDevice::new(NEXT_CHIP.fetch_add(1, Ordering::Relaxed))
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum MockEvent {
+            Clear,
+            ClearUnsupported,
+            BeginTrace { cleared: bool },
+        }
+
+        #[derive(Clone)]
+        enum ClearMode {
+            Ok,
+            Unsupported,
+            Fail(&'static str),
+        }
+
+        struct MockEngine {
+            next_buf: BufferId,
+            bufs: HashMap<BufferId, (Vec<u32>, usize, usize)>,
+            next_trace: u64,
+            cleared: bool,
+            reuse: bool,
+            clear_mode: ClearMode,
+            fail_begin_trace: Option<&'static str>,
+            events: Arc<Mutex<Vec<MockEvent>>>,
+        }
+
+        impl MockEngine {
+            fn insert(&mut self, bits: Vec<u32>, r: usize, c: usize) -> BufferId {
+                self.next_buf += 1;
+                self.bufs.insert(self.next_buf, (bits, r, c));
+                self.next_buf
+            }
+
+            fn get(&self, id: BufferId) -> Result<&(Vec<u32>, usize, usize), TtError> {
+                self.bufs
+                    .get(&id)
+                    .ok_or_else(|| TtError::Device(format!("missing mock buffer {id}")))
+            }
+        }
+
+        impl Engine for MockEngine {
+            fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+                Err(TtError::Device("unused".into()))
+            }
+            fn supports_dram(&self) -> bool {
+                true
+            }
+            fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<BufferId, TtError> {
+                Ok(self.insert(v.iter().map(|x| x.to_bits()).collect(), r, c))
+            }
+            fn upload_bits(
+                &mut self,
+                bits: &[u32],
+                r: usize,
+                c: usize,
+                _: Elem,
+            ) -> Result<BufferId, TtError> {
+                Ok(self.insert(bits.to_vec(), r, c))
+            }
+            fn download(&mut self, id: BufferId) -> Result<Vec<f32>, TtError> {
+                Ok(self.get(id)?.0.iter().map(|&b| f32::from_bits(b)).collect())
+            }
+            fn download_bits(&mut self, id: BufferId) -> Result<Vec<u32>, TtError> {
+                Ok(self.get(id)?.0.clone())
+            }
+            fn free(&mut self, id: BufferId) {
+                self.bufs.remove(&id);
+            }
+            fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
+                let data = self.get(src)?.clone();
+                self.bufs.insert(dst, data);
+                Ok(())
+            }
+            fn eltwise(
+                &mut self,
+                _: u32,
+                _: f32,
+                a: BufferId,
+                _: Option<BufferId>,
+            ) -> Result<(BufferId, [usize; 2]), TtError> {
+                let (bits, r, c) = self.get(a)?.clone();
+                Ok((self.insert(bits, r, c), [r, c]))
+            }
+            fn argmax_row(&mut self, _: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+                Ok((self.insert(vec![0], 1, 1), [1, 1]))
+            }
+            fn begin_trace(&mut self) -> Result<(), TtError> {
+                self.events.lock().unwrap().push(MockEvent::BeginTrace {
+                    cleared: self.cleared,
+                });
+                if let Some(msg) = self.fail_begin_trace {
+                    return Err(TtError::Device(msg.into()));
+                }
+                Ok(())
+            }
+            fn end_trace(&mut self) -> Result<u64, TtError> {
+                self.cleared = false;
+                self.next_trace += 1;
+                Ok(self.next_trace)
+            }
+            fn set_capture_reuse(&mut self, on: bool) -> Result<bool, TtError> {
+                Ok(std::mem::replace(&mut self.reuse, on))
+            }
+            fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+                match self.clear_mode {
+                    ClearMode::Ok => {
+                        self.events.lock().unwrap().push(MockEvent::Clear);
+                        self.cleared = true;
+                        Ok(())
+                    }
+                    ClearMode::Unsupported => {
+                        self.events
+                            .lock()
+                            .unwrap()
+                            .push(MockEvent::ClearUnsupported);
+                        Err(TtError::unsupported("mock engine has no program cache"))
+                    }
+                    ClearMode::Fail(msg) => Err(TtError::Device(msg.into())),
+                }
+            }
+        }
+
+        fn attach_mock(
+            device: TtDevice,
+            clear_mode: ClearMode,
+            fail_begin_trace: Option<&'static str>,
+        ) -> (AttachGuard, Arc<Mutex<Vec<MockEvent>>>) {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&events);
+            let guard = attach(device, move |serve| {
+                serve.serve(&mut MockEngine {
+                    next_buf: 0,
+                    bufs: HashMap::new(),
+                    next_trace: 0,
+                    cleared: false,
+                    reuse: false,
+                    clear_mode,
+                    fail_begin_trace,
+                    events: log,
+                });
+                Ok(())
+            })
+            .unwrap();
+            (guard, events)
+        }
+
+        struct MockCache {
+            max_len: usize,
+            state: Vec<Tensor<TtBackend, 4>>,
+        }
+
+        impl FixedShapeCache<TtBackend> for MockCache {
+            fn max_len(&self) -> usize {
+                self.max_len
+            }
+            fn state(&self) -> Vec<Tensor<TtBackend, 4>> {
+                self.state.clone()
+            }
+            fn set_state(&mut self, state: Vec<Tensor<TtBackend, 4>>) {
+                self.state = state;
+            }
+        }
+
+        struct Rendezvous {
+            arrived: Mutex<usize>,
+            cv: Condvar,
+        }
+
+        impl Rendezvous {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    arrived: Mutex::new(0),
+                    cv: Condvar::new(),
+                })
+            }
+
+            fn meet(&self) -> bool {
+                let mut n = self.arrived.lock().unwrap();
+                *n += 1;
+                self.cv.notify_all();
+                let (n, _) = self
+                    .cv
+                    .wait_timeout_while(n, Duration::from_secs(2), |n| *n < 2)
+                    .unwrap();
+                *n >= 2
+            }
+        }
+
+        struct MockStage {
+            ends: [bool; 2],
+            numerics: Option<Numerics>,
+            rendezvous: Option<Arc<Rendezvous>>,
+            met_concurrently: Mutex<Option<bool>>,
+            seen_numerics: Mutex<Vec<Numerics>>,
+        }
+
+        impl MockStage {
+            fn new(
+                ends: [bool; 2],
+                numerics: Option<Numerics>,
+                rendezvous: Option<Arc<Rendezvous>>,
+            ) -> Self {
+                Self {
+                    ends,
+                    numerics,
+                    rendezvous,
+                    met_concurrently: Mutex::new(None),
+                    seen_numerics: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn produce(
+                &self,
+                rows: usize,
+                cache: &MockCache,
+            ) -> (Tensor<TtBackend, 2>, Vec<Tensor<TtBackend, 4>>) {
+                let device = cache.state[0].device();
+                self.seen_numerics
+                    .lock()
+                    .unwrap()
+                    .push(burn_tt::numerics(device).unwrap());
+                // A device op on the cache produces a resident output tensor on `device`.
+                let out_rows = if self.ends[1] { 1 } else { rows };
+                let y = Tensor::<TtBackend, 2>::zeros([out_rows, 4], &device)
+                    .to_device(&device)
+                    .mul_scalar(1.0);
+                let state = cache
+                    .state
+                    .iter()
+                    .map(|s| s.clone().mul_scalar(1.0))
+                    .collect();
+                (y, state)
+            }
+        }
+
+        impl FixedShapeDecoder<TtBackend> for MockStage {
+            type Cache = MockCache;
+
+            fn numerics(&self) -> Option<Numerics> {
+                self.numerics
+            }
+
+            fn new_cache(&self, max_len: usize, device: &TtDevice) -> MockCache {
+                if let Some(rv) = &self.rendezvous {
+                    *self.met_concurrently.lock().unwrap() = Some(rv.meet());
+                }
+                let t = Tensor::<TtBackend, 4>::zeros([1, 1, 1, 4], device)
+                    .to_device(device)
+                    .mul_scalar(1.0);
+                MockCache {
+                    max_len,
+                    state: vec![t],
+                }
+            }
+
+            fn chunk(
+                &self,
+                tokens: Tensor<TtBackend, 2, Int>,
+                _: Tensor<TtBackend, 1, Int>,
+                _: Tensor<TtBackend, 1, Int>,
+                _: usize,
+                cache: &MockCache,
+            ) -> (Tensor<TtBackend, 2>, Vec<Tensor<TtBackend, 4>>) {
+                self.produce(tokens.dims()[1], cache)
+            }
+
+            fn step(
+                &self,
+                _: Tensor<TtBackend, 2, Int>,
+                _: Tensor<TtBackend, 1, Int>,
+                _: usize,
+                cache: &MockCache,
+            ) -> (Tensor<TtBackend, 2>, Vec<Tensor<TtBackend, 4>>) {
+                self.produce(1, cache)
+            }
+        }
+
+        impl StagedDecoder<TtBackend> for MockStage {
+            fn ends(&self) -> [bool; 2] {
+                self.ends
+            }
+            fn width(&self) -> usize {
+                4
+            }
+            fn chunk_from(
+                &self,
+                enter: Enter<TtBackend>,
+                _: Tensor<TtBackend, 1, Int>,
+                _: Tensor<TtBackend, 1, Int>,
+                _: Option<Tensor<TtBackend, 3>>,
+                _: usize,
+                cache: &MockCache,
+            ) -> (Tensor<TtBackend, 2>, Vec<Tensor<TtBackend, 4>>) {
+                let rows = match enter {
+                    Enter::Tokens(t) => t.dims()[1],
+                    Enter::Streams(s) => s.dims()[0],
+                };
+                self.produce(rows, cache)
+            }
+            fn step_from(
+                &self,
+                _: Enter<TtBackend>,
+                _: Tensor<TtBackend, 1, Int>,
+                _: Option<Tensor<TtBackend, 3>>,
+                _: usize,
+                cache: &MockCache,
+            ) -> (Tensor<TtBackend, 2>, Vec<Tensor<TtBackend, 4>>) {
+                self.produce(1, cache)
+            }
+        }
+
+        #[test]
+        fn stages_build_concurrently_with_per_thread_numerics_and_preclear() {
+            let d = [fresh_device(), fresh_device()];
+            let (_g0, e0) = attach_mock(d[0], ClearMode::Ok, None);
+            let (_g1, e1) = attach_mock(d[1], ClearMode::Ok, None);
+            let rv = Rendezvous::new();
+            let s0 = MockStage::new([true, false], Some(Numerics::Performance), Some(rv.clone()));
+            let s1 = MockStage::new([false, true], Some(Numerics::Reference), Some(rv));
+            let shapes = Shapes::new(16, &[4, 8]).with_prefixes(&[]);
+
+            let pipe = TracedPipeline::<_, TtBackend>::new([&s0, &s1], &shapes, d).unwrap();
+            assert_eq!(*s0.met_concurrently.lock().unwrap(), Some(true));
+            assert_eq!(*s1.met_concurrently.lock().unwrap(), Some(true));
+            assert_eq!(pipe.stages[0].model.ends(), [true, false]);
+            assert_eq!(pipe.stages[1].model.ends(), [false, true]);
+            assert!(s0
+                .seen_numerics
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&n| n == Numerics::Performance));
+            assert!(s1
+                .seen_numerics
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&n| n == Numerics::Reference));
+
+            // Step(16) captures without clearing; both Chunk(4) and Chunk(8) pre-clear first.
+            let expected = vec![
+                MockEvent::BeginTrace { cleared: false },
+                MockEvent::Clear,
+                MockEvent::BeginTrace { cleared: true },
+                MockEvent::Clear,
+                MockEvent::BeginTrace { cleared: true },
+            ];
+            assert_eq!(*e0.lock().unwrap(), expected);
+            assert_eq!(*e1.lock().unwrap(), expected);
+
+            // Single-card TracedGenerator also pre-clears before every chunk capture.
+            let d_gen = fresh_device();
+            let (_g, ev) = attach_mock(d_gen, ClearMode::Ok, None);
+            let single = MockStage::new([true, true], Some(Numerics::Reference), None);
+            let _gen = TracedGenerator::<_, TtBackend>::new(&single, &shapes, &d_gen).unwrap();
+            assert_eq!(*ev.lock().unwrap(), expected);
+        }
+
+        #[test]
+        fn parent_with_numerics_reaches_both_stage_threads() {
+            let d = [fresh_device(), fresh_device()];
+            let (_g0, _) = attach_mock(d[0], ClearMode::Ok, None);
+            let (_g1, _) = attach_mock(d[1], ClearMode::Ok, None);
+            let s0 = MockStage::new([true, false], None, None);
+            let s1 = MockStage::new([false, true], None, None);
+            let shapes = Shapes::new(8, &[4]).with_prefixes(&[]);
+
+            burn_tt::with_numerics(Numerics::Performance, || {
+                TracedPipeline::<_, TtBackend>::new([&s0, &s1], &shapes, d).unwrap()
+            });
+            for (i, s) in [&s0, &s1].iter().enumerate() {
+                let seen = s.seen_numerics.lock().unwrap();
+                assert!(!seen.is_empty());
+                assert!(
+                    seen.iter().all(|&n| n == Numerics::Performance),
+                    "stage {i}: {seen:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn errors_propagate_from_either_stage_in_stage_order() {
+            let shapes = Shapes::new(8, &[4]).with_prefixes(&[]);
+            for (f0, f1, want) in [
+                (Some("stage 0 failed"), None, "stage 0 failed"),
+                (None, Some("stage 1 failed"), "stage 1 failed"),
+                (
+                    Some("stage 0 failed"),
+                    Some("stage 1 failed"),
+                    "stage 0 failed",
+                ),
+            ] {
+                let d = [fresh_device(), fresh_device()];
+                let (_g0, _) = attach_mock(d[0], ClearMode::Ok, f0);
+                let (_g1, _) = attach_mock(d[1], ClearMode::Ok, f1);
+                let s0 = MockStage::new([true, false], Some(Numerics::Reference), None);
+                let s1 = MockStage::new([false, true], Some(Numerics::Reference), None);
+                let err = match TracedPipeline::<_, TtBackend>::new([&s0, &s1], &shapes, d) {
+                    Ok(_) => panic!("expected build failure ({want})"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(err.contains(want), "got {err:?}, wanted {want:?}");
+            }
+        }
+
+        #[test]
+        fn preclear_ignores_unsupported_and_propagates_device_errors() {
+            let shapes = Shapes::new(8, &[4]).with_prefixes(&[]);
+
+            // Unsupported clear is skipped gracefully for both TracedPipeline and TracedGenerator.
+            let d = [fresh_device(), fresh_device()];
+            let (_g0, e0) = attach_mock(d[0], ClearMode::Unsupported, None);
+            let (_g1, e1) = attach_mock(d[1], ClearMode::Unsupported, None);
+            let s0 = MockStage::new([true, false], Some(Numerics::Reference), None);
+            let s1 = MockStage::new([false, true], Some(Numerics::Reference), None);
+            TracedPipeline::<_, TtBackend>::new([&s0, &s1], &shapes, d).unwrap();
+            assert!(e0.lock().unwrap().contains(&MockEvent::ClearUnsupported));
+            assert!(e1.lock().unwrap().contains(&MockEvent::ClearUnsupported));
+
+            let d_gen = fresh_device();
+            let (_g, ev) = attach_mock(d_gen, ClearMode::Unsupported, None);
+            let single = MockStage::new([true, true], Some(Numerics::Reference), None);
+            TracedGenerator::<_, TtBackend>::new(&single, &shapes, &d_gen).unwrap();
+            assert!(ev.lock().unwrap().contains(&MockEvent::ClearUnsupported));
+
+            // Real device errors from clear_unprotected_programs propagate immediately.
+            let d_fail = [fresh_device(), fresh_device()];
+            let (_g0, _) = attach_mock(d_fail[0], ClearMode::Ok, None);
+            let (_g1, _) = attach_mock(d_fail[1], ClearMode::Fail("cache clear boom"), None);
+            let s0 = MockStage::new([true, false], Some(Numerics::Reference), None);
+            let s1 = MockStage::new([false, true], Some(Numerics::Reference), None);
+            let err = match TracedPipeline::<_, TtBackend>::new([&s0, &s1], &shapes, d_fail) {
+                Ok(_) => panic!("expected clear error"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("cache clear boom"), "{err}");
+
+            let d_gen_fail = fresh_device();
+            let (_g, _) = attach_mock(d_gen_fail, ClearMode::Fail("gen clear boom"), None);
+            let single = MockStage::new([true, true], Some(Numerics::Reference), None);
+            let err = match TracedGenerator::<_, TtBackend>::new(&single, &shapes, &d_gen_fail) {
+                Ok(_) => panic!("expected clear error"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("gen clear boom"), "{err}");
+        }
     }
 }
