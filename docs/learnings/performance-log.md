@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: DeltaNet's output token-major by whole tiles and its gated norm as one grouped norm, four layers, kept](#qwen4-35b-a3b-deltanets-output-token-major-by-whole-tiles-and-its-gated-norm-as-one-grouped-norm-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | prompt chunks: 8k prefill 2,518 -> 2,454 ms (-2.5%); decode +0.65% (from a tile row of tokens only) |
 | [Qwen4-35B-A3B: DeltaNet's queries and keys normed as one grouped norm as they lie, four layers, kept](#qwen4-35b-a3b-deltanets-queries-and-keys-normed-as-one-grouped-norm-as-they-lie-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `rms_norm_grouped` for q/k, widen by whole tiles: 8k prefill 2,594 -> 2,522 ms (-2.8%), decode flat, same tokens |
 | [Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept](#qwen4-35b-a3b-the-hyper-connection-streams-norm-as-one-grouped-norm-and-the-row-statistic-looped-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `burn_tt::rms_norm_grouped`: 8k prefill 2,939 -> 2,834 ms (-3.6%), decode flat, same tokens; the row statistic's programs 19.5 -> 4.2 KB a unit |
 | [Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept](#qwen4-35b-a3b-the-moe-dispatch-reads-each-picks-row-in-one-piece-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | a dense copy of the tokens' rows and one read a pick: the op 2.11 -> 0.91 ms at 256 rows, 8k prefill -5.0%, decode flat |
@@ -588,6 +589,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: DeltaNet's output token-major by whole tiles and its gated norm as one grouped norm, four layers, kept (2026-12-21, card 0)
+
+The delta rule's head-major output `[n, vh, t, vd]` was swapped to `[n, t, vh, vd]` and normed head by head (`rms_norm`
+over rows of `vd`, a native repack, ~274 us a DeltaNet layer on the card), the gate multiplied in that layout (another,
+~254 us) and the result reshaped to `[n, t, value_dim]` (a third, ~262 us). A head is whole tile columns of its token's
+row, so the output reshaped straight to `[n, t, value_dim]` is one copy of whole tiles; `GatedNorm::forward_grouped` then
+runs the gated norm as one `burn_tt::rms_norm_grouped` in groups of `vd` over those rows, gated by `z` as the projection
+lays it out (the weight over every head, `weight_heads`, made in `prepare`). Only from a tile row of tokens
+(`GROUPED_NORM_ROWS`, 32): under it a decode step keeps the heads as rows.
+
+Four layers, card 0, performance contract, cache 8,704, 256-row chunks, A B B A, A the q/k change above:
+
+| | per-head out norm | grouped out norm | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 2,519.3, 2,517.6 | 2,446.0, 2,461.5 | **-2.5%** (filed -45 to -85 ms; -64) |
+| decode step, ms (decode-only A/B, with the threshold) | 8.907, 8.895 | 8.947, 8.971 | **+0.65%** (p10 8.845/8.846 -> 8.899/8.931) |
+
+Runs `1797840591`, `1797840934` (A), `1797840690`, `1797840863` (B) for prefill; `1797843518`, `1797843756` (A),
+`1797843616`, `1797843683` (B) for decode. All arms have the same tokens; step305's four tests passed on B both times.
+Chunk ops 1,135 -> 1,123.
+
+**Decode.** The first form ran the grouped path at every `t`, and decode came back +3.0% (8.95 -> 9.22 ms): at one token
+the grouped gated norm runs over `[1, value_dim]`, one live row in each of `value_dim / 32` tiles, where the heads as
+rows fill one tile row of 4. The host plan does not price that (its two forms of the step's out side were 53 and 54 us).
+With the threshold the step trace on the card is the per-head form's: 633 ops and 181,348 program bytes in both arms. The
+remaining +0.65% (~55 us) is not an extra op; not yet explained. The host plan counts the step at 277 ops against 276.
+
+**Not run:** the whole model; Qwen3.5 on a card (its forward changes the same way; its model gates are silicon-only and
+not must-run). Gates (ttsim): `step325_delta_rule`, `step341_chunkwise_delta_rule`, `step370_grouped_rms_norm`,
+`step401_delta_wy`; clippy for `tt-models` and `tt-tests`.
 
 ## Qwen4-35B-A3B: DeltaNet's queries and keys normed as one grouped norm as they lie, four layers, kept (2026-12-21, card 0)
 
