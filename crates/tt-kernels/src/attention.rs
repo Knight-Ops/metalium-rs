@@ -115,6 +115,15 @@ pub enum Softmax {
     /// row for every row. `tiled`: a job's rows one whole tile row (32 rows starting on a tile,
     /// written to 32 such rows), read and written as whole tiles; else row by row, face rows.
     BiasPartials { row_mask: bool, tiled: bool },
+    /// A flash-style attention's whole rows ([`attention_online`]): `g` query heads of one
+    /// key/value head, one tile row of positions each, against one block of `lb` keys a job, the
+    /// block's keys, values and mask shared by the `g` heads (their rows see the same positions):
+    /// `s = q K_b^T * scale`, masked to `-inf`; `m_b = max(max_dim(s), -f32::MAX)`;
+    /// `p = exp(s - m_b)`; `l_b = sum(p)`; `o_b = p V_b`; then the running state, from
+    /// `M = -f32::MAX`, `O = L = 0`: `M' = max_pair(M, m_b)`, `a = exp(M - M')`,
+    /// `c = exp(m_b - M')`, `O' = O a + o_b c`, `L' = L a + l_b c`; after the last block
+    /// `O / max(L, f32::MIN_POSITIVE)`. `row_mask`: each row its own mask row, else one row for all.
+    Online { row_mask: bool },
 }
 
 /// A [`Softmax::BiasSink`] job's extra operands, row for row with the queries: `bias` the
@@ -223,6 +232,14 @@ struct Slots {
     lt: u64,
     top: u64,
     se: u64,
+    /// [`Softmax::Online`] only (else 0): the running `O` (`g dvt` tiles), `L` and `M` (`g` each),
+    /// in two parities (a block's combine reads one and writes the other), and two `g`-tile
+    /// scratch columns. `lt`, `top` and `se` are `g` tiles each there: `M < m_b`, `a` and `c`.
+    os: [u64; 2],
+    ls: [u64; 2],
+    mm: [u64; 2],
+    x1: u64,
+    y1: u64,
 }
 
 /// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
@@ -230,9 +247,17 @@ struct Slots {
 /// values at `kv_slot` bytes a tile (their format's slot: half an FP32 tile's for BF16), the rest
 /// FP32. A [`Softmax::BiasSink`] job (one head) takes `nt + 4` tiles more.
 fn bytes_needed([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> u64 {
+    if let Softmax::Online { .. } = softmax {
+        // A head's queries, two score runs, maximum and sum, `o_b`, the state's two parities of
+        // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
+        // block of keys and values for every head.
+        return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
+            + (kt * nt + nt * dvt) as u64 * kv_slot;
+    }
     let extra = match softmax {
         Softmax::Clamped => 0,
         Softmax::BiasSink | Softmax::BiasPartials { .. } => g * (nt + 4),
+        Softmax::Online { .. } => 0,
     };
     (g * (kt + 2 * nt + 2 + dvt) + nt + extra) as u64 * TILE_SLOT
         + (g * (kt * nt + nt * dvt)) as u64 * kv_slot
@@ -250,9 +275,54 @@ fn slot_at(base: u64, n: usize) -> u64 {
 fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
     let arena = crate::l1::arena();
-    let sinks = softmax != Softmax::Clamped;
+    let online = matches!(softmax, Softmax::Online { .. });
+    let sinks = softmax != Softmax::Clamped && !online;
     if g == 0 || (sinks && g != 1) || bytes_needed(tiles, g, kv_slot, softmax) > arena.len() {
         return None;
+    }
+    if online {
+        // The mask first, as every job's; the keys and values one block for all `g` heads.
+        let mut at = arena.base;
+        let mut take = |n: usize, slot: u64| {
+            let here = at;
+            at += n as u64 * slot;
+            here
+        };
+        let mask = take(nt, TILE_SLOT);
+        let q = take(g * kt, TILE_SLOT);
+        let k = take(kt * nt, kv_slot);
+        let s = take(g * nt, TILE_SLOT);
+        let t = take(g * nt, TILE_SLOT);
+        let max = take(g, TILE_SLOT);
+        let sum = take(g, TILE_SLOT);
+        let v = take(nt * dvt, kv_slot);
+        let o = take(g * dvt, TILE_SLOT);
+        let os = [take(g * dvt, TILE_SLOT), take(g * dvt, TILE_SLOT)];
+        let ls = [take(g, TILE_SLOT), take(g, TILE_SLOT)];
+        let mm = [take(g, TILE_SLOT), take(g, TILE_SLOT)];
+        let (lt, top, se) = (take(g, TILE_SLOT), take(g, TILE_SLOT), take(g, TILE_SLOT));
+        let (x1, y1) = (take(g, TILE_SLOT), take(g, TILE_SLOT));
+        return Some(Slots {
+            q,
+            k,
+            mask,
+            s,
+            t,
+            max,
+            sum,
+            v,
+            o,
+            bias: 0,
+            sink: 0,
+            lt,
+            top,
+            se,
+            os,
+            ls,
+            mm,
+            x1,
+            y1,
+        });
     }
     let mut at = arena.base;
     let mut take = |n: usize, slot: u64| {
@@ -285,6 +355,11 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Op
         lt: extra(1),
         top: extra(1),
         se: extra(1),
+        os: [0; 2],
+        ls: [0; 2],
+        mm: [0; 2],
+        x1: 0,
+        y1: 0,
     })
 }
 
@@ -617,6 +692,39 @@ fn build_kernels(
             half: None,
         })
     };
+    // [`sfpu_on`] over runs of `per` tiles, an item's `B` each (`sk::Layout::b_per`): a column a
+    // head where `bcast` is `Col`, else one run every head reads in turn.
+    let sfpu_per = |kind: u32,
+                    scalars: [f32; 2],
+                    bcast: Broadcast,
+                    tiles: usize,
+                    [a, b, c]: [Option<u64>; 3],
+                    per: usize,
+                    out: u64| {
+        let (operands, code) =
+            crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows as u32)
+                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
+        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
+        let layout = sk::Layout {
+            tiles,
+            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
+            b_at: b,
+            b_once: bcast == Broadcast::Col,
+            b_per: Some(per),
+            c_at: c,
+            out_at: out,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code(&layout, operands, &code);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init,
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
     // A head's `nt` scores into its own output slot.
     let reduce_step = |op: ReduceOp, clamp: Option<f32>, input: u64, out: u64| {
         let planned = reduce::plan_layout(g, nt).map_err(shape_error)?;
@@ -660,6 +768,155 @@ fn build_kernels(
         })
         .collect();
     let pv = matmul_step(pv, [1, nt, g * dvt], false)?;
+    if let Softmax::Online { row_mask } = softmax {
+        // [`ONLINE_STEPS`]' order: the block's part, each parity's combine, the state's start,
+        // each parity's result.
+        let mask_bcast = if row_mask {
+            Broadcast::None
+        } else {
+            Broadcast::Row
+        };
+        let none = None;
+        let gn = g * nt;
+        // One block of keys and values for every head.
+        let qk = (0..g)
+            .flat_map(|i| {
+                (0..nt).map(move |j| OutputTile {
+                    pairs: (0..kt)
+                        .map(|kk| (slot(at.q, i * kt + kk), kv(at.k, kk * nt + j)))
+                        .collect(),
+                    out: slot(at.s, i * nt + j) + TILE_DATA,
+                })
+            })
+            .collect();
+        let pv = (0..g)
+            .flat_map(|i| {
+                (0..dvt).map(move |j| OutputTile {
+                    pairs: (0..nt)
+                        .map(|kk| (slot(at.t, i * nt + kk), kv(at.v, kk * dvt + j)))
+                        .collect(),
+                    out: slot(at.o, i * dvt + j) + TILE_DATA,
+                })
+            })
+            .collect();
+        let mut steps = vec![
+            matmul_step(qk, [1, kt, gn], unpack_b)?,
+            sfpu_on(
+                crate::kind::MUL_SCALAR,
+                [scale, 0.0],
+                Broadcast::None,
+                gn,
+                [Some(at.s), none, none],
+                at.t,
+            )?,
+            sfpu_per(
+                kind_sfpu::MASK_FILL,
+                [f32::NEG_INFINITY, 0.0],
+                mask_bcast,
+                gn,
+                [Some(at.t), Some(at.mask), none],
+                nt,
+                at.s,
+            )?,
+            // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0).
+            reduce_step(ReduceOp::Max, Some(-f32::MAX), at.s, at.max)?,
+            sfpu_per(
+                kind_sfpu::SUB_EXP,
+                [0.0, 0.0],
+                Broadcast::Col,
+                gn,
+                [Some(at.s), Some(at.max), none],
+                nt,
+                at.t,
+            )?,
+            reduce_step(ReduceOp::Sum, None, at.t, at.sum)?,
+            matmul_step(pv, [1, nt, g * dvt], false)?,
+        ];
+        let col = |kind, abc, out| sfpu_on(kind, [0.0, 0.0], Broadcast::None, g, abc, out);
+        // `x Col(y)` over `tiles` a head (`O` and `o_b` by `a` or `c`, `L` and `l_b` by them).
+        let by = |x: u64, y: u64, tiles: usize, out: u64| {
+            sfpu_per(
+                crate::kind::MUL,
+                [0.0, 0.0],
+                Broadcast::Col,
+                g * tiles,
+                [Some(x), Some(y), none],
+                tiles,
+                out,
+            )
+        };
+        for p in 0..2 {
+            let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
+            steps.extend([
+                // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`.
+                col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)?,
+                col(
+                    kind_sfpu::MASK_WHERE,
+                    [Some(m_in), Some(at.lt), Some(at.max)],
+                    m_out,
+                )?,
+                col(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)?,
+                col(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)?,
+                // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`).
+                by(at.o, at.se, dvt, at.s)?,
+                by(at.os[p], at.top, dvt, at.t)?,
+                sfpu_on(
+                    crate::kind::ADD,
+                    [0.0, 0.0],
+                    Broadcast::None,
+                    g * dvt,
+                    [Some(at.s), Some(at.t), none],
+                    at.os[1 - p],
+                )?,
+                // `L' = L a + l_b c`.
+                by(at.sum, at.se, 1, at.x1)?,
+                by(at.ls[p], at.top, 1, at.y1)?,
+                col(
+                    crate::kind::ADD,
+                    [Some(at.x1), Some(at.y1), none],
+                    at.ls[1 - p],
+                )?,
+            ]);
+        }
+        let fill = |value: f32, tiles: usize, out: u64| {
+            sfpu_on(
+                kind_sfpu::FILL,
+                [value, 0.0],
+                Broadcast::None,
+                tiles,
+                [Some(at.max), none, none],
+                out,
+            )
+        };
+        steps.extend([
+            fill(-f32::MAX, g, at.mm[0])?,
+            fill(0.0, g * dvt, at.os[0])?,
+            fill(0.0, g, at.ls[0])?,
+        ]);
+        for p in 0..2 {
+            steps.extend([
+                sfpu_on(
+                    kind_sfpu::CLAMP_MIN,
+                    [f32::MIN_POSITIVE, 0.0],
+                    Broadcast::None,
+                    g,
+                    [Some(at.ls[p]), none, none],
+                    at.x1,
+                )?,
+                sfpu_per(
+                    kind_sfpu::DIV,
+                    [0.0, 0.0],
+                    Broadcast::Col,
+                    g * dvt,
+                    [Some(at.os[p]), Some(at.x1), none],
+                    dvt,
+                    at.s,
+                )?,
+            ]);
+        }
+        debug_assert_eq!(steps.len(), ONLINE_STEPS.result[1] + 2);
+        return Ok(steps);
+    }
     if let Softmax::BiasPartials { row_mask, .. } = softmax {
         let mask_bcast = if row_mask {
             Broadcast::None
@@ -1842,6 +2099,285 @@ pub fn attention_partials(
                     .chain(index.map(|(ix, _)| ix)),
                 [&out],
             ),
+            out,
+            jobs,
+        }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// [`Softmax::Online`]'s steps as `build_kernels` lays them: the block's part (`0..part`), the
+/// combine of parity `p` (`part + p combine..`, `combine` long), the state's start (`init..`, 3
+/// long), the result from parity `p` (`result[p]..`, 2 long).
+struct OnlineSteps {
+    part: usize,
+    combine: usize,
+    init: usize,
+    result: [usize; 2],
+}
+
+const ONLINE_STEPS: OnlineSteps = OnlineSteps {
+    part: 7,
+    combine: 10,
+    init: 27,
+    result: [30, 32],
+};
+
+/// One chain of [`attention_online`]: `g` query heads of one key/value head, one tile row of
+/// positions each, against `blocks` in order, on one unit.
+#[derive(Clone, Debug)]
+pub struct OnlineChain {
+    /// Each head's tile row of queries: its first row in the queries (a multiple of 32).
+    pub q: Vec<usize>,
+    /// The key/value head's first key and value: `[row, col]` of its position 0.
+    pub k: [usize; 2],
+    pub v: [usize; 2],
+    /// The positions' first mask row (a multiple of 32) where the mask has a row a position.
+    pub row: usize,
+    /// Each block's first key, in the order the blocks are taken.
+    pub blocks: Vec<usize>,
+    /// Each head's first result row (a multiple of 32).
+    pub o: Vec<usize>,
+}
+
+/// Whether [`attention_online`] takes `g` heads of `d`, blocks of `lb` keys and values of `dv` and
+/// `kv`: whole tiles, the scores' runs as long as a head's result (they hold the combine's terms),
+/// and the job inside the data arena.
+pub fn online_fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
+    let Some(route) = kv_route(kv) else {
+        return false;
+    };
+    let tiles = [d / 32, lb / 32, dv / 32];
+    [d, lb, dv].iter().all(|&x| x > 0 && x % 32 == 0)
+        && lb >= dv
+        && plan_slots(tiles, g, route.b_slot(), Softmax::Online { row_mask: true }).is_some()
+}
+
+/// A flash-style attention's whole rows as one op (`Softmax::Online`): for each chain, its `g`
+/// heads' tile rows against its blocks in order on one unit, each block a job that reads the
+/// block's keys, values and mask once for all `g` heads and folds it into a running maximum, sum
+/// and output kept in L1; the last writes `O / L`, each head's 32 rows of `dv` (F32) at its `o`.
+/// The queries are read by a chain's first job and stay. `mask` is Bool, one row (every row's) or
+/// a row a position from the chains' `row`; `k` and `v` F32 or BF16 (read as they lie).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_online(
+    alloc: &mut DramAlloc,
+    q: &DramTensor,
+    k: &DramTensor,
+    v: &DramTensor,
+    mask: &DramTensor,
+    chains: &[OnlineChain],
+    [d, lb, dv]: [usize; 3],
+    rows: usize,
+    scale: f32,
+    fidelity: Fidelity,
+    units: usize,
+) -> Result<Work> {
+    let g = chains.first().map_or(0, |c| c.q.len());
+    let row_mask = mask.rows > 1;
+    let softmax = Softmax::Online { row_mask };
+    q.expect("an online attention's queries", Elem::F32)?;
+    v.expect("an online attention's values", k.elem)?;
+    mask.expect("an online attention's mask", Elem::Bool)?;
+    let route = kv_route(k.elem)
+        .ok_or_else(|| shape_error(format!("keys and values of {:?}: F32 or BF16", k.elem)))?;
+    let b_format = match route.packed_b() {
+        Some(format) => record::gather_b_format(format.l1())
+            .ok_or_else(|| shape_error(format!("no gather reads a {format:?} `B`")))?,
+        None => 0,
+    };
+    let l = mask.cols;
+    if g == 0 || !online_fits([d, lb, dv], g, k.elem) || q.cols != d {
+        return Err(shape_error(format!(
+            "{} chains of {g} heads of {d} over blocks of {lb} keys, values of {dv}",
+            chains.len()
+        )));
+    }
+    let tile_row = |x: usize, n: usize| x % 32 == 0 && x + 32 <= n;
+    for c in chains {
+        let bad = c.q.len() != g
+            || c.o.len() != g
+            || c.blocks.is_empty()
+            || c.q.iter().any(|&r| !tile_row(r, q.rows))
+            || c.o.iter().any(|&r| !tile_row(r, rows))
+            || (row_mask && !tile_row(c.row, mask.rows))
+            || c.blocks.iter().any(|&c0| {
+                c0 % 32 != 0
+                    || c0 + lb > l
+                    || c.k[0] + c0 + lb > k.rows
+                    || c.v[0] + c0 + lb > v.rows
+                    || c.k[1] + d > k.cols
+                    || c.v[1] + dv > v.cols
+            });
+        if bad {
+            return Err(shape_error(format!("chain {c:?}")));
+        }
+    }
+    let mut written: Vec<usize> = chains.iter().flat_map(|c| c.o.iter().copied()).collect();
+    written.sort_unstable();
+    if written.windows(2).any(|w| w[0] == w[1]) {
+        return Err(shape_error("two chains' rows written to one row"));
+    }
+    let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
+    let out = DramTensor::alloc(alloc, rows, dv)?;
+    let result = (|| {
+        let rq = q.tensor_ref().encode();
+        let steps = kernels([kt, nt, dvt], g, 32, scale, route, fidelity, true, softmax)?;
+        let at = plan_slots([kt, nt, dvt], g, route.b_slot(), softmax)
+            .ok_or_else(|| shape_error("the job does not fit L1"))?;
+        let run = |x: &DramTensor, at_: [usize; 2], extent: [usize; 2], slot: u64, what| {
+            let r = block_ref(x, at_, extent, what)?;
+            let n = (extent[1] / 32) as u32;
+            Ok::<_, TensorError>([
+                [record::READ_RUN, 0, n, slot as u32, 0, n, 0, 0],
+                r.encode()[0],
+                r.encode()[1],
+            ])
+        };
+        let OnlineSteps {
+            part,
+            combine,
+            init,
+            result,
+        } = ONLINE_STEPS;
+        // Each chain's jobs in order on one unit (job `j` runs on unit `j % units`), the chains
+        // dealt over the units in turn; a unit with fewer, empty jobs.
+        let units = units.max(1);
+        let mut per_unit: Vec<Vec<crate::tensor::Job>> = vec![Vec::new(); units];
+        for (n, chain) in chains.iter().enumerate() {
+            let nb = chain.blocks.len();
+            for (b, &c0) in chain.blocks.iter().enumerate() {
+                let mut gather = Vec::with_capacity(16 + 3 * g);
+                if b == 0 {
+                    for (i, &r) in chain.q.iter().enumerate() {
+                        gather.extend(run(
+                            q,
+                            [r, 0],
+                            [32, d],
+                            slot_at(at.q, i * kt),
+                            "a head's tile row of queries",
+                        )?);
+                    }
+                }
+                gather.extend(if row_mask {
+                    run(mask, [chain.row, c0], [32, lb], at.mask, "a block's mask")?
+                } else {
+                    run(mask, [0, c0], [1, lb], at.mask, "a block's mask row")?
+                });
+                let rk = block_ref(k, [chain.k[0] + c0, chain.k[1]], [lb, d], "a block's keys")?;
+                let rv = block_ref(
+                    v,
+                    [chain.v[0] + c0, chain.v[1]],
+                    [lb, dv],
+                    "a block's values",
+                )?;
+                gather.extend([
+                    [
+                        record::GATHER,
+                        1 << 1
+                            | (kt as u32) << 8
+                            | record::GATHER_A_RESIDENT
+                            | b_format
+                            | record::GATHER_B_UNPACK_TRANSPOSE,
+                        at.q as u32,
+                        at.k as u32,
+                        0,
+                        1,
+                        0,
+                        nt as u32,
+                    ],
+                    rq[0],
+                    rq[1],
+                    rk.encode()[0],
+                    rk.encode()[1],
+                    [
+                        record::GATHER,
+                        (nt as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
+                        at.s as u32,
+                        at.v as u32,
+                        0,
+                        1,
+                        0,
+                        dvt as u32,
+                    ],
+                    rq[0],
+                    rq[1],
+                    rv.encode()[0],
+                    rv.encode()[1],
+                ]);
+                let mut writes = Vec::new();
+                if b + 1 == nb {
+                    for (i, &r) in chain.o.iter().enumerate() {
+                        let x = block_ref(&out, [r, 0], [32, dv], "a head's tile row out")?;
+                        writes.extend([
+                            [
+                                record::WRITE_RUN,
+                                0,
+                                dvt as u32,
+                                slot_at(at.s, i * dvt) as u32,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ],
+                            x.encode()[0],
+                            x.encode()[1],
+                        ]);
+                    }
+                }
+                // The state started on the first block; each block's part, then the combine of
+                // its parity; after the last, the result from the parity it left.
+                let p = b % 2;
+                let mut chosen: Vec<&Step> = Vec::new();
+                if b == 0 {
+                    chosen.extend(&steps[init..init + 3]);
+                }
+                chosen.extend(&steps[..part]);
+                chosen.extend(&steps[part + p * combine..part + (p + 1) * combine]);
+                if b + 1 == nb {
+                    let r = result[nb % 2];
+                    chosen.extend(&steps[r..r + 2]);
+                }
+                let last = chosen.len() - 1;
+                let mut job = Vec::with_capacity(3 * chosen.len());
+                for (s, kernel) in chosen.into_iter().enumerate() {
+                    job.push(Step::List {
+                        what: "online attention gather",
+                        entries: if s == 0 {
+                            std::mem::take(&mut gather)
+                        } else {
+                            Vec::new()
+                        },
+                    });
+                    job.push(kernel.clone());
+                    job.push(Step::List {
+                        what: "online attention scatter",
+                        entries: if s == last {
+                            std::mem::take(&mut writes)
+                        } else {
+                            Vec::new()
+                        },
+                    });
+                }
+                crate::tensor::share_semaphore_init(&mut job);
+                per_unit[n % units].push(job);
+            }
+        }
+        let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
+        let mut laid: Vec<crate::tensor::Job> = vec![Vec::new(); depth * units];
+        for (u, js) in per_unit.into_iter().enumerate() {
+            for (r, job) in js.into_iter().enumerate() {
+                laid[r * units + u] = job;
+            }
+        }
+        Ok(laid)
+    })();
+    match result {
+        Ok(jobs) => Ok(Work {
+            desc: crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out]),
             out,
             jobs,
         }),

@@ -1152,6 +1152,11 @@ fn qwen4_attention_core_at_a_chunk() {
                     vec![out.reshape([1, kv, m, dd])]
                 },
             );
+            // The whole rows as one op over every block, the blocks combined as they come
+            // (`burn_tt::attention_online`): no partials, no combine ops, no bias.
+            let online = traced("qwen4/attention/online[2,8192,256]x36x256", &|q| {
+                vec![burn_tt::attention_online(&q, &k, &v, &later, scale, lb, t).expect("one op")]
+            });
             let named = burn_tt::attention_fallbacks_named();
             assert!(named.is_empty(), "refused as one op: {named:?}");
             for (i, (a, s)) in all.iter().zip(&some).enumerate() {
@@ -1166,6 +1171,12 @@ fn qwen4_attention_core_at_a_chunk() {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
             println!("BENCH {{\"kind\":\"note\",\"flash_vs_composed_max_abs\":{worst}}}");
+            let worst = composed[0]
+                .iter()
+                .zip(&online[0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            println!("BENCH {{\"kind\":\"note\",\"online_vs_composed_max_abs\":{worst}}}");
             println!(
             "BENCH {{\"kind\":\"note\",\"bias_bytes_all\":{},\"bias_bytes_live\":{},\"live_blocks\":{live},\"blocks\":{}}}",
             kv * m * l * 4,

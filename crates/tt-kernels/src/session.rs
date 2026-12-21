@@ -15248,6 +15248,52 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// A flash-style attention's whole rows as one op (`attention::attention_online`): each chain's
+    /// heads against its blocks in order on one unit, the running state in L1, `O / L` written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_online(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        chains: &[crate::attention::OnlineChain],
+        dims: [usize; 3],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.unpack_transposed_b {
+            return Err(TensorError::Shape(
+                "an online attention reads its keys transposed by the unpacker, which is off"
+                    .into(),
+            ));
+        }
+        let [d, lb, dv] = dims;
+        let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
+        let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
+        let units = self.spread_for(work).min(chains.len()).max(1);
+        let work = self.dram_state().and_then(|s| {
+            crate::attention::attention_online(
+                &mut s.alloc,
+                q,
+                k,
+                v,
+                mask,
+                chains,
+                dims,
+                rows,
+                scale,
+                fidelity,
+                units,
+            )
+        });
+        let out = self.execute_on(work?, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
     /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
     /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,

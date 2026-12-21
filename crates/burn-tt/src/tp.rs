@@ -4481,6 +4481,24 @@ where
             bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
         })
     }
+    fn attention_online(
+        &mut self,
+        buffers: [BufferId; 4],
+        chains: &[tt_kernels::attention::OnlineChain],
+        dims: [usize; 3],
+        rows: usize,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the attention it is (each card holds the whole cache).
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.rep_op("online attention", |bf, s, m| {
+            let mut b = [buffers[0]; 4];
+            for (x, &id) in b.iter_mut().zip(&buffers) {
+                *x = m.id(id)?;
+            }
+            bf.attention_online(s, b, chains, dims, rows, scale, fidelity, budget)
+        })
+    }
     fn attention_partials(
         &mut self,
         buffers: [BufferId; 5],

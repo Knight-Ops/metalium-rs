@@ -81,11 +81,12 @@ pub use ops::{
     set_pick_normalize, set_route_joined,
 };
 pub use ops::{
-    attention_partials, attention_partials_folded, attention_sinks, attention_sinks_folded,
-    fold_row, leave_out, matmul_grouped, matmul_routed, matmul_routed_pair, route_pages,
-    routed_rows_max, row_products, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
-    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
-    sum_cards, top_k_ids, top_k_pick_normalize, Pages, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
+    attention_online, attention_online_folded, attention_partials, attention_partials_folded,
+    attention_sinks, attention_sinks_folded, fold_row, leave_out, matmul_grouped, matmul_routed,
+    matmul_routed_pair, route_pages, routed_rows_max, row_products, set_accurate_matmul_slicing,
+    set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
+    set_softmax_rows_auto, set_softmax_short, sum_cards, top_k_ids, top_k_pick_normalize, Pages,
+    ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
 };
 #[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};

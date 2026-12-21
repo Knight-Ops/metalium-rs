@@ -5993,6 +5993,140 @@ pub fn attention_partials<B: burn_backend::Backend>(
     Some([o?, mm?, ll?])
 }
 
+/// A flash-style attention's whole rows as one op on the card (`module::attention_online_rows`,
+/// `tt_kernels::attention::attention_online`): `q` `[b, kv, m, d]` (a key/value head's
+/// `m = groups t` query rows folded, `t` whole tile rows), `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]`
+/// (F32, or BF16 read as they lie), `mask` `[1, 1, 1, l]` (one row for every row) or `[1, 1, t, l]`
+/// (each head's row `r` its row `r`, a chunk's causal ends), blocks of `lb` keys:
+/// `softmax(q k^T scale, masked) v`, `[b, kv, m, dv]`, its blocks combined as they come (a running
+/// maximum and sum, `tt_kernels::attention::Softmax::Online`). The performance contract's: not
+/// bit for bit [`attention_online_folded`], within the bound its gate derives. `None` on another
+/// backend, with attention as one op turned off, or where the card's op does not take the shapes:
+/// the caller composes. In `Tt`'s fusion stream one custom op, its composition where the card's op
+/// does not take the layouts it finds.
+pub fn attention_online<B: burn_backend::Backend>(
+    q: &burn_tensor::Tensor<B, 4>,
+    k: &burn_tensor::Tensor<B, 4>,
+    v: &burn_tensor::Tensor<B, 4>,
+    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    scale: f64,
+    lb: usize,
+    t: usize,
+) -> Option<burn_tensor::Tensor<B, 4>> {
+    use burn_tensor::{Bool, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let [b, kv, m, _] = q.dims();
+    let [l, dv] = [k.dims()[2], v.dims()[3]];
+    let rows = mask.dims()[2];
+    if t == 0 || t % 32 != 0 || m % t != 0 || lb == 0 || l % lb != 0 || ![1, t].contains(&rows) {
+        fallback_named(format!(
+            "online attention: {t} rows a head, blocks of {lb}, a mask of {rows} rows, queries {:?}, keys {:?}",
+            q.dims(),
+            k.dims()
+        ));
+        return None;
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let f = |x: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
+            let x: Tensor<crate::Tt, 4> = cast(x.clone())?;
+            match x.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let (fq, fk, fv) = (f(q)?, f(k)?, f(v)?);
+        let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
+        let outs = crate::fusion::custom::register(
+            "burn-tt:attention_online",
+            vec![fq, fk, fv, fm.into_primitive()],
+            &[(burn_backend::Shape::new([b, kv, m, dv]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let (ins, outs) = (&desc.inputs, &desc.outputs);
+                type T4 = Tensor<crate::TtBackend, 4>;
+                let mut g = |x| {
+                    T4::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(x),
+                    ))
+                };
+                let (q, k, v) = (g(&ins[0]), g(&ins[1]), g(&ins[2]));
+                let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
+                    h.get_bool_tensor::<crate::TtBackend>(&ins[3]),
+                );
+                let y = attention_online(&q, &k, &v, &mask, scale, lb, t).unwrap_or_else(|| {
+                    let _charged = crate::report::charge(ATTENTION_COMPOSED);
+                    attention_online_folded(q, k, v, mask, scale, t)
+                });
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float attention")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&outs[0].id, y);
+            }),
+        );
+        return cast::<_, Tensor<B, 4>>(Tensor::<crate::Tt, 4>::from_primitive(
+            TensorPrimitive::Float(outs.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let f = |x: &Tensor<B, 4>| -> Option<TtTensor> {
+        let x: Tensor<crate::TtBackend, 4> = cast(x.clone())?;
+        match x.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    };
+    let (tq, tk, tv) = (f(q)?, f(k)?, f(v)?);
+    let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
+    if !crate::server::supports_dram(tq.device) {
+        return None;
+    }
+    let _op = crate::report::enter("attention/online", true);
+    let y = module::attention_online_rows(&tq, &tk, &tv, &tm.into_primitive(), scale, lb, t)?;
+    crate::report::made(true);
+    cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}
+
+/// [`attention_online`]'s composition: each query head's `t` rows against the mask's (one row, or
+/// row `r` its row `r`), the row's maximum clamped below at `-f32::MAX`, `exp(s - m)`, its sum
+/// clamped below at `f32::MIN_POSITIVE`, the product with the values over the sum (the keys and
+/// values widened to F32). Its rounding is not the op's: the op sums its blocks as they come.
+pub fn attention_online_folded<B: burn_backend::Backend>(
+    q: burn_tensor::Tensor<B, 4>,
+    k: burn_tensor::Tensor<B, 4>,
+    v: burn_tensor::Tensor<B, 4>,
+    mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    scale: f64,
+    t: usize,
+) -> burn_tensor::Tensor<B, 4> {
+    let [b, kv, m, _] = q.dims();
+    let [l, dv] = [k.dims()[2], v.dims()[3]];
+    let groups = m / t;
+    let s = q
+        .matmul(k.cast(DType::F32).swap_dims(2, 3))
+        .mul_scalar(scale)
+        .reshape([b, kv * groups, t, l]);
+    let s = s
+        .mask_fill(mask.expand([b, kv * groups, t, l]), f32::NEG_INFINITY)
+        .reshape([b, kv, m, l]);
+    let mx = s.clone().max_dim(3).clamp_min(-f32::MAX);
+    let p = (s - mx.expand([b, kv, m, l])).exp();
+    let sum = p.clone().sum_dim(3).clamp_min(f32::MIN_POSITIVE);
+    p.matmul(v.cast(DType::F32)) / sum.expand([b, kv, m, dv])
+}
+
 /// [`attention_partials`]' composition over its folded rows, the block part of
 /// `tt_models::attention_sinks::attention_sinks_flash` row for row: each row's scores over each
 /// block, its maximum clamped below at `-f32::MAX`, `exp(s - m_b)`, their sum and their product
@@ -6955,6 +7089,135 @@ pub mod module {
     /// `[1, 1, 1, l]`, `[1, 1, t, l]` or `[1, 1, m, l]` (as [`crate::attention_partials`]'), `bias`
     /// `[b, kv, m, l]`; blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each `[b kv groups, l / lb, t, _]` (`dv`, 1, 1 columns): views of one buffer. `None` where it
     /// does not apply.
+    #[allow(clippy::too_many_arguments)]
+    /// [`super::attention_online`] on the card: the chains of `g` query heads (the most of 4, 2 and
+    /// 1 that divide the groups and fit L1), each a key/value head's tile row of positions against
+    /// every block in order.
+    pub(crate) fn attention_online_rows(
+        query: &TtTensor,
+        key: &TtTensor,
+        value: &TtTensor,
+        mask: &TtTensor,
+        scale: f64,
+        lb: usize,
+        t: usize,
+    ) -> Option<TtTensor> {
+        use tt_kernels::attention::{online_fits, OnlineChain};
+        let device = query.device;
+        let (qs, ks, vs, ms) = (
+            query.shape().to_vec(),
+            key.shape().to_vec(),
+            value.shape().to_vec(),
+            mask.shape().to_vec(),
+        );
+        // Every refusal named and counted (`attention_fallbacks_named`, the composition charged to
+        // `ATTENTION_COMPOSED`): a shape that misses the op is a cliff to see.
+        let refuse = |why: &str| {
+            fallback_named(format!(
+                "online attention: {why}, queries {qs:?}, keys {ks:?}, values {vs:?}, mask {ms:?}"
+            ));
+            None
+        };
+        let kv_elem = match (key.dtype(), value.dtype()) {
+            (DType::F32, DType::F32) => tt_kernels::tensor::Elem::F32,
+            (DType::BF16, DType::BF16) => tt_kernels::tensor::Elem::BF16,
+            (a, b) => return refuse(&format!("keys and values of {a:?} and {b:?}")),
+        };
+        if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
+            || crate::matmul_mode::fidelity_override().is_some()
+            || !crate::server::supports_batched_layout(device)
+            || query.dtype() != DType::F32
+            || [key.device, value.device, mask.device] != [device; 3]
+        {
+            return refuse("not the fast matmul mode, an F32 query, or one device");
+        }
+        let [b, kv, m, d] = [qs[0], qs[1], qs[2], qs[3]];
+        let (l, dv) = (ks[2], vs[3]);
+        if ks[..2] != [b, kv]
+            || vs[..3] != [b, kv, l]
+            || ks[3] != d
+            || ms[..2] != [1, 1]
+            || ms[3] != l
+            || ![1, t].contains(&ms[2])
+            || t == 0
+            || t % 32 != 0
+            || m % t != 0
+            || lb == 0
+            || l % lb != 0
+        {
+            return refuse(&format!(
+                "shapes it does not take ({t} rows a head, blocks of {lb})"
+            ));
+        }
+        let groups = m / t;
+        let Some(g) = [4, 2, 1]
+            .into_iter()
+            .find(|&g| groups % g == 0 && online_fits([d, lb, dv], g, kv_elem))
+        else {
+            return refuse(&format!(
+                "its heads and a block of {lb} keys do not fit L1 (head dims {d}, {dv})"
+            ));
+        };
+        let rows = b * kv * m;
+        let (dq, dm) = (plain_dram(query), plain_dram(mask));
+        if dq.buffer.storage != crate::storage::StorageFormat::F32
+            || dq.transposed
+            || [dq.buffer.rows, dq.buffer.cols] != [rows, d]
+            || [dm.buffer.rows, dm.buffer.cols] != [ms[2], l]
+        {
+            return refuse("the queries or the mask not laid as plain F32 rows");
+        }
+        let Some((kb, key_blocks)) = float::operand_blocks(key, &[b, kv]) else {
+            return refuse("keys not in blocks it reads");
+        };
+        let Some((vb, value_blocks)) = float::operand_blocks(value, &[b, kv]) else {
+            return refuse("values not in blocks it reads");
+        };
+        if key_blocks.iter().chain(&value_blocks).any(|x| x.transposed) {
+            return refuse("transposed keys or values");
+        }
+        let nb = l / lb;
+        let mut chains = Vec::with_capacity(b * kv * (t / 32) * (groups / g));
+        for (i, (bk, bv)) in key_blocks.iter().zip(&value_blocks).enumerate() {
+            for tr in (0..t).step_by(32) {
+                for first in (0..groups).step_by(g) {
+                    let heads: Vec<usize> =
+                        (first..first + g).map(|h| i * m + h * t + tr).collect();
+                    chains.push(OnlineChain {
+                        q: heads.clone(),
+                        k: bk.at,
+                        v: bv.at,
+                        row: if ms[2] == 1 { 0 } else { tr },
+                        blocks: (0..nb).map(|blk| blk * lb).collect(),
+                        o: heads,
+                    });
+                }
+            }
+        }
+        let (id, out_dims) = crate::server::attention_online(
+            device,
+            [dq.buffer.id, kb, vb, dm.buffer.id],
+            chains,
+            [d, lb, dv],
+            rows,
+            scale as f32,
+        );
+        debug_assert_eq!(out_dims, [rows, dv]);
+        let out = device_view(device, id, out_dims, None, DType::F32)
+            .to_dram()
+            .clone();
+        Some(TtTensor::view(
+            crate::views::Strided {
+                src: out,
+                base: [0, 0],
+                strides: vec![[kv * m, 0], [m, 0], [1, 0], [0, 1]],
+            },
+            Shape::new([b, kv, m, dv]),
+            DType::F32,
+            device,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_partials_rows(
         query: &TtTensor,

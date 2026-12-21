@@ -114,6 +114,7 @@ qwen4_attention_core_at_a_chunk`; an eager meter and a one-unit meter were each 
 | `attention_partials`, all 36 blocks | 21.03 ms | 10.55 ms |
 | `attention_partials`, the 20 live blocks | 12.58 ms | 6.25 ms |
 | The 20 live blocks and their combine (no sink) | | 15.77 ms |
+| `attention_online`, all 36 blocks combined in the op (`1797882482`) | | 16.66 ms |
 
 - **K/V reuse** (`tt_kernels::attention::attention_partials`): each 32-row job read its block of keys and values,
   so a 256-key block was read 256 times a key/value head. The items of one block now share a job of up to 8
@@ -122,6 +123,13 @@ qwen4_attention_core_at_a_chunk`; an eager meter and a one-unit meter were each 
 - **The combine now costs more than the partials:** ~9.5 ms of the 15.77, against 4-6 on paper. Next after the
   adoption: the combine folded into the op (a running maximum and sum across the blocks).
 - The flash path's 32x32 corner differs from the composed one by at most 8.5e-6.
+- **The online op** (`burn_tt::attention_online`, `tt_kernels::attention::Softmax::Online`): a chain of two query
+  heads (one tile row of positions each) takes every block in order on one unit, reading each block's keys, values
+  and mask once for both heads, and keeps a running maximum, sum and output in L1; the last block writes the
+  normalized rows. No bias, no partials, no combine ops. 16.66 ms over all 36 blocks against composed 19.72
+  (filed 13-16; kill line 20). The in-op state and normalization cost ~6 ms over the partials alone (10.50): the next
+  lever after the adoption, with the live count. Within its derived bound of the exact combine of the card's own
+  partials (`step366_attention_online`); its corner within 8.45e-6 of the composed one.
 
 ## 5. On paper: two levers the screen will rank
 

@@ -945,6 +945,26 @@ fn sim_chips_factory(
                 sinks,
             )
         }
+        fn attention_online(
+            &mut self,
+            buffers: [burn_tt::BufferId; 4],
+            chains: &[tt_kernels::attention::OnlineChain],
+            dims: [usize; 3],
+            rows: usize,
+            scale: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let c = &self.config;
+            self.buffers.attention_online(
+                &mut self.session,
+                buffers,
+                chains,
+                dims,
+                rows,
+                scale,
+                c.fidelity,
+                c.budget,
+            )
+        }
         fn attention_partials(
             &mut self,
             buffers: [burn_tt::BufferId; 5],

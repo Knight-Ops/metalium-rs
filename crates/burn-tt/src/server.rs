@@ -383,6 +383,18 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A flash-style attention's whole rows (`Session::attention_online`): `[q, k, v, mask]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_online(
+        &mut self,
+        _buffers: [BufferId; 4],
+        _chains: &[tt_kernels::attention::OnlineChain],
+        _dims: [usize; 3],
+        _rows: usize,
+        _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A flash-style attention's block part (`Session::attention_partials`): `[q, k, v, mask, bias]`,
     /// each key/value head's blocks in `items` (those with a `block` read where `index`, an I32
     /// buffer, and its bound name), the result's rows laid out by `layout`.
@@ -2229,6 +2241,29 @@ impl DramBuffers {
                 extra
                     .as_ref()
                     .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
+            )
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_online<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [q, k, v, mask]: [BufferId; 4],
+        chains: &[tt_kernels::attention::OnlineChain],
+        dims: [usize; 3],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tq, tm) = (self.get(q)?.clone(), self.get(mask)?.clone());
+        // BF16 keys and values (a BF16 KV cache) are read as they lie.
+        let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        let c = s
+            .attention_online(
+                &tq, &tk, &tv, &tm, chains, dims, rows, scale, fidelity, budget,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -5675,6 +5710,30 @@ pub(crate) fn delta_blocks_in_place(
 
 /// A flash-style attention's block part on the device, without waiting.
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_online(
+    device: TtDevice,
+    buffers: [BufferId; 4],
+    chains: Vec<tt_kernels::attention::OnlineChain>,
+    dims: [usize; 3],
+    rows: usize,
+    scale: f32,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "attention_online",
+        device,
+        [rows, dims[2]],
+        || "online attention".into(),
+        move |engine, ids| {
+            let mut b = [buffers[0]; 4];
+            for (x, &id) in b.iter_mut().zip(&buffers) {
+                *x = ids.get(id)?;
+            }
+            engine.attention_online(b, &chains, dims, rows, scale)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_partials(
     device: TtDevice,
     buffers: [BufferId; 5],
@@ -6688,6 +6747,26 @@ where
             self.fidelity,
             self.budget,
             sinks,
+        )
+    }
+    fn attention_online(
+        &mut self,
+        buffers: [BufferId; 4],
+        chains: &[tt_kernels::attention::OnlineChain],
+        dims: [usize; 3],
+        rows: usize,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_online(
+            &mut *self.session,
+            buffers,
+            chains,
+            dims,
+            rows,
+            scale,
+            self.fidelity,
+            self.budget,
         )
     }
     fn attention_partials(
