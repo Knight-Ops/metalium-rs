@@ -10136,7 +10136,12 @@ impl<T: Transport> Session<T> {
         // A segmented trace's cache is taken once every unit's `CALL` is queued, and only if
         // nothing meanwhile (a drain in `catch_up`) changed it: `Walk::walked`, `Records::Moved`.
         let recorded = !ut.restore_reads.is_empty() && !replay_walk();
-        let moved = recorded
+        // Where the trace's own last walk left the cache (nothing edited it since), its walk is
+        // its own and a kept record follows it (`ProgramCache::settle`), not a transition: no
+        // fingerprint is taken to look one up or record one (a first request's walks are mostly
+        // such).
+        let own = segmented && ut.walked == Some(self.units[u].programs.edits());
+        let moved = (recorded && !own)
             .then(|| {
                 let cache = &self.units[u].programs;
                 cache.transition_from(ut.transitions.iter().map(|t| &t.record), with)
@@ -10148,7 +10153,7 @@ impl<T: Transport> Session<T> {
         }
         self.unit_records[2] += 1;
         let cache = &self.units[u].programs;
-        let start = recorded.then(|| cache.start(with));
+        let start = (recorded && !own).then(|| cache.start(with));
         let before = (segmented && !ut.restore_reads.is_empty() && !replay_walk())
             .then_some(ut.walked)
             .flatten()
