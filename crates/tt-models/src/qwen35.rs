@@ -1228,19 +1228,29 @@ fn wy_wide<B: Backend>(
         Tensor::cat(vec![x, zeros], 1)
     };
     let groups = vh / kh;
-    let widen = |x: Tensor<B, 4>| {
-        if groups == 1 {
+    // Each head's rows as blocks, `[n, heads, nb, 32, width]`: the token-major projection seen
+    // head-major, a view on the card (a head is a run of whole tile columns of its rows; splitting
+    // the rows into blocks keeps it one), where merging the heads with the blocks would copy.
+    let heads = |x: Tensor<B, 4>, heads: usize, width: usize| {
+        x.swap_dims(1, 2).reshape([n, heads, nb, C, width])
+    };
+    // `q` and `k` head-major with each key head repeated for its value heads (`repeat_interleave`
+    // order): one copy that writes whole blocks, `[n, vh nb, 32, kd]`, where repeating token rows
+    // and then transposing them copied twice.
+    let widened = |x: Tensor<B, 4>| {
+        let x = heads(pad4(x), kh, kd);
+        let x = if groups == 1 {
             x
         } else {
-            x.reshape([n, tp, kh, 1, kd])
-                .repeat_dim(3, groups)
-                .reshape([n, tp, vh, kd])
-        }
+            x.unsqueeze_dim::<6>(2)
+                .repeat_dim(2, groups)
+                .reshape([n, vh, nb, C, kd])
+        };
+        x.reshape([n, h, C, kd])
     };
-    // `[n, vh nb, 32, width]`, and the per-row scalars `[n, vh nb, 32]`.
-    let blocks4 = |x: Tensor<B, 4>, width: usize| x.swap_dims(1, 2).reshape([n, h, C, width]);
-    let (q, k) = (blocks4(widen(pad4(q)), kd), blocks4(widen(pad4(k)), kd));
-    let v = blocks4(pad4(v), vd);
+    let (q, k) = (widened(q), widened(k));
+    // `v` stays a view until `beta`'s product writes it head-major.
+    let v = heads(pad4(v), vh, vd);
     let blocks3 = |x: Tensor<B, 3>| x.swap_dims(1, 2).reshape([n, h, C]);
     let (g, beta) = (blocks3(pad3(g)), blocks3(pad3(beta)));
     // The running log decay in each block, and `G_i - G_j` `[n, h, 32, 32]`.
@@ -1275,7 +1285,7 @@ fn wy_wide<B: Backend>(
     Wide {
         a,
         rw: kbeta * grow,
-        ru: v * bb,
+        ru: (v * bb.clone().reshape([n, vh, nb, C, 1])).reshape([n, h, C, vd]),
         qg: qg.reshape([n, vh, tp, kd]),
         p: p.reshape([n, vh, tp, C]),
         kdt,
