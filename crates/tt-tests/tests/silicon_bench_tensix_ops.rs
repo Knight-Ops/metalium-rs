@@ -967,3 +967,211 @@ fn matmul_throughput() {
         },
     );
 }
+
+/// Screen (docs/plans/qwen4-flash-attention.md §2.2): Qwen4's full-attention core at a 1,024-row
+/// chunk of an 8,192-token prompt, cache 9,216 (36 key blocks of 256), as the flash op's block part
+/// (`burn_tt::attention_partials`) against today's composition (Burn's `attention` with the mask
+/// repeated over the query groups). Each form captured as a trace and timed by its replay (the
+/// card's side: the input's write and the output's read excluded; eager dispatch paces a job a
+/// time from the host, ~0.1 ms a job, which measured the host, run `1797870618`). The combine is
+/// not in it. The flash op over every block, and over the 20 a chunk at position 4,096 can see
+/// (through the op's block index: what a live-block count would leave), each with a zero bias the
+/// op requires today (its bytes reported beside). Validated outside the timing: the op ran as one
+/// op (no refusal named), every replay's output equals its capture's, and the live blocks'
+/// partials are the same bits in both forms.
+#[test]
+#[ignore = "benchmark"]
+fn qwen4_attention_core_at_a_chunk() {
+    use burn::tensor::{Bool, DType, TensorPrimitive};
+    use burn_tt::{InputPayload, OutputPayload, TracedInference};
+    // The model bench's set-up (`silicon_bench_models::bench_config`): every unit unless `TT_TILES`
+    // says otherwise, and the inference default, the performance contract. The gate's default (one
+    // unit, HiFi4) measured 46x the model's own spans (run `1797871726`).
+    let config = Config {
+        tiles: std::env::var("TT_TILES")
+            .is_err()
+            .then_some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    with_device(config, |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let (kv, groups, t, dd, l, lb, at) = (
+                2usize, 8usize, 1024usize, 256usize, 9216usize, 256usize, 4096usize,
+            );
+            let m = groups * t;
+            let vals = |n: usize, seed: u64| -> Vec<f32> {
+                let mut s = seed | 1;
+                (0..n)
+                    .map(|_| {
+                        s = s
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.5
+                    })
+                    .collect()
+            };
+            let qv = vals(kv * m * dd, 1);
+            let q =
+                Tensor::<TtBackend, 4>::from_data(TensorData::new(qv.clone(), [1, kv, m, dd]), &d);
+            let k = Tensor::<TtBackend, 4>::from_data(
+                TensorData::new(vals(kv * l * dd, 2), [1, kv, l, dd]),
+                &d,
+            )
+            .cast(DType::BF16);
+            let v = Tensor::<TtBackend, 4>::from_data(
+                TensorData::new(vals(kv * l * dd, 3), [1, kv, l, dd]),
+                &d,
+            )
+            .cast(DType::BF16);
+            // Row `r` (position `at + r`) sees keys `0..=at + r`.
+            let pos = Tensor::<TtBackend, 1, Int>::arange(0..l as i64, &d);
+            let own = Tensor::<TtBackend, 1, Int>::arange(at as i64..(at + t) as i64, &d);
+            let later: Tensor<TtBackend, 4, Bool> = pos
+                .reshape([1, l])
+                .expand([t, l])
+                .greater(own.reshape([t, 1]).expand([t, l]))
+                .reshape([1, 1, t, l]);
+            let scale = 1.0 / (dd as f64).sqrt();
+            let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
+                TensorPrimitive::Float(x) => x,
+                _ => unreachable!("a float tensor"),
+            };
+            let qp = prim(q.clone());
+            qp.ensure_resident();
+            let floats = |o: &OutputPayload| match o {
+                OutputPayload::F32(v) => v.clone(),
+                other => panic!("an output as {other:?}"),
+            };
+            // A small corner of each result, so that a replay's read is small.
+            let corner = |x: Tensor<TtBackend, 4>| {
+                let [a, b, _, _] = x.dims();
+                x.slice([0..a, 0..b.min(2), 0..32, 0..32])
+            };
+            let traced =
+                |key: &str, f: &dyn Fn(Tensor<TtBackend, 4>) -> Vec<Tensor<TtBackend, 4>>| {
+                    let (trace, first) = TracedInference::capture(&[&qp], || {
+                        f(q.clone()).into_iter().map(|x| prim(corner(x))).collect()
+                    })
+                    .unwrap_or_else(|e| panic!("{key}: capture: {e}"));
+                    let want: Vec<Vec<f32>> = first.iter().map(floats).collect();
+                    let mut replay = Vec::new();
+                    for repetition in 0..7 {
+                        let run = trace
+                            .run_timed(vec![InputPayload::F32(qv.clone())])
+                            .unwrap();
+                        let got: Vec<Vec<f32>> = run.outputs.iter().map(floats).collect();
+                        let same = got
+                            .iter()
+                            .zip(&want)
+                            .all(|(g, w)| g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
+                        assert!(same, "{key}: replay {repetition} differs from the capture");
+                        if repetition >= 2 {
+                            replay.push(run.replay.as_secs_f64() * 1e6);
+                        }
+                    }
+                    report(&format!("{key}/replay"), "us", "host", Stats::of(replay));
+                    want
+                };
+            // Today's composition: the mask repeated over the groups, then `attention`, the cache read
+            // as it lies where the backend's attention takes it (`GatedAttention::forward_fixed`).
+            let (kf, vf) = match burn_tt::attention_wide::<TtBackend>() {
+                true => (k.clone(), v.clone()),
+                false => (k.clone().cast(DType::F32), v.clone().cast(DType::F32)),
+            };
+            let repeated = later.clone().repeat_dim(2, groups);
+            let composed = traced("qwen4/attention/composed[2,8192,256]x9216", &|q| {
+                vec![module::attention(
+                    q,
+                    kf.clone(),
+                    vf.clone(),
+                    Some(repeated.clone()),
+                    None,
+                    AttentionModuleOptions::default(),
+                )]
+            });
+            // The flash op over every block.
+            let bias = Tensor::<TtBackend, 4>::zeros([1, kv, m, l], (&d, DType::F32));
+            let all = traced("qwen4/attention/partials[2,8192,256]x36x256", &|q| {
+                burn_tt::attention_partials(&q, &k, &v, &later, &bias, None, scale, lb, t)
+                    .expect("one op")
+                    .into()
+            });
+            // The live blocks alone: the chunk's last row is at `at + t - 1`.
+            let live = (at + t).div_ceil(lb);
+            let blocks = Tensor::<TtBackend, 1, Int>::arange(0..live as i64, &d).reshape([1, live]);
+            let narrow_mask = later.clone().slice([0..1, 0..1, 0..t, 0..live * lb]);
+            let narrow_bias =
+                Tensor::<TtBackend, 4>::zeros([1, kv, m, live * lb], (&d, DType::F32));
+            let some = traced(
+                &format!("qwen4/attention/partials[2,8192,256]x{live}x256 (live blocks)"),
+                &|q| {
+                    burn_tt::attention_partials(
+                        &q,
+                        &k,
+                        &v,
+                        &narrow_mask,
+                        &narrow_bias,
+                        Some(&blocks),
+                        scale,
+                        lb,
+                        t,
+                    )
+                    .expect("one op")
+                    .into()
+                },
+            );
+            // The live blocks and their combine with no sink, as `forward_fixed` would take them
+            // (`tt_models::attention_sinks`' fold over the blocks as they lie, `[b h, nb, t, _]`):
+            // the whole of the flash path's cost against the composition.
+            let combined = traced(
+                &format!("qwen4/attention/flash[2,8192,256]x{live}x256 (live blocks + combine)"),
+                &|q| {
+                    let [o, mx, sm]: [Tensor<TtBackend, 4>; 3] = burn_tt::attention_partials(
+                        &q,
+                        &k,
+                        &v,
+                        &narrow_mask,
+                        &narrow_bias,
+                        Some(&blocks),
+                        scale,
+                        lb,
+                        t,
+                    )
+                    .expect("one op");
+                    let nb = o.dims()[1];
+                    let slice = |x: &Tensor<TtBackend, 4>, j: usize| x.clone().narrow(1, j, 1);
+                    let top = (1..nb).fold(slice(&mx, 0), |a, j| a.max_pair(slice(&mx, j)));
+                    let w: Vec<Tensor<TtBackend, 4>> = (0..nb)
+                        .map(|j| (slice(&mx, j) - top.clone()).exp())
+                        .collect();
+                    let den = (1..nb).fold(w[0].clone() * slice(&sm, 0), |a, j| {
+                        a + w[j].clone() * slice(&sm, j)
+                    });
+                    let part = |j: usize| slice(&o, j) * w[j].clone();
+                    let out = (1..nb).fold(part(0), |a, j| a + part(j)) / den;
+                    vec![out.reshape([1, kv, m, dd])]
+                },
+            );
+            let named = burn_tt::attention_fallbacks_named();
+            assert!(named.is_empty(), "refused as one op: {named:?}");
+            for (i, (a, s)) in all.iter().zip(&some).enumerate() {
+                assert!(
+                    a.iter().zip(s).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "part {i}: the live blocks differ"
+                );
+            }
+            let worst = composed[0]
+                .iter()
+                .zip(&combined[0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            println!("BENCH {{\"kind\":\"note\",\"flash_vs_composed_max_abs\":{worst}}}");
+            println!(
+            "BENCH {{\"kind\":\"note\",\"bias_bytes_all\":{},\"bias_bytes_live\":{},\"live_blocks\":{live},\"blocks\":{}}}",
+            kv * m * l * 4,
+            kv * m * live * lb * 4,
+            l / lb
+        );
+        })
+    })
+}

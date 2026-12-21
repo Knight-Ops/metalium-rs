@@ -1398,6 +1398,58 @@ fn rebased_ref(
     Ok(y)
 }
 
+/// The most rounds (items of one key block) a partials job runs: its block read once for all.
+pub const PARTIALS_MAX_ROUNDS: usize = 8;
+
+/// [`attention_partials`]' rounds a job for `items` over `units`: as many as leave each unit at
+/// least four jobs (the deal's balance), at most [`PARTIALS_MAX_ROUNDS`], at least one; or the
+/// gate's override ([`probe_partials_rounds`]).
+fn partials_rounds(items: usize, units: usize) -> usize {
+    match PARTIALS_ROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => (items / (4 * units.max(1))).clamp(1, PARTIALS_MAX_ROUNDS),
+        n => n,
+    }
+}
+
+/// `items` in jobs: those that read one block of keys and values (the same `k`, `v`, columns and
+/// chosen block), in order, at most `rounds` a job. Every item once.
+fn rounds_of_a_block(items: &[BlockItem], rounds: usize) -> Vec<Vec<&BlockItem>> {
+    type Key = ([usize; 2], [usize; 2], usize, Option<u32>);
+    let mut groups: Vec<Vec<&BlockItem>> = Vec::new();
+    let mut open: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+    for item in items {
+        let key: Key = (item.k, item.v, item.c0, item.block);
+        match open.get(&key) {
+            Some(&g) if groups[g].len() < rounds.max(1) => groups[g].push(item),
+            _ => {
+                open.insert(key, groups.len());
+                groups.push(vec![item]);
+            }
+        }
+    }
+    groups
+}
+
+/// The last [`attention_partials`]' items (high half) and jobs (low half), for a gate.
+static PARTIALS_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The last [`attention_partials`] built in this process: its items and its jobs. Dev-facing.
+#[doc(hidden)]
+pub fn probe_partials_last() -> (usize, usize) {
+    let x = PARTIALS_LAST.load(std::sync::atomic::Ordering::Relaxed);
+    ((x >> 32) as usize, (x & 0xffff_ffff) as usize)
+}
+
+/// [`probe_partials_rounds`]' override, 0 for none.
+static PARTIALS_ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Fix [`attention_partials`]' rounds a job (`None`: its own rule again), for a gate that compares
+/// one round a job with several. Dev-facing.
+#[doc(hidden)]
+pub fn probe_partials_rounds(rounds: Option<usize>) {
+    PARTIALS_ROUNDS.store(rounds.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A flash-style attention's block part, as one op: for each item, a key/value head's `m` query
 /// rows against one block of `lb` keys (`Softmax::BiasPartials`): `s = q K_b^T * scale + bias_b`,
 /// masked; `m_b = max(max_dim(s), -f32::MAX)`; `p = exp(s - m_b)`; `l_b = sum(p)`; `o_b = p V_b`.
@@ -1528,8 +1580,10 @@ pub fn attention_partials(
                 0,
             ]
         };
-        let mut jobs = Vec::with_capacity(items.len());
-        for item in items {
+        // One round of a job: an item's reads, its kernels and its writes. `with_kv`: the round
+        // that reads the block's keys and values; a later round of the same block finds them in
+        // their slots, which nothing between writes.
+        let round = |item: &BlockItem, with_kv: bool| -> Result<Vec<Step>> {
             let mut gather = Vec::with_capacity(if tiled { 32 } else { 2 * m * (kt + nt) + 16 });
             // A tile row: the query tiles, the block's bias and mask tiles, whole.
             let run = |x: &DramTensor, at_: [usize; 2], extent: [usize; 2], slot: u64, what| {
@@ -1616,86 +1670,88 @@ pub fn attention_partials(
             }
             // Chosen by the card, the references start at the head's block 0 (its tile row taken
             // into the bases): the record moves them down by whole blocks from there.
-            let (rk, rv) = match item.block {
-                Some(_) => (
-                    rebased_ref(k, item.k, [bound_of(index) * lb, d], "a head's keys")?,
-                    rebased_ref(v, item.v, [bound_of(index) * lb, dv], "a head's values")?,
-                ),
-                None => (
-                    block_ref(k, item.k, [lb, d], "a block's keys")?,
-                    block_ref(v, item.v, [lb, dv], "a block's values")?,
-                ),
-            };
-            let first_kv = gather.len();
-            gather.extend([
-                [
-                    record::GATHER,
-                    1 << 1
-                        | (kt as u32) << 8
-                        | record::GATHER_A_RESIDENT
-                        | b_format
-                        | record::GATHER_B_UNPACK_TRANSPOSE,
-                    at.q as u32,
-                    at.k as u32,
-                    0,
-                    1,
-                    0,
-                    nt as u32,
-                ],
-                rq[0],
-                rq[1],
-                rk.encode()[0],
-                rk.encode()[1],
-                [
-                    record::GATHER,
-                    (nt as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
-                    at.s as u32,
-                    at.v as u32,
-                    0,
-                    1,
-                    0,
-                    dvt as u32,
-                ],
-                rq[0],
-                rq[1],
-                rv.encode()[0],
-                rv.encode()[1],
-            ]);
-            // The block the card chooses: the index tile read into the sink's slot (unused by the
-            // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
-            // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
-            if let (Some(r), Some((ix, bound))) = (item.block, index) {
-                let refs = ix.tensor_ref().encode();
-                let read = [
+            if with_kv {
+                let (rk, rv) = match item.block {
+                    Some(_) => (
+                        rebased_ref(k, item.k, [bound_of(index) * lb, d], "a head's keys")?,
+                        rebased_ref(v, item.v, [bound_of(index) * lb, dv], "a head's values")?,
+                    ),
+                    None => (
+                        block_ref(k, item.k, [lb, d], "a block's keys")?,
+                        block_ref(v, item.v, [lb, dv], "a block's values")?,
+                    ),
+                };
+                let first_kv = gather.len();
+                gather.extend([
                     [
-                        record::READ_RUN,
+                        record::GATHER,
+                        1 << 1
+                            | (kt as u32) << 8
+                            | record::GATHER_A_RESIDENT
+                            | b_format
+                            | record::GATHER_B_UNPACK_TRANSPOSE,
+                        at.q as u32,
+                        at.k as u32,
                         0,
                         1,
-                        at.sink as u32,
                         0,
-                        ix.grid()[1] as u32,
-                        0,
-                        0,
+                        nt as u32,
                     ],
-                    refs[0],
-                    refs[1],
-                ];
-                let tail = gather.split_off(first_kv);
-                gather.extend(read);
-                for rec in tail.chunks(5) {
-                    let mut rec = rec.to_vec();
-                    rec[0][0] = record::GATHER_INDEXED;
-                    rec.push([
-                        at.sink as u32,
-                        r,
-                        (lb / 32) as u32,
-                        bound as u32,
-                        record::GATHER_INDEXED_ROWS,
+                    rq[0],
+                    rq[1],
+                    rk.encode()[0],
+                    rk.encode()[1],
+                    [
+                        record::GATHER,
+                        (nt as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
+                        at.s as u32,
+                        at.v as u32,
                         0,
+                        1,
                         0,
-                        0,
-                    ]);
-                    gather.extend(rec);
+                        dvt as u32,
+                    ],
+                    rq[0],
+                    rq[1],
+                    rv.encode()[0],
+                    rv.encode()[1],
+                ]);
+                // The block the card chooses: the index tile read into the sink's slot (unused by the
+                // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
+                // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
+                if let (Some(r), Some((ix, bound))) = (item.block, index) {
+                    let refs = ix.tensor_ref().encode();
+                    let read = [
+                        [
+                            record::READ_RUN,
+                            0,
+                            1,
+                            at.sink as u32,
+                            0,
+                            ix.grid()[1] as u32,
+                            0,
+                            0,
+                        ],
+                        refs[0],
+                        refs[1],
+                    ];
+                    let tail = gather.split_off(first_kv);
+                    gather.extend(read);
+                    for rec in tail.chunks(5) {
+                        let mut rec = rec.to_vec();
+                        rec[0][0] = record::GATHER_INDEXED;
+                        rec.push([
+                            at.sink as u32,
+                            r,
+                            (lb / 32) as u32,
+                            bound as u32,
+                            record::GATHER_INDEXED_ROWS,
+                            0,
+                            0,
+                            0,
+                        ]);
+                        gather.extend(rec);
+                    }
                 }
             }
             // Each row's `o_b` (`dvt` tiles), then `m_b` and `l_b` (the left face row of their
@@ -1754,10 +1810,27 @@ pub fn attention_partials(
                     },
                 });
             }
+            Ok(job)
+        };
+        // The items that read one block of keys and values (the same `k`, `v`, columns and chosen
+        // block), in order, up to `rounds` a job: the block is read once a job, not once an item.
+        // A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at
+        // eight groups, 256), each of which read the block again as a job of its own (screen
+        // `1797872768`: read-bound at ~2.6 GB/s a unit).
+        let groups = rounds_of_a_block(items, partials_rounds(items.len(), units));
+        PARTIALS_LAST.store(
+            (items.len() as u64) << 32 | groups.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut jobs = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut job = Vec::new();
+            for (n, item) in group.into_iter().enumerate() {
+                job.extend(round(item, n == 0)?);
+            }
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
-        let _ = units;
         Ok(jobs)
     })();
     match result {
@@ -1847,5 +1920,73 @@ mod deal_tests {
             deal(250, 120, 1),
             (0..250).map(|h| vec![h]).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod rounds_tests {
+    use super::{partials_rounds, rounds_of_a_block, BlockItem, PARTIALS_MAX_ROUNDS};
+
+    fn item(block: usize, row: usize) -> BlockItem {
+        BlockItem {
+            q: [32 * row, 0],
+            k: [256 * block, 0],
+            v: [256 * block, 0],
+            c0: 256 * block,
+            o: 32 * row,
+            row: 32 * row,
+            block: None,
+        }
+    }
+
+    /// Items in burn-tt's order (rows outer, blocks inner): each job one block's, at most `rounds`,
+    /// every item once, in order within a block.
+    #[test]
+    fn a_job_is_one_blocks_rows() {
+        let items: Vec<BlockItem> = (0..20)
+            .flat_map(|r| (0..3).map(move |b| item(b, r)))
+            .collect();
+        for rounds in [1, 3, 8, 64] {
+            let groups = rounds_of_a_block(&items, rounds);
+            let mut seen: Vec<(usize, usize)> =
+                groups.iter().flatten().map(|i| (i.o, i.c0)).collect();
+            assert_eq!(seen.len(), items.len(), "rounds {rounds}: items in jobs");
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(
+                seen.len(),
+                items.len(),
+                "rounds {rounds}: an item lost or twice"
+            );
+            for g in &groups {
+                assert!(g.len() <= rounds, "rounds {rounds}: a job of {}", g.len());
+                assert!(
+                    g.iter().all(|i| i.k == g[0].k && i.c0 == g[0].c0),
+                    "rounds {rounds}: mixed blocks"
+                );
+                assert!(
+                    g.windows(2).all(|w| w[0].o < w[1].o),
+                    "rounds {rounds}: out of order"
+                );
+            }
+            assert_eq!(
+                groups.len(),
+                3 * 20usize.div_ceil(rounds),
+                "rounds {rounds}"
+            );
+        }
+        // A chosen block is its own key: the same `k` with another register is another block.
+        let mut a = item(0, 0);
+        a.block = Some(1);
+        let b = item(0, 1);
+        assert_eq!(rounds_of_a_block(&[a, b], 8).len(), 2);
+    }
+
+    #[test]
+    fn rounds_leave_each_unit_four_jobs() {
+        assert_eq!(partials_rounds(18_432, 120), PARTIALS_MAX_ROUNDS);
+        assert_eq!(partials_rounds(64, 2), 8);
+        assert_eq!(partials_rounds(40, 2), 5);
+        assert_eq!(partials_rounds(3, 8), 1);
     }
 }
