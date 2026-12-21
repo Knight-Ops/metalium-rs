@@ -449,6 +449,34 @@ about 6.3 us for one with a barrier of its own (a point where every unit waits f
 The profile knows when each step began and ended, and what the mover did meanwhile. It does not see inside the compute cores:
 whether the math engine was computing or stalled.
 
-The chip has hardware counters that can answer part of this, and they are not used yet. They have a limit that matters here. Many
-of our waits are loops in which a processor keeps asking "is it done?". To the hardware that processor is busy, so a counter of
-stalled cycles will not show it waiting. Such waits have to be timed by the software that does the waiting.
+The chip's hardware counters answer part of this, for traced ops. `TT_PROFILE_COUNTERS=<set>` has each tile's writer core read
+a few counters as it takes an op's writer section and again once that op's writes have landed. It implies the pipeline detail.
+summary.md then gives a table by label, each counter as a share of the cycles between the two reads, and counters.tsv gives the
+same by unit. A bank shows one counter at a time, so a set holds one counter a bank and a question may need two runs:
+
+- `compute`: whether the math unit was busy, whether it had its operands, and how often the math thread's next instruction
+  was held back. Together they say whether a long op was computing, starving for data, or waiting on its own instruction
+  stream.
+- `pack` and `unpack`: the same for the packer and the unpacker beside the math unit.
+- `noc`: the reads and words NoC 0 brought in, and the writes and words NoC 1 sent out.
+
+The two reads bound the op only as closely as the writer core sees it. The writer takes up an op 300 to 450 cycles after
+the reader starts it, so a first read that late is the ordinary pick-up, not a miss. The table counts as misses the ops where
+either read lay more than 1,000 cycles from the mover's own stamps of the same op: their counts may include a neighbour's
+work. It also gives the largest share of any op's window lost to the late first read, so a reader can see that the shares
+are trustworthy (a few percent at most on Qwen4's prefill). It also says how many of the units that ran each label were sampled: a unit not sampled is missing from
+the counts, not counted as idle. Only the profile image reads the counters, and only when a set is asked for. Its cost is the difference
+from a run at the same detail with no set.
+
+"Held back" counts the cycles in which a thread's next instruction could not issue. It says which side a busy stage waits
+on, read with the stage's own busy share:
+
+- The math unit busy a third to a half of the window, with the unpack thread held back (it cannot load sources that math
+  has not freed) and the pack thread held back more (it waits for math to finish): the op is bound by its math, typically
+  the SFPU. Softmax, sigmoid and row products read so on Qwen4.
+- Every stage idle (math, unpacker and packer busy a few percent) and the unpack thread rarely held back: the op is starved
+  of data. Its tiles are not in L1 yet, so it is bound by the reader core, not by the Tensix. Plain element-wise ops read so.
+
+They have a limit that matters here. Many of our waits are loops in which a processor keeps asking "is it done?". To the
+hardware that processor is busy, so a counter of stalled cycles will not show it waiting. Such waits have to be timed by the
+software that does the waiting.

@@ -1312,6 +1312,8 @@ pub struct Session<T: Transport> {
     profile_drained: Vec<Vec<tt_device::trace::TraceEvent>>,
     /// The host's time reading stamps back ([`Session::drain`]) since the profile mode last asked.
     profile_drain_time: std::time::Duration,
+    /// The last counter table generation a probe set ([`Session::probe_counter_words`]).
+    probe_generation: u32,
     /// While set ([`Session::defer_sync`]), a submission or replay that would sync at once (the
     /// profile mode, or batching off) leaves the sync to [`Session::finish_deferred`]: a mesh
     /// issues both cards' halves of an exchange before either waits, since each half waits for
@@ -3308,12 +3310,14 @@ fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
 /// ([`crate::profile_mode::ProfileOptions::stamps`]), and logs its batch tables in B's batch log:
 /// a header and the roles' run totals a kernel and six words a batch, one input `CB` reserve each,
 /// charged to the window at the log's rate ([`crate::profile_mode::batch_log_cost`]).
-/// Empty RISCV NC's entry log (`tt_isa::dm::nc_log`) on `tile` and disarm it.
+/// Empty RISCV NC's entry log (`tt_isa::dm::nc_log`) on `tile` and disarm it, with no counter
+/// table (`tt_isa::dm::nc_counters`: L1 outlives a process, so a stale one is never taken up).
 fn clear_nc_log<T: Transport>(
     dev: &mut Device<T>,
     window: &tt_device::Window,
     tile: NocCoord<Noc0>,
 ) -> Result<(), TransportError> {
+    dev.write32(window, tile, tt_isa::dm::nc_counters::GENERATION, 0)?;
     dev.write32(window, tile, tt_isa::dm::nc::LOG, 0)?;
     dev.write32(window, tile, tt_isa::dm::nc::LOG + 4, 0)?;
     dev.write32(window, tile, tt_isa::dm::Mover::NC.at(tt_isa::dm::TRACE), 0)
@@ -3341,6 +3345,36 @@ fn take_totals<T: Transport>(
         rows: crate::profile_mode::waits::Row::parse(&words),
         lost,
     })
+}
+
+/// Give `tile`'s RISCV NC the counter table it samples at each logged pair
+/// (`tt_isa::dm::nc_counters`): the table, then its generation, which NC takes up at its next
+/// sample. Every unit with a mover gets it, at the profile's start or as the unit starts during it.
+fn write_counter_table<T: Transport>(
+    dev: &mut Device<T>,
+    window: &tt_device::Window,
+    tile: NocCoord<Noc0>,
+    table: &crate::profile_mode::CounterTable,
+    generation: u32,
+) -> Result<(), TransportError> {
+    // NC reads generation 0 as no table: one written under it would never be sampled.
+    if generation == 0 {
+        return Err(TransportError::Hazard {
+            address: tt_isa::dm::nc_counters::GENERATION,
+            reason: "a counter table's generation is never 0: NC would take up none",
+        });
+    }
+    let base = tt_isa::dm::nc_counters::COUNTS;
+    for (i, w) in table.words().into_iter().enumerate() {
+        dev.write32(window, tile, base + 4 * i as u64, w)?;
+    }
+    dev.write32(window, tile, tt_isa::dm::nc_counters::LOADED, 0)?;
+    dev.write32(
+        window,
+        tile,
+        tt_isa::dm::nc_counters::GENERATION,
+        generation,
+    )
 }
 
 /// RISCV NC's entry log on `tile` (`tt_isa::dm::nc_log`): its record words and the records it
@@ -3820,6 +3854,7 @@ impl<T: Transport> Session<T> {
             count_trace_bytes: false,
             profile_drained: Vec::new(),
             profile_drain_time: std::time::Duration::ZERO,
+            probe_generation: 0,
             defer_sync: false,
             deferred: None,
             reloads: Vec::new(),
@@ -4012,6 +4047,21 @@ impl<T: Transport> Session<T> {
         self.profiling = Some(Vec::new());
         let (buffer, bytes) = self.profile_buffer;
         let trace_word = self.trace_word();
+        let counters = self
+            .profiler
+            .as_ref()
+            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .and_then(|p| p.options.counters);
+        let profile_generation = (self.units[0]
+            .resident
+            .as_ref()
+            .map(|r| self.dev.wall_clock(r.window(), self.units[0].tile))
+            .transpose()?
+            .unwrap_or(0) as u32)
+            | 1;
+        if let Some(p) = self.profiler.as_mut() {
+            p.counter_generation = profile_generation;
+        }
         let mut units = Vec::with_capacity(self.units.len());
         for u in 0..self.units.len() {
             if self.units[u].resident.is_none() {
@@ -4038,6 +4088,11 @@ impl<T: Transport> Session<T> {
             // NC's entry log starts empty and disarmed: B arms it pair by pair
             // (`dm::trace_mode::NC_LOG`).
             clear_nc_log(dev, r.window(), unit.tile)?;
+            // The counters NC samples at each logged pair: the table, then its generation, which
+            // NC takes up at its next sample (the profile's start clock, odd, so never 0).
+            if let (Some(table), true) = (counters, unit.mover.is_some()) {
+                write_counter_table(dev, r.window(), unit.tile, &table, profile_generation)?;
+            }
             if unit.mover.is_some() {
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, trace_word)?;
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
@@ -4123,7 +4178,12 @@ impl<T: Transport> Session<T> {
                     return Err(e);
                 }
                 let counter = self.unit0_clock()?;
-                self.profiler = Some(crate::profile_mode::Profiler::new(options, counter));
+                // The counter table's generation `profile_start` chose stays: a unit started later
+                // is given the table under it, and NC takes up no table of generation 0.
+                let generation = self.profiler.as_ref().map_or(0, |p| p.counter_generation);
+                let mut profiler = crate::profile_mode::Profiler::new(options, counter);
+                profiler.counter_generation = generation;
+                self.profiler = Some(profiler);
                 Ok(None)
             }
             None => {
@@ -4148,6 +4208,26 @@ impl<T: Transport> Session<T> {
         self.sync_run()?;
         self.profile_collect();
         let counter = self.unit0_clock()?;
+        if self
+            .profiler
+            .as_ref()
+            .is_some_and(|p| p.options.counters.is_some())
+        {
+            let mut status = Vec::new();
+            let Session { dev, units, .. } = self;
+            for (u, unit) in units.iter().enumerate() {
+                if let (Some(r), Some(_)) = (unit.resident.as_ref(), unit.mover.as_ref()) {
+                    let loaded =
+                        dev.read32(r.window(), unit.tile, tt_isa::dm::nc_counters::LOADED)?;
+                    let refused =
+                        dev.read32(r.window(), unit.tile, tt_isa::dm::nc_counters::REFUSED)?;
+                    status.push((u as u16, loaded, refused));
+                }
+            }
+            if let Some(p) = self.profiler.as_mut() {
+                p.counter_status = status;
+            }
+        }
         Ok(self.profiler.as_ref().map(|p| p.report(counter)))
     }
 
@@ -6434,6 +6514,13 @@ impl<T: Transport> Session<T> {
             self.prepare_unit(u)?;
         }
         let trace_word = self.trace_word();
+        // A unit that starts during a profile samples NC's counters as the others do: without the
+        // table its pairs would go unsampled, and the counts would be the first units' alone.
+        let counters = self
+            .profiler
+            .as_ref()
+            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .and_then(|p| Some((p.options.counters?, p.counter_generation)));
         let Session {
             dev,
             units,
@@ -6506,6 +6593,10 @@ impl<T: Transport> Session<T> {
                 dev.write32(r.window(), unit.tile, tt_isa::dm::credit_word(i) as u64, 0)?;
             }
             if profiling.is_some() {
+                clear_nc_log(dev, r.window(), unit.tile)?;
+                if let Some((table, generation)) = &counters {
+                    write_counter_table(dev, r.window(), unit.tile, table, *generation)?;
+                }
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, trace_word)?;
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
             }
@@ -17385,6 +17476,85 @@ impl<T: Transport> Session<T> {
             }
         }
         Ok(())
+    }
+
+    /// Set (`Some`) or clear the counter table every started unit's NC samples at each pair its
+    /// entry log is armed for ([`tt_isa::dm::nc_counters`], [`Session::probe_nc_log`], which
+    /// clears it too); returns the generation NC will take it up as. Refused while a profile runs,
+    /// whose options own the table. Dev-facing: the counters' ttsim gate.
+    #[doc(hidden)]
+    pub fn probe_counter_table(
+        &mut self,
+        table: Option<&crate::profile_mode::CounterTable>,
+    ) -> Result<u32, TensorError> {
+        match table {
+            Some(t) => self.probe_counter_words(&t.words()),
+            None => self.probe_counter_words(&[]),
+        }
+    }
+
+    /// [`Session::probe_counter_table`] with the table's words as given, from
+    /// `tt_isa::dm::nc_counters::COUNTS` on, unchecked: for the gate that shows NC refuses what
+    /// the host would. Empty clears the table (generation 0).
+    #[doc(hidden)]
+    pub fn probe_counter_words(&mut self, words: &[u32]) -> Result<u32, TensorError> {
+        use tt_isa::dm::nc_counters as c;
+        self.sync()?;
+        if self.profiling.is_some() {
+            return Err(TensorError::Run(RunError::Transport(
+                TransportError::Hazard {
+                    address: c::GENERATION,
+                    reason: "a profile is running: its options own the counter table",
+                },
+            )));
+        }
+        if words.len() as u64 * 4 > c::LOADED - c::COUNTS {
+            return Err(TensorError::Run(RunError::Transport(
+                TransportError::Hazard {
+                    address: c::COUNTS,
+                    reason: "more words than the counter table holds",
+                },
+            )));
+        }
+        self.probe_generation = self.probe_generation.wrapping_add(2) | 1;
+        let generation = if words.is_empty() {
+            0
+        } else {
+            self.probe_generation
+        };
+        let Session { dev, units, .. } = self;
+        for unit in units.iter() {
+            if let (Some(r), Some(_)) = (unit.resident.as_ref(), unit.mover.as_ref()) {
+                dev.write32(r.window(), unit.tile, c::GENERATION, 0)?;
+                for (i, &w) in words.iter().enumerate() {
+                    dev.write32(r.window(), unit.tile, c::COUNTS + 4 * i as u64, w)?;
+                }
+                dev.write32(r.window(), unit.tile, c::LOADED, 0)?;
+                dev.write32(r.window(), unit.tile, c::REFUSED, 0)?;
+                dev.write32(r.window(), unit.tile, c::GENERATION, generation)?;
+            }
+        }
+        Ok(generation)
+    }
+
+    /// Every unit's `(LOADED, REFUSED)` ([`tt_isa::dm::nc_counters`]): the generation its NC took
+    /// up last and what it refused of it; `(0, 0)` for a unit not started. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_counter_status(&mut self) -> Result<Vec<(u32, u32)>, TensorError> {
+        use tt_isa::dm::nc_counters as c;
+        self.sync()?;
+        let Session { dev, units, .. } = self;
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units.iter() {
+            out.push(match (unit.resident.as_ref(), unit.mover.as_ref()) {
+                (Some(r), Some(_)) => (
+                    dev.read32(r.window(), unit.tile, c::LOADED)?,
+                    dev.read32(r.window(), unit.tile, c::REFUSED)?,
+                ),
+                _ => (0, 0),
+            });
+        }
+        Ok(out)
     }
 
     /// Every unit's NC entry log since it was last taken (`tt_isa::dm::nc_log`), after what is

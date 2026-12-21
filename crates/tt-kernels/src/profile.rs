@@ -93,6 +93,9 @@ pub enum Event {
     NcRecord { tag: u32 },
     /// The host's: NC's entry log lost `records` records (`tt_isa::mailbox::trace::NC_LOST`).
     NcLost { records: u32 },
+    /// The host's: half of one value of an NC counter sample, after its [`Event::NcRecord`]
+    /// (`tt_isa::dm::nc_counters::VALUE_EVENT`): its low half, then its high half.
+    NcValue { high: bool, bits: u32 },
     /// RISCV B: one phase of a stamped barrier (`tt_isa::mailbox::trace::RELEASE`), with the
     /// cycles its detail carries (`tt_isa::mailbox::trace::release`).
     Release { phase: u32, cycles: u64 },
@@ -163,6 +166,10 @@ impl Event {
             },
             (ev::MOVER, ev::NC_RECORD) => Event::NcRecord { tag: detail },
             (ev::MOVER, ev::NC_LOST) => Event::NcLost { records: detail },
+            (ev::MOVER, tt_isa::dm::nc_counters::VALUE_EVENT) => Event::NcValue {
+                high: detail & 1 << 16 != 0,
+                bits: detail & 0xFFFF,
+            },
             (ev::MOVER, ev::RELEASE) => Event::Release {
                 phase: detail & ev::release::MASK,
                 cycles: (detail >> ev::RELEASE_CYCLES_SHIFT) as u64,
@@ -372,6 +379,7 @@ impl UnitProfile {
                 | Event::BatchRepeat
                 | Event::NcRecord { .. }
                 | Event::NcLost { .. }
+                | Event::NcValue { .. }
                 | Event::Release { .. } => {}
                 Event::Role {
                     thread,

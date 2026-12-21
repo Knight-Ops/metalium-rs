@@ -48,6 +48,9 @@
 //! * `nc.tsv` (`TT_PROFILE_DETAIL=pipeline` only): every trace op's units, one per line: whether it
 //!   sent strips on (a multicast sender), B's sent batches and credits, and where its NC's time went,
 //!   from NC's entry log (`tt_kernels::profile_mode::NcStats`; `summary.md` has a table by label).
+//! * `counters.tsv` (`TT_PROFILE_COUNTERS=<set>` only): every trace op's units from the first replay
+//!   that logged it: NC's pairs, its cycles between samples, each counter's count, and how far its
+//!   samples lay from B's stamps.
 //! * `release.tsv` (`TT_PROFILE_DETAIL=release` only): every trace op's barrier release taken
 //!   apart on the last unit to arrive and on unit 0, each on its own clock: the last unit's moves
 //!   landing, its arrival's round trip, its sight of the release and its lag, unit 0's sight of
@@ -239,6 +242,14 @@ impl Profile {
             .device
             .traces
             .values()
+            .any(|t| t.counters.iter().any(|c| c.pairs > 0))
+        {
+            std::fs::write(dir.join("counters.tsv"), self.device.counters_tsv(&name))?;
+        }
+        if self
+            .device
+            .traces
+            .values()
             .any(|t| t.releases.iter().any(|r| !r.is_empty()))
         {
             std::fs::write(dir.join("release.tsv"), self.device.release_tsv(&name))?;
@@ -322,17 +333,38 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// The profile mode's settings from the environment: `TT_PROFILE_DETAIL=full` for every entry,
 /// `pipeline` for each streamed batch's steps, `release` for each barrier's release taken apart, `TT_PROFILE_PUSH=0` for no math-role push totals
 /// (`ProfileOptions::push`), `TT_PROFILE_TOTALS=0` for no sums of what the data mover did
-/// (`ProfileOptions::totals`).
+/// (`ProfileOptions::totals`),
+/// `TT_PROFILE_COUNTERS=<set>` for the tile counters RISCV NC reads at
+/// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`; pipeline detail, which it
+/// implies).
+///
+/// # Panics
+///
+/// On a counter set that does not exist, or one asked for beside a detail other than `pipeline`.
 pub fn options_from_env() -> ProfileOptions {
+    let counters = std::env::var("TT_PROFILE_COUNTERS").ok().map(|set| {
+        tt_kernels::profile_mode::CounterTable::named(&set)
+            .unwrap_or_else(|e| panic!("TT_PROFILE_COUNTERS: {e}"))
+    });
+    let detail = match std::env::var("TT_PROFILE_DETAIL").as_deref() {
+        Ok("full") => Detail::Full,
+        Ok("pipeline") => Detail::Pipeline,
+        Ok("release") => Detail::Release,
+        _ => Detail::Ops,
+    };
+    let detail = match (counters.is_some(), detail) {
+        (false, d) => d,
+        (true, Detail::Ops | Detail::Pipeline) => Detail::Pipeline,
+        (true, _) => panic!(
+            "TT_PROFILE_COUNTERS reads its counters at the pipeline detail's pairs: \
+             unset TT_PROFILE_DETAIL or make it pipeline"
+        ),
+    };
     ProfileOptions {
-        detail: match std::env::var("TT_PROFILE_DETAIL").as_deref() {
-            Ok("full") => Detail::Full,
-            Ok("pipeline") => Detail::Pipeline,
-            Ok("release") => Detail::Release,
-            _ => Detail::Ops,
-        },
+        detail,
         push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),
         totals: std::env::var("TT_PROFILE_TOTALS").as_deref() != Ok("0"),
+        counters,
         ..ProfileOptions::default()
     }
 }
