@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: DeltaNet's queries and keys normed as one grouped norm as they lie, four layers, kept](#qwen4-35b-a3b-deltanets-queries-and-keys-normed-as-one-grouped-norm-as-they-lie-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `rms_norm_grouped` for q/k, widen by whole tiles: 8k prefill 2,594 -> 2,522 ms (-2.8%), decode flat, same tokens |
 | [Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept](#qwen4-35b-a3b-the-hyper-connection-streams-norm-as-one-grouped-norm-and-the-row-statistic-looped-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `burn_tt::rms_norm_grouped`: 8k prefill 2,939 -> 2,834 ms (-3.6%), decode flat, same tokens; the row statistic's programs 19.5 -> 4.2 KB a unit |
 | [Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept](#qwen4-35b-a3b-the-moe-dispatch-reads-each-picks-row-in-one-piece-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | a dense copy of the tokens' rows and one read a pick: the op 2.11 -> 0.91 ms at 256 rows, 8k prefill -5.0%, decode flat |
 | [The mover: a list's plain read takes the records' checked request, kept](#the-mover-a-lists-plain-read-takes-the-records-checked-request-kept-2026-12-20-card-0) | 2026-12-20 | a plain read costs RISCV B 194 cycles alone, not 396: Qwen4's four layers, 8k prefill 3,534 -> 3,425 ms (-3.0%), decode flat |
@@ -587,6 +588,33 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: DeltaNet's queries and keys normed as one grouped norm as they lie, four layers, kept (2026-12-21, card 0)
+
+The DeltaNet layers' queries and keys were L2-normed as `rms_norm` over `[n, t, heads, k_dim]` rows, which lays each
+head out as its own row (a native repack, ~130 us a layer on the card), and then widened to the value heads by
+`repeat_dim`, a row gather of 64-byte face rows and a repack, twice (~760 us a layer). Now the norm is one
+`burn_tt::rms_norm_grouped` over the projection's token-major rows in groups of `k_dim` (a gamma of the same scale over
+every key head, made in `prepare`), so each head stays whole tile columns; the widen is a broadcast view (`expand`) and one
+copy of whole tiles. Only `qwen35.rs` changes (Qwen4's linear-attention layers are Qwen3.5's `GatedDeltaNet`).
+
+Four layers, card 0, performance contract, cache 8,704, 256-row chunks, A B B A, A on main `bfe1b95b`:
+
+| | per-head norms, row gather | grouped norm, whole tiles | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 2,597.1, 2,591.9 | 2,525.8, 2,517.4 | **-2.8%** (filed -60 to -100 ms; -73) |
+| decode step, ms | 8.927, 8.923 | 8.884, 8.943 | -0.1% |
+
+Runs `1797837289`, `1797837762` (A), `1797837476`, `1797837659` (B), all four with the same tokens; step305's four tests
+passed on B. Chunk ops 1,147 -> 1,135; the fullest unit's programs 244,088 -> 243,184 of 245,760 bytes. A host plan
+(`cargo xtask plan`, dummy cards, blocks pinned) put it at 625 -> 611 ops, 60.69 -> 59.01 ms a chunk, NoC entries -10.5%.
+
+**What it took.** Rank-5 views alone (the rule's head-major blocks viewed instead of copied) planned -0.9%: the per-head
+norm had already laid q and k out by (token, head), so the widen stayed a row gather. A meter on `repack_many` before any
+build (22% of its tiles whole, all in one already-cheap op) killed a general whole-tile path (failed-approaches).
+
+**Not run:** the whole model; Qwen3.5 on a card (its forward changes the same way; its model gates are silicon-only and not
+must-run). Gates (ttsim): `step325_delta_rule`, `step341_chunkwise_delta_rule`, `step370_grouped_rms_norm`, `step401_delta_wy`.
 
 ## Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept (2026-12-21, card 0)
 
