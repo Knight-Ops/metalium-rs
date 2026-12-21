@@ -32,6 +32,11 @@ name = "counter_probe_b"
 path = "src/bin/counter_probe_b.rs"
 required-features = ["profile"]
 
+[[bin]]
+name = "dm_b_probe"
+path = "src/bin/dm_b_probe.rs"
+required-features = ["profile"]
+
 [dependencies]
 tt-isa = { path = "../tt-isa" }
 
