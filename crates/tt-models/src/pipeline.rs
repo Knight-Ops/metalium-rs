@@ -448,7 +448,6 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         plan: Option<Schedule>,
     ) -> Result<Vec<OutputPayload>, GenerateError> {
         check_request(prompt, 1, self.shapes.max_len)?;
-        self.stages[0].model.prefetch_host_rows(prompt);
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let plan = plan.unwrap_or_else(|| Schedule::new(&[0, 1], chunks.len()));
         self.times.borrow_mut().clear();
@@ -470,6 +469,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 let mut made = ahead
                     .take()
                     .and_then(|made| made.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                // The rest of the prompt's rows once the first chunk's are made, so that its reads
+                // do not queue behind theirs (`FixedShapeDecoder::prefetch_host_rows`).
+                if let Some(first) = enters(0).filter(|_| i == 0) {
+                    let first = chunks[first.chunk];
+                    model.prefetch_host_rows(prompt, first.start + first.n);
+                }
                 ahead = enters(i + 1).map(|v| scope.spawn(move || rows(v)));
                 let passes = slot.map(|v| {
                     v.map(|v| {

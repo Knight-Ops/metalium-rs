@@ -1323,12 +1323,13 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
         self.host_rows_width()
     }
 
-    fn prefetch_host_rows(&self, tokens: &[i32]) {
-        if self.host_rows() == 0 {
+    fn prefetch_host_rows(&self, tokens: &[i32], from: usize) {
+        if self.host_rows() == 0 || from >= tokens.len() {
             return;
         }
         if let Some(table) = &self.table {
-            let ids = self.hash.ids(&mut self.hash.context(), &host_ids(tokens));
+            let mut ids = self.hash.ids(&mut self.hash.context(), &host_ids(tokens));
+            ids.drain(..from * self.hash.heads());
             table.clone().prefetch(ids);
         }
     }

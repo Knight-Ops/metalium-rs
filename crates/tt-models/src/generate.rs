@@ -701,11 +701,15 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
         0
     }
 
-    /// Start fetching the host's rows of a prompt (`tokens`, from its sequence's start) in the
-    /// background and return at once, for a decoder whose rows are read from storage (ADR 0007):
-    /// each chunk's own [`Self::host_input`] then finds them in memory. Nothing by default.
-    fn prefetch_host_rows(&self, tokens: &[i32]) {
-        let _ = tokens;
+    /// Start fetching the host's rows of a prompt's tokens from `from` on (`tokens`, from its
+    /// sequence's start) in the background and return at once, for a decoder whose rows are read
+    /// from storage (ADR 0007): each later chunk's own [`Self::host_input`] then finds them in
+    /// memory. Begun once the first chunk's rows are made ([`with_rows_ahead`]): begun beside them,
+    /// the prompt's reads were queued with the first chunk's, which waited for many of them (a
+    /// cold, fresh 8,192-token prompt's first chunk 174 ms against 42-50 ms warm). Nothing by
+    /// default.
+    fn prefetch_host_rows(&self, tokens: &[i32], from: usize) {
+        let _ = (tokens, from);
     }
 
     /// The host's rows of `tokens`, which follow `history` in their sequence: `tokens.len()` rows
@@ -863,6 +867,9 @@ fn with_rows_ahead<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
             let made = ahead.take().expect("every chunk's rows are begun");
             let made = made.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             burn_tt::profile::host_inputs_took(t0.elapsed());
+            if i == 0 {
+                model.prefetch_host_rows(prompt, chunk.start + chunk.n);
+            }
             ahead = make(i + 1);
             each(chunk, made)?;
         }
@@ -1903,7 +1910,6 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// token. Whatever the cache held is overwritten as it is reached.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
         check_request(prompt, 1, self.shapes.max_len)?;
-        self.model.prefetch_host_rows(prompt);
         let mut out = None;
         self.start_prompt()?;
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
@@ -2079,7 +2085,6 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
         check_request(prompt, 1, self.shapes.max_len)?;
-        self.model.prefetch_host_rows(prompt);
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let last = chunks.last().map(|chunk| chunk.start);
         *self.history.lock().unwrap() = prompt.to_vec();
