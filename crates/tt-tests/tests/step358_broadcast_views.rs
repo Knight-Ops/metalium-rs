@@ -262,3 +262,137 @@ fn a_flash_combines_weights_are_read_as_columns() {
         }
     })
 }
+
+/// The broadcast's row-gather jobs `f` ran.
+fn gathers<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let (out, report) = burn_tt::with_report(f);
+    let jobs = report.op("broadcast/expand").map_or(0, |s| s.jobs);
+    (out, jobs)
+}
+
+fn ints(seed: u64, n: usize, scale: f32) -> Vec<i32> {
+    floats(seed, n, scale, true)
+        .into_iter()
+        .map(|v| v as i32)
+        .collect()
+}
+
+fn tt_int<const D: usize>(
+    v: &[i32],
+    shape: [usize; D],
+    d: &TtDevice,
+) -> Tensor<TtBackend, D, burn::tensor::Int> {
+    Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
+}
+
+fn flex_int<const D: usize>(v: &[i32], shape: [usize; D]) -> Tensor<Flex, D, burn::tensor::Int> {
+    Tensor::from_data(TensorData::new(v.to_vec(), shape), &FlexDevice)
+}
+
+fn int_values<B: burn::tensor::backend::Backend, const D: usize>(
+    t: Tensor<B, D, burn::tensor::Int>,
+) -> Vec<i64> {
+    t.into_data().iter::<i64>().collect()
+}
+
+/// Integer and Boolean `expand`s are views as F32's are: a gated delta rule's causal mask (a
+/// `[32, 32]` compare unsqueezed to `[1, 1, 32, 32]`, expanded over `[1, h, 32, 32]`) read by a
+/// `mask_fill` as a block of whole tile rows, with no copy; the same bits as the copy and
+/// burn-flex.
+#[test]
+fn an_integer_compares_mask_expanded_is_read_as_a_block() {
+    with_device(Config::default(), |d| {
+        let (h, c) = (6, 32);
+        for whole in [true, false] {
+            let x = floats(51, h * c * c, 9.0, whole);
+            for offset in [0i64, 1] {
+                let run = |view: bool| {
+                    let index = Tensor::<TtBackend, 1, burn::tensor::Int>::arange(0..c as i64, &d);
+                    let row = index.clone().reshape([c, 1]).expand([c, c]);
+                    let col = index.reshape([1, c]).expand([c, c]);
+                    let above = col.greater(row.sub_scalar(offset)).unsqueeze::<4>();
+                    let above = above.expand([1, h, c, c]);
+                    let above = if view {
+                        above
+                    } else {
+                        above.swap_dims(0, 1).swap_dims(0, 1)
+                    };
+                    tt(&x, [1, h, c, c], &d).mask_fill(above, 0.0)
+                };
+                let what = format!("offset {offset} whole {whole}");
+                let (got, jobs) = gathers(|| bits(run(true)));
+                let (copy, copy_jobs) = gathers(|| bits(run(false)));
+                assert_eq!(got, copy, "{what}: against the copy");
+                assert!(
+                    jobs < copy_jobs,
+                    "{what}: the view ran {jobs} gather jobs, the copy {copy_jobs}"
+                );
+                let index = Tensor::<Flex, 1, burn::tensor::Int>::arange(0..c as i64, &FlexDevice);
+                let above = index
+                    .clone()
+                    .reshape([1, c])
+                    .expand([c, c])
+                    .greater(index.reshape([c, 1]).expand([c, c]).sub_scalar(offset))
+                    .unsqueeze::<4>()
+                    .expand([1, h, c, c]);
+                let want = bits(flex(&x, [1, h, c, c]).mask_fill(above, 0.0));
+                assert_eq!(got, want, "{what}: against burn-flex");
+            }
+        }
+    })
+}
+
+/// A cache's causal mask over a chunk (`kv_cache::chunk_write_within`'s `later`): the attended
+/// positions `[1, len]` and the chunk's own `[c, 1]`, both expanded to `[c, len]` and compared.
+/// Both views: one copy (the row's), the column read as the kernel's own. The rows (`c`) and the
+/// columns (`len`) ragged, the compare then counted along each row (a reduction over the
+/// padding) and summed against the mask made from copies and burn-flex.
+#[test]
+fn a_ragged_compare_of_two_integer_views_copies_one() {
+    with_device(Config::default(), |d| {
+        let (c, len) = (50, 70);
+        let attended = ints(61, len, 40.0);
+        let own = ints(62, c, 40.0);
+        let run = |view: bool| {
+            let a = tt_int(&attended, [1, len], &d)
+                .add_scalar(1)
+                .expand([c, len]);
+            let o = tt_int(&own, [c, 1], &d).add_scalar(1).expand([c, len]);
+            let (a, o) = if view {
+                (a, o)
+            } else {
+                (
+                    a.swap_dims(0, 1).swap_dims(0, 1),
+                    o.swap_dims(0, 1).swap_dims(0, 1),
+                )
+            };
+            let later = a.greater(o).int();
+            (later.clone().sum_dim(1), later)
+        };
+        let ((got_sums, got), jobs) = gathers(|| {
+            let (s, m) = run(true);
+            (int_values(s), int_values(m))
+        });
+        let ((copy_sums, copy), copy_jobs) = gathers(|| {
+            let (s, m) = run(false);
+            (int_values(s), int_values(m))
+        });
+        assert_eq!(got, copy, "the mask, against the copy");
+        assert_eq!(got_sums, copy_sums, "its row counts, against the copy");
+        assert!(
+            jobs < copy_jobs,
+            "the views ran {jobs} gather jobs, the copies {copy_jobs}"
+        );
+        let later = flex_int(&attended, [1, len])
+            .add_scalar(1)
+            .expand([c, len])
+            .greater(flex_int(&own, [c, 1]).add_scalar(1).expand([c, len]))
+            .int();
+        assert_eq!(
+            got_sums,
+            int_values(later.clone().sum_dim(1)),
+            "row counts against burn-flex"
+        );
+        assert_eq!(got, int_values(later), "the mask against burn-flex");
+    })
+}
