@@ -36,8 +36,10 @@
 //! not either); **sparse** where each unit of the next op depends on some, not all, of the units
 //! since; **full** otherwise.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tt_isa::dm::{op, record};
 
@@ -358,15 +360,19 @@ pub enum Class {
     Full,
 }
 
+/// Per-unit dependency list for one op: sorted `(unit, sorted (peer, dep_op))` pairs.
+type OpDeps = Vec<(u16, Vec<(u16, u32)>)>;
+
 /// What [`analyse`] found for one capture.
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     /// Per op: its label, its first list's name and the units it ran on.
     pub ops: Vec<(&'static str, &'static str, Vec<u16>)>,
     /// Per op `k`, per unit `u` it ran on: the latest op of each other unit `p` it must follow
-    /// by its own moves. Every op after a move that could not be placed must also follow what
-    /// [`Analysis::floor`] names; [`Analysis::deps_of`] gives the two together.
-    deps: Vec<BTreeMap<u16, BTreeMap<u16, u32>>>,
+    /// by its own moves (sorted by `u`, and each inner slice sorted by `p`). Every op after a
+    /// move that could not be placed must also follow what [`Analysis::floor`] names;
+    /// [`Analysis::deps_of`] gives the two together.
+    deps: Vec<OpDeps>,
     /// Per op `k`: the latest unplaced move before it, as an index into `floors`, if any.
     floor_of: Vec<Option<u32>>,
     /// Each unplaced move's floor: the latest op of every unit then ([`NONE`] for a unit that had
@@ -395,7 +401,10 @@ impl Analysis {
     /// Op `k`'s dependencies, per unit it ran on: the latest op of each other unit it must follow,
     /// by its own moves and by every unplaced move before it.
     pub fn deps_of(&self, k: usize) -> BTreeMap<u16, BTreeMap<u16, u32>> {
-        let mut out = self.deps[k].clone();
+        let mut out: BTreeMap<u16, BTreeMap<u16, u32>> = self.deps[k]
+            .iter()
+            .map(|(u, d)| (*u, d.iter().copied().collect()))
+            .collect();
         if let Some(f) = self.floor_of[k] {
             let floor = &self.floors[f as usize];
             for (&u, d) in out.iter_mut() {
@@ -464,40 +473,289 @@ impl Analysis {
     }
 }
 
+/// Where `space` lives in a flat per-space array: GDDR channels `0..256`, unit L1s `256..512`.
+#[inline]
+fn space_index(space: Space) -> usize {
+    match space {
+        Space::Gddr(c) => usize::from(c),
+        Space::L1(u) => 256 + usize::from(u),
+    }
+}
+
+const MAX_SPACES: usize = 512;
+
+/// Sort and merge overlapping or adjacent `[lo, hi)` intervals in place.
+fn merge_intervals(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.len() < 2 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut out = 0usize;
+    for i in 0..ranges.len() {
+        let (lo, hi) = ranges[i];
+        if out > 0 && lo <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(hi);
+        } else {
+            ranges[out] = (lo, hi);
+            out += 1;
+        }
+    }
+    ranges.truncate(out);
+}
+
+/// Whether `[lo, hi)` (`lo < hi`) overlaps any interval in sorted disjoint `tracked`.
+#[inline]
+fn overlaps_any(tracked: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    let i = tracked.partition_point(|&(_, end)| end <= lo);
+    i < tracked.len() && tracked[i].0 < hi
+}
+
+/// Flat per-unit dependency accumulator for a single `(op, unit)` (at most 256 units).
+#[derive(Clone)]
+struct DepAcc {
+    mask: Units,
+    vals: [u32; 256],
+}
+
+impl Default for DepAcc {
+    fn default() -> Self {
+        Self {
+            mask: Units::default(),
+            vals: [0; 256],
+        }
+    }
+}
+
+impl DepAcc {
+    #[inline]
+    fn clear(&mut self) {
+        self.mask = Units::default();
+    }
+
+    #[inline]
+    fn need(&mut self, p: u16, j: u32) {
+        let idx = usize::from(p);
+        if self.mask.contains(p) {
+            if j > self.vals[idx] {
+                self.vals[idx] = j;
+            }
+        } else {
+            self.mask.insert(p);
+            self.vals[idx] = j;
+        }
+    }
+}
+
+/// Dense reader table for segments read by 5 or more units (at most 256 units).
+#[derive(Clone, Debug)]
+struct ReaderMap {
+    mask: Units,
+    ops: [u32; 256],
+}
+
+impl PartialEq for ReaderMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.mask == other.mask
+            && self
+                .mask
+                .all(|u| self.ops[usize::from(u)] == other.ops[usize::from(u)])
+    }
+}
+
+impl Eq for ReaderMap {}
+
+/// Each unit's latest reader op on a segment since its last write. Canonical by cardinality
+/// (`Empty` = 0, `Small` = 1..=4 sorted by unit, `Many` >= 5), so `PartialEq` is exact. `Many`
+/// uses `Rc` copy-on-write so segment splits do not clone 1 KiB reader tables unnecessarily.
+#[derive(Clone, Debug, Default)]
+enum Readers {
+    #[default]
+    Empty,
+    Small {
+        len: u8,
+        units: [u16; 4],
+        ops: [u32; 4],
+    },
+    Many(Rc<ReaderMap>),
+}
+
+impl PartialEq for Readers {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (
+                Self::Small {
+                    len: l1,
+                    units: u1,
+                    ops: o1,
+                },
+                Self::Small {
+                    len: l2,
+                    units: u2,
+                    ops: o2,
+                },
+            ) => {
+                let n = usize::from(*l1);
+                l1 == l2 && u1[..n] == u2[..n] && o1[..n] == o2[..n]
+            }
+            (Self::Many(a), Self::Many(b)) => Rc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Readers {}
+
+impl Readers {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    #[inline]
+    fn has(&self, u: u16, k: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Small { len, units, ops } => {
+                let n = usize::from(*len);
+                for i in 0..n {
+                    if units[i] == u {
+                        return ops[i] == k;
+                    }
+                }
+                false
+            }
+            Self::Many(m) => m.mask.contains(u) && m.ops[usize::from(u)] == k,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, u: u16, k: u32) {
+        match self {
+            Self::Empty => {
+                *self = Self::Small {
+                    len: 1,
+                    units: [u, 0, 0, 0],
+                    ops: [k, 0, 0, 0],
+                };
+            }
+            Self::Small { len, units, ops } => {
+                let n = usize::from(*len);
+                let mut pos = n;
+                for i in 0..n {
+                    if units[i] == u {
+                        ops[i] = k;
+                        return;
+                    }
+                    if units[i] > u {
+                        pos = i;
+                        break;
+                    }
+                }
+                if n < 4 {
+                    for i in (pos..n).rev() {
+                        units[i + 1] = units[i];
+                        ops[i + 1] = ops[i];
+                    }
+                    units[pos] = u;
+                    ops[pos] = k;
+                    *len += 1;
+                } else {
+                    let mut map = ReaderMap {
+                        mask: Units::default(),
+                        ops: [0; 256],
+                    };
+                    for i in 0..4 {
+                        map.mask.insert(units[i]);
+                        map.ops[usize::from(units[i])] = ops[i];
+                    }
+                    map.mask.insert(u);
+                    map.ops[usize::from(u)] = k;
+                    *self = Self::Many(Rc::new(map));
+                }
+            }
+            Self::Many(rc) => {
+                if rc.mask.contains(u) && rc.ops[usize::from(u)] == k {
+                    return;
+                }
+                let map = Rc::make_mut(rc);
+                map.mask.insert(u);
+                map.ops[usize::from(u)] = k;
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(u16, u32)) {
+        match self {
+            Self::Empty => {}
+            Self::Small { len, units, ops } => {
+                for i in 0..usize::from(*len) {
+                    f(units[i], ops[i]);
+                }
+            }
+            Self::Many(m) => {
+                m.mask.for_each(|u| f(u, m.ops[usize::from(u)]));
+            }
+        }
+    }
+}
+
 /// A segment of an address space: the last writer and each unit's latest reader since.
 #[derive(Clone, Debug, Default)]
 struct Seg {
     end: u64,
     writer: Option<(u16, u32)>,
-    readers: Vec<(u16, u32)>,
+    readers: Readers,
 }
 
-/// Per space, segments by start; only the ranges some op writes are tracked (a range nothing
-/// writes orders nothing). A space's map is at its index ([`Memory::index`]).
-#[derive(Default)]
-struct Memory {
-    spaces: Vec<BTreeMap<u64, Seg>>,
+impl Seg {
+    #[inline]
+    fn has_read(&self, u: u16, k: u32) -> bool {
+        self.writer == Some((u, k)) || self.readers.has(u, k)
+    }
+
+    #[inline]
+    fn same_state(&self, other: &Self) -> bool {
+        self.writer == other.writer && self.readers == other.readers
+    }
 }
 
-impl Memory {
-    /// Where `space`'s map is: a channel's at its number, a unit's L1 after every channel's.
-    fn index(space: Space) -> usize {
-        match space {
-            Space::Gddr(c) => usize::from(c),
-            Space::L1(u) => 256 + usize::from(u),
+/// Tracked segments for one address space: only ranges some op writes are present (a range
+/// nothing writes orders nothing). Seeded from maximal disjoint written intervals and kept
+/// coalesced across writes and identical-state reads.
+struct SpaceMemory {
+    map: BTreeMap<u64, Seg>,
+    scratch: Vec<(u64, u64)>,
+}
+
+impl SpaceMemory {
+    fn from_intervals(intervals: &[(u64, u64)]) -> Self {
+        let map = intervals
+            .iter()
+            .map(|&(lo, hi)| {
+                (
+                    lo,
+                    Seg {
+                        end: hi,
+                        writer: None,
+                        readers: Readers::Empty,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            map,
+            scratch: Vec::new(),
         }
     }
 
-    /// `space`'s map, made empty if it is not yet.
-    fn map(&mut self, space: Space) -> &mut BTreeMap<u64, Seg> {
-        let i = Self::index(space);
-        if self.spaces.len() <= i {
-            self.spaces.resize_with(i + 1, BTreeMap::new);
-        }
-        &mut self.spaces[i]
-    }
-
-    /// Split so that a segment starts at `at`, if one covers it.
+    /// Split so that a segment starts at `at`, if one strictly covers it.
     fn split(map: &mut BTreeMap<u64, Seg>, at: u64) {
         let Some((&start, seg)) = map.range(..at).next_back() else {
             return;
@@ -509,81 +767,175 @@ impl Memory {
         }
     }
 
-    /// Op `k` on unit `u` touches `lo..hi`: the other units' earlier ops it must follow go to
-    /// `deps`. Reads the segments without splitting them (a split changes no segment's writer
-    /// or readers).
-    fn depends(
-        &self,
-        space: Space,
-        range: std::ops::Range<u64>,
-        write: bool,
-        u: u16,
-        deps: &mut BTreeMap<u16, u32>,
-    ) {
-        let (lo, hi) = (range.start, range.end);
-        let Some(map) = self.spaces.get(Self::index(space)) else {
-            return;
-        };
-        let mut need = |p: u16, j: u32| {
-            if p != u {
-                let e = deps.entry(p).or_insert(j);
-                *e = (*e).max(j);
-            }
-        };
-        let mut see = |seg: &Seg| {
-            if let Some((p, j)) = seg.writer {
-                need(p, j);
-            }
-            if write {
-                for &(p, j) in &seg.readers {
-                    need(p, j);
-                }
-            }
-        };
-        if lo >= hi {
+    /// Op `k` on unit `u` touches `lo..hi`: earlier ops it may need to follow go into `acc`
+    /// (caller excludes `u` itself when draining `acc`). Reads segments without splitting.
+    fn depends(&self, lo: u64, hi: u64, write: bool, acc: &mut DepAcc) {
+        if lo >= hi || self.map.is_empty() {
             return;
         }
-        if let Some((_, seg)) = map.range(..=lo).next_back() {
+        let mut see = |seg: &Seg| {
+            if let Some((p, j)) = seg.writer {
+                acc.need(p, j);
+            }
+            if write {
+                seg.readers.for_each(|p, j| acc.need(p, j));
+            }
+        };
+        if let Some((_, seg)) = self.map.range(..=lo).next_back() {
             if seg.end > lo {
                 see(seg);
+                if seg.end >= hi {
+                    return;
+                }
             }
         }
         use std::ops::Bound::{Excluded, Included};
-        for (_, seg) in map.range((Excluded(lo), Included(hi.saturating_sub(1)))) {
+        for (_, seg) in self.map.range((Excluded(lo), Included(hi - 1))) {
             see(seg);
         }
     }
 
     /// Op `k` on unit `u` touches `lo..hi`: recorded (after every unit of the op has found its
     /// dependencies: an op's units run together, and none follows another's share of it).
-    fn record(
-        &mut self,
-        space: Space,
-        range: std::ops::Range<u64>,
-        write: bool,
-        (u, k): (u16, u32),
-    ) {
-        let (lo, hi) = (range.start, range.end);
-        let Some(map) = self.spaces.get_mut(Self::index(space)) else {
-            return;
-        };
-        if map.is_empty() {
+    /// Coalesces contiguous tracked spans on writes and adjacent identical segments on reads,
+    /// preserving untracked gaps exactly.
+    fn record(&mut self, lo: u64, hi: u64, write: bool, u: u16, k: u32) {
+        if lo >= hi || self.map.is_empty() {
             return;
         }
-        Self::split(map, lo);
-        Self::split(map, hi);
-        for (_, seg) in map.range_mut(lo..hi) {
-            if write {
-                seg.writer = Some((u, k));
-                seg.readers.clear();
-            } else {
-                match seg.readers.iter_mut().find(|r| r.0 == u) {
-                    Some(r) => r.1 = k,
-                    None => seg.readers.push((u, k)),
+        if write {
+            if let Some((&s, seg)) = self.map.range(..=lo).next_back() {
+                if seg.end >= hi {
+                    if seg.writer == Some((u, k)) && seg.readers.is_empty() {
+                        return;
+                    }
+                    if s == lo && seg.end == hi {
+                        let seg = self.map.get_mut(&s).unwrap();
+                        seg.writer = Some((u, k));
+                        seg.readers.clear();
+                        return;
+                    }
+                }
+            }
+            Self::split(&mut self.map, lo);
+            Self::split(&mut self.map, hi);
+            self.scratch.clear();
+            for (&s, seg) in self.map.range(lo..hi) {
+                self.scratch.push((s, seg.end));
+            }
+            match self.scratch.len() {
+                0 => {}
+                1 => {
+                    let seg = self.map.get_mut(&self.scratch[0].0).unwrap();
+                    seg.writer = Some((u, k));
+                    seg.readers.clear();
+                }
+                _ => {
+                    let mut i = 0;
+                    while i < self.scratch.len() {
+                        let span_start = self.scratch[i].0;
+                        let mut span_end = self.scratch[i].1;
+                        let mut j = i + 1;
+                        while j < self.scratch.len() && self.scratch[j].0 == span_end {
+                            span_end = self.scratch[j].1;
+                            self.map.remove(&self.scratch[j].0);
+                            j += 1;
+                        }
+                        let seg = self.map.get_mut(&span_start).unwrap();
+                        seg.end = span_end;
+                        seg.writer = Some((u, k));
+                        seg.readers.clear();
+                        i = j;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Read (`write == false`): avoid splitting a covering segment that already records `(u, k)`.
+        if let Some((&s, seg)) = self.map.range(..=lo).next_back() {
+            if seg.end >= hi {
+                if seg.has_read(u, k) {
+                    return;
+                }
+                if s == lo && seg.end == hi {
+                    self.map.get_mut(&s).unwrap().readers.set(u, k);
+                    return;
                 }
             }
         }
+        let split_lo = self
+            .map
+            .range(..lo)
+            .next_back()
+            .is_some_and(|(_, seg)| seg.end > lo && !seg.has_read(u, k));
+        if split_lo {
+            Self::split(&mut self.map, lo);
+        }
+        let split_hi = self
+            .map
+            .range(..hi)
+            .next_back()
+            .is_some_and(|(_, seg)| seg.end > hi && !seg.has_read(u, k));
+        if split_hi {
+            Self::split(&mut self.map, hi);
+        }
+        let mut same_writer_adj = false;
+        let mut prev = (0u64, None);
+        for (count, (&s, seg)) in self.map.range_mut(lo..hi).enumerate() {
+            if seg.writer != Some((u, k)) {
+                seg.readers.set(u, k);
+            }
+            if count > 0 && prev.0 == s && prev.1 == seg.writer {
+                same_writer_adj = true;
+            }
+            prev = (seg.end, seg.writer);
+        }
+        if same_writer_adj {
+            let mut merges: Vec<(u64, u64)> = Vec::new();
+            self.scratch.clear();
+            let mut keep: Option<(u64, u64, &Seg)> = None;
+            for (&s, seg) in self.map.range(lo..hi) {
+                if let Some((ks, ke, kseg)) = keep {
+                    if ke == s && kseg.same_state(seg) {
+                        keep = Some((ks, seg.end, kseg));
+                        self.scratch.push((s, 0));
+                        match merges.last_mut() {
+                            Some(last) if last.0 == ks => last.1 = seg.end,
+                            _ => merges.push((ks, seg.end)),
+                        }
+                        continue;
+                    }
+                }
+                keep = Some((s, seg.end, seg));
+            }
+            for &(rm, _) in &self.scratch {
+                self.map.remove(&rm);
+            }
+            for (ks, new_end) in merges {
+                self.map.get_mut(&ks).unwrap().end = new_end;
+            }
+        }
     }
+}
+
+/// One range access bucketed by address space.
+#[derive(Clone, Copy)]
+struct SpaceAccess {
+    op: u32,
+    unit: u16,
+    write: bool,
+    lo: u64,
+    hi: u64,
+}
+
+/// One dependency edge discovered by a per-space walk: in `op`, `unit` must follow `peer`'s `dep_op`.
+#[derive(Clone, Copy)]
+struct DepEdge {
+    op: u32,
+    unit: u16,
+    peer: u16,
+    dep_op: u32,
 }
 
 /// The footprint of the stream range `range` of a captured unit `uc`, its pair calls' sections
@@ -769,23 +1121,27 @@ fn unseen_tensors(
 }
 
 /// A set of a session's units (at most 256).
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Units([u64; 4]);
 
 impl Units {
+    #[inline]
     fn insert(&mut self, u: u16) {
         self.0[usize::from(u) / 64] |= 1 << (u % 64);
     }
 
+    #[inline]
     fn contains(&self, u: u16) -> bool {
         self.0[usize::from(u) / 64] & (1 << (u % 64)) != 0
     }
 
+    #[inline]
     fn without(mut self, u: u16) -> Self {
         self.0[usize::from(u) / 64] &= !(1 << (u % 64));
         self
     }
 
+    #[inline]
     fn minus(mut self, other: &Units) -> Self {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a &= !b;
@@ -793,12 +1149,38 @@ impl Units {
         self
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         self.0.iter().all(|&w| w == 0)
     }
 
-    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        (0..256u16).filter(|&u| self.contains(u))
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(u16)) {
+        for (i, &word) in self.0.iter().enumerate() {
+            let mut w = word;
+            let base = (i * 64) as u16;
+            while w != 0 {
+                let tz = w.trailing_zeros() as u16;
+                f(base + tz);
+                w &= w - 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn all(&self, mut f: impl FnMut(u16) -> bool) -> bool {
+        for (i, &word) in self.0.iter().enumerate() {
+            let mut w = word;
+            let base = (i * 64) as u16;
+            while w != 0 {
+                let tz = w.trailing_zeros() as u16;
+                if !f(base + tz) {
+                    return false;
+                }
+                w &= w - 1;
+            }
+        }
+        true
     }
 }
 
@@ -934,6 +1316,139 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + 
     })
 }
 
+/// Per space (indexed by [`space_index`]), the maximal disjoint intervals written anywhere in
+/// `feet`. Spaces with no writes are empty.
+fn build_tracked_segments(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<Vec<(u64, u64)>> {
+    let collect_chunk = |chunk: &[BTreeMap<u16, Vec<Access>>]| -> Vec<Vec<(u64, u64)>> {
+        let mut by_space: Vec<Vec<(u64, u64)>> = vec![Vec::new(); MAX_SPACES];
+        for per in chunk {
+            for a in per.values().flatten() {
+                if let Access::Range {
+                    space,
+                    lo,
+                    hi,
+                    write: true,
+                } = *a
+                {
+                    if lo < hi {
+                        by_space[space_index(space)].push((lo, hi));
+                    }
+                }
+            }
+        }
+        for ranges in &mut by_space {
+            merge_intervals(ranges);
+        }
+        by_space
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(feet.len() / 64)
+        .max(1);
+    if threads == 1 {
+        return collect_chunk(feet);
+    }
+    let parts: Vec<Vec<Vec<(u64, u64)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let share = &feet[t * feet.len() / threads..(t + 1) * feet.len() / threads];
+                scope.spawn(move || collect_chunk(share))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a segment thread"))
+            .collect()
+    });
+    let mut by_space: Vec<Vec<(u64, u64)>> = vec![Vec::new(); MAX_SPACES];
+    for part in parts {
+        for (s, ranges) in part.into_iter().enumerate() {
+            if !ranges.is_empty() {
+                by_space[s].extend(ranges);
+            }
+        }
+    }
+    let active: Vec<usize> = (0..MAX_SPACES).filter(|&s| by_space[s].len() > 1).collect();
+    if active.len() <= 1 {
+        for s in active {
+            merge_intervals(&mut by_space[s]);
+        }
+    } else {
+        let work_threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(active.len());
+        let mut taken: Vec<(usize, Vec<(u64, u64)>)> = active
+            .into_iter()
+            .map(|s| (s, std::mem::take(&mut by_space[s])))
+            .collect();
+        std::thread::scope(|scope| {
+            let chunk_size = taken.len().div_ceil(work_threads);
+            for slice in taken.chunks_mut(chunk_size) {
+                scope.spawn(move || {
+                    for (_, ranges) in slice.iter_mut() {
+                        merge_intervals(ranges);
+                    }
+                });
+            }
+        });
+        for (s, ranges) in taken {
+            by_space[s] = ranges;
+        }
+    }
+    by_space
+}
+
+/// Walk all bucketed accesses of one active space `bucket` in `(op, unit)` order and return its
+/// dependency edges (sorted by `op` ascending).
+fn walk_space(
+    tracked: &[(u64, u64)],
+    chunks: &[Vec<Vec<SpaceAccess>>],
+    bucket: usize,
+) -> Vec<DepEdge> {
+    let mut mem = SpaceMemory::from_intervals(tracked);
+    let mut acc = DepAcc::default();
+    let mut edges = Vec::new();
+    for chunk in chunks {
+        let accesses = &chunk[bucket];
+        let mut i = 0;
+        while i < accesses.len() {
+            let op = accesses[i].op;
+            let mut j = i + 1;
+            while j < accesses.len() && accesses[j].op == op {
+                j += 1;
+            }
+            // Phase 1: find every unit's dependencies before any unit of `op` records its own.
+            let mut p = i;
+            while p < j {
+                let u = accesses[p].unit;
+                acc.clear();
+                while p < j && accesses[p].unit == u {
+                    let a = &accesses[p];
+                    mem.depends(a.lo, a.hi, a.write, &mut acc);
+                    p += 1;
+                }
+                let mask = acc.mask.without(u);
+                if !mask.is_empty() {
+                    mask.for_each(|peer| {
+                        edges.push(DepEdge {
+                            op,
+                            unit: u,
+                            peer,
+                            dep_op: acc.vals[usize::from(peer)],
+                        });
+                    });
+                }
+            }
+            // Phase 2: record all accesses of `op` in stream `(unit, access)` order.
+            for a in &accesses[i..j] {
+                mem.record(a.lo, a.hi, a.write, a.unit, op);
+            }
+            i = j;
+        }
+    }
+    edges
+}
+
 /// The dependencies and barrier classes of capture `c`, whose units are at `coords`. `in_l1`
 /// names the tensors a planned capture's residency plan moved into L1, whose declarations are not
 /// checked against the moves (the moves now name L1).
@@ -942,7 +1457,8 @@ pub(crate) fn analyse(
     coords: &[(u8, u8)],
     in_l1: &BTreeSet<crate::graph::TensorId>,
 ) -> Analysis {
-    assert!(coords.len() <= 256, "at most 256 units are analysed");
+    let n_units = coords.len().max(c.units.len());
+    assert!(n_units <= 256, "at most 256 units are analysed");
     let check_declared = !IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
     use crate::startup::{span, Stage};
     let stage = span(Stage::Footprints);
@@ -964,160 +1480,206 @@ pub(crate) fn analyse(
     }
     drop(stage);
     let stage = span(Stage::Segments);
-    // What is written anywhere: only those ranges are tracked.
-    let mut memory = Memory::default();
-    for per in &feet {
-        for a in per.values().flatten() {
-            if let Access::Range {
-                space,
-                lo,
-                hi,
-                write: true,
-            } = *a
-            {
-                let map = memory.map(space);
-                Memory::split(map, lo);
-                Memory::split(map, hi);
-                // Fill the gaps in `lo..hi` with fresh segments.
-                let mut at = lo;
-                let starts: Vec<(u64, u64)> = map.range(lo..hi).map(|(&s, g)| (s, g.end)).collect();
-                for (s, e) in starts {
-                    if s > at {
-                        map.insert(
-                            at,
-                            Seg {
-                                end: s,
-                                ..Seg::default()
-                            },
-                        );
-                    }
-                    at = at.max(e);
-                }
-                if at < hi {
-                    map.insert(
-                        at,
-                        Seg {
-                            end: hi,
-                            ..Seg::default()
-                        },
-                    );
-                }
-            }
-        }
-    }
+    // What is written anywhere: only those maximal disjoint ranges are tracked, without
+    // pre-splitting on every write boundary.
+    let tracked = build_tracked_segments(&feet);
     drop(stage);
     let stage = span(Stage::Dependencies);
-    // Each space's segments order only the moves in it: the spaces are dealt out to threads, each
-    // walking every op in order over its own (a move in another's space is nothing to it), and
-    // the dependencies each finds are max-merged (trace-build.md (b): one pass over all of them
-    // was most of a two-card Qwen4 build's analysis).
-    let shares = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 16);
-    let mut parts: Vec<Memory> = (0..shares).map(|_| Memory::default()).collect();
-    for (i, map) in std::mem::take(&mut memory.spaces).into_iter().enumerate() {
-        if map.is_empty() {
-            continue;
+    // Each space's segments order only the moves in it: partition all accesses once by active
+    // space (dropping reads that miss every tracked interval of their space), then process each
+    // non-empty space independently with dynamic longest-first scheduling across host threads.
+    let active_spaces: Vec<usize> = (0..tracked.len())
+        .filter(|&s| !tracked[s].is_empty())
+        .collect();
+    let all_edges: Vec<Vec<DepEdge>> = if active_spaces.is_empty() {
+        Vec::new()
+    } else {
+        let mut bucket_of = [u16::MAX; MAX_SPACES];
+        for (b, &s) in active_spaces.iter().enumerate() {
+            bucket_of[s] = b as u16;
         }
-        let part = &mut parts[i % shares];
-        part.spaces.resize_with(i + 1, BTreeMap::new);
-        part.spaces[i] = map;
-    }
-    type Found = Vec<Vec<(u16, BTreeMap<u16, u32>)>>;
-    let walk = |mut part: Memory| -> Found {
-        let mut out = Vec::with_capacity(feet.len());
-        for (k, per) in feet.iter().enumerate() {
-            let mut found = Vec::new();
-            for (&u, accs) in per {
-                let mut d = BTreeMap::new();
-                for a in accs {
-                    if let Access::Range {
-                        space,
-                        lo,
-                        hi,
-                        write,
-                    } = *a
-                    {
-                        part.depends(space, lo..hi, write, u, &mut d);
+        let n_buckets = active_spaces.len();
+        let bucket_chunk =
+            |start_op: usize, chunk: &[BTreeMap<u16, Vec<Access>>]| -> Vec<Vec<SpaceAccess>> {
+                let mut local: Vec<Vec<SpaceAccess>> = vec![Vec::new(); n_buckets];
+                for (off, per) in chunk.iter().enumerate() {
+                    let op = (start_op + off) as u32;
+                    for (&unit, accs) in per {
+                        for a in accs {
+                            if let Access::Range {
+                                space,
+                                lo,
+                                hi,
+                                write,
+                            } = *a
+                            {
+                                if lo >= hi {
+                                    continue;
+                                }
+                                let s = space_index(space);
+                                let b = bucket_of[s];
+                                if b == u16::MAX {
+                                    continue;
+                                }
+                                if !write && !overlaps_any(&tracked[s], lo, hi) {
+                                    continue;
+                                }
+                                local[usize::from(b)].push(SpaceAccess {
+                                    op,
+                                    unit,
+                                    write,
+                                    lo,
+                                    hi,
+                                });
+                            }
+                        }
                     }
                 }
-                if !d.is_empty() {
-                    found.push((u, d));
-                }
-            }
-            for (&u, accs) in per {
-                for a in accs {
-                    if let Access::Range {
-                        space,
-                        lo,
-                        hi,
-                        write,
-                    } = *a
-                    {
-                        part.record(space, lo..hi, write, (u, k as u32));
-                    }
-                }
-            }
-            out.push(found);
-        }
-        out
-    };
-    let mut found: Vec<Found> = std::thread::scope(|scope| {
-        let walk = &walk;
-        let handles: Vec<_> = parts
-            .into_iter()
-            .map(|part| scope.spawn(move || walk(part)))
+                local
+            };
+        let bucket_threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(feet.len() / 64)
+            .max(1);
+        let chunks: Vec<Vec<Vec<SpaceAccess>>> = if bucket_threads == 1 {
+            vec![bucket_chunk(0, &feet)]
+        } else {
+            std::thread::scope(|scope| {
+                let bucket_chunk = &bucket_chunk;
+                let handles: Vec<_> = (0..bucket_threads)
+                    .map(|t| {
+                        let start = t * feet.len() / bucket_threads;
+                        let end = (t + 1) * feet.len() / bucket_threads;
+                        let share = &feet[start..end];
+                        scope.spawn(move || bucket_chunk(start, share))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a bucketing thread"))
+                    .collect()
+            })
+        };
+        let mut counts: Vec<(usize, usize)> = (0..n_buckets)
+            .filter_map(|b| {
+                let count: usize = chunks.iter().map(|c| c[b].len()).sum();
+                (count > 0).then_some((b, count))
+            })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("a dependency thread"))
-            .collect()
-    });
+        // Longest processing time first: heavy GDDR channels start immediately on distinct cores
+        // while lighter L1 spaces fill remaining cores.
+        counts.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        let total_accesses: usize = counts.iter().map(|&(_, c)| c).sum();
+        let walk_threads = if total_accesses < 512 || counts.len() <= 1 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(counts.len())
+                .max(1)
+        };
+        if walk_threads == 1 {
+            counts
+                .into_iter()
+                .filter_map(|(b, _)| {
+                    let edges = walk_space(&tracked[active_spaces[b]], &chunks, b);
+                    (!edges.is_empty()).then_some(edges)
+                })
+                .collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let order: Vec<usize> = counts.into_iter().map(|(b, _)| b).collect();
+            let tracked_ref = &tracked;
+            let active_ref = &active_spaces;
+            let chunks_ref = &chunks;
+            let order_ref = &order;
+            let next_ref = &next;
+            let per_thread: Vec<Vec<Vec<DepEdge>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..walk_threads)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut out = Vec::new();
+                            loop {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= order_ref.len() {
+                                    break;
+                                }
+                                let b = order_ref[idx];
+                                let edges = walk_space(&tracked_ref[active_ref[b]], chunks_ref, b);
+                                if !edges.is_empty() {
+                                    out.push(edges);
+                                }
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a dependency thread"))
+                    .collect()
+            });
+            per_thread.into_iter().flatten().collect()
+        }
+    };
     // The latest op each unit ran so far (`NONE`: none): what "everything" means for an unplaced
     // move.
-    let mut latest: Vec<u32> = vec![NONE; coords.len().max(c.units.len())];
-    let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
+    let mut latest: Vec<u32> = vec![NONE; n_units];
+    let mut deps_all: Vec<OpDeps> = Vec::with_capacity(feet.len());
     let mut floor_of: Vec<Option<u32>> = Vec::with_capacity(feet.len());
     let mut floors: Vec<Vec<u32>> = Vec::new();
+    let mut cursors: Vec<usize> = vec![0; all_edges.len()];
+    let mut unit_accs: Vec<DepAcc> = vec![DepAcc::default(); n_units];
     for (k, per) in feet.iter().enumerate() {
         let k32 = k as u32;
         floor_of.push(floors.len().checked_sub(1).map(|f| f as u32));
-        let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> =
-            per.keys().map(|&u| (u, BTreeMap::new())).collect();
-        for part in found.iter_mut() {
-            for (u, d) in std::mem::take(&mut part[k]) {
-                let into = op_deps.get_mut(&u).expect("a unit of the op");
-                if into.is_empty() {
-                    *into = d;
-                    continue;
+        let mut active_units = Units::default();
+        for (edges, cur) in all_edges.iter().zip(cursors.iter_mut()) {
+            while *cur < edges.len() && edges[*cur].op == k32 {
+                let e = edges[*cur];
+                let ui = usize::from(e.unit);
+                if !active_units.contains(e.unit) {
+                    active_units.insert(e.unit);
+                    unit_accs[ui].clear();
                 }
-                for (p, j) in d {
-                    let e = into.entry(p).or_insert(j);
-                    *e = (*e).max(j);
-                }
+                unit_accs[ui].need(e.peer, e.dep_op);
+                *cur += 1;
             }
         }
-        // An unplaced move follows every unit's latest op; the last of the op's units (in
-        // order) with one names the floor, as each one's replaced the one before.
-        let mut moved = None;
+        // An unplaced move follows every unit's latest op, and every unit of `k` with an unplaced
+        // move must be recorded at `k32` in the new floor so later ops (even on one of those
+        // units) wait for all the other units with unplaced moves in `k`.
+        let mut floor: Option<Vec<u32>> = None;
         for (&u, accs) in per {
             if !accs.iter().any(|a| matches!(a, Access::Unknown)) {
                 continue;
             }
-            moved = Some(u);
-            let d = op_deps.get_mut(&u).expect("a unit of the op");
+            floor.get_or_insert_with(|| latest.clone())[usize::from(u)] = k32;
+            let ui = usize::from(u);
+            if !active_units.contains(u) {
+                active_units.insert(u);
+                unit_accs[ui].clear();
+            }
             for (p, &j) in latest.iter().enumerate() {
                 let p = p as u16;
                 if j != NONE && p != u {
-                    let e = d.entry(p).or_insert(j);
-                    *e = (*e).max(j);
+                    unit_accs[ui].need(p, j);
                 }
             }
         }
-        if let Some(u) = moved {
-            let mut floor = latest.clone();
-            floor[usize::from(u)] = k32;
+        if let Some(floor) = floor {
             floors.push(floor);
+        }
+        let mut op_deps: Vec<(u16, Vec<(u16, u32)>)> = Vec::with_capacity(per.len());
+        for &u in per.keys() {
+            let mut d = Vec::new();
+            if active_units.contains(u) {
+                let acc = &unit_accs[usize::from(u)];
+                acc.mask.for_each(|p| {
+                    d.push((p, acc.vals[usize::from(p)]));
+                });
+            }
+            op_deps.push((u, d));
         }
         for &u in per.keys() {
             latest[usize::from(u)] = k32;
@@ -1151,17 +1713,20 @@ pub(crate) fn analyse(
         };
         let needs = deps
             .iter()
-            .any(|(&u, d)| d.values().any(|&j| j >= start) || !floor.without(u).is_empty());
+            .any(|(u, d)| d.iter().any(|&(_, j)| j >= start) || !floor.without(*u).is_empty());
         if !needs {
             classes.push(Class::Unneeded);
             continue;
         }
         let missing = since.minus(&floor);
-        let full = deps.iter().any(|(&u, d)| {
-            missing
-                .without(u)
-                .iter()
-                .all(|p| d.get(&p).is_some_and(|&j| j >= start))
+        let full = deps.iter().any(|(u, d)| {
+            let mut from = Units::default();
+            for &(p, j) in d {
+                if j >= start {
+                    from.insert(p);
+                }
+            }
+            missing.without(*u).minus(&from).is_empty()
         });
         classes.push(if full { Class::Full } else { Class::Sparse });
         start = k as u32;
@@ -1185,64 +1750,95 @@ pub(crate) fn analyse(
 /// none of what op `k` wrote on `u`. A move that cannot be placed touches everything; the last op
 /// has no next op here, so is `false`.
 fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
-    // Op `k + 1`'s footprint, merged: per space, disjoint ranges by start.
-    let touched = |per: &BTreeMap<u16, Vec<Access>>| {
-        let mut spaces: HashMap<Space, Vec<(u64, u64)>> = HashMap::new();
-        let mut anything = false;
-        for a in per.values().flatten() {
-            match *a {
-                Access::Range { space, lo, hi, .. } => {
-                    spaces.entry(space).or_default().push((lo, hi))
-                }
-                Access::Unknown => anything = true,
-            }
-        }
-        for ranges in spaces.values_mut() {
-            ranges.sort_unstable();
-            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-            for &(lo, hi) in ranges.iter() {
-                match merged.last_mut() {
-                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-                    _ => merged.push((lo, hi)),
-                }
-            }
-            *ranges = merged;
-        }
-        (spaces, anything)
-    };
-    let mut out = Vec::with_capacity(feet.len());
-    for (k, per) in feet.iter().enumerate() {
-        let next = feet.get(k + 1).map(touched);
-        let free = |accs: &[Access]| -> bool {
-            let Some((spaces, anything)) = &next else {
-                return false;
+    let run_range = |range: std::ops::Range<usize>| -> Vec<BTreeMap<u16, bool>> {
+        let mut spaces: Vec<Vec<(u64, u64)>> = vec![Vec::new(); MAX_SPACES];
+        let mut used: Vec<usize> = Vec::new();
+        let mut out = Vec::with_capacity(range.len());
+        for k in range {
+            let per = &feet[k];
+            let Some(next_per) = feet.get(k + 1) else {
+                out.push(per.keys().map(|&u| (u, false)).collect());
+                continue;
             };
-            if *anything {
-                return false;
+            for s in used.drain(..) {
+                spaces[s].clear();
             }
-            accs.iter().all(|a| match *a {
-                Access::Range {
-                    space,
-                    lo,
-                    hi,
-                    write,
-                } => {
-                    if !write {
-                        return true;
+            let mut anything = false;
+            for a in next_per.values().flatten() {
+                match *a {
+                    Access::Range { space, lo, hi, .. } => {
+                        let s = space_index(space);
+                        if s >= spaces.len() {
+                            spaces.resize_with(s + 1, Vec::new);
+                        }
+                        if spaces[s].is_empty() {
+                            used.push(s);
+                        }
+                        spaces[s].push((lo, hi));
                     }
-                    let Some(ranges) = spaces.get(&space) else {
-                        return true;
-                    };
-                    // The first range ending past `lo`: overlaps if it starts before `hi`.
-                    let i = ranges.partition_point(|&(_, end)| end <= lo);
-                    ranges.get(i).is_none_or(|&(start, _)| start >= hi)
+                    Access::Unknown => {
+                        anything = true;
+                        break;
+                    }
                 }
-                Access::Unknown => false,
-            })
-        };
-        out.push(per.iter().map(|(&u, accs)| (u, free(accs))).collect());
+            }
+            if anything {
+                out.push(per.keys().map(|&u| (u, false)).collect());
+                continue;
+            }
+            for &s in &used {
+                merge_intervals(&mut spaces[s]);
+            }
+            let free = |accs: &[Access]| -> bool {
+                accs.iter().all(|a| match *a {
+                    Access::Range {
+                        space,
+                        lo,
+                        hi,
+                        write,
+                    } => {
+                        if !write {
+                            return true;
+                        }
+                        let Some(ranges) = spaces.get(space_index(space)) else {
+                            return true;
+                        };
+                        if ranges.is_empty() {
+                            return true;
+                        }
+                        // The first range ending past `lo`: overlaps if it starts before `hi`.
+                        let i = ranges.partition_point(|&(_, end)| end <= lo);
+                        ranges.get(i).is_none_or(|&(start, _)| start >= hi)
+                    }
+                    Access::Unknown => false,
+                })
+            };
+            out.push(per.iter().map(|(&u, accs)| (u, free(accs))).collect());
+        }
+        out
+    };
+    let n = feet.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |t| t.get())
+        .min(n / 64)
+        .max(1);
+    if threads == 1 {
+        return run_range(0..n);
     }
-    out
+    std::thread::scope(|scope| {
+        let run_range = &run_range;
+        let shares: Vec<_> = (0..threads)
+            .map(|t| {
+                let start = t * n / threads;
+                let end = (t + 1) * n / threads;
+                scope.spawn(move || run_range(start..end))
+            })
+            .collect();
+        shares
+            .into_iter()
+            .flat_map(|h| h.join().expect("an unread thread"))
+            .collect()
+    })
 }
 
 /// A joined op's parts held to its moves (`docs/plans/inkling-vertical-slice.md`, the L2 half of
@@ -2081,6 +2677,7 @@ pub(crate) mod reference {
                 }
                 op_deps.insert(u, d);
             }
+            let mut unknown_floor: Option<BTreeMap<u16, u32>> = None;
             for (&u, accs) in per {
                 let mut none = BTreeMap::new();
                 for a in accs {
@@ -2095,10 +2692,13 @@ pub(crate) mod reference {
                     }
                 }
                 if accs.iter().any(|a| matches!(a, Access::Unknown)) {
-                    let mut all = latest.clone();
-                    all.insert(u, k32);
-                    last_unknown = Some(all);
+                    unknown_floor
+                        .get_or_insert_with(|| latest.clone())
+                        .insert(u, k32);
                 }
+            }
+            if let Some(all) = unknown_floor {
+                last_unknown = Some(all);
             }
             for &u in per.keys() {
                 latest.insert(u, k32);
@@ -3180,6 +3780,296 @@ mod tests {
             })
             .collect();
         same_as_reference(&capture(units, &ops), units, "the sweep's chain");
+    }
+
+    /// Multi-unit `Access::Unknown` soundness regression: when op `k` has `Access::Unknown` on
+    /// multiple units (directly or via `unseen_tensors`) and op `k + 1` runs only on the last of
+    /// those units with no tracked GDDR overlap, the barrier after op `k` must NOT be classified
+    /// `Unneeded` (and an op on a third unit must depend on every unknown unit of op `k`).
+    #[test]
+    fn multi_unit_unknown_keeps_barrier_for_every_unit() {
+        let _probes = probes_read();
+        use Class::*;
+        let unknown = [0xEE, 0, 0, 0, 0, 0, 0, 0];
+
+        // Case 1: op 0 has `Access::Unknown` on units 0 and 1; op 1 runs only on unit 1.
+        let c1 = capture(
+            2,
+            &[
+                vec![Some(vec![unknown]), Some(vec![unknown])],
+                vec![None, Some(vec![local()])],
+            ],
+        );
+        let a1 = analyse(&c1, &coords(2), &BTreeSet::new());
+        assert_eq!(a1.classes, [Full]);
+        assert_eq!(a1.deps_of(1)[&1], BTreeMap::from([(0, 0)]));
+        same_as_reference(&c1, 2, "multi-unit unknown at op 0");
+
+        // Case 2: op 1 (after a kept barrier, so `start == 1`) has `Access::Unknown` on units 0
+        // and 1; op 2 runs only on unit 1 with no range overlap.
+        let c2 = capture(
+            3,
+            &[
+                vec![None, None, Some(vec![write(0x4000)])],
+                vec![Some(vec![unknown]), Some(vec![unknown]), None],
+                vec![None, Some(vec![local()]), None],
+            ],
+        );
+        let a2 = analyse(&c2, &coords(3), &BTreeSet::new());
+        assert_eq!(a2.classes, [Full, Full]);
+        assert_eq!(a2.deps_of(2)[&1], BTreeMap::from([(0, 1), (2, 0)]));
+        same_as_reference(&c2, 3, "multi-unit unknown after kept barrier");
+
+        // Case 3: `unseen_tensors` pushes `Access::Unknown` onto every unit of op 0; op 1 runs
+        // only on unit 1.
+        let mut c3 = capture(
+            2,
+            &[
+                vec![Some(vec![local()]), Some(vec![local()])],
+                vec![None, Some(vec![local()])],
+            ],
+        );
+        c3.ops[0].desc = std::sync::Arc::new(crate::graph::OpDesc {
+            reads: vec![crate::graph::Declared::test(1, vec![(0, 0x40_0000, 64)])],
+            ..crate::graph::OpDesc::test()
+        });
+        let a3 = analyse(&c3, &coords(2), &BTreeSet::new());
+        assert_eq!(a3.unseen.len(), 1);
+        assert_eq!(a3.classes, [Full]);
+        assert_eq!(a3.deps_of(1)[&1], BTreeMap::from([(0, 0)]));
+        same_as_reference(&c3, 2, "multi-unit unseen tensor");
+
+        // Case 4: op 1 on unit 2 must depend on both unit 0 and unit 1 from op 0 (`Full`, not
+        // `Sparse`).
+        let c4 = capture(
+            3,
+            &[
+                vec![Some(vec![unknown]), Some(vec![unknown]), None],
+                vec![None, None, Some(vec![local()])],
+            ],
+        );
+        let a4 = analyse(&c4, &coords(3), &BTreeSet::new());
+        assert_eq!(a4.classes, [Full]);
+        assert_eq!(a4.deps_of(1)[&2], BTreeMap::from([(0, 0), (1, 0)]));
+        same_as_reference(&c4, 3, "multi-unit unknown seen by third unit");
+    }
+
+    /// `SpaceMemory` coalesces contiguous tracked spans on writes and adjacent identical segments
+    /// on reads, avoids splitting when a read is already recorded, preserves untracked gaps, and
+    /// handles `Readers` promotion (`Empty` -> `Small` -> `Many`) with copy-on-write splits.
+    #[test]
+    fn space_memory_coalesces_preserving_gaps_and_cow_readers() {
+        let mut mem = SpaceMemory::from_intervals(&[(0, 1000), (2000, 3000)]);
+        assert_eq!(mem.map.len(), 2);
+
+        // Fragment 0..1000 across 8 writers and 8 readers (promotes `Readers` to `Many`).
+        for i in 0..8u64 {
+            mem.record(i * 100, (i + 1) * 100, true, i as u16, i as u32 + 1);
+        }
+        for r in 0..8u16 {
+            mem.record(50, 950, false, r, 10 + u32::from(r));
+        }
+        assert!(mem.map.len() > 4);
+
+        // Split a `Many` segment and mutate one side: the other side must stay unchanged (COW).
+        mem.record(200, 250, false, 9, 50);
+        let mut acc_left = DepAcc::default();
+        mem.depends(200, 250, true, &mut acc_left);
+        assert!(acc_left.mask.contains(9) && acc_left.vals[9] == 50);
+        let mut acc_right = DepAcc::default();
+        mem.depends(250, 300, true, &mut acc_right);
+        assert!(!acc_right.mask.contains(9));
+        for r in 0..8u16 {
+            assert!(acc_right.mask.contains(r));
+            assert_eq!(acc_right.vals[usize::from(r)], 10 + u32::from(r));
+        }
+
+        // Write across both tracked spans and the untracked gap: collapses back to 2 segments,
+        // keeping the gap 1000..2000 untracked.
+        mem.record(0, 3000, true, 12, 100);
+        let spans: Vec<(u64, u64)> = mem.map.iter().map(|(&s, g)| (s, g.end)).collect();
+        assert_eq!(spans, vec![(0, 1000), (2000, 3000)]);
+
+        // Partial read splits 0..1000; subsequent broader read by the same unit coalesces back.
+        mem.record(0, 500, false, 3, 101);
+        assert_eq!(mem.map.len(), 3);
+        mem.record(0, 1000, false, 3, 102);
+        assert_eq!(mem.map.len(), 2);
+
+        // Re-reading an interior subrange already recorded for `(3, 102)` does not split.
+        mem.record(100, 400, false, 3, 102);
+        assert_eq!(mem.map.len(), 2);
+    }
+
+    /// A fragmented multi-op GDDR workload (varying-offset activation writes, broad channel-wide
+    /// indexed-style reads across > 5 units, untracked weight reads, and occasional multi-unit
+    /// `Access::Unknown`) matches `reference::analyse` field by field.
+    #[test]
+    fn fragmented_gddr_matches_reference() {
+        let _probes = probes_read();
+        let n = 12usize;
+        let ops_n = 80usize;
+        let mut x = 0x517c_c1b7_2722_0a95u64;
+        let mut next = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m.max(1)
+        };
+        let gddr = |op: u32, ch: u64, at: u64, len: u64| {
+            [op, ch as u32, 0, at as u32, 0x1000, len as u32, 0, 0]
+        };
+        let mut plan: Vec<Vec<Option<Vec<[u32; 8]>>>> = Vec::with_capacity(ops_n);
+        for k in 0..ops_n {
+            let mut per = Vec::with_capacity(n);
+            for u in 0..n {
+                let mut e = Vec::new();
+                // Untracked weight read in a high address range never written.
+                e.push(gddr(
+                    op::READ,
+                    u as u64 % 8,
+                    0x2000_0000 + (k * n + u) as u64 * 64,
+                    64,
+                ));
+                if k % 11 == 5 {
+                    // Broad channel-wide read (indexed-style) across all units on channel 0..4.
+                    e.push(gddr(op::READ, u as u64 % 4, 0x10_0000, 0x10000));
+                } else if k % 11 == 10 {
+                    // Broad overwrite collapsing fragmented spans.
+                    e.push(gddr(
+                        op::WRITE,
+                        u as u64 % 4,
+                        0x10_0000 + (u as u64 / 4) * 0x4000,
+                        0x4000,
+                    ));
+                } else {
+                    // Fragmented varying-offset reads & writes inside 0x10_0000..0x11_0000.
+                    let ch = next(4);
+                    let w_off = 0x10_0000 + next(240) * 256;
+                    let w_len = (1 + next(8)) * 256;
+                    let r_off = 0x10_0000 + next(240) * 256;
+                    let r_len = (1 + next(8)) * 256;
+                    e.push(gddr(op::READ, ch, r_off, r_len));
+                    e.push(gddr(op::WRITE, ch, w_off, w_len));
+                }
+                if k == 23 && (u == 2 || u == 7) {
+                    e.push([0xEE, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                per.push(Some(e));
+            }
+            plan.push(per);
+        }
+        same_as_reference(&capture(n, &plan), n, "fragmented GDDR workload");
+    }
+
+    /// Stress benchmark on a fragmented multi-op GDDR capture (120 units, 8 channels, varying
+    /// write offsets + periodic broad channel-wide indexed reads + untracked weight reads),
+    /// comparing `analyse` against `reference::analyse` on a 250-op slice and sweeping up to 2000
+    /// ops. Run in release:
+    /// `cargo test -p tt-kernels --release --lib barrier_analysis_fragmented_gddr_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing sweep, not a gate"]
+    fn barrier_analysis_fragmented_gddr_benchmark() {
+        use crate::startup::Stage;
+        const UNITS: usize = 120;
+        let build = |ops_n: usize| -> Capture {
+            let mut x = 0x1234_5678_9abc_def1u64;
+            let mut next = move |m: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % m.max(1)
+            };
+            let gddr = |op: u32, ch: u64, at: u64, len: u64| {
+                [op, ch as u32, 0, at as u32, 0x1000, len as u32, 0, 0]
+            };
+            let mut plan: Vec<Vec<Option<Vec<[u32; 8]>>>> = Vec::with_capacity(ops_n);
+            for k in 0..ops_n {
+                let mut per = Vec::with_capacity(UNITS);
+                for u in 0..UNITS {
+                    let ch = (u % 8) as u64;
+                    let mut e = Vec::with_capacity(4);
+                    // Untracked weight read.
+                    e.push(gddr(
+                        op::READ,
+                        ch,
+                        0x4000_0000 + ((k * UNITS + u) as u64) * 2048,
+                        2048,
+                    ));
+                    if k % 10 == 9 {
+                        // Broad indexed-style read spanning the entire activation arena on `ch`.
+                        e.push(gddr(op::READ, ch, 0x0100_0000, 0x0020_0000));
+                    } else if k % 10 == 4 {
+                        // Large contiguous write reusing a slice of the arena.
+                        let slice = (u / 8) as u64;
+                        e.push(gddr(
+                            op::WRITE,
+                            ch,
+                            0x0100_0000 + slice * 0x0002_0000,
+                            0x0002_0000,
+                        ));
+                    } else {
+                        // Fragmented reads and writes at varying offsets across the 2 MiB arena.
+                        let w_off = 0x0100_0000 + next(8192) * 256;
+                        let w_len = (1 + next(8)) * 256;
+                        let r_off = 0x0100_0000 + next(8192) * 256;
+                        let r_len = (1 + next(8)) * 256;
+                        e.push(gddr(op::READ, ch, r_off, r_len));
+                        e.push(gddr(op::WRITE, ch, w_off, w_len));
+                    }
+                    per.push(Some(e));
+                }
+                plan.push(per);
+            }
+            capture(UNITS, &plan)
+        };
+        let stages = [
+            Stage::Footprints,
+            Stage::Segments,
+            Stage::Dependencies,
+            Stage::Classes,
+            Stage::Unread,
+        ];
+        let thread = std::thread::current().name().unwrap_or("").to_string();
+        let stage_time = |stage| {
+            crate::startup::report()
+                .get(&thread, stage)
+                .map_or(0.0, |t| t.inclusive.as_secs_f64())
+        };
+        let at = coords(UNITS);
+        let c_cmp = build(250);
+        let t_ref = std::time::Instant::now();
+        let r = reference::analyse(&c_cmp, &at, &BTreeSet::new());
+        let ref_s = t_ref.elapsed().as_secs_f64();
+        let t_opt = std::time::Instant::now();
+        let a = analyse(&c_cmp, &at, &BTreeSet::new());
+        let opt_s = t_opt.elapsed().as_secs_f64();
+        assert_eq!(a.classes, r.classes);
+        for (k, deps) in r.deps.iter().enumerate() {
+            assert_eq!(&a.deps_of(k), deps);
+        }
+        println!(
+            "250-op fragmented GDDR (120 units): reference={ref_s:.3}s, analyse={opt_s:.3}s ({:.1}x speedup)",
+            ref_s / opt_s.max(1e-9)
+        );
+        println!(
+            "| ops | footprints s | segments s | dependencies s | classes s | unread s | total s |"
+        );
+        println!("|--:|--:|--:|--:|--:|--:|--:|");
+        for ops_n in [500usize, 1000, 2000] {
+            let c = build(ops_n);
+            let before: Vec<f64> = stages.iter().map(|&s| stage_time(s)).collect();
+            let t0 = std::time::Instant::now();
+            let _ = analyse(&c, &at, &BTreeSet::new());
+            let total = t0.elapsed().as_secs_f64();
+            let after: Vec<f64> = stages.iter().map(|&s| stage_time(s)).collect();
+            let cols: Vec<String> = after
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| format!("{:.3}", a - b))
+                .collect();
+            println!("| {ops_n} | {} | {total:.3} |", cols.join(" | "));
+        }
     }
 
     /// How barrier analysis and pruning grow with a capture's ops, by stage (startup-cache
