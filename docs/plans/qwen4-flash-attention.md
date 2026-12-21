@@ -130,6 +130,14 @@ qwen4_attention_core_at_a_chunk`; an eager meter and a one-unit meter were each 
   (filed 13-16; kill line 20). The in-op state and normalization cost ~6 ms over the partials alone (10.50): the next
   lever after the adoption, with the live count. Within its derived bound of the exact combine of the card's own
   partials (`step366_attention_online`); its corner within 8.45e-6 of the composed one.
+- **Adopted in Qwen4** (`GatedAttention::forward_fixed(.., online)`; Qwen3.5 keeps the composition): a chunk of at
+  least `qwen35::ONLINE_ROWS` (512) rows a head, whole tile rows, under the performance contract. A decode step, a
+  shorter chunk, the reference contract or a named refusal composes. `fixed_at` keeps the mask `[1, 1, t, len]`; the
+  composition repeats it over the groups itself, and QSA's skip is or-ed into it unrepeated. Four layers, 8,192
+  tokens in 1,024-row chunks, card 0, A B B A, five prefills an arm (steady median of four): **1,440.2 / 1,437.8 ->
+  1,388.2 / 1,385.8 ms, -3.61%** (filed -3.3 to -4.7%), every B under every A; the first prefill -2.98%; decode
+  8.55 / 8.60 -> 8.61 / 8.61 ms (+0.41%, within the arms' spread: the decode path is unchanged); the same tokens.
+  Agreement: the whole model on two cards in 512-row chunks (silicon_tp_qwen4, the prompt set of 19-27 tokens a prompt, one padded 512-row chunk each, so padding rows ride the online path) top-1 94.53% (floor 94.09), top-5 100%, PCC mean 0.9918 (floor 0.98734), least 0.929.
 
 ## 5. On paper: two levers the screen will rank
 
