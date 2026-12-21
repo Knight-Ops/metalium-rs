@@ -14,6 +14,7 @@ The chronology is the [Change log](#change-log).
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept](#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | ~90 ops with four sorts are one kernel: decode 10.76 -> 8.92 ms (-17.1%), 8k prefill 3,212 -> 3,078 ms (-4.2%); the mask fix under it, timed apart, prefill -6.2% |
 | [Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept](#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a page without picks names a block past the last and is skipped: 8k prefill 4,790 -> 4,638 ms (-3.2%), decode flat; one-card layers with no zero block only |
+| [Block choices are measured with the capture's programs set aside](#block-choices-are-measured-with-the-captures-programs-set-aside-2026-12-20-card-0) | 2026-12-20 | measuring inside a chunk capture had the few KB its own programs left: 93 to 97 candidates skipped and 5 products unmeasured a build |
 | [Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept](#qwen4-35b-a3b-short-reductions-over-a-long-row-split-over-the-units-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a decode step's softmax over an 8,704 cache folded by many units, not one: decode 11.21 -> 10.76 ms (-4.05%), prefill +0.24% |
 | [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
@@ -642,6 +643,50 @@ already have a zero block and skipped these pages before, so it does nothing for
 **Not run:** the timing on a main later than `5bade089`, the whole model, agreement with burn-flex on a card.
 
 Gates (ttsim): `step410_one_card_skipped_pages`, `step351_route_pages`, `step352_grouped_experts`, `step381`, `step384`.
+## Block choices are measured with the capture's programs set aside (2026-12-20, card 0)
+
+With `TT_MATMUL_BLOCK` unset, a product's block is chosen by timing its candidates inside the capture that first plans it.
+A Qwen4 chunk's own programs are more than a unit's cache holds (240 KB), and the capture protects the ones of its current
+segment, so the candidates had the last few KB. On main (87c3c709, card 0, four layers, 256-row chunks, three builds:
+`1797782856`, `1797783009`, `1797783162`) 97, 93 and 93 candidates did not capture, five products kept `Auto`'s block
+unmeasured in each build, and each build had one capture refused as scattered and taken again. Once, in
+`1797782485`, a capture was refused for good and the build failed. Which candidates fitted depended on what the
+capture held at that moment.
+
+Three repairs:
+
+- **The programs are set aside.** Everything queued is waited for, every unit's cache is emptied for the measurement
+  (`Session::programs_aside`), and each program is written back where it was, held and protected as it was. The words
+  written back are the cache's own, so fused code returns as the words that were validated. A unit with a list still
+  queued is refused by name, and a capture whose programs cannot be put back fails by name.
+- **A candidate begins no segments.** A candidate that began one was timed with its program copies, and in `1797782485` a
+  replay was refused for copying over the paused capture's programs. One larger than the whole cache is
+  skipped by name.
+- **A capture still scattered in a cleared cache begins a segment.** A second clear would not have packed it.
+
+A capture refused for good now names the op and what to do, and the startup report has each trace's segments, the bytes it
+copies back a replay, and its products and candidates measured and skipped. Each product measured prints its fastest five.
+
+Gates: `step245_measured_block` (`a_measurement_in_a_full_cache_times_every_candidate`,
+`a_measurement_in_a_segmented_capture_times_every_candidate`), `step354_program_segments`
+(`a_capture_scattered_in_a_cleared_cache_begins_a_segment`), each with the repair taken out as its control.
+
+The refusal for copying over the capture is closed by the second repair, but it was seen once and no gate reproduces it.
+
+On card 0 with a quiet host, two takes of two builds each (four layers, 256-row chunks, a new choices file a build: `1797792082`,
+`1797792278`; `1797793959`, `1797794159`): no candidate skipped and no product unmeasured in any of the four, and one capture a build scattered
+among the decode step's programs and taken again, as designed.
+
+**Both takes missed their filed line**, which asked two builds for equally fast blocks:
+
+- **The first** allowed no refused capture at all, and could not compare two blocks that were not both timed in one build. It was refiled: each
+  build's own choice within 3% of the other's.
+- **The second** missed on one product of 14: `[32, 4, 66]` got `8x2x8` at 46.48 us in one build and `8x3x7` at 48.02 us in the other, 3.3% apart.
+
+**A limit of the search, which main has too:** it can stop at a slightly slower block. It climbs from the fastest candidates to their
+direct neighbours while a step gains 1%. `8x2x8` is diagonal to `8x3x7`, so a climb that ends at `8x3x7` need not have timed it. It was the
+faster one in both takes. That product runs once an attention layer, so the miss costs about 8 us of a 388 ms chunk on a
+20-layer stage (0.002%). The search is left as it is.
 
 ## Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept (2026-12-20, card 0)
 
