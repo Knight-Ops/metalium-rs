@@ -328,6 +328,8 @@ pub struct OpBytes {
     pub products: u64,
     /// The moves core B makes, by what each costs it ([`mover::Move`]).
     pub moves: mover::Moves,
+    /// Of `sizes`, the reads that are entries of their own, not a record's.
+    pub plain_sizes: [u64; READ_SIZES.len()],
 }
 
 /// What [`OpBytes`] knows the size of and not the place ([`OpBytes::hidden`]). An upper bound: an
@@ -451,6 +453,9 @@ impl OpBytes {
         self.listed += o.listed;
         self.copies += o.copies;
         for (s, o) in self.sizes.iter_mut().zip(o.sizes) {
+            *s += o;
+        }
+        for (s, o) in self.plain_sizes.iter_mut().zip(o.plain_sizes) {
             *s += o;
         }
         self.ahead_reads += o.ahead_reads;
@@ -640,7 +645,11 @@ impl OpBytes {
             } else {
                 self.steps[core as usize] += 1;
                 self.moved(&head, core, mover::Move::Read);
+                let before = self.sizes;
                 self.entry(head, on, true);
+                for ((p, a), b) in self.plain_sizes.iter_mut().zip(self.sizes).zip(before) {
+                    *p += a - b;
+                }
                 if let Some(t) = touched.as_deref_mut() {
                     t.see(&head, false);
                 }

@@ -727,6 +727,19 @@ pub trait Engine {
         self.free(out);
         narrow
     }
+    /// A grouped RMSNorm (`tt_kernels::session::Session::rms_norm_grouped_as`): each row's
+    /// columns in groups of `group`, each divided by its own `sqrt(mean(g g) + eps)`, then times
+    /// `gamma` (`[1, cols]`) if given; rounded once to BF16 where `bf16`.
+    fn rms_norm_grouped(
+        &mut self,
+        _a: BufferId,
+        _gamma: Option<BufferId>,
+        _group: usize,
+        _eps: f32,
+        _bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -2966,6 +2979,27 @@ impl DramBuffers {
         };
         let c = s
             .rms_norm_as(&ta, tg.as_ref(), eps, out)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(c))
+    }
+
+    /// A grouped RMSNorm (`Session::rms_norm_grouped_as`).
+    pub fn rms_norm_grouped<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        gamma: Option<BufferId>,
+        group: usize,
+        eps: f32,
+        out: Elem,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let tg = match gamma {
+            Some(g) => Some(self.get(g)?.clone()),
+            None => None,
+        };
+        let c = s
+            .rms_norm_grouped_as(&ta, tg.as_ref(), group, eps, out)
             .map_err(TtError::from)?;
         Ok(self.insert_any(c))
     }
@@ -5216,6 +5250,35 @@ pub(crate) fn rms_norm_as(
     )
 }
 
+/// A grouped RMSNorm on the device (`Engine::rms_norm_grouped`), without waiting.
+pub(crate) fn rms_norm_grouped(
+    device: TtDevice,
+    a: BufferId,
+    gamma: Option<BufferId>,
+    group: usize,
+    eps: f32,
+    bf16: bool,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "rms_norm_grouped",
+        device,
+        dims_of(a),
+        move || {
+            format!(
+                "group {group}, eps {eps:e}, scaled {}, BF16 {bf16}",
+                gamma.is_some()
+            )
+        },
+        move |engine, ids| {
+            let gamma = match gamma {
+                Some(g) => Some(ids.get(g)?),
+                None => None,
+            };
+            engine.rms_norm_grouped(ids.get(a)?, gamma, group, eps, bf16)
+        },
+    )
+}
+
 /// Each row's `sqrt(mean(a a) + eps)`, `[rows, 1]` F32 (`Engine::rms`, `Session::rms`), without
 /// waiting.
 pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [usize; 2]) {
@@ -6417,6 +6480,18 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_as(&mut *self.session, a, gamma, eps, out)
+    }
+    fn rms_norm_grouped(
+        &mut self,
+        a: BufferId,
+        gamma: Option<BufferId>,
+        group: usize,
+        eps: f32,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        bufs.rms_norm_grouped(&mut *self.session, a, gamma, group, eps, out)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
@@ -7918,6 +7993,18 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.rms_norm(self.fabric.chips[0].session(), a, gamma, eps)
+    }
+    fn rms_norm_grouped(
+        &mut self,
+        a: BufferId,
+        gamma: Option<BufferId>,
+        group: usize,
+        eps: f32,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let bufs = &mut self.buffers;
+        bufs.rms_norm_grouped(self.fabric.chips[0].session(), a, gamma, group, eps, out)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;

@@ -322,6 +322,10 @@ pub enum RowStatProbe {
     FirstRows,
     /// `gamma` left out: the unscaled result.
     SkipGamma,
+    /// A grouped statistic ([`tensor::row_statistic_apply_grouped`]) taken from every row's first
+    /// group, for every group: each group's result is the first group's, normalised and scaled
+    /// by its own `gamma`, written where the group lies.
+    FirstGroup,
 }
 
 static PROBE_ROW_STAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -334,6 +338,7 @@ pub fn probe_row_stat_apply(probe: RowStatProbe) {
         RowStatProbe::Off => 0,
         RowStatProbe::FirstRows => 1,
         RowStatProbe::SkipGamma => 2,
+        RowStatProbe::FirstGroup => 3,
     };
     PROBE_ROW_STAT.store(v, std::sync::atomic::Ordering::SeqCst);
 }
@@ -342,6 +347,7 @@ pub(crate) fn probing_row_stat() -> RowStatProbe {
     match PROBE_ROW_STAT.load(std::sync::atomic::Ordering::Relaxed) {
         1 => RowStatProbe::FirstRows,
         2 => RowStatProbe::SkipGamma,
+        3 => RowStatProbe::FirstGroup,
         _ => RowStatProbe::Off,
     }
 }
@@ -11229,7 +11235,70 @@ impl<T: Transport> Session<T> {
     /// ([`crate::index::select_rows_jobs`]). An index outside `0..table.rows`
     /// is `DOMAIN` from the mover, queued as any list's error. The padding is
     /// zero where the table's is: the rows past `n` are filled with zero.
+    ///
+    /// Where an F32 table's rows are picked many times over ([`crate::index::dense_pays`]: a
+    /// mixture of experts' dispatch), through a dense copy of it
+    /// ([`Session::select_rows_dense`]), the same bits.
     pub fn select_rows(
+        &mut self,
+        table: &DramTensor,
+        indices: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        if table.elem == tensor::Elem::F32 && crate::index::dense_pays(indices.cols, table.rows) {
+            return self.select_rows_dense(table, indices);
+        }
+        self.select_face_rows(table, indices)
+    }
+
+    /// [`Session::select_rows`] through a copy of `table` with its rows laid dense: two ops, the
+    /// copy ([`crate::index::dense_rows_jobs`]) and a gather that reads each pick's datums in
+    /// pieces of up to 2 KB, not two face rows a tile column
+    /// ([`crate::index::select_dense_jobs`]). An F32 table.
+    pub fn select_rows_dense(
+        &mut self,
+        table: &DramTensor,
+        indices: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        table.expect("a dense row select's table", tensor::Elem::F32)?;
+        let ct = table.grid()[1];
+        let dense = DramTensor::alloc_elem(
+            &mut self.dram_state()?.alloc,
+            table.rows * 32,
+            ct.div_ceil(32) * 32,
+            table.elem,
+        )?;
+        dense.set_pad(tensor::Pad::Undefined);
+        let units = self.spread_for(table.rows * ct);
+        let desc = crate::graph::OpDesc::new("dense_rows", [table], [&dense]);
+        let copied = crate::index::dense_rows_jobs(table, &dense, units)
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
+        let out = copied.and_then(|()| {
+            let alloc = &mut self.dram_state()?.alloc;
+            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)
+        });
+        let out = out.and_then(|out| {
+            let units = self.spread_for(out.grid()[0] * ct);
+            let desc = crate::graph::OpDesc::new("select_dense", [&dense, indices], [&out]);
+            let jobs = crate::index::select_dense_jobs(&dense, table.rows, indices, &out, units);
+            match jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)) {
+                Ok(()) => Ok(out),
+                Err(error) => {
+                    self.dram_state()?.alloc.free(&out.placement);
+                    Err(error)
+                }
+            }
+        });
+        self.free(dense)?;
+        let out = out?;
+        out.set_pad(match table.pad() {
+            tensor::Pad::Zero => tensor::Pad::Zero,
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(out)
+    }
+
+    /// [`Session::select_rows`] by face rows, two 64-byte reads a tile column of each pick.
+    pub fn select_face_rows(
         &mut self,
         table: &DramTensor,
         indices: &DramTensor,
@@ -12288,6 +12357,70 @@ impl<T: Transport> Session<T> {
         eps: f32,
     ) -> Result<DramTensor, TensorError> {
         self.rms_norm_as(a, gamma, eps, tensor::Elem::F32)
+    }
+
+    /// A grouped RMSNorm with a scale a column: each row's columns in groups of `group`, each
+    /// group divided by `sqrt(mean(g g) + eps)` of its own columns `g`, then the whole row
+    /// multiplied by `gamma` (`[1, cols]`) if given. Any model's grouped norm (a group norm over
+    /// the features, or several streams' norms side by side as one row). One op
+    /// ([`tensor::row_statistic_apply_grouped`]): a job a tile row, a group and a run of its
+    /// tiles, the statistic, the division and the scale with no barrier between them; bit for
+    /// bit, group by group, [`Session::rms`] of the group's columns, `kind_sfpu::DIV` by it and
+    /// `kind::MUL` by `gamma`. `out` as [`Session::rms_norm_as`]'s. One group (`group` the
+    /// row's width) is [`Session::rms_norm_as`]. Refused: a group that is not a whole number of
+    /// tiles (32 columns) dividing the row, one wider than a statistic job takes
+    /// (`sfpu::norm::fits`), a tensor not F32, and a math mode whose division is not
+    /// `kind_sfpu::DIV`.
+    pub fn rms_norm_grouped_as(
+        &mut self,
+        a: &DramTensor,
+        gamma: Option<&DramTensor>,
+        group: usize,
+        eps: f32,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        if group == a.cols {
+            return self.rms_norm_as(a, gamma, eps, out);
+        }
+        let div = tensor::Eltwise {
+            kind: crate::sfpu::ops::kind_sfpu::DIV,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        if group == 0 || group % 32 != 0 || a.cols % group != 0 {
+            return Err(TensorError::Shape(format!(
+                "a grouped RMSNorm of {} columns in groups of {group}: a group is a whole number \
+                 of tiles (32 columns) that divides the row",
+                a.cols
+            )));
+        }
+        if div.in_mode(self.math).kind != div.kind {
+            return Err(TensorError::Shape(
+                "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
+            ));
+        }
+        let groups = a.cols / group;
+        let tpg = group / 32;
+        // Each group's runs from the units the tensor's tiles spread over, at least
+        // [`RMS_DIVIDE_TILES`] a job: every job of a group reads the group's tiles whole.
+        let jobs = a.grid()[0] * groups;
+        let per_group = (self.spread_for(tiles_of(a)) / jobs)
+            .min(tpg.div_ceil(RMS_DIVIDE_TILES))
+            .max(1);
+        let work = tensor::row_statistic_apply_grouped(
+            &mut self.dram_state()?.alloc,
+            a,
+            crate::sfpu::norm::Statistic::Rms { eps },
+            gamma,
+            groups,
+            per_group,
+            out,
+        )?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
     }
 
     /// [`Session::rms_norm`] with its result as `out`: `Elem::BF16` rounds the F32 norm once,

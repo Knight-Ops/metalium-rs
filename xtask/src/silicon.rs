@@ -423,6 +423,8 @@ pub const SMOKE: &[&str] = &[
     // select (`step171`) took the embedding lookup from 15 s a token to 0.3 ms; the BF16 gate (229 s) is not,
     // as the BF16 lookup still stages its table (roadmap, "Gather without staging").
     "step171_select_rows::",
+    // The same through a dense copy of the table, where its rows are picked many times over.
+    "step368_dense_select::",
     // Chunk-free convolution and max pooling (roadmap Track 2 item 2): the tap select, then
     // one product a convolution and one fold a pool, on NHWC views.
     "step178_select_taps::",
@@ -665,6 +667,9 @@ pub const SMOKE: &[&str] = &[
     // ... and on one card with no zero block: unused pages name a block past the weight's and are
     // skipped, the last page too (`route::Unused::Skipped`).
     "step410_one_card_skipped_pages::",
+    // A grouped RMSNorm with a scale a column as one op (Qwen4's hyper-connection stream norms):
+    // the composition group by group, bit for bit, and its derived bound of a host oracle.
+    "step370_grouped_rms_norm::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

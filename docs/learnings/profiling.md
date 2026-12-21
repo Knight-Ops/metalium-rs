@@ -216,6 +216,13 @@ large, count the moves
 of move costs the mover on a card where nothing else runs. Times the count, that is the part that is work. The rest is
 waiting, however much it looks like work.
 
+**Which requests did that time go to?** Below the classes of ops, the report counts what the slowest unit asked for in
+each op: its reads from memory by size (64 bytes or less, to 1 KB, to a tile, larger), with those that are entries of their
+own told from those a record expands, and its moves within L1, its copies and its credits. The counts come from the trace, so
+they are exact, and `waits.tsv` has them on each op's line. The mover pays for each request about the same, whatever its size,
+so the counts say where to look. Many small reads that never wait for room in memory are the mover's own cost, and reading larger
+pieces removes them. Tile reads that wait for room are the memory's cost, and a faster mover would only wait longer.
+
 **Launching includes a wait for memory.** The mover starts the compute cores only once their operands have landed, so a long launch
 means that the reads are late.
 

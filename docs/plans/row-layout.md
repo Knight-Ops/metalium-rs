@@ -298,6 +298,13 @@ Phases 3-5 ask for numbers when they start.
   - Qwen4 (four layers, 512 rows): -10.0 ms a chunk (-4%).
 - **Kill line.** On the card, if dispatch plus `experts.gate_up` falls by less than half the prediction (18 ms a
   chunk at Inkling's c128), measure why before Phase 2. If the reason is the core tilize, revert to Phase 0's verdict.
+- **Built instead, smaller (2026-12-21, owner's approval of the card test):** no `Layout::Rows` and no change to
+  `matmul_grouped`. A row select whose rows are picked four times or more (`tt_kernels::index::dense_pays`) runs
+  through a dense copy of its table: the mover reads each pick's row in one piece (`record::SELECT_ROWS_DENSE`, one read
+  of `cols x 128` bytes where face rows took two 64-byte reads a tile column) and lays the block out as tiles
+  (`op::TILIZE`). Unused page slots name the tokens in turn, not token 0, so no two channels carry the empty slots'
+  reads. Gate `step368_dense_select`. Qwen4, four layers, 256-row chunks: 8k prefill -5.0% (log, "the MoE dispatch reads
+  each pick's row in one piece"). Phase 1's full form (no dispatch op at all) stays open.
 
 ### Phase 2: MoE combine as row writes ((a)+(b))
 
