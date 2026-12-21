@@ -12,4 +12,8 @@
 /// B's mailbox, list ring and scratch.
 const M: tt_isa::dm::Mover = tt_isa::dm::Mover::B;
 
+/// No gather probe here: a `profile` build carries it in `dm_b_probe` alone, so the movers' room
+/// goes to what every profile reads.
+const GATHER_PROBE: bool = false;
+
 include!("../mover.rs");

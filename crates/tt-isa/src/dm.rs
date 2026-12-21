@@ -266,7 +266,7 @@ pub const BARRIER_RET: u64 = MAILBOX_BASE + 0x80;
 /// mover's mailbox ([`Mover::at`]). Nothing reads it.
 pub const CREDIT_RET: u64 = MAILBOX_BASE + 0x84;
 
-/// Host -> RISCV B, a `profile` image's only (compiled out of every other): what a gather's tile
+/// Host -> RISCV B, `dm_b_probe`'s only (a `profile` image; compiled out of every other): what a gather's tile
 /// reads skip, as [`probe_gather::MAGIC`] with [`probe_gather::SKIP_CHECKS`] and / or
 /// [`probe_gather::SKIP_ISSUE`]; anything else is ignored. Read at each record's start. A timing
 /// probe of a gather's per-tile cost (`silicon_bench_memory::mover_gather_rate`): with the

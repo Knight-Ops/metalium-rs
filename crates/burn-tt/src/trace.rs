@@ -474,6 +474,22 @@ impl TracedInference {
                     );
                     crowded_graphs().insert(key);
                 }
+                // Refused for good: by name, with what can be done, whoever unwraps it.
+                Err(cause)
+                    if matches!(
+                        cause.root(),
+                        TtError::ProgramsScattered { .. } | TtError::ProgramsCrowded { .. }
+                    ) =>
+                {
+                    return Err(TtError::Op {
+                        what: "a trace capture refused again for room in a unit's program cache \
+                               (the op named below; capture a smaller chunk or fewer layers, or \
+                               pin its products' blocks: TT_MATMUL_BLOCK=auto)"
+                            .into(),
+                        device,
+                        cause: std::sync::Arc::new(cause),
+                    });
+                }
                 other => return other,
             }
         }

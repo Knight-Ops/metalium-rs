@@ -120,13 +120,22 @@ fn bench_writes(what: &str) -> bool {
 /// The gate tile's mover, traced, with each channel's first MiB at [`BASE`]
 /// holding a known pattern.
 fn one_tile(d: &mut Dev<'static>, f: impl FnOnce(&mut One<'_>)) {
+    one_tile_on(d, bench_mover(), f);
+}
+
+/// [`one_tile`] with `mover`'s image given.
+fn one_tile_on(
+    d: &mut Dev<'static>,
+    mover: (dm::Mover, &'static [u8]),
+    f: impl FnOnce(&mut One<'_>),
+) {
     let w = d.alloc_window(WindowKind::TwoMib).unwrap();
     let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
     let dram = d.dram_grid(&w).unwrap();
     let t = tensix_tile();
     let c = Conditions::measure(d, device_index(), t);
     c.print();
-    let (mover, image) = bench_mover();
+    let (mover, image) = mover;
     println!("MEASURE mover: {:?}", mover.core);
     let m = DataMover::start_on(d, &w, t, &dram, mover, image).unwrap();
     let write_noc = match std::env::var("BENCH_WRITE_NOC").as_deref() {
@@ -330,7 +339,13 @@ fn mover_gather_rate() {
     const COLS: u32 = 8;
     let slot = dm::BF16_TILE_SLOT as u32;
     on_card(|d| {
-        one_tile(d, |one| {
+        // B's mover with the gather probe (`dm::PROBE_GATHER`), which a `profile` build carries in
+        // its own image (`dm_b_probe`) and not in `dm_b`: the same mover as `dm_b` otherwise.
+        #[cfg(feature = "profile")]
+        let image = tt_firmware_images::DM_B_PROBE.1;
+        #[cfg(not(feature = "profile"))]
+        let image = tt_firmware_images::DM_B.1;
+        one_tile_on(d, (dm::Mover::B, image), |one| {
             let data = pattern(1 << 20, 7);
             let chans: Vec<_> = one.dram.channels().collect();
             for ch in &chans {

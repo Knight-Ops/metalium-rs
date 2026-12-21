@@ -678,3 +678,270 @@ fn a_pause_that_does_not_rebase_the_capture_is_caught() {
         assert!(caught, "an unrebased pause replayed as the chain");
     });
 }
+
+/// Distinct SFPU ops, each its own programs: what fills a unit's program cache before a product.
+fn prefix<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) {
+    use tt_kernels::sfpu::ops::kind_sfpu::*;
+    for kind in [LOG, SQRT, EXP, TANH, SIGMOID, SIN, COS, ATAN] {
+        let op = tensor::Eltwise {
+            kind,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let y = s.eltwise(op, x, None).unwrap();
+        s.free(y).unwrap();
+    }
+}
+
+/// What the trace `id`'s fullest unit keeps in its cache, bytes.
+fn program_bytes<T: tt_device::Transport>(s: &Session<T>, id: tt_kernels::trace::TraceId) -> u64 {
+    let feet = s.trace_footprint(id).unwrap();
+    feet.iter()
+        .flatten()
+        .map(|f| f.program_bytes)
+        .max()
+        .unwrap()
+}
+
+/// Programs past any cache the gates cut: a capture that begins with these begins segments.
+fn long_prefix<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) {
+    use tt_kernels::sfpu::ops::kind_sfpu::*;
+    prefix(s, x);
+    for scalar in [0.5, 1.5, 2.5, 3.5] {
+        for kind in [
+            CLAMP_MIN, CLAMP_MAX, LEAKY_RELU, DIV_SCALAR, EQ_S, GT_S, LT_S,
+        ] {
+            let op = tensor::Eltwise {
+                kind,
+                scalar,
+                scalar2: 0.0,
+            };
+            let y = s.eltwise(op, x, None).unwrap();
+            s.free(y).unwrap();
+        }
+    }
+    prefix(s, x);
+}
+
+/// The largest program footprint of `listed`'s candidates for `a @ b`, each captured alone.
+fn largest_candidate<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    (a, b): (&DramTensor, &DramTensor),
+    listed: &[BlockChoice],
+) -> u64 {
+    let mut largest = 0;
+    for c in listed {
+        s.set_block_stream(BlockStream::Fixed(c.block));
+        s.set_operand_reuse(c.reuse).unwrap();
+        s.begin_trace().unwrap();
+        let (route, f) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+        let y = s.matmul_dram(a, false, b, false, route, f, BUDGET * 40);
+        let y = y.unwrap();
+        let id = s.end_trace().unwrap();
+        largest = largest.max(program_bytes(s, id));
+        s.free(y).unwrap();
+        s.release_trace(id).unwrap();
+    }
+    largest
+}
+
+/// `before`, then [`chain`], captured as a plan pass and replayed twice: the record, the copies
+/// in its streams, and whether the run and each replay equal `want`.
+fn full_pass<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    before: impl Fn(&mut Session<T>),
+    (a, b): (&DramTensor, &DramTensor),
+    want: &[f32],
+) -> (Recorded, u64, Vec<bool>) {
+    s.begin_trace_plan_pass().unwrap();
+    before(s);
+    let z = chain(s, a, b);
+    let id = s.end_trace().unwrap_or_else(|e| panic!("{e}"));
+    let rec = recorded(s, id);
+    let feet = s.trace_footprint(id).unwrap();
+    let copied = feet.iter().flatten().map(|f| f.stream_restore_bytes).sum();
+    let equal = |v: Vec<f32>| v.iter().zip(want).all(|(x, y)| x.to_bits() == y.to_bits());
+    let mut same = vec![s.download(&z).is_ok_and(equal)];
+    for _ in 0..2 {
+        same.push(s.replay(id).is_ok() && s.download(&z).is_ok_and(equal));
+    }
+    s.free(z).unwrap();
+    s.release_trace(id).unwrap();
+    (rec, copied, same)
+}
+
+/// A measurement in a cache the capture has nearly filled: with the capture's programs set aside
+/// (`Session::programs_aside`) every candidate captures, the programs come back word for word
+/// (read back from L1), the capture is the one taken with the choice kept, copies and all, and a
+/// trace replayed before the measurement replays right after it. The control: beside the
+/// capture's programs candidates do not capture.
+#[test]
+fn a_measurement_in_a_full_cache_times_every_candidate() {
+    use tt_kernels::session::{probe_unrepaired, probe_verify_aside, UNREPAIRED_ROOM};
+    with_session(|s| {
+        let [m, k, n] = CHAIN;
+        let a = s.upload(&values(m * k, 1), m, k).unwrap();
+        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
+        modelled(s);
+        let z = chain(s, &a, &b);
+        let want = s.download(&z).unwrap();
+        s.free(z).unwrap();
+
+        // The cache cut to the largest candidate's programs and a little more, less than the
+        // prefix takes: alone that candidate fits, beside the prefix it does not.
+        s.begin_trace().unwrap();
+        prefix(s, &x);
+        let id = s.end_trace().unwrap();
+        let filled = program_bytes(s, id);
+        s.release_trace(id).unwrap();
+        let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
+        let largest = largest_candidate(s, (&a, &b), &listed);
+        let cache = (largest + 1024).next_multiple_of(16);
+        eprintln!(
+            "the prefix holds {filled} bytes, the largest candidate {largest}; cache {cache}"
+        );
+        assert!(
+            filled > 2048,
+            "the prefix leaves the largest candidate room"
+        );
+        s.limit_program_cache(cache).unwrap();
+        let verified = probe_verify_aside(true);
+
+        // A trace of its own, replayed on either side of the measurement.
+        modelled(s);
+        s.begin_trace().unwrap();
+        let kept = chain(s, &a, &b);
+        let kept_id = s.end_trace().unwrap();
+        for i in 0..2 {
+            s.replay(kept_id).unwrap();
+            same(&s.download(&kept).unwrap(), &want, &format!("replay {i}"));
+        }
+
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let (paused, copied, ok) = full_pass(s, |s| prefix(s, &x), (&a, &b), &want);
+        let timed = scored()[before..].to_vec();
+        for c in &listed {
+            assert!(timed.contains(c), "{c:?} did not capture");
+        }
+        let (_, Some(choice), Some(_)) = tensor::measured()[0] else {
+            panic!("the product was not measured");
+        };
+        assert_eq!(Some(&choice), listed.last(), "the gate's order chooses");
+        assert!(ok.iter().all(|&x| x), "the paused pass, replayed: {ok:?}");
+        let verified = probe_verify_aside(true) - verified;
+        assert!(verified > 0, "no program was read back");
+        s.replay(kept_id).unwrap();
+        same(&s.download(&kept).unwrap(), &want, "the replay after it");
+
+        // The choice kept: nothing paused, the same capture.
+        let before = scored().len();
+        let (unpaused, copied_u, ok) = full_pass(s, |s| prefix(s, &x), (&a, &b), &want);
+        assert_eq!(scored().len(), before, "measured again");
+        assert!(ok.iter().all(|&x| x), "the unpaused pass, replayed: {ok:?}");
+        same_but_setup(&paused, &unpaused);
+        assert_eq!(copied, copied_u, "the streams copy other program bytes");
+        eprintln!(
+            "{} candidates timed, {verified} programs read back, {copied} bytes copied a replay",
+            timed.len()
+        );
+
+        // Beside the capture's programs.
+        probe_unrepaired(UNREPAIRED_ROOM);
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let _ = full_pass(s, |s| prefix(s, &x), (&a, &b), &want);
+        let timed = scored()[before..].to_vec();
+        let missing = listed.iter().filter(|c| !timed.contains(c)).count();
+        eprintln!(
+            "beside the capture's programs {missing} of {} did not capture",
+            listed.len()
+        );
+        assert!(missing > 0, "the cache was not full: the control passed");
+        probe_unrepaired(0);
+    });
+}
+
+/// The same in a capture whose own programs are more than a cache holds, as a model's chunk: it
+/// has begun program segments when the product is measured. Every candidate captures, none of them
+/// in segments, and the capture's segments and copies are those of the pass with the choice kept.
+/// The control: measured beside the capture's programs, and let begin segments there, a product
+/// is left unmeasured or its candidates skipped.
+#[test]
+fn a_measurement_in_a_segmented_capture_times_every_candidate() {
+    use tt_kernels::session::{probe_unrepaired, UNREPAIRED_ROOM, UNREPAIRED_SEGMENTS};
+    with_session(|s| {
+        let [m, k, n] = CHAIN;
+        let a = s.upload(&values(m * k, 1), m, k).unwrap();
+        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
+        modelled(s);
+        let z = chain(s, &a, &b);
+        let want = s.download(&z).unwrap();
+        s.free(z).unwrap();
+        let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
+        let cache = (largest_candidate(s, (&a, &b), &listed) + 1024).next_multiple_of(16);
+        s.limit_program_cache(cache).unwrap();
+
+        // A segmented trace of its own (in the block the measurement will choose), replayed until
+        // its program records are kept: the measurement must end them.
+        let chosen = *listed.last().unwrap();
+        modelled(s);
+        s.set_block_stream(BlockStream::Fixed(chosen.block));
+        s.set_operand_reuse(chosen.reuse).unwrap();
+        s.begin_trace().unwrap();
+        long_prefix(s, &x);
+        let own = chain(s, &a, &b);
+        let own_id = s.end_trace().unwrap();
+        let replayed = |s: &mut Session<_>, what: &str| {
+            let kept = s.kept_replays();
+            s.replay(own_id).unwrap();
+            same(&s.download(&own).unwrap(), &want, what);
+            s.kept_replays() - kept
+        };
+        replayed(s, "the first replay");
+        replayed(s, "the second");
+        assert!(replayed(s, "the third") > 0, "no record was kept");
+
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let (paused, copied, ok) = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
+        assert!(
+            copied > 0,
+            "the capture began no segment: nothing is tested"
+        );
+        let after = replayed(s, "the replay after a measurement");
+        assert_eq!(after, 0, "a record from before the measurement was used");
+        let timed = scored()[before..].to_vec();
+        for c in &listed {
+            assert!(timed.contains(c), "{c:?} did not capture");
+        }
+        assert!(tensor::measured()[0].2.is_some(), "not measured");
+        assert!(ok.iter().all(|&x| x), "the paused pass, replayed: {ok:?}");
+        let (unpaused, copied_u, ok) = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
+        assert!(ok.iter().all(|&x| x), "the unpaused pass, replayed: {ok:?}");
+        same_but_setup(&paused, &unpaused);
+        assert_eq!(copied, copied_u, "the streams copy other program bytes");
+        eprintln!(
+            "cache {cache}: {} timed, {copied} bytes copied a replay",
+            timed.len()
+        );
+
+        probe_unrepaired(UNREPAIRED_ROOM | UNREPAIRED_SEGMENTS);
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let _ = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
+        probe_unrepaired(0);
+        let timed = scored()[before..].to_vec();
+        let missing = listed.iter().filter(|c| !timed.contains(c)).count();
+        let unmeasured = tensor::measured()[0].2.is_none();
+        eprintln!(
+            "beside its programs, segments allowed: {missing} skipped, unmeasured {unmeasured}"
+        );
+        assert!(
+            unmeasured || missing > 0,
+            "measured beside the capture: the control passed"
+        );
+    });
+}
