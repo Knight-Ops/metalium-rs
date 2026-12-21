@@ -661,7 +661,14 @@ fn composed_burn<B: burn::tensor::backend::Backend>(
 
 #[test]
 fn on_tt_the_grouped_norm_is_one_op_within_the_bound_of_burn_flex() {
-    let (n, t, group, streams) = (1usize, 40usize, 256usize, 4usize);
+    // Groups of 256, and Qwen4's streams: four of 2,048 columns, a row wider than one statistic
+    // job takes (`sfpu::norm::fits`), each group within it (the native path once refused the row
+    // for its width and composed the norm with copies: +9.5% prefill on four layers).
+    on_tt(1, 40, 256, 4);
+    on_tt(1, 33, 2048, 4);
+}
+
+fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
     let cols = group * streams;
     // Ordinary values: the class checks are the session's above.
     let xv: Vec<f32> = (0..n * t * cols)

@@ -86,6 +86,12 @@ pub(crate) fn rms_norm_native_as(
 
 /// Whether `x` is F32 rows of `cols` the norm runs natively on: a single row unless `rows_any`.
 fn norm_takes_rows(x: &TtTensor, cols: usize, rows_any: bool) -> bool {
+    norm_takes_rows_of(x, cols, cols, rows_any)
+}
+
+/// [`norm_takes_rows`] for a statistic over `width` of the row's `cols` columns at a time (a
+/// grouped norm's group): one statistic job takes `width`, not the whole row.
+fn norm_takes_rows_of(x: &TtTensor, cols: usize, width: usize, rows_any: bool) -> bool {
     let shape = x.shape().to_vec();
     x.dtype() == DType::F32
         && x.storage_format() == crate::storage::StorageFormat::F32
@@ -97,7 +103,7 @@ fn norm_takes_rows(x: &TtTensor, cols: usize, rows_any: bool) -> bool {
             crate::server::elementwise_mode(x.device),
             crate::ElementwiseMode::Matrix { .. }
         )
-        && tt_kernels::sfpu::norm::fits(cols)
+        && tt_kernels::sfpu::norm::fits(width)
 }
 
 /// Burn's composition on this backend: the norm (one op or Burn's five), then `float_mul` by
@@ -339,7 +345,7 @@ fn rms_norm_grouped_native(
         || gamma.shape().num_elements() != cols
         || x.device != gamma.device
         || !gamma.is_storable()
-        || !norm_takes_rows(x, cols, true)
+        || !norm_takes_rows_of(x, cols, group, true)
     {
         return None;
     }
