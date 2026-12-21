@@ -38,7 +38,7 @@ pub const SOURCE: &str = env!("TT_KERNELS_SOURCE");
 /// already built are run). What changes the traces built beside a measured one (the cache's
 /// length, its chunks, the decode steps' lengths, the topology) stays a knob: whether a candidate
 /// fits a unit's program cache depends on them.
-const NOT_KNOBS: [&str; 23] = [
+const NOT_KNOBS: [&str; 24] = [
     "TT_CACHE",
     "TT_CACHE_DIR",
     "TT_BLOCK_CHOICES",
@@ -62,6 +62,7 @@ const NOT_KNOBS: [&str; 23] = [
     "TT_GEN_SAMPLES",
     "TT_GEN_PREFILLS",
     "TT_GEN_NEW",
+    "TT_GEN_DEEP",
 ];
 
 /// Knobs whose value is a path, folded by whether they are set: the profile mode's directory
@@ -222,6 +223,7 @@ mod tests {
             ("TT_GEN_SAMPLES", "1"),
             ("TT_GEN_PREFILLS", "3"),
             ("TT_GEN_NEW", "32"),
+            ("TT_GEN_DEEP", "8"),
         ];
         assert_eq!(with(&runner), base);
         // What changes the traces built beside a measured one does change it.
