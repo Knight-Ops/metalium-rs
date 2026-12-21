@@ -646,10 +646,59 @@ impl ProgramCache {
     /// nothing in flight names and the capture in progress does not hold (those no trace holds
     /// first) until one fits.
     fn free_run(&mut self, bytes: u64, held_too: bool) -> Result<u64, CacheError> {
-        loop {
-            if let Some((&at, _)) = self.free.iter().find(|(_, &len)| len >= bytes) {
-                return Ok(at);
+        if let Some((&at, _)) = self.free.iter().find(|(_, &len)| len >= bytes) {
+            return Ok(at);
+        }
+        // Fast path for a single eviction: no allocation, and only the newly coalesced free run
+        // can reach `bytes` (every other free run was checked `< bytes` above).
+        let first = self
+            .resident
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.pinned && !r.protected && !r.reserved && (r.held == 0 || held_too))
+            .min_by_key(|(_, r)| (r.held > 0, r.last_use))
+            .map(|(i, _)| i)
+            .ok_or(CacheError::Full { bytes })?;
+        let (start, len) = self.evict(first);
+        if len >= bytes {
+            return Ok(start);
+        }
+        // Multiple evictions needed: sort all remaining evictable residents once in exact
+        // `(held > 0, last_use)` order when keys are distinct (the normal case, since `clock`
+        // increments on every placement/hit/restore), tracking `swap_remove` moves in O(1).
+        let mut order: Vec<(bool, u64, usize)> = self
+            .resident
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.pinned && !r.protected && !r.reserved && (r.held == 0 || held_too))
+            .map(|(i, r)| (r.held > 0, r.last_use, i))
+            .collect();
+        order.sort_unstable_by_key(|&(held, last_use, i)| (held, last_use, i));
+        let has_ties = order
+            .windows(2)
+            .any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1));
+        if !has_ties {
+            let n = self.resident.len();
+            let mut loc: Vec<usize> = (0..n).collect();
+            let mut id_at: Vec<usize> = (0..n).collect();
+            for (_, _, orig_id) in order {
+                let idx = loc[orig_id];
+                let last = self.resident.len() - 1;
+                let (start, len) = self.evict(idx);
+                if idx != last {
+                    let moved_id = id_at[last];
+                    id_at[idx] = moved_id;
+                    loc[moved_id] = idx;
+                }
+                if len >= bytes {
+                    return Ok(start);
+                }
             }
+            return Err(CacheError::Full { bytes });
+        }
+        // Fallback when duplicate `(held > 0, last_use)` keys exist: preserve exact
+        // `swap_remove`-order tie-breaking while still skipping full `self.free` scans.
+        loop {
             let victim = self
                 .resident
                 .iter()
@@ -660,7 +709,10 @@ impl ProgramCache {
                 .min_by_key(|(_, r)| (r.held > 0, r.last_use))
                 .map(|(i, _)| i)
                 .ok_or(CacheError::Full { bytes })?;
-            self.evict(victim);
+            let (start, len) = self.evict(victim);
+            if len >= bytes {
+                return Ok(start);
+            }
         }
     }
 
@@ -700,8 +752,9 @@ impl ProgramCache {
 
     /// Evict resident `i`. The last resident takes its index, and the hash index is mended for
     /// both, rather than rebuilt (a restore evicts many; a rebuild a time cost a 120-unit
-    /// generation tens of milliseconds, `docs/plans/roadmap.md` item 1a).
-    fn evict(&mut self, i: usize) {
+    /// generation tens of milliseconds, `docs/plans/roadmap.md` item 1a). Returns the coalesced
+    /// free range `(start, len)` containing the evicted program.
+    fn evict(&mut self, i: usize) -> (u64, u64) {
         self.edits += 1;
         let last = self.resident.len() - 1;
         let r = self.resident.swap_remove(i);
@@ -720,13 +773,14 @@ impl ProgramCache {
             }
         }
         let bytes = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
-        release(&mut self.free, r.at, bytes);
+        let coalesced = release(&mut self.free, r.at, bytes);
         self.stats.evictions += 1;
         if r.held > 0 {
             self.stats.held_evictions += 1;
             self.stats.held_evicted_bytes += bytes;
         }
         self.changes += 1;
+        coalesced
     }
 
     /// A trace names the program at `at`: it stays resident, whatever is
@@ -1316,9 +1370,9 @@ impl ProgramCache {
         };
         let fences = |c: &ProgramCache| {
             let mut v = BTreeMap::new();
-            c.fenced
-                .iter()
-                .for_each(|&(at, len)| release(&mut v, at, len));
+            c.fenced.iter().for_each(|&(at, len)| {
+                release(&mut v, at, len);
+            });
             v
         };
         let what = [
@@ -1557,7 +1611,7 @@ impl Room {
     }
 }
 
-fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
+fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) -> (u64, u64) {
     let (mut at, mut len) = (at, len);
     if let Some((&p, &plen)) = free.range(..at).next_back() {
         if p + plen == at {
@@ -1571,6 +1625,7 @@ fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
         len += nlen;
     }
     free.insert(at, len);
+    (at, len)
 }
 
 #[cfg(test)]
@@ -2626,6 +2681,78 @@ mod tests {
         s.probe_wrong();
         c.replay_settled(&s);
         assert_eq!(by_walk.differs(&c), Some("the resident programs"));
+    }
+
+    #[test]
+    fn free_run_matches_reference_across_multi_evictions_and_ties() {
+        fn free_run_ref(
+            c: &mut ProgramCache,
+            bytes: u64,
+            held_too: bool,
+        ) -> Result<u64, CacheError> {
+            loop {
+                if let Some((&at, _)) = c.free.iter().find(|(_, &len)| len >= bytes) {
+                    return Ok(at);
+                }
+                let victim = c
+                    .resident
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        !r.pinned && !r.protected && !r.reserved && (r.held == 0 || held_too)
+                    })
+                    .min_by_key(|(_, r)| (r.held > 0, r.last_use))
+                    .map(|(i, _)| i)
+                    .ok_or(CacheError::Full { bytes })?;
+                c.evict(victim);
+            }
+        }
+
+        let mut x = 0x517c_c1b7_2722_0a95u64;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for case in 0..40 {
+            let mut a = ProgramCache::new(region(4096));
+            let mut k = 0u32;
+            while a.free.values().copied().max().unwrap_or(0) >= 64 {
+                let words = 4 + (next(20) as usize) * 4; // 16..320 bytes
+                let w: Arc<[u32]> = (0..words as u32).map(|i| k << 16 | i).collect();
+                let h = hash(&w);
+                if let Ok(Placed::Upload(at)) = a.place_hashed(&w, h) {
+                    a.unpin_all();
+                    if next(4) == 0 {
+                        a.hold(at);
+                    }
+                    if next(9) == 0 {
+                        a.protect(at);
+                    }
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            // Exercise duplicate `last_use` tie-breaking on half the cases.
+            if case % 2 == 1 {
+                for r in &mut a.resident {
+                    r.last_use /= 4;
+                }
+            }
+            let mut b = a.clone();
+            let need = (64 + next(20) * 64).min(1536);
+            let held_too = case % 3 == 0;
+            let got = a.free_run(need, held_too);
+            let want = free_run_ref(&mut b, need, held_too);
+            assert_eq!(got, want, "case {case}: free_run result differs");
+            assert_eq!(
+                a.differs(&b),
+                None,
+                "case {case}: cache state differs after free_run"
+            );
+        }
     }
 }
 

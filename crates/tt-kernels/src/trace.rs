@@ -872,8 +872,19 @@ pub(crate) fn chunked_len(entries: &[[u32; 8]]) -> usize {
 /// a word at a time).
 fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
     let words = entries.as_flattened();
-    for (to, w) in out[..4 * words.len()].chunks_exact_mut(4).zip(words) {
-        to.copy_from_slice(&w.to_le_bytes());
+    let bytes = 4 * words.len();
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no padding or uninitialized bytes and `u8` has alignment 1;
+        // on little-endian targets its in-memory bytes are its little-endian representation.
+        let src = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes) };
+        out[..bytes].copy_from_slice(src);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (to, w) in out[..bytes].chunks_exact_mut(4).zip(words) {
+            to.copy_from_slice(&w.to_le_bytes());
+        }
     }
 }
 
@@ -901,9 +912,12 @@ pub(crate) fn encode_region(
         .enumerate()
         .map(|(k, &at)| (at, k))
         .collect();
-    calls.sort_unstable();
+    if !calls.is_sorted() {
+        calls.sort_unstable();
+    }
     let mut calls = calls.into_iter().peekable();
-    // `stream[run..i]` is laid from entry `run_at` on, unbroken by padding.
+    // Single pass: `stream[run..i]` is laid from entry `run_at` on, unbroken by padding, and
+    // any `PAIR_CALL` inside `[i, i + n)` is patched right after its run is copied into `out`.
     let (mut i, mut laid, mut run, mut run_at) = (0, 0, 0, 0);
     while i < stream.len() {
         let n = record::len(stream[i][0]).max(1);
@@ -915,39 +929,32 @@ pub(crate) fn encode_region(
             }
             (run, run_at) = (i, laid);
         }
+        if calls.peek().is_some_and(|&(at, _)| at < i + n) {
+            let end_i = (i + n).min(stream.len());
+            put_entries(&mut out[run_at * E..], &stream[run..end_i]);
+            while let Some(&(at, k)) = calls.peek().filter(|&&(at, _)| at < i + n) {
+                let e = (laid + at - i) * E;
+                let (read_ch, read_at) = place(offsets[2 * k]);
+                let (write_ch, write_at) = place(offsets[2 * k + 1]);
+                let fill = [
+                    (1, read_ch),
+                    (2, read_at as u32),
+                    (4, write_ch),
+                    (5, write_at as u32),
+                ];
+                for (w, v) in fill {
+                    let word = e + 4 * w;
+                    out[word..word + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                calls.next();
+            }
+            (run, run_at) = (end_i, laid + (end_i - i));
+        }
         laid += n;
         i += n;
     }
     put_entries(&mut out[run_at * E..], &stream[run..]);
-    let top = laid;
-    // Each call's entry where it was laid: its offset in its unbroken run.
-    let (mut i, mut laid) = (0, 0);
-    while let Some(&(at, k)) = calls.peek() {
-        let n = record::len(stream[i][0]).max(1);
-        if laid % chunk + n > chunk {
-            laid = laid.next_multiple_of(chunk);
-        }
-        if at < i + n {
-            let e = (laid + at - i) * E;
-            let word = |w: usize| e + 4 * w;
-            let (read_ch, read_at) = place(offsets[2 * k]);
-            let (write_ch, write_at) = place(offsets[2 * k + 1]);
-            let fill = [
-                (1, read_ch),
-                (2, read_at as u32),
-                (4, write_ch),
-                (5, write_at as u32),
-            ];
-            for (w, v) in fill {
-                out[word(w)..word(w) + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            calls.next();
-            continue;
-        }
-        laid += n;
-        i += n;
-    }
-    let mut end = top * E;
+    let mut end = laid * E;
     for (section, &at) in uc.pending_sections.iter().zip(offsets) {
         let at = at as usize;
         out[end..at].fill(0);
