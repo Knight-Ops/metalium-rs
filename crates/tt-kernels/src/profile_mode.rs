@@ -2910,6 +2910,8 @@ pub struct ReplayRecord {
     /// Programs put back before it, one a unit it was put back on, and the units.
     pub reloads: u32,
     pub reload_units: u32,
+    /// Its units by how their programs went back: kept, moved, walked ([`replays::ReplayHost`]).
+    pub unit_records: [u32; 3],
     /// The host's time from the replay before it to its end, by phase, and what of it came after
     /// unit 0 had its first list ([`replays::ReplayHost`]).
     pub phases: replays::Phases,
@@ -3143,6 +3145,7 @@ impl Profiler {
             let units: std::collections::BTreeSet<u16> =
                 host.reloads.iter().map(|l| l.unit).collect();
             r.reload_units = units.len() as u32;
+            r.unit_records = host.unit_records;
             r.phases = host.phases;
             r.lead_phases = host.lead;
         }
@@ -5295,7 +5298,7 @@ impl ProfileReport {
         for p in replays::Phase::ALL {
             let _ = write!(out, "\thost_{}_us", p.name());
         }
-        out.push('\n');
+        out.push_str("\tunits_kept\tunits_moved\tunits_walked\n");
         let opt = |c: Option<u64>| c.map_or(String::new(), |c| format!("{:.3}", self.us(c)));
         for (&id, t) in &self.traces {
             let source = name(id);
@@ -5328,7 +5331,8 @@ impl ProfileReport {
                 for us in r.phases {
                     let _ = write!(out, "\t{us:.1}");
                 }
-                out.push('\n');
+                let [kept, moved, walked] = r.unit_records;
+                let _ = writeln!(out, "\t{kept}\t{moved}\t{walked}");
             }
         }
         out
@@ -7578,9 +7582,11 @@ mod tests {
             host: std::time::Duration::from_micros(500),
             drain: std::time::Duration::from_micros(200),
             mover_bytes: 64,
+            unit_records: [1, 2, 3],
             ..Default::default()
         });
         let t = &p.traces[&7];
+        assert_eq!(t.replay_records[0].unit_records, [1, 2, 3]);
         assert_eq!(t.covered(), 3);
         let r = &t.replay_records[0];
         assert_eq!((r.lo, r.hi, r.estimated), (0, 3, 27));
@@ -7609,6 +7615,12 @@ mod tests {
         assert!(!s.contains("Warning"), "{s}");
         let tsv = report.replays_tsv(&|_| "T".into());
         assert_eq!(tsv.lines().count(), 2, "{tsv}");
+        let mut lines = tsv.lines();
+        assert!(lines
+            .next()
+            .unwrap()
+            .ends_with("\tunits_kept\tunits_moved\tunits_walked"));
+        assert!(lines.next().unwrap().ends_with("\t1\t2\t3"), "{tsv}");
         assert!(
             tsv.lines().nth(1).unwrap().starts_with(
                 "T\t0\t0\t3\t27\t\t151.000\t181.000\t1\t100.000\t3\t150.000\t64\t0\t500.0\t200.0"

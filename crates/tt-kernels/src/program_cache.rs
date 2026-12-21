@@ -342,10 +342,16 @@ pub struct Kept {
 /// A few words a resident program, and the cache's region bounds those.
 #[derive(Clone, Debug)]
 pub struct Settled {
-    /// The cache's [`ProgramCache::edits`] it holds at, and only there.
+    /// The cache's [`ProgramCache::edits`] it holds at.
     edits: u64,
-    /// For each resident, by index: how far past the clock the replay last used it, none if never.
-    uses: Vec<Option<u64>>,
+    /// The cache's contents it holds at ([`ProgramCache::fingerprint`]), once known: a cache that
+    /// other traces' walks left as this replay finds it, by another path, takes it too. Noted at
+    /// its first replay at [`Settled::edits`] ([`ProgramCache::note_settled`]).
+    holds_at: Option<u64>,
+    /// For each resident, by address: how far past the clock the replay last used it, none if
+    /// never. By address, not by index: a cache of the same contents by another path may list
+    /// its residents in another order.
+    uses: Vec<(u64, Option<u64>)>,
     clock: u64,
     changes: u64,
     stats: CacheStats,
@@ -364,10 +370,55 @@ impl Settled {
     /// wrong record would have it.
     #[doc(hidden)]
     pub fn probe_wrong(&mut self) {
-        if let Some(u) = self.uses.iter_mut().rev().find(|u| u.is_some()) {
+        if let Some((_, u)) = self.uses.iter_mut().rev().find(|(_, u)| u.is_some()) {
             *u = None;
         }
         self.fenced.clear();
+    }
+}
+
+/// A cache where a walk begins, for [`ProgramCache::transition`]: its fingerprint and counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Start {
+    from: u64,
+    clock: u64,
+    changes: u64,
+    edits: u64,
+    stats: CacheStats,
+}
+
+/// What a walk did to a cache it found at one fingerprint ([`ProgramCache::fingerprint`]),
+/// whatever calls left it there: a walk of the same calls from a cache of that fingerprint does
+/// the same ([`ProgramCache::transit`]). A trace's replay after another trace's, recorded once:
+/// the cache it leaves, with its clock and counts relative to where it began.
+#[derive(Clone)]
+pub struct Transition {
+    from: u64,
+    /// The clock the walk began at: what the cache it left last used after it, the walk used.
+    start: u64,
+    end: ProgramCache,
+    changes: u64,
+    edits: u64,
+    stats: CacheStats,
+}
+
+impl Transition {
+    /// The fingerprint it starts from.
+    pub fn from(&self) -> u64 {
+        self.from
+    }
+
+    /// For a gate: the same with the last program the walk used forgotten, as a wrong record would
+    /// have it.
+    #[doc(hidden)]
+    pub fn probe_wrong(&mut self) {
+        let start = self.start;
+        if let Some(r) = (self.end.resident.iter_mut())
+            .filter(|r| r.last_use > start)
+            .max_by_key(|r| r.last_use)
+        {
+            r.last_use = start;
+        }
     }
 }
 
@@ -1060,13 +1111,16 @@ impl ProgramCache {
         if b.clears != self.clears || programs(b) != programs(self) {
             return None;
         }
+        let mut uses: Vec<(u64, Option<u64>)> = self
+            .resident
+            .iter()
+            .map(|r| (r.at, r.last_use.checked_sub(b.clock).filter(|&d| d > 0)))
+            .collect();
+        uses.sort_unstable_by_key(|&(at, _)| at);
         Some(Settled {
             edits: self.edits,
-            uses: self
-                .resident
-                .iter()
-                .map(|r| r.last_use.checked_sub(b.clock).filter(|&d| d > 0))
-                .collect(),
+            holds_at: None,
+            uses,
             clock: self.clock - b.clock,
             changes: self.changes - b.changes,
             stats: self.stats.since(b.stats),
@@ -1078,7 +1132,149 @@ impl ProgramCache {
     /// Would [`ProgramCache::replay_settled`] take `s`: nothing touched the cache since the replay
     /// it records, and nothing of it is in flight.
     pub fn is_settled(&self, s: &Settled) -> bool {
-        self.edits == s.edits && self.idle && self.log.is_none()
+        self.idle
+            && self.log.is_none()
+            && (self.edits == s.edits || s.holds_at == Some(self.fingerprint()))
+    }
+
+    /// Note in `s` the contents it holds at ([`Settled::holds_at`]), if this cache is at its
+    /// edits: nothing but the same trace's replays touched it since `s` was made.
+    pub fn note_settled(&self, s: &mut Settled) {
+        if s.holds_at.is_none() && self.edits == s.edits && self.idle && self.log.is_none() {
+            s.holds_at = Some(self.fingerprint());
+        }
+    }
+
+    /// Nothing is pinned or fenced: [`ProgramCache::unpin_all`] would change nothing.
+    pub fn idle(&self) -> bool {
+        self.idle
+    }
+
+    /// Where a walk begins, for [`ProgramCache::transition`] after it. `with`: anything else its
+    /// calls read (a restore's leave to evict), kept with the fingerprint.
+    pub fn start(&self, with: u64) -> Start {
+        Start {
+            from: self.key(with),
+            clock: self.clock,
+            changes: self.changes,
+            edits: self.edits,
+            stats: self.stats,
+        }
+    }
+
+    /// What the walk since `start` did, for a walk of the same calls from a cache of the same
+    /// fingerprint: `None` while logging (a log holds every call).
+    pub fn transition(&self, start: &Start) -> Option<Transition> {
+        if self.log.is_some() {
+            return None;
+        }
+        Some(Transition {
+            from: start.from,
+            start: start.clock,
+            end: ProgramCache {
+                log: None,
+                ..self.clone()
+            },
+            changes: self.changes - start.changes,
+            edits: self.edits - start.edits,
+            stats: self.stats.since(start.stats),
+        })
+    }
+
+    /// Of `transitions`, the one a walk from this cache, of calls that also read `with`, would
+    /// take. None while logging.
+    pub fn transition_from<'a>(
+        &self,
+        transitions: impl IntoIterator<Item = &'a Transition>,
+        with: u64,
+    ) -> Option<usize> {
+        let mut transitions = transitions.into_iter().peekable();
+        if self.log.is_some() || transitions.peek().is_none() {
+            return None;
+        }
+        let f = self.key(with);
+        transitions.position(|t| t.from == f)
+    }
+
+    fn key(&self, with: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.fingerprint(), with).hash(&mut h);
+        h.finish()
+    }
+
+    /// Take `t` as its walk would ([`ProgramCache::transition_from`] first): the cache it left,
+    /// with what the walk used last used past this clock in its order, and what it did not as
+    /// this cache last used it.
+    pub fn transit(&mut self, t: &Transition, with: u64) {
+        assert_eq!(self.key(with), t.from, "a transition from another cache");
+        let before: HashMap<u64, u64> = self.resident.iter().map(|r| (r.at, r.last_use)).collect();
+        let mut end = ProgramCache {
+            log: None,
+            ..t.end.clone()
+        };
+        for r in &mut end.resident {
+            r.last_use = match r.last_use > t.start {
+                true => self.clock + (r.last_use - t.start),
+                // Untouched, so resident before at the same fingerprint; a wrong record may name
+                // what was not, which the check against the walk tells.
+                false => before.get(&r.at).copied().unwrap_or_default(),
+            };
+        }
+        end.clock = self.clock + (t.end.clock - t.start);
+        end.changes = self.changes + t.changes;
+        end.edits = self.edits + t.edits;
+        end.stats = self.stats;
+        end.stats.add(t.stats);
+        *self = end;
+    }
+
+    /// Everything placement reads, hashed: the region, the free ranges and fences, the clears, the
+    /// flags, and each resident's address, program, length, holds, pin, protection, reservation
+    /// and rank by last use (evictions read only the order of last uses, and
+    /// [`ProgramCache::settle`] only uses past its walk's start). Residents by address, so the
+    /// order they are listed in does not count. Not the clock, the last uses themselves, the
+    /// counts of edits and changes, or the statistics: two caches of one fingerprint place, evict
+    /// and restore alike. By rank, a program no replay touches does not age the fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.region.base, self.region.end).hash(&mut h);
+        self.free.hash(&mut h);
+        let mut fenced = self.fenced.clone();
+        fenced.sort_unstable();
+        fenced.hash(&mut h);
+        (
+            self.clears,
+            self.idle,
+            self.any_protected,
+            self.reserving,
+            self.any_reserved,
+        )
+            .hash(&mut h);
+        let mut uses: Vec<u64> = self.resident.iter().map(|r| r.last_use).collect();
+        uses.sort_unstable();
+        uses.dedup();
+        let rank = |at: u64| uses.binary_search(&at).unwrap_or_default();
+        let mut resident: Vec<_> = self
+            .resident
+            .iter()
+            .map(|r| {
+                (
+                    r.at,
+                    r.hash,
+                    r.words.len(),
+                    r.held,
+                    r.pinned,
+                    r.protected,
+                    r.reserved,
+                    rank(r.last_use),
+                )
+            })
+            .collect();
+        resident.sort_unstable();
+        resident.hash(&mut h);
+        h.finish()
     }
 
     /// Record a replay of the trace `s` is of, as its walk would ([`ProgramCache::is_settled`]
@@ -1088,8 +1284,9 @@ impl ProgramCache {
             self.is_settled(s),
             "a settled replay of a cache since touched"
         );
-        for (r, used) in self.resident.iter_mut().zip(&s.uses) {
-            if let Some(d) = used {
+        for r in &mut self.resident {
+            let used = s.uses.binary_search_by_key(&r.at, |&(at, _)| at).ok();
+            if let Some(d) = used.and_then(|i| s.uses[i].1) {
                 r.last_use = self.clock + d;
                 r.pinned = true;
             }
@@ -2081,7 +2278,7 @@ mod tests {
             x ^= x << 17;
             (x >> 20) % n
         };
-        let (mut kept, mut again) = (0, 0);
+        let (mut kept, mut again, mut by_contents) = (0, 0, 0);
         for round in 0..300u32 {
             let bytes = 16 * (32 + r(64));
             let mut c = ProgramCache::new(region(bytes));
@@ -2091,7 +2288,11 @@ mod tests {
             let mut walked: [Option<u64>; 2] = [None, None];
             for step in 0..40 {
                 let k = (r(8) == 0) as usize;
-                if let Some(s) = settled[k].as_ref().filter(|s| c.is_settled(s)) {
+                if settled[k].as_ref().is_some_and(|s| c.is_settled(s)) {
+                    let s = settled[k].as_mut().unwrap();
+                    c.note_settled(s);
+                    by_contents += u32::from(c.edits() != s.edits);
+                    let s = &*s;
                     let mut by_walk = c.clone();
                     walk(&mut by_walk, &traces[k]);
                     c.replay_settled(s);
@@ -2137,13 +2338,267 @@ mod tests {
                     edits != c.edits(),
                     !(2..=3).contains(&op) || programs != c.resident.len()
                 );
+                // A cache that was touched is walked again, unless its contents are back as a record
+                // holds at (kept then, and checked against the walk above).
                 assert!(
-                    edits == c.edits() || settled.iter().flatten().all(|s| !c.is_settled(s)),
+                    edits == c.edits()
+                        || settled
+                            .iter()
+                            .flatten()
+                            .all(|s| !c.is_settled(s) || s.holds_at == Some(c.fingerprint())),
                     "a cache that was touched is walked again"
                 );
             }
         }
         assert!(kept > 1000 && again > 300, "{kept} kept, {again} recorded");
+        eprintln!("{by_contents} of {kept} kept by their contents");
+    }
+
+    /// A cache's fingerprint is its contents, not how it got there: two caches that hold the same
+    /// programs at the same addresses, with the same holds and the same ages, by different calls
+    /// and in a different order, are equal; any one thing placement reads, changed, is not.
+    #[test]
+    fn a_fingerprint_is_the_contents_not_the_path() {
+        let base = region(0x200).base;
+        let p = |tag| -> (Arc<[u32]>, u64) {
+            let w: Arc<[u32]> = prog(tag, 16).into();
+            let h = hash(&w);
+            (w, h)
+        };
+        let ((a, ha), (b, hb), (x, hx)) = (p(1), p(2), p(3));
+        // `a` then `b`.
+        let mut one = ProgramCache::new(region(0x200));
+        one.restore(&a, ha, base, true).unwrap();
+        one.restore(&b, hb, base + 0x40, true).unwrap();
+        one.unpin_all();
+        // `b`, `x` (later evicted by a clear of what nothing holds), `a`, a hold taken and given
+        // back, then `b` used again: `a` and `b` are as old as in `one`, listed the other way.
+        let mut two = ProgramCache::new(region(0x200));
+        two.restore(&b, hb, base + 0x40, true).unwrap();
+        two.unpin_all();
+        two.restore(&x, hx, base + 0x80, true).unwrap();
+        two.unpin_all();
+        assert!(two.hold(base + 0x40));
+        // A restore holds what it puts back: `x` given up twice, it is evicted.
+        assert!(two.hold(base + 0x80));
+        two.release(base + 0x80);
+        two.release(base + 0x80);
+        two.clear_unheld();
+        two.release(base + 0x40);
+        two.restore(&a, ha, base, true).unwrap();
+        two.restore(&b, hb, base + 0x40, true).unwrap();
+        two.unpin_all();
+        assert_ne!(one.edits(), two.edits(), "different paths");
+        let contents = |c: &ProgramCache| {
+            let mut v: Vec<_> = c
+                .resident
+                .iter()
+                .map(|r| (r.at, r.hash, r.held, c.clock - r.last_use))
+                .collect();
+            v.sort_unstable();
+            (v, c.free.clone(), c.fenced.clone())
+        };
+        assert_eq!(contents(&one), contents(&two), "the same contents and ages");
+        assert_ne!(
+            one.resident.iter().map(|r| r.at).collect::<Vec<_>>(),
+            two.resident.iter().map(|r| r.at).collect::<Vec<_>>(),
+            "listed in another order"
+        );
+        assert_eq!(one.fingerprint(), two.fingerprint());
+        // The control: each thing placement reads, changed alone.
+        type Change = fn(&mut ProgramCache);
+        let changes: [(&str, Change); 16] = [
+            ("region", |c| c.region.end += 16),
+            ("free", |c| {
+                c.free.insert(c.region.end, 16);
+            }),
+            ("fenced", |c| c.fenced.push((c.region.base, 16))),
+            ("clears", |c| c.clears += 1),
+            ("idle", |c| c.idle = !c.idle),
+            ("any_protected", |c| c.any_protected = !c.any_protected),
+            ("reserving", |c| c.reserving = !c.reserving),
+            ("any_reserved", |c| c.any_reserved = !c.any_reserved),
+            ("at", |c| c.resident[0].at += 16),
+            ("hash", |c| c.resident[0].hash ^= 1),
+            ("length", |c| c.resident[0].words = prog(9, 8).into()),
+            ("held", |c| c.resident[0].held += 1),
+            ("pinned", |c| c.resident[0].pinned = !c.resident[0].pinned),
+            ("protected", |c| {
+                c.resident[0].protected = !c.resident[0].protected
+            }),
+            ("reserved", |c| {
+                c.resident[0].reserved = !c.resident[0].reserved
+            }),
+            ("order of last uses", |c| {
+                let (x, y) = (c.resident[0].last_use, c.resident[1].last_use);
+                c.resident[0].last_use = y;
+                c.resident[1].last_use = x;
+            }),
+        ];
+        for (what, change) in changes {
+            let mut c = one.clone();
+            change(&mut c);
+            assert_ne!(c.fingerprint(), one.fingerprint(), "{what}");
+        }
+        // And what it leaves out on purpose: the clock and last uses moved alike, a program
+        // aging while it keeps its rank, the statistics.
+        let mut c = one.clone();
+        c.clock += 5;
+        for r in &mut c.resident {
+            r.last_use += 5;
+        }
+        let oldest = c.resident.iter_mut().min_by_key(|r| r.last_use).unwrap();
+        oldest.last_use -= 1;
+        c.stats.hits += 3;
+        c.changes += 1;
+        assert_eq!(c.fingerprint(), one.fingerprint());
+    }
+
+    /// A trace's record holds where another trace's walk and its own first walk after it leave the
+    /// cache as the record found it: the replay is kept, and is what the walk does. Control: with
+    /// the other trace's program still resident, it is walked.
+    #[test]
+    fn a_record_holds_where_the_contents_come_back() {
+        let mut c = ProgramCache::new(region(0x100));
+        let base = c.region().base;
+        let p = |tag, at, words| {
+            let w: Arc<[u32]> = prog(tag, words).into();
+            (base + at, w.clone(), hash(&w))
+        };
+        let t: Traced = (vec![p(1, 0, 16), p(2, 0x40, 16)], Vec::new());
+        // The other trace lies over `t`'s second program.
+        let u: Traced = (vec![p(3, 0x40, 16)], Vec::new());
+        walk(&mut c, &t);
+        c.unpin_all();
+        let before = c.before();
+        walk(&mut c, &t);
+        let mut s = c.settle(&before).expect("the same programs again");
+        c.unpin_all();
+        assert!(c.is_settled(&s));
+        c.note_settled(&mut s);
+        c.replay_settled(&s);
+        c.unpin_all();
+        // The other trace, then `t` walked once: its programs are back where they were.
+        walk(&mut c, &u);
+        c.unpin_all();
+        assert!(!c.is_settled(&s), "the other trace's program is resident");
+        walk(&mut c, &t);
+        c.unpin_all();
+        assert_ne!(c.edits(), s.edits);
+        assert!(c.is_settled(&s), "kept by its contents");
+        let mut by_walk = c.clone();
+        walk(&mut by_walk, &t);
+        let mut kept = c.clone();
+        kept.replay_settled(&s);
+        assert_eq!(by_walk.differs(&kept), None);
+        // A record never noted at its own edits holds only there.
+        let mut fresh = s.clone();
+        fresh.holds_at = None;
+        assert!(!c.is_settled(&fresh));
+    }
+
+    /// A walk's uploads, by index into its trace's programs (the copies a session would queue).
+    fn walk_uploads(c: &mut ProgramCache, t: &Traced) -> Vec<usize> {
+        (t.0.iter().chain(&t.1).enumerate())
+            .filter(|(_, (at, words, h))| {
+                matches!(c.restore_queued(words, *h, *at), Ok(Placed::Upload(_)))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Three traces taking turns in one cache, each walk from a cache it has not left recorded as
+    /// a transition, and each later walk from a cache of a recorded fingerprint taken from it
+    /// instead: the cache and the copies are the walk's, whatever other calls came between.
+    /// Control: the same with the last use forgotten is told from the walk.
+    #[test]
+    fn a_transition_does_what_its_walk_does() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut r = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let (mut moved, mut recorded, mut caught) = (0, 0, 0);
+        for round in 0..200u32 {
+            let bytes = 16 * (32 + r(64));
+            let mut c = ProgramCache::new(region(bytes));
+            let traces = [1, 2, 3]
+                .map(|k| random_trace(&mut r, c.region().base, bytes, round % 7 * 64 + k * 1000));
+            let mut kept: [Vec<(Transition, Vec<usize>)>; 3] = Default::default();
+            for step in 0..60 {
+                // Mostly in a fixed turn, as a server alternates prefill and decode.
+                let k = match r(6) {
+                    0 => r(3) as usize,
+                    _ => step % 3,
+                };
+                match c.transition_from(kept[k].iter().map(|(t, _)| t), 0) {
+                    Some(i) => {
+                        let mut by_walk = c.clone();
+                        let uploads = walk_uploads(&mut by_walk, &traces[k]);
+                        let (t, recorded_uploads) = &kept[k][i];
+                        assert_eq!(&uploads, recorded_uploads, "round {round}, step {step}");
+                        let mut wrong = c.clone();
+                        let mut w = t.clone();
+                        w.probe_wrong();
+                        wrong.transit(&w, 0);
+                        caught += u32::from(by_walk.differs(&wrong).is_some());
+                        c.transit(t, 0);
+                        assert_eq!(by_walk.differs(&c), None, "round {round}, step {step}");
+                        assert_eq!(by_walk.fingerprint(), c.fingerprint());
+                        moved += 1;
+                    }
+                    None => {
+                        let start = c.start(0);
+                        let uploads = walk_uploads(&mut c, &traces[k]);
+                        let t = c.transition(&start).expect("not logging");
+                        if kept[k].len() == 4 {
+                            kept[k].remove(0);
+                        }
+                        kept[k].push((t, uploads));
+                        recorded += 1;
+                    }
+                }
+                if r(10) != 0 {
+                    c.unpin_all();
+                }
+                match r(16) {
+                    0 => drop(c.place(&prog(50_000 + r(40) as u32, 4 * (1 + r(8) as usize)))),
+                    1 => c.clear_unheld(),
+                    2 => {
+                        let at = c.resident.first().map_or(0, |p| p.at);
+                        c.hold(at);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            moved > 2000 && recorded > 500,
+            "{moved} moved, {recorded} recorded"
+        );
+        // Every wrong record whose last use mattered is told; one that used nothing is not wrong.
+        assert!(
+            caught * 10 > moved * 9,
+            "{caught} of {moved} wrong transitions told"
+        );
+    }
+
+    /// A start's key reads what else the walk reads: the same cache with another leave to evict is
+    /// another start.
+    #[test]
+    fn a_transition_is_keyed_by_what_else_its_walk_reads() {
+        let mut c = ProgramCache::new(region(0x100));
+        let at = c.region().base;
+        let w: Arc<[u32]> = prog(1, 16).into();
+        let start = c.start(2);
+        c.restore(&w, hash(&w), at, true).unwrap();
+        let t = c.transition(&start).unwrap();
+        let fresh = ProgramCache::new(region(0x100));
+        assert_eq!(fresh.transition_from([&t], 2), Some(0));
+        assert_eq!(fresh.transition_from([&t], 1), None);
+        assert_eq!(c.transition_from([&t], 2), None, "another cache");
     }
 
     /// The check's control: a record with one use forgotten and no fences is told from the walk.

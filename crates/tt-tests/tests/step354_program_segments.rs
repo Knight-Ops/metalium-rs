@@ -253,7 +253,9 @@ fn a_trace_whose_programs_outgrow_the_cache_replays_as_the_eager_ops() {
     .unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Trace `a` replayed `n` times in a row, each on a new input: the replays whose records were kept.
+/// Trace `a` replayed `n` times in a row, each on a new input: the unit replays whose records were
+/// reused, kept ([`Session::kept_replays`]) or moved from another trace's cache
+/// ([`Session::moved_replays`]).
 fn in_a_row<T: tt_device::Transport>(
     s: &mut Session<T>,
     a: tt_kernels::trace::TraceId,
@@ -261,13 +263,19 @@ fn in_a_row<T: tt_device::Transport>(
     wants: &[(Vec<f32>, Vec<Vec<u32>>)],
     n: usize,
 ) -> Result<u64, TensorError> {
-    let kept = s.kept_replays();
+    let reused = |s: &Session<T>| s.kept_replays() + s.moved_replays();
+    let before = reused(s);
     for (x, want) in wants.iter().cycle().take(n) {
         s.write(xa, x)?;
         s.replay(a)?;
         assert!(outputs(s, ya) == *want, "a replay against the eager ops");
     }
-    Ok(s.kept_replays() - kept)
+    eprintln!(
+        "{n} in a row: {} kept, {} moved so far",
+        s.kept_replays(),
+        s.moved_replays()
+    );
+    Ok(reused(s) - before)
 }
 
 /// [`ops_a`] twice over, the second's outputs: the same programs in a stream of more entries than
@@ -364,11 +372,19 @@ fn replays_in_a_row_keep_their_records_and_anything_between_walks_them() {
             outputs(s, &y) == wants[1].1,
             "the eager ops after kept replays"
         );
-        // b between every two: never two in a row.
-        for _ in 0..3 {
-            assert_eq!(in_a_row(s, a, io, &wants, 1).unwrap(), 0, "b between");
-            s.replay(b).unwrap();
-        }
+        // b between every two: never two in a row. The first two of a's replays after b walk
+        // (the first from a cache b's first left, the second records its transition); once b's
+        // replay leaves the cache as it did before, a's replay after it takes what that walk did
+        // (every reused record is checked against a walk here).
+        let between: Vec<u64> = (0..4)
+            .map(|_| {
+                let n = in_a_row(s, a, io, &wants, 1).unwrap();
+                s.replay(b).unwrap();
+                n
+            })
+            .collect();
+        eprintln!("b between: {between:?} reused");
+        assert_eq!(between, [0, 0, 1, 1], "b between");
         s.release_trace(a).unwrap();
         s.release_trace(b).unwrap();
     })
@@ -448,12 +464,16 @@ fn a_failed_replay_s_records_are_never_used_again() {
         stop(tt_isa::dm::QUEUE_ERROR, tt_isa::dm::error::OP);
         let failed = s.replay(a).and_then(|()| s.sync());
         assert!(failed.is_err(), "the stopped queue was not reported");
-        let kept = s.kept_replays();
+        let kept = (s.kept_replays(), s.moved_replays());
         match s.replay(a) {
             Err(TensorError::Trace(TraceError::Stale)) => {}
             other => panic!("replayed after a failure: {other:?}"),
         }
-        assert_eq!(s.kept_replays(), kept, "a kept record used after a failure");
+        assert_eq!(
+            (s.kept_replays(), s.moved_replays()),
+            kept,
+            "a kept record used after a failure"
+        );
         s.release_trace(a).unwrap();
         s.release_trace(b).unwrap();
         let x = s.upload(&wants[2].0, 1, N).unwrap();
@@ -485,6 +505,29 @@ fn a_wrong_kept_record_is_refused_by_the_check() {
         eprintln!("refused: {e}");
         // Refused once its `CALL`s were queued: the replay itself, whose programs were right, is
         // waited for, so that no card is left reading when the process ends.
+        s.sync().unwrap();
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A replay that takes a transition another trace's replay left the cache for, its record made
+/// wrong (`probe_wrong_replay_records`), is refused by the check: a and b in turn until one is.
+#[test]
+fn a_wrong_transition_is_refused_by_the_check() {
+    open(|s| {
+        tt_kernels::session::check_replay_records(true);
+        tt_kernels::session::probe_wrong_replay_records(true);
+        let ([a, b], [xa, _xb], ya, wants) = captured(s);
+        let io = (&xa, &ya[..]);
+        let e = (0..6)
+            .find_map(|_| {
+                in_a_row(s, a, io, &wants, 1)
+                    .err()
+                    .or_else(|| s.replay(b).err())
+            })
+            .expect("no wrong transition was caught");
+        assert!(e.to_string().contains("another trace's cache"), "{e}");
+        eprintln!("refused: {e}");
         s.sync().unwrap();
     })
     .unwrap_or_else(|e| panic!("{e}"));

@@ -365,6 +365,15 @@ not the cost. The host's own bookkeeping was, about a sixth of the whole prefill
 Work the host does after it has started the last unit is listed too, with the card `running`. It costs nothing while a replay takes
 longer than that work, and becomes the limit once the replay is faster.
 
+**Did the host work out the programs again, or reuse what it found before?** Working them out is the expensive step above, so the
+host keeps what a replay found and reuses it when the program store holds what it held then. A unit's programs are then
+*kept*, if the trace's own last replay left the store as it is now, or *moved*, if the store is as another trace's replay left
+it the last time this trace followed that one. Otherwise they are *walked*, program by program. `replays.tsv` counts the units
+each way (`units_kept`, `units_moved`, `units_walked`) beside the host's time for it (`host_records_us`). A replay with many units
+walked after the first few replays is paying for something that changed the store between replays: an eager op, a capture, or a
+trace that does not usually run before it. `TT_CHECK_REPLAY_RECORDS=1` checks every reuse against a fresh walk, and fails the
+replay if they differ.
+
 ## Why was a capture refused for room in the program store?
 
 A unit's program store is small (240 KiB), and a long capture can fill it. When one does, the capture normally carries
