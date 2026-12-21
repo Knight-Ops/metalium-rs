@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a prompt's n-gram rows convert through a 256-entry table, four layers, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-convert-through-a-256-entry-table-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the first chunk waits on the host for its rows; each byte indexed, not computed: 8k steady prefill -32 ms by median (-1.7%), -19 ms by p10 (-1.0%); a fresh cold prompt still waits ~140 ms |
 | [Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept](#qwen4-35b-a3b-the-hyper-connection-streams-norm-as-one-grouped-norm-and-the-row-statistic-looped-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `burn_tt::rms_norm_grouped`: 8k prefill 2,939 -> 2,834 ms (-3.6%), decode flat, same tokens; the row statistic's programs 19.5 -> 4.2 KB a unit |
 | [Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept](#qwen4-35b-a3b-the-moe-dispatch-reads-each-picks-row-in-one-piece-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | a dense copy of the tokens' rows and one read a pick: the op 2.11 -> 0.91 ms at 256 rows, 8k prefill -5.0%, decode flat |
 | [The mover: a list's plain read takes the records' checked request, kept](#the-mover-a-lists-plain-read-takes-the-records-checked-request-kept-2026-12-20-card-0) | 2026-12-20 | a plain read costs RISCV B 194 cycles alone, not 396: Qwen4's four layers, 8k prefill 3,534 -> 3,425 ms (-3.0%), decode flat |
@@ -587,6 +588,33 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a prompt's n-gram rows convert through a 256-entry table, four layers, kept (2026-12-21, card 0)
+
+A prompt's first chunk waits on the host until its n-gram rows are made (Qwen4's PLE, ADR 0007): later chunks have theirs
+made while the chunk before runs, the first has nothing before it. For a 1,024-row chunk that is 16,384 rows, 2M E4M3
+bytes, each converted by `scaled_bf16` (an F32 multiply and a rounding) though the table has one scale. `NgramTable` now
+holds the 256 values (`byte_values`) and a lookup indexes them, the same bits (PR #168).
+
+Four layers, card 0, performance contract, 8,192-token prompts in 1,024-row chunks, three prefills each followed by eight
+decode steps, unprofiled, A B B A; A main `0f0e1da1`, both arms with the bench's first/steady report:
+
+| | main | the value table | change |
+|---|---|---|---|
+| steady prefill, median of two, ms | 1,888.4, 1,866.0 | 1,850.3, 1,840.0 | **-32 ms (-1.7%)** (filed -15 to -25) |
+| steady prefill, p10, ms | 1,861.9, 1,864.8 | 1,849.1, 1,839.0 | -19 ms (-1.0%) |
+| first prefill, ms | 1,877.7, 1,902.0 | 1,861.6, 1,890.5 | -14 ms |
+
+Runs `1797855736`, `1797856484` (main), `1797855944`, `1797856279`, the 32-token generation's tokens the same in all four.
+The first chunk's wait for its rows (the leg of PR #169): 50 / 50 / 42 ms on main, 31 / 13 / 16 ms with the table (a
+second reading, `order-check`, steady 1,837 / 1,832 ms).
+
+**What it does not fix.** A fresh prompt with the table cold (`TT_GEN_PREFILL_PROMPT=fresh TT_PROBE_NGRAM_COLD=1`) waits
+237 / 158 / 174 ms for its first chunk's rows on main, +134 ms (+7.2%) a request. Starting the prompt's prefetch after the
+first chunk's rows gained at most ~15 ms beyond the table (killed, failed-approaches). Timed on the host (the table's
+own file, a budget 1 TB NVMe 90% full, so the rates may not carry to other machines): one thread advising each row
+(`MADV_WILLNEED`, ~7.5 us a row) and reading them takes 172-184 ms; the same rows over 4 processes 60-63 ms, over 8
+51-57 ms; without the advice 1.3 s. The read is bound by one thread's submissions, not by the drive.
 
 ## Qwen4-35B-A3B: the hyper-connection streams' norm as one grouped norm, and the row statistic looped, four layers, kept (2026-12-21, card 0)
 
