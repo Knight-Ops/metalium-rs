@@ -3191,22 +3191,78 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                     .cycle()
                     .take(prefill_len)
                     .collect();
+                // `TT_GEN_PREFILL_PROMPT=fresh`: each prefill its own prompt whose n-grams repeat
+                // neither within it nor across prefills (token `i` of prefill `k` is `1000 + m_k i`
+                // modulo 150,000, `m_k` the `k`th prime from 7,919), as a server's new prompts are.
+                // The prompt set's repeats keep its rows in the page cache; with
+                // `TT_PROBE_NGRAM_COLD=1` these are read from the SSD. Timing only: the tokens mean
+                // nothing.
+                let fresh = match env("TT_GEN_PREFILL_PROMPT", "set").as_str() {
+                    "set" => false,
+                    "fresh" => true,
+                    m => panic!("TT_GEN_PREFILL_PROMPT={m}: set or fresh"),
+                };
+                let primes =
+                    (7919u64..).filter(|&p| (2..p).take_while(|d| d * d <= p).all(|d| p % d != 0));
+                let fresh_prompt = |k: usize| -> Vec<i32> {
+                    let m = primes.clone().nth(k).unwrap();
+                    (0..prefill_len as u64)
+                        .map(|i| ((1000 + m * i) % 150_000) as i32)
+                        .collect()
+                };
+                let pname = if fresh {
+                    format!("{name}, fresh prompts")
+                } else {
+                    name.clone()
+                };
                 // `TT_GEN_DEEP=k`: each prefill then decodes k more tokens, so that prefills and
                 // decode steps alternate as a server's requests do (a prefill after decode steps
                 // finds the program caches as they left them).
                 let deep: usize = env("TT_GEN_DEEP", "0").parse().unwrap();
                 let mut after = Vec::new();
+                let (mut waited_first, mut waited_all) = (Vec::new(), Vec::new());
                 let first: Vec<f64> = (0..prefills)
-                    .map(|_| {
+                    .map(|k| {
                         evict();
+                        let prompt = if fresh {
+                            fresh_prompt(k)
+                        } else {
+                            prompt.clone()
+                        };
                         let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
                         after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+                        let (w1, wall) = tt_models::generate::rows_waited();
+                        waited_first.push(w1.as_secs_f64() * 1e3);
+                        waited_all.push(wall.as_secs_f64() * 1e3);
                         run.times[0].as_secs_f64() * 1e3
                     })
                     .collect();
                 let what = format!("{prefills} prefills of {prefill_len} tokens");
                 put_back = restored(put_back, &what);
-                let steady = report_prefills(&name, prefill_len, &first);
+                let steady = report_prefills(&pname, prefill_len, &first);
+                // What the prefill waited on the host for its n-gram rows: the first chunk's wait
+                // (nothing hides it) and every chunk's (a chunk's rows are made while the chunk
+                // before runs). Each prefill, the first then the steady ones.
+                if waited_all.iter().any(|&w| w > 0.0) {
+                    let ms = |v: &[f64]| {
+                        v.iter()
+                            .map(|w| format!("{w:.1}"))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    };
+                    eprintln!(
+                        "{pname}, prefill of {prefill_len} tokens: waited for host rows, first \
+                         chunk {} ms; all chunks {} ms",
+                        ms(&waited_first),
+                        ms(&waited_all)
+                    );
+                    report(
+                        &format!("{pname}, prefill of {prefill_len} tokens: first chunk's host rows wait"),
+                        "ms",
+                        "host",
+                        Stats::of(waited_first),
+                    );
+                }
                 screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
                 if deep > 0 {
                     report(
