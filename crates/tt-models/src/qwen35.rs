@@ -570,6 +570,7 @@ impl<B: Backend> GatedAttention<B> {
         cache_v: Tensor<B, 4>,
         write: &FixedWrite<B>,
         mask: &Tensor<B, 4, Bool>,
+        online: bool,
     ) -> (Tensor<B, 3>, Tensor<B, 4>, Tensor<B, 4>) {
         let [n, t, _] = x.dims();
         let (heads, kv_heads, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
@@ -601,25 +602,44 @@ impl<B: Backend> GatedAttention<B> {
         let new_v = write.write(cache_v, v);
         let q = q.reshape([n, kv_heads, groups * t, d]);
         let (keys, values) = (write.attended(new_k.clone()), write.attended(new_v.clone()));
-        // A narrower cache is read as it lies where the backend's attention takes it
-        // (`burn_tt::attention_wide`), else widened.
-        let (keys, values) = if keys.dtype() == q.dtype() || burn_tt::attention_wide::<B>() {
-            (keys, values)
-        } else {
-            (keys.cast(q.dtype()), values.cast(q.dtype()))
-        };
-        let out = attention(
-            q,
-            keys,
-            values,
-            Some(mask.clone()),
-            None,
-            AttentionModuleOptions {
-                scale: None,
-                softcap: None,
-                is_causal: false,
-            },
-        );
+        // `online`: a chunk's rows (whole tile rows a head) as one op on the card, its key blocks
+        // combined as they come (`burn_tt::attention_online`, the performance contract; the cache
+        // read as it lies). `None` (another backend, the reference contract, a shape it refuses, by
+        // name) composes.
+        let len = keys.dims()[2];
+        let fast = (online && t >= ONLINE_ROWS && t % 32 == 0)
+            .then(|| {
+                let block = crate::attention_sinks::flash_block(len);
+                let scale = (d as f64).powf(-0.5);
+                burn_tt::attention_online(&q, &keys, &values, mask, scale, block, t)
+            })
+            .flatten();
+        let out = fast.unwrap_or_else(|| {
+            // A narrower cache is read as it lies where the backend's attention takes it
+            // (`burn_tt::attention_wide`), else widened.
+            let (keys, values) = if keys.dtype() == q.dtype() || burn_tt::attention_wide::<B>() {
+                (keys, values)
+            } else {
+                (keys.cast(q.dtype()), values.cast(q.dtype()))
+            };
+            // The mask over every folded row: a query head's `t` rows each, the same for each head.
+            let mask = match mask.dims()[2] {
+                rows if rows == t && groups > 1 && t > 1 => mask.clone().repeat_dim(2, groups),
+                _ => mask.clone(),
+            };
+            attention(
+                q,
+                keys,
+                values,
+                Some(mask),
+                None,
+                AttentionModuleOptions {
+                    scale: None,
+                    softcap: None,
+                    is_causal: false,
+                },
+            )
+        });
         let context = out
             .reshape([n, heads, t, d])
             .swap_dims(1, 2)
@@ -627,6 +647,13 @@ impl<B: Backend> GatedAttention<B> {
         (project(context * sigmoid(gate), &self.o_proj), new_k, new_v)
     }
 }
+
+/// The fewest chunk rows a head [`GatedAttention::forward_fixed`] runs as the online attention
+/// (`burn_tt::attention_online`): its chains, a key/value head's tile row of positions for two query
+/// heads each, are `kv t / 32 groups / 2`, at Qwen4's heads `t / 4`: 128 at 512 rows, about the
+/// grid's units. Fewer leave units idle while each chain walks every block (the screen measured
+/// 1,024 rows, 256 chains: 16.66 ms against composed 19.72, `1797882482`); a shorter chunk composes.
+pub(crate) const ONLINE_ROWS: usize = 512;
 
 /// `softplus(x) = log(1 + exp(x))`, and `x` itself above 20, as `torch.nn.functional.softplus`
 /// computes it (its default threshold).
@@ -1615,7 +1642,7 @@ impl<B: Backend> Layer<B> {
             }
             (None, Some(attn)) => {
                 let (write, mask) = at.attend.as_ref().expect("a write for an attention layer");
-                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, mask);
+                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, mask, false);
                 (y, [k, v])
             }
             _ => unreachable!("a layer has one mixer"),
@@ -2111,15 +2138,12 @@ impl<B: Backend> HybridCache<B> {
                 None => (start.clone().expand([t]) + rows(), None),
             },
         };
-        let groups = cfg.heads / cfg.kv_heads;
+        // The mask a row a position, `[1, 1, t, len]`: what the online attention reads, and what
+        // QSA's skip is or-ed into; the composition repeats it over the groups itself
+        // (`GatedAttention::forward_fixed`).
         let attend = write.map(|write| {
             let later = write.later();
-            let mask = if groups == 1 || t == 1 {
-                later
-            } else {
-                later.repeat_dim(2, groups)
-            };
-            (write, mask)
+            (write, later)
         });
         // A padding row's rotary row is clamped into the table (its keys land past the prompt and
         // are overwritten before anything reads them).

@@ -195,6 +195,20 @@ fn the_whole_model_in_chunks_of_32_rows_agrees_with_transformers() {
     the_whole_model_agrees(&Shapes::new(64, &[32]).with_prefixes(&[]));
 }
 
+/// The same claims, floors and prompts with each prompt one 512-row chunk over a cache of 1,024:
+/// from `qwen35::ONLINE_ROWS` rows the full-attention layers run the online attention
+/// (`burn_tt::attention_online`, its key blocks combined as they come, `docs/plans/qwen4-flash-
+/// attention.md`), which 32-row chunks never reach. Each chunk is mostly padding rows.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4"
+)]
+fn the_whole_model_in_chunks_of_512_rows_agrees_with_transformers() {
+    the_whole_model_agrees(&Shapes::new(1024, &[512]).with_prefixes(&[]));
+}
+
 /// burn-flex's emulated model's logits over the prompt set, from the reference cache.
 fn emulated_rows(layers: usize, numerics: burn_tt::Numerics) -> Vec<Vec<Vec<f32>>> {
     tt_ttsim::outside_fork(|| {
