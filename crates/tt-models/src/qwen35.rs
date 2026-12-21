@@ -335,6 +335,11 @@ pub struct GatedDeltaNet<B: Backend> {
     /// and keys take, `1 / k_dim` and `k_dim^-0.5` ([`Qwen35::prepared`]): one op on the card.
     q_scale: Option<Param<Tensor<B, 1>>>,
     k_scale: Option<Param<Tensor<B, 1>>>,
+    /// The same scales over every key head's columns, `[key_dim]` ([`Qwen35::prepared`]): the
+    /// norm as one grouped norm over the projection's token-major rows, in groups of `k_dim`
+    /// (`burn_tt::rms_norm_grouped`), where a norm over `k_dim` lays the heads out as rows.
+    q_scale_heads: Option<Param<Tensor<B, 1>>>,
+    k_scale_heads: Option<Param<Tensor<B, 1>>>,
     norm: GatedNorm<B>,
     out_proj: Linear<B>,
 }
@@ -628,6 +633,8 @@ impl<B: Backend> GatedDeltaNet<B> {
             neg_rate: None,
             q_scale: None,
             k_scale: None,
+            q_scale_heads: None,
+            k_scale_heads: None,
             // As PyTorch initialises them: `Conv1d`'s uniform bound for `conv_kernel` inputs a
             // channel, and `A` uniform in `[0.01, 16]` (here its logarithm).
             conv1d: Param::from_tensor(Tensor::random(
@@ -733,10 +740,16 @@ impl<B: Backend> GatedDeltaNet<B> {
         }
         let kd = cfg.linear_k_dim;
         let device = self.a_log.val().device();
-        let row = |v: f64| Param::from_tensor(Tensor::full([kd], v, &device));
+        let row = |n: usize, v: f64| Param::from_tensor(Tensor::full([n], v, &device));
+        let (q, k) = (1.0 / kd as f64, (kd as f64).powf(-0.5));
         if self.q_scale.is_none() {
-            self.q_scale = Some(row(1.0 / kd as f64));
-            self.k_scale = Some(row((kd as f64).powf(-0.5)));
+            self.q_scale = Some(row(kd, q));
+            self.k_scale = Some(row(kd, k));
+        }
+        if self.q_scale_heads.is_none() {
+            let key_dim = cfg.key_dim();
+            self.q_scale_heads = Some(row(key_dim, q));
+            self.k_scale_heads = Some(row(key_dim, k));
         }
     }
 
@@ -812,12 +825,30 @@ impl<B: Backend> GatedDeltaNet<B> {
                 .reshape([n, t, heads, width])
                 .cast(DType::F32)
         };
-        let q = Self::unit(
-            split(0, key_dim, kh, kd),
+        // The queries and keys L2-normed per head: one grouped norm over the projection's rows as
+        // they lie, so each head stays a run of whole tile columns of its token's row (the rule's
+        // head-major blocks are then whole tiles), else [`Self::unit`] over each head's `k_dim`.
+        type Scale<B> = Option<Param<Tensor<B, 1>>>;
+        let normed = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
+            let x = mixed
+                .clone()
+                .slice([0..n, 0..t, from..from + key_dim])
+                .cast(DType::F32);
+            if let Some(y) = heads
+                .as_ref()
+                .and_then(|w| burn_tt::rms_norm_grouped(&x, &w.val(), kd, 1e-6 / kd as f64))
+            {
+                return y.reshape([n, t, kh, kd]);
+            }
+            Self::unit(x.reshape([n, t, kh, kd]), gamma, scale)
+        };
+        let q = normed(
+            0,
             &self.q_scale,
+            &self.q_scale_heads,
             (kd as f64).powf(-0.5),
         );
-        let k = Self::unit(split(key_dim, 2 * key_dim, kh, kd), &self.k_scale, 1.0);
+        let k = normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
         let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
         drop(prep);
         let rule = section("deltanet.rule");
@@ -1228,19 +1259,30 @@ fn wy_wide<B: Backend>(
         Tensor::cat(vec![x, zeros], 1)
     };
     let groups = vh / kh;
-    let widen = |x: Tensor<B, 4>| {
-        if groups == 1 {
+    // Each head's rows as blocks, `[n, heads, nb, 32, width]`: the token-major projection seen
+    // head-major, a view on the card (a head is a run of whole tile columns of its rows; splitting
+    // the rows into blocks keeps it one), where merging the heads with the blocks would copy.
+    let heads = |x: Tensor<B, 4>, heads: usize, width: usize| {
+        x.swap_dims(1, 2).reshape([n, heads, nb, C, width])
+    };
+    // `q` and `k` head-major with each key head repeated for its value heads (`repeat_interleave`
+    // order), `[n, vh nb, 32, kd]`: the repeat a broadcast view, then one copy of whole tiles (each
+    // output tile is one tile of the projection, whose heads are whole tile columns once normed as
+    // they lie), where repeating token rows and then transposing them copied twice.
+    let widened = |x: Tensor<B, 4>| {
+        let x = heads(pad4(x), kh, kd);
+        let x = if groups == 1 {
             x
         } else {
-            x.reshape([n, tp, kh, 1, kd])
-                .repeat_dim(3, groups)
-                .reshape([n, tp, vh, kd])
-        }
+            x.unsqueeze_dim::<6>(2)
+                .expand([n, kh, groups, nb, C, kd])
+                .reshape([n, vh, nb, C, kd])
+        };
+        x.reshape([n, h, C, kd])
     };
-    // `[n, vh nb, 32, width]`, and the per-row scalars `[n, vh nb, 32]`.
-    let blocks4 = |x: Tensor<B, 4>, width: usize| x.swap_dims(1, 2).reshape([n, h, C, width]);
-    let (q, k) = (blocks4(widen(pad4(q)), kd), blocks4(widen(pad4(k)), kd));
-    let v = blocks4(pad4(v), vd);
+    let (q, k) = (widened(q), widened(k));
+    // `v` stays a view until `beta`'s product writes it head-major.
+    let v = heads(pad4(v), vh, vd);
     let blocks3 = |x: Tensor<B, 3>| x.swap_dims(1, 2).reshape([n, h, C]);
     let (g, beta) = (blocks3(pad3(g)), blocks3(pad3(beta)));
     // The running log decay in each block, and `G_i - G_j` `[n, h, 32, 32]`.
@@ -1275,7 +1317,7 @@ fn wy_wide<B: Backend>(
     Wide {
         a,
         rw: kbeta * grow,
-        ru: v * bb,
+        ru: (v * bb.clone().reshape([n, vh, nb, C, 1])).reshape([n, h, C, vd]),
         qg: qg.reshape([n, vh, tp, kd]),
         p: p.reshape([n, vh, tp, C]),
         kdt,
