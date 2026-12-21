@@ -53,6 +53,13 @@ need no stamps, so that table includes these ops too.
 the example here. The times of single ops are still the card's own. To say how fast something is, or how much faster it
 became, use a run without `--profile`.
 
+The slowdown is not even, so a profiled wall cannot be corrected by a factor. After each replay the host reads the stamps
+back, and that takes 14 to 284 ms per replay of the same prefill chunk, depending on which ops that replay's window
+stamped. In one run, the third of three prefills took 600 ms longer than the second only because its windows fell on
+costlier ops: the card's time was the same. The summary opens with this read-back by trace, and a profiled bench prints
+it beside each prefill line, "(profiled: includes N ms of read-back ...)". A difference between two profiled walls is a
+lead to check without the profile, not a finding.
+
 ## An example: one chunk of a prefill
 
 The examples below come from one model unless they say otherwise: four layers of Qwen4 reading a prompt of 8,192 tokens, 256

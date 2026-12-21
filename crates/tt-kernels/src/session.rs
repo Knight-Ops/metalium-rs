@@ -4403,7 +4403,9 @@ impl<T: Transport> Session<T> {
             p[u].events.extend(events);
         }
         let configured = dev.configure_trace(r.window(), tile, *buffer, *bytes);
-        *profile_drain_time += drain_start.elapsed();
+        let took = drain_start.elapsed();
+        *profile_drain_time += took;
+        crate::profile_mode::note_readback(took);
         configured
     }
 

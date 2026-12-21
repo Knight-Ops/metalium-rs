@@ -5592,6 +5592,54 @@ impl ProfileReport {
         }
     }
 
+    /// What of the host's time the profile spent reading its stamps back, by trace: every wall a
+    /// profiled run measures includes it, and it varies from replay to replay with the window each
+    /// stamped, so a profiled wall is not a timing ([`readback_took`] for a span of a run).
+    fn readback_lines(&self, out: &mut String, name: &dyn Fn(u64) -> String) {
+        let rows: Vec<_> = self
+            .traces
+            .iter()
+            .filter(|(_, t)| !t.replay_records.is_empty())
+            .map(|(&id, t)| {
+                let r = &t.replay_records;
+                let host: f64 = r.iter().map(|r| r.host_us).sum();
+                let read: f64 = r.iter().map(|r| r.drain_us).sum();
+                let least = r.iter().map(|r| r.drain_us).fold(f64::INFINITY, f64::min);
+                let most = r.iter().map(|r| r.drain_us).fold(0.0, f64::max);
+                (id, r.len(), host, read, least, most)
+            })
+            .collect();
+        let host: f64 = rows.iter().map(|r| r.2).sum();
+        let read: f64 = rows.iter().map(|r| r.3).sum();
+        if read <= 0.0 {
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "## A profiled run's walls are not timings\n\nThe host read the stamps back after each \
+             replay: **{:.1} ms** of its {:.1} ms from queueing to attribution ({:.0}%). Every wall \
+             measured in this run includes it, and it varies with the window each replay stamped \
+             (a bench's profiled prefill line says how much of it is read-back). Time a run without \
+             the profile.\n\n| trace | replays | host ms | reading stamps back ms | a replay, least \
+             to most ms |\n|---|--:|--:|--:|--:|",
+            read / 1e3,
+            host / 1e3,
+            100.0 * read / host.max(f64::MIN_POSITIVE)
+        );
+        for (id, n, host, read, least, most) in rows {
+            let _ = writeln!(
+                out,
+                "| {} | {n} | {:.1} | {:.1} | {:.1} to {:.1} |",
+                name(id),
+                host / 1e3,
+                read / 1e3,
+                least / 1e3,
+                most / 1e3
+            );
+        }
+        out.push('\n');
+    }
+
     /// A trace's wall time on the card against its covered spans (`covered`, cycles), and the ops
     /// no replay stamped: what tells the card's time from the host's ([`ReplayRecord`]).
     fn wall_lines(&self, out: &mut String, t: &TraceSamples, covered: u64) {
@@ -5761,6 +5809,7 @@ impl ProfileReport {
              movers' timestamps on unit 0 (`tt_kernels::profile_mode`).\n",
             self.ticks_per_us
         );
+        self.readback_lines(&mut out, name);
         if !self.eager.is_empty() {
             let total: u64 = self.eager.iter().map(|s| s.time.span).sum();
             let _ = writeln!(
@@ -6311,6 +6360,23 @@ fn section_tables(
             );
         }
     }
+}
+
+/// The host's time reading stamps back ([`readback_took`]), nanoseconds, every session's.
+static READBACK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A session's reading of a unit's stamps back took `d`.
+pub(crate) fn note_readback(d: std::time::Duration) {
+    let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+    READBACK_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host's time reading profile stamps back, every session of the process, since it began: zero
+/// without the profile mode. Part of every wall timed in a profiled run, and varying from replay to
+/// replay with the window each stamped: a profiled prefill's time less it is still not its time
+/// unprofiled, but the difference tells how far a profiled wall is from a timing.
+pub fn readback_took() -> std::time::Duration {
+    std::time::Duration::from_nanos(READBACK_NS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -8243,6 +8309,20 @@ mod tests {
         assert!(!s.contains("Ops no replay stamped"), "{s}");
         assert!(report.thin_coverage().is_empty(), "150 of 151 us");
         assert!(!s.contains("Warning"), "{s}");
+        // The host's reading of the stamps back, said before anything else: 0.2 of 0.5 ms.
+        let said = "## A profiled run's walls are not timings";
+        assert!(s.find(said) < s.find("## Trace"), "{s}");
+        assert!(
+            s.contains("**0.2 ms** of its 0.5 ms from queueing to attribution (40%)"),
+            "{s}"
+        );
+        assert!(s.contains("| T | 1 | 0.5 | 0.2 | 0.2 to 0.2 |"), "{s}");
+        // Control: a run that read nothing back says nothing of it.
+        let mut none = report.clone();
+        for t in none.traces.values_mut() {
+            t.replay_records.iter_mut().for_each(|r| r.drain_us = 0.0);
+        }
+        assert!(!none.summary(&|_| "T".into()).contains(said));
         let tsv = report.replays_tsv(&|_| "T".into());
         assert_eq!(tsv.lines().count(), 2, "{tsv}");
         let mut lines = tsv.lines();
