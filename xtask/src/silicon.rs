@@ -665,6 +665,9 @@ pub const SMOKE: &[&str] = &[
     // ... and on one card with no zero block: unused pages name a block past the weight's and are
     // skipped, the last page too (`route::Unused::Skipped`).
     "step410_one_card_skipped_pages::",
+    // A grouped RMSNorm with a scale a column as one op (Qwen4's hyper-connection stream norms):
+    // the composition group by group, bit for bit, and its derived bound of a host oracle.
+    "step370_grouped_rms_norm::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

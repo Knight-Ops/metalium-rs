@@ -322,6 +322,10 @@ pub enum RowStatProbe {
     FirstRows,
     /// `gamma` left out: the unscaled result.
     SkipGamma,
+    /// A grouped statistic ([`tensor::row_statistic_apply_grouped`]) taken from every row's first
+    /// group, for every group: each group's result is the first group's, normalised and scaled
+    /// by its own `gamma`, written where the group lies.
+    FirstGroup,
 }
 
 static PROBE_ROW_STAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -334,6 +338,7 @@ pub fn probe_row_stat_apply(probe: RowStatProbe) {
         RowStatProbe::Off => 0,
         RowStatProbe::FirstRows => 1,
         RowStatProbe::SkipGamma => 2,
+        RowStatProbe::FirstGroup => 3,
     };
     PROBE_ROW_STAT.store(v, std::sync::atomic::Ordering::SeqCst);
 }
@@ -342,6 +347,7 @@ pub(crate) fn probing_row_stat() -> RowStatProbe {
     match PROBE_ROW_STAT.load(std::sync::atomic::Ordering::Relaxed) {
         1 => RowStatProbe::FirstRows,
         2 => RowStatProbe::SkipGamma,
+        3 => RowStatProbe::FirstGroup,
         _ => RowStatProbe::Off,
     }
 }
@@ -12234,6 +12240,70 @@ impl<T: Transport> Session<T> {
         eps: f32,
     ) -> Result<DramTensor, TensorError> {
         self.rms_norm_as(a, gamma, eps, tensor::Elem::F32)
+    }
+
+    /// A grouped RMSNorm with a scale a column: each row's columns in groups of `group`, each
+    /// group divided by `sqrt(mean(g g) + eps)` of its own columns `g`, then the whole row
+    /// multiplied by `gamma` (`[1, cols]`) if given. Any model's grouped norm (a group norm over
+    /// the features, or several streams' norms side by side as one row). One op
+    /// ([`tensor::row_statistic_apply_grouped`]): a job a tile row, a group and a run of its
+    /// tiles, the statistic, the division and the scale with no barrier between them; bit for
+    /// bit, group by group, [`Session::rms`] of the group's columns, `kind_sfpu::DIV` by it and
+    /// `kind::MUL` by `gamma`. `out` as [`Session::rms_norm_as`]'s. One group (`group` the
+    /// row's width) is [`Session::rms_norm_as`]. Refused: a group that is not a whole number of
+    /// tiles (32 columns) dividing the row, one wider than a statistic job takes
+    /// (`sfpu::norm::fits`), a tensor not F32, and a math mode whose division is not
+    /// `kind_sfpu::DIV`.
+    pub fn rms_norm_grouped_as(
+        &mut self,
+        a: &DramTensor,
+        gamma: Option<&DramTensor>,
+        group: usize,
+        eps: f32,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        if group == a.cols {
+            return self.rms_norm_as(a, gamma, eps, out);
+        }
+        let div = tensor::Eltwise {
+            kind: crate::sfpu::ops::kind_sfpu::DIV,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        if group == 0 || group % 32 != 0 || a.cols % group != 0 {
+            return Err(TensorError::Shape(format!(
+                "a grouped RMSNorm of {} columns in groups of {group}: a group is a whole number \
+                 of tiles (32 columns) that divides the row",
+                a.cols
+            )));
+        }
+        if div.in_mode(self.math).kind != div.kind {
+            return Err(TensorError::Shape(
+                "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
+            ));
+        }
+        let groups = a.cols / group;
+        let tpg = group / 32;
+        // Each group's runs from the units the tensor's tiles spread over, at least
+        // [`RMS_DIVIDE_TILES`] a job: every job of a group reads the group's tiles whole.
+        let jobs = a.grid()[0] * groups;
+        let per_group = (self.spread_for(tiles_of(a)) / jobs)
+            .min(tpg.div_ceil(RMS_DIVIDE_TILES))
+            .max(1);
+        let work = tensor::row_statistic_apply_grouped(
+            &mut self.dram_state()?.alloc,
+            a,
+            crate::sfpu::norm::Statistic::Rms { eps },
+            gamma,
+            groups,
+            per_group,
+            out,
+        )?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
     }
 
     /// [`Session::rms_norm`] with its result as `out`: `Elem::BF16` rounds the F32 norm once,

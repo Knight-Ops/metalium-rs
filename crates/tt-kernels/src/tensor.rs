@@ -8042,23 +8042,34 @@ fn row_statistic_roles(
     stat: crate::sfpu::norm::Statistic,
     layout: &crate::sfpu::reduce::Layout,
 ) -> (Option<StatRoles>, StatRoles) {
-    use crate::sfpu::{norm, reduce};
-    let per = a.grid()[1];
     let valid = match a.cols % 32 {
         0 => 32,
         v => v as u32,
     };
+    statistic_roles(a.rows, a.grid()[1], valid, stat, layout)
+}
+
+/// [`row_statistic_roles`] of a statistic over `per` tiles, the last one's first `valid`
+/// columns, for a tensor of `rows` rows: a group's tiles of a grouped statistic.
+fn statistic_roles(
+    rows: usize,
+    per: usize,
+    valid: u32,
+    stat: crate::sfpu::norm::Statistic,
+    layout: &crate::sfpu::reduce::Layout,
+) -> (Option<StatRoles>, StatRoles) {
+    use crate::sfpu::{norm, reduce};
     let roles_for = |rows: usize| -> StatRoles {
         let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
         Arc::new(reduce::roles(layout, &squares, &fin))
     };
-    let whole = (a.rows >= 32).then(|| roles_for(32));
+    let whole = (rows >= 32).then(|| roles_for(32));
     let fits = |roles: &[Vec<Instruction>; 3]| {
         roles
             .iter()
             .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
     };
-    let last = match a.rows % 32 {
+    let last = match rows % 32 {
         0 => whole.clone().expect("a whole tile row"),
         r => {
             let limited = roles_for(r);
@@ -8626,6 +8637,29 @@ pub fn row_statistic_apply(
     units: usize,
     out: Elem,
 ) -> Result<Work> {
+    row_statistic_apply_grouped(alloc, a, stat, gamma, 1, units, out)
+}
+
+/// [`row_statistic_apply`] with each row split into `groups` groups of `cols / groups` columns,
+/// each with a statistic of its own: a grouped RMSNorm (`Statistic::Rms`), each group divided by
+/// its own statistic and the whole row then scaled by `gamma` (`[1, cols]`, a scale a column).
+/// Each job takes a tile row, a group and a run of that group's tiles (`runs(group tiles, units,
+/// ..)`, `units` a group): it reads only its group's tiles, so the jobs of different groups
+/// share no reads. Bit for bit, group by group, [`sfpu_row_statistic`] of the group's columns,
+/// the division by its column and the product by `gamma`'s columns as separate ops. One group is
+/// [`row_statistic_apply`] itself, its records unchanged. More than one group: the group's
+/// width a whole number of tiles (no tile holds two groups) that fits one statistic job
+/// (`sfpu::norm::fits`), and each tile row as tall as the tensor's (rows in any number: a
+/// ragged last tile row has its own statistic programs, as [`sfpu_row_statistic`]'s).
+pub fn row_statistic_apply_grouped(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+    gamma: Option<&DramTensor>,
+    groups: usize,
+    units: usize,
+    out: Elem,
+) -> Result<Work> {
     use crate::session::RowStatProbe;
     use crate::sfpu::kernel::{self as sk, Formats};
     use crate::sfpu::norm::{self, Statistic};
@@ -8634,10 +8668,23 @@ pub fn row_statistic_apply(
     let probe = crate::session::probing_row_stat();
     let gamma = gamma.filter(|_| probe != RowStatProbe::SkipGamma);
     a.expect("a row statistic's apply", Elem::F32)?;
-    if !norm::fits(a.cols) || a.cols < 2 {
+    if (groups == 1 && !norm::fits(a.cols)) || a.cols < 2 {
         return Err(TensorError::Shape(format!(
             "a row statistic applied to rows of {} columns: one job takes 2 to {}",
             a.cols,
+            32 * norm::MAX_TILES
+        )));
+    }
+    if groups == 0 || a.cols % groups != 0 {
+        return Err(TensorError::Shape(format!(
+            "{} columns in {groups} groups: not a whole number of columns a group",
+            a.cols
+        )));
+    }
+    let width = a.cols / groups;
+    if groups > 1 && (width % 32 != 0 || !norm::fits(width)) {
+        return Err(TensorError::Shape(format!(
+            "groups of {width} columns: a grouped statistic takes whole tiles a group, 32 to {}",
             32 * norm::MAX_TILES
         )));
     }
@@ -8675,6 +8722,8 @@ pub fn row_statistic_apply(
         }
     }
     let [rt, per] = a.grid();
+    // The tiles of a group: all of them for one group.
+    let tpg = per / groups;
     // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
     // statistic, then `gamma` as `broadcast_of` meets it -- the same shape for one row, a row
     // broadcast for more -- each over the rows `eltwise_rows` gives `a`'s.
@@ -8713,23 +8762,23 @@ pub fn row_statistic_apply(
     // tiles of `gamma` and of the product.
     let per_tile = if gamma.is_some() { 3 } else { 1 };
     let by_slots =
-        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(per + 1) / per_tile;
+        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(tpg + 1) / per_tile;
     let mut group = sfpu_group(apply, Broadcast::Col, apply_operands, false, applied).min(by_slots);
     if let Some((operands, _)) = &scale {
         group = group.min(sfpu_group(mul, scale_bcast, *operands, false, last));
     }
     if group == 0 {
         return Err(TensorError::Shape(format!(
-            "a row statistic's tile row of {per} tiles leaves no slots"
+            "a row statistic's group of {tpg} tiles leaves no slots"
         )));
     }
-    let runs = runs(per, units, group);
+    let runs = runs(tpg, units, group);
     let longest = runs.iter().map(|r| r.len()).max().unwrap_or(1);
     let req = {
         let mut req = crate::l1::Requirements::new(1);
         let align = tt_isa::dram::ALIGN;
         let slots = |n: usize| n as u64 * TILE_SLOT;
-        req.scratch("row tiles", slots(per), align, 0..1);
+        req.scratch("row tiles", slots(tpg), align, 0..1);
         req.scratch("row statistic", slots(1), align, 0..1);
         req.scratch("row applied", slots(longest), align, 0..1);
         if gamma.is_some() {
@@ -8753,19 +8802,20 @@ pub fn row_statistic_apply(
     let stat_layout = reduce::Layout {
         in_at: tiles_at,
         out_at: stat_at,
-        ..reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?
+        ..reduce::plan_layout(1, tpg).map_err(|e| TensorError::Shape(e.to_string()))?
+    };
+    // A group's columns: a whole row's, its last tile ragged, for one group; whole tiles else.
+    let valid = match width % 32 {
+        0 => 32,
+        v => v as u32,
     };
     let (whole, last_roles) = match probe {
         RowStatProbe::FirstRows => {
-            let valid = match a.cols % 32 {
-                0 => 32,
-                v => v as u32,
-            };
-            let (squares, fin) = norm::math_of(per, valid, stat, 1);
+            let (squares, fin) = norm::math_of(tpg, valid, stat, 1);
             let roles: StatRoles = Arc::new(reduce::roles(&stat_layout, &squares, &fin));
             (Some(roles.clone()), roles)
         }
-        _ => row_statistic_roles(a, stat, &stat_layout),
+        _ => statistic_roles(a.rows, tpg, valid, stat, &stat_layout),
     };
     let result = DramTensor::alloc_elem(alloc, a.rows, a.cols, result_elem(apply.kind, last))?;
     let (ra, ro) = (a.tensor_ref(), result.tensor_ref());
@@ -8791,10 +8841,15 @@ pub fn row_statistic_apply(
         Statistic::L2Clip { .. } => "l2 clip gather",
     };
     let mut jobs = Vec::new();
-    for k in 0..rt {
+    for (k, s) in (0..rt).flat_map(|k| (0..groups).map(move |s| (k, s))) {
         let stat_roles = match &whole {
             Some(w) if k + 1 < rt => w.clone(),
             _ => last_roles.clone(),
+        };
+        // The group's first tile in the row; the probe reads group 0's tiles for every group.
+        let (first, read_first) = match probe {
+            RowStatProbe::FirstGroup => (s * tpg, 0),
+            _ => (s * tpg, s * tpg),
         };
         for run in &runs {
             let len = run.len();
@@ -8835,14 +8890,14 @@ pub fn row_statistic_apply(
             let result_at = scaled
                 .as_ref()
                 .map_or(applied_at, |(product, _, _)| product.out_at);
-            let mut gather = read(&ra, k * per, per, tiles_at, per).to_vec();
+            let mut gather = read(&ra, k * per + read_first, tpg, tiles_at, per).to_vec();
             if let (Some(rg), Some((g_at, _))) = (&rg, scale_at) {
-                gather.extend(read(rg, run.start, len, g_at, per));
+                gather.extend(read(rg, first + run.start, len, g_at, per));
             }
             let scatter = vec![
                 [
                     record::WRITE_RUN,
-                    (k * per + run.start) as u32,
+                    (k * per + first + run.start) as u32,
                     len as u32,
                     result_at as u32,
                     0,
@@ -8909,7 +8964,10 @@ pub fn row_statistic_apply(
         }
     }
     let desc = crate::graph::OpDesc::new(
-        "row_statistic_apply",
+        match groups {
+            1 => "row_statistic_apply",
+            _ => "grouped_row_statistic_apply",
+        },
         [a].into_iter().chain(gamma),
         [&result],
     );

@@ -55,6 +55,11 @@ impl<B: Backend> GroupedNorm<B> {
             let normed = x * mean_square.add_scalar(self.eps).sqrt().recip();
             return normed.reshape([n, t, width]) * scale.unsqueeze::<3>();
         }
+        // One op where the backend runs a grouped norm (each group divided by its statistic, the
+        // composition below multiplies by its reciprocal: a few ulp apart, ADR 0008).
+        if let Some(y) = burn_tt::rms_norm_grouped(&x, &scale, self.group, self.eps) {
+            return y;
+        }
         let normed = (0..width / self.group)
             .map(|g| {
                 let part = x.clone().narrow(2, g * self.group, self.group);

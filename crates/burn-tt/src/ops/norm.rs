@@ -300,3 +300,233 @@ pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
     }
     None
 }
+
+/// Grouped norms run as one native call since the process started ([`rms_norm_grouped_count`]).
+static GROUPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many grouped RMSNorms have run as one native call in this process ([`rms_norm_grouped`]):
+/// what a gate reads to see the op taken. Dev-facing.
+#[doc(hidden)]
+pub fn rms_norm_grouped_count() -> u64 {
+    GROUPED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether [`rms_norm_grouped`] takes rows of `cols` columns in groups of `group` (shape only, so
+/// a fused stream decides when the op is recorded): groups of whole tiles dividing the row, each
+/// one statistic job wide, and more than one of them (one group is [`rms_norm`]).
+fn grouped_shape_takes(cols: usize, group: usize) -> bool {
+    group > 0
+        && group < cols
+        && group % 32 == 0
+        && cols % group == 0
+        && tt_kernels::sfpu::norm::fits(group)
+}
+
+/// [`rms_norm_grouped`] on `TtBackend` as one native call (`Session::rms_norm_grouped_as`), or
+/// `None` where the session does not run it: F32 `x` and `gamma` stored plainly on a card with
+/// GDDR execution, any number of rows.
+fn rms_norm_grouped_native(
+    x: &TtTensor,
+    gamma: &TtTensor,
+    group: usize,
+    eps: f32,
+) -> Option<TtTensor> {
+    let shape = x.shape().to_vec();
+    let cols = *shape.last()?;
+    if !grouped_shape_takes(cols, group)
+        || gamma.dtype() != DType::F32
+        || gamma.storage_format() != crate::storage::StorageFormat::F32
+        || gamma.shape().num_elements() != cols
+        || x.device != gamma.device
+        || !gamma.is_storable()
+        || !norm_takes_rows(x, cols, true)
+    {
+        return None;
+    }
+    let (d, g) = (plain_dram(x), plain_dram(gamma));
+    if [g.buffer.rows, g.buffer.cols] != [1, cols] || d.buffer.cols != cols || d.transposed {
+        return None;
+    }
+    let (id, dims) = crate::server::rms_norm_grouped(
+        x.device,
+        d.buffer.id,
+        Some(g.buffer.id),
+        group,
+        eps,
+        false,
+    );
+    GROUPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(device_result_shaped(
+        x.device,
+        id,
+        dims,
+        burn_backend::Shape::from(shape),
+        DType::F32,
+    ))
+}
+
+/// The grouped norm composed from Burn's ops on this backend, with the native op's arithmetic
+/// (each group divided by its statistic, then the product by `gamma`): the rows as `[rows,
+/// groups, group]`, Burn's five ops of a norm over the last dimension, the rows back, the
+/// product by `gamma` reshaped to `[1, .., 1, cols]`.
+fn rms_norm_grouped_composed(x: TtTensor, gamma: TtTensor, group: usize, eps: f32) -> TtTensor {
+    use burn_backend::ops::FloatTensorOps;
+    let shape = x.shape().to_vec();
+    let rank = shape.len();
+    let cols = shape[rank - 1];
+    let rows = shape.iter().product::<usize>() / cols;
+    let grouped = TtBackend::float_reshape(x, [rows, cols / group, group].into());
+    let squares = TtBackend::float_mul(grouped.clone(), grouped.clone());
+    let mean = TtBackend::float_mean_dim(squares, 2);
+    let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+    let rms = TtBackend::float_sqrt(shifted);
+    let normed = TtBackend::float_div(grouped, rms);
+    let normed = TtBackend::float_reshape(normed, shape.into());
+    let mut at = vec![1; rank];
+    at[rank - 1] = cols;
+    let gamma = TtBackend::float_reshape(gamma, at.into());
+    TtBackend::float_mul(normed, gamma)
+}
+
+/// [`rms_norm_grouped_native`], else [`rms_norm_grouped_composed`]: charged to an op of its own,
+/// `rms_norm_grouped`.
+pub(crate) fn rms_norm_grouped_tt(
+    x: TtTensor,
+    gamma: TtTensor,
+    group: usize,
+    eps: f32,
+) -> TtTensor {
+    let _op = crate::report::enter("rms_norm_grouped", true);
+    let out = rms_norm_grouped_native(&x, &gamma, group, eps)
+        .unwrap_or_else(|| rms_norm_grouped_composed(x, gamma, group, eps));
+    crate::report::made(true);
+    out
+}
+
+/// The grouped norm's custom operation id on `Tt`: `eps`'s bits and the group ride in it.
+#[cfg(feature = "fusion")]
+pub(crate) const GROUPED_ID: &str = "tt_rms_norm_grouped";
+
+#[cfg(feature = "fusion")]
+pub(crate) mod fused_grouped {
+    use burn_fusion::stream::{Operation, OperationStreams};
+    use burn_fusion::FusionTensor;
+    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
+
+    use crate::fusion::TtFusionRuntime;
+    use crate::{TtBackend, TtHandle};
+
+    #[derive(Debug)]
+    struct GroupedOp {
+        desc: CustomOpIr,
+        group: usize,
+        eps: f32,
+    }
+
+    impl Operation<TtFusionRuntime> for GroupedOp {
+        fn execute(&self, handles: &mut HandleContainer<TtHandle>) {
+            let ([x, gamma], [out]) = self.desc.as_fixed::<2, 1>();
+            let x = handles.get_float_tensor::<TtBackend>(x);
+            let gamma = handles.get_float_tensor::<TtBackend>(gamma);
+            handles.register_float_tensor::<TtBackend>(
+                &out.id,
+                super::rms_norm_grouped_tt(x, gamma, self.group, self.eps),
+            );
+        }
+    }
+
+    /// The grouped norm in `Tt`'s fusion stream as one custom operation, run in order with the
+    /// rest.
+    pub(crate) fn rms_norm_grouped(
+        x: FusionTensor<TtFusionRuntime>,
+        gamma: FusionTensor<TtFusionRuntime>,
+        group: usize,
+        eps: f32,
+    ) -> FusionTensor<TtFusionRuntime> {
+        let client = x.client.clone();
+        let streams = OperationStreams::with_inputs([&x, &gamma]);
+        let out = TensorIr::uninit(client.create_empty_handle(), x.shape.clone(), x.dtype);
+        let mut desc = CustomOpIr::new(super::GROUPED_ID, &[x.into_ir(), gamma.into_ir()], &[out]);
+        desc.id = format!("{}:{group}:{:08x}", super::GROUPED_ID, eps.to_bits());
+        client
+            .register(
+                streams,
+                OperationIr::Custom(desc.clone()),
+                GroupedOp { desc, group, eps },
+            )
+            .into_iter()
+            .next()
+            .expect("one output")
+    }
+}
+
+/// A grouped RMSNorm with a scale a column, over the last dimension: its `cols` columns in
+/// groups of `group`, each group `g` divided by `sqrt(mean(g g) + eps)` of its own columns, then
+/// the whole row multiplied by `gamma` (`[cols]`, one scale a column, not a group). For any model
+/// with a grouped norm: a group norm over the features, or several streams' norms side by side
+/// as one row (Qwen4's hyper-connection streams). One op on `TtBackend` and `Tt`
+/// (`Session::rms_norm_grouped_as`): a job a tile row and a group, no barrier between the
+/// statistic, the division and the scale; any number of rows. `None` on any other backend, for a
+/// type other than F32, and for groups that are not whole tiles (32 columns) dividing the row,
+/// wider than a statistic job, or the whole row (that is [`rms_norm`]): the caller composes it.
+///
+/// Its arithmetic is the division form of the norm, `x / sqrt(mean(x x) + eps) * gamma`, as
+/// [`rms_norm`]'s: a composition that multiplies by the statistic's reciprocal instead rounds
+/// twice where this rounds once, a difference of a few units in the last place.
+pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
+    x: &burn_tensor::Tensor<B, D>,
+    gamma: &burn_tensor::Tensor<B, 1>,
+    group: usize,
+    eps: f64,
+) -> Option<burn_tensor::Tensor<B, D>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    fn float<X: burn_backend::Backend>(t: TensorPrimitive<X>) -> Option<X::FloatTensorPrimitive> {
+        match t {
+            TensorPrimitive::Float(t) => Some(t),
+            TensorPrimitive::QFloat(_) => None,
+        }
+    }
+    let cols = *x.dims().last()?;
+    if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32)
+        || gamma.dims()[0] != cols
+        || !grouped_shape_takes(cols, group)
+    {
+        return None;
+    }
+    let eps = eps as f32;
+    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+        let x: Tensor<crate::TtBackend, D> = cast(x.clone())?;
+        let g: Tensor<crate::TtBackend, 1> = cast(gamma.clone())?;
+        let y = rms_norm_grouped_tt(
+            float(x.into_primitive())?,
+            float(g.into_primitive())?,
+            group,
+            eps,
+        );
+        return cast(Tensor::<crate::TtBackend, D>::from_primitive(
+            TensorPrimitive::Float(y),
+        ));
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let x: Tensor<crate::Tt, D> = cast(x.clone())?;
+        let g: Tensor<crate::Tt, 1> = cast(gamma.clone())?;
+        let y = fused_grouped::rms_norm_grouped(
+            float(x.into_primitive())?,
+            float(g.into_primitive())?,
+            group,
+            eps,
+        );
+        return cast(Tensor::<crate::Tt, D>::from_primitive(
+            TensorPrimitive::Float(y),
+        ));
+    }
+    None
+}
