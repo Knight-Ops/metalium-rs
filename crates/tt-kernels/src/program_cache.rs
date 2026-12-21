@@ -1301,11 +1301,24 @@ impl ProgramCache {
             at = at.max(start + bytes);
         }
         largest = largest.max(self.region.end.saturating_sub(at));
+        let (mut others, mut busy, mut used) = (0, 0, 0);
+        for r in &self.resident {
+            used += size(r);
+            if r.protected {
+            } else if r.held > 0 {
+                others += size(r);
+            } else if r.pinned || r.reserved {
+                busy += size(r);
+            }
+        }
         Room {
             region: self.region.len(),
             held,
             protected,
             largest,
+            others,
+            busy,
+            used,
         }
     }
 }
@@ -1321,6 +1334,30 @@ pub struct Room {
     pub protected: u64,
     /// The largest run of bytes no protected program covers.
     pub largest: u64,
+    /// Bytes other traces hold that the capture in progress does not: evictable once nothing
+    /// queued runs them, a replay of theirs putting them back.
+    pub others: u64,
+    /// Bytes neither protected nor held that queued lists, or the op being queued, run (pinned
+    /// or reserved).
+    pub busy: u64,
+    /// Bytes every resident program takes, as placed: the rest of the region is free.
+    pub used: u64,
+}
+
+impl Room {
+    /// Who has the region's bytes, for a refusal: the capture's, other traces', in flight, and
+    /// free (the rest resident is unheld and evictable).
+    pub fn who(&self) -> String {
+        format!(
+            "of its {} bytes the capture in progress holds {}, other traces {}, queued work {}, \
+             {} are free",
+            self.region,
+            self.protected,
+            self.others,
+            self.busy,
+            self.region.saturating_sub(self.used)
+        )
+    }
 }
 
 fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
@@ -1647,8 +1684,21 @@ mod tests {
         assert_eq!((room.region, room.held, room.protected), (0x400, 512, 512));
         // Free once the rest goes: the 256 between them and the 256 after.
         assert_eq!(room.largest, 256);
+        // Who has the bytes: the middle program is pinned (placed, nothing drained), unheld.
+        assert_eq!((room.others, room.busy, room.used), (0, 256, 768));
+        assert!(
+            room.who().ends_with("queued work 256, 256 are free"),
+            "{}",
+            room.who()
+        );
         c.unprotect_all();
-        assert_eq!(c.room().largest, 0x400, "a held program is evictable");
+        let room = c.room();
+        assert_eq!(room.largest, 0x400, "a held program is evictable");
+        assert_eq!(
+            (room.protected, room.others),
+            (0, 512),
+            "held by traces, not the capture"
+        );
     }
 
     #[test]

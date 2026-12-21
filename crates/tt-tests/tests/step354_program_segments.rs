@@ -519,7 +519,14 @@ fn with_segments_off_the_capture_is_refused_as_crowded() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ops_a(s, &x)));
         match s.end_trace() {
             Err(TensorError::Trace(TraceError::ProgramsCrowded(why))) => {
-                eprintln!("refused: {why}")
+                eprintln!("refused: {why}");
+                // It says why it began no segment, and who has the cache's bytes.
+                assert!(
+                    why.contains("no program segment begun: program segments are off"),
+                    "{why}"
+                );
+                assert!(why.contains("the capture in progress holds"), "{why}");
+                assert!(why.contains("other traces"), "{why}");
             }
             other => panic!("not refused as crowded: {:?}", other.map(|id| id.raw())),
         }
@@ -643,7 +650,17 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
         let scattered = |r: &Result<_, TensorError>| {
             matches!(r, Err(TensorError::Trace(TraceError::ProgramsScattered(_))))
         };
+        // Why it began no segment, as the refusal says it.
+        let why = |r: &Result<tt_kernels::trace::TraceId, TensorError>| match r {
+            Err(TensorError::Trace(TraceError::ProgramsScattered(d))) => d.clone(),
+            _ => String::new(),
+        };
         let (_, first) = capture(s);
+        assert!(
+            why(&first).contains("its caches were not cleared for it"),
+            "{}",
+            why(&first)
+        );
         assert!(
             scattered(&first),
             "not scattered: {:?}",
@@ -653,6 +670,7 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
         probe_unrepaired(UNREPAIRED_SCATTERED);
         s.clear_unprotected_programs().unwrap();
         let (_, again) = capture(s);
+        assert!(why(&again).contains("the repair is off"), "{}", why(&again));
         assert!(
             scattered(&again),
             "the control passed: {:?}",
