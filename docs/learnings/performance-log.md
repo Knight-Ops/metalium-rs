@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a select of the rows behind leading ones takes the row select, four layers, kept](#qwen4-35b-a3b-a-select-of-the-rows-behind-leading-ones-takes-the-row-select-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the n-gram state's `select(1, rows)` took the element gather (1.09 GB written, 7.7 ms a chunk); one row select: 8k steady prefill -57.8 ms (-3.6%), decode flat, same tokens |
 | [Qwen4-35B-A3B: a prompt's n-gram rows convert through a 256-entry table, four layers, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-convert-through-a-256-entry-table-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the first chunk waits on the host for its rows; each byte indexed, not computed: 8k steady prefill -32 ms by median (-1.7%), -19 ms by p10 (-1.0%); a fresh cold prompt still waits ~140 ms |
 | [Qwen4-35B-A3B: DeltaNet's output token-major by whole tiles and its gated norm as one grouped norm, four layers, kept](#qwen4-35b-a3b-deltanets-output-token-major-by-whole-tiles-and-its-gated-norm-as-one-grouped-norm-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | prompt chunks: 8k prefill 2,518 -> 2,454 ms (-2.5%); decode +0.65% (from a tile row of tokens only) |
 | [Qwen4-35B-A3B: DeltaNet's queries and keys normed as one grouped norm as they lie, four layers, kept](#qwen4-35b-a3b-deltanets-queries-and-keys-normed-as-one-grouped-norm-as-they-lie-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | `rms_norm_grouped` for q/k, widen by whole tiles: 8k prefill 2,594 -> 2,522 ms (-2.8%), decode flat, same tokens |
@@ -591,6 +592,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a select of the rows behind leading ones takes the row select, four layers, kept (2026-12-21, card 0)
+
+The n-gram layer's convolution state after a padded chunk is 9 rows of its `[1, 1033, 8192]` F32 window, picked by
+`select(1, rows)`. `burn_tt::ops::select_native` took the row select only for `dim == 0`, so this went to the
+element-wise gather (`gather_flat`): the whole window restacked one element to a row (`[8.46M, 1]`, each on its own tile
+row, 1.09 GB written), then 73,728 single elements checked and picked. Profile `1797866606` timed it whole: 7.7 ms of a
+205 ms chunk replay, the largest single op of the chunk. A select on the row dimension of a tensor whose earlier
+dimensions are all one is the stored matrix's rows, and now takes one row select through free views, the same bits.
+
+Four layers, card 0, performance contract, 8,192-token prompts in 1,024-row chunks, each prefill followed by eight
+decode steps, unprofiled; A main `b0ed6489`, B the route:
+
+| | main | the row select | change |
+|---|---|---|---|
+| A B B A, three prefills, steady median of two, ms | 1,594.5, 1,593.3 | 1,658.0 (disturbed), 1,551.9 | -42 ms (-2.6%) on the clean leg |
+| B A, five prefills, steady median of four, ms | 1,590.8 (p10 1,588.9) | 1,533.0 (p10 1,530.6) | **-57.8 ms (-3.6%)** (filed -55 to -62) |
+| decode step, ms | 8.70, 8.71, 8.71 | 8.73, 8.66, 8.79 | flat |
+
+Runs `1797868643`, `1797869596`, `1797870856` (main), `1797868977`, `1797869387`, `1797870667`; the generation's tokens
+the same in all six. The ABBA's first B leg waited 1,996 ms for its first prefill (others 1,691-1,775) and 44.5 ms for
+its first chunk's host rows (others 6-15): host contention, not counted. The whole model has the one n-gram layer, so
+the same ~58 ms of an 8k prefill there.
 
 ## Qwen4-35B-A3B: a prompt's n-gram rows convert through a 256-entry table, four layers, kept (2026-12-21, card 0)
 
