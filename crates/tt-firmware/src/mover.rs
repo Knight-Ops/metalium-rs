@@ -769,7 +769,7 @@ impl record::Sink for PlannedReads {
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
         #[cfg(feature = "profile")]
-        if self.probe != 0 {
+        if GATHER_PROBE && self.probe != 0 {
             return self.probed(channel, port, offset, to, len);
         }
         match self.plan.read_from(self.table, channel, port, offset, to, len)? {
@@ -792,7 +792,7 @@ impl record::Sink for PlannedReads {
     ) -> Result<(), u32> {
         // The gather probe takes the tiles one at a time, as before the row's own path.
         #[cfg(feature = "profile")]
-        if self.probe != 0 {
+        if GATHER_PROBE && self.probe != 0 {
             const PORTS: u32 = tt_isa::dram::PORTS as u32;
             let mut port = port0 % PORTS;
             for k in 0..count {
@@ -1681,7 +1681,7 @@ static mut TOTALS: Totals = Totals {
     released: 0,
 };
 
-const TOTALS_BUILT: bool = STAMPS && !IS_NC;
+const TOTALS_BUILT: bool = STAMPS && !IS_NC && !GATHER_PROBE;
 
 fn totals() -> &'static mut Totals {
     // SAFETY: one core, no interrupts; every reference is dropped before the next is made.
@@ -2766,7 +2766,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             table: read_table(usable),
             batch: None,
             #[cfg(feature = "profile")]
-            probe: dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))),
+            probe: if GATHER_PROBE { dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))) } else { 0 },
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
         sink.end();

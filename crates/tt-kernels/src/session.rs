@@ -508,6 +508,37 @@ pub fn probe_skip_stream_restore(on: bool) {
     PROBE_SKIP_STREAM_RESTORE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// [`probe_unrepaired`]: a measurement inside a capture runs beside the capture's programs.
+pub const UNREPAIRED_ROOM: u8 = 1;
+/// [`probe_unrepaired`]: a measured candidate may begin program segments.
+pub const UNREPAIRED_SEGMENTS: u8 = 2;
+/// [`probe_unrepaired`]: a capture scattered in a cleared cache is refused again.
+pub const UNREPAIRED_SCATTERED: u8 = 4;
+static PROBE_UNREPAIRED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A gate's negative controls (`step245_measured_block`, `step354_program_segments`): from here on
+/// the repairs named (`UNREPAIRED_ROOM | ..`) are off. Process-wide.
+#[doc(hidden)]
+pub fn probe_unrepaired(which: u8) {
+    PROBE_UNREPAIRED.store(which, Ordering::SeqCst);
+}
+
+fn unrepaired(which: u8) -> bool {
+    PROBE_UNREPAIRED.load(Ordering::Relaxed) & which != 0
+}
+
+static PROBE_VERIFY_ASIDE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PROGRAMS_VERIFIED: AtomicU64 = AtomicU64::new(0);
+
+/// Read back every program a measurement set aside once it is put back, and compare its words, in
+/// a release build too (a debug build always does). Returns how many have been compared so far.
+#[doc(hidden)]
+pub fn probe_verify_aside(on: bool) -> u64 {
+    PROBE_VERIFY_ASIDE.store(on, Ordering::SeqCst);
+    PROGRAMS_VERIFIED.load(Ordering::Relaxed)
+}
+
 static PROBE_FLIP_STAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A gate's negative control (`step307_trace_store_dma`, the simulator only): traces stored from
@@ -1156,6 +1187,9 @@ pub struct Session<T: Transport> {
     trace_piece_bytes: Option<u64>,
     /// [`Session::set_program_segments`].
     program_segments: bool,
+    /// Every unit's program cache was cleared for the capture in progress, or the next
+    /// ([`Session::clear_unprotected_programs`]): its programs lie as packed as they will get.
+    cleared: bool,
     /// Per paused capture ([`Session::paused`]), outermost first, each unit's program addresses it
     /// protects: a capture run while it is paused (a measurement's) ends with
     /// [`ProgramCache::unprotect_all`], and these are protected again, so nothing the paused capture
@@ -3693,6 +3727,7 @@ impl<T: Transport> Session<T> {
             mover_restore: !std::env::var("TT_MOVER_RESTORE").is_ok_and(|v| v == "0"),
             trace_piece_bytes: None,
             program_segments: true,
+            cleared: false,
             paused_protected: Vec::new(),
             mover_restored_bytes: 0,
             kept_replays: 0,
@@ -7169,7 +7204,8 @@ impl<T: Transport> Session<T> {
 
     /// Begin a program segment on unit `u` for the capture in progress, which `refused` says
     /// its own programs crowd out of the unit's cache ([`TraceError::ProgramsCrowded`], or
-    /// [`TraceError::ProgramsScattered`] on a unit that has begun one already): what the capture
+    /// [`TraceError::ProgramsScattered`] on a unit that has begun one already, or in a capture
+    /// taken again in a cleared cache, which another clear would not pack): what the capture
     /// protects there is unprotected -- held as any trace's programs are, evictable now that the
     /// unit is drained -- and, the first time, the programs it holds there are kept as the ones a
     /// replay restores before it begins (`trace::UnitCapture::program_segments`). False, and
@@ -7179,13 +7215,15 @@ impl<T: Transport> Session<T> {
         if !self.program_segments || !self.units[u].queued.is_empty() {
             return false;
         }
+        let cleared = self.cleared && !unrepaired(UNREPAIRED_SCATTERED);
         let Some(c) = self.capture.as_mut() else {
             return false;
         };
         let uc = &mut c.units[u];
         match refused {
             TensorError::Trace(TraceError::ProgramsCrowded(_)) => {}
-            TensorError::Trace(TraceError::ProgramsScattered(_)) if uc.program_segments > 0 => {}
+            TensorError::Trace(TraceError::ProgramsScattered(_))
+                if cleared || uc.program_segments > 0 => {}
             _ => return false,
         }
         let cache = &mut self.units[u].programs;
@@ -7841,6 +7879,7 @@ impl<T: Transport> Session<T> {
             freed: Vec::new(),
             ops: Vec::new(),
             failed: None,
+            measured: Default::default(),
             scattered: false,
             crowded: false,
             weight_anchor: None,
@@ -8126,6 +8165,7 @@ impl<T: Transport> Session<T> {
     /// on, no longer protected ([`ProgramCache::protect`]).
     pub fn end_trace(&mut self) -> Result<TraceId, TensorError> {
         let result = self.end_trace_inner();
+        self.cleared = false;
         for unit in &mut self.units {
             unit.programs.unprotect_all();
         }
@@ -8401,13 +8441,21 @@ impl<T: Transport> Session<T> {
             d
         });
         let at = std::time::Instant::now();
+        let measured = capture.measured;
         let result = crate::startup::timed(crate::startup::Stage::Store, || {
             self.store_trace(capture, park)
         });
         let stored_in = at.elapsed();
         if let Ok(id) = &result {
             let pass = if park { "plan pass, unstored" } else { pass };
-            self.record_trace(*id, pass, captured_ops, analysed, stored_in, streams_digest);
+            self.record_trace(
+                *id,
+                pass,
+                captured_ops,
+                [analysed, stored_in],
+                measured,
+                streams_digest,
+            );
         }
         if let (Some(a), Ok(id)) = (&barriers, &result) {
             crate::barriers::write_probe(id.0, a);
@@ -8450,8 +8498,8 @@ impl<T: Transport> Session<T> {
         id: TraceId,
         pass: &'static str,
         ops: usize,
-        analyse: std::time::Duration,
-        store: std::time::Duration,
+        [analyse, store]: [std::time::Duration; 2],
+        measured: crate::startup::Measured,
         streams: Option<crate::startup::Digest>,
     ) {
         let Ok(feet) = self.trace_footprint(id) else {
@@ -8463,6 +8511,7 @@ impl<T: Transport> Session<T> {
             ops,
             analyse,
             store,
+            measured,
             ..Default::default()
         };
         for f in feet.iter().flatten() {
@@ -8476,6 +8525,8 @@ impl<T: Transport> Session<T> {
             r.gddr_max = r.gddr_max.max(f.gddr_bytes);
             r.program_store_bytes += f.program_store_bytes;
             r.programs_max = r.programs_max.max(f.programs);
+            r.copy_bytes += f.stream_restore_bytes;
+            r.copy_bytes_max = r.copy_bytes_max.max(f.stream_restore_bytes);
         }
         if let Some(t) = self.traces.get(&id.0) {
             for ut in t.units.iter().flatten() {
@@ -8488,6 +8539,7 @@ impl<T: Transport> Session<T> {
                 r.pieced_units += usize::from(channels > 1);
                 r.channels_max = r.channels_max.max(channels);
                 r.store_pieces_max = r.store_pieces_max.max(ut.program_store.len());
+                r.segments_max = r.segments_max.max(ut.program_segments);
             }
         }
         r.digest = streams.map(|mut d| {
@@ -9033,6 +9085,7 @@ impl<T: Transport> Session<T> {
             restored: None,
             stream_programs: Vec::new(),
             stream_copies: Vec::new(),
+            program_segments: uc.program_segments,
             walked: None,
             settled: None,
             sections: uc.sections.clone(),
@@ -9148,6 +9201,7 @@ impl<T: Transport> Session<T> {
             restored: None,
             stream_programs: Vec::new(),
             stream_copies: Vec::new(),
+            program_segments: uc.program_segments,
             walked: None,
             settled: None,
             sections: uc.sections.clone(),
@@ -15355,6 +15409,10 @@ impl<T: Transport> Session<T> {
     ) -> Result<Result<f64, String>, TensorError> {
         let arena_end = crate::l1::arena().end;
         self.begin_trace()?;
+        // A candidate whose programs do not fit does not capture, and is skipped: in segments,
+        // its time would hold their copies, and its replay could copy over a paused capture's.
+        let segments = self.program_segments;
+        self.program_segments = segments && unrepaired(UNREPAIRED_SEGMENTS);
         // Its own capture plans in the whole arena; the products, where they would.
         crate::l1::set_arena_end(arena_end);
         let mut outs = Vec::with_capacity(copies);
@@ -15369,6 +15427,7 @@ impl<T: Transport> Session<T> {
             }
         }
         let id = self.end_trace();
+        self.program_segments = segments;
         let id = match (made, id) {
             (Ok(()), Ok(id)) => id,
             (made, id) => {
@@ -15479,7 +15538,7 @@ impl<T: Transport> Session<T> {
                 (tensor::BlockStream::Fixed(block), tensor::Reuse::Off)
             }
         };
-        let timed = self.paused(|s| {
+        let timed = self.paused_to_measure("a thin product's reuse", |s| {
             s.unprofiled(|s| {
                 let recoveries = s.recoveries;
                 let kept = s.reuse;
@@ -15531,7 +15590,10 @@ impl<T: Transport> Session<T> {
                 Ok::<_, TensorError>(timed)
             })
         });
-        match timed.and_then(|r| r).and_then(|r| r) {
+        let timed = timed.and_then(|r| r).and_then(|r| r);
+        let n = timed.as_ref().map_or(0, |t| t.len() as u32);
+        self.count_measured(timed.is_ok(), (n, candidates.len() as u32 - n));
+        match timed {
             Ok(timed) => {
                 let choice = timed
                     .iter()
@@ -15606,7 +15668,9 @@ impl<T: Transport> Session<T> {
         }
         let scores = self.block_scores;
         // Unprofiled: the profile mode's stamping and syncs would be what is timed.
-        let timed = self.paused(|s| {
+        let what = format!("the {:?} product's blocks", q.tiles);
+        let mut counted = (0, 0);
+        let timed = self.paused_to_measure(&what, |s| {
             s.unprofiled(|s| {
                 // Copies enough that a candidate's trace runs ~[`MEASURE_SPAN_US`]: a small product's
                 // differences are otherwise inside a replay's noise.
@@ -15767,6 +15831,24 @@ impl<T: Transport> Session<T> {
                         c.reuse
                     );
                 }
+                counted = (timed.len() as u32, refused.len() as u32);
+                // The fastest, so that two processes' choices can be told a tie from a fault.
+                let best: Vec<String> = ranked
+                    .iter()
+                    .take(5)
+                    .map(|(c, _, us)| format!("{:?} {:?} {us:.2}", c.block, c.reuse))
+                    .collect();
+                eprintln!(
+                    "TT_MATMUL_BLOCK=measured: {:?} on {} units: {} candidates timed, {} skipped; \
+                     {:?} {:?} chosen; the fastest, us: {}",
+                    q.tiles,
+                    q.units,
+                    timed.len(),
+                    refused.len(),
+                    chosen.0.block,
+                    chosen.0.reuse,
+                    best.join("; ")
+                );
                 // `Auto`'s own time, if it captured (it is the first listed).
                 let auto = timed
                     .iter()
@@ -15782,7 +15864,9 @@ impl<T: Transport> Session<T> {
                 Ok::<_, TensorError>((chosen.0, [auto, median(&chosen.2)]))
             })
         });
-        tensor::note_measurement(q, first, timed.and_then(|r| r).and_then(|r| r));
+        let timed = timed.and_then(|r| r).and_then(|r| r);
+        self.count_measured(timed.is_ok(), counted);
+        tensor::note_measurement(q, first, timed);
     }
 
     /// Run `f` with the profile mode, or a bare profile, suspended: nothing `f` runs is stamped,
@@ -15870,6 +15954,129 @@ impl<T: Transport> Session<T> {
         self.paused_as(false, f)
     }
 
+    /// Run `f`, a measurement inside a paused capture, with every program of the units' caches
+    /// set aside, and put each back after it where it was, held and protected as it was: `f`'s
+    /// traces find the room a capture that has nearly filled a cache leaves none of, and leave
+    /// nothing of theirs between its programs. Before, a Qwen4 chunk's products were measured in
+    /// the last few KB: up to 122 candidates did not capture, the captures were refused as
+    /// scattered, and one for good (`1797769296`, `1797782126`, `1797782485`).
+    ///
+    /// Nothing may still run what is evicted: everything queued is waited for, before and after
+    /// `f`, and a unit with a list left is refused by name. A unit whose cache was begun again
+    /// meanwhile (its tile was reset) gets nothing back: what its captures named is gone with the
+    /// cache's generation. `Err` outside: the capture may not have its programs, and must not
+    /// go on.
+    fn programs_aside<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Result<R, TensorError> {
+        if unrepaired(UNREPAIRED_ROOM) {
+            return Ok(f(self));
+        }
+        self.idle_to_evict()?;
+        let kept: Vec<(u64, Vec<crate::program_cache::Kept>)> = self
+            .units
+            .iter_mut()
+            .map(|unit| {
+                let kept = (unit.programs.generation(), unit.programs.programs());
+                unit.programs.take_out();
+                kept
+            })
+            .collect();
+        // Nothing of a paused capture is in the caches to protect.
+        let frames = std::mem::take(&mut self.paused_protected);
+        let out = f(self);
+        self.paused_protected = frames;
+        self.idle_to_evict()?;
+        let verify = cfg!(debug_assertions) || PROBE_VERIFY_ASIDE.load(Ordering::Relaxed);
+        for (u, (generation, programs)) in kept.iter().enumerate() {
+            let Session { dev, units, .. } = self;
+            let unit = &mut units[u];
+            if unit.programs.generation() != *generation {
+                continue;
+            }
+            unit.programs.take_out();
+            for p in programs {
+                let placed = unit.programs.put_back(p).map_err(|e| {
+                    TensorError::Shape(format!(
+                        "unit {u}: the program at {:#x} cannot be put back after a measurement: \
+                         {e:?}",
+                        p.at
+                    ))
+                })?;
+                if let crate::program_cache::Placed::Upload(at) = placed {
+                    let w = unit.resident.as_ref().unwrap().window();
+                    let bytes: Vec<u8> = p.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    dev.l1_write(w, unit.tile, at, &bytes)?;
+                }
+            }
+            unit.programs.unpin_all();
+            let now = unit.programs.programs();
+            let same = now == *programs;
+            let mut wrong = (!same).then_some("the cache's list of them");
+            if verify && same {
+                for p in programs {
+                    let w = unit.resident.as_ref().unwrap().window();
+                    let mut bytes = vec![0u8; p.words.len() * 4];
+                    dev.l1_read(w, unit.tile, p.at, &mut bytes)?;
+                    let words = bytes
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    if !words.eq(p.words.iter().copied()) {
+                        wrong = Some("their words in L1");
+                    }
+                }
+                PROGRAMS_VERIFIED.fetch_add(programs.len() as u64, Ordering::Relaxed);
+            }
+            if let Some(what) = wrong {
+                return Err(TensorError::Shape(format!(
+                    "unit {u}: its programs put back after a measurement are not the ones set \
+                     aside ({what})"
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Count a measurement in the capture it paused ([`crate::startup::Measured`]): whether it
+    /// answered, and its candidates timed and skipped.
+    fn count_measured(&mut self, answered: bool, (timed, skipped): (u32, u32)) {
+        if let Some(c) = self.capture.as_mut() {
+            c.measured.products += u32::from(answered);
+            c.measured.unmeasured += u32::from(!answered);
+            c.measured.candidates += timed;
+            c.measured.skipped += skipped;
+        }
+    }
+
+    /// Wait for everything queued, so no unit can still run a program of its cache.
+    fn idle_to_evict(&mut self) -> Result<(), TensorError> {
+        self.sync()?;
+        match self.units.iter().position(|u| !u.queued.is_empty()) {
+            Some(u) => Err(TensorError::Shape(format!(
+                "unit {u} still has lists queued: its programs cannot be set aside to measure"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Session::paused`] with the programs set aside ([`Session::programs_aside`]), `measured`
+    /// what is. If they could not be put back the capture is refused at its end, by name.
+    fn paused_to_measure<R>(
+        &mut self,
+        measured: &str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, TensorError> {
+        let mut lost = None;
+        let out = self.paused(|s| {
+            s.programs_aside(f)
+                .inspect_err(|e| lost = Some(e.to_string()))
+        });
+        if let (Some(why), Some(c)) = (lost, self.capture.as_mut()) {
+            c.failed.get_or_insert_with(|| {
+                format!("measuring {measured}: {why}; capture again, or pin the block choices")
+            });
+        }
+        out.and_then(|r| r)
+    }
+
     fn paused_as<R>(
         &mut self,
         movers_only: bool,
@@ -15886,6 +16093,8 @@ impl<T: Transport> Session<T> {
         let arena_end = crate::l1::arena().end;
         let ring_end = crate::l1::set_ring_end(None);
         let mover_arena = self.mover_arena;
+        // What `f` captures ends with captures of its own.
+        let cleared = self.cleared;
         let barriers = self.barriers;
         let generations: Vec<Option<u32>> = self
             .units
@@ -15909,6 +16118,7 @@ impl<T: Transport> Session<T> {
         let restored = self.set_mover_arena(tt_isa::l1::DATA);
         let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
         self.paused_protected.pop();
+        self.cleared = cleared;
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);
         }
@@ -16125,6 +16335,7 @@ impl<T: Transport> Session<T> {
             unit.programs.unpin_all();
             unit.programs.clear_unprotected();
         }
+        self.cleared = true;
         Ok(())
     }
 
@@ -16877,6 +17088,29 @@ impl<T: Transport> Session<T> {
                 ..full
             });
         }
+        Ok(())
+    }
+
+    /// Put `words` words no unit runs (`tag` in each) in unit `u`'s program cache, held by
+    /// nothing: a gate's way to have a capture's programs lie apart, as what a measurement or an
+    /// eager op leaves between them does.
+    #[doc(hidden)]
+    pub fn probe_place_filler(
+        &mut self,
+        u: usize,
+        tag: u32,
+        words: usize,
+    ) -> Result<(), TensorError> {
+        self.sync()?;
+        let Session { dev, units, .. } = self;
+        let unit = &mut units[u];
+        let filler = vec![tag; words];
+        if let Ok(crate::program_cache::Placed::Upload(at)) = unit.programs.place(&filler) {
+            let w = unit.resident.as_ref().unwrap().window();
+            let bytes: Vec<u8> = filler.iter().flat_map(|w| w.to_le_bytes()).collect();
+            dev.l1_write(w, unit.tile, at, &bytes)?;
+        }
+        unit.programs.unpin_all();
         Ok(())
     }
 

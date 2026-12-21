@@ -71,6 +71,7 @@ fn main() {
     // As above: only when the feature that builds it is on.
     if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
         link("counter_probe_b", "link_b.x", tt_isa::mailbox::MAILBOX_BASE);
+        link("dm_b_probe", "link_b.x", tt_isa::dm::MAILBOX_BASE);
     }
     for f in [
         "link.x",

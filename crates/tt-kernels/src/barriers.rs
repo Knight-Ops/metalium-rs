@@ -2238,6 +2238,7 @@ mod tests {
             freed: Vec::new(),
             ops: records,
             failed: None,
+            measured: Default::default(),
             scattered: false,
             crowded: false,
             weight_anchor: None,
