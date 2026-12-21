@@ -7166,47 +7166,16 @@ impl<T: Transport> Session<T> {
                     Ok(q)
                 })
                 .collect::<Result<_, TensorError>>()?,
-            None => {
-                let active: usize = queues.iter().filter(|s| !s.is_empty()).count();
-                let total_steps: usize = queues.iter().map(Vec::len).sum();
-                let threads = if active >= 8 && total_steps >= 64 {
-                    std::thread::available_parallelism()
-                        .map(usize::from)
-                        .unwrap_or(1)
-                        .min(active)
-                } else {
-                    1
-                };
-                if threads <= 1 {
-                    queues
-                        .into_iter()
-                        .map(|steps| match steps.is_empty() {
-                            true => Ok(Default::default()),
-                            false => streaming_segments(steps, cache)
-                                .map(|segs| segs.into_iter().map(Some).collect()),
-                        })
-                        .collect::<Result<_, _>>()?
-                } else {
-                    let mut out: Vec<
-                        Result<std::collections::VecDeque<Option<Segment>>, TensorError>,
-                    > = (0..queues.len()).map(|_| Ok(Default::default())).collect();
-                    let per = queues.len().div_ceil(threads);
-                    std::thread::scope(|scope| {
-                        for (q_chunk, o_chunk) in queues.chunks_mut(per).zip(out.chunks_mut(per)) {
-                            scope.spawn(move || {
-                                for (steps, dst) in q_chunk.iter_mut().zip(o_chunk.iter_mut()) {
-                                    if !steps.is_empty() {
-                                        let taken = std::mem::take(steps);
-                                        *dst = streaming_segments(taken, cache)
-                                            .map(|segs| segs.into_iter().map(Some).collect());
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    out.into_iter().collect::<Result<_, _>>()?
-                }
-            }
+            // On this thread: scoped threads lost at every size measured, up to 4x, and on a decode
+            // step's small uploads cost 0.4 ms an op (`failed-approaches.md`, segment threads).
+            None => queues
+                .into_iter()
+                .map(|steps| match steps.is_empty() {
+                    true => Ok(Default::default()),
+                    false => streaming_segments(steps, cache)
+                        .map(|segs| segs.into_iter().map(Some).collect()),
+                })
+                .collect::<Result<_, _>>()?,
         };
         self.stage(HostStage::Segments, start);
         if is_linked {
