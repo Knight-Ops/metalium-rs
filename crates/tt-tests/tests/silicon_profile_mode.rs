@@ -44,6 +44,13 @@
 //!   sum to its wait exactly, which holds only if every phase is stamped inside its barrier and in
 //!   order; and unit 0's phases are in order. Its control: the same trace under `Ops` takes no
 //!   release apart.
+//! * **An op too big for any window is timed whole, by its barriers.** With windows shrunk until
+//!   every op of a chain outruns one (`profile_mode::probe_window_events`), each replay stamps one
+//!   op's barriers and nothing else; every op is timed so, no replay overflows, their spans cover
+//!   a replay's time on the card as the stamped ops' do (`COVERED_SHARE`), and the summary says so
+//!   first. Shrunk so that each op fits only with the op before it bare, every op is stamped in
+//!   parts and the op before none. The control: the same windows sent without their flags
+//!   (`probe_window_unflagged`) stamp the entries the flags leave out.
 //! * **Negative control:** with the window off, the long trace overflows the stamp buffer. The run
 //!   goes on (profiling never fails one), and the trace is reported as overflowed and uncovered. That
 //!   is what the window exists to avoid.
@@ -415,6 +422,17 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
         assert!(check.compared > 0, "no op both readers told");
         assert_eq!(check.differ, 0, "{check:?}");
 
+        // Under split barriers an op's work begins under the barrier before it: its row holds that
+        // part (`hidden`) with the rest, and never more of it than its work.
+        let rows = t.waits.iter().flat_map(|w| &w.slowest);
+        let hidden = rows.clone().filter(|u| u.hidden > 0).count();
+        eprintln!(
+            "{hidden} of {} rows ran work hidden behind a barrier",
+            rows.clone().count()
+        );
+        assert!(hidden > 0, "no row ran under a barrier");
+        assert!(rows.into_iter().all(|u| u.hidden <= u.busy));
+
         // Ops that do the same split alike. Launching is the part that waits least; a lost stamp
         // left open charges it with the rest of its op. Every op fetches a piece of the trace, so
         // the fetch is taken out of its launching. Left out: the trace's ends.
@@ -509,6 +527,90 @@ fn windows_stitch_to_the_whole_trace() {
         assert!(
             stitched + spread >= lo && stitched <= hi + spread,
             "stitched {stitched} against whole {lo}..{hi}"
+        );
+    });
+}
+
+/// An op whose stamps outrun a window by themselves is timed whole, by its barriers; one that fits
+/// only beside a bare lead is stamped in parts. Control: the windows sent without their flags.
+#[test]
+fn an_op_too_big_for_a_window_is_timed_whole() {
+    use tt_kernels::profile_mode::{probe_window_events, probe_window_unflagged, spans_past_walls};
+    keep_barriers();
+    with_device(every_tile(), |d| {
+        // Windows of `events`, flagged or not, over a fresh chain of 24 ops (its stamps counted as
+        // it is stored), replayed `passes` times over.
+        let run = |events: u32, unflagged: bool, passes: usize| {
+            probe_window_events(events);
+            probe_window_unflagged(unflagged);
+            profile_mode(d, Some(ProfileOptions::default())).unwrap();
+            let trace = traced_chain(&d, 12);
+            let ops = trace.ops().unwrap().len();
+            for _ in 0..passes * ops {
+                trace.run(inputs()).unwrap();
+            }
+            let p = profile_mode(d, None).unwrap().unwrap();
+            probe_window_events(0);
+            probe_window_unflagged(false);
+            p
+        };
+        // Every op too big for a window: each replay times one whole.
+        let p = run(9, false, 2);
+        let (_, t) = p.device.traces.iter().next().unwrap();
+        let ops = t.ops.len();
+        let summary = p.summary();
+        assert_eq!(t.overflowed, 0, "{summary}");
+        assert_eq!(t.bare_strays, 0, "only barriers stamped: {summary}");
+        assert!(t.ops.iter().all(|o| o.units_over > 0), "every op too big");
+        assert!(t.samples.iter().all(Vec::is_empty), "none stamped in parts");
+        assert!(t.whole.iter().all(|w| w.len() == 2), "{:?}", t.whole);
+        // Within each replay, what it attributed lies within its wall: the op timed whole, and a
+        // lead from the replay's start before it, one after the other. Each op was timed in a
+        // replay of its own, with its own stamps in its span, so the spans of all the ops summed
+        // are reported beside one replay's wall, not held to it.
+        let records = &t.replay_records;
+        assert!(
+            records.iter().filter(|r| r.ops == 2).count() > 0,
+            "no lead timed"
+        );
+        assert_eq!(
+            spans_past_walls(records),
+            Vec::<usize>::new(),
+            "{records:?}"
+        );
+        let mut walls: Vec<u64> = records.iter().filter_map(|r| r.wall).collect();
+        walls.sort_unstable();
+        let wall = walls[walls.len() / 2];
+        eprintln!(
+            "ops timed whole: {} cycles summed over their replays, beside a {wall}-cycle replay",
+            t.covered_spans()
+        );
+        assert!(summary.contains("their spans summed can pass one replay's time"));
+        // The negative control: a replay's spans one cycle past its wall are told.
+        let mut forged = records.clone();
+        forged[3].spans = forged[3].wall.unwrap() + 1;
+        assert_eq!(spans_past_walls(&forged), [3]);
+        assert!(p.device.thin_coverage().is_empty(), "{summary}");
+        assert!(
+            summary.contains(&format!(
+                "**Covered: {ops} of {ops} ops ({ops} of them whole"
+            )),
+            "{summary}"
+        );
+        // Each op fits beside a bare lead, not beside a whole one: stamped in parts.
+        let largest = t.stamps().iter().copied().max().unwrap();
+        let p = run(largest + 8, false, 1);
+        let (_, t) = p.device.traces.iter().next().unwrap();
+        assert_eq!((t.overflowed, t.bare_strays), (0, 0), "{}", p.summary());
+        assert_eq!(t.covered(), ops, "every op in parts");
+        assert!(t.whole.iter().all(Vec::is_empty));
+        // The control: the same windows without their flags stamp what the flags leave out.
+        let p = run(9, true, 1);
+        let (_, t) = p.device.traces.iter().next().unwrap();
+        assert!(
+            t.bare_strays as usize >= ops,
+            "{} entries stamped where only barriers should be",
+            t.bare_strays
         );
     });
 }
@@ -865,7 +967,9 @@ fn a_barriers_release_is_taken_apart() {
             );
             for r in &samples {
                 assert!(r.units > 1, "{r:?}");
-                // The last unit's parts are its wait, stamp for stamp.
+                // The last unit's parts are what it waited of each phase, so they are its wait,
+                // stamp for stamp; under split barriers what it ran of the next op meanwhile is
+                // `hidden`, the next op's (0 with whole barriers).
                 let end = if r.coordinator_last {
                     r.drain + r.arrival + r.sight + r.acks + r.multicast + r.tail
                 } else {

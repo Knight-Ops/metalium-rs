@@ -777,6 +777,7 @@ mod tests {
             entries: Vec::new(),
             barrier: true,
             stamps: [0; crate::profile_mode::DETAILS],
+            stamps_over: [0; crate::profile_mode::DETAILS],
             bytes: Default::default(),
             unit_bytes: Vec::new(),
             ahead: Vec::new(),

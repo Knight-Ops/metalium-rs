@@ -326,10 +326,22 @@ impl ProfileOptions {
 /// Where one op's time went on the card, in tile cycles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpTime {
-    /// From the previous op's end (its barrier, or its list's end) to this op's.
+    /// From the previous op's end (its barrier, or its list's end) to this op's. Under split
+    /// barriers each op's own deferred wait ([`OpTime::deferred`]) is moved into it from the next.
     pub span: u64,
-    /// In `BARRIER` entries: arriving, and waiting for the slowest unit.
+    /// In `BARRIER` entries: arriving, and waiting for the slowest unit; under split barriers
+    /// with the wait B deferred into the next op added.
     pub barrier: u64,
+    /// Under split barriers ([`tt_isa::dm::SPLIT_WAIT`]), stamped in this op's span: B's wait for
+    /// the previous op's barrier, deferred until an entry of this op could not run under it.
+    /// [`attribute_replay`] moves it, span and all, to the previous op's `barrier`; what of this
+    /// op ran under the barrier (its control, a fetch) stays this op's. Not a share of the span.
+    pub deferred: u64,
+    /// Under split barriers: from the op's start to B's wait for the previous op's barrier
+    /// ([`OpTime::deferred`]'s begin), what of the op B ran under that barrier, hidden behind it;
+    /// 0 where no wait was stamped in the op. Its own work: a unit's sums row holds it too
+    /// (`waits::UnitWork::hidden`).
+    pub under: u64,
     /// In `KERNEL_WAIT`: waiting for the op's kernels to retire.
     pub kernels: u64,
     /// In `LAUNCH`, `KERNEL`, `CB`, `POKE` and `POKE_RUN` entries: the sum of [`OpTime::poke`],
@@ -929,6 +941,12 @@ struct Classes {
     batch: Option<(u64, u64)>,
     /// When the last entry stamp was: what bounds a lost begin ([`OpTime::dropped`]).
     last: Option<u64>,
+    /// When the op began, where known: what [`OpTime::under`] is counted from.
+    since: Option<u64>,
+    /// B's deferred waits (`SPLIT_WAIT`) made inside an entry still open, by its kind: a trace
+    /// chunk's fetch releases a pending barrier before it reads (the mover's `before_fetch`).
+    /// The wait is the barrier's, so it leaves the entry's time when the entry ends.
+    nested: Vec<(u32, u64)>,
 }
 
 /// A `CB` entry's argument ([`tt_isa::dm::entry_arg`]) for the input stream's `action`.
@@ -947,6 +965,9 @@ impl Classes {
                 // No phase nests in itself: an open one of the kind lost its end, or this begin
                 // is the timestamper's repeat of it. The later begin is kept.
                 let begin = op | arg << 8;
+                if let (tt_isa::dm::SPLIT_WAIT, Some(since)) = (begin, self.since) {
+                    self.time.under = t.saturating_sub(since);
+                }
                 if let Some(at) = self.open.iter().position(|&(o, _)| o == begin) {
                     let (_, first) = self.open.remove(at);
                     self.time.unmatched += 1;
@@ -970,7 +991,18 @@ impl Classes {
                 let end = op | arg << 8;
                 if let Some(at) = self.open.iter().rposition(|&(o, _)| o == end) {
                     let (_, t0) = self.open.remove(at);
-                    let d = t.saturating_sub(t0);
+                    let mut d = t.saturating_sub(t0);
+                    if end == tt_isa::dm::SPLIT_WAIT {
+                        // Made inside the entries still open: theirs no longer.
+                        for &(k, _) in &self.open {
+                            match self.nested.iter_mut().find(|(n, _)| *n == k) {
+                                Some((_, w)) => *w += d,
+                                None => self.nested.push((k, d)),
+                            }
+                        }
+                    } else if let Some(i) = self.nested.iter().position(|&(n, _)| n == end) {
+                        d = d.saturating_sub(self.nested.swap_remove(i).1);
+                    }
                     if let Some((granted, stamped)) = &mut self.batch {
                         if t0 >= *granted {
                             *stamped += d;
@@ -985,6 +1017,7 @@ impl Classes {
                         m::PAIR_START => self.time.pair_start += d,
                         m::PATCH => self.time.patch += d,
                         m::READ_AHEAD => self.time.read_ahead += d,
+                        tt_isa::dm::SPLIT_WAIT => self.time.deferred += d,
                         _ => match op {
                             op::BARRIER => self.time.barrier += d,
                             op::KERNEL_WAIT => self.time.kernels += d,
@@ -1032,6 +1065,7 @@ impl Classes {
         };
         let data = std::mem::take(&mut self.data);
         self.open.clear();
+        self.nested.clear();
         self.batch = None;
         time.finish(detail, data)
     }
@@ -1059,7 +1093,12 @@ pub fn attribute_eager(events: &[TraceEvent], detail: Detail) -> Option<OpTime> 
         }
     }
     let (first, last) = (first?, last?);
-    Some(classes.take(last.saturating_sub(first), detail))
+    let mut time = classes.take(last.saturating_sub(first), detail);
+    // A split barrier's wait (`SPLIT_WAIT`) is made by the list's end, in the op's own span.
+    time.barrier += time.deferred;
+    time.data = time.data.saturating_sub(time.deferred);
+    time.issue = time.issue.min(time.data);
+    Some(time)
 }
 
 /// One replay's stamps on unit 0 (from its last outermost list on: the replay's `CALL`), stamped
@@ -1076,7 +1115,10 @@ pub fn attribute_replay(events: &[TraceEvent], lo: u32, detail: Detail) -> Vec<O
         (0, Some((Event::List { begin: true, .. }, t))) => Some(*t),
         _ => None,
     };
-    let mut classes = Classes::default();
+    let mut classes = Classes {
+        since,
+        ..Classes::default()
+    };
     let mut out = Vec::new();
     for &(event, t) in &stamps[start..] {
         classes.see(event, t);
@@ -1093,7 +1135,26 @@ pub fn attribute_replay(events: &[TraceEvent], lo: u32, detail: Detail) -> Vec<O
                 }
             }
             since = Some(t);
+            classes.since = since;
         }
+    }
+    // A split barrier's wait, stamped where B made it in the next op, is the barrier's: it moves,
+    // span and all, to the op that arrived. The first op's is its predecessor's, which is not
+    // here: it leaves the span. The last op's lies in what follows it, not closed.
+    let mut moved = 0;
+    for o in out.iter_mut().rev() {
+        o.span += moved;
+        o.barrier += moved;
+        moved = o.deferred;
+        o.span = o.span.saturating_sub(moved);
+        // The remainder held it (only `OPS` stamps the wait, so never in `Full`).
+        o.data = o.data.saturating_sub(moved);
+        o.issue = o.issue.min(o.data);
+    }
+    if let Some(last) = out.last_mut() {
+        let d = classes.time.deferred;
+        last.span += d;
+        last.barrier += d;
     }
     out
 }
@@ -1254,6 +1315,7 @@ pub fn unit_times(
     let mut totals = [0u64; 3];
     let mut writing = WriterWait::Idle;
     let mut writer = 0u64;
+    let mut deferred: Option<u64> = None;
     use tt_isa::dm::trace_mode as m;
     for &(event, t) in &stamps[start..] {
         match event {
@@ -1281,11 +1343,35 @@ pub fn unit_times(
                     writer,
                     release,
                 } = open.take()?;
+                let release = ReleasePhases {
+                    entry: Some(t.saturating_sub(arrive)),
+                    ..release
+                };
                 pairs.push((arrive, t, totals, writer, release));
             }
             Event::Release { phase, cycles } => {
                 if let Some(b) = open.as_mut() {
                     b.release.see(phase, cycles, t.saturating_sub(b.arrive));
+                } else if let Some((arrive, _, _, _, release)) = pairs.last_mut() {
+                    // A split barrier's wait, made in the next op: the phases are still its.
+                    release.see(phase, cycles, t.saturating_sub(*arrive));
+                }
+            }
+            Event::Entry { begin, op, arg }
+                if open.is_none() && op | arg << 8 == tt_isa::dm::SPLIT_WAIT =>
+            {
+                // B's wait deferred into the next op is the barrier's: it moves to the barrier's
+                // wait and out of the next op's work, as `attribute_replay` moves it.
+                match (begin, deferred.take()) {
+                    (true, _) => deferred = Some(t),
+                    (false, Some(t0)) => {
+                        if let Some((arrive, release, _, _, phases)) = pairs.last_mut() {
+                            *release += t.saturating_sub(t0);
+                            phases.deferred =
+                                Some((t0.saturating_sub(*arrive), t.saturating_sub(*arrive)));
+                        }
+                    }
+                    (false, None) => {}
                 }
             }
             Event::Entry { begin, op, arg } if op | arg << 8 == m::WRITER_WAIT => {
@@ -2318,6 +2404,7 @@ pub fn unit_pipes(
     let mut totals: Option<(Option<usize>, Vec<u64>)> = None;
     let mut pairs = Vec::new();
     let mut open = None;
+    let mut deferred: Option<u64> = None;
     for &(event, t) in &stamps[start..] {
         match event {
             Event::Entry {
@@ -2530,6 +2617,20 @@ pub fn unit_pipes(
                 let (arrive, b, d, logged) = open.take()?;
                 pairs.push((arrive, t, b, d, logged));
             }
+            Event::Entry { begin, op, arg }
+                if open.is_none() && op | arg << 8 == tt_isa::dm::SPLIT_WAIT =>
+            {
+                // A split barrier's deferred wait is the barrier's, not the next op's work.
+                match (begin, deferred.take()) {
+                    (true, _) => deferred = Some(t),
+                    (false, Some(t0)) => {
+                        if let Some((_, release, ..)) = pairs.last_mut() {
+                            *release += t.saturating_sub(t0);
+                        }
+                    }
+                    (false, None) => {}
+                }
+            }
             _ => {}
         }
     }
@@ -2610,6 +2711,9 @@ pub struct OpInfo {
     /// It waits for the other card: its tensors are moved by the Ethernet cores
     /// (`graph::OpDesc::agent`).
     pub other_card: bool,
+    /// The units whose own stamps for it would outrun a window ([`outruns_a_window`]): where a
+    /// replay times it whole, by its barriers ([`TraceSamples::whole`]).
+    pub units_over: u32,
 }
 
 impl OpInfo {
@@ -2665,9 +2769,26 @@ pub struct ReleasePhases {
     pub released: Option<u64>,
     /// Another unit: its sight of the release, and the most it may have lagged.
     pub seen: Option<(u64, u64)>,
+    /// Its `BARRIER` entry's length: the part of the wait B made at the barrier.
+    pub entry: Option<u64>,
+    /// Under split barriers, the rest of the wait, made in the next op (`tt_isa::dm::SPLIT_WAIT`):
+    /// its begin and end. Between the entry's end and this begin, B ran the next op's entries.
+    pub deferred: Option<(u64, u64)>,
 }
 
 impl ReleasePhases {
+    /// Of the first `x` cycles since the arrival, those B spent waiting: in the barrier's entry,
+    /// or in its deferred wait. All of them without the entry's length (no split, or not known).
+    pub fn waited(&self, x: u64) -> u64 {
+        let Some(entry) = self.entry else {
+            return x;
+        };
+        let deferred = self
+            .deferred
+            .map_or(0, |(d0, d1)| x.min(d1).saturating_sub(d0.min(x)));
+        x.min(entry) + deferred
+    }
+
     fn see(&mut self, phase: u32, cycles: u64, at: u64) {
         use tt_isa::mailbox::trace::release as p;
         match phase {
@@ -2711,6 +2832,15 @@ pub struct ReleaseSample {
     pub acks: u64,
     /// Unit 0: those in to its multicast issued.
     pub multicast: u64,
+    /// Under split barriers, the part of the release before the last unit's sight (unit 0 last:
+    /// its multicast) that B did not wait for: it ran the next op's entries meanwhile, and the
+    /// time counts as that op's work, overlapped with the release. The parts above are each
+    /// phase's waited cycles only ([`ReleasePhases::waited`]), so they add up to `wait`; 0
+    /// without split barriers.
+    pub overlapped: u64,
+    /// [`ReleaseSample::flight`], from the phases as stamped: the multicast flies whether or not B
+    /// waits for it.
+    pub flight: i64,
 }
 
 impl ReleaseSample {
@@ -2719,14 +2849,7 @@ impl ReleaseSample {
     /// expected lag of a check made at a uniform time) and the arrival's way there (half its round
     /// trip, which `sight` counts from its return). Signed: an estimate.
     pub fn flight(&self) -> i64 {
-        if self.coordinator_last {
-            return 0;
-        }
-        self.sight as i64 + self.arrival as i64 / 2
-            - self.acks as i64
-            - self.multicast as i64
-            - (self.detect_lag / 2) as i64
-            - (self.sight_lag / 2) as i64
+        self.flight
     }
 
     /// One replay's op from its units' times: `None` without unit 0's phases or a last unit's.
@@ -2745,19 +2868,33 @@ impl ReleaseSample {
                 (at, lag, at)
             }
         };
+        // Each part is what B waited of it, on the clock of the unit that stamped it.
+        let (w, wc) = (|x| r.waited(x), |x| c.waited(x));
+        let flight = match coordinator_last {
+            true => 0,
+            false => {
+                sight_at.saturating_sub(landed) as i64 + landed.saturating_sub(issue) as i64 / 2
+                    - acks.saturating_sub(detect) as i64
+                    - released.saturating_sub(acks) as i64
+                    - (detect_lag / 2) as i64
+                    - (sight_lag / 2) as i64
+            }
+        };
         Some(Self {
             units: times.len() as u16,
             last: last.unit,
             coordinator_last,
             wait: last.wait,
-            drain: issue,
-            arrival: landed.saturating_sub(issue),
-            sight: sight_at.saturating_sub(landed),
+            drain: w(issue),
+            arrival: w(landed).saturating_sub(w(issue)),
+            sight: w(sight_at).saturating_sub(w(landed)),
             sight_lag,
-            tail: last.wait.saturating_sub(sight_end),
+            tail: last.wait.saturating_sub(w(sight_end)),
             detect_lag,
-            acks: acks.saturating_sub(detect),
-            multicast: released.saturating_sub(acks),
+            acks: wc(acks).saturating_sub(wc(detect)),
+            multicast: wc(released).saturating_sub(wc(acks)),
+            overlapped: sight_end.saturating_sub(w(sight_end)),
+            flight,
         })
     }
 }
@@ -2863,6 +3000,13 @@ pub struct TraceSamples {
     /// on another unit than a window holds (a top-k's sort on two units) is timed so, and by no
     /// replay otherwise.
     pub spans_only: u32,
+    /// Each op's spans from replays that timed it whole, its barriers alone stamped
+    /// (`tt_isa::dm::TRACE_WINDOW_BARE`): an op whose entries outrun a window on its busiest unit
+    /// by themselves, which no window could time otherwise. Its parts are not seen.
+    pub whole: Vec<Vec<u64>>,
+    /// Entries unit 0 stamped where its window's flags left barriers alone, over every replay:
+    /// none, unless the firmware ignores the flags ([`probe_window_unflagged`]).
+    pub bare_strays: u32,
     /// Each op's stamps on its busiest unit, at most ([`ProfileOptions::stamps`]): what sizes a window.
     stamps: Vec<u32>,
     /// The first op of the next replay's window.
@@ -2948,6 +3092,10 @@ enum Pending {
         /// The window's end, 0 for none.
         hi: u32,
         first: usize,
+        /// The window times its one op whole, by its barriers ([`Window::bare`]).
+        bare: bool,
+        /// The op before the first is stamped bare ([`Window::lead_bare`]).
+        lead_bare: bool,
     },
 }
 
@@ -2955,23 +3103,114 @@ enum Pending {
 /// catch-up list before a replay and the replay's own list.
 const WINDOW_EVENTS: u32 = (tt_isa::mailbox::TRACE_BUFFER_BYTES / 16) as u32 - 96;
 
-/// The end of the window that starts timing at op `first` of a trace whose ops stamp `stamps` events
-/// on their busiest units: the most ops whose stamps, with the op before the first, fit the buffer.
-fn window_end(stamps: &[u32], first: usize) -> usize {
-    let mut events = if first == 0 { 4 } else { stamps[first - 1] };
+/// What a bare op stamps at most on a unit: its barrier's entry, B's deferred wait for it and the
+/// barrier's read marks (`tt_isa::dm::TRACE_WINDOW_LEAD_BARE`).
+const BARE_STAMPS: u32 = 4 + 2 * PREFETCH_MARKS;
+
+/// Whether an op's `stamps` on a unit outrun a window by themselves, its lead stamped bare: the
+/// replay times it whole, by its barriers ([`window_at`]).
+pub(crate) fn outruns_a_window(stamps: u32) -> bool {
+    BARE_STAMPS + stamps > window_events()
+}
+
+/// A gate's window size, events, in place of the buffer's ([`probe_window_events`]); 0 for none.
+static PROBE_WINDOW_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A gate's: the replays send no window flags, as firmware that ignored them would stamp
+/// ([`probe_window_unflagged`]).
+static PROBE_WINDOW_UNFLAGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Dev-facing: size windows for `events` stamps (at most the buffer's), 0 for the buffer's own, so
+/// that a short trace's ops are too big for one. Read when a trace is stored and at each replay.
+#[doc(hidden)]
+pub fn probe_window_events(events: u32) {
+    PROBE_WINDOW_EVENTS.store(events, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Dev-facing: send windows without their flags (`tt_isa::dm::TRACE_WINDOW_BARE`, `_LEAD_BARE`),
+/// planned as with them: the negative control of [`TraceSamples::bare_strays`].
+#[doc(hidden)]
+pub fn probe_window_unflagged(on: bool) {
+    PROBE_WINDOW_UNFLAGGED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The events a window holds.
+fn window_events() -> u32 {
+    match PROBE_WINDOW_EVENTS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => WINDOW_EVENTS,
+        n => n.min(WINDOW_EVENTS),
+    }
+}
+
+/// Entries unit 0 stamped in one replay (its last outermost list) where its window's flags leave
+/// barriers alone: in every op (`all`), or in the window's first op, up to its barrier's end.
+fn bare_strays(events: &[TraceEvent], all: bool) -> u32 {
+    let stamps: Vec<(Event, u64)> = events.iter().filter_map(mover).collect();
+    let start = stamps
+        .iter()
+        .rposition(|(e, _)| matches!(e, Event::List { begin: true, .. }))
+        .unwrap_or(0);
+    let mut strays = 0;
+    for &(event, _) in &stamps[start..] {
+        if let Event::Entry { begin, op, arg } = event {
+            if op == op::BARRIER {
+                if !begin && !all {
+                    break;
+                }
+            } else if begin && op | arg << 8 != tt_isa::dm::SPLIT_WAIT {
+                strays += 1;
+            }
+        }
+    }
+    strays
+}
+
+/// A replay's window over a trace's ops ([`window_at`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Window {
+    /// The op after the last it times.
+    end: usize,
+    /// The op before the first stamps its barrier alone (`tt_isa::dm::TRACE_WINDOW_LEAD_BARE`).
+    lead_bare: bool,
+    /// Every op stamps its barriers alone (`tt_isa::dm::TRACE_WINDOW_BARE`): the first, too big
+    /// for any window, is timed whole.
+    bare: bool,
+}
+
+/// The window that starts timing at op `first` of a trace whose ops stamp `stamps` events on their
+/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer. The op
+/// before is stamped bare where it and the first would not fit together, and an op that does not
+/// fit even so is timed whole in a window of its own.
+fn window_at(stamps: &[u32], first: usize) -> Window {
+    let room = window_events();
+    let lead = if first == 0 { 4 } else { stamps[first - 1] };
+    let lead_bare = first > 0 && lead + stamps[first] > room;
+    let mut events = if lead_bare { BARE_STAMPS } else { lead };
+    if events + stamps[first] > room {
+        return Window {
+            end: first + 1,
+            lead_bare: false,
+            bare: true,
+        };
+    }
     let mut end = first;
-    while end < stamps.len() && events + stamps[end] <= WINDOW_EVENTS {
+    while end < stamps.len() && events + stamps[end] <= room {
         events += stamps[end];
         end += 1;
     }
-    end.max(first + 1).min(stamps.len())
+    Window {
+        end: end.max(first + 1).min(stamps.len()),
+        lead_bare,
+        bare: false,
+    }
 }
 
 /// The replays that stamp every op of such a trace once: its windows.
 fn windows(stamps: &[u32]) -> usize {
     let (mut first, mut n) = (0, 0);
     while first < stamps.len() {
-        first = window_end(stamps, first);
+        first = window_at(stamps, first).end;
         n += 1;
     }
     n
@@ -3063,6 +3302,7 @@ impl Profiler {
             let (ops, stamps, segmented, unit_barriers) = ops();
             TraceSamples {
                 samples: vec![Vec::new(); ops.len()],
+                whole: vec![Vec::new(); ops.len()],
                 units: vec![Vec::new(); ops.len()],
                 releases: vec![Vec::new(); ops.len()],
                 waits: vec![waits::OpWork::default(); ops.len()],
@@ -3098,20 +3338,41 @@ impl Profiler {
                 lo: 0,
                 hi: 0,
                 first: 0,
+                bare: false,
+                lead_bare: false,
             });
             return 0;
         }
         let first = t.cursor;
         let lo = first.saturating_sub(1);
-        let end = window_end(&t.stamps, first);
+        let mut w = window_at(&t.stamps, first);
+        // The flags leave each bound 15 bits: a longer trace is windowed without them.
+        if w.end >= tt_isa::dm::TRACE_WINDOW_OPS as usize {
+            w = Window {
+                end: w.end.min(0xFFFF),
+                lead_bare: false,
+                bare: false,
+            };
+        }
+        let end = w.end;
         t.cursor = if end >= n { 0 } else { end };
         self.pending = Some(Pending::Replay {
             trace,
             lo: lo as u32,
             hi: end as u32,
             first,
+            bare: w.bare,
+            lead_bare: w.lead_bare,
         });
-        (lo as u32) | ((end as u32) << 16)
+        if PROBE_WINDOW_UNFLAGGED.load(std::sync::atomic::Ordering::Relaxed) {
+            return (lo as u32) | ((end as u32) << 16);
+        }
+        let flags = match (w.bare, w.lead_bare) {
+            (true, _) => tt_isa::dm::TRACE_WINDOW_BARE,
+            (false, true) => tt_isa::dm::TRACE_WINDOW_LEAD_BARE,
+            (false, false) => 0,
+        };
+        (lo as u32) | ((end as u32) << 16) | flags
     }
 
     pub(crate) fn expect_eager(&mut self, label: &'static str, what: &'static str) {
@@ -3250,21 +3511,46 @@ impl Profiler {
                 lo,
                 hi,
                 first,
+                bare,
+                lead_bare,
             }) => {
                 let Some(t) = self.traces.get_mut(&trace) else {
                     return;
                 };
                 t.replays += 1;
+                if bare || lead_bare {
+                    let unit0 = units.first().map(Vec::as_slice).unwrap_or(&[]);
+                    t.bare_strays += bare_strays(unit0, bare);
+                }
                 if spans_only {
                     t.overflowed += 1;
                     t.spans_only += 1;
                 }
                 let unit0 = units.first().map(Vec::as_slice).unwrap_or(&[]);
+                // With `lo == 0` the attribution starts at op 0, timed from the replay's start: a
+                // window that starts timing at op 1 leaves it out.
+                let lead = usize::from(lo == 0 && first > 0);
+                if bare {
+                    // Its one op, timed whole: its span and nothing else. The replay's record
+                    // holds every span it attributed, a lead from the replay's start too, which
+                    // lie one after another within its wall.
+                    let ops = attribute_replay(unit0, lo, detail);
+                    let span = ops.get(lead).map(|o| o.span);
+                    if let (Some(span), Some(w)) = (span, t.whole.get_mut(first)) {
+                        w.push(span);
+                        if let Some(r) = t.replay_records.last_mut() {
+                            r.spans = ops.iter().map(|o| o.span).sum();
+                            r.ops = ops.len() as u32;
+                        }
+                    }
+                    return;
+                }
                 if t.segmented {
                     let (mut ops, mut spans) = (0u32, 0u64);
                     // The ops this replay timed on unit 0, from `first` on.
                     let mut timed = 0usize;
-                    for (k, time) in attribute_replay(unit0, lo, detail).into_iter().enumerate() {
+                    let timed_ops = attribute_replay(unit0, lo, detail).into_iter().skip(lead);
+                    for (k, time) in timed_ops.enumerate() {
                         if let Some(s) = t.samples.get_mut(first + k) {
                             ops += 1;
                             timed = k + 1;
@@ -3277,7 +3563,8 @@ impl Profiler {
                         r.spans = spans;
                     }
                     if detail == Detail::Full {
-                        for (k, costs) in attribute_entries(unit0, lo).into_iter().enumerate() {
+                        let costs = attribute_entries(unit0, lo).into_iter().skip(lead);
+                        for (k, costs) in costs.enumerate() {
                             if let Some(sum) = t.entries.get_mut(first + k) {
                                 for (op, c) in costs {
                                     let s = sum.entry(op).or_default();
@@ -3430,6 +3717,16 @@ fn quantile(mut v: Vec<u64>, q: f64) -> u64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
+/// The replays whose attributed spans pass their own wall ([`ReplayRecord::spans`],
+/// [`ReplayRecord::wall`]): an op counted twice, or a span from outside the replay. Each replay's
+/// spans lie one after another within its lists, so none should.
+pub fn spans_past_walls(records: &[ReplayRecord]) -> Vec<usize> {
+    (records.iter().enumerate())
+        .filter(|(_, r)| r.wall.is_some_and(|w| r.spans > w))
+        .map(|(k, _)| k)
+        .collect()
+}
+
 impl TraceSamples {
     /// [`Detail::Pipeline`]: one replay's streamed batches on every unit, by op ([`unit_pipes`]).
     fn pipelines(&mut self, units: &[Vec<TraceEvent>], lo: u32, hi: u32) {
@@ -3504,6 +3801,8 @@ impl TraceSamples {
                     OpTime {
                         span: m(|t| t.span),
                         barrier: m(|t| t.barrier),
+                        deferred: m(|t| t.deferred),
+                        under: m(|t| t.under),
                         kernels: m(|t| t.kernels),
                         control: m(|t| t.control),
                         poke: m(|t| t.poke),
@@ -3590,9 +3889,30 @@ impl TraceSamples {
             .collect()
     }
 
+    /// Each op's stamps on its busiest unit, at most: what sizes a window.
+    pub fn stamps(&self) -> &[u32] {
+        &self.stamps
+    }
+
     /// Ops that at least one replay stamped.
     pub fn covered(&self) -> usize {
         self.samples.iter().filter(|s| !s.is_empty()).count()
+    }
+
+    /// Each op's median span over the replays that timed it whole, by its barriers
+    /// ([`TraceSamples::whole`]), where no replay stamped its parts.
+    pub fn whole_medians(&self) -> Vec<Option<u64>> {
+        self.whole
+            .iter()
+            .zip(&self.samples)
+            .map(|(w, s)| (s.is_empty() && !w.is_empty()).then(|| median(w.clone())))
+            .collect()
+    }
+
+    /// The covered ops' median spans, summed: those stamped in parts and those timed whole.
+    pub fn covered_spans(&self) -> u64 {
+        let parts: u64 = self.medians().iter().flatten().map(|m| m.span).sum();
+        parts + self.whole_medians().iter().flatten().sum::<u64>()
     }
 
     /// The replays in which the window passes over every op once, if it moves (a segmented trace
@@ -5017,7 +5337,7 @@ impl ProfileReport {
         let mut out = String::from(
             "source\tindex\tlabel\twhat\tunits\tsamples\tcoordinator_last\twait_us\tdrain_us\t\
              arrival_us\tsight_us\tsight_lag_us\ttail_us\tdetect_lag_us\tacks_us\tmulticast_us\t\
-             flight_us\n",
+             overlapped_us\tflight_us\n",
         );
         for (&id, t) in &self.traces {
             let source = name(id);
@@ -5033,7 +5353,7 @@ impl ProfileReport {
                     rs.iter().filter(|r| r.coordinator_last).count() as f64 / rs.len() as f64;
                 let _ = writeln!(
                     out,
-                    "{source}\t{i}\t{}\t{}\t{}\t{}\t{last:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{flight:.3}",
+                    "{source}\t{i}\t{}\t{}\t{}\t{}\t{last:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{flight:.3}",
                     o.label,
                     o.what,
                     median(rs.iter().map(|r| r.units as u64).collect()),
@@ -5047,6 +5367,7 @@ impl ProfileReport {
                     m(|r| r.detect_lag),
                     m(|r| r.acks),
                     m(|r| r.multicast),
+                    m(|r| r.overlapped),
                 );
             }
         }
@@ -5067,14 +5388,17 @@ impl ProfileReport {
                  part its median over replays, summed over ops, ms a replay. `sight` runs from the \
                  last arrival acknowledged to its sight of the release; `flight` is estimated (what \
                  sight leaves after unit 0's parts, half of each lag bound and half the arrival's \
-                 round trip). Left out: {} ops' replays where fewer units arrived in the op than \
-                 ran a share of it (its last unit unknown).\n",
+                 round trip). Under split barriers each part is what B waited of it, so they add \
+                 up to the wait, and `overlapped` is the release before the sight that B spent on \
+                 the next op's entries, counted in that op's work. Left out: {} ops' replays \
+                 where fewer units arrived in the op than ran a share of it (its last unit \
+                 unknown).\n",
                 name(id),
                 t.release_incomplete
             );
             out.push_str(
-                "| last unit | ops | wait | drain | arrival | sight | sight lag | tail | unit 0 detect lag | acks | multicast | flight |\n\
-                 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
+                "| last unit | ops | wait | drain | arrival | sight | sight lag | tail | unit 0 detect lag | acks | multicast | overlapped | flight |\n\
+                 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
             );
             for coordinator in [true, false] {
                 let ops: Vec<&Vec<ReleaseSample>> = t
@@ -5103,7 +5427,7 @@ impl ProfileReport {
                     / 1e3;
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {flight:.3} |",
+                    "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {flight:.3} |",
                     if coordinator { "unit 0" } else { "another" },
                     ops.len(),
                     sum(|r| r.wait),
@@ -5115,6 +5439,7 @@ impl ProfileReport {
                     sum(|r| r.detect_lag),
                     sum(|r| r.acks),
                     sum(|r| r.multicast),
+                    sum(|r| r.overlapped),
                 );
             }
         }
@@ -5210,6 +5535,58 @@ impl ProfileReport {
             }
         }
         out
+    }
+
+    /// What of a trace the profile covers, first: its ops and its time on the card, against a
+    /// replay's (`covered`, cycles, the covered ops' spans), and the ops too big for any window,
+    /// timed whole by their barriers, on how many units.
+    fn coverage_lines(&self, out: &mut String, t: &TraceSamples, covered: u64) {
+        let whole = t.whole_medians();
+        let timed_whole = whole.iter().flatten().count();
+        let walls: Vec<u64> = t.replay_records.iter().filter_map(|r| r.wall).collect();
+        let time = match walls.is_empty() {
+            true => format!("{:.2} ms", self.us(covered) / 1e3),
+            false => format!(
+                "{:.2} of {:.2} ms a replay on the card",
+                self.us(covered) / 1e3,
+                self.us(median(walls)) / 1e3
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "**Covered: {} of {} ops ({timed_whole} of them whole, by their barriers), {time}.**\n",
+            t.covered() + timed_whole,
+            t.ops.len(),
+        );
+        let big: Vec<String> = t
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|&(k, o)| o.units_over > 0 || whole[k].is_some())
+            .map(|(k, o)| {
+                let span = match whole[k] {
+                    Some(w) => format!("{:.1} us", self.us(w)),
+                    None if !t.samples[k].is_empty() => "stamped in parts".to_string(),
+                    None => "not yet timed".to_string(),
+                };
+                format!(
+                    "op {k} `{}` ({} units, {} stamps on the busiest): {span}",
+                    o.label,
+                    o.units_over,
+                    t.stamps.get(k).copied().unwrap_or(0)
+                )
+            })
+            .collect();
+        if !big.is_empty() {
+            let _ = writeln!(
+                out,
+                "Ops whose stamps outrun a window on some units by themselves, timed whole by their \
+                 barriers (what they spend it on is not seen): {}. Each was timed in a replay of \
+                 its own and carries that replay's stamps of it, so their spans summed can pass \
+                 one replay's time.\n",
+                big.join("; ")
+            );
+        }
     }
 
     /// A trace's wall time on the card against its covered spans (`covered`, cycles), and the ops
@@ -5356,12 +5733,12 @@ impl ProfileReport {
             if walls.is_empty() || !t.segmented {
                 return None;
             }
-            let spans: u64 = t.medians().iter().flatten().map(|m| m.span).sum();
+            let spans = t.covered_spans();
             let share = spans as f64 / median(walls).max(1) as f64;
             (share < COVERED_SHARE).then(|| ThinCoverage {
                 trace,
                 share,
-                covered: t.covered(),
+                covered: t.covered() + t.whole_medians().iter().flatten().count(),
                 ops: t.ops.len(),
                 replays: t.replays as usize,
                 needed: windows(&t.stamps),
@@ -5410,13 +5787,14 @@ impl ProfileReport {
         let thin = self.thin_coverage();
         for (&id, t) in &self.traces {
             let medians = t.medians();
-            let sum: u64 = medians.iter().flatten().map(|m| m.span).sum();
+            let sum = t.covered_spans();
+            let _ = writeln!(out, "## Trace {}\n", name(id));
+            self.coverage_lines(&mut out, t, sum);
             let _ = writeln!(
                 out,
-                "## Trace {}\n\n{} ops, {} replays ({} overflowed, {} of them timed on unit 0 \
+                "{} ops, {} replays ({} overflowed, {} of them timed on unit 0 \
                  alone), {} ops covered; {:.1} us a replay (the covered ops' median spans, \
                  summed).\n",
-                name(id),
                 t.ops.len(),
                 t.replays,
                 t.overflowed,
@@ -5560,7 +5938,7 @@ impl ProfileReport {
         out.push_str(
             "\tread_carried_bytes\tread_constant_bytes\tread_again_bytes\twritten_unread_bytes",
         );
-        out.push_str("\tdropped_stamps\tdropped_us");
+        out.push_str("\tdropped_stamps\tdropped_us\ttimed");
         out.push('\n');
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
         let mut row = |source: &str,
@@ -5571,7 +5949,8 @@ impl ProfileReport {
                        t: &OpTime,
                        (push, drain, words): (u64, u64, u64),
                        issued: Option<u64>,
-                       used: Option<&units::Use>| {
+                       used: Option<&units::Use>,
+                       whole: bool| {
             let b = &o.bytes;
             let (issued, issued_gbps) = match issued {
                 Some(i) => (i.to_string(), format!("{:.1}", gbps(i, self.us(t.span)))),
@@ -5709,7 +6088,9 @@ impl ProfileReport {
             // begin and its first, or of an end with nothing open, is in no part, so it is in the
             // remainder.
             let _ = write!(out, "\t{}\t{:.3}", t.unmatched, self.us(t.dropped));
-            out.push('\n');
+            // `whole`: timed by its barriers alone (`TraceSamples::whole`), its span and nothing of
+            // its parts; `parts` otherwise.
+            out.push_str(if whole { "\twhole\n" } else { "\tparts\n" });
         };
         for (i, s) in self.eager.iter().enumerate() {
             let totals = (s.time.push, s.time.drain, s.time.words);
@@ -5727,6 +6108,7 @@ impl ProfileReport {
                 totals,
                 None,
                 None,
+                false,
             );
         }
         for (&id, t) in &self.traces {
@@ -5735,7 +6117,17 @@ impl ProfileReport {
             let reads = t.read_medians();
             let parts = t.breakdowns();
             let uses = t.uses();
+            let whole = t.whole_medians();
             for (i, (o, m)) in t.ops.iter().zip(t.medians()).enumerate() {
+                if let Some(span) = whole[i] {
+                    let time = OpTime {
+                        span,
+                        ..OpTime::default()
+                    };
+                    let n = t.whole[i].len();
+                    let parts = breakdown::Breakdown::default();
+                    row(&source, i, o, &parts, n, &time, (0, 0, 0), None, None, true);
+                }
                 if let (Some(m), Some(parts)) = (m, &parts[i]) {
                     let totals = units[i]
                         .iter()
@@ -5751,6 +6143,7 @@ impl ProfileReport {
                         totals,
                         reads[i].map(|r| r.iter().sum()),
                         uses[i].as_ref(),
+                        false,
                     );
                 }
             }
@@ -6036,6 +6429,236 @@ mod tests {
             assert_eq!((o.control, o.kernels, o.barrier), (2, 30, 9));
             assert_eq!(o.data, 50 - 2 - 30 - 9, "the rest is data in Ops detail");
         }
+    }
+
+    /// Three ops under split barriers: each barrier entry is the arrival alone, and B makes the
+    /// wait in the next op, after what of it ran under the barrier (a launch), stamped as
+    /// `SPLIT_WAIT` when `stamped`. The last op's wait comes at the list's end.
+    fn split_replay(stamped: bool) -> Vec<TraceEvent> {
+        let wait = tt_isa::dm::SPLIT_WAIT;
+        let mut v = vec![e(ev::LIST_BEGIN, 1, 100)];
+        v.extend(entry(op::LAUNCH, 102, 104));
+        v.extend(entry(op::KERNEL_WAIT, 110, 140));
+        v.extend(entry(op::BARRIER, 141, 145));
+        v.extend(entry(op::LAUNCH, 147, 149));
+        if stamped {
+            v.extend(entry(wait, 150, 170));
+        }
+        v.extend(entry(op::KERNEL_WAIT, 172, 200));
+        v.extend(entry(op::BARRIER, 201, 205));
+        if stamped {
+            v.extend(entry(wait, 207, 215));
+        }
+        v.extend(entry(op::LAUNCH, 216, 218));
+        v.extend(entry(op::KERNEL_WAIT, 220, 240));
+        v.extend(entry(op::BARRIER, 241, 245));
+        if stamped {
+            v.extend(entry(wait, 246, 250));
+        }
+        v.push(e(ev::LIST_END, 1, 251));
+        v
+    }
+
+    /// A split barrier's wait, made in the next op, is charged to the barrier it waits for: the
+    /// op that arrived gets it, span and all, and the next op keeps only its own work, including
+    /// what ran under the barrier. Nothing is left over as a remainder.
+    #[test]
+    fn a_split_barriers_deferred_wait_is_the_barriers() {
+        use breakdown::{Breakdown, Part};
+        let ops = attribute_replay(&split_replay(true), 0, Detail::Ops);
+        let got: Vec<_> = ops
+            .iter()
+            .map(|o| (o.span, o.barrier, o.deferred))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (45 + 20, 4 + 20, 0),
+                (60 - 20 + 8, 4 + 8, 20),
+                (40 - 8 + 4, 4 + 4, 8)
+            ]
+        );
+        let data: Vec<_> = ops.iter().map(|o| o.data).collect();
+        assert_eq!(data, [65 - 2 - 30 - 24, 48 - 2 - 28 - 12, 36 - 2 - 20 - 8]);
+        assert_eq!(
+            ops.iter().map(|o| o.span).sum::<u64>(),
+            145 + 4,
+            "the spans still add up"
+        );
+        let left: Vec<_> = ops
+            .iter()
+            .map(|o| Breakdown::of(o).part(Part::Unexplained))
+            .collect();
+        assert_eq!(left, [65 - 2 - 30 - 24, 48 - 2 - 28 - 12, 36 - 2 - 20 - 8]);
+        // What ran under the barrier before the wait (op 1's launch), hidden behind it, and each
+        // op's own work, which a unit's sums row holds: from the barrier before to its own, less
+        // the wait for the barrier before (100..141, 145..201 less 150..170, 205..241 less
+        // 207..215).
+        let under: Vec<_> = ops.iter().map(|o| o.under).collect();
+        assert_eq!(under, [0, 150 - 145, 207 - 205]);
+        let rows: Vec<_> = ops.iter().map(|o| o.span - o.barrier).collect();
+        assert_eq!(rows, [141 - 100, 201 - 145 - 20, 241 - 205 - 8]);
+        // Negative control: unstamped, the wait is the next op's remainder, and every barrier
+        // looks like an arrival alone; nothing is known to have run under a barrier.
+        let ops = attribute_replay(&split_replay(false), 0, Detail::Ops);
+        let got: Vec<_> = ops.iter().map(|o| (o.span, o.barrier, o.under)).collect();
+        assert_eq!(got, [(45, 4, 0), (60, 4, 0), (40, 4, 0)]);
+        assert_eq!(
+            Breakdown::of(&ops[1]).part(Part::Unexplained),
+            60 - 2 - 28 - 4
+        );
+    }
+
+    /// A trace chunk's fetch releases a pending barrier before it reads: B's deferred wait is made
+    /// inside the fetch. The wait is the barrier's, so the fetch keeps only its own time, and the
+    /// part of it before the wait ran under the barrier.
+    #[test]
+    fn a_deferred_wait_made_inside_a_fetch_is_not_the_fetchs() {
+        let fetch = tt_isa::dm::trace_mode::FETCH;
+        let wait = tt_isa::dm::SPLIT_WAIT;
+        let mut v = vec![e(ev::LIST_BEGIN, 1, 100)];
+        v.extend(entry(op::KERNEL_WAIT, 110, 140));
+        v.extend(entry(op::BARRIER, 141, 145));
+        v.push(e(ev::ENTRY_BEGIN, fetch, 146));
+        v.extend(entry(wait, 150, 170));
+        v.push(e(ev::ENTRY_END, fetch, 180));
+        v.extend(entry(op::KERNEL_WAIT, 182, 200));
+        v.extend(entry(op::BARRIER, 201, 205));
+        v.push(e(ev::LIST_END, 1, 206));
+        let ops = attribute_replay(&v, 0, Detail::Ops);
+        let op1 = ops[1];
+        // The fetch, 146..180, less the wait inside it, 150..170.
+        assert_eq!(op1.fetch, 34 - 20, "the wait is not counted twice");
+        assert_eq!((op1.deferred, op1.under), (20, 5));
+        // Its own work: 145..201 less the wait.
+        assert_eq!(op1.span - op1.barrier, 201 - 145 - 20);
+        // Its parts fit its span: no remainder below zero was clamped away.
+        assert_eq!(op1.data, (205 - 145 - 20) - 4 - 14 - 18);
+        // Negative control: the wait made after the fetch, as before a plain entry: the fetch is
+        // all its own and nothing of it ran under the barrier.
+        let mut w = vec![e(ev::LIST_BEGIN, 1, 100)];
+        w.extend(entry(op::KERNEL_WAIT, 110, 140));
+        w.extend(entry(op::BARRIER, 141, 145));
+        w.extend(entry(wait, 150, 170));
+        w.extend(entry(fetch, 171, 185));
+        w.extend(entry(op::KERNEL_WAIT, 186, 200));
+        w.extend(entry(op::BARRIER, 201, 205));
+        w.push(e(ev::LIST_END, 1, 206));
+        let op1 = attribute_replay(&w, 0, Detail::Ops)[1];
+        assert_eq!((op1.fetch, op1.under), (14, 5));
+    }
+
+    /// On each unit, a split barrier's deferred wait is the barrier's wait, and its release phases
+    /// stamped there are still its; the next op's work starts where the wait ended.
+    #[test]
+    fn a_units_deferred_wait_and_its_phases_stay_with_its_barrier() {
+        use ev::release as p;
+        let mut u = vec![e(ev::LIST_BEGIN, 1, 0)];
+        u.push(e(ev::ENTRY_BEGIN, op::BARRIER, 50));
+        u.extend([phase(p::ISSUE, 0, 51), phase(p::LANDED, 0, 55)]);
+        u.push(e(ev::ENTRY_END, op::BARRIER, 56));
+        u.extend(entry(op::LAUNCH, 58, 60));
+        u.push(e(ev::ENTRY_BEGIN, tt_isa::dm::SPLIT_WAIT, 61));
+        u.push(phase(p::SEEN, 3, 90));
+        u.push(e(ev::ENTRY_END, tt_isa::dm::SPLIT_WAIT, 91));
+        u.extend(entry(op::BARRIER, 150, 152));
+        let seq = [
+            UnitBarrier {
+                arrival_of: Some(0),
+                counts: 1,
+            },
+            UnitBarrier {
+                arrival_of: Some(1),
+                counts: 1,
+            },
+        ];
+        let times = unit_times(&u, &seq, 0, 0, 0).unwrap();
+        let (a, b) = (times[0].1, times[1].1);
+        assert_eq!(
+            (a.work, a.wait),
+            (50, 6 + 30),
+            "the arrival and the deferred wait"
+        );
+        assert_eq!(
+            b.work,
+            150 - 56 - 30,
+            "from the barrier's end, less the wait"
+        );
+        assert_eq!(
+            a.release,
+            ReleasePhases {
+                issue: Some(1),
+                landed: Some(5),
+                seen: Some((40, 3)),
+                entry: Some(6),
+                deferred: Some((11, 41)),
+                ..ReleasePhases::default()
+            }
+        );
+    }
+
+    /// Under split barriers a release's parts are what B waited of each phase, so they add up to
+    /// the wait; what B ran of the next op meanwhile is `overlapped`, and the flight is still the
+    /// phases' as stamped.
+    #[test]
+    fn a_split_releases_parts_are_what_b_waited() {
+        // The last unit: at the barrier 0..6, the next op's entries 6..11, waiting 11..41; its
+        // sight of the release at 40.
+        let last = UnitTime {
+            unit: 1,
+            wait: 6 + 30,
+            release: ReleasePhases {
+                issue: Some(1),
+                landed: Some(5),
+                seen: Some((40, 3)),
+                entry: Some(6),
+                deferred: Some((11, 41)),
+                ..ReleasePhases::default()
+            },
+            ..UnitTime::default()
+        };
+        let coord = UnitTime {
+            unit: 0,
+            wait: 100,
+            release: ReleasePhases {
+                detect: Some((20, 2)),
+                acks: Some(22),
+                released: Some(25),
+                ..ReleasePhases::default()
+            },
+            ..UnitTime::default()
+        };
+        let r = ReleaseSample::of(&[coord, last]).unwrap();
+        assert!(!r.coordinator_last);
+        assert_eq!((r.drain, r.arrival, r.sight, r.tail), (1, 4, 6 - 5 + 29, 1));
+        assert_eq!(r.drain + r.arrival + r.sight + r.tail, r.wait, "{r:?}");
+        assert_eq!(
+            r.overlapped,
+            11 - 6,
+            "the next op's entries before the sight"
+        );
+        assert_eq!(
+            r.drain + r.arrival + r.sight + r.overlapped,
+            40,
+            "waited and hidden are the phases as stamped"
+        );
+        assert_eq!(r.flight(), 35 + 4 / 2 - 2 - 3 - 2 / 2 - 3 / 2);
+        // Negative control: the entry alone (no deferred wait), as without split barriers.
+        let whole = ReleasePhases {
+            entry: None,
+            deferred: None,
+            ..last.release
+        };
+        let r = ReleaseSample::of(&[
+            coord,
+            UnitTime {
+                wait: 41,
+                release: whole,
+                ..last
+            },
+        ])
+        .unwrap();
+        assert_eq!((r.sight, r.tail, r.overlapped), (35, 1, 0));
     }
 
     /// The per-op floor: each control phase B stamps lands in its own class, a pseudo-entry told
@@ -6854,7 +7477,11 @@ mod tests {
             drain: 0,
             words: 0,
             writer: 0,
-            release: ReleasePhases::default(),
+            // The barrier's entry is the whole wait: no split here.
+            release: ReleasePhases {
+                entry: Some(wait),
+                ..ReleasePhases::default()
+            },
         };
         assert_eq!(
             unit_times(&v, &sat_out(), 5, 0, 0),
@@ -6940,6 +7567,7 @@ mod tests {
                 issue: Some(10),
                 landed: Some(30),
                 seen: Some((60, 8)),
+                entry: Some(63),
                 ..ReleasePhases::default()
             }
         );
@@ -6960,6 +7588,8 @@ mod tests {
                 detect_lag: 6,
                 acks: 2,
                 multicast: 8,
+                overlapped: 0,
+                flight: 30 + 10 - 2 - 8 - 3 - 4,
             }
         );
         // Flight: its sight 30 and half its round trip 10, less unit 0's acks 2 and multicast 8,
@@ -7617,6 +8247,175 @@ mod tests {
         );
     }
 
+    /// An op whose stamps outrun a window by themselves is timed whole, by its barriers, in a bare
+    /// window of its own; the op before a too-big one, or after it, is a bare lead. The summary
+    /// names it and puts coverage first; ops.tsv marks its row `whole`.
+    /// **Control:** ops that fit are windowed as before, flags clear.
+    #[test]
+    fn an_op_too_big_for_a_window_is_timed_whole_by_its_barriers() {
+        use tt_isa::dm::{trace_window, TRACE_WINDOW_BARE as BARE, TRACE_WINDOW_LEAD_BARE as LEAD};
+        let w = WINDOW_EVENTS;
+        // Op 1 alone outruns a window; op 2 fits only with op 1 a bare lead.
+        let stamps = [9, w, 9, 9];
+        assert_eq!(
+            window_at(&stamps, 0),
+            Window {
+                end: 1,
+                lead_bare: false,
+                bare: false
+            }
+        );
+        assert_eq!(
+            window_at(&stamps, 1),
+            Window {
+                end: 2,
+                lead_bare: false,
+                bare: true
+            }
+        );
+        assert_eq!(
+            window_at(&stamps, 2),
+            Window {
+                end: 4,
+                lead_bare: true,
+                bare: false
+            }
+        );
+        assert_eq!(windows(&stamps), 3);
+        // Two ops that fit alone but not together: the second's lead is bare, not lost.
+        assert_eq!(
+            window_at(&[w - 20, w - 20], 1),
+            Window {
+                end: 2,
+                lead_bare: true,
+                bare: false
+            }
+        );
+        assert!(outruns_a_window(w) && !outruns_a_window(w - BARE_STAMPS));
+        // Control: small ops, one window, no flags.
+        assert_eq!(
+            window_at(&[9, 9, 9], 0),
+            Window {
+                end: 3,
+                lead_bare: false,
+                bare: false
+            }
+        );
+
+        let mut p = three_ops();
+        let t = p.traces.get_mut(&7).unwrap();
+        t.stamps = vec![9, w, 9];
+        t.ops[1].units_over = 2;
+        let words: Vec<u32> = (0..3)
+            .map(|_| {
+                let word = p.next_window(7);
+                p.pending = None;
+                word
+            })
+            .collect();
+        assert_eq!(
+            words.iter().map(|&x| trace_window(x)).collect::<Vec<_>>(),
+            [(0, 1, 0), (0, 2, BARE), (1, 3, LEAD)]
+        );
+        // The bare window's replay, `lo` 0: op 0's barrier, then op 1's, and nothing of their
+        // entries. Op 1's span alone is kept, apart from the stamped ops'.
+        let bare = || {
+            let mut v = vec![e(ev::LIST_BEGIN, 1, 0)];
+            v.extend(entry(op::BARRIER, 1, 3));
+            v.push(e(ev::LIST_END, 1, 4));
+            v.push(e(ev::LIST_BEGIN, 1, 100));
+            v.extend(entry(op::BARRIER, 141, 145));
+            v.extend(entry(op::BARRIER, 201, 230));
+            v.push(e(ev::LIST_END, 1, 251));
+            v
+        };
+        p.next_window(7);
+        p.pending = None;
+        p.next_window(7);
+        p.drained(&[bare(), bare()]);
+        let t = &p.traces[&7];
+        assert_eq!(
+            t.whole[1],
+            [230 - 145],
+            "op 1, from op 0's barrier to its own"
+        );
+        assert_eq!(t.bare_strays, 0, "barriers alone stamped");
+        // The replay holds both spans it attributed, op 0's from its start and op 1's, within its
+        // wall; one cycle more is told.
+        let r = t.replay_records.last().unwrap();
+        assert_eq!((r.ops, r.spans), (2, 145 - 100 + 230 - 145));
+        assert!(spans_past_walls(&t.replay_records).is_empty());
+        let mut forged = t.replay_records.clone();
+        let last = forged.len() - 1;
+        forged[last].spans = forged[last].wall.unwrap() + 1;
+        assert_eq!(spans_past_walls(&forged), [last]);
+        // Control: a replay that stamped every entry, read as a bare window and as a bare lead.
+        assert_eq!(
+            bare_strays(&replay(), true),
+            3 * 2,
+            "each op's launch and kernel wait"
+        );
+        assert_eq!(
+            bare_strays(&replay(), false),
+            2,
+            "op 0's, up to its barrier"
+        );
+        assert!(t.samples.iter().all(Vec::is_empty), "nothing of its parts");
+        assert_eq!(t.whole_medians(), [None, Some(85), None]);
+        assert_eq!(t.covered_spans(), 85);
+        let report = ProfileReport {
+            ticks_per_us: 1.0,
+            traces: p.traces.clone(),
+            ..Default::default()
+        };
+        let s = report.summary(&|_| "T".into());
+        let trace = &s[s.find("## Trace T").expect("the trace's section")..];
+        assert!(
+            trace.starts_with(
+                "## Trace T\n\n**Covered: 1 of 3 ops (1 of them whole, by their barriers), 0.09 of \
+                 0.15 ms a replay on the card.**"
+            ),
+            "{trace}"
+        );
+        assert!(
+            s.contains("op 1 `x` (2 units, 928 stamps on the busiest): 85.0 us"),
+            "{s}"
+        );
+        let tsv = report.tsv(&|_| "T".into());
+        let rows: Vec<&str> = tsv.lines().skip(1).collect();
+        assert_eq!(rows.len(), 1, "{tsv}");
+        assert!(
+            rows[0].starts_with("T\t1\tx\t") && rows[0].ends_with("\twhole"),
+            "{tsv}"
+        );
+        assert!(tsv.lines().next().unwrap().ends_with("\ttimed"));
+        // A window that starts timing at op 1 (`lo` 0, its lead bare) gives op 1 its own span,
+        // not op 0's, timed from the replay's start. Control: the window from op 0.
+        let mut p = three_ops();
+        p.traces.get_mut(&7).unwrap().stamps = vec![w - 20, w - 20, 9];
+        p.next_window(7);
+        p.pending = None;
+        assert_eq!(trace_window(p.next_window(7)), (0, 3, LEAD));
+        p.drained(&[bare(), bare()]);
+        let t = &p.traces[&7];
+        assert!(t.samples[0].is_empty());
+        assert_eq!(
+            t.samples[1].iter().map(|o| o.span).collect::<Vec<_>>(),
+            [85]
+        );
+        let mut p = three_ops();
+        p.traces.get_mut(&7).unwrap().stamps = vec![w - 20, w - 20, 9];
+        assert_eq!(trace_window(p.next_window(7)), (0, 1, 0));
+        p.drained(&[bare(), bare()]);
+        assert_eq!(
+            p.traces[&7].samples[0]
+                .iter()
+                .map(|o| o.span)
+                .collect::<Vec<_>>(),
+            [45]
+        );
+    }
+
     /// A profile that stopped after one window of three says so, with the replays it would take.
     /// **Control:** once every op is stamped, it says nothing.
     #[test]
@@ -7628,7 +8427,7 @@ mod tests {
             .map(|_| {
                 let w = p.next_window(7);
                 p.pending = None;
-                w >> 16
+                tt_isa::dm::trace_window(w).1
             })
             .collect();
         assert_eq!(seen, [1, 2, 3], "the windows counted are the windows taken");

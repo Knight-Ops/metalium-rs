@@ -427,7 +427,7 @@ const _: () = assert!(READ_FAST + 4 <= CAPS);
 /// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
 /// runs under the barrier's release. The coordinator checks its counter between those entries and
 /// releases as soon as it can. Anything else is off. Read at the start of every list; NC and the
-/// `profile` image ignore it (its stamps would time the next op's start as the barrier's). (Until
+/// gather probe ignore it; a `profile` image stamps the deferred wait ([`SPLIT_WAIT`]). (Until
 /// 2026-11-28 the word was the key of the host-encoded reads' checksum.)
 pub const SPLIT_BARRIERS: u64 = MAILBOX_BASE + 0xF0;
 const _: () = assert!(CAPS + 4 <= SPLIT_BARRIERS);
@@ -1055,9 +1055,15 @@ pub mod b_totals {
     pub const COUNT: usize = 11;
     pub const CYCLES: usize = 10;
     pub const HEADER_WORDS: u32 = 2;
-    /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the last one released B,
-    /// the clock when it reached this one, then the sums.
-    pub const ROW_WORDS: u32 = 3 + COUNT as u32;
+    /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the row began (the last
+    /// barrier's entry done: its release, or under split barriers B's arrival there), the clock
+    /// when B reached this one, the sums, then [`WAITED`].
+    pub const ROW_WORDS: u32 = 3 + COUNT as u32 + 2;
+    /// Under split barriers, the row's words from this one: the clocks when B began and ended its
+    /// deferred wait for the last barrier ([`super::SPLIT_WAIT`]), each read before its stamp;
+    /// both 0 where it made none. What the row's op ran before the wait, it ran under that
+    /// barrier. The sums go on through the wait: the row holds all its op's work.
+    pub const WAITED: u32 = 3 + COUNT as u32;
     pub const ROWS: u32 = (super::BATCH_LOG_WORDS - HEADER_WORDS) / ROW_WORDS;
     /// In a row's first word: B only waited here, for barriers of ops it had no share of.
     pub const SAT_OUT: u32 = 1 << 31;
@@ -2174,6 +2180,40 @@ impl ReadTable {
     pub fn usable(&self) -> u32 {
         self.usable
     }
+}
+
+/// What B stamps, in `trace_mode::OPS`, as an entry headed by `CALL` with argument 3 around the
+/// wait a split barrier ([`SPLIT_BARRIERS`]) deferred into the next op: from the first entry that
+/// cannot run under the barrier (or a pair's end, or a trace chunk's fetch on the coordinator) to
+/// the release. The same family as [`trace_mode::FETCH`]: no entry is headed by `CALL`. Its time
+/// is the barrier's, which arrived in the op before. (At the file's end, so no line of the
+/// firmware's panic locations moves.)
+pub const SPLIT_WAIT: u32 = op::CALL | 3 << 8;
+
+/// [`TRACE_WINDOW`]'s flag (a `profile` image's): the window's first op, `lo`, stamps its barrier
+/// alone (and B's deferred wait for it, [`SPLIT_WAIT`]). The op before the first one timed only
+/// bounds it, so an op too big to share a window with the next is no longer stamped whole as its
+/// lead. With the flags, `lo` and `hi` are [`TRACE_WINDOW_OPS`] wide.
+pub const TRACE_WINDOW_LEAD_BARE: u32 = 1 << 15;
+
+/// [`TRACE_WINDOW`]'s flag (a `profile` image's): every op of the window stamps its barriers
+/// alone. An op whose entries alone would outrun the stamp buffer is timed whole that way, from
+/// the barrier before it to its own.
+pub const TRACE_WINDOW_BARE: u32 = 1 << 31;
+
+/// The ops [`TRACE_WINDOW`]'s `lo` and `hi` can name beside its flags.
+pub const TRACE_WINDOW_OPS: u32 = 1 << 15;
+
+/// A window word's `(lo, hi, flags)` ([`TRACE_WINDOW`], [`TRACE_WINDOW_LEAD_BARE`],
+/// [`TRACE_WINDOW_BARE`]).
+#[inline]
+pub const fn trace_window(word: u32) -> (u32, u32, u32) {
+    let mask = TRACE_WINDOW_OPS - 1;
+    (
+        word & mask,
+        (word >> 16) & mask,
+        word & (TRACE_WINDOW_LEAD_BARE | TRACE_WINDOW_BARE),
+    )
 }
 
 /// RISCV NC's counter samples, in a `profile` image: for each pair whose writer section B armed
@@ -3596,6 +3636,26 @@ mod tests {
                 128
             ),
             Err(error::ALIGNMENT)
+        );
+    }
+
+    #[test]
+    fn a_window_word_keeps_its_bounds_beside_its_flags() {
+        // Without flags, as the word always read.
+        assert_eq!(trace_window(7 | 300 << 16), (7, 300, 0));
+        assert_eq!(
+            trace_window(7 | 300 << 16 | TRACE_WINDOW_LEAD_BARE),
+            (7, 300, TRACE_WINDOW_LEAD_BARE)
+        );
+        assert_eq!(
+            trace_window(1 << 16 | TRACE_WINDOW_BARE),
+            (0, 1, TRACE_WINDOW_BARE)
+        );
+        let max = TRACE_WINDOW_OPS - 1;
+        let all = max | max << 16 | TRACE_WINDOW_LEAD_BARE | TRACE_WINDOW_BARE;
+        assert_eq!(
+            trace_window(all),
+            (max, max, TRACE_WINDOW_LEAD_BARE | TRACE_WINDOW_BARE)
         );
     }
 }

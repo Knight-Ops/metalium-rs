@@ -1451,10 +1451,10 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
     Ok(())
 }
 
-/// Whether this image has split barriers (`dm::SPLIT_BARRIERS`): RISCV B's, without stamps. The
-/// profile image leaves them out (its slot had 1,024 bytes free, and a split barrier's stamps would
-/// time the next op's start as the barrier's): there the word is ignored.
-const SPLIT_BUILT: bool = !IS_NC && !STAMPS;
+/// Whether this image has split barriers (`dm::SPLIT_BARRIERS`): RISCV B's, but not the gather
+/// probe's (`dm_b_probe`, whose slot has no room): there the word is ignored. A profiled B stamps
+/// the wait it defers into the next op ([`split_wait_mark`], `dm::SPLIT_WAIT`).
+const SPLIT_BUILT: bool = !IS_NC && !GATHER_PROBE;
 
 /// Split barriers, this list's setting. In local data RAM, set before the first list.
 #[link_section = ".local"]
@@ -1510,11 +1510,11 @@ fn settle(me: (u8, u8)) -> Result<(), u32> {
     let Some(p) = pending_slot().take() else {
         return Ok(());
     };
-    let (x, y) = p.at;
-    barrier(me, p.target, x, y, p.arrive, p.release, WAIT)?;
-    if TOTALS_BUILT {
-        totals_begin();
-    }
+    split_wait_begin();
+    split_wait_end(barrier(me, p.target, p.at.0, p.at.1, p.arrive, p.release, WAIT))?;
+    // The sums go on through the wait: its clocks are the row's (`dm::b_totals::WAITED`), each
+    // read before its stamp, so the host finds them from the stamps (`waits::Clocks`) and what
+    // ran before the wait is the row's op's, under the barrier.
     // SAFETY: one core, no interrupts.
     let seq = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(NC_SEQ), 0) };
     if seq != 0 {
@@ -1820,7 +1820,7 @@ fn totals_begin() {
     };
     #[cfg(feature = "profile")]
     {
-        *noc::register(TXN) = 0;
+        totals_restart();
     }
 }
 
@@ -1847,7 +1847,7 @@ fn totals_row(head: [u32; 8]) {
         let at = bt::row(used);
         wr(at, unsafe { TRACE_BARRIERS } | sat_out);
         wr(at + 4, t.released);
-        wr(at + 8, arrived);
+        row_arrived(at, arrived);
         for (k, &v) in t.sums.iter().enumerate() {
             wr(at + 12 + 4 * k as u64, v);
         }
@@ -2116,7 +2116,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 WHOLE
             };
             barrier(me, target, x, y, arrive, release, phase)?;
-            barrier_mark(w);
+            split_barrier_mark(w);
             if TOTALS_BUILT {
                 totals_begin();
             }
@@ -2386,7 +2386,7 @@ fn stamps_waits() -> bool {
 fn in_window() -> bool {
     let (lo, hi) = unsafe { TRACE_WINDOW };
     let b = unsafe { TRACE_BARRIERS };
-    hi == 0 || (lo <= b && b < hi)
+    hi == 0 || (lo <= b && b < hi) && !window_bare(lo, b)
 }
 
 /// Start a stamped scope (an outermost list, or a whole replay): its window read, its barriers
@@ -2395,7 +2395,7 @@ fn begin_trace_scope() {
     let w = rd(M.at(dm::TRACE_WINDOW));
     unsafe {
         TRACE_BARRIERS = 0;
-        TRACE_WINDOW = (w & 0xFFFF, w >> 16);
+        TRACE_WINDOW = take_window(w);
     }
     if TOTALS_BUILT {
         totals_begin();
@@ -2628,7 +2628,7 @@ fn run_entries_based(
                 && head[0] != op::PAIR_CALL
                 && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
                 && (mode != dm::trace_mode::OPS || dm::trace_mode::ops_stamped_with(head[0], credits))
-                && in_window();
+                && (in_window() || head[0] == op::BARRIER && barrier_window());
             trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
             if IS_NC && !(head[0] == op::WRITE_L1_MCAST && head[6] == dm::MCAST_RUN_ACKS) {
                 if logged && mcast_run().acks != 0 {
@@ -3144,6 +3144,142 @@ pub extern "Rust" fn firmware_main() -> ! {
         wr(M.at(dm::DONE), seq);
         publish();
     }
+}
+
+/// Whether the wait [`settle`] makes for the pending barrier is stamped: as its barrier entry
+/// was, in `OPS` mode inside the window. In local data RAM, set at each barrier.
+#[link_section = ".local"]
+static mut SPLIT_WAIT_STAMPED: bool = false;
+
+/// After a barrier's arrival: [`barrier_mark`], and whether its deferred wait will be stamped.
+#[inline(always)]
+fn split_barrier_mark(head: [u32; 8]) {
+    barrier_mark(head);
+    if STAMPS && SPLIT_BUILT {
+        // SAFETY: one core, no interrupts.
+        unsafe { SPLIT_WAIT_STAMPED = stamps_barriers() };
+    }
+}
+
+/// Stamp the start (`begin`) or end of [`settle`]'s wait (`dm::SPLIT_WAIT`), if its barrier was
+/// stamped. Nothing in an image without stamps.
+#[inline(always)]
+fn split_wait_mark(begin: bool) {
+    use tt_isa::mailbox::trace as ev;
+    // SAFETY: one core, no interrupts.
+    if STAMPS && SPLIT_BUILT && unsafe { SPLIT_WAIT_STAMPED } {
+        let event = if begin { ev::ENTRY_BEGIN } else { ev::ENTRY_END };
+        trace(true, event, dm::SPLIT_WAIT);
+    }
+}
+
+/// [`settle`]'s wait done: its end's clock kept for the row ([`dm::b_totals::WAITED`]), then its
+/// end stamped, and its result passed on. The sums go on: what of the next op B ran under the
+/// barrier stays in its row. The clock is read before the stamp, as the wait's begin is
+/// ([`split_wait_begin`]), so the host finds each from its stamp (`waits::Clocks`).
+#[inline(always)]
+fn split_wait_end(result: Result<(), u32>) -> Result<(), u32> {
+    if TOTALS_BUILT && result.is_ok() {
+        split_clocks()[1] = wall_clock();
+    }
+    split_wait_mark(false);
+    result
+}
+
+/// [`settle`]'s wait begins: its clock kept for the row ([`dm::b_totals::WAITED`]), then stamped.
+#[inline(always)]
+fn split_wait_begin() {
+    if TOTALS_BUILT {
+        split_clocks()[0] = wall_clock();
+    }
+    split_wait_mark(true);
+}
+
+/// The clocks of B's deferred wait in the row being summed ([`dm::b_totals::WAITED`]); 0 where it
+/// made none. In local data RAM; only a `profile` image keeps them.
+#[link_section = ".local"]
+static mut SPLIT_CLOCKS: [u32; 2] = [0; 2];
+
+fn split_clocks() -> &'static mut [u32; 2] {
+    // SAFETY: one core, no interrupts; every reference is dropped before the next is made.
+    unsafe { &mut *core::ptr::addr_of_mut!(SPLIT_CLOCKS) }
+}
+
+/// [`totals_begin`]'s restart of what the sums do not hold: the command register's waits, and the
+/// deferred wait's clocks.
+#[cfg(feature = "profile")]
+#[inline(always)]
+fn totals_restart() {
+    *noc::register(TXN) = 0;
+    *split_clocks() = [0; 2];
+}
+
+/// [`totals_row`]'s arrival clock, and the deferred wait's clocks after the sums
+/// ([`dm::b_totals::WAITED`]).
+#[inline(always)]
+fn row_arrived(at: u64, arrived: u32) {
+    use dm::b_totals as bt;
+    wr(at + 8, arrived);
+    let [from, to] = *split_clocks();
+    wr(at + 4 * u64::from(bt::WAITED), from);
+    wr(at + 4 * u64::from(bt::WAITED) + 4, to);
+}
+
+/// The window's flags (`dm::TRACE_WINDOW_LEAD_BARE`, `dm::TRACE_WINDOW_BARE`), read with it. In
+/// local data RAM; only a `profile` image keeps them.
+#[link_section = ".local"]
+static mut TRACE_BARE: u32 = 0;
+
+/// A window word's `(lo, hi)`, its flags kept for [`window_bare`] (a `profile` image's). Without
+/// stamps the word is read as it always was.
+#[inline(always)]
+fn take_window(w: u32) -> (u32, u32) {
+    if !STAMPS {
+        return (w & 0xFFFF, w >> 16);
+    }
+    let (lo, hi, flags) = dm::trace_window(w);
+    if IS_NC {
+        // NC stamps nothing of an op B times whole, as `in_window` with [`window_bare`] says on B:
+        // the window narrowed once here, not tested at each of NC's stamps (its slot has no room
+        // for that). A flagged window is a replay's, so `hi > lo` and never 0.
+        return match flags {
+            0 => (lo, hi),
+            f if f & dm::TRACE_WINDOW_BARE != 0 => (hi, hi),
+            _ => (lo + 1, hi),
+        };
+    }
+    // SAFETY: one core, no interrupts.
+    unsafe { TRACE_BARE = flags };
+    (lo, hi)
+}
+
+/// Whether op `b` of the window starting at `lo` stamps its barriers alone: every op of a bare
+/// window, or the first op of one whose lead is bare. Never without stamps; never on NC, whose
+/// window [`take_window`] narrows instead.
+#[inline(always)]
+fn window_bare(lo: u32, b: u32) -> bool {
+    if !STAMPS || IS_NC {
+        return false;
+    }
+    // SAFETY: one core, no interrupts.
+    let flags = unsafe { TRACE_BARE };
+    flags & dm::TRACE_WINDOW_BARE != 0 || flags & dm::TRACE_WINDOW_LEAD_BARE != 0 && b == lo
+}
+
+/// Whether stamps now fall inside the window, bare or not: a `BARRIER` entry is stamped then, so
+/// an op whose entries are left out is still timed by its barriers ([`window_bare`]).
+#[inline(always)]
+fn barrier_window() -> bool {
+    let (lo, hi) = unsafe { TRACE_WINDOW };
+    let b = unsafe { TRACE_BARRIERS };
+    hi == 0 || (lo <= b && b < hi)
+}
+
+/// Whether B's deferred wait for the barrier just arrived at is stamped: as the barrier's entry
+/// is, in `OPS` mode within the window, bare or not ([`stamps_waits`] for the others).
+#[inline(always)]
+fn stamps_barriers() -> bool {
+    !IS_NC && trace_mode() == dm::trace_mode::OPS && barrier_window()
 }
 
 /// The counter table NC took up ([`dm::nc_counters`]), in local data RAM: its generation, the
