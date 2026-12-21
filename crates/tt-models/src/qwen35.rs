@@ -256,6 +256,9 @@ impl<B: Backend> CenteredNorm<B> {
 #[derive(Module, Debug)]
 pub struct GatedNorm<B: Backend> {
     weight: Param<Tensor<B, 1>>,
+    /// `weight` over every head's columns, `[heads width]` ([`Qwen35::prepared`]): the norm as one
+    /// grouped norm over token-major rows ([`Self::forward_grouped`]).
+    weight_heads: Option<Param<Tensor<B, 1>>>,
     eps: f64,
     /// The gate is `sigmoid(z)` ([`GateActivation::Sigmoid`]) rather than `silu(z)`.
     sigmoid_gate: bool,
@@ -265,12 +268,13 @@ impl<B: Backend> GatedNorm<B> {
     fn new(width: usize, eps: f64, gate: GateActivation, device: &B::Device) -> Self {
         Self {
             weight: Param::from_tensor(Tensor::ones([width], device)),
+            weight_heads: None,
             eps,
             sigmoid_gate: gate == GateActivation::Sigmoid,
         }
     }
 
-    fn gate(&self, z: Tensor<B, 4>) -> Tensor<B, 4> {
+    fn gate<const D: usize>(&self, z: Tensor<B, D>) -> Tensor<B, D> {
         let z = z.cast(DType::F32);
         if self.sigmoid_gate {
             sigmoid(z)
@@ -291,6 +295,23 @@ impl<B: Backend> GatedNorm<B> {
         }
         let normed = rms(x, self.eps).cast(dtype) * weight.cast(dtype).unsqueeze::<4>();
         (normed.cast(DType::F32) * self.gate(z)).cast(dtype)
+    }
+
+    /// [`Self::forward`] over token-major rows `[n, t, heads width]` of `x` and `z`: on the card one
+    /// grouped norm in groups of `width` (`burn_tt::rms_norm_grouped`, gamma `weight_heads`), so
+    /// neither `x`, `z` nor the result is laid out by head; else the heads' norms as rows.
+    fn forward_grouped(&self, x: Tensor<B, 3>, z: Tensor<B, 3>, heads: usize) -> Tensor<B, 3> {
+        let [n, t, cols] = x.dims();
+        let width = cols / heads;
+        if let Some(w) = self.weight_heads.as_ref().map(Param::val) {
+            if x.dtype() == DType::F32 && w.dtype() == DType::F32 {
+                if let Some(normed) = burn_tt::rms_norm_grouped(&x, &w, width, self.eps) {
+                    return self.gate(z) * normed;
+                }
+            }
+        }
+        let rows = |x: Tensor<B, 3>| x.reshape([n, t, heads, width]);
+        self.forward(rows(x), rows(z)).reshape([n, t, cols])
     }
 }
 
@@ -751,6 +772,11 @@ impl<B: Backend> GatedDeltaNet<B> {
             self.q_scale_heads = Some(row(key_dim, q));
             self.k_scale_heads = Some(row(key_dim, k));
         }
+        if self.norm.weight_heads.is_none() {
+            let (vh, vd) = (cfg.linear_v_heads, cfg.linear_v_dim);
+            let w = self.norm.weight.val().unsqueeze::<2>().repeat_dim(0, vh);
+            self.norm.weight_heads = Some(Param::from_tensor(w.reshape([vh * vd])));
+        }
     }
 
     /// The mixer's output `[1, t, hidden]` for the normed `x`, the convolution's inputs and the
@@ -788,7 +814,6 @@ impl<B: Backend> GatedDeltaNet<B> {
         let mixed = self.convolve(qkv, conv, padding);
         drop(conv_section);
         let prep = section("deltanet.prep");
-        let z = z.reshape([n, t, vh, vd]);
         let beta = sigmoid(b).cast(DType::F32);
         let a = a.cast(DType::F32);
         let neg_rate = match &self.neg_rate {
@@ -870,10 +895,11 @@ impl<B: Backend> GatedDeltaNet<B> {
         };
         drop(rule);
         let _out = section("deltanet.out");
-        let out = self
-            .norm
-            .forward(out.cast(stream), z)
-            .reshape([n, t, value_dim]);
+        // Token-major again, `[n, t, value_dim]`: each tile one tile of the rule's head-major output
+        // (a head is whole tile columns of its token's row), one copy of whole tiles; the gated norm
+        // then runs over those rows as they lie, as `z` lies.
+        let out = out.reshape([n, t, value_dim]);
+        let out = self.norm.forward_grouped(out.cast(stream), z, vh);
         project(out, &self.out_proj)
     }
 }
