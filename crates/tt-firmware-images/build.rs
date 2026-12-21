@@ -45,8 +45,9 @@ const BINARIES: &[&str] = &[
 /// `.ttinsn` words the gate admits (`check_ttinsn_blocks`).
 const TTINSN_IMAGE: &str = "ttinsn_t1";
 
-/// The one image the `profile` feature adds: the performance counters' first-access probe.
-const COUNTER_IMAGE: &str = "counter_probe_b";
+/// The images the `profile` feature adds: the performance counters' first-access probe, and B's
+/// mover with the gather probe.
+const PROFILE_IMAGES: [&str; 2] = ["counter_probe_b", "dm_b_probe"];
 
 const TARGET: &str = "riscv32im-unknown-none-elf";
 
@@ -111,7 +112,7 @@ fn main() {
         .iter()
         .copied()
         .chain(experiment.then_some(TTINSN_IMAGE))
-        .chain(profile.then_some(COUNTER_IMAGE));
+        .chain(PROFILE_IMAGES.into_iter().filter(|_| profile));
     // Development A/B only: `TT_FIRMWARE_OVERRIDE=<dir>` embeds the ELFs of the given names found
     // in `<dir>` (another tree's build, e.g. `target/fw-size/safe/riscv32im-unknown-none-elf/release`)
     // instead of this tree's, through the same instruction gate. Code placement moves the movers'

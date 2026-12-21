@@ -237,12 +237,20 @@ pub struct OpTime {
     /// phase nests in itself, so the open one lost its end) or an end with nothing open. Not a
     /// share of the span.
     pub unmatched: u64,
+    /// At most the cycles those dropped stamps moved into the remainder: for a repeated begin, the
+    /// time since the first (whose phase is in no part); for an end with nothing open, the time
+    /// since the stamp before it (its begin was lost there or later). An upper bound, in cycles.
+    pub dropped: u64,
 }
 
 /// The most cycles a word an op's pushing may take and still count as bound by the pushing
 /// (`ProfileReport`'s push table): the runner pushes at ~3.3 (`.ttinsn` experiment, card 0);
 /// a push that waited on a full FIFO takes far more.
 pub const PUSH_BOUND_CYCLES_A_WORD: f64 = 4.0;
+
+/// The cycles a word fused code (`tt_isa::ttinsn`) takes to push, where the runner takes ~3.31
+/// (`.ttinsn` experiment, card 0): what the push table's saving is estimated from.
+pub const FUSED_CYCLES_A_WORD: f64 = 1.19;
 
 /// The card's GDDR6 read rate, what a step's bytes are held against: its peak, 512 GB/s, which
 /// reads reach on our movers (511.2 with one reader beside each channel and long entries,
@@ -752,6 +760,8 @@ struct Classes {
     /// Inside an input batch, its slot granted and its push not begun: when it was granted, and
     /// what was stamped since.
     batch: Option<(u64, u64)>,
+    /// When the last entry stamp was: what bounds a lost begin ([`OpTime::dropped`]).
+    last: Option<u64>,
 }
 
 /// A `CB` entry's argument ([`tt_isa::dm::entry_arg`]) for the input stream's `action`.
@@ -771,9 +781,11 @@ impl Classes {
                 // is the timestamper's repeat of it. The later begin is kept.
                 let begin = op | arg << 8;
                 if let Some(at) = self.open.iter().position(|&(o, _)| o == begin) {
-                    self.open.remove(at);
+                    let (_, first) = self.open.remove(at);
                     self.time.unmatched += 1;
+                    self.time.dropped += t.saturating_sub(first);
                 }
+                self.last = Some(t);
                 self.open.push((begin, t));
                 if op == op::CB && arg == input_credit(tt_isa::dataflow::Action::Push) {
                     if let Some((granted, stamped)) = self.batch.take() {
@@ -833,7 +845,9 @@ impl Classes {
                     }
                 } else {
                     self.time.unmatched += 1;
+                    self.time.dropped += self.last.map_or(0, |l| t.saturating_sub(l));
                 }
+                self.last = Some(t);
             }
             Event::RolePush { what, amount } => match what {
                 RoleTotal::Push => self.time.push += amount,
@@ -3101,6 +3115,7 @@ impl TraceSamples {
                         drain: m(|t| t.drain),
                         words: m(|t| t.words),
                         unmatched: m(|t| t.unmatched),
+                        dropped: m(|t| t.dropped),
                     }
                 })
             })
@@ -3766,6 +3781,13 @@ impl ProfileReport {
             words: u64,
             /// Of `push`, the ops' whose pushing ran at the runner's own rate.
             bound: u64,
+            /// What fused code would save of `bound`, op by op: its pushing less its words at
+            /// fused code's rate. An op already fused pushes near that rate and saves nothing.
+            fusable: u64,
+            /// Of `push` and `ops`, those of ops whose words were not counted: fused code pushes
+            /// by running, past the counter ([`words_pushed`]).
+            uncounted: u64,
+            uncounted_ops: u64,
         }
         let mut labels: BTreeMap<&str, Push> = BTreeMap::new();
         let mut all = Push::default();
@@ -3775,6 +3797,7 @@ impl ProfileReport {
             };
             let bound = slowest.words > 0
                 && slowest.push as f64 <= PUSH_BOUND_CYCLES_A_WORD * slowest.words as f64;
+            let uncounted = slowest.push > 0 && slowest.words == 0;
             for p in [labels.entry(o.label).or_default(), &mut all] {
                 p.ops += 1;
                 p.work += slowest.work;
@@ -3783,31 +3806,59 @@ impl ProfileReport {
                 p.words += slowest.words;
                 if bound {
                     p.bound += slowest.push;
+                    p.fusable += slowest
+                        .push
+                        .saturating_sub((FUSED_CYCLES_A_WORD * slowest.words as f64) as u64);
+                }
+                if uncounted {
+                    p.uncounted += slowest.push;
+                    p.uncounted_ops += 1;
                 }
             }
         }
         let mut labels: Vec<_> = labels.into_iter().collect();
         labels.sort_by_key(|(_, p)| std::cmp::Reverse(p.bound));
         let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
-        let rate = |p: &Push| p.push as f64 / p.words.max(1) as f64;
-        // A fused push takes 1.19 cycles a word where the runner takes 3.31 (`.ttinsn` experiment).
-        let saved = |p: &Push| self.us(p.bound) * (1.0 - 1.19 / 3.31);
+        // Over the ops whose words were counted only: an op's pushing with no word counted is fused
+        // code's, and spread over the others' words it would read as a slow push.
+        let rate = |p: &Push| (p.words > 0).then(|| (p.push - p.uncounted) as f64 / p.words as f64);
+        let words = |p: &Push| match (p.uncounted_ops, p.ops) {
+            (0, _) => p.words.to_string(),
+            (n, ops) if n == ops => "not counted".into(),
+            (n, ops) => format!("{} ({n} of {ops} ops not counted)", p.words),
+        };
+        let reading = match rate(&all) {
+            None => "No op's words were counted, so the rate is unknown".to_string(),
+            Some(r) if r <= PUSH_BOUND_CYCLES_A_WORD => format!(
+                "Over the ops whose words were counted, {r:.1} cycles a word: near the runner's own ~3.3, \
+                 so their pushing ran as fast as the runner pushes"
+            ),
+            Some(r) => format!(
+                "Over the ops whose words were counted, {r:.1} cycles a word: far above the runner's own \
+                 ~3.3, so their pushes waited on a full FIFO behind the backend"
+            ),
+        };
+        // Op by op ([`FUSED_CYCLES_A_WORD`]).
+        let saved = |p: &Push| self.us(p.fusable);
         let _ = writeln!(
             out,
             "\nThe math role on each op's slowest unit (its own totals, stamped by the mover after each \
-             kernel): pushing {:.1} us of {:.1} us of work, {:.1} cycles a word; waiting after pushing \
-             {:.1} us. Pushing near the runner's ~3.3 cycles a word is bound by the pushing (at most \
-             {PUSH_BOUND_CYCLES_A_WORD} counts here: {:.1} us of it, {:.1}% of the work, and a fused push \
-             would save ~{:.1} us); far more, the pushes waited on a full FIFO behind the backend. A push \
-             waits until the coprocessor takes the word, so time spent pushing is not proof that \
+             kernel): pushing {:.1} us of {:.1} us of work; waiting after pushing {:.1} us. Of the \
+             pushing, {:.1} us ({:.1}%, {} ops) ran fused code, which pushes past the counter: its time is \
+             measured, its words are not, and no rate is drawn from it. {reading}. Pushing near the \
+             runner's ~3.3 cycles a word is bound by the pushing (at most {PUSH_BOUND_CYCLES_A_WORD} \
+             counts here: {:.1} us of it, {:.1}% of the work, and a fused push would save ~{:.1} us). A \
+             push waits until the coprocessor takes the word, so time spent pushing is not proof that \
              it was computing.\n\n\
              | label | ops | slowest's work us | push us | words | cycles a word | push-bound us | \
              fused saves ~us | drain us |\n\
              |---|--:|--:|--:|--:|--:|--:|--:|--:|",
             self.us(all.push),
             self.us(all.work),
-            rate(&all),
             self.us(all.drain),
+            self.us(all.uncounted),
+            pct(all.uncounted, all.push),
+            all.uncounted_ops,
             self.us(all.bound),
             pct(all.bound, all.work),
             saved(&all),
@@ -3818,7 +3869,7 @@ impl ProfileReport {
             }
             let _ = writeln!(
                 out,
-                "| {} | {} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {:.1} |",
+                "| {} | {} | {:.1} | {:.1} | {} | {} | {:.1} | {:.1} | {:.1} |",
                 if label.is_empty() {
                     "(unlabelled)"
                 } else {
@@ -3827,8 +3878,8 @@ impl ProfileReport {
                 p.ops,
                 self.us(p.work),
                 self.us(p.push),
-                p.words,
-                rate(&p),
+                words(&p),
+                rate(&p).map_or("-".into(), |r| format!("{r:.1}")),
                 self.us(p.bound),
                 saved(&p),
                 self.us(p.drain),
@@ -3898,12 +3949,26 @@ impl ProfileReport {
             );
         }
         let dropped = sum(&products, |m| m.unmatched) + sum(&rest, |m| m.unmatched);
+        let moved = sum(&products, |m| m.dropped) + sum(&rest, |m| m.dropped);
+        let span = sum(&products, |m| m.span) + sum(&rest, |m| m.span);
+        let share = 100.0 * moved as f64 / span.max(1) as f64;
         let _ = writeln!(
             out,
             "\nStamps dropped as unmatched, a replay's median an op summed: {dropped} (a begin whose \
              kind was still open, or an end with nothing open: the timestamper repeats or loses \
-             stamps written back to back)."
+             stamps written back to back). The time they moved into the remainder is at most \
+             {:.1} us, {share:.2}% of the covered span.",
+            self.us(moved)
         );
+        if share > 1.0 {
+            let _ = writeln!(
+                out,
+                "\n**Dropped stamps moved up to {share:.1}% of the covered span into the remainder** \
+                 ({:.1} us): a part that looks too small, or a remainder that looks too large, may be \
+                 this.",
+                self.us(moved)
+            );
+        }
         self.f3_lines(out, t, medians);
     }
 
@@ -4948,6 +5013,7 @@ impl ProfileReport {
         out.push_str(
             "\tread_carried_bytes\tread_constant_bytes\tread_again_bytes\twritten_unread_bytes",
         );
+        out.push_str("\tdropped_stamps\tdropped_us");
         out.push('\n');
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
         let mut row = |source: &str,
@@ -5092,6 +5158,10 @@ impl ProfileReport {
                 let again: u64 = o.traffic.read.iter().map(|r| r[1]).sum();
                 let _ = write!(out, "\t{again}\t{}", o.traffic.unread);
             }
+            // Stamps the attribution dropped (`OpTime::unmatched`): the time between a repeated
+            // begin and its first, or of an end with nothing open, is in no part, so it is in the
+            // remainder.
+            let _ = write!(out, "\t{}\t{:.3}", t.unmatched, self.us(t.dropped));
             out.push('\n');
         };
         for (i, s) in self.eager.iter().enumerate() {
@@ -5494,6 +5564,11 @@ mod tests {
         assert_eq!(
             ops[0].unmatched, 2,
             "the repeat and the end without a begin"
+        );
+        assert_eq!(
+            ops[0].dropped,
+            (12 - 10) + (25 - 15),
+            "the repeat's first begin on, and the lost begin's stretch since the stamp before"
         );
         assert!(ops[0].patch <= ops[0].span);
     }

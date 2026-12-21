@@ -1138,7 +1138,8 @@ fn traced_batched_generation() {
         tt_kernels::tensor::probe_skip_a_reads(skip_a);
         for &batch in &batches {
             let t0 = Instant::now();
-            let b = TracedBatch::<_, burn_tt::Tt>::new(&m, &shapes, batch, &d).unwrap();
+            let b = TracedBatch::<_, burn_tt::Tt>::new(&m, &shapes, batch, &d)
+                .unwrap_or_else(|e| panic!("{e}"));
             let key = format!("{name} batched generation, batch {batch}{probe}");
             report(
                 &format!("{key}, build ({max_len}-position cache)"),
@@ -2294,7 +2295,8 @@ fn traced_generation_stream_ceiling() {
         let build = |what: &str| {
             let t = std::time::Instant::now();
             let g = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                TracedGenerator::<_, burn_tt::Tt>::new(&m, &shapes, &d).unwrap()
+                TracedGenerator::<_, burn_tt::Tt>::new(&m, &shapes, &d)
+                    .unwrap_or_else(|e| panic!("{e}"))
             }))
             .unwrap_or_else(|p| {
                 write_log();
@@ -2529,7 +2531,7 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
             shapes.steps
         );
         let t0 = Instant::now();
-        let g = TracedGenerator::<_, B>::new(&m, &shapes, &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&m, &shapes, &d).unwrap_or_else(|e| panic!("{e}"));
         report(
             &format!("{name} traced generation, build ({traces})"),
             "ms",
@@ -2735,7 +2737,7 @@ fn inkling_traced_generation() {
                 shapes = shapes.with_steps(&list("TT_GEN_STEPS", &[]));
             }
             eprintln!("shapes: {shapes:?}");
-            let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
+            let g = TracedGenerator::new(&model, &shapes, &d).unwrap_or_else(|e| panic!("{e}"));
             report(
                 &format!("{name}, build"),
                 "ms",
@@ -3136,7 +3138,8 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
             let space = std::env::var("TT_SPACE_REPORT").is_ok_and(|v| v == "1");
             tt_kernels::session::probe_space_report(space);
             let t0 = Instant::now();
-            let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
+            let g =
+                TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap_or_else(|e| panic!("{e}"));
             report(
                 &format!("{name}, build"),
                 "ms",

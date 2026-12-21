@@ -266,7 +266,7 @@ pub const BARRIER_RET: u64 = MAILBOX_BASE + 0x80;
 /// mover's mailbox ([`Mover::at`]). Nothing reads it.
 pub const CREDIT_RET: u64 = MAILBOX_BASE + 0x84;
 
-/// Host -> RISCV B, a `profile` image's only (compiled out of every other): what a gather's tile
+/// Host -> RISCV B, `dm_b_probe`'s only (a `profile` image; compiled out of every other): what a gather's tile
 /// reads skip, as [`probe_gather::MAGIC`] with [`probe_gather::SKIP_CHECKS`] and / or
 /// [`probe_gather::SKIP_ISSUE`]; anything else is ignored. Read at each record's start. A timing
 /// probe of a gather's per-tile cost (`silicon_bench_memory::mover_gather_rate`): with the
@@ -2178,6 +2178,104 @@ impl ReadTable {
 
 #[cfg(test)]
 mod tests {
+
+    /// A list's plain `READ` on RISCV B (`read_one` in the mover) is its plan's request read from the
+    /// chip's table, and goes to the general path only where that gives none. This holds it to the
+    /// general path, `Entry::decode` and then the move, for every form a plain read can take: every
+    /// length up to 130 bytes and every last partial tile, both sides of one request's limit, odd but
+    /// congruent addresses, both ends of a channel and of L1, channels and ports out of range, chips
+    /// with channels missing, and the two words a read leaves unused not zero. One request where the
+    /// plan makes one; the same refusal where it refuses; `None` only for no bytes or more than one
+    /// request, which the mover gives the general path whole.
+    #[test]
+    fn a_plain_read_entry_is_what_the_general_path_makes() {
+        extern crate std;
+        use super::*;
+        use crate::noc::niu::{self, DramMove, Niu, TxnId};
+        use std::{format, vec::Vec};
+        let txn = TxnId::new(TXN_B).unwrap();
+        let me = (3u8, 4u8);
+        let general = |usable: u32, w: [u32; 8]| -> Result<Vec<niu::DramRequest>, u32> {
+            let Entry::Move { descriptor: d, .. } = Entry::decode(usable, w)? else {
+                panic!("a READ decodes to a move: {w:x?}");
+            };
+            let port = d.range.channel().port_for(Niu::Noc0, d.port);
+            let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
+                .map_err(|_| error::ALIGNMENT)?;
+            Ok(mv.words().collect())
+        };
+        let end = crate::dram::CHANNEL_BYTES as u32;
+        let l1_end = crate::tensix::L1_SIZE as u32;
+        let mut lens: Vec<u32> = (0..=130).collect();
+        for tile in [2112u32, 4160, 16384] {
+            lens.extend((1..64).map(|short| tile - short));
+        }
+        lens.extend([2112, 4160, 16384, 16385, 16448, 40_000, u32::MAX]);
+        let places = |len: u32| {
+            [
+                (0x4000, 0x2_0000),
+                (0x4041, 0x2_0001),
+                (0x4040, 0x2_0000),
+                (0x4000, 0x2_0010),
+                (end.wrapping_sub(len), 0x2_0000 + end.wrapping_sub(len) % 64),
+                (
+                    end.wrapping_sub(len) + 64,
+                    0x2_0000 + end.wrapping_sub(len) % 64,
+                ),
+                (
+                    0x4000 + l1_end.wrapping_sub(len) % 64,
+                    l1_end.wrapping_sub(len),
+                ),
+                (0x4000, (l1_end.wrapping_sub(len) + 64) & !63),
+                (u32::MAX - 63, 0x2_0000 + 1),
+            ]
+        };
+        let mut seen = [0usize; 4];
+        for usable in [0xFFu32, 0b1011_0110] {
+            let plan = ReadPlan::new(usable, me, txn);
+            let table = plan.table();
+            for len in lens.iter().copied() {
+                for (offset, l1) in places(len) {
+                    for channel in [0u32, 1, 3, 7, 8, 255, 256, u32::MAX] {
+                        for port in [0u32, 2, 3, 4, u32::MAX] {
+                            for spare in [[0u32, 0], [1, u32::MAX]] {
+                                let w =
+                                    [op::READ, channel, port, offset, l1, len, spare[0], spare[1]];
+                                let want = general(usable, w);
+                                let got = plan.read_from(&table, channel, port, offset, l1, len);
+                                let case = format!("{w:x?} on {usable:#x}");
+                                match (got, &want) {
+                                    (Ok(Some(r)), Ok(requests)) => {
+                                        assert_eq!(requests.as_slice(), [r], "{case}");
+                                        seen[0] += 1;
+                                    }
+                                    (Err(code), Err(refused)) => {
+                                        assert_eq!(code, *refused, "{case}");
+                                        seen[1] += 1;
+                                    }
+                                    (Ok(None), Ok(requests)) => {
+                                        assert!(requests.len() > 1, "{case}: {requests:x?}");
+                                        seen[2] += 1;
+                                    }
+                                    // The mover hands it to the general path, whose refusal it gives.
+                                    (Ok(None), Err(refused)) => {
+                                        assert!(len == 0 || len > niu::MAX_REQUEST_BYTES, "{case}");
+                                        if len == 0 {
+                                            assert_eq!(*refused, error::LENGTH, "{case}");
+                                        }
+                                        seen[3] += 1;
+                                    }
+                                    (got, want) => panic!("{case}: {got:x?} against {want:x?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every outcome, many times.
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
 
     /// A [`ReadTable`]'s read is its plan's ([`ReadPlan::read`]), request for request and refusal
     /// for refusal, over every channel and port and at every edge of the plan's checks, on chips

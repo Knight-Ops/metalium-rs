@@ -12,8 +12,11 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [The mover: a list's plain read takes the records' checked request, kept](#the-mover-a-lists-plain-read-takes-the-records-checked-request-kept-2026-12-20-card-0) | 2026-12-20 | a plain read costs RISCV B 194 cycles alone, not 396: Qwen4's four layers, 8k prefill 3,534 -> 3,425 ms (-3.0%), decode flat |
+| [Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model](#qwen4-35b-a3b-the-layer-pipeline-with-the-key-selection-and-the-measured-blocks-the-whole-model-2026-12-20-cards-0-and-1) | 2026-12-20 | 8k prefill 16.21 -> 12.98 -> 12.24 s at 256 rows, 9.88 s at 512; decode 84.3 -> 61.8 ms; blocks pinned from files, not the default |
 | [Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept](#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | ~90 ops with four sorts are one kernel: decode 10.76 -> 8.92 ms (-17.1%), 8k prefill 3,212 -> 3,078 ms (-4.2%); the mask fix under it, timed apart, prefill -6.2% |
 | [Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept](#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a page without picks names a block past the last and is skipped: 8k prefill 4,790 -> 4,638 ms (-3.2%), decode flat; one-card layers with no zero block only |
+| [Block choices are measured with the capture's programs set aside](#block-choices-are-measured-with-the-captures-programs-set-aside-2026-12-20-card-0) | 2026-12-20 | measuring inside a chunk capture had the few KB its own programs left: 93 to 97 candidates skipped and 5 products unmeasured a build |
 | [Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept](#qwen4-35b-a3b-short-reductions-over-a-long-row-split-over-the-units-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a decode step's softmax over an 8,704 cache folded by many units, not one: decode 11.21 -> 10.76 ms (-4.05%), prefill +0.24% |
 | [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
@@ -583,6 +586,51 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## The mover: a list's plain read takes the records' checked request, kept (2026-12-20, card 0)
+
+A plain `READ` in a list cost RISCV B about 360 cycles in the ordinary image (396 in the profile image), where a record's tile read of
+the same kind cost about a third of that. It went through `exec`'s frame and `Entry::decode`, checked its range and alignment again in
+`DramMove::new`, worked out its port again and looped over its one request, and `issue_dram_on` saved registers around a wait for room
+it rarely needs. Now a one-request read in a list is made as a record's reads are: `ReadPlan::read_from` with the chip's endpoint
+table, each check once, then RISCV B's own issue. Every check stays; a host test holds the new path to the old one request for
+request and refusal for refusal.
+
+An entry alone, profile image, card 0 (`step403_mover_totals::what_an_entry_costs_alone`, cycles in no sum):
+
+| entry | before | after |
+|---|--:|--:|
+| read 64 / 1,152 / 4,160 bytes | 394.3 / 396.3 / 395.5 | **193.7 / 194.4 / 194.3** |
+| copy 2 / 16 words | 224.8 / 226.2 | 225.6 / 227.0 |
+| read 64 / 4,096 bytes of L1 | 349.0 / 350.2 | 350.9 / 351.2 |
+| credit | 248.6 | 252.6 |
+| output released | 170.9 | 171.8 |
+| wait, nothing in flight | 193.6 | 196.7 |
+| fill a whole tile's padding | 220.5 | 221.9 |
+
+Runs `1797805395` (before), `1797805396` (after). The kill line was the owner's 230 cycles in the ordinary image, 266 in this one.
+
+Qwen4's first four layers, card 0, performance contract, cache 8,704, 256-row chunks, A B B A on a quiet host:
+
+| | before | after | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 3,528.1, 3,539.9 | 3,427.7, 3,422.6 | **-3.0%**, every run of the change under every run without |
+| decode step, ms | 10.821, 10.726 | 10.794, 10.777 | +0.11%, not apart |
+
+Runs `1797805516`, `1797805928` (before), `1797805673`, `1797805824` (after); each arm gave the same tokens twice. Both arms stand on
+main `322e7b33` without the mask fix (`fb9ab6d9`), so their prefill is not the scoreboard's: from the selection's runs, main with
+neither change would be about 3,212 / 0.938 = 3,424 ms, and this base measured 3,534, about 3% more. The comparison holds, since both
+arms share it. `step172_encoded_reads` and `step173_mover_differential` passed on the card with the change.
+
+**Against the filing.** The read alone was filed at about 250 cycles (225 to 275) and came in at 194: a saving of 201 cycles a read,
+not 147. Prefill was filed at -0.9% (-0.4 to -1.7) and came in at -3.0%; decode at -1% (0 to -3) and came in flat. The per-read
+saving explains a factor of 1.37 of the prefill's; the other ~2.2 is in the share the filing took, the plain reads' count priced
+inside the mover's 201 ms of issuing a chunk. Two profiles of the four layers, one an arm, would say which: the mover's own work
+(plain reads issued times their cost alone, the single moves' total and what is left of it, waiting for memory) and the barrier and
+writer-wait parts, in case the saving also shortens the path on which the next op waits for B.
+
+**Not run:** the whole model. Filed for its next run (two cards, the layer pipeline, twenty layers a card, 8,192 tokens at 256-row
+chunks): prefill -3% (-1.5 to -4%) against the same window's run without it, decode within 1%.
+
 ## Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept (2026-12-20, card 0)
 
 Past 2,051 positions each query of Qwen4's attention keeps its 512 best groups of 4 keys. That was about 90 ops: a tournament of
@@ -642,6 +690,50 @@ already have a zero block and skipped these pages before, so it does nothing for
 **Not run:** the timing on a main later than `5bade089`, the whole model, agreement with burn-flex on a card.
 
 Gates (ttsim): `step410_one_card_skipped_pages`, `step351_route_pages`, `step352_grouped_experts`, `step381`, `step384`.
+## Block choices are measured with the capture's programs set aside (2026-12-20, card 0)
+
+With `TT_MATMUL_BLOCK` unset, a product's block is chosen by timing its candidates inside the capture that first plans it.
+A Qwen4 chunk's own programs are more than a unit's cache holds (240 KB), and the capture protects the ones of its current
+segment, so the candidates had the last few KB. On main (87c3c709, card 0, four layers, 256-row chunks, three builds:
+`1797782856`, `1797783009`, `1797783162`) 97, 93 and 93 candidates did not capture, five products kept `Auto`'s block
+unmeasured in each build, and each build had one capture refused as scattered and taken again. Once, in
+`1797782485`, a capture was refused for good and the build failed. Which candidates fitted depended on what the
+capture held at that moment.
+
+Three repairs:
+
+- **The programs are set aside.** Everything queued is waited for, every unit's cache is emptied for the measurement
+  (`Session::programs_aside`), and each program is written back where it was, held and protected as it was. The words
+  written back are the cache's own, so fused code returns as the words that were validated. A unit with a list still
+  queued is refused by name, and a capture whose programs cannot be put back fails by name.
+- **A candidate begins no segments.** A candidate that began one was timed with its program copies, and in `1797782485` a
+  replay was refused for copying over the paused capture's programs. One larger than the whole cache is
+  skipped by name.
+- **A capture still scattered in a cleared cache begins a segment.** A second clear would not have packed it.
+
+A capture refused for good now names the op and what to do, and the startup report has each trace's segments, the bytes it
+copies back a replay, and its products and candidates measured and skipped. Each product measured prints its fastest five.
+
+Gates: `step245_measured_block` (`a_measurement_in_a_full_cache_times_every_candidate`,
+`a_measurement_in_a_segmented_capture_times_every_candidate`), `step354_program_segments`
+(`a_capture_scattered_in_a_cleared_cache_begins_a_segment`), each with the repair taken out as its control.
+
+The refusal for copying over the capture is closed by the second repair, but it was seen once and no gate reproduces it.
+
+On card 0 with a quiet host, two takes of two builds each (four layers, 256-row chunks, a new choices file a build: `1797792082`,
+`1797792278`; `1797793959`, `1797794159`): no candidate skipped and no product unmeasured in any of the four, and one capture a build scattered
+among the decode step's programs and taken again, as designed.
+
+**Both takes missed their filed line**, which asked two builds for equally fast blocks:
+
+- **The first** allowed no refused capture at all, and could not compare two blocks that were not both timed in one build. It was refiled: each
+  build's own choice within 3% of the other's.
+- **The second** missed on one product of 14: `[32, 4, 66]` got `8x2x8` at 46.48 us in one build and `8x3x7` at 48.02 us in the other, 3.3% apart.
+
+**A limit of the search, which main has too:** it can stop at a slightly slower block. It climbs from the fastest candidates to their
+direct neighbours while a step gains 1%. `8x2x8` is diagonal to `8x3x7`, so a climb that ends at `8x3x7` need not have timed it. It was the
+faster one in both takes. That product runs once an attention layer, so the miss costs about 8 us of a 388 ms chunk on a
+20-layer stage (0.002%). The search is left as it is.
 
 ## Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept (2026-12-20, card 0)
 
@@ -670,6 +762,31 @@ another order, so it is split under the performance contract only. The order fol
 **Not run:** the whole model, and its agreement with transformers (`silicon_tp_qwen4`).
 
 Gates: `step389_split_reductions`, `step31_reduce`, `step32_burn_softmax`.
+
+## Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model (2026-12-20, cards 0 and 1)
+
+The layer pipeline (below) on two later trees, each filed before its card run. Forty layers as two stages of twenty, 8,192 tokens, performance
+contract, host-timed, two prefills and 93 decode steps a run; a prefill is the slower of its two. **The blocks are pinned from files
+(`TT_BLOCK_CHOICES`, planned on dummy cards first), not Auto's**: the default does not get these numbers until measured blocks are.
+
+| Tree | Chunk rows, cache | Prefill (faster) | Decode step | Run |
+|---|---|--:|--:|---|
+| pipeline as merged, Auto blocks (below) | 256, 8,448 | 16.21 s | 84.31 ms | `1797755719` |
+| `59962303`: + the replay fix (#141), the mask fix, the page skip, measured blocks | 256, 8,448 | 12.98 s (12.86) | 84.26 ms | `1797789740` |
+| | 512, 8,704 | 10.42 s (10.20) | 84.51 ms | `1797790499` |
+| `eaafbf14`: + the key selection as one op (#147), the softmax split (#146), six blocks re-measured | 256, 8,448 | **12.24 s** (12.15) | **61.84 ms** | `1797803209` |
+| | 512, 8,704 | **9.88 s** (9.69) | **61.75 ms** | `1797803950` |
+
+- **Filed for `eaafbf14`:** decode 61.5 ms (60 to 66), 12.2 s (11.9 to 12.5) at 256 rows, 9.65 s (9.4 to 10.1) at 512: all three inside.
+  Decode is the four-layer gains scaled by the ten attention layers: -1.84 ms a layer for the selection, -0.45 for the split.
+- **For `59962303`** 13.2 s (12.9 to 14.3) and 11.6 s (10.8 to 12.4) were filed: both came in under the range's low end. The replay fix
+  took the walk before each chunk's `CALL` (25.5 ms a slot at 256 rows, 51 at 512 on dummies).
+- **The same 32 greedy tokens** in both trees' runs at both chunk sizes.
+- **A slot** (the slower stage's chunk) is 365 to 370 ms at 256 rows and ~570 at 512; host time between slots ~0.
+- **Program restores a chunk replay** fell with the selection's fewer programs: 97,184 / 94,378 -> 83,598 / 75,621 (cards 0 / 1) at 256 rows,
+  208,473 / 204,652 -> 150,884 / 145,893 at 512. Fullest unit 243,400 to 244,528 of 245,760 program bytes; 1.21 to 1.51 GB free on the
+  fullest GDDR channel after the traces.
+- **The M2 bar is 3 s.** 9.88 s is 3.3x it; decode 61.8 ms is ~9.4x the 6.6 ms short-context floor.
 
 ## Qwen4-35B-A3B: a layer pipeline over the two cards (2026-12-20, cards 0 and 1)
 
