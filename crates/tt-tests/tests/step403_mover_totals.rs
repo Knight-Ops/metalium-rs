@@ -256,6 +256,9 @@ fn what_an_entry_costs_alone() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let t = tile(d, GATE_TILE.0, GATE_TILE.1);
         let mut b = start(d, &w);
+        // Alone: unsplit barriers. Split, a wait with nothing in flight runs under the barrier
+        // before it, before its row's release clock (`dm::split_early`), and costs that row nothing.
+        b.set_split_barriers(d, &w, false).unwrap();
         let end = tt_isa::l1::DATA.end;
         b.set_l1_writes(L1Writes {
             tiles: vec![GATE_TILE],

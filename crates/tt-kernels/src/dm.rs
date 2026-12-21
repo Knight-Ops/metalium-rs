@@ -553,7 +553,7 @@ impl<N: NocId> DataMover<N> {
 
     /// Split each barrier from this mover's next list (`tt_isa::dm::SPLIT_BARRIERS`): arrive at
     /// once, and wait only before the first later entry that is not its own control. Only RISCV
-    /// B's image without stamps has it; NC's and the `profile` image ignore it.
+    /// B's images have it (the `profile` image too); NC's and the gather probe's ignore it.
     pub fn set_split_barriers<T: Transport>(
         &self,
         d: &mut Device<T>,

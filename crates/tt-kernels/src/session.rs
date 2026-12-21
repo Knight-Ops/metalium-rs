@@ -6741,6 +6741,7 @@ impl<T: Transport> Session<T> {
                     .collect(),
                 barrier: self.units.len() > 1,
                 stamps: [0; crate::profile_mode::DETAILS],
+                stamps_over: [0; crate::profile_mode::DETAILS],
                 bytes: Default::default(),
                 unit_bytes: Vec::new(),
                 ahead: std::mem::take(&mut self.prefetch_lists),
@@ -8736,14 +8737,19 @@ impl<T: Transport> Session<T> {
         if !park {
             let stamps = crate::barriers::parallel_map(&ops, |op| {
                 let mut most = [0u32; crate::profile_mode::DETAILS];
+                let mut over = [0u32; crate::profile_mode::DETAILS];
                 for ((uc, calls), range) in units.iter().zip(&calls).zip(&op.entries) {
                     let s = op_stamps(uc, calls, range.clone());
                     most = core::array::from_fn(|d| most[d].max(s[d]));
+                    over = core::array::from_fn(|d| {
+                        over[d] + u32::from(crate::profile_mode::outruns_a_window(s[d]))
+                    });
                 }
-                most
+                (most, over)
             });
-            for (op, most) in ops.iter_mut().zip(stamps) {
+            for (op, (most, over)) in ops.iter_mut().zip(stamps) {
                 op.stamps = most;
+                op.stamps_over = over;
             }
         }
         // In the profile mode, each unit's barriers in the order it runs them, so its stamps can be
@@ -10151,6 +10157,7 @@ impl<T: Transport> Session<T> {
                     programs: o.programs.clone(),
                     other_card: o.desc.agent.is_some(),
                     load: crate::profile_mode::entries::Entries::of(&o.unit_bytes, o.entries.len()),
+                    units_over: o.stamps_over[detail],
                 })
                 .collect();
             let stamps = ops.iter().map(|o| o.stamps[detail]).collect();

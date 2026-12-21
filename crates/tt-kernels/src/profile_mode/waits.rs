@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use tt_device::trace::TraceEvent;
 use tt_isa::dm::{b_totals as bt, op, trace_mode};
 
-use super::{median, mover, Event, ProfileReport, TraceSamples, UnitBarrier};
+use super::{median, mover, Event, OpTime, ProfileReport, TraceSamples, UnitBarrier};
 
 /// One row B wrote ([`bt::ROW_WORDS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,10 +22,15 @@ pub struct Row {
     /// The replay's barriers B had passed, and whether it only waited at this one.
     pub barrier: u32,
     pub sat_out: bool,
-    /// The tile's clock (its low word) at the last release and at this arrival.
+    /// The tile's clock (its low word) where the row began, the last barrier's entry done (its
+    /// release, or under split barriers B's arrival there), and at this arrival.
     pub released: u32,
     pub arrived: u32,
     pub sums: [u32; bt::COUNT],
+    /// Under split barriers, B's deferred wait for the last barrier ([`bt::WAITED`]), its clocks:
+    /// in the row's span and none of its op's work. What the op ran before it was under the
+    /// barrier.
+    pub waited: Option<(u32, u32)>,
 }
 
 /// One unit's rows since the last read, and how many did not fit.
@@ -46,12 +51,20 @@ impl Row {
                 released: w[1],
                 arrived: w[2],
                 sums: std::array::from_fn(|k| w[3 + k]),
+                waited: Some((w[bt::WAITED as usize], w[bt::WAITED as usize + 1]))
+                    .filter(|&(from, to)| (from, to) != (0, 0)),
             })
             .collect()
     }
 
+    /// From the row's start to its arrival, the deferred wait and all.
     fn busy(&self) -> u32 {
         self.arrived.wrapping_sub(self.released)
+    }
+
+    /// The deferred wait's cycles ([`Row::waited`]).
+    fn wait(&self) -> u32 {
+        self.waited.map_or(0, |(from, to)| to.wrapping_sub(from))
     }
 }
 
@@ -88,8 +101,13 @@ impl Stamped {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnitWork {
     pub unit: u16,
-    /// From the release of the barrier before to the arrival at the op's own.
+    /// All the op's work on the unit: from the barrier before (its release, or under split
+    /// barriers B's arrival there) to the arrival at the op's own, less B's deferred wait for the
+    /// barrier before, which is that barrier's.
     pub busy: u64,
+    /// Of `busy`, under split barriers: what the op ran before B's deferred wait, hidden behind
+    /// the barrier before.
+    pub hidden: u64,
     pub sums: [u64; bt::COUNT],
     /// In the entries the detail stamps, by [`Stamped`]; `None` if the unit's stamps were lost.
     pub stamped: Option<[u64; Stamped::COUNT]>,
@@ -101,10 +119,13 @@ pub struct UnitWork {
 /// at the release before a window's first op.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Clocks {
-    /// The release is read before the barrier's end is stamped (or the replay's begin).
+    /// The row's start is read before the barrier's end is stamped (or the replay's begin).
     pub released_before: Option<u32>,
     /// The arrival is read after the barrier's begin is stamped.
     pub arrived_after: Option<u32>,
+    /// Under split barriers, the deferred wait's two clocks are each read before its stamp:
+    /// `[begin, end]`. Both `Some(0)` where the row has no wait.
+    pub waited_before: [Option<u32>; 2],
 }
 
 impl Clocks {
@@ -112,6 +133,10 @@ impl Clocks {
     /// the barrier's other end is another barrier's.
     fn of(events: &[TraceEvent], r: &Row) -> Self {
         let (mut released_before, mut arrived_after) = (None, None);
+        let mut waited_before = match r.waited {
+            Some(_) => [None, None],
+            None => [Some(0), Some(0)],
+        };
         let nearer = |best: &mut Option<u32>, d: u32| {
             if d < i32::MAX as u32 && best.is_none_or(|b| d < b) {
                 *best = Some(d);
@@ -126,6 +151,12 @@ impl Clocks {
                     op: op::BARRIER,
                     ..
                 } => nearer(&mut released_before, t.wrapping_sub(r.released)),
+                Event::Entry { begin, op, arg } if op | arg << 8 == tt_isa::dm::SPLIT_WAIT => {
+                    if let Some((from, to)) = r.waited {
+                        let (clock, i) = if begin { (from, 0) } else { (to, 1) };
+                        nearer(&mut waited_before[i], t.wrapping_sub(clock));
+                    }
+                }
                 Event::Entry {
                     begin: true,
                     op: op::BARRIER,
@@ -138,12 +169,16 @@ impl Clocks {
         Clocks {
             released_before: released_before.filter(|&d| d < r.busy()),
             arrived_after: arrived_after.filter(|&d| d < r.busy()),
+            waited_before: waited_before.map(|d| d.filter(|&d| d < r.busy())),
         }
     }
 
-    /// Both distances: how much longer the row says the unit worked than its stamps do.
+    /// How much longer the row says the unit worked than its stamps do: the row begins before
+    /// the stamp it is found from and arrives after its own, and its deferred wait, ending
+    /// earlier than its stamp does, is shorter by the difference.
     pub fn apart(&self) -> Option<u32> {
-        Some(self.released_before? + self.arrived_after?)
+        let [from, to] = self.waited_before;
+        (self.released_before? + self.arrived_after? + to?).checked_sub(from?)
     }
 }
 
@@ -162,19 +197,42 @@ impl UnitWork {
 /// The timestamper drops and repeats stamps written back to back, so an end closes only a begin of
 /// its own kind, and a begin replaces an open one of its kind, whose end was lost (as the ops' own
 /// classes are read). What a lost stamp leaves untold is in [`UnitWork::rest`].
+///
+/// An entry open at `from` counts from there. B's deferred wait (`SPLIT_WAIT`) is the barrier's,
+/// as the barriers are, and leaves the entry it is made inside: a trace chunk's fetch releases a
+/// pending barrier before it reads (the mover's `before_fetch`).
 fn stamped(events: &[TraceEvent], from: u32, to: u32) -> [u64; Stamped::COUNT] {
     let span = to.wrapping_sub(from);
     let mut open: Vec<(u32, u32)> = Vec::new();
     let mut told: Vec<(u32, u32, Stamped)> = Vec::new();
+    let (mut waits, mut wait): (Vec<(u32, u32)>, Option<u32>) = (Vec::new(), None);
     for (event, t) in events.iter().filter_map(mover) {
         let at = (t as u32).wrapping_sub(from);
         let Event::Entry { begin, op, arg } = event else {
             continue;
         };
-        if at > span || op == op::BARRIER {
+        let kind = op | arg << 8;
+        if kind == tt_isa::dm::SPLIT_WAIT && at <= span {
+            match (begin, wait.take()) {
+                (true, _) => wait = Some(at),
+                (false, Some(since)) => waits.push((since, at)),
+                (false, None) => {}
+            }
+        }
+        if op == op::BARRIER || kind == tt_isa::dm::SPLIT_WAIT {
             continue;
         }
-        let kind = op | arg << 8;
+        if at > span {
+            // Before `from` (within half the clock's range): a begin is open at `from`, an end
+            // closes what it began there and tells nothing. After `to`: nothing.
+            if (at as i32) < 0 {
+                open.retain(|&(k, _)| k != kind);
+                if begin {
+                    open.push((kind, 0));
+                }
+            }
+            continue;
+        }
         let since = open
             .iter()
             .position(|&(k, _)| k == kind)
@@ -190,7 +248,11 @@ fn stamped(events: &[TraceEvent], from: u32, to: u32) -> [u64; Stamped::COUNT] {
     let mut sum = [0u64; Stamped::COUNT];
     let mut done = 0;
     for (since, until, kind) in told {
-        sum[kind as usize] += u64::from(until.saturating_sub(since.max(done)));
+        let since = since.max(done);
+        let inside: u32 = (waits.iter())
+            .map(|&(a, b)| b.min(until).saturating_sub(a.max(since)))
+            .sum();
+        sum[kind as usize] += u64::from(until.saturating_sub(since).saturating_sub(inside));
         done = done.max(until);
     }
     sum
@@ -217,7 +279,10 @@ pub fn unit_work(
                 *op as usize,
                 UnitWork {
                     unit,
-                    busy: u64::from(r.busy()),
+                    busy: u64::from(r.busy() - r.wait()),
+                    hidden: r
+                        .waited
+                        .map_or(0, |(from, _)| from.wrapping_sub(r.released).into()),
                     sums: r.sums.map(u64::from),
                     stamped: events.map(|e| stamped(e, r.released, r.arrived)),
                     clocks: events.map_or(Clocks::default(), |e| Clocks::of(e, r)),
@@ -337,7 +402,7 @@ impl TraceSamples {
             let work = u.busy - u64::from(apart);
             let mut fetched = self.samples[k]
                 .iter()
-                .filter(|o| o.span.saturating_sub(o.barrier) == work)
+                .filter(|o| owned(o) == work)
                 .map(|o| o.fetch + o.read_ahead + o.patch);
             let first = fetched.next()?;
             // Two replays of the same work that fetched for longer and shorter tell neither.
@@ -386,7 +451,7 @@ impl TraceSamples {
                 let part = |p: Stamped| s[p as usize];
                 let least = samples
                     .iter()
-                    .filter(|o| o.span.saturating_sub(o.barrier) == u.busy - u64::from(apart))
+                    .filter(|o| owned(o) == u.busy - u64::from(apart))
                     .map(|o| {
                         // A `KERNEL` entry posts and waits: it is in `launch` there.
                         let rest = o.kernels
@@ -517,6 +582,8 @@ struct Parts {
     rest: i64,
     /// What the sums leave of ops whose stamps were lost.
     blind: i64,
+    /// Of `busy`, under split barriers: run before B's deferred wait ([`UnitWork::hidden`]).
+    hidden: i64,
 }
 
 impl Parts {
@@ -524,6 +591,7 @@ impl Parts {
         self.ops += 1;
         self.span += span as i64;
         self.busy += w.busy as i64;
+        self.hidden += w.hidden as i64;
         for (s, v) in self.sums.iter_mut().zip(w.sums) {
             *s += v as i64;
         }
@@ -566,7 +634,7 @@ impl ProfileReport {
         for (p, ..) in STAMPED {
             let _ = write!(out, "\t{p}_us");
         }
-        out.push_str("\trest_us\tcopied_words\tspan_us\tmean_busy_us");
+        out.push_str("\trest_us\tcopied_words\tspan_us\thidden_us\tmean_busy_us");
         for (p, ..) in PARTS {
             let _ = write!(out, "\tmean_{p}_us");
         }
@@ -605,9 +673,10 @@ impl ProfileReport {
                 }
                 let _ = write!(
                     out,
-                    "\t{}\t{:.3}",
+                    "\t{}\t{:.3}\t{:.3}",
                     m.sums[bt::What::Words as usize],
-                    self.us(spans[i].unwrap_or(0))
+                    self.us(spans[i].unwrap_or(0)),
+                    self.us(m.hidden)
                 );
                 let mean = |v: u64| self.us(v) / w.units as f64;
                 let _ = write!(out, "\t{:.3}", mean(w.sum.busy));
@@ -683,6 +752,16 @@ impl ProfileReport {
             }
             line("after the slowest unit was done: the barrier", all.after());
             line("**the ops' whole time**", all.span);
+            if all.hidden != 0 {
+                let _ = writeln!(
+                    out,
+                    "\nOf the mover's work, {:.2} ms a replay ({:.1}%) ran under the barrier \
+                     before its op, before B waited for it: hidden behind it by split barriers \
+                     (`hidden_us` in `waits.tsv`).",
+                    ms(all.hidden),
+                    100.0 * all.hidden as f64 / all.busy.max(1) as f64
+                );
+            }
             let mut v: Vec<_> = classes.into_iter().collect();
             v.sort_by_key(|(_, p)| std::cmp::Reverse(p.span));
             out.push_str(
@@ -791,6 +870,13 @@ impl ProfileReport {
     }
 }
 
+/// An op's work on unit 0, as its sums row holds it: the span less the barrier. Under split
+/// barriers what it ran under the previous op's barrier is its own, and B's deferred wait for
+/// that barrier already the previous op's ([`OpTime::deferred`]).
+fn owned(o: &OpTime) -> u64 {
+    o.span.saturating_sub(o.barrier)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,6 +899,7 @@ mod tests {
             released,
             arrived,
             sums,
+            waited: None,
         }
     }
 
@@ -904,12 +991,56 @@ mod tests {
         assert_eq!(Twins::of(&[]), None);
     }
 
+    /// The summary says what ran hidden behind a barrier when rows hold some, and nothing of it
+    /// when none do.
+    #[test]
+    fn the_summary_tells_what_ran_hidden_behind_a_barrier() {
+        let op = |hidden| {
+            let w = UnitWork {
+                busy: 1000,
+                hidden,
+                ..UnitWork::default()
+            };
+            OpWork {
+                slowest: vec![w],
+                sum: w,
+                units: 1,
+                ..OpWork::default()
+            }
+        };
+        let report = |hidden| {
+            let t = TraceSamples {
+                ops: vec![crate::profile_mode::OpInfo::default()],
+                waits: vec![op(hidden)],
+                samples: vec![Vec::new()],
+                ..TraceSamples::default()
+            };
+            let p = ProfileReport {
+                traces: [(1, t)].into(),
+                ..ProfileReport::default()
+            };
+            p.waits_summary(&|id| id.to_string())
+        };
+        assert!(
+            report(250).contains("(25.0%) ran under the barrier"),
+            "{}",
+            report(250)
+        );
+        assert!(!report(0).contains("ran under the barrier"));
+    }
+
     #[test]
     fn a_row_is_read_back_as_written() {
         let mut words = vec![5 | bt::SAT_OUT, 100, 250];
         words.extend((0..bt::COUNT as u32).map(|k| 10 + k));
+        words.extend([120, 170]);
         let rows = Row::parse(&words);
         assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].waited, rows[0].wait()), (Some((120, 170)), 50));
+        // No deferred wait: both clocks 0.
+        let n = words.len();
+        words[n - 2..].fill(0);
+        assert_eq!(Row::parse(&words)[0].waited, None);
         assert_eq!(
             (rows[0].barrier, rows[0].sat_out, rows[0].busy()),
             (5, true, 150)
@@ -965,6 +1096,7 @@ mod tests {
         let clocks = |released_before, arrived_after| Clocks {
             released_before,
             arrived_after,
+            waited_before: [Some(0), Some(0)],
         };
         assert_eq!(first.clocks, clocks(None, Some(0)));
         assert_eq!(first.clocks.apart(), None);
@@ -976,6 +1108,75 @@ mod tests {
         assert_eq!(unit_work(7, &[row(5, 0, 1, 0)], &seq, None), None);
         // So is an arrival where the unit sat out.
         assert_eq!(unit_work(7, &[row(4, 0, 1, 0)], &seq, None), None);
+    }
+
+    #[test]
+    fn a_deferred_wait_made_inside_an_entry_is_not_the_entrys() {
+        // A fetch, 146..180, with B's deferred wait inside it, 150..170.
+        let fetch = tt_isa::dm::trace_mode::FETCH;
+        let wait = tt_isa::dm::SPLIT_WAIT;
+        let events = |wait_at: u64| {
+            [
+                entry(ev::ENTRY_BEGIN, op::BARRIER, 100),
+                entry(ev::ENTRY_END, op::BARRIER, 105),
+                entry(ev::ENTRY_BEGIN, fetch, 146),
+                entry(ev::ENTRY_BEGIN, wait, wait_at),
+                entry(ev::ENTRY_END, wait, wait_at + 20),
+                entry(ev::ENTRY_END, fetch, 180),
+                entry(ev::ENTRY_BEGIN, op::LAUNCH, 185),
+                entry(ev::ENTRY_END, op::LAUNCH, 190),
+            ]
+        };
+        let s = stamped(&events(150), 104, 200);
+        // The fetch less the wait, and the launch: the wait is the barrier's.
+        assert_eq!(s.iter().sum::<u64>(), 34 - 20 + 5);
+        // Both are the unit's control (a fetch is launching's, less the trace's fetches).
+        assert_eq!(s[Stamped::Control as usize], 34 - 20 + 5);
+        // Negative controls: a wait made outside the fetch takes nothing from it, and an entry
+        // open at `from` counts from there.
+        assert_eq!(stamped(&events(120), 104, 200).iter().sum::<u64>(), 34 + 5);
+        assert_eq!(stamped(&events(150), 171, 200).iter().sum::<u64>(), 9 + 5);
+    }
+
+    #[test]
+    fn a_split_rows_deferred_wait_is_found_from_its_stamps() {
+        // Op 1's barrier arrives and its entry ends at once; B waits for the release in op 2's
+        // span (`SPLIT_WAIT`, stamped 150..210). The row of op 2 runs from 104, read before op
+        // 1's barrier entry ends, to 300, read after op 2's begins, and holds the wait's clocks,
+        // each read before its stamp.
+        let seq = [arrive(1), arrive(2)];
+        let rows = [Row {
+            waited: Some((148, 208)),
+            ..row(1, 104, 300, 0)
+        }];
+        let wait = tt_isa::dm::SPLIT_WAIT;
+        let events = |wait_end| {
+            [
+                entry(ev::ENTRY_BEGIN, op::BARRIER, 100),
+                entry(ev::ENTRY_END, op::BARRIER, 105),
+                entry(ev::ENTRY_BEGIN, op::LAUNCH, 120),
+                entry(ev::ENTRY_END, op::LAUNCH, 140),
+                entry(ev::ENTRY_BEGIN, wait, 150),
+                entry(ev::ENTRY_END, wait, wait_end),
+                entry(ev::ENTRY_BEGIN, op::BARRIER, 290),
+            ]
+        };
+        let work = |wait_end| unit_work(0, &rows, &seq, Some(&events(wait_end))).unwrap()[0].1;
+        let w = work(210);
+        // The op's work less the wait, and what of it ran before the wait, under the barrier.
+        assert_eq!((w.busy, w.hidden), (300 - 104 - 60, 148 - 104));
+        assert_eq!(w.clocks.waited_before, [Some(2), Some(2)]);
+        // The stamps say the same less the clocks' distances: 105..290, less the wait 150..210.
+        assert_eq!(w.clocks.apart(), Some(1 + 10));
+        assert_eq!(
+            w.busy - u64::from(w.clocks.apart().unwrap()),
+            290 - 105 - 60
+        );
+        assert_eq!(w.stamped.unwrap()[Stamped::Control as usize], 20);
+        // The negative control: the wait's end stamped before its clock is read leaves the row's
+        // wait unfound, and the op untold (`launching`).
+        assert_eq!(work(205).clocks.waited_before[1], None);
+        assert_eq!(work(205).clocks.apart(), None);
     }
 
     #[test]

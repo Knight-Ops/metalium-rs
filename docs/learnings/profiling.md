@@ -35,12 +35,19 @@ A few words used below:
 report says how many ops were covered. Shares are of the covered time. Never compare the totals of two
 profiles that covered different ops; run more replays, or use the comparison below.
 
-An op can be too big to record at all: it has more stamps than the buffer holds, and the op after it goes missing with it. Such
-ops tend to be the worst ones, because thousands of tiny moves are what fills the buffer. In the example below, three ops
-out of 850 were missing, and one of them was the longest op of the chunk. It belongs to a step that widens a mask. A
-fix for that step was expected to save 5.5 ms, from profiles that could not show this op. On the card it saved 9.4 ms. The
-mover's own counts (see "What is the data mover doing while an op runs?") need no stamps, so that table includes
-these ops and says how many there are.
+Each trace's section of `summary.md` begins with its coverage: how many ops, and how many milliseconds of a replay on the
+card. Coverage falls as chunks grow. A replay records one stretch, so a trace of more ops needs more replays for one pass
+over them all. At 1,024 rows a chunk took 150 replays a pass, and twelve prefills gave it 97, so only half the trace was
+recorded. Count the replays before comparing chunk sizes.
+
+An op can have more stamps than the buffer holds; such ops tend to be the worst ones, because thousands of tiny moves are
+what fills the buffer. The profile times such an op whole instead: one replay records only its barriers, which gives
+its length but not what it spent it on. The summary names these ops, says on how many units they are too big, and gives
+their times; `ops.tsv` marks their rows `whole` in its `timed` column. Before this, such an op went missing with the op
+after it. In one example, three ops out of 850 were missing, and one of them was the longest op of the chunk. It belongs
+to a step that widens a mask. A fix for that step was expected to save 5.5 ms, from profiles that could not show
+this op. On the card it saved 9.4 ms. The mover's own counts (see "What is the data mover doing while an op runs?")
+need no stamps, so that table includes these ops too.
 
 **A profile slows the run down.** Recording and reading the stamps back nearly doubled the wall time of the prefill used as
 the example here. The times of single ops are still the card's own. To say how fast something is, or how much faster it
@@ -225,6 +232,32 @@ pieces removes them. Tile reads that wait for room are the memory's cost, and a 
 
 **Launching includes a wait for memory.** The mover starts the compute cores only once their operands have landed, so a long launch
 means that the reads are late.
+
+**A barrier's wait can fall after the next op has begun.** The mover arrives at an op's barrier and goes on with what of the next
+op can run before the release: its launches and the fetch of its trace. It waits only when it reaches something that cannot run
+yet. Profiles run this way too, as production does. The wait is charged to the barrier it waited for, in the op that arrived, and
+the next op keeps only its own work, including the part that ran during the barrier. So the barrier line is how long the barrier
+really held the mover up, not the time from its arrival to its release.
+
+**How much of an op's work did the barrier hide?** The part the mover ran before it had to wait is the op's own work and is counted
+with the rest of it. The summary also says how much of the mover's work ran this way, and `waits.tsv` has it for each op
+(`hidden_us`). This is the time that split barriers save. An op whose launch and fetch are hidden in full costs the mover nothing
+for them. Where little is hidden, the mover reached something that could not run until the release, early in the op, and moving
+that later would let the barrier hide more.
+
+*Reading `hidden_us`.* Each op's row holds all of the mover's work for that op, wherever it ran. `hidden_us` is the part that ran
+before the mover waited for the previous op's barrier, so the op's span did not pay for it. The rest of `busy_us` ran after the
+release. The time spent in that wait belongs to the barrier, not to either op. `hidden_us` is never more than `busy_us`, and the card
+gate checks this. Read the two together:
+
+- `hidden_us` near `busy_us`: the op's mover work was done before its compute could start, and making that work cheaper saves no
+  time. Look at the compute side or the barrier instead.
+- `hidden_us` near zero on an op with large `busy_us`: the mover's first entry needed the release, so all its work is on the
+  critical path. Find that entry (the stamped parts say which) and see whether it can move later in the op.
+
+On Qwen4 at four layers, the decode step hides 0.35 ms a replay (3.8% of the mover's work) and a 256-row prefill chunk 0.93 ms
+(1.2%). Nearly all of the mover's work runs after the release, so split barriers buy little there today. Work cut from the
+mover's side comes straight off the step.
 
 **An example, from Qwen4's prefill.** Four layers were profiled at 256 and at 512 rows, and each kind of layer was scaled to the twenty
 that one card holds. The sum is 217 ms for every further 256 rows. The whole model, run without these sums, took 210, so the
