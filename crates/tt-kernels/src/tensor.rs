@@ -8009,12 +8009,15 @@ pub fn sfpu_row_statistic(
                 },
                 Step::Kernel {
                     roles: match &whole {
-                        Some(w) if k + 1 < rt => w.clone(),
-                        _ => last.clone(),
+                        Some(w) if k + 1 < rt => w.0.clone(),
+                        _ => last.0.clone(),
                     },
                     init: layout.init.clone(),
                     mop: Box::new([None; 3]),
-                    loops: Default::default(),
+                    loops: match &whole {
+                        Some(w) if k + 1 < rt => w.1.clone(),
+                        _ => last.1.clone(),
+                    },
                     half: None,
                 },
                 Step::List {
@@ -8028,8 +8031,9 @@ pub fn sfpu_row_statistic(
     Ok(Work { out, jobs, desc })
 }
 
-/// A row statistic's role programs, as a kernel step holds them.
-type StatRoles = Arc<[Vec<Instruction>; 3]>;
+/// A row statistic's role programs, as a kernel step holds them, and their block repeats
+/// (`sfpu::reduce::roles_code`: a program's size does not grow with the row's tiles).
+type StatRoles = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
 
 /// The role programs of a row statistic of `a` over `layout` (`sfpu::norm::math_of`): a whole tile
 /// row's (`None` under 32 rows), and the last tile row's. A tile row's programs run over the row
@@ -8061,10 +8065,11 @@ fn statistic_roles(
     use crate::sfpu::{norm, reduce};
     let roles_for = |rows: usize| -> StatRoles {
         let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
-        Arc::new(reduce::roles(layout, &squares, &fin))
+        let (roles, loops) = reduce::roles_code(layout, &squares, &fin);
+        (Arc::new(roles), Arc::new(loops))
     };
     let whole = (rows >= 32).then(|| roles_for(32));
-    let fits = |roles: &[Vec<Instruction>; 3]| {
+    let fits = |(roles, _): &StatRoles| {
         roles
             .iter()
             .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
@@ -8812,7 +8817,8 @@ pub fn row_statistic_apply_grouped(
     let (whole, last_roles) = match probe {
         RowStatProbe::FirstRows => {
             let (squares, fin) = norm::math_of(tpg, valid, stat, 1);
-            let roles: StatRoles = Arc::new(reduce::roles(&stat_layout, &squares, &fin));
+            let (roles, loops) = reduce::roles_code(&stat_layout, &squares, &fin);
+            let roles: StatRoles = (Arc::new(roles), Arc::new(loops));
             (Some(roles.clone()), roles)
         }
         _ => statistic_roles(a.rows, tpg, valid, stat, &stat_layout),
@@ -8914,10 +8920,10 @@ pub fn row_statistic_apply_grouped(
                     entries: gather,
                 },
                 Step::Kernel {
-                    roles: stat_roles.clone(),
+                    roles: stat_roles.0.clone(),
                     init: stat_layout.init.clone(),
                     mop: Box::new([None; 3]),
-                    loops: Default::default(),
+                    loops: stat_roles.1.clone(),
                     half: None,
                 },
                 Step::List {
