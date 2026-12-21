@@ -40,6 +40,30 @@ fn the_ngram_table_is_the_one_the_hash_addresses() {
     assert!(scale.is_finite() && scale != 0.0, "{scale}");
 }
 
+/// A lookup large enough to be split over threads (`NgramTable::SPLIT_ROWS`, a 1,024-token chunk's
+/// rows and an uneven share) returns what the rows looked up one at a time do, in order, bit for bit;
+/// and one just under the split, the same.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn a_split_lookup_is_the_rows_one_at_a_time() {
+    let cfg = QWEN4_35B_A3B;
+    let hash = NgramHash::new(&cfg, 0);
+    let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let table = NgramTable::open(&files, &cfg, &hash).unwrap_or_else(|e| panic!("{e}"));
+    let tokens: Vec<u32> = (0..1025u32).map(|i| (1000 + 7919 * i) % 150_000).collect();
+    let all = hash.ids(&mut hash.context(), &tokens);
+    // A token's rows come 16 at a time; three fewer make the threads' shares uneven.
+    let ids = &all[..all.len() - 3];
+    assert!(ids.len() >= NgramTable::SPLIT_ROWS && ids.len() % NgramTable::THREADS != 0);
+    for ids in [ids, &ids[..NgramTable::SPLIT_ROWS - 1]] {
+        let one: Vec<u16> = ids.iter().flat_map(|&id| table.lookup(&[id])).collect();
+        assert_eq!(table.lookup(ids), one, "{} rows", ids.len());
+    }
+}
+
 /// The table read into host memory (`TT_NGRAM_TABLE=ram`) answers every lookup with the bytes the
 /// mapped files hold: across every part, the first and last rows of each, and a step's hashed rows.
 /// Needs ~29 GB of available memory (the table's 20.5 GB plus the headroom it keeps); refused,

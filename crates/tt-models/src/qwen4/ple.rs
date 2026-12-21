@@ -463,10 +463,36 @@ impl NgramTable {
     /// not in the page cache come from the SSD together rather than one fault after another: a
     /// cold step's 16 rows ~1.3 ms -> ~0.18 ms, a warm one ~22 -> ~31 us (`qwen4_host`,
     /// 2026-12-15). Each byte's value is looked up ([`byte_values`]), not computed.
+    ///
+    /// From [`Self::SPLIT_ROWS`] rows the work is split over [`Self::THREADS`] threads, each a
+    /// share of the rows in order: on one thread a cold row's advice alone costs ~7.5 us (the
+    /// page's allocation and its read's submission), so a 1,024-token chunk's 16,384 cold rows took
+    /// ~180 ms on one thread and ~55 ms on eight (timed on the host, a budget NVMe 90% full).
     pub fn lookup(&self, ids: &[u64]) -> Vec<u16> {
         if let Some(awake) = &self.awake {
             awake.touch();
         }
+        let mut out = vec![0u16; ids.len() * self.dim];
+        if ids.len() < Self::SPLIT_ROWS {
+            self.lookup_into(ids, &mut out);
+            return out;
+        }
+        let per = ids.len().div_ceil(Self::THREADS);
+        std::thread::scope(|scope| {
+            for (ids, out) in ids.chunks(per).zip(out.chunks_mut(per * self.dim)) {
+                scope.spawn(move || self.lookup_into(ids, out));
+            }
+        });
+        out
+    }
+
+    /// Rows a lookup takes on one thread; from this many it is split ([`Self::lookup`]).
+    pub const SPLIT_ROWS: usize = 1024;
+    /// Threads a split lookup takes.
+    pub const THREADS: usize = 8;
+
+    /// [`Self::lookup`] on this thread, into `out` (`ids.len() * dim` values).
+    fn lookup_into(&self, ids: &[u64], out: &mut [u16]) {
         // In RAM there is nothing to start: the rows are read below from memory.
         let mapped = if self.resident.is_none() { ids } else { &[] };
         for &id in mapped {
@@ -480,11 +506,11 @@ impl NgramTable {
                 self.dim,
             );
         }
-        let mut out = Vec::with_capacity(ids.len() * self.dim);
-        for &id in ids {
-            out.extend(self.row(id).iter().map(|&b| self.values[b as usize]));
+        for (&id, out) in ids.iter().zip(out.chunks_exact_mut(self.dim)) {
+            for (o, &b) in out.iter_mut().zip(self.row(id)) {
+                *o = self.values[b as usize];
+            }
         }
-        out
     }
 
     /// The table's pages resident in the page cache, of all its pages (`mincore`).
@@ -554,7 +580,10 @@ impl NgramRows for NgramTable {
             let (table, ids) = (self.clone(), ids.clone());
             std::thread::spawn(move || {
                 let part = &ids[t * per..((t + 1) * per).min(ids.len())];
-                std::hint::black_box(table.lookup(part));
+                // Each thread on its own share, not split again (`NgramTable::lookup`).
+                let mut out = vec![0u16; part.len() * table.dim];
+                table.lookup_into(part, &mut out);
+                std::hint::black_box(out);
             });
         }
     }
