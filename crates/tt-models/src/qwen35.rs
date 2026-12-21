@@ -895,11 +895,21 @@ impl<B: Backend> GatedDeltaNet<B> {
         };
         drop(rule);
         let _out = section("deltanet.out");
-        // Token-major again, `[n, t, value_dim]`: each tile one tile of the rule's head-major output
-        // (a head is whole tile columns of its token's row), one copy of whole tiles; the gated norm
-        // then runs over those rows as they lie, as `z` lies.
-        let out = out.reshape([n, t, value_dim]);
-        let out = self.norm.forward_grouped(out.cast(stream), z, vh);
+        // From a tile row of tokens (a prompt chunk): token-major again, `[n, t, value_dim]`, each
+        // tile one tile of the rule's head-major output (a head is whole tile columns of its
+        // token's row), one copy of whole tiles; the gated norm then runs over those rows as they
+        // lie, as `z` lies. Under it (a decode step) the heads as rows, `[n, t, vh, vd]`: one
+        // token's 32 heads fill a tile row, where its one row would be 1/32 of each of
+        // `value_dim / 32` tiles (+0.27 ms a four-layer step on the card).
+        let out = if t >= GROUPED_NORM_ROWS {
+            let out = out.reshape([n, t, value_dim]);
+            self.norm.forward_grouped(out.cast(stream), z, vh)
+        } else {
+            let z = z.reshape([n, t, vh, vd]);
+            self.norm
+                .forward(out.cast(stream), z)
+                .reshape([n, t, value_dim])
+        };
         project(out, &self.out_proj)
     }
 }
@@ -1157,6 +1167,11 @@ pub fn delta_rule_chunkwise_with<B: Backend>(
 /// The rows of a block of [`delta_rule_blocks`]: one tile, the step of the card's recurrence
 /// (`tt_kernels::delta_blocks`).
 pub const DELTA_BLOCK_ROWS: usize = 32;
+
+/// The fewest tokens whose DeltaNet output is normed token-major, as one grouped norm over
+/// `[n, t, value_dim]` ([`GatedNorm::forward_grouped`]): a tile row of them. Fewer (a decode step)
+/// norm the heads as rows, which fill a tile row where one token's row fills 1/32 of each tile.
+pub const GROUPED_NORM_ROWS: usize = 32;
 
 /// The chunkwise delta rule's wide part ([`delta_blocks_wide`]): what its in-order part reads for
 /// every value head and block of [`DELTA_BLOCK_ROWS`] rows, `nb` blocks over `tp = nb 32` rows
