@@ -328,30 +328,50 @@ fn grouped_shape_takes(cols: usize, group: usize) -> bool {
         && tt_kernels::sfpu::norm::fits(group)
 }
 
+/// Why [`grouped_shape_takes`] refuses groups of `group` of a row of `cols` columns.
+fn grouped_shape_refusal(cols: usize, group: usize) -> String {
+    format!(
+        "groups of {group} of a row of {cols} columns: a group must be whole tiles (32 columns), \
+         divide the row into two or more, and be at most {} columns",
+        tt_kernels::sfpu::norm::MAX_TILES * 32
+    )
+}
+
 /// [`rms_norm_grouped`] on `TtBackend` as one native call (`Session::rms_norm_grouped_as`), or
-/// `None` where the session does not run it: F32 `x` and `gamma` stored plainly on a card with
-/// GDDR execution, any number of rows.
+/// why the session does not run it: it takes F32 `x` and `gamma` stored plainly on a card with
+/// GDDR execution, any number of rows, groups [`grouped_shape_takes`] takes.
 fn rms_norm_grouped_native(
     x: &TtTensor,
     gamma: &TtTensor,
     group: usize,
     eps: f32,
-) -> Option<TtTensor> {
+) -> Result<TtTensor, String> {
     let shape = x.shape().to_vec();
-    let cols = *shape.last()?;
-    if !grouped_shape_takes(cols, group)
-        || gamma.dtype() != DType::F32
+    let cols = shape.last().copied().unwrap_or(0);
+    if !grouped_shape_takes(cols, group) {
+        return Err(grouped_shape_refusal(cols, group));
+    }
+    if gamma.dtype() != DType::F32
         || gamma.storage_format() != crate::storage::StorageFormat::F32
         || gamma.shape().num_elements() != cols
         || x.device != gamma.device
         || !gamma.is_storable()
-        || !norm_takes_rows_of(x, cols, group, true)
     {
-        return None;
+        return Err(format!(
+            "gamma must be {cols} F32 values stored plainly on x's card (it is {:?}, {:?})",
+            gamma.dtype(),
+            gamma.shape().to_vec()
+        ));
+    }
+    if !norm_takes_rows_of(x, cols, group, true) {
+        return Err(format!(
+            "x must be F32 rows stored plainly on a card with GDDR execution (it is {:?})",
+            x.dtype()
+        ));
     }
     let (d, g) = (plain_dram(x), plain_dram(gamma));
     if [g.buffer.rows, g.buffer.cols] != [1, cols] || d.buffer.cols != cols || d.transposed {
-        return None;
+        return Err("x or gamma is not stored as rows of the tensor's own width".into());
     }
     let (id, dims) = crate::server::rms_norm_grouped(
         x.device,
@@ -362,13 +382,41 @@ fn rms_norm_grouped_native(
         false,
     );
     GROUPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    Some(device_result_shaped(
+    Ok(device_result_shaped(
         x.device,
         id,
         dims,
         burn_backend::Shape::from(shape),
         DType::F32,
     ))
+}
+
+/// Each grouped norm the native op refused, said once: its shape, group and reason
+/// ([`rms_norm_grouped_refusals`]).
+static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The grouped norms this process composed of Burn ops because the native op refused them, one
+/// line a shape, group and reason, as printed on stderr when first met. A gate reads it to see a
+/// refusal said; a model can lose much of its time to the composition's copies. Dev-facing.
+#[doc(hidden)]
+pub fn rms_norm_grouped_refusals() -> Vec<String> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Says once that the grouped norm of `shape` in groups of `group` is composed, and why: `here`
+/// where burn-tt composes it (with reshape copies), else the caller does.
+fn refused(shape: &[usize], group: usize, why: &str, here: bool) {
+    let line = format!("rms_norm_grouped of {shape:?} in groups of {group}: {why}");
+    let mut said = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&line) {
+        let then = if here {
+            "burn-tt composes it of Burn ops instead, with reshape copies"
+        } else {
+            "the caller composes it instead"
+        };
+        eprintln!("burn-tt: {line}; {then}");
+        said.push(line);
+    }
 }
 
 /// The grouped norm composed from Burn's ops on this backend, with the native op's arithmetic
@@ -403,8 +451,10 @@ pub(crate) fn rms_norm_grouped_tt(
     eps: f32,
 ) -> TtTensor {
     let _op = crate::report::enter("rms_norm_grouped", true);
-    let out = rms_norm_grouped_native(&x, &gamma, group, eps)
-        .unwrap_or_else(|| rms_norm_grouped_composed(x, gamma, group, eps));
+    let out = rms_norm_grouped_native(&x, &gamma, group, eps).unwrap_or_else(|why| {
+        refused(&x.shape().to_vec(), group, &why, true);
+        rms_norm_grouped_composed(x, gamma, group, eps)
+    });
     crate::report::made(true);
     out
 }
@@ -500,10 +550,31 @@ pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
         }
     }
     let cols = *x.dims().last()?;
-    if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32)
-        || gamma.dims()[0] != cols
-        || !grouped_shape_takes(cols, group)
-    {
+    let why = if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32) {
+        Some(format!(
+            "x and gamma must be F32 (they are {:?} and {:?})",
+            x.dtype(),
+            gamma.dtype()
+        ))
+    } else if gamma.dims()[0] != cols {
+        Some(format!(
+            "gamma has {} values for {cols} columns",
+            gamma.dims()[0]
+        ))
+    } else if !grouped_shape_takes(cols, group) {
+        Some(grouped_shape_refusal(cols, group))
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        // Said on the card's backends only: elsewhere `None` is this function's whole answer.
+        #[cfg(feature = "fusion")]
+        let card = TypeId::of::<B>() == TypeId::of::<crate::Tt>();
+        #[cfg(not(feature = "fusion"))]
+        let card = false;
+        if card || TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+            refused(&x.dims(), group, &why, false);
+        }
         return None;
     }
     let eps = eps as f32;

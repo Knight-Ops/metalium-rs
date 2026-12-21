@@ -723,3 +723,40 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
         );
     });
 }
+
+/// A shape the grouped norm refuses on the card is said once, with the reason, and left to the
+/// caller to compose (a shape the public check takes but the session refuses is composed by burn-tt
+/// and said the same way):
+/// a model must not lose its time to the composition's copies without a word (the native path's
+/// silent refusal of Qwen4's 8,192-column rows cost four layers 9.5% of prefill).
+#[test]
+fn on_tt_a_refused_grouped_norm_says_so() {
+    let (t, cols, group) = (33, 192, 48);
+    let xv: Vec<f32> = (0..t * cols).map(|i| (i % 29) as f32 / 7.0 - 2.0).collect();
+    let gv: Vec<f32> = (0..cols).map(|i| 1.0 + (i % 5) as f32 / 4.0).collect();
+    with_device(tt_config(), |d| {
+        let x = Tensor::<Tt, 3>::from_data(TensorData::new(xv.clone(), [1, t, cols]), &d);
+        let g = Tensor::<Tt, 1>::from_data(TensorData::new(gv.clone(), [cols]), &d);
+        native(x.clone()).ensure_resident();
+        native(g.clone()).ensure_resident();
+        let before = burn_tt::rms_norm_grouped_count();
+        for _ in 0..2 {
+            assert!(
+                burn_tt::rms_norm_grouped(&x, &g, group, EPS as f64).is_none(),
+                "the caller composes groups of {group}"
+            );
+        }
+        assert_eq!(
+            burn_tt::rms_norm_grouped_count(),
+            before,
+            "no native call for groups of {group}"
+        );
+        let said: Vec<String> = burn_tt::rms_norm_grouped_refusals()
+            .into_iter()
+            .filter(|l| l.contains(&format!("[1, {t}, {cols}] in groups of {group}")))
+            .collect();
+        println!("{said:?}");
+        assert_eq!(said.len(), 1, "said once for its shape, with its reason");
+        assert!(said[0].contains("whole tiles"), "the reason: {}", said[0]);
+    });
+}
