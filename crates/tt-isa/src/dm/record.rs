@@ -412,6 +412,21 @@ pub const SELECT_ROWS: u32 = 0x18;
 /// [`SELECT_ROWS`]'s flag for a table of BF16 slots: 32-byte face-rows, some moved through the
 /// aside region its flags name ([`SELECT_ROWS_ASIDE_SHIFT`]).
 pub const SELECT_ROWS_BF16: u32 = 1;
+/// [`SELECT_ROWS`]'s flag for a table whose rows are laid dense
+/// (`tt_kernels::index::dense_rows_jobs`): row `v` of the table is tile row `v` of `X`, its
+/// 32-bit datums in order, 1,024 a slot. `j0` is then the slot (the tile column of `X`), and the
+/// flags from [`SELECT_ROWS_ASIDE_SHIFT`] up the first of its `cols` columns of 32 datums
+/// (`at + cols <= 32`); index `r`'s are one read of `cols x 128` bytes to `stage_at + r x cols x
+/// 128`, a row-major block for [`op::TILIZE`] (`stage_at` its first datum, `TILE_DATA` mod 64 as
+/// the slots' datums are). No other flag bit goes with it. The host works out the slot, which
+/// keeps the mover's code small (`dm_b` with the profile's stamps has little room).
+pub const SELECT_ROWS_DENSE: u32 = 2;
+
+/// Whether a [`SELECT_ROWS`] record's flags are [`SELECT_ROWS_DENSE`]'s (its upper bits a
+/// column, not an aside region).
+pub const fn select_rows_dense(flags: u32) -> bool {
+    flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) == SELECT_ROWS_DENSE
+}
 /// [`SELECT_ROWS`]'s flags bits from which the aside region's address, in 64-byte units, is held
 /// (with [`SELECT_ROWS_BF16`]; no other bit is defined).
 pub const SELECT_ROWS_ASIDE_SHIFT: u32 = 8;
@@ -1699,8 +1714,10 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let [_, idx_at, count, bound, j0, cols, stage_at, flags] = h;
             // A BF16 table names its slots; an FP32 one, and any other flag, none.
             let half = flags & SELECT_ROWS_BF16 != 0;
-            if flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) & !SELECT_ROWS_BF16 != 0
-                || (!half && flags != 0)
+            let dense = select_rows_dense(flags);
+            if !dense
+                && (flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) & !SELECT_ROWS_BF16 != 0
+                    || (!half && flags != 0))
             {
                 return Err(super::error::RANGE);
             }
@@ -1714,13 +1731,20 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
             // Every tile number a checked index can name fits a `u32` (the
             // cursor adds without checking: an index comes from L1).
-            let tiles = bound
-                .div_ceil(32)
+            // A dense table's row is a tile row of its own, and its columns lie in slot `j0`
+            // from column `at`.
+            let at = flags >> SELECT_ROWS_ASIDE_SHIFT;
+            let (tile_rows, span) = match dense {
+                true => (bound, 1),
+                false => (bound.div_ceil(32), cols),
+            };
+            let tiles = tile_rows
                 .checked_mul(table.ct)
                 .and_then(|t| t.checked_add(table.first));
             if table.ct == 0
                 || tiles.is_none()
-                || j0.checked_add(cols).is_none_or(|end| end > table.ct)
+                || j0.checked_add(span).is_none_or(|end| end > table.ct)
+                || (dense && at + cols > 32)
             {
                 return Err(super::error::RANGE);
             }
@@ -1744,19 +1768,29 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     &mut |e| sink.entry(e),
                 );
             }
-            // A tile row's face-row `h` of row `r`: two 64-byte reads a row a
-            // tile column, each congruent to `TILE_DATA` mod 64 in every slot.
-            let face_row = |r: u32, h: u32| DATA + ((r / 16 * 2 + h) * 16 + r % 16) * 64;
+            // A tile row's face-row `h` of row `r`: two 64-byte reads a row a tile column, each
+            // congruent to `TILE_DATA` mod 64 in every slot, face row 1 1,024 bytes past face row 0.
+            // A dense table's row is one read of `cols x 128` bytes from its one slot to its block
+            // row. One loop for both: `dense` picks values, not code (the mover has little room).
+            let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * 64;
+            let (tile_cols, halves, len) = match dense {
+                true => (1, 1, cols * 128),
+                false => (cols, 2, 64),
+            };
             let mut port = 0;
             for r in 0..count {
                 let v = index(word(r));
-                let mut row = table.cursor(v / 32, j0)?;
-                for j in 0..cols {
+                let (i, from, to) = match dense {
+                    true => (v, DATA + at * 128, r * len),
+                    false => (v / 32, face_row(v % 32), face_row(r)),
+                };
+                let mut row = table.cursor(i, j0)?;
+                for j in 0..tile_cols {
                     let (ch, off) = row.next()?;
-                    for half in 0..core::hint::black_box(2) {
-                        let from = off + face_row(v % 32, half);
-                        let to = stage_at + j * TILE_SLOT as u32 + face_row(r, half);
-                        sink.entry([op::READ, ch, port, from, to, 64, 0, 0])?;
+                    for half in 0..core::hint::black_box(halves) {
+                        let at = j * TILE_SLOT as u32 + half * 1024;
+                        let to = stage_at + to + at;
+                        sink.entry([op::READ, ch, port, off + from + half * 1024, to, len, 0, 0])?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     }
                 }
@@ -2743,6 +2777,45 @@ mod tests {
         assert_eq!(got.len(), values.len() * cols as usize * 2);
     }
 
+    /// A dense table's rows ([`SELECT_ROWS_DENSE`]): one read an index, of the slot
+    /// `TensorRef::tile` names for the row and the column group, to the block row of its place.
+    /// Refused: a group over two slots, one past the row, an index at the bound.
+    #[test]
+    fn select_rows_reads_a_dense_row_in_one_piece() {
+        let mut table = t(3, 2); // rows of 2 slots, 64 columns of 32 datums
+        table.first = 5;
+        let values = [0u32, 99, 7, 7, 98];
+        let rec = |bound, j0, cols| {
+            let mut rec = select(table, bound, values.len() as u32, j0, cols);
+            rec[0][4] = j0 / 32;
+            rec[0][7] = SELECT_ROWS_DENSE | (j0 % 32) << SELECT_ROWS_ASIDE_SHIFT;
+            rec
+        };
+        for (j0, cols) in [(0u32, 16u32), (16, 16), (48, 16), (33, 4), (32, 32)] {
+            let mut got = Vec::new();
+            expand_reads(&rec(100, j0, cols), l1_of(&values), |e| {
+                got.push(e);
+                Ok(())
+            })
+            .unwrap();
+            let want: Vec<[u32; 8]> = (values.iter().enumerate())
+                .map(|(r, &v)| {
+                    let (ch, off) = table.tile(v, j0 / 32).unwrap();
+                    let from = off + TILE_DATA as u32 + j0 % 32 * 128;
+                    let to = STAGE + r as u32 * cols * 128;
+                    [op::READ, ch, r as u32 % PORTS, from, to, cols * 128, 0, 0]
+                })
+                .collect();
+            assert_eq!(got, want, "{j0} + {cols}");
+        }
+        let refused = |rec: &[[u32; 8]; 3]| expand_reads(rec, l1_of(&values), |_| panic!("a read"));
+        for (j0, cols) in [(24, 16), (64, 1), (60, 8), (u32::MAX, 2)] {
+            let r = refused(&rec(100, j0, cols));
+            assert_eq!(r, Err(crate::dm::error::RANGE), "{j0} + {cols}");
+        }
+        assert_eq!(refused(&rec(99, 0, 16)), Err(crate::dm::error::DOMAIN));
+    }
+
     /// A BF16 table's rows (roadmap W1, the BF16 lookup): what the expansion's reads and copies
     /// do, run against a GDDR and an L1 of bytes, puts every datum of each index's row in its
     /// output row, bit for bit, where the face layout (`face_index`) says, independently of
@@ -2845,7 +2918,9 @@ mod tests {
         for (flags, refs) in [
             (SELECT_ROWS_BF16, [f0, f1]),
             (0, [m0, m1]),
-            (SELECT_ROWS_BF16 | 2, [m0, m1]),
+            (SELECT_ROWS_BF16 | SELECT_ROWS_DENSE, [m0, m1]),
+            (SELECT_ROWS_DENSE, [m0, m1]),
+            (SELECT_ROWS_DENSE | 4, [f0, f1]),
             (aside << 2, [f0, f1]),
         ] {
             let rec = [
@@ -2921,7 +2996,7 @@ mod tests {
             (4, 2, RANGE),        // columns 2..5 of 4
             (5, 4, RANGE),        // columns 1..5 of 4
             (7, 1, RANGE),        // packed BF16 is not implemented
-            (7, 2, RANGE),        // an unknown flag
+            (7, 4, RANGE),        // an unknown flag
         ] {
             let mut bad = ok;
             bad[0][word] = value;

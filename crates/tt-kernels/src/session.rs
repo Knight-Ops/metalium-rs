@@ -11235,7 +11235,70 @@ impl<T: Transport> Session<T> {
     /// ([`crate::index::select_rows_jobs`]). An index outside `0..table.rows`
     /// is `DOMAIN` from the mover, queued as any list's error. The padding is
     /// zero where the table's is: the rows past `n` are filled with zero.
+    ///
+    /// Where an F32 table's rows are picked many times over ([`crate::index::dense_pays`]: a
+    /// mixture of experts' dispatch), through a dense copy of it
+    /// ([`Session::select_rows_dense`]), the same bits.
     pub fn select_rows(
+        &mut self,
+        table: &DramTensor,
+        indices: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        if table.elem == tensor::Elem::F32 && crate::index::dense_pays(indices.cols, table.rows) {
+            return self.select_rows_dense(table, indices);
+        }
+        self.select_face_rows(table, indices)
+    }
+
+    /// [`Session::select_rows`] through a copy of `table` with its rows laid dense: two ops, the
+    /// copy ([`crate::index::dense_rows_jobs`]) and a gather that reads each pick's datums in
+    /// pieces of up to 2 KB, not two face rows a tile column
+    /// ([`crate::index::select_dense_jobs`]). An F32 table.
+    pub fn select_rows_dense(
+        &mut self,
+        table: &DramTensor,
+        indices: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        table.expect("a dense row select's table", tensor::Elem::F32)?;
+        let ct = table.grid()[1];
+        let dense = DramTensor::alloc_elem(
+            &mut self.dram_state()?.alloc,
+            table.rows * 32,
+            ct.div_ceil(32) * 32,
+            table.elem,
+        )?;
+        dense.set_pad(tensor::Pad::Undefined);
+        let units = self.spread_for(table.rows * ct);
+        let desc = crate::graph::OpDesc::new("dense_rows", [table], [&dense]);
+        let copied = crate::index::dense_rows_jobs(table, &dense, units)
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
+        let out = copied.and_then(|()| {
+            let alloc = &mut self.dram_state()?.alloc;
+            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)
+        });
+        let out = out.and_then(|out| {
+            let units = self.spread_for(out.grid()[0] * ct);
+            let desc = crate::graph::OpDesc::new("select_dense", [&dense, indices], [&out]);
+            let jobs = crate::index::select_dense_jobs(&dense, table.rows, indices, &out, units);
+            match jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)) {
+                Ok(()) => Ok(out),
+                Err(error) => {
+                    self.dram_state()?.alloc.free(&out.placement);
+                    Err(error)
+                }
+            }
+        });
+        self.free(dense)?;
+        let out = out?;
+        out.set_pad(match table.pad() {
+            tensor::Pad::Zero => tensor::Pad::Zero,
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(out)
+    }
+
+    /// [`Session::select_rows`] by face rows, two 64-byte reads a tile column of each pick.
+    pub fn select_face_rows(
         &mut self,
         table: &DramTensor,
         indices: &DramTensor,

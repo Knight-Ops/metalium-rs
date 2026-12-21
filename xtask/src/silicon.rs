@@ -423,6 +423,8 @@ pub const SMOKE: &[&str] = &[
     // select (`step171`) took the embedding lookup from 15 s a token to 0.3 ms; the BF16 gate (229 s) is not,
     // as the BF16 lookup still stages its table (roadmap, "Gather without staging").
     "step171_select_rows::",
+    // The same through a dense copy of the table, where its rows are picked many times over.
+    "step368_dense_select::",
     // Chunk-free convolution and max pooling (roadmap Track 2 item 2): the tap select, then
     // one product a convolution and one fold a pool, on NHWC views.
     "step178_select_taps::",

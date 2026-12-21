@@ -227,6 +227,176 @@ impl ProfileReport {
     }
 }
 
+/// What core B asked of the memory and of its own L1 on one unit in one op, counted from the trace:
+/// its GDDR reads by size ([`super::READ_SIZES`]), those of entries of their own as against those a record
+/// expands, and its other moves by kind. B's cost is per request more than per byte, so the counts say
+/// which requests an op's mover time went to ([`ProfileReport::requests_table`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Requests {
+    /// GDDR reads of up to 64 bytes, up to 1 KB, up to a tile slot, and larger.
+    pub sizes: [u64; 4],
+    /// Of `sizes`, the reads that are entries of their own, not a record's.
+    pub plain: [u64; 4],
+    /// Moves between L1s, its own or another tile's.
+    pub l1: u64,
+    /// Copies, fills, picks and tilizing within its own L1.
+    pub copies: u64,
+    /// Credits and dataflow entries.
+    pub credits: u64,
+}
+
+impl Requests {
+    /// The classes of [`Requests::sizes`], by the largest request each holds.
+    pub const SIZES: [&'static str; 4] = [
+        "64 B or less",
+        "65 B to 1 KB",
+        "to a tile (4,160 B)",
+        "larger",
+    ];
+
+    /// Core B's on the unit whose counts are `b`.
+    pub fn of(b: &OpBytes) -> Requests {
+        use super::entries::{Core, Kind};
+        let s = &b.sizes;
+        let slots = |k: Kind| u64::from(b.slots[Core::B as usize][k as usize]);
+        Requests {
+            sizes: [s[0], s[1] + s[2], s[3], s[4..].iter().sum()],
+            plain: {
+                let p = &b.plain_sizes;
+                [p[0], p[1] + p[2], p[3], p[4..].iter().sum()]
+            },
+            l1: slots(Kind::L1),
+            copies: slots(Kind::Copy),
+            credits: slots(Kind::Credit),
+        }
+    }
+
+    /// Of `o`, on unit `u`; none where the trace does not say.
+    pub fn on(o: &OpInfo, u: u16) -> Option<Requests> {
+        o.unit_bytes
+            .iter()
+            .find(|(v, _)| *v == u)
+            .map(|(_, b)| Requests::of(b))
+    }
+
+    pub fn reads(&self) -> u64 {
+        self.sizes.iter().sum()
+    }
+
+    pub fn add(&mut self, o: &Requests) {
+        for (a, b) in self.sizes.iter_mut().zip(o.sizes) {
+            *a += b;
+        }
+        for (a, b) in self.plain.iter_mut().zip(o.plain) {
+            *a += b;
+        }
+        self.l1 += o.l1;
+        self.copies += o.copies;
+        self.credits += o.credits;
+    }
+}
+
+impl ProfileReport {
+    /// Which requests each op's mover time went to: on the unit whose row says it worked longest
+    /// ([`super::waits::OpWork::middle`]), its requests by size and its other entries by kind, counted
+    /// from the trace, beside the sums B kept there. Counts, not rates: what a request of each kind
+    /// costs is for the sums to say, not this table.
+    pub(super) fn requests_table(&self, out: &mut String, t: &TraceSamples) {
+        use tt_isa::dm::b_totals::What;
+        #[derive(Default)]
+        struct Sum {
+            ops: u64,
+            req: Requests,
+            records: i64,
+            rest: i64,
+            room: i64,
+        }
+        let mut labels: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
+        let mut all = Sum::default();
+        for (o, w) in t.ops.iter().zip(&t.waits) {
+            let Some(m) = w.middle() else { continue };
+            let Some(req) = Requests::on(o, m.unit) else {
+                continue;
+            };
+            let rest = m.rest().unwrap_or(0);
+            for s in [labels.entry((o.label, o.what)).or_default(), &mut all] {
+                s.ops += 1;
+                s.req.add(&req);
+                s.records += m.sums[What::Records as usize] as i64;
+                s.room += m.sums[What::Room as usize] as i64;
+                s.rest += rest;
+            }
+        }
+        let reads = all.req.reads();
+        if all.ops == 0 || reads + all.req.l1 + all.req.copies == 0 {
+            return;
+        }
+        let ms = |v: i64| v as f64 * self.us(1) / 1e3;
+        let _ = writeln!(
+            out,
+            "\nWhich requests the mover's time went to: on each op's unit that worked longest (as \
+             above), its requests counted from the trace ({} ops). B's cost is per request more than \
+             per byte. Its sums there: expanding records and issuing them {:.2} ms, single entries and \
+             stepping through the list {:.2} ms, waiting for room for more reads {:.2} ms.\n\n\
+             | request | how many | share | entries of their own | in records |\n\
+             |---|--:|--:|--:|--:|",
+            all.ops,
+            ms(all.records),
+            ms(all.rest),
+            ms(all.room),
+        );
+        for (k, name) in Requests::SIZES.iter().enumerate() {
+            let n = all.req.sizes[k];
+            let _ = writeln!(
+                out,
+                "| GDDR reads, {name} | {n} | {:.0}% | {} | {} |",
+                100.0 * n as f64 / reads.max(1) as f64,
+                all.req.plain[k],
+                n - all.req.plain[k]
+            );
+        }
+        let _ = writeln!(
+            out,
+            "| L1 moves | {} | | {} | |\n| local copies, fills, picks, tilizing | {} | | {} | |\n\
+             | credits and dataflow entries | {} | | {} | |",
+            all.req.l1,
+            all.req.l1,
+            all.req.copies,
+            all.req.copies,
+            all.req.credits,
+            all.req.credits
+        );
+        let mut v: Vec<_> = labels.into_iter().collect();
+        v.sort_by_key(|(_, s)| std::cmp::Reverse(s.records + s.rest));
+        out.push_str(
+            "\nThe classes of ops whose records and single entries took B longest, on that unit:\n\n\
+             | ops | how many | records ms | single entries ms | room ms | reads to 64 B | to 1 KB | \
+             to a tile | larger | plain reads | L1 moves | copies | credits |\n\
+             |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
+        );
+        for ((label, what), s) in v.into_iter().take(12) {
+            let r = &s.req;
+            let _ = writeln!(
+                out,
+                "| {} ({what}) | {} | {:.2} | {:.2} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                named(label),
+                s.ops,
+                ms(s.records),
+                ms(s.rest),
+                ms(s.room),
+                r.sizes[0],
+                r.sizes[1],
+                r.sizes[2],
+                r.sizes[3],
+                r.plain.iter().sum::<u64>(),
+                r.l1,
+                r.copies,
+                r.credits
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::*;
@@ -294,5 +464,74 @@ mod tests {
         let mut out = String::new();
         ProfileReport::default().reads_line(&mut out, &t);
         assert_eq!(out, "Reads a replay: 1.00 M, 80% of them of 64 bytes or less; 100% of those from 4 ops (most: `gather`).\n\n");
+    }
+    /// A read that is an entry of its own is told from a record's by size, and B's other moves by
+    /// kind; NC's entries are not B's requests.
+    #[test]
+    fn a_units_requests_are_counted_by_size_and_kind() {
+        let read = |len| [op::READ, 0, 0, 0x1000, 0x2_0000, len, 0, 0];
+        let l1 = [op::READ_L1, 1, 2, 0x1000, 0x2000, 64, 0, 0];
+        let copy = [op::COPY_WORDS, 0, 0, 0, 0, 16, 0, 0];
+        let mut b = OpBytes::default();
+        b.count_on(
+            &[read(64), read(64), read(4160), read(16384), l1, copy],
+            Some((1, 2)),
+            entries::Core::B,
+            None,
+        );
+        b.count_on(&[copy, l1], Some((1, 2)), entries::Core::Nc, None);
+        let r = Requests::of(&b);
+        assert_eq!(r.sizes, [2, 0, 1, 1]);
+        assert_eq!(r.plain, r.sizes);
+        assert_eq!((r.l1, r.copies, r.credits), (1, 1, 0));
+        // A record's reads are in `sizes` and not in `plain`.
+        b.sizes[0] += 5;
+        assert_eq!(Requests::of(&b).sizes[0] - Requests::of(&b).plain[0], 5);
+    }
+
+    /// The table reads each op on the unit its row says worked longest, not on another.
+    #[test]
+    fn the_requests_table_reads_the_slowest_unit() {
+        use super::super::waits::{OpWork, UnitWork};
+        let read = |len| [op::READ, 0, 0, 0x1000, 0x2_0000, len, 0, 0];
+        let (mut slow, mut other) = (OpBytes::default(), OpBytes::default());
+        slow.count(&[read(64), read(64), read(64)]);
+        other.count(&[read(4160)]);
+        let op = OpInfo {
+            label: "float_select",
+            what: "resident row select",
+            unit_bytes: vec![(3, other), (7, slow)],
+            ..OpInfo::default()
+        };
+        let mut sums = [0; tt_isa::dm::b_totals::COUNT];
+        sums[tt_isa::dm::b_totals::What::Records as usize] = 1_350_000;
+        let work = UnitWork {
+            unit: 7,
+            busy: 2_000_000,
+            sums,
+            ..UnitWork::default()
+        };
+        let t = TraceSamples {
+            ops: vec![op],
+            waits: vec![OpWork {
+                slowest: vec![work],
+                ..OpWork::default()
+            }],
+            ..TraceSamples::default()
+        };
+        let mut out = String::new();
+        ProfileReport::default().requests_table(&mut out, &t);
+        assert!(
+            out.contains("| GDDR reads, 64 B or less | 3 | 100% | 3 | 0 |"),
+            "{out}"
+        );
+        assert!(
+            out.contains("| GDDR reads, to a tile (4,160 B) | 0 | 0% |"),
+            "{out}"
+        );
+        assert!(
+            out.contains("| float_select (resident row select) | 1 |"),
+            "{out}"
+        );
     }
 }

@@ -280,6 +280,180 @@ pub(crate) fn select_rows_jobs(
     select_taps_jobs(table, indices, table.rows, output, units)
 }
 
+/// Tile columns a [`select_dense_jobs`] batch gathers: each pick's are one 2 KB read.
+const DENSE_TILES: usize = 16;
+
+/// Whether a row select of `n` picks from a table of `rows` is faster through a dense copy of the
+/// table ([`dense_rows_jobs`], [`select_dense_jobs`]) than by face rows: where a row is picked four
+/// times or more on average. A tile column of one row costs B about 0.96 us to copy; of one pick,
+/// about 0.36 us as two face rows (0.18 us each) and 0.1 us as a share of a tilize and a read
+/// (card 0, `1797794375`, `1797795006`, `step58_tile_layout`).
+pub fn dense_pays(n: usize, rows: usize) -> bool {
+    n >= 4 * rows
+}
+
+/// `table`'s rows laid dense: `[table.rows, s]` slots, `s = ceil(tile columns / 32)`, row `r`'s
+/// 32-bit datums in order in the slots of tile row `r`, 1,024 each. Its whole tile columns, so the
+/// padding past `table.cols` goes along. Not a tensor of rows and columns: only
+/// [`select_dense_jobs`] reads it.
+pub(crate) fn dense_rows_jobs(
+    table: &DramTensor,
+    dense: &DramTensor,
+    units: usize,
+) -> Result<Vec<Job>> {
+    let (rows, ct) = (table.rows, table.grid()[1]);
+    if dense.grid() != [rows, ct.div_ceil(32)] || dense.elem != table.elem {
+        return Err(TensorError::Shape(
+            "a dense copy has a slot a row for every 32 tile columns".into(),
+        ));
+    }
+    crate::tensor::face_row_jobs(
+        table,
+        rows * ct,
+        |item| (item / ct, item % ct),
+        |item, half| {
+            let (r, j) = (item / ct, item % ct);
+            let at = TILE_DATA + (j % 32) as u64 * 128 + half * 64;
+            Some((dense.tile(r, j / 32), at))
+        },
+        None,
+        units,
+        "rows laid dense",
+    )
+}
+
+/// [`select_rows_jobs`] from `table`'s dense copy ([`dense_rows_jobs`]), bit for bit the same
+/// output: each batch reads a tile of 32 indices and, for up to [`DENSE_TILES`] tile columns, each
+/// pick's datums in one read ([`record::SELECT_ROWS_DENSE`]) into a row-major block, which B lays
+/// out as tiles ([`op::TILIZE`]) and NC writes. `rows` the table's, which an index may not reach.
+pub(crate) fn select_dense_jobs(
+    dense: &DramTensor,
+    rows: usize,
+    indices: &DramTensor,
+    output: &DramTensor,
+    units: usize,
+) -> Result<Vec<Job>> {
+    indices.expect("resident row select indices", Elem::I32)?;
+    let n = indices.cols;
+    let [ort, ct] = output.grid();
+    if indices.rows != 1
+        || n == 0
+        || output.rows != n
+        || rows == 0
+        || rows > i32::MAX as usize
+        || dense.grid() != [rows, ct.div_ceil(32)]
+        || output.elem != dense.elem
+    {
+        return Err(TensorError::Shape(
+            "a row select from a dense copy needs [1, n] indices and an [n, cols] output of the \
+             table's"
+                .into(),
+        ));
+    }
+    let block = DENSE_TILES as u64 * 32 * 128;
+    let mut req = crate::l1::Requirements::new(1);
+    let idx = req.scratch("row select index tile", TILE_SLOT, 64, 0..1);
+    let rows_at = req.scratch("row select dense rows", block + 64, 64, 0..1);
+    let slots = req.scratch(
+        "row select staged tiles",
+        2 * DENSE_TILES as u64 * TILE_SLOT,
+        64,
+        0..1,
+    );
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
+    // A GDDR read's two ends are congruent mod 64, and a slot's datums start at `TILE_DATA`.
+    let rows_at = layout.addr(rows_at) + TILE_DATA;
+    // The mover does not check the record's slots against the data arena: this does.
+    if !tt_isa::l1::DATA.contains(idx, TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(rows_at, block)
+        || !tt_isa::l1::DATA.contains(stage, 2 * DENSE_TILES as u64 * TILE_SLOT)
+    {
+        return Err(TensorError::Shape(
+            "the row select's slots are outside the data arena".into(),
+        ));
+    }
+    // As wide as leaves every unit a batch, a power of two so that none is in two slots.
+    let width = ct
+        .div_ceil((units.max(1) / ort.max(1)).max(1))
+        .clamp(1, DENSE_TILES);
+    let width = 1 << width.ilog2();
+    let groups = ct.div_ceil(width);
+    let dense_ref = dense.tensor_ref().encode();
+    let batch = |b: usize, item: usize| {
+        let (oi, j0) = (item / groups, item % groups * width);
+        let cols = width.min(ct - j0);
+        let count = 32.min(n - oi * 32) as u32;
+        let first = stage + (b % 2 * DENSE_TILES) as u64 * TILE_SLOT;
+        let range = indices.tile(0, oi);
+        let mut read = vec![
+            [
+                op::READ,
+                range.channel().index() as u32,
+                0,
+                range.offset() as u32,
+                idx as u32,
+                range.len() as u32,
+                0,
+                0,
+            ],
+            [
+                record::SELECT_ROWS,
+                idx as u32,
+                count,
+                rows as u32,
+                (j0 / 32) as u32,
+                cols as u32,
+                rows_at as u32,
+                record::SELECT_ROWS_DENSE | ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT,
+            ],
+        ];
+        read.extend(dense_ref);
+        let slot = |k: usize| first + k as u64 * TILE_SLOT + TILE_DATA;
+        // Each waits for the reads before it; rows past `count` are zero.
+        read.extend((0..cols).map(|k| {
+            [
+                op::TILIZE,
+                (rows_at + k as u64 * 128) as u32,
+                cols as u32 * 128,
+                slot(k) as u32,
+                fill::param(count, 32),
+                0,
+                0,
+                0,
+            ]
+        }));
+        let write = (0..cols)
+            .map(|k| {
+                let to = output.tile(oi, j0 + k);
+                [
+                    op::WRITE,
+                    to.channel().index() as u32,
+                    k as u32 % tt_isa::dram::PORTS as u32,
+                    (to.offset() + TILE_DATA) as u32,
+                    slot(k) as u32,
+                    4096,
+                    0,
+                    0,
+                ]
+            })
+            .collect();
+        TransferBatch { read, write }
+    };
+    Ok(runs(ort * groups, units, SELECT_BATCHES)
+        .into_iter()
+        .map(|run| {
+            vec![Step::Transfer {
+                what: "row select from dense rows",
+                depth: 2,
+                batches: run.enumerate().map(|(b, item)| batch(b, item)).collect(),
+            }]
+        })
+        .collect())
+}
+
 /// The columns of a [`select_taps_jobs`] output for `taps` taps of `table`:
 /// every tap but the last a whole number of tile columns, so each tap's
 /// first column is a tile's.
