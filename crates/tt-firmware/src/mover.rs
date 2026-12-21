@@ -158,24 +158,7 @@ fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> bool {
             }
         };
         issued_any = true;
-        let issued = Descriptor::decode(usable, e[0], e[1], e[2], e[3], e[4], e[5]).and_then(|d| {
-            let port = d.range.channel().port_for(Niu::Noc0, d.port);
-            let mv = DramMove::new(d.range, port, d.l1, false, me, PREFETCH_TXN, Niu::Noc0)
-                .map_err(|_| dm::error::ALIGNMENT)?;
-            for r in mv.words() {
-                noc::issue_dram_on::<false>(
-                    r.targ,
-                    r.targ_hi,
-                    r.ret,
-                    r.ret_hi,
-                    r.tag,
-                    r.ctrl,
-                    r.len,
-                    PREFETCH_TXN,
-                );
-            }
-            Ok(())
-        });
+        let issued = read_general(me, usable, &e, PREFETCH_TXN, false);
         if let Err(code) = issued {
             pump_fail(code);
             return issued_any;
@@ -231,26 +214,17 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
                 // reader section starts at `offset`, which no later look's `after` lies below.
                 unsafe { SCANNED = i };
                 let entries = count.min(dm::TRACE_CHUNK_ENTRIES);
-                let issued = Descriptor::decode(
-                    usable,
+                let e = [
                     op::READ,
                     channel,
                     0,
                     offset,
                     tt_isa::dataflow::AHEAD_CHUNK as u32,
                     entries * dm::ENTRY_BYTES as u32,
-                )
-                .and_then(|d| {
-                    let port = d.range.channel().port_for(Niu::Noc0, d.port);
-                    let mv = DramMove::new(d.range, port, d.l1, false, me, FETCH_TXN, Niu::Noc0)
-                        .map_err(|_| dm::error::ALIGNMENT)?;
-                    for r in mv.words() {
-                        noc::issue_dram_on::<false>(
-                            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, FETCH_TXN,
-                        );
-                    }
-                    Ok(())
-                });
+                    0,
+                    0,
+                ];
+                let issued = read_general(me, usable, &e, FETCH_TXN, false);
                 // A read the descriptor refuses is left for the pair's own fetch to refuse.
                 if issued.is_ok() {
                     unsafe { AHEAD = Some([channel, offset, entries]) };
@@ -430,8 +404,7 @@ fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
 #[link_section = ".text.hot"]
 fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     if !IS_NC && d.op == op::READ {
-        let port = d.range.channel().port_for(Niu::Noc0, d.port);
-        return issue_via::<false>(me, d, port);
+        return read_move(me, d, read_txn(), noc::read_fast());
     }
     // B only reads and NC only writes (`Mover::permits`): the write path is
     // NC's alone, and NC has no read path.
@@ -814,8 +787,60 @@ fn issue_request(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
         noc::room_for_read(txn);
         noc::issue_read(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
     } else {
-        noc::issue_dram_on::<false>(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
+        noc::issue_dram_read(r, txn);
     }
+}
+
+/// A list's plain READ entry `w` on RISCV B: checked and encoded once by
+/// [`dm::ReadPlan::read_from`], the endpoint looked up, as a record's tile reads are. A read of no
+/// bytes or of more than one request, and every read on the fast read path, go to
+/// [`read_general`], which refuses, splits or issues them as before. Every refusal is
+/// `Entry::decode`'s, code for code (`tt_isa::dm`'s tests hold the two equal).
+#[inline(always)]
+fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
+    let txn = read_txn();
+    if noc::read_fast() {
+        return read_general(me, usable, w, txn, true);
+    }
+    let plan = dm::ReadPlan::new(usable, me, txn);
+    match plan.read_from(read_table(usable), w[1], w[2], w[3], w[4], w[5])? {
+        Some(r) => noc::issue_dram_read(r, txn),
+        None => return read_general(me, usable, w, txn, false),
+    }
+    Ok(())
+}
+
+/// A plain READ by the general path: decoded ([`Descriptor::decode`]), then a whole move: the
+/// prefetch's reads, a record's that its plan leaves, and a list's on the fast read path.
+#[cold]
+#[inline(never)]
+fn read_general(
+    me: (u8, u8),
+    usable: u32,
+    w: &[u32; 8],
+    txn: TxnId,
+    fast: bool,
+) -> Result<(), u32> {
+    let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], w[4], w[5])?;
+    read_move(me, d, txn, fast)
+}
+
+/// A checked descriptor's read on RISCV B, of any length: through the port of its channel that
+/// NoC #0 owns, in requests of at most 16 KiB.
+#[inline(never)]
+fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId, fast: bool) -> Result<(), u32> {
+    let port = d.range.channel().port_for(Niu::Noc0, d.port);
+    let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
+        .map_err(|_| dm::error::ALIGNMENT)?;
+    for r in mv.words() {
+        if fast {
+            noc::room_for_read(txn);
+            noc::issue_read(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
+        } else {
+            noc::issue_dram_read(r, txn);
+        }
+    }
+    Ok(())
 }
 
 /// The prefetch ID's cap the host set (`dm::PREFETCH_CAP`, 0 for `dm::TILE_IN_FLIGHT_CAP`).
@@ -2615,7 +2640,12 @@ fn run_entries_based(
                 nc_log(dm::nc_log::tag_for(&head));
             }
             if n == 1 {
-                if let Err(code) = exec(me, usable, head) {
+                let ran = if !IS_NC && head[0] == op::READ {
+                    read_one(me, usable, &head)
+                } else {
+                    exec(me, usable, head)
+                };
+                if let Err(code) = ran {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
@@ -2681,6 +2711,13 @@ fn run_entries_based(
 #[link_section = ".text.hot"]
 #[inline(never)]
 fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
+    if !IS_NC {
+        return if e[0] == op::READ {
+            read_general(me, usable, &e, read_txn(), noc::read_fast())
+        } else {
+            exec(me, usable, e)
+        };
+    }
     if e[0] == op::READ || e[0] == op::WRITE {
         issue(
             me,

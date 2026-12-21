@@ -733,7 +733,6 @@ pub mod noc {
         len: u32,
         txn: TxnId,
     ) {
-        use initiator::*;
         let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
         if NOC1 {
             *noc1_used() = true;
@@ -743,6 +742,25 @@ pub mod noc {
         if in_flight(niu, txn).at_cap() {
             make_room(niu, txn);
         }
+        write_request(niu, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
+    }
+
+    /// One request's registers, its command and its count in flight: the one body of
+    /// [`issue_dram_on`] and [`issue_dram_read`], so that the two cannot send different requests.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_request(
+        niu: Niu,
+        targ: u32,
+        targ_hi: u32,
+        ret: u32,
+        ret_hi: u32,
+        tag: u32,
+        ctrl: u32,
+        len: u32,
+        txn: TxnId,
+    ) {
+        use initiator::*;
         // SAFETY: as `issue_on`.
         unsafe {
             until_free(reg(niu, CMD_CTRL), txn);
@@ -760,6 +778,33 @@ pub mod noc {
             let _ = read_volatile(reg(niu, CMD_CTRL));
         }
         in_flight(niu, txn).after_issue();
+    }
+
+    /// RISCV B's [`issue_dram_on`] for a GDDR read on NoC #0: the same request, with room under
+    /// `txn`'s cap made here, in the caller, so that [`write_read`] calls nothing and saves no
+    /// registers. NC and the probe images keep [`issue_dram_on`].
+    #[inline(always)]
+    pub fn issue_dram_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
+        room_for_read(txn);
+        write_read(
+            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_read(
+        targ: u32,
+        targ_hi: u32,
+        ret: u32,
+        ret_hi: u32,
+        tag: u32,
+        ctrl: u32,
+        len: u32,
+        txn: TxnId,
+    ) {
+        count_read(len);
+        write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
     }
 
     /// What request initiator 1 of NoC #0 holds for the fast read path

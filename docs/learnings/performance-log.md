@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B: the MoE dispatch reads each pick's row in one piece, four layers, kept](#qwen4-35b-a3b-the-moe-dispatch-reads-each-picks-row-in-one-piece-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | a dense copy of the tokens' rows and one read a pick: the op 2.11 -> 0.91 ms at 256 rows, 8k prefill -5.0%, decode flat |
+| [The mover: a list's plain read takes the records' checked request, kept](#the-mover-a-lists-plain-read-takes-the-records-checked-request-kept-2026-12-20-card-0) | 2026-12-20 | a plain read costs RISCV B 194 cycles alone, not 396: Qwen4's four layers, 8k prefill 3,534 -> 3,425 ms (-3.0%), decode flat |
 | [Qwen4-35B-A3B: the layer pipeline with the key selection and the measured blocks, the whole model](#qwen4-35b-a3b-the-layer-pipeline-with-the-key-selection-and-the-measured-blocks-the-whole-model-2026-12-20-cards-0-and-1) | 2026-12-20 | 8k prefill 16.21 -> 12.98 -> 12.24 s at 256 rows, 9.88 s at 512; decode 84.3 -> 61.8 ms; blocks pinned from files, not the default |
 | [Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept](#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | ~90 ops with four sorts are one kernel: decode 10.76 -> 8.92 ms (-17.1%), 8k prefill 3,212 -> 3,078 ms (-4.2%); the mask fix under it, timed apart, prefill -6.2% |
 | [Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept](#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a page without picks names a block past the last and is skipped: 8k prefill 4,790 -> 4,638 ms (-3.2%), decode flat; one-card layers with no zero block only |
@@ -629,6 +630,51 @@ A main `9fe8be15`, B with the dense dispatch `c9ef7f68`):
   gates and this Qwen4 A/B.
 - **The mover's room.** The first form grew `dm_b` by 464 bytes and overflowed its profiled image; the host now names the slot and the
   first column, and the dense and face reads share one loop: +152 bytes over main's plain image.
+
+## The mover: a list's plain read takes the records' checked request, kept (2026-12-20, card 0)
+
+A plain `READ` in a list cost RISCV B about 360 cycles in the ordinary image (396 in the profile image), where a record's tile read of
+the same kind cost about a third of that. It went through `exec`'s frame and `Entry::decode`, checked its range and alignment again in
+`DramMove::new`, worked out its port again and looped over its one request, and `issue_dram_on` saved registers around a wait for room
+it rarely needs. Now a one-request read in a list is made as a record's reads are: `ReadPlan::read_from` with the chip's endpoint
+table, each check once, then RISCV B's own issue. Every check stays; a host test holds the new path to the old one request for
+request and refusal for refusal.
+
+An entry alone, profile image, card 0 (`step403_mover_totals::what_an_entry_costs_alone`, cycles in no sum):
+
+| entry | before | after |
+|---|--:|--:|
+| read 64 / 1,152 / 4,160 bytes | 394.3 / 396.3 / 395.5 | **193.7 / 194.4 / 194.3** |
+| copy 2 / 16 words | 224.8 / 226.2 | 225.6 / 227.0 |
+| read 64 / 4,096 bytes of L1 | 349.0 / 350.2 | 350.9 / 351.2 |
+| credit | 248.6 | 252.6 |
+| output released | 170.9 | 171.8 |
+| wait, nothing in flight | 193.6 | 196.7 |
+| fill a whole tile's padding | 220.5 | 221.9 |
+
+Runs `1797805395` (before), `1797805396` (after). The kill line was the owner's 230 cycles in the ordinary image, 266 in this one.
+
+Qwen4's first four layers, card 0, performance contract, cache 8,704, 256-row chunks, A B B A on a quiet host:
+
+| | before | after | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 3,528.1, 3,539.9 | 3,427.7, 3,422.6 | **-3.0%**, every run of the change under every run without |
+| decode step, ms | 10.821, 10.726 | 10.794, 10.777 | +0.11%, not apart |
+
+Runs `1797805516`, `1797805928` (before), `1797805673`, `1797805824` (after); each arm gave the same tokens twice. Both arms stand on
+main `322e7b33` without the mask fix (`fb9ab6d9`), so their prefill is not the scoreboard's: from the selection's runs, main with
+neither change would be about 3,212 / 0.938 = 3,424 ms, and this base measured 3,534, about 3% more. The comparison holds, since both
+arms share it. `step172_encoded_reads` and `step173_mover_differential` passed on the card with the change.
+
+**Against the filing.** The read alone was filed at about 250 cycles (225 to 275) and came in at 194: a saving of 201 cycles a read,
+not 147. Prefill was filed at -0.9% (-0.4 to -1.7) and came in at -3.0%; decode at -1% (0 to -3) and came in flat. The per-read
+saving explains a factor of 1.37 of the prefill's; the other ~2.2 is in the share the filing took, the plain reads' count priced
+inside the mover's 201 ms of issuing a chunk. Two profiles of the four layers, one an arm, would say which: the mover's own work
+(plain reads issued times their cost alone, the single moves' total and what is left of it, waiting for memory) and the barrier and
+writer-wait parts, in case the saving also shortens the path on which the next op waits for B.
+
+**Not run:** the whole model. Filed for its next run (two cards, the layer pipeline, twenty layers a card, 8,192 tokens at 256-row
+chunks): prefill -3% (-1.5 to -4%) against the same window's run without it, decode within 1%.
 
 ## Qwen4-35B-A3B: the key groups a query leaves out chosen by one op, four layers, kept (2026-12-20, card 0)
 

@@ -198,3 +198,87 @@ fn a_consistent_but_wrong_entry_is_a_mismatch() {
         m.stop(d, &w).unwrap();
     });
 }
+
+/// RISCV B's own read issue (`noc::issue_dram_read`, the mover's) and `noc::issue_dram_on` (NC's and the
+/// probe images') must send the same request for the same read: one body writes both, and this holds
+/// them to it. The same read goes through the mover as a list's plain `READ`, then through `read_loop_b`,
+/// which sends the host's own encoding of it (`tt_tests::read_loop::request`) by `issue_dram_on`; after
+/// each, the host reads the ten registers of request initiator 0 that a read writes. Simulator only: no host read of a tile's
+/// NoC interface registers has been tried on a card, and none is needed there.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn the_movers_read_sets_the_initiator_as_issue_dram_on_does() {
+    use tt_isa::noc::niu::initiator::*;
+    use tt_tests::read_loop::{go, hold, load, request, wait, Run};
+    const NIU0: u64 = 0xFFB2_0000;
+    // Not `BRCST_EXCLUDE`, which neither writes and the simulator refuses to read (ttsim-divergence.md).
+    const REGISTERS: [u64; 10] = [
+        TARG_ADDR_LO,
+        TARG_ADDR_MID,
+        TARG_ADDR_HI,
+        RET_ADDR_LO,
+        RET_ADDR_MID,
+        RET_ADDR_HI,
+        PACKET_TAG,
+        CTRL,
+        AT_LEN_BE,
+        AT_DATA,
+    ];
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
+        let dram = d.dram_grid(&w).unwrap();
+        fill_dram(d, &w, &w4);
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let registers = |d: &mut Dev<'_>| REGISTERS.map(|r| d.read32(&w, t, NIU0 + r).unwrap());
+        // Channel, port, offset into the region, offset into the window, bytes: one request each, odd but
+        // congruent addresses among them.
+        let mut seen = Vec::new();
+        for (c, port, off, at, len) in [
+            (3u8, 0u8, 0x1000u64, 0u32, 4096u32),
+            (5, 2, 0x2041, 0x41, 2112),
+            (0, 1, 0x40, 0x1_0000, 64),
+            (7, 0, 0, 0x8000, 16384),
+            (2, 1, 0x123, 0x23, 63),
+        ] {
+            let mut m = start(d, &w);
+            let entry = [
+                op::READ,
+                c as u32,
+                port as u32,
+                (DRAM_AT + off) as u32,
+                L1_AT + at,
+                len,
+                0,
+                0,
+            ];
+            run(d, &w, &mut m, &[entry]);
+            let movers = registers(d);
+            m.stop(d, &w).unwrap();
+            let r = request(&dram, t, c, port, DRAM_AT + off, L1_AT + at, len);
+            let window = L1_AT..L1_AT + WINDOW as u32;
+            load(
+                d,
+                &w,
+                t,
+                &Run {
+                    requests: &[r],
+                    window,
+                    passes: 1,
+                    reps: 1,
+                    cap: 0,
+                },
+            );
+            go(d, &w, t, 1);
+            wait(d, &w, t, 1).unwrap();
+            let probes = registers(d);
+            hold(d, &w, t);
+            assert_eq!(movers, probes, "channel {c} port {port} {off:#x} {len}");
+            // The registers are the read's, not something either left behind.
+            assert_eq!((movers[0], movers[3], movers[8]), (r.targ, r.ret, r.len));
+            seen.push(movers);
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 5, "two reads left the same registers");
+    });
+}

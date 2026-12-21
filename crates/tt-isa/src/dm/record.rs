@@ -285,7 +285,7 @@ impl PrefetchCursor {
 /// Each read in turn (a refusal where [`expand_reads`] would refuse), then `None`.
 impl Iterator for PrefetchCursor {
     type Item = Result<[u32; 8], u32>;
-
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.next >= self.reads() {
             return None;
