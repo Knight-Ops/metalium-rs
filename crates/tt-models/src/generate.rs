@@ -513,6 +513,10 @@ pub fn check_sampler(sampler: &Sampler) -> Result<(), GenerateError> {
 pub struct Tokens {
     /// Wall time of each forward pass, the prompt's first, including reading its token back.
     pub times: Vec<Duration>,
+    /// Of each of [`Self::times`], the profile mode's reading its stamps back
+    /// (`burn_tt::profile::readback_took`): zero unprofiled. A profiled pass's time is not its
+    /// time without the profile.
+    pub readback: Vec<Duration>,
     pub tokens: Vec<i32>,
 }
 
@@ -2142,16 +2146,19 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         };
         let mut out = Tokens {
             times: Vec::with_capacity(steps),
+            readback: Vec::with_capacity(steps),
             tokens: Vec::with_capacity(steps),
         };
-        let t0 = Instant::now();
+        let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
         let mut next = self.prefill_token(prompt, &mut draws)?;
         out.times.push(t0.elapsed());
+        out.readback.push(burn_tt::profile::readback_took() - r0);
         out.tokens.push(next);
         for step in 1..steps {
-            let t0 = Instant::now();
+            let (t0, r0) = (Instant::now(), burn_tt::profile::readback_took());
             next = self.decode_token(next, prompt.len() + step - 1, &mut draws)?;
             out.times.push(t0.elapsed());
+            out.readback.push(burn_tt::profile::readback_took() - r0);
             out.tokens.push(next);
         }
         Ok(out)

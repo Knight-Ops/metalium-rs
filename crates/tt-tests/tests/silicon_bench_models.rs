@@ -2782,7 +2782,7 @@ fn inkling_traced_generation() {
                     .cycle()
                     .take(prefill_len)
                     .collect();
-                let (mut first, mut after) = (Vec::new(), Vec::new());
+                let (mut first, mut after, mut readback) = (Vec::new(), Vec::new(), Vec::new());
                 for i in 0..prefills {
                     let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
                     if i == 0 {
@@ -2790,9 +2790,10 @@ fn inkling_traced_generation() {
                         eprintln!("tokens after {prefill_len}: {:?}", run.tokens);
                     }
                     first.push(run.times[0].as_secs_f64() * 1e3);
+                    readback.push(run.readback[0].as_secs_f64() * 1e3);
                     after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
                 }
-                let steady = report_prefills(&name, prefill_len, &first);
+                let steady = report_prefills(&name, prefill_len, &first, &readback);
                 screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
                 if deep > 0 {
                     report(
@@ -3195,18 +3196,19 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 // decode steps alternate as a server's requests do (a prefill after decode steps
                 // finds the program caches as they left them).
                 let deep: usize = env("TT_GEN_DEEP", "0").parse().unwrap();
-                let mut after = Vec::new();
+                let (mut after, mut readback) = (Vec::new(), Vec::new());
                 let first: Vec<f64> = (0..prefills)
                     .map(|_| {
                         evict();
                         let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
                         after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+                        readback.push(run.readback[0].as_secs_f64() * 1e3);
                         run.times[0].as_secs_f64() * 1e3
                     })
                     .collect();
                 let what = format!("{prefills} prefills of {prefill_len} tokens");
                 put_back = restored(put_back, &what);
-                let steady = report_prefills(&name, prefill_len, &first);
+                let steady = report_prefills(&name, prefill_len, &first, &readback);
                 screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
                 if deep > 0 {
                     report(
@@ -3284,10 +3286,21 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
 /// prefill, the median of the others (of the one there is, with a single prefill). A trace's first
 /// replays settle its program restores on the host (`Session::restore_programs`: 0.3 s of a
 /// 1,024-row chunked 8k prefill), which a median of two would report as the prefill. Three or more
-/// prefills give a steady median of two. Returns the steady median.
-fn report_prefills(name: &str, len: usize, times: &[f64]) -> f64 {
+/// prefills give a steady median of two. Returns the steady median. `readback`: of each of
+/// `times`, the profile mode's reading its stamps back (`Tokens::readback`), said beside each line
+/// of a profiled run: its walls are not timings.
+fn report_prefills(name: &str, len: usize, times: &[f64], readback: &[f64]) -> f64 {
     let steady = Stats::of(times.iter().skip(usize::from(times.len() > 1)).copied());
     let median = steady.median;
+    let profiled = readback.iter().any(|&r| r > 0.0);
+    let said = |which: &[f64]| {
+        let ms: Vec<String> = which.iter().map(|r| format!("{r:.0}")).collect();
+        println!(
+            "  (profiled: includes {} ms of read-back, which varies with each replay's stamp \
+             window; not a timing)",
+            ms.join(" / ")
+        );
+    };
     if times.len() > 1 {
         report(
             &format!("{name}, first prefill of {len} tokens, traced"),
@@ -3295,6 +3308,9 @@ fn report_prefills(name: &str, len: usize, times: &[f64]) -> f64 {
             "host",
             Stats::of([times[0]]),
         );
+        if profiled {
+            said(&readback[..1]);
+        }
     }
     report(
         &format!("{name}, prefill of {len} tokens, traced"),
@@ -3302,5 +3318,8 @@ fn report_prefills(name: &str, len: usize, times: &[f64]) -> f64 {
         "host",
         steady,
     );
+    if profiled {
+        said(&readback[usize::from(times.len() > 1)..]);
+    }
     median
 }
