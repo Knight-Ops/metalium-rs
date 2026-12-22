@@ -109,6 +109,8 @@ pub struct CostModel {
     pub l1_kb_us: f64,
     /// The card's arithmetic peak, TFLOP/s (120 tiles of the vendor's 774 for 140).
     pub peak_tflops: f64,
+    /// The SFPU's rate at F32 products, TFLOP/s card-wide ([`OpRow::sfpu_flops`]).
+    pub sfpu_tflops: f64,
     /// Fitted classes by name, the pooled fit as `*`; empty for the prior.
     pub classes: std::collections::BTreeMap<String, ClassCost>,
     /// Where the coefficients came from: `prior` or the fit's file.
@@ -198,6 +200,9 @@ impl CostModel {
             unit_kb_us: 0.0,
             l1_kb_us: 0.0468,
             peak_tflops: 663.0,
+            // The routers' F32 products (`burn_tt::row_products`): 1.07 GFLOP in 2.31 ms a
+            // layer, a 1,024-row chunk (profile `1797911835`, its meter taken off).
+            sfpu_tflops: 0.465,
             classes: Default::default(),
             source: "prior".into(),
         }
@@ -273,6 +278,7 @@ impl CostModel {
                 ("unit_kb_us", _) => m.unit_kb_us = v,
                 ("l1_kb_us", _) => m.l1_kb_us = v,
                 ("peak_tflops", _) => m.peak_tflops = v,
+                ("sfpu_tflops", _) => m.sfpu_tflops = v,
                 _ => return Err(format!("{source}: no coefficient `{k}`")),
             }
         }
@@ -294,13 +300,15 @@ impl CostModel {
                 slots += &format!(", {}.steps {}", core.name(), self.step_us[c]);
             }
             format!(
-                "{}: op_us {}{slots}, card_kb_us {}, unit_kb_us {}, l1_kb_us {}, peak_tflops {}",
+                "{}: op_us {}{slots}, card_kb_us {}, unit_kb_us {}, l1_kb_us {}, peak_tflops {}, \
+                 sfpu_tflops {}",
                 self.source,
                 self.op_us,
                 self.card_kb_us,
                 self.unit_kb_us,
                 self.l1_kb_us,
-                self.peak_tflops
+                self.peak_tflops,
+                self.sfpu_tflops
             )
         } else {
             format!("{}: {} classes fitted", self.source, self.classes.len())
@@ -332,7 +340,9 @@ impl CostModel {
         let bytes = self.card_kb_us * (op.gddr_read + op.gddr_write) as f64 / 1e3
             + self.unit_kb_us * op.unit_bytes_busiest as f64 / 1e3
             + self.l1_kb_us * op.l1_bytes_busiest as f64 / 1e3;
-        let compute = op.flops as f64 / (self.peak_tflops * 1e6);
+        let sfpu = op.sfpu_flops.min(op.flops);
+        let compute = (op.flops - sfpu) as f64 / (self.peak_tflops * 1e6)
+            + sfpu as f64 / (self.sfpu_tflops * 1e6);
         self.op_us + entries.max(bytes).max(compute)
     }
 }
@@ -557,6 +567,8 @@ pub struct OpRow {
     pub flops: u64,
     /// `flops` times each product's fidelity phases ([`tt_kernels::trace::OpCost::flop_phases`]).
     pub flop_phases: u64,
+    /// Of `flops`, those on the SFPU ([`tt_kernels::trace::OpCost::sfpu_flops`]).
+    pub sfpu_flops: u64,
     /// The profile mode's stamps it could make at `Detail::Ops` on its busiest unit: what a
     /// profiled span pays that a plan's entries do not show.
     pub stamps: u32,
@@ -630,6 +642,7 @@ impl OpRow {
             copies_busiest: busiest_of(|b| b.copies),
             flops: op.cost.flops,
             flop_phases: op.cost.flop_phases,
+            sfpu_flops: op.cost.sfpu_flops,
             stamps: op.stamps[0],
             est_us: 0.0,
         };
@@ -670,6 +683,7 @@ impl OpRow {
             "copies_busiest": self.copies_busiest,
             "flops": self.flops,
             "flop_phases": self.flop_phases,
+            "sfpu_flops": self.sfpu_flops,
             "stamps": self.stamps,
             "est_us": (self.est_us * 1e3).round() / 1e3,
         });
@@ -1100,6 +1114,18 @@ mod tests {
         let set = CostModel::parse("op_us 1\nb.read 0.5\nb.steps 0\nb.credit 0", "a file").unwrap();
         close(set.op_us(&entry_bound), 1.0 + 500.0);
         assert!(CostModel::parse("b.nothing 1", "a file").is_err());
+        // Products on the SFPU at its own rate: a GFLOP there is milliseconds, not microseconds.
+        let router = OpRow {
+            flops: 1_000_000_000,
+            sfpu_flops: 1_000_000_000,
+            ..Default::default()
+        };
+        close(m.op_us(&router), m.op_us + 1e3 / m.sfpu_tflops);
+        let matrix = OpRow {
+            sfpu_flops: 0,
+            ..router
+        };
+        close(m.op_us(&matrix), m.op_us + 1e3 / m.peak_tflops);
     }
 
     /// Rows charged to their sections and call sites: sums by section (costliest estimate first),

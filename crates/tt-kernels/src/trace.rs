@@ -272,6 +272,9 @@ pub struct OpCost {
     /// `flops`, each product's times the fidelity phases it runs: what the matrix unit's time is
     /// held against (a phase is one pass over the same operands). An SFPU op's are not in it.
     pub flop_phases: u64,
+    /// Of `flops`, those on the SFPU (`Session::note_flops` without a fidelity): F32 products
+    /// summed on the vector unit, at a small fraction of the matrix unit's rate.
+    pub sfpu_flops: u64,
 }
 
 impl OpCost {
@@ -283,6 +286,7 @@ impl OpCost {
         self.program_bytes_busiest = self.program_bytes_busiest.max(o.program_bytes_busiest);
         self.flops += o.flops;
         self.flop_phases += o.flop_phases;
+        self.sfpu_flops += o.sfpu_flops;
     }
 }
 

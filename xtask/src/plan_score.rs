@@ -23,7 +23,8 @@ usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
   [model]: the one the plan was made with, or --model-of <plan> (the one another plan was made
   with: a plan of an older build scored by today's prior), or --cost <file> (a plan-fit file); then
   --set <name>=<value>,... (the prior with coefficients changed: op_us, <core>.<kind> and
-  <core>.steps (b.read, nc.write, b.steps, ...), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops; a
+  <core>.steps (b.read, nc.write, b.steps, ...), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops,
+  sfpu_tflops; a
   plan made before 2026-12-22 priced entries alike: op_us, move_us, entry_us, barrier_us,
   unit_gbps, card_read_gbps, card_write_gbps, peak_tflops).";
 
@@ -179,7 +180,10 @@ impl Model {
                 let bytes = c["card_kb_us"] * (n("gddr_read") + n("gddr_write")) / 1e3
                     + c["unit_kb_us"] * n("unit_bytes_busiest") / 1e3
                     + c["l1_kb_us"] * n("l1_bytes_busiest") / 1e3;
-                let compute = n("flops") / (c["peak_tflops"] * 1e6);
+                // A plan before 2026-12-22 counted no SFPU FLOPs apart: all at the peak.
+                let sfpu = n("sfpu_flops").min(n("flops"));
+                let compute = (n("flops") - sfpu) / (c["peak_tflops"] * 1e6)
+                    + c.get("sfpu_tflops").map_or(0.0, |r| sfpu / (r * 1e6));
                 c["op_us"] + entries.max(bytes).max(compute)
             }
             Model::Prior(c) => {
