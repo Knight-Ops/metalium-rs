@@ -2380,3 +2380,22 @@ Blackhole the border is what run `1797799471` shows; no document says it.
 The rest is as the registers suggest. No first read is stale: all five banks read right at the first read, straight after the stops and
 after the selects (run `1797799471`). A bank's cycles can be read while it counts and rise between reads, about 55 cycles a read apart
 (run `1797799473`), so a sampler need not stop a bank to read it. A select leaves a stopped window's cycles as they are (run `1797799472`).
+
+## The unpacker tileizes row-major rows into `Dst` at a plain tile's cost for FP32 (2026-12-22, card 0)
+
+One `UNPACR` with `Tileize_mode` reads 32 datums from each of 32 rows of a row-major matrix in L1, `RowStride` bytes
+apart (a multiple of 16 B, at most 65,520 B), and writes the 1,024 datums as a **row-major** 32x32 block: input row `r`
+becomes 16-datum destination rows `2r` and `2r + 1`, not face order (`step367_unpack_tilize`, built by
+`datapath::unpack_tileize_block_config`). On card 0 (runs `1797901562`, first contact and correctness; `1797901747`,
+timing):
+
+- FP32 into `Dst` and BF16 into `Dst16b` are bit for bit the block model, special values included, at pitches 4,608,
+  9,216 and 28,272 B and at 65,520 B (8 rows). ttsim refuses the BF16 path (divergence row 31); silicon runs it.
+- FP32 (as TF32) and BF16 into `SrcA` land row-major too, as ttsim models them.
+- Cost, unpack-role cycles a tile (slope of 8 and 64 tiles, median of 5, ~285 cycles fixed): FP32 57.0 tileized against
+  57.0 plain (1.00x), on both `Dst` and `SrcA`; BF16 56.1 against 40.6 (1.38x). Tileize costs ~1.75 cycles a row
+  whatever the row's bytes, so the 16-bit formats lose their plain unpack's advantage.
+- A face-order reorder of a tileized `SrcA` block by 64 one-row `MOVA2D`s moved rows 0-7 and put zeros from row 8 on;
+  not diagnosed (ttsim-divergence row 37). A consumer that needs face order takes the block from `Dst`.
+- No packer untilize: Blackhole's `PACR.md` documents no output row stride (`Ystride` is in the Wormhole tree only), so
+  rows out of the core still go through the mover.
