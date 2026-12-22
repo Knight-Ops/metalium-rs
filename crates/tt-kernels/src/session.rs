@@ -1364,6 +1364,12 @@ pub struct Session<T: Transport> {
     /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
     /// moves it failed on the card.
     recoveries: u64,
+    /// Why the session refuses all further work: a tile a recovery restarted failed its first
+    /// work since, so the recovery did not take and only a card reset will
+    /// (silicon run `1797922223`, a stalled hyper boundary on perf/hyper-boundary-m3: the upload
+    /// after it waited out its deadline on the recovered tile, once in 12 tries;
+    /// `step244_operand_reuse::a_stalled_shared_product_then_an_upload` is the general case).
+    broken: Option<String>,
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
@@ -1397,6 +1403,9 @@ struct Unit {
     /// catch-up ([`Session::catch_up`]): behind [`Session::barriers`] while it
     /// sits ops out.
     barrier_seen: u32,
+    /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
+    /// first work since fails as well, the tile did not recover ([`Session::broken`]).
+    recovered: bool,
 }
 
 /// A list on a mover's queue: its number, whether it reserved kernels (to
@@ -4002,6 +4011,7 @@ impl<T: Transport> Session<T> {
             captures_begun: 0,
             epoch: 0,
             recoveries: 0,
+            broken: None,
             _cleanup: Vec::new(),
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
@@ -4019,6 +4029,7 @@ impl<T: Transport> Session<T> {
                 queued: Default::default(),
                 nc: None,
                 barrier_seen: 0,
+                recovered: false,
             });
             match session.prepare_unit(session.units.len() - 1) {
                 Ok(()) => Ok(true),
@@ -6296,12 +6307,23 @@ impl<T: Transport> Session<T> {
     /// whose list failed -- after recovering every unit (a unit waiting at a
     /// barrier for the one that failed is stopped too).
     pub fn sync(&mut self) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         let mut first: Option<TensorError> = None;
         for u in 0..self.units.len() {
             if let Err(e) = self.drain_unit(u) {
                 // The others wait behind it, or are reset below all the same: waiting out each
                 // one's deadline in turn reported a withheld mesh gather after 84 s on 120 units
                 // (run `1795983709`).
+                if self.units[u].recovered {
+                    let t = self.units[u].tile;
+                    self.broken = Some(format!(
+                        "tile ({}, {}) did not recover from an earlier failed op: its first work \
+                         since failed too ({e}). The session refuses further work; reset the card \
+                         (`cargo xtask card-reset`) and open a new one",
+                        t.x(),
+                        t.y()
+                    ));
+                }
                 first.get_or_insert(e);
                 break;
             }
@@ -6309,6 +6331,10 @@ impl<T: Transport> Session<T> {
         if let Some(e) = first {
             for u in 0..self.units.len() {
                 let had_kernels = self.units[u].queued.iter().any(|q| q.roles);
+                // A unit with work queued was stopped mid-op: it must show it recovered.
+                if !self.units[u].queued.is_empty() {
+                    self.units[u].recovered = true;
+                }
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
@@ -6317,6 +6343,9 @@ impl<T: Transport> Session<T> {
             self.apply_pending_frees();
             self.staging_at = 0;
             self.staging_busy = false;
+            if let Some(why) = &self.broken {
+                return Err(TensorError::Shape(why.clone()));
+            }
             return Err(e);
         }
         self.apply_pending_frees();
@@ -6618,6 +6647,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if ok {
+            unit.recovered = false;
             unit.programs.unpin_all();
             self.drain(u)?;
             return Ok(());
@@ -6640,6 +6670,7 @@ impl<T: Transport> Session<T> {
 
     /// Start unit `u`'s roles and mover if they are not running.
     fn ensure_unit(&mut self, u: usize) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         if self.units[u].resident.is_none() {
             self.prepare_unit(u)?;
         }
@@ -15976,6 +16007,21 @@ impl<T: Transport> Session<T> {
             }
         };
         queued.and(synced)
+    }
+
+    /// Refuse by name once a recovery did not take ([`Session::broken`]): further work would wait
+    /// out its deadline on the tile that did not recover, or worse.
+    fn refuse_if_broken(&self) -> Result<(), TensorError> {
+        match &self.broken {
+            Some(why) => Err(TensorError::Shape(why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the session refuses all work, if a recovery did not take: a tile a recovery
+    /// restarted failed its first work since. Only a card reset clears it.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
     }
 
     /// After a failed queue: restart the mover of a unit whose list failed, and

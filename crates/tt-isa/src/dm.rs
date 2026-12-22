@@ -138,6 +138,11 @@ pub mod trace_mode {
     /// Flag: B keeps its totals ([`super::b_totals`]), one row a barrier inside the window. Not with
     /// [`NC_LOG`] or the batch tables, whose log the rows lie in.
     pub const TOTALS: u32 = 1 << 11;
+    /// Flag, with [`TOTALS`]: B also times every list entry by what it is
+    /// ([`super::b_totals::of_entry`]), not only its records. Two clock reads and a sum an entry,
+    /// ~94 cycles on card 0 (`step403_mover_totals`), so ops bound by their entries run slower:
+    /// asked for alone (`TT_PROFILE_ENTRIES=1`), never by a plain profile.
+    pub const ENTRIES: u32 = 1 << 12;
 
     /// Is an entry headed by `op` stamped in `OPS` mode?
     pub const fn ops_stamped(op: u32) -> bool {
@@ -1014,9 +1019,11 @@ pub mod nc {
 }
 
 /// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
-/// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do,
-/// and no entry pays for them but those that wait or loop. Word 0 counts the rows and word 1 the rows that did not fit; the host zeroes
-/// both when it reads them.
+/// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do.
+/// A record pays two clock reads for its own sum, and with [`trace_mode::ENTRIES`] every entry the sums
+/// time by what it is ([`b_totals::of_entry`]) does; what B does to add them up falls between
+/// entries, in no sum. Word 0 counts the rows and word 1 the
+/// rows that did not fit; the host zeroes both when it reads them.
 pub mod b_totals {
     /// One of a row's sums, in the order they lie in it. All but the last are tile cycles of which
     /// none is in two sums, nor in an entry the `OPS` mode stamps.
@@ -1046,14 +1053,63 @@ pub mod b_totals {
         /// (`crate::dataflow::Release::Packed`): they are behind. Right after [`What::Written`]: the
         /// mover adds one for it.
         Packed = 8,
-        /// Expanding records and issuing their moves, less what the sums above count inside them.
-        Records = 9,
+        /// From here to [`What::Singles`], each entry's own time by what it is ([`of_entry`]), less
+        /// what the sums above count inside it. A record's always, from its header read to its end;
+        /// the others' only with [`super::trace_mode::ENTRIES`], from reading the entry out of the
+        /// list to its end. A [`super::record::GATHER`]: expanding it and issuing its moves.
+        Gather = 9,
+        /// A [`super::record::SELECT_ROWS`].
+        Select = 10,
+        /// A [`super::record::GATHER_INDEXED`].
+        Indexed = 11,
+        /// Any other record B expands (`READ_RUN`, `FILL_PAD`).
+        Records = 12,
+        /// A GDDR read of its own (`READ`, and the tile rearranged as it is read, less
+        /// [`What::Rearrange`]).
+        Reads = 13,
+        /// A move between L1s of its own (`READ_L1`).
+        L1 = 14,
+        /// A copy, fill, pick or tilizing of its own, less [`What::Copy`] and [`What::Loops`]: its
+        /// decode, checks and fences.
+        Copies = 15,
+        /// Every other entry neither stamped nor in the sums above: credits, releases, and the
+        /// like, less [`What::Credits`], [`What::Written`] and [`What::Packed`].
+        Singles = 16,
         /// Not cycles: the words [`What::Copy`] copied.
-        Words = 10,
+        Words = 17,
     }
     /// How many sums a row has, and how many of them are cycles.
-    pub const COUNT: usize = 11;
-    pub const CYCLES: usize = 10;
+    pub const COUNT: usize = 18;
+    pub const CYCLES: usize = 17;
+    /// The first of the sums an entry's own time goes to ([`of_entry`]); they run to [`CYCLES`].
+    pub const ENTRIES: usize = What::Gather as usize;
+
+    /// The sum an entry headed by `op` adds its own time to, or `None` for one whose time is told
+    /// otherwise: the entries the `OPS` mode stamps ([`super::trace_mode::ops_stamped`]), a
+    /// `PAIR_CALL` and a `WAIT` (which stamp their waits inside them), and a `CALL` or `PAIR`.
+    pub const fn of_entry(op: u32) -> Option<What> {
+        use super::{op, record};
+        if super::trace_mode::ops_stamped(op) {
+            return None;
+        }
+        Some(match op {
+            record::GATHER => What::Gather,
+            record::SELECT_ROWS => What::Select,
+            record::GATHER_INDEXED => What::Indexed,
+            op::PAIR_CALL | op::PAIR | op::WAIT | op::CALL => return None,
+            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => What::Reads,
+            op::READ_L1 | op::WRITE_L1 | op::WRITE_L1_MCAST => What::L1,
+            op::COPY_WORDS
+            | op::COPY_HALFWORDS
+            | op::FILL_HALFWORDS
+            | op::FILL
+            | op::INDEX_PICK
+            | op::TILIZE
+            | op::UNTILIZE => What::Copies,
+            o if record::is_record(o) => What::Records,
+            _ => What::Singles,
+        })
+    }
     pub const HEADER_WORDS: u32 = 2;
     /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the row began (the last
     /// barrier's entry done: its release, or under split barriers B's arrival there), the clock
@@ -1338,6 +1394,64 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// [`Entry::decode`] of an [`op::READ_L1`] or [`op::WRITE_L1`] (`w[0]` is one of them): what the
+    /// mover's own `READ_L1` path runs before its request, so the two refuse alike.
+    #[inline(always)]
+    pub fn decode_l1(w: [u32; 8]) -> Result<Self, u32> {
+        // The same five words: the remote address third, the local fourth.
+        let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
+        if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
+            return Err(error::LENGTH);
+        }
+        if w[0] == op::WRITE_L1
+            && x <= 0x3f
+            && y <= 0x3f
+            && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
+        {
+            // Into an Ethernet tile's ring TX slots only
+            // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
+            if from % 16 != to % 16
+                || !crate::l1::LISTED.contains(from as u64, len as u64)
+                || !crate::eth::tensix_may_write(to as u64, len as u64)
+            {
+                return Err(error::ALIGNMENT);
+            }
+            return Ok(Entry::L1Write {
+                x: x as u8,
+                y: y as u8,
+                to,
+                from,
+                len,
+            });
+        }
+        if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
+            return Err(error::RANGE);
+        }
+        if from % 16 != to % 16
+            || !crate::l1::LISTED.contains(from as u64, len as u64)
+            || !crate::l1::LISTED.contains(to as u64, len as u64)
+        {
+            return Err(error::ALIGNMENT);
+        }
+        Ok(if w[0] == op::READ_L1 {
+            Entry::L1Read {
+                x: x as u8,
+                y: y as u8,
+                from: to,
+                to: from,
+                len,
+            }
+        } else {
+            Entry::L1Write {
+                x: x as u8,
+                y: y as u8,
+                to,
+                from,
+                len,
+            }
+        })
+    }
+
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
     #[inline(always)]
@@ -1483,58 +1597,7 @@ impl Entry {
             return Ok(Entry::WaitCredit { addr, target });
         }
         if w[0] == op::WRITE_L1 || w[0] == op::READ_L1 {
-            // The same five words: the remote address third, the local fourth.
-            let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
-            if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
-                return Err(error::LENGTH);
-            }
-            if w[0] == op::WRITE_L1
-                && x <= 0x3f
-                && y <= 0x3f
-                && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
-            {
-                // Into an Ethernet tile's ring TX slots only
-                // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
-                if from % 16 != to % 16
-                    || !crate::l1::LISTED.contains(from as u64, len as u64)
-                    || !crate::eth::tensix_may_write(to as u64, len as u64)
-                {
-                    return Err(error::ALIGNMENT);
-                }
-                return Ok(Entry::L1Write {
-                    x: x as u8,
-                    y: y as u8,
-                    to,
-                    from,
-                    len,
-                });
-            }
-            if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
-                return Err(error::RANGE);
-            }
-            if from % 16 != to % 16
-                || !crate::l1::LISTED.contains(from as u64, len as u64)
-                || !crate::l1::LISTED.contains(to as u64, len as u64)
-            {
-                return Err(error::ALIGNMENT);
-            }
-            return Ok(if w[0] == op::READ_L1 {
-                Entry::L1Read {
-                    x: x as u8,
-                    y: y as u8,
-                    from: to,
-                    to: from,
-                    len,
-                }
-            } else {
-                Entry::L1Write {
-                    x: x as u8,
-                    y: y as u8,
-                    to,
-                    from,
-                    len,
-                }
-            });
+            return Self::decode_l1(w);
         }
         if w[0] == op::INDEX_PICK {
             let (bytes, columns, tiles) = (
@@ -2392,6 +2455,39 @@ pub mod nc_counters {
 
 #[cfg(test)]
 mod tests {
+
+    /// An entry's own time goes to one entry sum by what it is, and an entry whose time the `OPS`
+    /// mode stamps, or that stamps waits inside it, to none: a row never holds a stamped span twice.
+    #[test]
+    fn an_entry_is_timed_in_one_sum_or_none() {
+        use super::b_totals::{of_entry, What, CYCLES, ENTRIES};
+        use super::{op, record, trace_mode};
+        for o in 0..0x100 {
+            match of_entry(o) {
+                Some(w) => {
+                    assert!((ENTRIES..CYCLES).contains(&(w as usize)), "{o:#x}");
+                    assert!(!trace_mode::ops_stamped(o), "{o:#x}");
+                }
+                None => assert!(
+                    trace_mode::ops_stamped(o)
+                        || matches!(o, op::PAIR_CALL | op::PAIR | op::WAIT | op::CALL),
+                    "{o:#x}"
+                ),
+            }
+        }
+        assert_eq!(of_entry(record::GATHER), Some(What::Gather));
+        assert_eq!(of_entry(record::SELECT_ROWS), Some(What::Select));
+        assert_eq!(of_entry(record::GATHER_INDEXED), Some(What::Indexed));
+        assert_eq!(of_entry(record::READ_RUN), Some(What::Records));
+        assert_eq!(of_entry(record::POKE_RUN), None);
+        assert_eq!(of_entry(op::READ), Some(What::Reads));
+        assert_eq!(of_entry(op::READ_TRANSPOSED), Some(What::Reads));
+        assert_eq!(of_entry(op::READ_L1), Some(What::L1));
+        assert_eq!(of_entry(op::FILL), Some(What::Copies));
+        assert_eq!(of_entry(op::CREDIT), Some(What::Singles));
+        assert_eq!(of_entry(op::BARRIER), None);
+        assert_eq!(of_entry(op::KERNEL), None);
+    }
 
     /// A list's plain `READ` on RISCV B (`read_one` in the mover) is its plan's request read from the
     /// chip's table, and goes to the general path only where that gives none. This holds it to the
