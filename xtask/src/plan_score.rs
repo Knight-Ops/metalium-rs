@@ -20,9 +20,17 @@ usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
   The second: the changes past estimates got wrong (xtask/plan-misses.tsv), and what the model says
   of those whose two plans are named. A new model must come nearer on them.
 
-  [model]: the one the plan was made with, or --cost <file> (a plan-fit file), or
-  --set <name>=<value>,... (the prior with coefficients changed: op_us, move_us, entry_us,
-  barrier_us, unit_gbps, card_read_gbps, card_write_gbps, peak_tflops).";
+  [model]: the one the plan was made with, or --model-of <plan> (the one another plan was made
+  with: a plan of an older build scored by today's prior), or --cost <file> (a plan-fit file); then
+  --set <name>=<value>,... (the prior with coefficients changed: op_us, <core>.<kind> and
+  <core>.steps (b.read, nc.write, b.steps, ...), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops; a
+  plan made before 2026-12-22 priced entries alike: op_us, move_us, entry_us, barrier_us,
+  unit_gbps, card_read_gbps, card_write_gbps, peak_tflops).";
+
+/// The kinds of entry slot a plan counts (`tt_kernels::profile_mode::entries::Kind`'s names).
+const SLOT_KINDS: [&str; 11] = [
+    "read", "write", "l1", "copy", "record", "credit", "kernel", "wait", "pair", "program", "other",
+];
 
 /// Where the prior's checks, and the changes estimates missed, are kept.
 const CHECKS: &str = "xtask/plan-checks.tsv";
@@ -38,7 +46,8 @@ pub enum Model {
 }
 
 impl Model {
-    /// The prior from a plan's `cost_model` line (`prior: op_us 23.5, move_us 0.19, ..`).
+    /// The prior from a plan's `cost_model` line (`prior: op_us 1.07, b.read 0.213, ..`, or before
+    /// 2026-12-22 one price an entry, `prior: op_us 23.5, move_us 0.19, entry_us 0.33, ..`).
     fn prior(text: &str) -> Result<Model, String> {
         let mut c = BTreeMap::new();
         for pair in text.strip_prefix("prior: ").unwrap_or("").split(", ") {
@@ -49,18 +58,29 @@ impl Model {
                 );
             }
         }
-        // Earlier plans' priors had no cost an op or a move.
-        for (name, missing) in [("op_us", 0.0), ("move_us", 0.0)] {
-            c.entry(name.to_string()).or_insert(missing);
-        }
-        for name in [
-            "entry_us",
-            "barrier_us",
-            "unit_gbps",
-            "card_read_gbps",
-            "card_write_gbps",
-            "peak_tflops",
-        ] {
+        let needs: &[&str] = if c.contains_key("entry_us") {
+            // Earlier plans' priors had no cost an op or a move.
+            for (name, missing) in [("op_us", 0.0), ("move_us", 0.0)] {
+                c.entry(name.to_string()).or_insert(missing);
+            }
+            &[
+                "entry_us",
+                "barrier_us",
+                "unit_gbps",
+                "card_read_gbps",
+                "card_write_gbps",
+                "peak_tflops",
+            ]
+        } else {
+            &[
+                "op_us",
+                "card_kb_us",
+                "unit_kb_us",
+                "l1_kb_us",
+                "peak_tflops",
+            ]
+        };
+        for &name in needs {
             if !c.contains_key(name) {
                 return Err(format!("the plan's cost model gives no {name}: `{text}`"));
             }
@@ -73,7 +93,14 @@ impl Model {
         if let Some(file) = arg(args, "--cost") {
             return Model::fitted(Path::new(&file));
         }
-        let made = plan.map_or("", |p| p.get("cost_model").str());
+        let other = match arg(args, "--model-of") {
+            Some(dir) => Some(crate::plan::read_plan(Path::new(&dir))?),
+            None => None,
+        };
+        let made = other
+            .as_ref()
+            .or(plan)
+            .map_or("", |p| p.get("cost_model").str());
         if !made.starts_with("prior") && arg(args, "--set").is_none() {
             let file = made.split(": ").next().unwrap_or("");
             return Model::fitted(Path::new(file));
@@ -84,6 +111,15 @@ impl Model {
                 let (name, v) = pair
                     .split_once('=')
                     .ok_or_else(|| format!("--set {pair}: <name>=<value>"))?;
+                // A slot the prior prices at nothing is not written in its line.
+                let slot_kind = !c.contains_key("entry_us")
+                    && name.split_once('.').is_some_and(|(core, kind)| {
+                        ["b", "nc"].contains(&core)
+                            && (kind == "steps" || SLOT_KINDS.contains(&kind))
+                    });
+                if slot_kind {
+                    c.entry(name.to_string()).or_insert(0.0);
+                }
                 let slot = c
                     .get_mut(name)
                     .ok_or_else(|| format!("--set {name}: the prior has no such coefficient"))?;
@@ -121,6 +157,30 @@ impl Model {
                     .get(op_class(op.get("what").str()))
                     .unwrap_or(&classes["*"]);
                 class_features(op).iter().zip(c).map(|(f, c)| f * c).sum()
+            }
+            Model::Prior(c) if !c.contains_key("entry_us") => {
+                // Each entry slot on the busiest unit by its core and kind, and each step a core
+                // takes beyond them; the longest of those, the bytes and the arithmetic.
+                let load = op.get("load");
+                let kinds = load.get("kinds_busiest");
+                let mut entries = 0.0;
+                for core in ["b", "nc"] {
+                    let mut slots = 0.0;
+                    if let Json::Obj(k) = kinds.get(core) {
+                        for (kind, n) in k {
+                            slots += n.num();
+                            entries += n.num() * c.get(&format!("{core}.{kind}")).unwrap_or(&0.0);
+                        }
+                    }
+                    let run = load.get(&format!("{core}_run")).arr();
+                    let beyond = (run.get(1).map_or(0.0, Json::num) - slots).max(0.0);
+                    entries += beyond * c.get(&format!("{core}.steps")).unwrap_or(&0.0);
+                }
+                let bytes = c["card_kb_us"] * (n("gddr_read") + n("gddr_write")) / 1e3
+                    + c["unit_kb_us"] * n("unit_bytes_busiest") / 1e3
+                    + c["l1_kb_us"] * n("l1_bytes_busiest") / 1e3;
+                let compute = n("flops") / (c["peak_tflops"] * 1e6);
+                c["op_us"] + entries.max(bytes).max(compute)
             }
             Model::Prior(c) => {
                 let unit = c["move_us"] * n("moves_busiest")
@@ -521,6 +581,40 @@ mod tests {
         assert_ne!(less.name(), m.name());
         assert!(Model::of(&args("nothing=1"), Some(&doc)).is_err());
         assert!(Model::prior("prior: entry_us 0.33").is_err());
+    }
+
+    /// Today's prior prices an op's entries by core and kind, a record's expansion by its steps,
+    /// and takes the longest of them, its bytes and its arithmetic; a slot it prices at nothing can
+    /// be set, a made-up kind cannot.
+    #[test]
+    fn the_prior_prices_entries_by_kind() {
+        let prior = "prior: op_us 1, b.read 0.2, b.credit 2.5, b.steps 0.1, nc.write 0.3, \
+                     nc.steps 0, card_kb_us 0.002, unit_kb_us 0.05, l1_kb_us 0.07, peak_tflops 663";
+        let m = Model::prior(prior).unwrap();
+        let o = crate::json::parse(
+            "{\"gddr_read\": 1000000, \"gddr_write\": 0, \"unit_bytes_busiest\": 0, \
+             \"l1_bytes_busiest\": 0, \"flops\": 0, \"load\": {\"b_run\": [0, 1510, 0], \
+             \"nc_run\": [0, 10, 0], \"kinds_busiest\": {\"b\": {\"read\": 1000, \"credit\": 10}, \
+             \"nc\": {\"write\": 10}}}}",
+        )
+        .unwrap();
+        // 1,000 reads, 10 credits, 500 steps beyond them; 10 writes: 200 + 25 + 50 + 3 us.
+        assert!(
+            (m.op_us(&o) - (1.0 + 278.0)).abs() < 1e-9,
+            "{}",
+            m.op_us(&o)
+        );
+        let doc = crate::json::parse(&format!("{{\"cost_model\": \"{prior}\"}}")).unwrap();
+        let args = |s: &str| ["--set", s].map(String::from).to_vec();
+        let bytes = Model::of(
+            &args("b.read=0,b.credit=0,b.steps=0,nc.write=0"),
+            Some(&doc),
+        )
+        .unwrap();
+        assert!((bytes.op_us(&o) - (1.0 + 2.0)).abs() < 1e-9);
+        assert!(Model::of(&args("b.record=1"), Some(&doc)).is_ok());
+        assert!(Model::of(&args("b.nothing=1"), Some(&doc)).is_err());
+        assert!(Model::prior("prior: op_us 1, b.read 0.2").is_err());
     }
 
     /// Two classes off in opposite ways: the trace's error cancels, the classes' do not, and a
