@@ -811,6 +811,29 @@ fn sim_chips_factory(
             self.buffers
                 .matmul_grouped(&mut self.session, a, b, pid, block, mode, f, skip)
         }
+        fn matmul_grouped_dense(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+            skip: Option<usize>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_grouped_dense(&mut self.session, a, b, pid, block, mode, f, skip)
+        }
+        fn select_dense(
+            &mut self,
+            slots: burn_tt::BufferId,
+            table: [usize; 2],
+            indices: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .select_dense(&mut self.session, slots, table, indices)
+        }
         fn route_pages(
             &mut self,
             ids: burn_tt::BufferId,

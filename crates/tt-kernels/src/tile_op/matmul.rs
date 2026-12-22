@@ -73,6 +73,9 @@ pub enum Schedule {
 /// output rounded to BF16 once its `K` chain is done, in the run of its last `K` chunk, and packed
 /// as BF16 into a BF16 result. Every partial before stays FP32, in `Dst` or an L1 half; the
 /// schedule whose partials go through the result in GDDR (`KBlocks`) is refused a BF16 one.
+/// `pack` lays each run's outputs in L1 ([`matmul::PackLayout`]): as tiles, or as the rows of
+/// one tile row's block (an FP32 result, `K` whole in `Dst`, one tile row a run), which the
+/// caller's writer then writes as rows (`tensor::matmul_grouped`'s dense rows).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul(
     a: Side,
@@ -84,11 +87,20 @@ pub fn matmul(
     packed: Option<TensorRef>,
     schedule: Schedule,
     out: matmul::Out,
+    pack: matmul::PackLayout,
 ) -> Result<TileOp> {
     if out != matmul::Out::Fp32 && matches!(schedule, Schedule::KBlocks { .. }) {
         return Err(TensorError::Shape(format!(
             "a product with a {out:?} result has no K-blocked schedule: its partials would \
              pass through the result ([{m}, {k}] @ [{k}, {n}])"
+        )));
+    }
+    if pack == matmul::PackLayout::Rows
+        && (out != matmul::Out::Fp32 || !matches!(schedule, Schedule::Blocks { .. }))
+    {
+        return Err(TensorError::Shape(format!(
+            "a product packed as rows: an FP32 result with `K` whole in `Dst`, not {out:?} \
+             ([{m}, {k}] @ [{k}, {n}])"
         )));
     }
     let out_elem = result_elem(out);
@@ -167,6 +179,7 @@ pub fn matmul(
             kt: k.div_ceil(32),
             schedule,
             out,
+            pack,
         }),
         contract: NumericContract::Program,
         out: ([m, n], out_elem),
@@ -238,6 +251,8 @@ struct Mma {
     schedule: Schedule,
     /// How the result is packed, in the run of each output's last `K` chunk ([`matmul()`]).
     out: matmul::Out,
+    /// How a run's outputs lie in L1 ([`matmul::PackLayout`]).
+    pack: matmul::PackLayout,
 }
 
 /// The columns `cols` deals, or every `every`.
@@ -442,12 +457,25 @@ impl Microkernel for Mma {
                     true => matmul::packed_a_pairs(&outputs, a_at, 0, route.packed_row_bytes()),
                     false => outputs,
                 };
+                let rows = self.pack == matmul::PackLayout::Rows;
+                if rows
+                    && (tiles[0] != 1
+                        || live != LiveRows::All
+                        || !matmul::untilized_fits(outputs[0].out, tiles[2]))
+                {
+                    return Err(TensorError::Shape(format!(
+                        "a product packed as rows: one whole tile row a run, its block within \
+                         the packer's stride, not {tiles:?} ({live:?})"
+                    )));
+                }
                 // The cache tells the stagings and halves apart: their programs name different
                 // addresses.
                 let variant = half.map_or(0, |h| 1 + u32::from(h))
                     | if self.packed { 0x40 } else { 0 }
                     | if self.b_by_column { 0x100 } else { 0 }
-                    | runs.map_or(0, |n| 0x200 | (n as u32) << 12);
+                    | runs.map_or(0, |n| 0x200 | (n as u32) << 12)
+                    | if rows { 0x400 } else { 0 };
+                let pack = self.pack;
                 let (roles, mop) = matmul::kernel_programs(
                     tiles,
                     variant,
@@ -468,6 +496,7 @@ impl Microkernel for Mma {
                             unpack_b,
                             live,
                             out,
+                            pack,
                         )
                     },
                 );
@@ -688,6 +717,9 @@ pub(crate) struct Plan {
     pub(crate) deal: Option<Vec<u32>>,
     /// How the result is packed ([`matmul()`]): FP32, or BF16 into a BF16 result.
     pub(crate) out: matmul::Out,
+    /// How a run's outputs lie in L1 ([`matmul::PackLayout`]): rows only for a caller that
+    /// rewrites the scatters to write them (`tensor::matmul_grouped`'s dense rows).
+    pub(crate) pack: matmul::PackLayout,
     /// How its units share their reads of `A` (`tile_op::reuse`): a one-tile-row product of
     /// several rows, its blocks or `K` chunks dealt as unshared ([`crate::tensor::thin_share`]).
     /// Only where its jobs are the first pushed (`push_jobs` onto an empty list): a shared deal
@@ -755,6 +787,7 @@ impl Plan {
             self.packed_a,
             schedule,
             self.out,
+            self.pack,
         )?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
         op.ahead = self.busy.clone();

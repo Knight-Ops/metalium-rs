@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept](#qwen4-35b-a3b-the-moe-combine-from-a-down-written-as-dense-rows-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | row layout stages 1-2: the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms for its row writes; the chunk replay -1.99% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
@@ -598,6 +599,43 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept (2026-12-22, card 1)
+
+The routed experts' combine picked each token's `k` = 8 rows of `down`'s tiled `[p32, 2,048]` F32 result by face rows:
+two 64-byte reads a tile column a pick, 131,072 reads a select, eight selects at ~245 us each, then seven adds
+(`docs/plans/row-layout.md` Phase 2). Now `down` (`tensor::matmul_grouped` with `dense`) writes its result as Phase 1's
+dense rows: on the card its pack role untilizes each run's tile row (`matmul::PackLayout::Rows`, step369's packer
+untilize) and NC writes each row's piece of a slot. Each pick is read from there in one read of up to 2 KB
+(`Session::select_dense`), with no copy, then added in pick order as before: the same bits. One card's experts only
+(`moe::grouped_experts`); two cards and the halves' oracle keep the tiled product. Gate `step361_rows_combine`: ttsim
+(the face-row writer, since ttsim refuses the untilize) and card 0 (runs `1797922304`-`1797922311`: both first-contact
+probes, both writers against today's combine, a swapped pick as negative control).
+
+Prediction (filed before the card): the combine 2.28 -> 0.8-1.0 ms a layer-chunk, `down` +0-0.2 ms, -2.8 to -3.8% at
+four layers; kill under -1.4%, a select over 150 us, `down` over +0.4 ms, or not the same bits.
+
+Four layers, cache 9,216, an 8,192-token prompt in 1,024-row chunks, twenty prefills an arm, profiled with sections
+(timed on the card clock, not the host wall), A B B A on one build on card 1; A ran today's combine through a screen
+knob since deleted. The same tokens in all four arms. Per layer-chunk (profiles `1797922372` A1, `1797922722` B1):
+
+| | A (face-row selects) | B (dense rows) | change |
+|---|---|---|---|
+| the chunk replay on the card, four layers, ms | 151.4 / 151.4 | 148.5 / 148.5 | **-1.99%** |
+| `combine`, ms | 2.514 / 2.516 | 1.472 / 1.471 | -1.043 |
+| a select, us | ~245 (131,072 reads of 64 B) | ~114 (4,096 reads of 2 KB) | |
+| `down`, ms | 1.566 / 1.566 | 1.891 / 1.896 | +0.328 |
+| `down`'s writes; busiest unit's NC entries | 32,768; 156 | 114,688; 1,185 | |
+
+**Kept**, under its prediction. Two things are left:
+- `down` pays +0.33 ms for writing rows. It is bound by its bytes (floor 1.513 ms: 640 MB read, 134 MB written): A
+  ran at 1.06x the floor, B at 1.26x. B writes the same bytes as 114,688 row pieces of ~1.5 KB (a 12-tile run's)
+  instead of 32,768 tiles of 4 KB. The untilize's own cost is at most the kernels' +35 us; the rest follows the
+  smaller writes. Next: untilize a slot's runs into one L1 block and write each 4 KB row once (64 writes a page, as
+  tiles).
+- A dense select is ~114 us against a bytes floor of 16 us. Its slowest unit works 114 us against a best of 4.7 us:
+  B's software tilize (32 copies a unit) and a 43% uneven deal. Next: stage 3, one op that tileizes each pick's rows
+  into `Dst` on the unpacker (step367), sums them on the SFPU in pick order and packs face order (step369).
 
 ## Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept (2026-12-22, card 0)
 

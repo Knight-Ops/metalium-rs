@@ -249,7 +249,7 @@ trace-entry savings come mostly from Phases 4-5 ((c), (R)), not from row layout.
 
 The order is by measured gain per unit of risk. Each phase has an oracle, a ttsim gate with a negative control, a
 predicted gain and a kill line. The gates take numbers from my range:
-- 361: Phase 1's layout gate;
+- 361: Phase 2's combine from a `down` written as dense rows (`step361_rows_combine`);
 - 367: Phase 0;
 - 368: Phase 1;
 - 369: Phase 2;
@@ -329,6 +329,45 @@ Phases 3-5 ask for numbers when they start.
 - **Predicted.** Inkling -13.6 ms a chunk (-1.0%) plus the down product's `float_select` repack share; Qwen4
   -25-30 ms (most of its 36.6 ms of selects).
 - **Kill line.** < 50% of the prediction.
+
+- **Built, smaller (2026-12-22; stages 1-2, measured below):** no `[t·k, H]` buffer and no selection
+  product. `down` (the grouped product, `tensor::matmul_grouped` with `dense`) writes its result as
+  Phase 1's dense rows (`index::dense_rows_jobs`' layout, a slot of 1,024 datums for every 32 tile
+  columns of a row), and the combine picks each token's rows from them with no copy
+  (`Session::select_dense`, `index::select_dense_jobs`), then adds them in pick order as before: the
+  same bits. The product's reads are unchanged entry for entry; only its pack and its writes differ
+  (`tensor::RowsWrite`):
+  - on the card the pack role packs a run's tile row with the packer untilize
+    (`matmul::PackLayout::Rows`, `datapath::pack_rows_untilized_body` a tile, its first row's
+    address set a tile) as 32 row-major rows, and NC writes each row's piece of a slot in one write
+    (32 writes a run of up to 32 tile columns; a run crossing a slot, two);
+  - ttsim refuses the untilize (divergence rows 111, 112), so on a simulated transport the kernel
+    packs tiles as ever and NC writes each tile's rows as face rows (64 writes a tile): the same
+    bytes in the same places, the ttsim gate's form and the card's cross-check.
+  - burn-tt: `matmul_grouped_dense`, `select_dense`, `DenseRows`; tt-models: `grouped_experts` on
+    one card's experts (not the halves' oracle, not two cards: those keep the tiled `down` and face-row
+    selects), `moe::probe_dense_combine` to compare.
+  - Face rows' 64 writes a tile do not fit a packet beside a 12-wide run's reads, so that writer
+    narrows the runs to 4 tile columns (`tensor::FACE_ROWS_RUN`; the same datums, `K` whole).
+  - Entries on the busiest of 120 units, a Qwen4 layer chunk (`t` 1,024, `k` 8, `H` 2,048, 512
+    pages; host lists, records expanded, `tensor::tests::combine_entry_census`): today's eight
+    face-row selects 11,272 on B, 176 on NC; the eight dense selects 784 on B (528 reads of up to
+    2 KB, 256 tilizes), 256 on NC. `down` keeps B's 5,230; NC goes from 320 tile writes to 1,120
+    row writes with the untilize (224 a page: a 12-wide run's 32 rows, 64 where it crosses a slot),
+    20,480 with face rows (ttsim's).
+  - Gate `step361_rows_combine` (ttsim: the face-row writer against today's combine and the host,
+    a swapped pick as negative control; silicon arms ignored until run), and the host check of both
+    writers' lists, `tt-kernels` `dense_rows_writes_put_each_row_in_its_slot`.
+  - **Card (2026-12-22).** `step361_rows_combine` on card 0, all six arms (runs `1797922304`-`1797922311`): the
+    untilize inside a product's pack role works on silicon. Qwen4, four layers, 1,024-row chunks, profiled A B B A
+    on card 1, the same tokens: the chunk replay 151.4 -> 148.5 ms (**-1.99%**, filed -2.8 to -3.8%, kill under
+    -1.4%: kept); the combine 2.51 -> 1.47 ms a layer-chunk (selects ~245 -> ~114 us each), `down` 1.57 -> 1.89 ms.
+    `down` is bound by its bytes, and its row pieces of ~1.5 KB land slower than 4 KB tiles (busiest NC 156 -> 1,185
+    entries, kernels +35 us of the +0.33 ms). A select's slowest unit works 114 us against a best of 4.7 us: B's
+    software tilize and a 43% uneven deal ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-moe-combine-from-a-down-written-as-dense-rows-four-layers-kept-2026-12-22-card-1)).
+  - **Next.** Stage 3, the combine as one op: each pick's rows tileized into `Dst` by the unpacker (Phase 0), summed
+    on the SFPU in pick order, packed in face order (filed: the combine 1.47 -> 0.45-0.60 ms a layer-chunk). Then
+    `down`'s rows as whole slot rows: a slot's runs untilized into one L1 block, each 4 KB row written once.
 
 ### Phase 3: band bias from a Rows table ((b)+(a))
 
