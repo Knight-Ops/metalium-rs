@@ -2466,3 +2466,13 @@ from one credit releasing every mover):
 - **Concurrent big multicasts serialise:** 512 KiB to a 30-unit rectangle in 18.6 us from one sender, 88.5 us from 4
   senders to 4 disjoint rectangles, 153.8 from 8.
 - **A 16 KiB hand-off from unit to unit, credit to wait, is ~1.5 us; a four-unit `BARRIER` ~1.4 us.**
+
+## A product's FP32 partials reload exactly: its `K` chunk does not change its bits (2026-12-22, card 0)
+
+`step394_hyper_boundary` (`the_products_are_the_compositions_bits`, card 0, 04:36-04:38): a product of 64 rows of F32
+`xn` (`[64, 1024]` at the gate's width) and a BFP8 weight, streamed in `K` chunks of 16 tiles with FP32 partials
+(`Out::Fp32`, `Combine::L1Halves`), has **the same bits as in chunks of 8** (printed, not asserted), as on ttsim. A
+partial packed to FP32 and unpacked again is the accumulator's word, so where the chunks cut `K` does not round
+anything: a fused op computing a product's tiles need not take the session's product's `K` chunk to match its bits (the
+hyper boundary still takes it, `Session::product_block`). The order of `K` within the chain still matters. Also first
+contact for a gather's `A` copied by `READ_L1` from peers' and the unit's own L1 (`GATHER_A_RESIDENT`): bit for bit.
