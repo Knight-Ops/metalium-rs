@@ -64,10 +64,11 @@ pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMod
 pub use numerics::{numerics, with_numerics, Numerics};
 pub use ops::delta_rule::{delta_rule, delta_wy};
 #[doc(hidden)]
-pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
+pub use ops::delta_rule::{delta_rule_one_op, delta_wy_kd_count, set_delta_rule_one_op};
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
+    rms_norm_heads, rms_norm_heads_count,
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
@@ -119,7 +120,7 @@ pub use trace::{
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]
-pub use views::set_split_row;
+pub use views::{r1_general_on, set_split_row};
 
 #[cfg(feature = "fusion")]
 pub type Tt = burn_fusion::Fusion<TtBackend>;

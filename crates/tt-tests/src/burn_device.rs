@@ -748,6 +748,18 @@ fn sim_chips_factory(
             self.buffers
                 .rms_norm_grouped(&mut self.session, a, gamma, group, eps, out)
         }
+        fn rms_norm_blocks(
+            &mut self,
+            src: burn_tt::BufferId,
+            rows: usize,
+            width: usize,
+            at: Vec<[usize; 2]>,
+            gamma: Option<burn_tt::BufferId>,
+            eps: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .rms_norm_blocks(&mut self.session, src, rows, width, &at, gamma, eps)
+        }
         fn argmax_row(
             &mut self,
             a: burn_tt::BufferId,

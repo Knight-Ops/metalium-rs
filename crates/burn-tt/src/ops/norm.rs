@@ -607,3 +607,140 @@ pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
     }
     None
 }
+
+/// Norms over heads read where they lie since the process started ([`rms_norm_heads_count`]).
+static HEADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many [`rms_norm_heads`] calls have read their heads where they lie (no copy of the view
+/// made first) in this process: a gate's route probe. Dev-facing.
+#[doc(hidden)]
+pub fn rms_norm_heads_count() -> u64 {
+    HEADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// An RMSNorm over each head of `x` (`[n, t, heads, width]`, F32), each head's `width` values
+/// divided by `sqrt(mean(h h) + eps)` of its own, then scaled by `gamma` (`[width]`, every head
+/// the same, or `[heads width]`, each head its own columns). The heads are read **where they
+/// lie** when `x` is a view whose heads are tile-aligned blocks of one buffer (R1-general step 1,
+/// `restores/r1-general-spec.md`): a joined projection's heads (`[t, heads 2d]` sliced to `d`
+/// columns a head), or a head-major tensor's heads read token-major (`[heads t, w]` swapped);
+/// no copy of the view is made first, and the result's bits are the copy's norm's (the same
+/// tiles in the same slots: `Session::rms_norm_grouped_blocks_as`). The result is `[n, t, heads,
+/// width]`, a view of a `[n t, heads width]` buffer (token-major, each head its column block).
+///
+/// `None` (the caller norms as before) on any backend but `TtBackend`, and where the heads are
+/// not such blocks: a width not whole tiles or wider than a statistic job, rows not whole tiles,
+/// a head not starting on a tile, or `x`'s rows not one run of its buffer's rows.
+pub fn rms_norm_heads<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 4>,
+    gamma: &burn_tensor::Tensor<B, 1>,
+    eps: f64,
+) -> Option<burn_tensor::Tensor<B, 4>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || !crate::views::r1_general_on() {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 4> = cast(x.clone())?;
+    let g: Tensor<crate::TtBackend, 1> = cast(gamma.clone())?;
+    let (TensorPrimitive::Float(x), TensorPrimitive::Float(g)) =
+        (x.into_primitive(), g.into_primitive())
+    else {
+        return None;
+    };
+    let y = rms_norm_heads_native(&x, &g, eps as f32)?;
+    cast(Tensor::<crate::TtBackend, 4>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}
+
+/// Each head's tile-aligned block of `x`'s buffer, `(the view, rows, the blocks' origins)`, or
+/// `None` where `x`'s heads are not such blocks ([`rms_norm_heads`]).
+fn head_blocks(x: &TtTensor) -> Option<(crate::views::Strided, usize, Vec<[usize; 2]>)> {
+    let shape = x.shape().to_vec();
+    let [n, t, heads, width] = <[usize; 4]>::try_from(shape).ok()?;
+    let v = x.as_strided()?;
+    if v.src.transposed || v.src.buffer.storage != crate::storage::StorageFormat::F32 {
+        return None;
+    }
+    let s = &v.strides;
+    // The rows (`n t`) one run of the buffer's rows, each head's columns contiguous.
+    let rows_run = s[1] == [1, 0] && (n == 1 || s[0] == [t, 0]);
+    if !rows_run || (width > 1 && s[3] != [0, 1]) {
+        return None;
+    }
+    let rows = n * t;
+    let (src_rows, src_cols) = (v.src.buffer.rows, v.src.buffer.cols);
+    let at: Vec<[usize; 2]> = (0..heads)
+        .map(|h| [v.base[0] + h * s[2][0], v.base[1] + h * s[2][1]])
+        .collect();
+    let fits = |&[r0, c0]: &[usize; 2]| {
+        r0 % 32 == 0 && c0 % 32 == 0 && r0 + rows <= src_rows && c0 + width <= src_cols
+    };
+    if rows % 32 != 0 || width % 32 != 0 || !at.iter().all(fits) {
+        return None;
+    }
+    Some((v, rows, at))
+}
+
+fn rms_norm_heads_native(x: &TtTensor, gamma: &TtTensor, eps: f32) -> Option<TtTensor> {
+    let shape = x.shape().to_vec();
+    if x.dtype() != DType::F32 || !crate::server::supports_dram(x.device) || shape.len() != 4 {
+        return None;
+    }
+    let [n, t, heads, width] = [shape[0], shape[1], shape[2], shape[3]];
+    if !tt_kernels::sfpu::norm::fits(width) {
+        return None;
+    }
+    let gn = gamma.shape().num_elements();
+    if gamma.dtype() != DType::F32
+        || gamma.storage_format() != crate::storage::StorageFormat::F32
+        || (gn != width && gn != heads * width)
+        || gamma.device != x.device
+        || !gamma.is_storable()
+    {
+        return None;
+    }
+    let (v, rows, at) = head_blocks(x)?;
+    v.src.current();
+    let g = plain_dram(&reshaped(gamma.clone(), burn_backend::Shape::new([1, gn])));
+    if g.transposed || [g.buffer.rows, g.buffer.cols] != [1, gn] {
+        return None;
+    }
+    let _op = crate::report::enter("rms_norm_heads", true);
+    let (id, dims) = crate::server::rms_norm_blocks(
+        x.device,
+        v.src.buffer.id,
+        rows,
+        width,
+        at,
+        Some(g.buffer.id),
+        eps,
+    );
+    HEADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    crate::report::made(true);
+    let plain = device_result_shaped(
+        x.device,
+        id,
+        dims,
+        burn_backend::Shape::new([rows, heads * width]),
+        DType::F32,
+    );
+    let d = plain.to_dram().clone();
+    Some(TtTensor::view(
+        crate::views::Strided {
+            src: d,
+            base: [0, 0],
+            strides: vec![[t, 0], [1, 0], [0, width], [0, 1]],
+        },
+        burn_backend::Shape::new([n, t, heads, width]),
+        DType::F32,
+        x.device,
+    ))
+}

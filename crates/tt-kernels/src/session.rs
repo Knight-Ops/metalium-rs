@@ -13200,6 +13200,67 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::rms_norm_grouped_as`] over each group's `[rows, width]` block of `src`, read
+    /// where it lies (`at[g]`, whole tiles; R1-general step 1, `tensor::RowSource::Blocks`): the
+    /// rows a view's tile-aligned column blocks make (a joined projection's heads, a head-major
+    /// tensor read token-major), with no copy of them made first. The result `[rows, groups
+    /// width]`, bit for bit what the norm of the copy gives (the same tiles into the same
+    /// slots). `gamma` is `[1, groups width]` or `[1, width]` (every group's own scale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_grouped_blocks_as(
+        &mut self,
+        src: &DramTensor,
+        rows: usize,
+        width: usize,
+        at: &[[usize; 2]],
+        gamma: Option<&DramTensor>,
+        eps: f32,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let div = tensor::Eltwise {
+            kind: crate::sfpu::ops::kind_sfpu::DIV,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let groups = at.len();
+        if groups == 0 || width == 0 || width % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "a grouped RMSNorm over {groups} blocks of {width} columns: whole tiles a group"
+            )));
+        }
+        if div.in_mode(self.math).kind != div.kind {
+            return Err(TensorError::Shape(
+                "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
+            ));
+        }
+        let tpg = width / 32;
+        let jobs = rows.div_ceil(32) * groups;
+        let tiles = rows.div_ceil(32) * tpg * groups;
+        let per_group = (self.spread_for(tiles) / jobs)
+            .min(tpg.div_ceil(RMS_DIVIDE_TILES))
+            .max(1);
+        let source = tensor::RowSource::Blocks {
+            tensor: src,
+            rows,
+            width,
+            at: at.to_vec(),
+        };
+        let work = tensor::row_statistic_apply_from(
+            &mut self.dram_state()?.alloc,
+            &source,
+            crate::sfpu::norm::Statistic::Rms { eps },
+            gamma,
+            groups,
+            per_group,
+            out,
+        )?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// [`Session::rms_norm`] with its result as `out`: `Elem::BF16` rounds the F32 norm once,
     /// ties-even, in `Dst` before a BF16 pack (the norm's last op, the scale's product or the
     /// division) -- bit for bit the F32 norm then [`Session::bf16_from_f32`], with no F32 result
