@@ -12,10 +12,14 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
-| [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
 | [Qwen4-35B-A3B: the online attention's SFPU steps trimmed, bit for bit, four layers, kept](#qwen4-35b-a3b-the-online-attentions-sfpu-steps-trimmed-bit-for-bit-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | the scale folded into the queries, the combine's column steps in column 0, exp over non-positive arguments, `a` and `c` whole once a head: a block job executes 34% fewer SFPU instructions; op 514 -1.675 ms, the chunk -1.71 ms (-1.2%), the same tokens |
 | [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
+| [B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed](#bs-requests-by-layout-channel-banded-elementwise-reads-and-gathers-from-dense-rows-probed-2026-12-22-card-0) | 2026-12-22 | lone tiles at 120 units: BFP8 204, BF16 299, F32 380 GB/s; bands of 4-8 reach 430-459. Worth under 1% of Qwen4's prefill (expert products at their bytes floor), not built; dense-row gathers 3.1x at 1,024 rows x 8 picks, none at 1 pick |
+| [Light ops on the SFPU against ElementwiseMode::Matrix, and their counters](#light-ops-on-the-sfpu-against-elementwisemodematrix-and-their-counters-2026-12-22-card-1) | 2026-12-22 | mul/add at [1024, 4096]: Matrix loses (F32 +9-13%); light ops are feed-bound, exp / silu*y math-bound |
+| [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
+| [Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line](#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0) | 2026-12-22 | the conv reads its slice of the joined projection where it lies, the carry one op of moves: 8k prefill -0.79% at 4L, the DeltaNet part 1.02 ms a chunk against the 1.0 ms line, one run an arm, bit for bit |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
+| [Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept](#qwen4-35b-a3b-the-routers-logits-as-one-matmul-under-the-performance-contract-four-layers-kept-2026-12-22-cards-0-and-1) | 2026-12-22 | the SFPU's F32 row products replaced by one TF32 HiFi4 matmul a chunk: first 8k prefill -6.3% at 4L, 0.29% of expert sets changed |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
@@ -319,6 +323,7 @@ the top). Use each section's own date, and this table for the chronology.
 | 2026-12-21 | `1797882482` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `burn_tt::attention_online`: a flash attention's whole rows as one op, the blocks combined in L1 as they come (a chain of two query heads a unit, each block's keys, values and mask read once for both, the running maximum, sum and output kept, the normalized rows written). Performance contract, within its derived bound (`step366_attention_online`). Filed 13-16 ms at 36 blocks, kill line 20 | Qwen4's attention core at a 1,024-row chunk over all 36 blocks: **16.66 ms** against composed 19.72 (the in-model composition adds ~5.5 ms of mask work: ~-8.4 ms a layer-chunk on paper); the partials alone 10.50, so the in-op state and normalization cost ~6 ms. No model number yet: the adoption follows ([plan](../plans/qwen4-flash-attention.md)) |
 | 2026-12-21 | `1797877368` against `1797872768` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `attention_partials` reads a block of keys and values once a job: the items of one block share a job of up to 8 rounds (each unit keeps four jobs), the first round gathering the block. A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at eight groups: 256), each of which read the block again. Bit for bit (`step366_partials_rounds`). Predicted, read-bound: 36 blocks 21.03 -> 7-10 ms, the 20 live 12.58 -> 4-6 | Qwen4's attention core at a 1,024-row chunk, every unit, performance contract: the op over 36 blocks 21.03 -> **10.55 ms** (-50%), the 20 live blocks 12.58 -> **6.25 ms**; composed unchanged (19.79 / 19.63). The live blocks with their combine 15.77 ms: the combine (~9.5 ms) is now the larger part. No model number yet: Qwen4 composes its attention until the adoption ([plan](../plans/qwen4-flash-attention.md)); Inkling's prefill (which runs the op) not rerun, Inkling on hold |
 | 2026-12-21 | `1797865130`, `1797866103` (A, main `0f0e1da1`) against `1797865499`, `1797865869` (B); gates step305 (four layers), step12_mnist on B (card 0); screen profiles `1797860459`, `1797861887` (A) | Integer and Boolean `expand`s are broadcast views, as F32's were (`burn_tt` `broadcast_view`): an element-wise op reads the tensor it repeats as the kernel's row, column or block, any other consumer copies as before. Qwen4's first four layers, cache 9,216, 1,024-row chunks, performance contract: the gated delta rule's causal masks (`[1, 1, 32, 32]` over `[1, h, 32, 32]`) read as blocks, and the cache's chunk mask (`[1, len]` against `[c, 1]`) copies only its row. Predicted from A's own spans of the copies removed: -6.1 ms a chunk (-2.9%), whole model -26 ms of 1,512 (-1.7%) | 8,192-token prefill 1,873.9 -> 1,813.5 ms (**-3.2%**, p10 -3.3%); decode 8.900 -> 8.697 ms (**-2.2%**, not predicted: the step trace runs 23 fewer ops, 388 -> 365, the position mask's one-row `[1, len]` copies); the same tokens |
+| 2026-12-22 | `1797909378`, `1797909811` against `1797909523`, `1797909667` (card 0) | L1 dataflow 1B, what the residency region leaves out kept below it in each op's own room (`9640e9a2`, `TT_RESIDENCY_BELOW=1`, one binary), Qwen4's first four layers on one card, 1,024-row chunks at a cache of 9,216, pinned blocks | 8,192-token prefill -0.31% (1,318.5 -> 1,314.4 ms, A 1,317.1 / 1,319.9, B 1,314.2 / 1,314.7), decode 8.455 -> 8.476 ms (flat); tokens identical. Predicted -2.0%; under the 1% kill line, deleted ([failed-approaches.md](failed-approaches.md)) |
 | 2026-12-20 | `1797794773` (sums off), `1797795006`, `1797796284` (on, 256 rows), `1797795253`, `1797796530` (on, 512), `1797796266` (an entry alone) (card 0, `profile` build) | The profile mode's sums of what the mover does, Qwen4's first four layers: they cost +0.05% of a chunk, +0.12% more with the sum for a busy command register. Scaled to one card's twenty layers, 216.5 ms for every further 256 rows against 210 measured (+3%). Of a 256-row chunk of about 402 ms the mover spends 201 issuing moves and 0.6 finding the command register busy. Alone on an idle card an entry costs (cycles, profiled mover, in no sum): read 396-398 at 64 to 4,160 bytes, L1 read 353, copy 228, credit 251, result slot released 308, wait 196. Between two ops alike the gate's median gap is 326 cycles, 0.24 us an op | None: a measurement |
 | 2026-12-20 | `1797757315`, `1797757643` against `1797757424`, `1797757534` (card 0) | Planned residency puts back what its fit left out where it still fits (`7b1915b0`), Qwen4's first four layers on one card, 256-row chunks at a cache of 8,448 ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md)) | 8,192-token prefill -1.17% (4,490 -> 4,437 ms), decode -0.28%, the same tokens; no whole-model run |
 | 2026-12-20 | `1797756559`, `1797757163` against `1797756760`, `1797756961` (cards 0 and 1) | A chunk's host rows made while the chunk before it runs (`0f00e059`), Qwen4's first four layers on two cards, 256-row chunks at a cache of 8,448 | 8,192-token prefill -6.7% (4,134 -> 3,856 ms: 8.7 ms a chunk, whatever the number of layers), decode level, the same tokens |
@@ -603,52 +608,6 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
-## The mover: B's peer L1 read issued as a GDDR read is, kept (2026-12-22, card 0)
-
-A list's `READ_L1` (B reading another unit's L1) cost RISCV B 371 cycles, the same at 64 B and 4 KiB, against 216 for a GDDR
-read (meter off; table below). On Qwen4's four-layer 1,024-row chunk, 12,130 of them sat on the path for 3.77 ms (profile
-`1797911835`). The cause was the path, not the data. A GDDR read leaves the list loop for `read_one`, which checks and encodes
-it once and writes the initiator from arguments. `READ_L1` still went through `Entry::decode`'s chain of op compares, `exec`'s
-match, `Command::registers` (`check_copy` again, and a ten-pair register array built on the stack) and `issue_on`, which read
-the array back: the path the GDDR read left on 2026-12-20 (the section below). Nothing in it checked peer ownership, and a read
-of the unit's own L1 took the same route.
-
-Now `exec` sends `READ_L1` first thing to its own function. It decodes with `Entry::decode_l1` (`Entry::decode`'s arm,
-extracted, so the two refuse alike), builds the request with `DramRequest::l1_read` (`Command::Read`'s registers and refusals,
-unit-tested register for register) and issues it from arguments with `noc::issue_l1_read`, as a GDDR read is issued but
-without counting GDDR bytes.
-
-**Where the shortcut sits was measured.** Three images, one after another on card 0, each with the same step403
-(`what_an_entry_costs_alone`: each kind's whole cost an entry with the meter off, and a `READ_RUN` record's a move): A without
-the shortcut (`e64e129f`), B with it in the list loop beside `read_one` (`6169b3c6`), C with it at `exec`'s start
-(`c4205834`). Runs `1797916501` / `1797916502` / `1797916503`; A and C again in `1797916734` / `1797916735` agree within 1.5
-cycles.
-
-| Cycles an entry, meter off | A | B, list loop | C, `exec`'s start |
-|---|--:|--:|--:|
-| peer read, 64 B / 4 KiB | 370.9 / 371.6 | 236.7 / 237.3 | **267.6 / 267.7** |
-| GDDR read, 64 B / 1,152 B / 4,160 B | 216.0 / 217.3 / 218.1 | 223.6 / 225.3 / 225.3 | **215.7 / 217.2 / 217.9** |
-| copy, 2 / 16 words | 293.8 / 398.6 | 304.9 / 410.2 | 302.6 / 407.6 |
-| fill a tile's padding | 3,998.8 | 3,985.7 | 3,982.5 |
-| credit | 491.7 | 496.6 | 491.8 |
-| a `READ_RUN`'s move, planned | 460.6 | 464.4 | 459.4 |
-
-Weighted by the chunk's path (12,130 peer reads, 50,603 GDDR reads, 20,920 copies, 5,362 other entries, 105,491
-record-expanded moves taken at the planned `READ_RUN`'s change): **B -0.43 ms, C -0.89 ms**. B saves 134 cycles a peer read
-but costs every GDDR read 7-8 cycles and a record's move ~4, though `READ` is tested before it. C saves 103. C is kept: at
-most 0.6% of the chunk, since B waits on the compute cores in some of those ops.
-
-- **A known side effect, open:** a copy costs ~9 cycles more in B and C alike (+0.15 ms on the path, counted above), in both
-  runs. Moving `read_l1` out of `.text.hot` (`1797916737`) left it unchanged, and B raised it without touching `exec`: likely
-  the copy path's own layout or a shared helper's inlining. Worth a look only if copies grow on the path.
-- **Filed:** <= 230 cycles a peer read (meter on) for B, kill line 260; 255-275 for C. Measured, meter on: B 242.3, C 277.6;
-  A 385.1. The meter-on numbers of every kind rose ~7 cycles with #195's opt-in flag (the meter's own tests: a GDDR read 219.3
-  at `1797911830`, 225.6 at A), a meter-on profile's cost; the safe image compiles the meter out. step403 now prints the
-  meter-off cost beside it, so a change to the loop is judged without the meter.
-- **Cost:** the profile `dm_b` has 388 bytes of room (544 before); the safe image has 8,148.
-- **Gates:** `step172_encoded_reads`, `step173_mover_differential`, `step218_l1_write_records` (peer reads of 64 B to 16 KiB
-  from two peers, and their refusals) 18 of 18 on card 0 for B and C, and on ttsim with `step244_operand_reuse`; `step403`
-  5 of 5. Both cards reset after B's run, all four link ends at 0. No contract applies (data movement only).
 ## Qwen4-35B-A3B: the online attention's SFPU steps trimmed, bit for bit, four layers, kept (2026-12-22, card 1)
 
 A hollow screen (every attention SFPU program run empty, every handshake kept) put the online attention's SFPU
@@ -740,6 +699,200 @@ The online attention is refused under the reference contract, so the reference c
 - At 40 layers (10 attention layers): ~-38 ms a 1,024-row chunk, ~0.3 s of an 8k prefill.
 - Pending: the 512-row TP agreement gate (`silicon_tp_qwen4`, both cards).
 
+## B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed (2026-12-22, card 0)
+
+Two probes for a mover-record design that would let B take larger, fewer requests (stage 2 of the per-entry costs work,
+`target/session-2026-12-22-mover/stage2-pattern-records.md`), each with a kill line filed first. Neither changes the
+firmware: both use entries B already runs. Host-timed while other host work ran; the spreads below hold the verdicts.
+
+**P1: an elementwise operand in channel bands** (`silicon_probe_read_cost::banded_reads`, run `1797927610`; BFP8's rows `1797928120`, whose F32 and BF16 rows repeat
+these within 2%). Each unit reads
+its share as plain `READ`s of `k` tiles lying together in one channel, the bands taking the channels in turn (`k` = 1 is
+today's tile-interleaved layout); every run's bytes are checked, and `step386` checks every list on ttsim against a control
+that moves a read to the wrong channel. Wall cycles a tile at 120 units (card GB/s):
+
+| | 1 tile a read | 2 / 4 tiles (F32 / BF16) | 3 / 7 tiles |
+|---|--:|--:|--:|
+| F32 (4,160 B a tile) | 1,775 (380) | 1,537 (439) | 1,486 (454), -16% |
+| BF16 (2,112 B a tile) | 1,143 (299) | 795 (430), -30% | 745 (459), -35% |
+| BFP8 (1,152 B a tile; 4 / 8 tiles) | 917 (204) | 489 (382), -47% | 431 (433), -53% |
+
+The kill line was a cut under 25% for both F32 at 3 tiles and BF16 at 4: **BF16 passes, F32 does not.** A lone BFP8
+tile reads at less than half the card's ceiling, and bands of 8 double it. At 120 units it is a
+bandwidth gain (the card tops out near 459 GB/s at any size), and BF16's 2 KiB requests are the ones that fall short of it.
+With fewer units it is an issue gain: at 8 and 32 units F32 cuts 59% and 33%, BF16 74% and 52%. p10-p90 spreads are 2-4%
+(F32 at 2 tiles 11%); BF16 at 4 tiles cuts 27.8% even from k=1's p10 to its own p90. One unit's rows are not valid: a pass
+(~75 us) is no longer than the idle baseline's jitter that is taken off it.
+
+**P2: picking rows from a dense-row copy of a table** (`step368_dense_select::how_long_a_gather_from_dense_rows_takes`, run
+`1797927546`, 120 units, traced replay, host-timed), against the face-row reads `select_rows` makes:
+
+| rows | picks a row | face rows | dense rows | ratio |
+|--:|--:|--:|--:|--:|
+| 256 | 1 | 238 us | 252 us | 0.94x |
+| 256 | 8 | 682 us | 358 us | 1.9x |
+| 1,024 | 1 | 392 us | 310 us | 1.27x |
+| 1,024 | 8 | 1,990 us | 649 us | **3.07x** |
+
+Each includes a replay's fixed ~200-240 us; without it, 1,024 rows by 8 picks is ~4x and 256 by 8 ~3x. The kill line was
+under 3x at 8 picks a row: **a pass for large tables picked many times a row, none for a pick a row.** The dense copy
+(`Session::dense_rows_copy`, split out of `select_rows_dense`) is not counted: once for a weight table, every use for an
+activation.
+
+- **What it is worth on Qwen4's 8k prefill** (profile `1797911835`, the 4L chunk of 1,024, each op's busiest unit): lone
+  tiles of 2 KB or less are 23% of B's reads and 26% of its read time (13.9 ms). But attention's BF16 gather is SFPU-bound,
+  and the grouped expert products, which read most BFP8 tiles, are at their bytes floor (20.81 ms against 19.50, 1.07x,
+  466-511 GB/s of their own bytes): their wait for room is the card's bandwidth. The BFP8 tiles left (`float_matmul`,
+  `route_pages`, selects) cost B ~2.0 ms on the chunk; halving them is <= ~1 ms a 4L chunk, ~10 ms of a 40-layer chunk's
+  ~1.5 s: under 1%, an upper bound. **Banding is not built.**
+- **What it decides:** stage 2's pattern record covers the expand fan-out and dense rows for large tables picked often
+  (embeddings, expert weights), not per-step activations. Banded layouts are recorded, not built: they would pay where
+  small tiles are read at full width off the bytes floor, which Qwen4's prefill does not have. No contract applies (data
+  movement only; every byte checked).
+
+## Light ops on the SFPU against ElementwiseMode::Matrix, and their counters (2026-12-22, card 1)
+
+The question: would Qwen4's light ops (`float_mul` / `float_add`: 87 SFPU ops, 7.98 ms of the 4L 1,024-row chunk in
+profile `1797911835`) run faster on the FPU (`ElementwiseMode::Matrix`)? And is an SFPU op's tile pipeline
+(unpack, math, pack) serial per tile or bound by math?
+
+Setup: bench `silicon_bench_tensix_ops::light_ops_route` (branch `probe/sfpu-hollow`), `[1024, 4096]`, 120 units, each
+case its own trace, replay-timed (2 warmups, 7 samples). SFPU arms equal burn-flex bit for bit. Matrix arms are within
+step90's derived bound. No contract applies to the timing; Matrix is outside the reference contract.
+
+| case | SFPU (us, mean of 2 runs) | Matrix (us) | Matrix against SFPU |
+|---|--:|--:|--:|
+| mul F32 equal | 371.5 | 409.7 | +10.3% |
+| add F32 equal | 369.5 | 408.5 | +10.6% |
+| mul F32 row | 373.8 | 408.3 | +9.2% |
+| add F32 row | 366.1 | 411.8 | +12.5% |
+| mul BF16 equal | 527.4 | 650.7 | +23.4% |
+| add BF16 equal | 546.7 | 602.3 | +10.2% |
+| mul BF16 row | 752.5 | 626.7 | -16.7% |
+| add BF16 row | 665.0 | 608.6 | -8.5% |
+
+- **Runs:** routes S M M S, `1797937709` / `1797937724` / `1797937741` / `1797937758`.
+- **Profiles:** SFPU `1797937774`, Matrix `1797937793`.
+  - The F32 op on the SFPU spans ~146-151 us on 120 units, with ~41-47 us of work a unit. The parts are launch 4.9,
+    issue ~16, kernels 7-9, writer 4.8, and ~108 us of units finishing apart.
+  - On Matrix the op spans ~200-206 us with ~103 us of work a unit.
+  - BF16 on Matrix is an F32 result cast back: a second ~78 us op.
+  - BF16 row broadcasts gain on Matrix only because the SFPU kernel has no BF16 row form. There both operands are
+    widened first: two ops, the second ~209 us.
+- **Not adopted** ([failed approaches](failed-approaches.md)). Separately, Matrix mode now declines shapes it does not
+  take instead of panicking.
+
+**Counters** (`TT_PROFILE_COUNTERS=compute` / `pack` / `unpack`, pipeline detail). Each is a share of the cycles NC
+sampled, units and replays summed. Runs: `1797937817` / `824` / `844` / `850` / `870` / `876`.
+
+| op | math busy | unpacker A busy | packer busy | T0 held back | T1 held back | T2 held back | work a unit (max / median us) |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| exp F32 | 65.9% | 1.8% | 2.8% | 75.5% | 16.2% | 77.7% | 79.4 / 75.7 |
+| exp F32, SFPU program hollow | 0.1% | 5.8% | 8.9% | 34.0% | 60.2% | 22.5% | 31.0 / 30.0 |
+| silu(x)*y F32 | 74.1% | 1.8% | 1.5% | 81.0% | 12.3% | 88.6% | 147.9 / 140.4 |
+| silu(x)*y F32, hollow | 0.1% | 6.8-8.9% | 6.9-7.0% | 17-22% | 70-77% | 41.3% | 60-69 / 46-49 |
+| mul F32 equal | 9.5-10.9% | 7.0% | 6.4% | 26.4% | 65.8% | 49.4% | 50.5 / 43.6 |
+| add F32 equal | 8.4-11.2% | 6.2% | 6.6% | 23.3% | 65.5% | 48.8% | 54.1 / 45.0 |
+| mul / add BF16 equal | 41.4% | 9.6% | 2.8% | 66.0% | 43.1% | 79.0% | 83.4 / 79.6 |
+
+**What the counters say:**
+- **exp and silu(x)*y are math-bound.** The SFPU is busy 66-74% of the window. T0 and T2 are held back 75-89% while it
+  works. Overlapping unpack and pack with math ((H)) would save little there.
+- **The light F32 ops are fed, not computed.** Math, unpacker and packer are each busy under 11%, and T1 is held back
+  ~65% waiting for operands. Their time is the mover feeding tiles and the op's fixed cost. Neither a faster engine
+  nor (H) is the lever; removing the op is (a join or epilogue: restores/light-ops.md).
+
+## The mover: B's peer L1 read issued as a GDDR read is, kept (2026-12-22, card 0)
+
+A list's `READ_L1` (B reading another unit's L1) cost RISCV B 371 cycles, the same at 64 B and 4 KiB, against 216 for a GDDR
+read (meter off; table below). On Qwen4's four-layer 1,024-row chunk, 12,130 of them sat on the path for 3.77 ms (profile
+`1797911835`). The cause was the path, not the data. A GDDR read leaves the list loop for `read_one`, which checks and encodes
+it once and writes the initiator from arguments. `READ_L1` still went through `Entry::decode`'s chain of op compares, `exec`'s
+match, `Command::registers` (`check_copy` again, and a ten-pair register array built on the stack) and `issue_on`, which read
+the array back: the path the GDDR read left on 2026-12-20 (the section below). Nothing in it checked peer ownership, and a read
+of the unit's own L1 took the same route.
+
+Now `exec` sends `READ_L1` first thing to its own function. It decodes with `Entry::decode_l1` (`Entry::decode`'s arm,
+extracted, so the two refuse alike), builds the request with `DramRequest::l1_read` (`Command::Read`'s registers and refusals,
+unit-tested register for register) and issues it from arguments with `noc::issue_l1_read`, as a GDDR read is issued but
+without counting GDDR bytes.
+
+**Where the shortcut sits was measured.** Three images, one after another on card 0, each with the same step403
+(`what_an_entry_costs_alone`: each kind's whole cost an entry with the meter off, and a `READ_RUN` record's a move): A without
+the shortcut (`e64e129f`), B with it in the list loop beside `read_one` (`6169b3c6`), C with it at `exec`'s start
+(`c4205834`). Runs `1797916501` / `1797916502` / `1797916503`; A and C again in `1797916734` / `1797916735` agree within 1.5
+cycles.
+
+| Cycles an entry, meter off | A | B, list loop | C, `exec`'s start |
+|---|--:|--:|--:|
+| peer read, 64 B / 4 KiB | 370.9 / 371.6 | 236.7 / 237.3 | **267.6 / 267.7** |
+| GDDR read, 64 B / 1,152 B / 4,160 B | 216.0 / 217.3 / 218.1 | 223.6 / 225.3 / 225.3 | **215.7 / 217.2 / 217.9** |
+| copy, 2 / 16 words | 293.8 / 398.6 | 304.9 / 410.2 | 302.6 / 407.6 |
+| fill a tile's padding | 3,998.8 | 3,985.7 | 3,982.5 |
+| credit | 491.7 | 496.6 | 491.8 |
+| a `READ_RUN`'s move, planned | 460.6 | 464.4 | 459.4 |
+
+Weighted by the chunk's path (12,130 peer reads, 50,603 GDDR reads, 20,920 copies, 5,362 other entries, 105,491
+record-expanded moves taken at the planned `READ_RUN`'s change): **B -0.43 ms, C -0.89 ms**. B saves 134 cycles a peer read
+but costs every GDDR read 7-8 cycles and a record's move ~4, though `READ` is tested before it. C saves 103. C is kept: at
+most 0.6% of the chunk, since B waits on the compute cores in some of those ops.
+
+- **A known side effect, open:** a copy costs ~9 cycles more in B and C alike (+0.15 ms on the path, counted above), in both
+  runs. Moving `read_l1` out of `.text.hot` (`1797916737`) left it unchanged, and B raised it without touching `exec`: likely
+  the copy path's own layout or a shared helper's inlining. Worth a look only if copies grow on the path.
+- **Filed:** <= 230 cycles a peer read (meter on) for B, kill line 260; 255-275 for C. Measured, meter on: B 242.3, C 277.6;
+  A 385.1. The meter-on numbers of every kind rose ~7 cycles with #195's opt-in flag (the meter's own tests: a GDDR read 219.3
+  at `1797911830`, 225.6 at A), a meter-on profile's cost; the safe image compiles the meter out. step403 now prints the
+  meter-off cost beside it, so a change to the loop is judged without the meter.
+- **Cost:** the profile `dm_b` has 388 bytes of room (544 before); the safe image has 8,148.
+- **Gates:** `step172_encoded_reads`, `step173_mover_differential`, `step218_l1_write_records` (peer reads of 64 B to 16 KiB
+  from two peers, and their refusals) 18 of 18 on card 0 for B and C, and on ttsim with `step244_operand_reuse`; `step403`
+  5 of 5. Both cards reset after B's run, all four link ends at 0. No contract applies (data movement only).
+
+## Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line (2026-12-22, card 0)
+
+#190's DeltaNet convolution still had two wrappers a 1,024-row layer-chunk (profile `1797904876`): a 167 us copy of its
+slice of the joined input projection (op 43, bytes-bound, 67 MB moved), and a padded chunk's next state as three small
+ops at 258 us (ops 45-47: `x.select`, `state.select`, the mask's expand of 195 L1 moves a unit and a `mask_where`;
+their entries price ~5-6 us each for 45/46, so most of their time is dependent int-op -> select chains, a launch a
+link). Both are gone:
+
+- **The slice read where it lies.** `tt_kernels::causal_conv::Cols`: the conv reads a column window of the wider
+  tensor through that tensor's own reference (`READ_RUN` down tile column `first / 32 + j`, which its tile address
+  `first + i ct + j` already allowed), `Session::causal_conv_cols`; burn-tt passes a row-major, tile-aligned column
+  block view where it lies (`ops::short_conv::column_window`). Same bytes, same order.
+- **The carry as one op.** `tt_kernels::causal_conv::build_carry` (`Session::conv_carry`, `burn_tt::window_rows`), B
+  alone: a batch a group of tile columns reads one I32 index tile, `SELECT_ROWS` the x rows (its window too) and the
+  state's rows into staged tiles, one `INDEX_PICK` a tile copies the state's datums over the rows that come from the
+  state (the picks `c + 32`, past its one tile, copy nothing), and NC writes the tile. The index tile is made once a
+  chunk (`burn_tt::WindowRows`, shared by every DeltaNet layer and the PLE), so the op's inputs are ready with the
+  conv's and it joins the conv's run.
+
+Movement only: bit for bit under both contracts (step393: a window against a copy of it, the carry against the
+window's rows from x, the state and both, through the models against the composition with no copy of the slice;
+negative controls a window a tile column left, the rows one on, every row from x).
+
+Prediction (filed before the build, `conv-wrappers-prediction.md`): -1.4 ms a 4L chunk (-0.9%, range -1.1 to -1.7),
+the PLE ~0.22 ms of it; -12.2 ms a whole-model chunk. Kill rule (amended before the run): judged at 40 layers, kept if
+the 4L saving less the PLE's share is >= 1.0 ms a chunk, i.e. >= 1% of a ~1 s whole-model chunk.
+
+Four layers, cache 9,216, an 8,192-token prompt in 1,024-row chunks, blocks pinned, unprofiled, **one run an arm**, A B
+B A on one build; A is main's path through a gate-only knob (since deleted), B the change:
+
+| | A (main's path) | B | change |
+|---|---|---|---|
+| steady prefill of 8,192 tokens, ms | 1,249.9 / 1,246.0 | 1,241.2 / 1,234.9 | **-0.79%** (-9.9 ms, -1.24 ms a chunk) |
+| decode step, ms | 8.48 / 8.49 | 8.49 / 8.44 | flat |
+
+**Kept, at the line:** the DeltaNet part (the 1.24 ms a chunk less the PLE's 0.22, which is the prediction's figure,
+not measured apart) is **1.02 ms a 4L chunk against the 1.0 ms line**; scaled to 30 DeltaNet layers plus the PLE, ~10.4
+ms a whole-model chunk, **~1.04%** of ~1 s. Measured -1.24 ms against the predicted -1.4 (inside its range). One run an
+arm, so the margin over the line is within run-to-run noise; every B prefill is under every A one. The tokens are the
+same in all four arms. Runs `1797926611` (A), `1797926709` (B), `1797926807` (B), `1797926904` (A), blocks from
+`1797926398`; gates on card 0 first: step393 7/7 (`1797926200`), step305's two traced four-layer gates (`1797926207`,
+`1797926319`). Performance contract. Burn conformance on the change: 2,975 passed, 50 failed as expected, none
+unexpected.
+
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 
 Phase 4.0 of the L1 dataflow plan runs a hyper-connection boundary (a block's write, then the next block's read:
@@ -776,6 +929,41 @@ credit that releases every mover to the last one done; medians of 9 after a warm
 
 Runs `1797907137` (P1-P4, 5/5) and `1797907509` (P2b), card reset checked before and after each. No contract
 applies (data movement only). Decision: 4.0 builds the op, groups laid out down a column, 16 KiB reads, staggered.
+
+## Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept (2026-12-22, cards 0 and 1)
+
+A prompt chunk's router logits were the SFPU's F32 row products (`burn_tt::row_products`, chosen because TF32 swapped the
+8th and 9th experts): three ops a layer, x's transpose (`block copy list`, ~160 us), the products (`products gather`,
+~2.4 ms a 1,024-row chunk metered, ~80% of its slowest unit waiting on the Tensix, the FPU idle) and a select of every
+32nd row (~43 us). Profile `1797911835` put them at the four slowest single ops of a four-layer chunk. Under the
+performance contract (ADR 0008) a prompt chunk of 32 rows or more now takes one matmul on the Matrix Unit
+(`MatmulMode::Fast`: TF32 operands, HiFi4, the device default; the plan records 4 phases a flop). The reference contract
+and decode keep the row products. Row 170 of failed-approaches (`MatmulMode::Accurate`, +4.9%) named this single matmul
+as its retry condition, held to the agreement gate.
+
+Prediction (filed first, the calibrated planner with the SFPU at its measured rate): the router 0.1-0.3 ms a
+layer-chunk (host check 0.26 ms against 2.4), 4L prefill -5.5 to -6.5% (point -5.8%), decode flat; kill under 2%, the
+agreement gate failing, or more than 0.5% of rows changing their top-8 expert set.
+
+Four layers, card 0, cache 9,216, an 8,192-token prompt in 1,024-row chunks, blocks pinned, one prefill an arm (so
+each figure is a **first** prefill), A B B A on one build (A: the row products through a gate-only knob, since deleted):
+
+| | A (row products) | B (one matmul) | change |
+|---|---|---|---|
+| first prefill of 8,192 tokens, ms | 1,317.9 / 1,315.5 | 1,233.4 / 1,233.9 | **-6.3%** (-83 ms, ~10.4 ms a chunk; planner 8.6) |
+| decode step, ms | 8.49 / 8.46 | 8.49 / 8.50 | flat |
+| tokens (32, greedy) | the same | the same | all four arms alike |
+
+Runs `1797917959`, `1797918097`, `1797918223`, `1797918342`. The steady prefill (the second of a process, as the rows
+beside this one report) was not run: at this base it is ~1,247 ms against a first 1,316-1,318 (`1797915720`,
+`1797915934`), the difference being first-use costs, and the router's saving is device time in every chunk, so the
+next A B B A on main measures it with the router in.
+
+Numerics: the eager probe `step305_qwen4::probe_router_matmul_expert_sets` (kept, ignored; the tool for any later
+router change), card 1, a 512-token prompt and an 8,192-token one in 1,024-token chunks, four layers: 101 of 34,816
+rows' top-8 sets changed (0.29%), all near ties; the largest logit difference ~6-7e-3 (TF32's 10-bit operands; Accurate
+was 1.2-2.1e-4). step305's traced gate passes. The whole model on two cards at 512-row chunks against HuggingFace:
+top-1 95.31%, top-5 100%, PCC mean 0.992535 (least 0.931966), decode 53.60 ms (`1797920540`).
 
 ## Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept (2026-12-22, card 0)
 

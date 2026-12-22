@@ -674,13 +674,31 @@ fn sim_chips_factory(
         fn causal_conv(
             &mut self,
             x: burn_tt::BufferId,
+            x_cols: Option<tt_kernels::causal_conv::Cols>,
             state: burn_tt::BufferId,
             taps: burn_tt::BufferId,
             dilation: usize,
             epilogue: tt_kernels::causal_conv::Epilogue,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.causal_conv(
+                &mut self.session,
+                x,
+                x_cols,
+                state,
+                taps,
+                dilation,
+                epilogue,
+            )
+        }
+        fn conv_carry(
+            &mut self,
+            x: burn_tt::BufferId,
+            x_cols: Option<tt_kernels::causal_conv::Cols>,
+            state: burn_tt::BufferId,
+            index: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers
-                .causal_conv(&mut self.session, x, state, taps, dilation, epilogue)
+                .conv_carry(&mut self.session, x, x_cols, state, index)
         }
         fn softmax_rows(
             &mut self,

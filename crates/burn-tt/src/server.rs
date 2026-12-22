@@ -663,13 +663,27 @@ pub trait Engine {
     /// The causal depthwise convolution of `x` (`[t, c]`) after `state`'s rows with `taps`
     /// (`[k, c]`) at `dilation`, then `epilogue`, left on the device
     /// (`tt_kernels::session::Session::causal_conv`).
+    #[allow(clippy::too_many_arguments)]
     fn causal_conv(
         &mut self,
         _x: BufferId,
+        _x_cols: Option<tt_kernels::causal_conv::Cols>,
         _state: BufferId,
         _taps: BufferId,
         _dilation: usize,
         _epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A padded chunk's next convolution state: the rows of the window `[state, x]` (`x` the
+    /// column window `x_cols` of its buffer) that `index` names, left on the device
+    /// (`tt_kernels::session::Session::conv_carry`).
+    fn conv_carry(
+        &mut self,
+        _x: BufferId,
+        _x_cols: Option<tt_kernels::causal_conv::Cols>,
+        _state: BufferId,
+        _index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -1958,6 +1972,14 @@ impl DramBuffers {
         s: &mut Session<T>,
         id: BufferId,
     ) -> Result<Vec<f32>, TtError> {
+        // A BF16 buffer (a trace's BF16 output among them) widened exactly: each value one it was.
+        if let Some(t) = self.bf16.get(&id) {
+            let bits = s.download_bf16(t).map_err(TtError::from)?;
+            return Ok(bits
+                .into_iter()
+                .map(|b| f32::from_bits(u32::from(b) << 16))
+                .collect());
+        }
         if let Ok(t) = self.bfp(id) {
             return s.download_bfp(&t).map_err(TtError::from);
         }
@@ -2948,10 +2970,12 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn causal_conv<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
@@ -2963,8 +2987,25 @@ impl DramBuffers {
             self.get(taps)?.clone(),
         );
         let c = s
-            .causal_conv(&tx, &ts, &tw, dilation, epilogue)
+            .causal_conv_cols(&tx, x_cols, &ts, &tw, dilation, epilogue)
             .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn conv_carry<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, ts, ti) = (
+            self.get(x)?.clone(),
+            self.get(state)?.clone(),
+            self.get(index)?.clone(),
+        );
+        let c = s.conv_carry(&tx, x_cols, &ts, &ti).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -5474,12 +5515,14 @@ pub(crate) fn l2_clip(
 pub(crate) fn causal_conv(
     device: TtDevice,
     x: BufferId,
+    x_cols: Option<tt_kernels::causal_conv::Cols>,
     state: BufferId,
     taps: BufferId,
     dilation: usize,
     epilogue: tt_kernels::causal_conv::Epilogue,
 ) -> (BufferId, [usize; 2]) {
-    let dims = dims_of(x);
+    let [rows, cols] = dims_of(x);
+    let dims = [rows, x_cols.map_or(cols, |w| w.cols)];
     submit(
         "causal_conv",
         device,
@@ -5493,12 +5536,32 @@ pub(crate) fn causal_conv(
         move |engine, ids| {
             engine.causal_conv(
                 ids.get(x)?,
+                x_cols,
                 ids.get(state)?,
                 ids.get(taps)?,
                 dilation,
                 epilogue,
             )
         },
+    )
+}
+
+/// A padded chunk's next convolution state, `[past, c]` (`state`'s dims): the rows of the window
+/// `[state, x]` that `index` names (`Engine::conv_carry`), without waiting.
+pub(crate) fn conv_carry(
+    device: TtDevice,
+    x: BufferId,
+    x_cols: Option<tt_kernels::causal_conv::Cols>,
+    state: BufferId,
+    index: BufferId,
+) -> (BufferId, [usize; 2]) {
+    let dims = dims_of(state);
+    submit(
+        "conv_carry",
+        device,
+        dims,
+        move || format!("[{}, {}] from the window", dims[0], dims[1]),
+        move |engine, ids| engine.conv_carry(ids.get(x)?, x_cols, ids.get(state)?, ids.get(index)?),
     )
 }
 
@@ -6558,13 +6621,32 @@ where
     fn causal_conv(
         &mut self,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.causal_conv(&mut *self.session, x, state, taps, dilation, epilogue)
+        bufs.causal_conv(
+            &mut *self.session,
+            x,
+            x_cols,
+            state,
+            taps,
+            dilation,
+            epilogue,
+        )
+    }
+    fn conv_carry(
+        &mut self,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.conv_carry(&mut *self.session, x, x_cols, state, index)
     }
     fn softmax_rows(
         &mut self,
@@ -8108,6 +8190,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn causal_conv(
         &mut self,
         x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
         state: BufferId,
         taps: BufferId,
         dilation: usize,
@@ -8117,11 +8200,22 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         bufs.causal_conv(
             self.fabric.chips[0].session(),
             x,
+            x_cols,
             state,
             taps,
             dilation,
             epilogue,
         )
+    }
+    fn conv_carry(
+        &mut self,
+        x: BufferId,
+        x_cols: Option<tt_kernels::causal_conv::Cols>,
+        state: BufferId,
+        index: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.conv_carry(self.fabric.chips[0].session(), x, x_cols, state, index)
     }
     fn softmax_rows(
         &mut self,

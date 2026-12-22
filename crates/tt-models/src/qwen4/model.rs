@@ -639,11 +639,13 @@ impl<B: Backend> Qwen4<B> {
 
     /// The MoE's output `[1, t, hidden]` for `x` (`[1, t, hidden]`) at layer `index` of those here.
     ///
-    /// The router's logits are F32, as the reference's: on the card each a column of F32
-    /// products summed on the SFPU, not the Matrix Unit's product, whose TF32 operands move a
-    /// logit enough to swap the 8th expert for the 9th where their scores are that close (as
-    /// Inkling's router, `inkling::route`). The routed experts are the bank's on the host, the
-    /// dense matrices' routed form on the card.
+    /// The router's logits are F32, as the reference's: under the reference contract on the card
+    /// each a column of F32 products summed on the SFPU, bit for bit the composition, not the
+    /// Matrix Unit's product, whose TF32 operands move a logit enough to swap the 8th expert for
+    /// the 9th where their scores are that close (as Inkling's router, `inkling::route`). Under
+    /// the performance contract (ADR 0008) a prompt chunk's logits are one matmul on the Matrix
+    /// Unit (TF32 operands, HiFi4). The routed experts are the bank's on the host, the dense
+    /// matrices' routed form on the card.
     fn moe(&self, index: usize, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [n, t, h] = x.dims();
         let cfg = &self.config;
@@ -651,19 +653,32 @@ impl<B: Backend> Qwen4<B> {
         let dev = x.device();
         let router = section::<B>(&dev, "router");
         let flat = x.clone().reshape([n * t, h]).cast(DType::F32);
-        let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
-                                                             // Every row's logits as one op on the card where it takes them (`burn_tt::row_products`,
-                                                             // bit for bit this composition), else a row at a time.
-        let logits = burn_tt::row_products(&flat, &weight).unwrap_or_else(|| {
-            Tensor::cat(
-                (0..n * t)
-                    .map(|i| {
-                        (flat.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0)
-                    })
-                    .collect(),
-                0,
-            )
-        });
+        // `[hidden, experts]`.
+        let weight = moe.gate.weight.val().cast(DType::F32);
+        // A prompt chunk's logits under the performance contract: one matmul on the Matrix Unit
+        // (TF32 operands, `MatmulMode::Fast`, HiFi4), where the SFPU's F32 products took ~2.4 ms a
+        // layer a 1,024-row chunk (profile `1797911835`; 4L 8k prefill -6.3%, 0.29% of rows'
+        // expert sets changed, all near ties). Otherwise (the reference contract, a decode step)
+        // every row's logits as one op on the card where it takes them (`burn_tt::row_products`,
+        // bit for bit this composition), else a row at a time.
+        let matrix = self.numerics == Some(burn_tt::Numerics::Performance) && n * t >= 32;
+        let logits = match matrix {
+            true => flat.clone().matmul(weight.clone()),
+            false => burn_tt::row_products(&flat, &weight).unwrap_or_else(|| {
+                Tensor::cat(
+                    (0..n * t)
+                        .map(|i| {
+                            (flat.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone())
+                                .sum_dim(0)
+                        })
+                        .collect(),
+                    0,
+                )
+            }),
+        };
+        if matrix && router_compare() {
+            compare_router(index, &logits, &flat, &weight, cfg.top_k);
+        }
         let routing = softmax_routing(logits, cfg.top_k, true);
         drop(router);
         let _experts = section::<B>(&dev, "experts");
@@ -1006,10 +1021,7 @@ impl<B: Backend> Qwen4<B> {
                     At::Chunk { start, last, mask } => {
                         let fresh = start.clone().equal_elem(0).reshape([1, 1, 1]);
                         state = state.mask_fill(fresh.expand([1, past, width]), 0.0);
-                        mask.then(|| {
-                            cache.hybrid.positions().clone().narrow(0, 0, past)
-                                + last.clone().add_scalar(1).expand([past])
-                        })
+                        mask.then(|| crate::short_conv::carry(cache.hybrid.positions(), last, past))
                     }
                 };
                 (Some(state), ending)
@@ -1529,6 +1541,57 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
         store(layout.lay_out(up, h, e * ff, 1), h, blocks * ff, 1),
         store(layout.lay_out(down, e * ff, h, 0), blocks * ff, h, 0),
     )
+}
+
+/// `TT_ROUTER_COMPARE=1` (`step305_qwen4::probe_router_matmul_expert_sets` only, eager; the tool
+/// for any later change to the router): each prompt chunk's logits also as the SFPU's products,
+/// the reference contract's, both downloaded, and printed: the rows whose top-`k` expert set the
+/// matmul changes, the largest logit difference, and the near ties, rows whose `k`-th and next
+/// logits (the SFPU's) are closer than that row's largest difference.
+fn router_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TT_ROUTER_COMPARE").as_deref() == Ok("1"))
+}
+
+fn compare_router<B: Backend>(
+    layer: usize,
+    logits: &Tensor<B, 2>,
+    flat: &Tensor<B, 2>,
+    weight: &Tensor<B, 2>,
+    k: usize,
+) {
+    let sfpu = burn_tt::row_products(flat, weight).expect("the SFPU's products take the router");
+    let [rows, experts] = logits.dims();
+    let (a, b) = (
+        logits.clone().into_data().to_vec::<f32>().unwrap(),
+        sfpu.into_data().to_vec::<f32>().unwrap(),
+    );
+    let order = |row: &[f32]| {
+        let mut i: Vec<usize> = (0..experts).collect();
+        i.sort_by(|&x, &y| row[y].total_cmp(&row[x]).then(x.cmp(&y)));
+        i
+    };
+    let (mut changed, mut ties, mut worst, mut gap) = (0usize, 0usize, 0f32, f32::INFINITY);
+    for r in 0..rows {
+        let (x, y) = (&a[r * experts..][..experts], &b[r * experts..][..experts]);
+        let (ox, oy) = (order(x), order(y));
+        let set = |o: &[usize]| {
+            let mut s = o[..k].to_vec();
+            s.sort_unstable();
+            s
+        };
+        changed += usize::from(set(&ox) != set(&oy));
+        let diff = x.iter().zip(y).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        let lead = y[oy[k - 1]] - y[oy[k]];
+        ties += usize::from(lead <= diff);
+        worst = worst.max(diff);
+        gap = gap.min(lead);
+    }
+    eprintln!(
+        "MEASURE router sets, layer {layer}: {changed} of {rows} rows' top-{k} sets changed by the \
+         matmul; {ties} near ties (k-th lead within the row's largest difference); largest logit \
+         difference {worst:.3e}, least k-th lead {gap:.3e}"
+    );
 }
 
 #[cfg(test)]

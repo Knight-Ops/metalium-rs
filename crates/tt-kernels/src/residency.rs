@@ -283,22 +283,6 @@ impl Tensor {
         (tiles * self.slot_bytes).div_ceil(ALIGN) * ALIGN
     }
 
-    /// Whether each unit reads only tiles it writes itself: what a unit can keep in its own L1
-    /// with no other unit's moves ([`Plan::place_below`]).
-    pub fn owner_local(&self) -> bool {
-        let mut wrote: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-        for u in &self.uses {
-            for (&unit, tiles) in &u.writes {
-                wrote.entry(unit).or_default().extend(tiles);
-            }
-        }
-        self.uses.iter().all(|u| {
-            u.reads
-                .iter()
-                .all(|(unit, tiles)| wrote.get(unit).is_some_and(|w| tiles.is_subset(w)))
-        })
-    }
-
     /// Whether an op reads it whole on more than one unit ([`Layout::Replicated`]): a row many
     /// units need, which [`Rows`] decides how to deliver.
     pub fn replicated(&self) -> bool {
@@ -1391,12 +1375,6 @@ pub struct Plan {
     /// them a plain move: a planned capture writes them nowhere (2g; a row written both as tiles
     /// and as its packed twin, where the next op reads one).
     pub dropped: BTreeSet<usize>,
-    /// Tensors kept in the ops' own room below `below_top` ([`Plan::place_below`], L1 dataflow 1B):
-    /// each one's depth, its slot ending that far under `below_top`. Each is
-    /// [`Place::Resident`] with that depth as its offset, outside the region.
-    pub below: BTreeMap<usize, u64>,
-    /// Where the room [`Plan::below`] uses ends: the top of `DATA`, or the region's base below it.
-    pub below_top: u64,
 }
 
 /// A plan that breaks a rule ([`Plan::check`]).
@@ -1417,11 +1395,6 @@ pub enum Hazard {
     /// A tensor whose writes are dropped is read, or is not the graph's own, or is resident, or is
     /// written other than by plain moves.
     ReadDropped { tensor: usize },
-    /// A tensor kept below the region reaches into the L1 op `op` lays out for itself (its
-    /// `l1_top`), or op `op` laid out nothing the plan can see while it lives.
-    OverlapsOpScratch { tensor: usize, op: usize },
-    /// A tensor kept below the region is read on a unit that does not write it, or is held.
-    NotOwnerLocal { tensor: usize },
 }
 
 impl std::fmt::Display for Hazard {
@@ -1449,14 +1422,6 @@ impl std::fmt::Display for Hazard {
             Hazard::ReadDropped { tensor } => {
                 write!(f, "tensor {tensor}'s writes are dropped, but it is needed")
             }
-            Hazard::OverlapsOpScratch { tensor, op } => write!(
-                f,
-                "tensor {tensor}, kept below the region, reaches into what op {op} lays out"
-            ),
-            Hazard::NotOwnerLocal { tensor } => write!(
-                f,
-                "tensor {tensor}, kept below the region, is read where it is not written"
-            ),
         }
     }
 }
@@ -1942,8 +1907,6 @@ impl Plan {
                         pinned: true,
                         held,
                         dropped,
-                        below: BTreeMap::new(),
-                        below_top: 0,
                     };
                 }
             }
@@ -1971,7 +1934,6 @@ impl Plan {
             .place
             .iter()
             .enumerate()
-            .filter(|(t, _)| !self.below.contains_key(t))
             .filter_map(|(t, p)| match *p {
                 Place::Resident { offset, bytes, .. } => {
                     Some((t, offset, bytes, g.tensors[t].lifetime()?))
@@ -1979,7 +1941,6 @@ impl Plan {
                 Place::Gddr(_) => None,
             })
             .collect();
-        self.check_below(g)?;
         for &(t, offset, bytes, _) in &resident {
             if offset + bytes > self.region || offset % ALIGN != 0 {
                 return Err(Hazard::OutOfRegion { tensor: t });
@@ -2048,10 +2009,6 @@ impl Plan {
                     .tensors
                     .iter()
                     .map(|&t| match self.place[t] {
-                        // Below the region is another space than the region's offsets.
-                        Place::Resident { offset, .. } if self.below.contains_key(&t) => {
-                            Some(offset | 1 << 63)
-                        }
                         Place::Resident { offset, .. } => Some(offset),
                         Place::Gddr(_) => None,
                     })
@@ -2064,167 +2021,6 @@ impl Plan {
             }
         }
         Ok(())
-    }
-
-    /// Keep what the region left out for room in the ops' own room below `top` (L1 dataflow 1B):
-    /// a class of tensors (those sharing an address a period apart) whose every member was left out
-    /// for room, is owner-local ([`Tensor::owner_local`]) and not held, goes at the shallowest depth
-    /// under `top` that clears every op it lives across (`top` less the op's `l1_top`) and what is
-    /// placed already, the most GDDR bytes spared a byte of L1 an op first. An op that laid out
-    /// nothing the plan can see (`l1_top` 0), or past `top`, has no room. Returns the tensors kept.
-    pub fn place_below(&mut self, g: &Graph, top: u64) -> usize {
-        // A class's lifetimes, op to op.
-        type Lives = Vec<(usize, usize)>;
-        let room: Vec<u64> = g
-            .ops
-            .iter()
-            .map(|o| match o.l1_top {
-                0 => 0,
-                t if t > top => 0,
-                t => (top - t) / ALIGN * ALIGN,
-            })
-            .collect();
-        let fits = |t: usize| {
-            matches!(self.place[t], Place::Gddr(Reason::Room))
-                && !self.held.contains_key(&t)
-                && g.tensors[t].owner_local()
-                && g.tensors[t].lifetime().is_some()
-        };
-        let classes = classes(g, self.period.filter(|_| self.pinned));
-        let mut order: Vec<(f64, Vec<usize>, Lives, u64)> = classes
-            .into_iter()
-            .filter(|m| m.iter().all(|&t| fits(t)))
-            .map(|m| {
-                let lives: Lives = m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect();
-                let bytes = m
-                    .iter()
-                    .map(|&t| g.tensors[t].bytes_a_unit())
-                    .max()
-                    .unwrap_or(0);
-                let spared: u64 = m
-                    .iter()
-                    .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
-                    .sum();
-                let life: usize = lives.iter().map(|(a, z)| z - a + 1).sum();
-                let worth = spared as f64 / (bytes.max(1) as f64 * life as f64);
-                (worth, m, lives, bytes)
-            })
-            .collect();
-        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        // What is placed: its lifetimes and its depths.
-        let mut placed: Vec<(Lives, u64, u64)> = Vec::new();
-        let mut kept = 0;
-        for (_, members, lives, bytes) in order {
-            if bytes == 0 {
-                continue;
-            }
-            let cap = lives
-                .iter()
-                .flat_map(|&(a, z)| room[a..=z].iter().copied())
-                .min()
-                .unwrap_or(0);
-            if bytes > cap {
-                continue;
-            }
-            let meet = |other: &[(usize, usize)]| {
-                lives
-                    .iter()
-                    .any(|&(a, z)| other.iter().any(|&(b, y)| a <= y && b <= z))
-            };
-            let mut near: Vec<(u64, u64)> = placed
-                .iter()
-                .filter(|p| meet(&p.0))
-                .map(|p| (p.1, p.2))
-                .collect();
-            near.sort_unstable();
-            let mut depth = 0;
-            for (s, e) in near {
-                if depth + bytes <= s {
-                    break;
-                }
-                depth = depth.max(e);
-            }
-            if depth + bytes > cap {
-                continue;
-            }
-            placed.push((lives, depth, depth + bytes));
-            for &t in &members {
-                self.place[t] = Place::Resident {
-                    class: usize::MAX,
-                    offset: depth,
-                    bytes,
-                };
-                self.below.insert(t, depth);
-                kept += 1;
-            }
-        }
-        if kept > 0 {
-            self.below_top = top;
-        }
-        kept
-    }
-
-    /// [`Plan::check`]'s rules for what is kept below the region: inside `below_top`, clear of
-    /// every op it lives across, owner-local, and apart from each other.
-    fn check_below(&self, g: &Graph) -> Result<(), Hazard> {
-        let mut below = Vec::new();
-        for (&t, &depth) in &self.below {
-            let Some(Place::Resident { offset, bytes, .. }) = self.place.get(t).copied() else {
-                return Err(Hazard::OutOfRegion { tensor: t });
-            };
-            let tensor = &g.tensors[t];
-            if offset != depth || self.held.contains_key(&t) || !tensor.owner_local() {
-                return Err(Hazard::NotOwnerLocal { tensor: t });
-            }
-            let Some((a, z)) = tensor.lifetime() else {
-                return Err(Hazard::OutOfRegion { tensor: t });
-            };
-            let at = match self.below_top.checked_sub(depth + bytes) {
-                Some(at) if at % ALIGN == 0 => at,
-                _ => return Err(Hazard::OutOfRegion { tensor: t }),
-            };
-            if let Some(k) = (a..=z).find(|&k| {
-                let top = g.ops[k].l1_top;
-                top == 0 || top > at
-            }) {
-                return Err(Hazard::OverlapsOpScratch { tensor: t, op: k });
-            }
-            below.push((t, depth, depth + bytes, a, z));
-        }
-        for (i, &(a, da, ea, sa, za)) in below.iter().enumerate() {
-            for &(b, db, eb, sb, zb) in &below[i + 1..] {
-                if da < eb && db < ea && sa <= zb && sb <= za {
-                    return Err(Hazard::Overlap {
-                        a,
-                        b,
-                        op: sa.max(sb),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Where tensor `t`'s slot begins below the region, if it is kept there.
-    pub fn below_at(&self, t: usize) -> Option<u64> {
-        let &depth = self.below.get(&t)?;
-        let Place::Resident { bytes, .. } = self.place[t] else {
-            return None;
-        };
-        Some(self.below_top - depth - bytes)
-    }
-
-    /// The lowest address a tensor kept below the region takes while op `k` runs.
-    pub fn below_floor_at(&self, g: &Graph, k: usize) -> Option<u64> {
-        self.below
-            .keys()
-            .filter(|&&t| {
-                g.tensors[t]
-                    .lifetime()
-                    .is_some_and(|(a, z)| a <= k && k <= z)
-            })
-            .filter_map(|&t| self.below_at(t))
-            .min()
     }
 
     /// The resident tensors.
@@ -2252,11 +2048,9 @@ impl Plan {
                     held.holders.hash(&mut h);
                 }
                 self.dropped.contains(&t).hash(&mut h);
-                self.below.contains_key(&t).hash(&mut h);
             }
         }
         self.region.hash(&mut h);
-        self.below_top.hash(&mut h);
         h.finish()
     }
 
@@ -2272,8 +2066,7 @@ impl Plan {
             .enumerate()
             .filter_map(|(t, p)| match *p {
                 Place::Resident { offset, bytes, .. }
-                    if !self.below.contains_key(&t)
-                        && per.span().contains(&g.tensors[t].lifetime()?.0) =>
+                    if per.span().contains(&g.tensors[t].lifetime()?.0) =>
                 {
                     Some(offset + bytes)
                 }
@@ -2958,18 +2751,7 @@ impl Applied {
             return None;
         };
         let pos = self.holds[t].get(&u)?.iter().position(|&x| x == tile)?;
-        let base = self.plan.below_at(t).unwrap_or(self.region_base + offset);
-        Some(base + pos as u64 * self.graph.tensors[t].slot_bytes)
-    }
-
-    /// The lowest address the plan keeps anything at: the region's base, or lower where it keeps
-    /// tensors below the region.
-    pub fn floor(&self) -> u64 {
-        self.plan
-            .below
-            .keys()
-            .filter_map(|&t| self.plan.below_at(t))
-            .fold(self.region_base, u64::min)
+        Some(self.region_base + offset + pos as u64 * self.graph.tensors[t].slot_bytes)
     }
 
     /// The units that hold tile `tile` of `t`, by the address they hold it at.
@@ -3645,8 +3427,6 @@ impl Plan {
                     pinned: true,
                     held,
                     dropped,
-                    below: BTreeMap::new(),
-                    below_top: 0,
                 };
             }
             let worst = match leave {
@@ -3911,8 +3691,6 @@ impl Plan {
                     pinned: true,
                     held,
                     dropped,
-                    below: BTreeMap::new(),
-                    below_top: 0,
                 };
             }
             let worst = match leave {
@@ -4184,82 +3962,6 @@ mod tests {
             of(None, [op::READ_TRANSPOSED, 0, 0, 0, 0, 64, 0, 0]),
             TRANSPOSED
         );
-    }
-
-    /// L1 dataflow 1B: what a one-slot region leaves out for room goes below it, clear of every op
-    /// it lives across and of each other, the period's addresses kept; an op reaching into one,
-    /// or a tensor read where it is not written, is refused by name.
-    #[test]
-    fn what_the_region_leaves_out_goes_below_it_clear_of_every_op() {
-        let mut g = residual(4);
-        let top = tt_isa::l1::DATA.end;
-        let mut plan = Plan::make_rows(&g, SLOT, Rows::Held(2), |_: &Op, u: &Use| u.plain);
-        let room_before = plan
-            .place
-            .iter()
-            .filter(|p| matches!(p, Place::Gddr(Reason::Room)))
-            .count();
-        assert!(room_before > 0, "a one-slot region leaves some out");
-        let kept = plan.place_below(&g, top);
-        assert!(kept > 0, "some go below");
-        plan.check(&g).unwrap();
-        for &t in plan.below.keys() {
-            let at = plan.below_at(t).unwrap();
-            let (a, z) = g.tensors[t].lifetime().unwrap();
-            assert!((a..=z).all(|k| g.ops[k].l1_top <= at), "tensor {t}");
-        }
-        // An op reaching into one: refused by name.
-        let (&t, _) = plan.below.iter().next().unwrap();
-        let (a, _) = g.tensors[t].lifetime().unwrap();
-        let saved = g.ops[a].l1_top;
-        g.ops[a].l1_top = plan.below_at(t).unwrap() + SLOT;
-        assert_eq!(
-            plan.check(&g),
-            Err(Hazard::OverlapsOpScratch { tensor: t, op: a })
-        );
-        g.ops[a].l1_top = 0;
-        assert_eq!(
-            plan.check(&g),
-            Err(Hazard::OverlapsOpScratch { tensor: t, op: a })
-        );
-        g.ops[a].l1_top = saved;
-        plan.check(&g).unwrap();
-        // Two below at one depth while both live: refused.
-        let live: Vec<usize> = plan.below.keys().copied().collect();
-        let pair = live.iter().find_map(|&x| {
-            let (sx, ex) = g.tensors[x].lifetime()?;
-            live.iter()
-                .copied()
-                .find(|&y| {
-                    let (sy, ey) = g.tensors[y].lifetime().unwrap();
-                    x != y && sx <= ey && sy <= ex
-                })
-                .map(|y| (x, y))
-        });
-        if let Some((x, y)) = pair {
-            let mut forged = plan.clone();
-            let d = forged.below[&x];
-            forged.below.insert(y, d);
-            if let Place::Resident { offset, .. } = &mut forged.place[y] {
-                *offset = d;
-            }
-            assert!(matches!(forged.check(&g), Err(Hazard::Overlap { .. })));
-        }
-        // A tensor read on a unit that does not write it never goes below; forged there, refused.
-        let mut g2 = residual(2);
-        g2.tensors[3].uses[1].reads.insert(1, [0].into());
-        assert!(!g2.tensors[3].owner_local());
-        let mut p2 = Plan::make_rows(&g2, SLOT, Rows::Gddr, |_: &Op, u: &Use| u.plain);
-        p2.place_below(&g2, top);
-        assert!(!p2.below.contains_key(&3));
-        p2.place[3] = Place::Resident {
-            class: usize::MAX,
-            offset: 0,
-            bytes: SLOT,
-        };
-        p2.below.insert(3, 0);
-        p2.below_top = top;
-        assert_eq!(p2.check(&g2), Err(Hazard::NotOwnerLocal { tensor: 3 }));
     }
 
     /// For the census: each tensor of `eligible` at the shallowest depth below `DATA`'s top where it

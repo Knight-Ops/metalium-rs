@@ -9,7 +9,9 @@
 //!
 //! And the lists of records the card's run times (`tt_tests::read_cost`), whole, on one unit: every
 //! unit's list passes the host's check (on 2026-12-20 the card's run ended at one that did not), and
-//! what they leave in L1 is the bytes they name; a changed index leaves others.
+//! what they leave in L1 is the bytes they name; a changed index leaves others. And the banded reads
+//! the card's run times (`read_cost::band`, an elementwise operand `k` tiles a read): every unit's list
+//! passes the check, units 0 and 119 land their bands' bytes, and a read sent to another channel does not.
 
 use tt_device::tlb::WindowKind;
 use tt_isa::dm::op;
@@ -17,7 +19,7 @@ use tt_kernels::dm::DataMover;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::bench::pattern;
 use tt_tests::harness::{in_device, tile};
-use tt_tests::read_cost::{holds, indexed, select, Placed, Work};
+use tt_tests::read_cost::{band, holds, indexed, select, Placed, Work, BANDS};
 use tt_tests::read_loop::{go, hold, load, poisoned, repetitions, request, sum, wait, Run};
 
 const L1: u32 = 0x2_0000;
@@ -150,6 +152,52 @@ fn the_shipped_records_lists_pass_the_check_and_land_their_bytes() {
                 assert!(
                     !holds(d, &data, t, &work),
                     "{name}, unit {unit}: a changed index was not caught"
+                );
+            }
+        }
+        m.stop(d, &data.w).unwrap();
+    });
+}
+
+#[test]
+fn the_banded_reads_lists_pass_the_check_and_land_their_bytes() {
+    in_device(|d| {
+        let data = Placed::write(d);
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let mut m =
+            DataMover::start(d, &data.w, t, &data.dram, tt_firmware_images::DM_B.1).unwrap();
+        let barrier = [op::BARRIER, 1, t.x() as u32, t.y() as u32, 0, 0, 0, 0];
+        for (name, k, slot, tiles) in BANDS {
+            for unit in 0..120 {
+                let list = [vec![barrier], band(&data, unit, k, slot, tiles).list].concat();
+                m.check_list(&list)
+                    .unwrap_or_else(|e| panic!("{name}, unit {unit}: {e:?}"));
+            }
+            for unit in [0, 119] {
+                let mut work = band(&data, unit, k, slot, tiles);
+                d.l1_write(&data.w, t, L1 as u64, &vec![0xA5; (tiles * slot) as usize])
+                    .unwrap();
+                m.submit_list(d, &data.w, &work.list).unwrap();
+                m.wait(d, &data.w).unwrap();
+                assert!(
+                    holds(d, &data, t, &work),
+                    "{name}, unit {unit}: other bytes"
+                );
+                // The control: every pass's first read from the next channel over.
+                let bands = (tiles / k) as usize;
+                for e in work.list.iter_mut().step_by(bands) {
+                    let c = data
+                        .dram
+                        .channels()
+                        .position(|ch| ch.index() as u32 == e[1])
+                        .unwrap();
+                    e[1] = data.dram.channels().nth((c + 1) % 8).unwrap().index() as u32;
+                }
+                m.submit_list(d, &data.w, &work.list).unwrap();
+                m.wait(d, &data.w).unwrap();
+                assert!(
+                    !holds(d, &data, t, &work),
+                    "{name}, unit {unit}: a read from another channel was not caught"
                 );
             }
         }

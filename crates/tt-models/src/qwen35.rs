@@ -795,6 +795,65 @@ impl<B: Backend> GatedDeltaNet<B> {
         }
     }
 
+    /// For gates: a DeltaNet of `cfg` with random weights, prepared as a loaded model's is (its
+    /// in-projections fused, the grouped norms' scales made), every parameter made: a clone is
+    /// then the same layer (a random parameter not yet read is made when first read, a clone's
+    /// apart).
+    #[doc(hidden)]
+    pub fn random_prepared(cfg: &Qwen35Config, device: &B::Device) -> Self {
+        struct Made;
+        impl<B: Backend> ModuleMapper<B> for Made {
+            fn map_float<const D: usize>(
+                &mut self,
+                param: Param<Tensor<B, D>>,
+            ) -> Param<Tensor<B, D>> {
+                Param::from_tensor(param.val())
+            }
+        }
+        let mut net = Self::new(cfg, device);
+        net.prepare(cfg);
+        net.map(&mut Made)
+    }
+
+    /// For gates: this DeltaNet without the grouped norms' scales, so its q/k norms and its gated
+    /// norm run per head, the heads as rows (the token-major path the grouped norms replaced).
+    #[doc(hidden)]
+    pub fn heads_as_rows(mut self) -> Self {
+        self.q_scale_heads = None;
+        self.k_scale_heads = None;
+        self.norm.weight_heads = None;
+        self
+    }
+
+    /// For gates: the forward pass of a chunk `x` (`[1, t, hidden]`) with the chunkwise rule,
+    /// from the convolution inputs `conv` (`[1, conv_kernel - 1, conv_dim]`) and the state `s`
+    /// (`[1, v_heads, k_dim, v_dim]`), both advanced; the rows from `fed` on are a fixed chunk's
+    /// padding (decay 1, write 0; the convolution keeps the inputs that end at row `fed - 1`).
+    #[doc(hidden)]
+    pub fn chunk_for_gate(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        fed: usize,
+    ) -> Tensor<B, 3> {
+        let [_, t, _] = x.dims();
+        assert!(fed >= 1 && fed <= t, "{fed} rows fed of {t}");
+        let device = x.device();
+        let padding = (fed < t).then(|| Padding {
+            rows: Tensor::<B, 1, Int>::arange(0..t as i64, &device)
+                .greater_elem(fed as i64 - 1)
+                .reshape([1, t, 1])
+                .expand([1, t, cfg.linear_v_heads]),
+            conv_rows: burn_tt::WindowRows::new(
+                Tensor::<B, 1, Int>::arange(0..(cfg.conv_kernel - 1) as i64, &device)
+                    .add_scalar(fed as i64),
+            ),
+        });
+        self.forward(cfg, x, conv, s, padding.as_ref(), true)
+    }
+
     /// The constants a step would otherwise make again ([`Qwen35::prepared`]).
     pub(crate) fn prepare(&mut self, cfg: &Qwen35Config) {
         if let (Some(qkv), Some(z), Some(b), Some(a)) = (
@@ -1684,8 +1743,9 @@ impl<B: Backend> Layer<B> {
 pub(crate) struct Padding<B: Backend> {
     /// `[1, c, v_heads]`: set on the rows past the prompt's last.
     rows: Tensor<B, 3, Bool>,
-    /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token.
-    conv_rows: Tensor<B, 1, Int>,
+    /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token,
+    /// and their reads, made once a chunk for every DeltaNet layer.
+    conv_rows: crate::short_conv::Carry<B>,
 }
 
 /// What every layer of a fixed-shape step shares: where an attention layer writes and what it
@@ -2193,8 +2253,7 @@ impl<B: Backend> HybridCache<B> {
                             .greater(last.clone().expand([t]))
                             .reshape([1, t, 1])
                             .expand([1, t, vh]),
-                        conv_rows: self.positions.clone().narrow(0, 0, past)
-                            + last.clone().add_scalar(1).expand([past]),
+                        conv_rows: crate::short_conv::carry(&self.positions, last, past),
                     }
                 })
             }
