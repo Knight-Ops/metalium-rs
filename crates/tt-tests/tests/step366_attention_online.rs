@@ -332,21 +332,20 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
     })
 }
 
-/// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, gate-only knob
-/// `TT_PROBE_ATTN_TRIM`, on by default): the scale folded into the queries where it is a power of
-/// two (heads of 64: `1/8`), the combine's column steps in column 0 alone, the exponentials over
-/// non-positive arguments with their lower range check alone. Bit for bit the untrimmed op, in
-/// every case (the split chains' too, and with the scale folded and not).
+/// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, always taken): the scale
+/// folded into the queries where it is a power of two (heads of 64: `1/8`), the combine's column
+/// steps in column 0 alone, the exponentials over non-positive arguments with their lower range
+/// check alone, `a` and `c` made whole tiles once a head (the `O` rescale and `L`'s update hold
+/// each head's tile). Each case within the op's bound of the exact combine ([`check`]), heads of
+/// 64 among them (the folded scale) and the split chains. (Bit for bit the untrimmed steps: held
+/// against them in all five cases, and by identical tokens in every arm of the card A/B, before the
+/// untrimmed steps and their knob were deleted; `docs/learnings/performance-log.md`.)
 ///
-/// `a` and `c` are made whole tiles once a head, so the `O` rescale and `L`'s update hold each head's
-/// tile instead of copying its column out tile by tile.
-///
-/// **Negative controls:** the `O` rescale, whose every column is read, computed in column 0 alone
-/// (the knob's `wrong` mode), and by the first head's `c` for every head (`wrong-head`), change
-/// the bits.
+/// **Negative controls** (`probe_attn_trim_wrong`): the `O` rescale, whose every column is read,
+/// computed in column 0 alone, and by the first head's `c` for every head, change the bits.
 #[test]
-fn the_trimmed_steps_are_the_untrimmed_bits() {
-    use tt_kernels::attention::probe_attn_trim;
+fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
+    use tt_kernels::attention::probe_attn_trim_wrong;
     with_device(config(), |d| {
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             let cases = [
@@ -357,21 +356,21 @@ fn the_trimmed_steps_are_the_untrimmed_bits() {
                 case_dim(&d, 2, 2, 96, 256, 64, 150, true, 17, 64),
             ];
             let bits = |c: &Case, mode| {
-                probe_attn_trim(mode);
+                probe_attn_trim_wrong(mode);
                 let (out, jobs) = online(c, &c.mask);
-                probe_attn_trim(1);
+                probe_attn_trim_wrong(0);
                 assert!(jobs > 0, "{}: not one op", c.what);
                 out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             };
             for c in &cases {
-                let untrimmed = bits(c, 0);
-                assert_eq!(bits(c, 1), untrimmed, "{}: trimmed", c.what);
+                check(c, &d);
+                let right = bits(c, 0);
                 for (mode, what) in [
-                    (2, "the O rescale in column 0 alone"),
-                    (3, "the O rescale by the first head's c for every head"),
+                    (1, "the O rescale in column 0 alone"),
+                    (2, "the O rescale by the first head's c for every head"),
                 ] {
                     let wrong = bits(c, mode);
-                    let changed = wrong.iter().zip(&untrimmed).filter(|(a, b)| a != b).count();
+                    let changed = wrong.iter().zip(&right).filter(|(a, b)| a != b).count();
                     println!(
                         "MEASURE {}: {what} changed {changed} of {}",
                         c.what,

@@ -763,7 +763,7 @@ fn build_kernels(
     };
     // A column step whose result is then copied from column 0 into every column
     // ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not
-    // broadcast again, tile by tile ([`OnlineTrim::bcast_once`]).
+    // broadcast again, tile by tile ([`OnlineTrim`]).
     let col_whole = |kind: u32, abc: [Option<u64>; 3], out: u64| {
         let (operands, code) = program(kind, Broadcast::None)?;
         let mut p = crate::sfpu::Program::new();
@@ -877,10 +877,7 @@ fn build_kernels(
             true => crate::sfpu::with_col0(f),
             false => f(),
         };
-        let nonpos = |f: &dyn Fn() -> Result<Step>| match trim.nonpositive_exp {
-            true => crate::sfpu::ops::with_nonpositive_exp(f),
-            false => f(),
-        };
+        let nonpos = |f: &dyn Fn() -> Result<Step>| crate::sfpu::ops::with_nonpositive_exp(f);
         let mut steps = vec![
             matmul_step(qk, [1, kt, gn], unpack_b)?,
             if trim.fold_scale {
@@ -930,62 +927,40 @@ fn build_kernels(
             matmul_step(pv, [1, nt, g * dvt], false)?,
         ];
         let col = |kind, abc, out| sfpu_on(kind, [0.0, 0.0], Broadcast::None, g, abc, out);
-        // `x Col(y)` over `tiles` a head (`O` and `o_b` by `a` or `c`, `L` and `l_b` by them).
-        let by = |x: u64, y: u64, tiles: usize, out: u64| {
-            sfpu_per(
-                crate::kind::MUL,
-                [0.0, 0.0],
-                Broadcast::Col,
-                g * tiles,
-                [Some(x), Some(y), none],
-                tiles,
-                out,
-            )
-        };
-        let (c0, once) = (trim.col0, trim.bcast_once);
         for p in 0..2 {
             let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
             steps.extend([
                 // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`. Column steps: their every
                 // reader reads column 0 (a column broadcast, or the next block's column steps).
-                col0(c0, &|| {
+                col0(true, &|| {
                     col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)
                 })?,
-                col0(c0, &|| {
+                col0(true, &|| {
                     col(
                         kind_sfpu::MASK_WHERE,
                         [Some(m_in), Some(at.lt), Some(at.max)],
                         m_out,
                     )
                 })?,
-                // `a` and `c`: with the trim's broadcast once a head, made whole tiles here.
-                col0(c0, &|| {
-                    nonpos(&|| match once {
-                        true => {
-                            col_whole(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)
-                        }
-                        false => col(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top),
+                // `a` and `c`, made whole tiles here, once a head.
+                col0(true, &|| {
+                    nonpos(&|| {
+                        col_whole(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)
                     })
                 })?,
-                col0(c0, &|| {
-                    nonpos(&|| match once {
-                        true => {
-                            col_whole(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)
-                        }
-                        false => col(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se),
+                col0(true, &|| {
+                    nonpos(&|| {
+                        col_whole(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)
                     })
                 })?,
-                // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`). Every
-                // column is read: column 0 alone here is a negative control (`wrong`), as is the
-                // first head's `c` for every head (`wrong_head`).
-                col0(trim.wrong, &|| match once {
-                    true => held(crate::kind::MUL, at.o, at.se, dvt, !trim.wrong_head, at.s),
-                    false => by(at.o, at.se, dvt, at.s),
+                // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`), each
+                // head's whole `c` and `a` held over its run. Every column is read: column 0 alone
+                // here is a negative control (`wrong`), as is the first head's `c` for every head
+                // (`wrong_head`).
+                col0(trim.wrong, &|| {
+                    held(crate::kind::MUL, at.o, at.se, dvt, !trim.wrong_head, at.s)
                 })?,
-                match once {
-                    true => held(crate::kind::MUL, at.os[p], at.top, dvt, true, at.t)?,
-                    false => by(at.os[p], at.top, dvt, at.t)?,
-                },
+                held(crate::kind::MUL, at.os[p], at.top, dvt, true, at.t)?,
                 sfpu_on(
                     crate::kind::ADD,
                     [0.0, 0.0],
@@ -995,15 +970,13 @@ fn build_kernels(
                     at.os[1 - p],
                 )?,
                 // `L' = L a + l_b c`: column steps.
-                col0(c0, &|| match once {
-                    true => held(crate::kind::MUL, at.sum, at.se, 1, true, at.x1),
-                    false => by(at.sum, at.se, 1, at.x1),
+                col0(true, &|| {
+                    held(crate::kind::MUL, at.sum, at.se, 1, true, at.x1)
                 })?,
-                col0(c0, &|| match once {
-                    true => held(crate::kind::MUL, at.ls[p], at.top, 1, true, at.y1),
-                    false => by(at.ls[p], at.top, 1, at.y1),
+                col0(true, &|| {
+                    held(crate::kind::MUL, at.ls[p], at.top, 1, true, at.y1)
                 })?,
-                col0(c0, &|| {
+                col0(true, &|| {
                     col(
                         crate::kind::ADD,
                         [Some(at.x1), Some(at.y1), none],
@@ -2254,65 +2227,43 @@ struct OnlineSteps {
 }
 
 /// The online steps' SFPU trim, bit for bit (`docs/learnings/performance-log.md`, the online
-/// attention's SFPU trim): (E) the scale folded into the queries, once a chain, where it is a
-/// power of two (`(q s) k = (q k) s` exactly), so a block has no scale step; (A) the combine's
-/// column steps (`M`'s merge, its two exponentials, `L`'s update) computed in column 0 alone,
-/// which is all their readers read ([`crate::sfpu::with_col0`]); (B1) the exponentials of the
-/// scores less their maximum and of `M - M'`, `m_b - M'`, whose arguments are never positive or
-/// NaN, with the lower range check alone ([`crate::sfpu::ops::with_nonpositive_exp`]).
+/// attention's SFPU trim), always taken: (E) the scale folded into the queries, once a chain, where
+/// it is a power of two (`(q s) k = (q k) s` exactly), so a block has no scale step; (A) the
+/// combine's column steps (`M`'s merge, its two exponentials, `L`'s update) computed in column 0
+/// alone, which is all their readers read ([`crate::sfpu::with_col0`]); (B1) the exponentials of
+/// the scores less their maximum and of `M - M'`, `m_b - M'`, whose arguments are never positive
+/// or NaN, with the lower range check alone ([`crate::sfpu::ops::with_nonpositive_exp`]); and `a`
+/// and `c` made whole tiles where they are computed (column 0 copied into every column, once a
+/// head), so the `O` rescale and `L`'s update hold each head's tile over its run instead of
+/// copying the column out again tile by tile.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct OnlineTrim {
+    /// The scale is a power of two, so it folds into the queries (E).
     fold_scale: bool,
-    col0: bool,
-    nonpositive_exp: bool,
-    /// The combine's `a` and `c` made whole tiles where they are computed (column 0 copied into
-    /// every column, once a head), so the `O` rescale and `L`'s update hold each head's tile over
-    /// its run instead of copying the column out again tile by tile.
-    bcast_once: bool,
-    /// The gate's negative controls (**results wrong**): the `O` rescale, whose every column is
-    /// read, computed in column 0 alone (`wrong`); the `O` rescale by the first head's `c` for
-    /// every head (`wrong_head`).
+    /// The gate's negative controls (**results wrong**, [`probe_attn_trim_wrong`]): the `O`
+    /// rescale, whose every column is read, computed in column 0 alone (`wrong`); the `O` rescale
+    /// by the first head's `c` for every head (`wrong_head`).
     wrong: bool,
     wrong_head: bool,
 }
 
-/// The gate-only knob of [`OnlineTrim`] (`TT_PROBE_ATTN_TRIM`: `0` off, `1` on (the default),
-/// `wrong` and `wrong-head` the negative controls; read once, [`probe_attn_trim`] replaces it).
-static ATTN_TRIM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+/// [`probe_attn_trim_wrong`]'s setting: 0 none, 1 `wrong`, 2 `wrong_head`.
+static ATTN_TRIM_WRONG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Sets the trim's knob for a gate: 0 off, 1 on, 2 and 3 the negative controls (`wrong`,
-/// `wrong-head`).
+/// The trim's negative controls for a gate (**results wrong**): 0 none (the default), 1 the `O`
+/// rescale in column 0 alone, 2 the `O` rescale by the first head's `c` for every head.
 #[doc(hidden)]
-pub fn probe_attn_trim(mode: u8) {
-    ATTN_TRIM.store(mode.min(3), std::sync::atomic::Ordering::Relaxed);
+pub fn probe_attn_trim_wrong(mode: u8) {
+    ATTN_TRIM_WRONG.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
 }
 
-fn attn_trim_mode() -> u8 {
-    use std::sync::atomic::Ordering::Relaxed;
-    if ATTN_TRIM.load(Relaxed) == u8::MAX {
-        let mode = match std::env::var("TT_PROBE_ATTN_TRIM").as_deref() {
-            Err(_) | Ok("1") | Ok("on") => 1,
-            Ok("0") | Ok("off") => 0,
-            Ok("wrong") => 2,
-            Ok("wrong-head") => 3,
-            Ok(other) => panic!("TT_PROBE_ATTN_TRIM={other:?}: 0, 1, wrong or wrong-head"),
-        };
-        let _ = ATTN_TRIM.compare_exchange(u8::MAX, mode, Relaxed, Relaxed);
-    }
-    ATTN_TRIM.load(Relaxed)
-}
-
-/// The trim the online steps take for `scale` under the knob: the fold only for a power of two.
+/// The trim the online steps take for `scale`: the fold only for a power of two.
 fn online_trim(scale: f32) -> OnlineTrim {
-    let mode = attn_trim_mode();
-    let on = mode > 0;
+    let wrong = ATTN_TRIM_WRONG.load(std::sync::atomic::Ordering::Relaxed);
     OnlineTrim {
-        fold_scale: on && scale.is_normal() && scale.to_bits() & 0x007f_ffff == 0,
-        col0: on,
-        nonpositive_exp: on,
-        bcast_once: on,
-        wrong: mode == 2,
-        wrong_head: mode == 3,
+        fold_scale: scale.is_normal() && scale.to_bits() & 0x007f_ffff == 0,
+        wrong: wrong == 1,
+        wrong_head: wrong == 2,
     }
 }
 
