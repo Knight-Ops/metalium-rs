@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
+| [Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept](#qwen4-35b-a3b-the-routers-logits-as-one-matmul-under-the-performance-contract-four-layers-kept-2026-12-22-cards-0-and-1) | 2026-12-22 | the SFPU's F32 row products replaced by one TF32 HiFi4 matmul a chunk: first 8k prefill -6.3% at 4L, 0.29% of expert sets changed |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
@@ -637,6 +638,41 @@ credit that releases every mover to the last one done; medians of 9 after a warm
 
 Runs `1797907137` (P1-P4, 5/5) and `1797907509` (P2b), card reset checked before and after each. No contract
 applies (data movement only). Decision: 4.0 builds the op, groups laid out down a column, 16 KiB reads, staggered.
+
+## Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept (2026-12-22, cards 0 and 1)
+
+A prompt chunk's router logits were the SFPU's F32 row products (`burn_tt::row_products`, chosen because TF32 swapped the
+8th and 9th experts): three ops a layer, x's transpose (`block copy list`, ~160 us), the products (`products gather`,
+~2.4 ms a 1,024-row chunk metered, ~80% of its slowest unit waiting on the Tensix, the FPU idle) and a select of every
+32nd row (~43 us). Profile `1797911835` put them at the four slowest single ops of a four-layer chunk. Under the
+performance contract (ADR 0008) a prompt chunk of 32 rows or more now takes one matmul on the Matrix Unit
+(`MatmulMode::Fast`: TF32 operands, HiFi4, the device default; the plan records 4 phases a flop). The reference contract
+and decode keep the row products. Row 170 of failed-approaches (`MatmulMode::Accurate`, +4.9%) named this single matmul
+as its retry condition, held to the agreement gate.
+
+Prediction (filed first, the calibrated planner with the SFPU at its measured rate): the router 0.1-0.3 ms a
+layer-chunk (host check 0.26 ms against 2.4), 4L prefill -5.5 to -6.5% (point -5.8%), decode flat; kill under 2%, the
+agreement gate failing, or more than 0.5% of rows changing their top-8 expert set.
+
+Four layers, card 0, cache 9,216, an 8,192-token prompt in 1,024-row chunks, blocks pinned, one prefill an arm (so
+each figure is a **first** prefill), A B B A on one build (A: the row products through a gate-only knob, since deleted):
+
+| | A (row products) | B (one matmul) | change |
+|---|---|---|---|
+| first prefill of 8,192 tokens, ms | 1,317.9 / 1,315.5 | 1,233.4 / 1,233.9 | **-6.3%** (-83 ms, ~10.4 ms a chunk; planner 8.6) |
+| decode step, ms | 8.49 / 8.46 | 8.49 / 8.50 | flat |
+| tokens (32, greedy) | the same | the same | all four arms alike |
+
+Runs `1797917959`, `1797918097`, `1797918223`, `1797918342`. The steady prefill (the second of a process, as the rows
+beside this one report) was not run: at this base it is ~1,247 ms against a first 1,316-1,318 (`1797915720`,
+`1797915934`), the difference being first-use costs, and the router's saving is device time in every chunk, so the
+next A B B A on main measures it with the router in.
+
+Numerics: the eager probe `step305_qwen4::probe_router_matmul_expert_sets` (kept, ignored; the tool for any later
+router change), card 1, a 512-token prompt and an 8,192-token one in 1,024-token chunks, four layers: 101 of 34,816
+rows' top-8 sets changed (0.29%), all near ties; the largest logit difference ~6-7e-3 (TF32's 10-bit operands; Accurate
+was 1.2-2.1e-4). step305's traced gate passes. The whole model on two cards at 512-row chunks against HuggingFace:
+top-1 95.31%, top-5 100%, PCC mean 0.992535 (least 0.931966), decode 53.60 ms (`1797920540`).
 
 ## Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept (2026-12-22, card 0)
 
