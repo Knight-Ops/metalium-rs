@@ -15,6 +15,7 @@
 //!   matrices) less 2 points of top-1 and top-5 (`silicon_tp_inkling`'s margins), and mean PCC
 //!   against it at least the reference contract's arithmetic on the same values less 0.005
 //!   ([`REFERENCE_ARITHMETIC_PCC_MEAN`], ADR 0006); the decode step timed, and what GDDR is left.
+//!   On Qwen4's default backend, `burn_tt::Tt` (`TT_GEN_FUSION=0`: `TtBackend`).
 //!   Top-1 equal at every position is not the claim at forty layers: routing near ties part
 //!   (run `1796431495` parted at flex's margin 0.044, the largest logit difference 1.21 of 32.6).
 //!
@@ -304,8 +305,21 @@ fn judge(what: &str, got: &[Vec<Vec<f32>>], emulated: &[Vec<Vec<f32>>]) {
 }
 
 /// The whole model on two cards, traced for `shapes`, against HuggingFace and burn-flex's emulated
-/// model over the prompt set.
+/// model over the prompt set, on Qwen4's default backend, `burn_tt::Tt` (burn-fusion over
+/// `TtBackend`, with its fusers), or on `TtBackend` itself with `TT_GEN_FUSION=0`, as
+/// `silicon_bench_models::qwen4_traced_generation` chooses.
 fn the_whole_model_agrees(shapes: &Shapes) {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        the_whole_model_agrees_on::<TtBackend>(shapes, "TtBackend");
+    } else {
+        the_whole_model_agrees_on::<burn_tt::Tt>(shapes, "Tt");
+    }
+}
+
+fn the_whole_model_agrees_on<B: tt_models::generate::TracedBackend>(
+    shapes: &Shapes,
+    backend: &str,
+) {
     let layers = QWEN4_35B_A3B.mixer.layers;
     let numerics = burn_tt::Numerics::Performance;
     let emulated = emulated_rows(layers, numerics);
@@ -315,7 +329,7 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         burn_tt::startup::reset();
         let t0 = std::time::Instant::now();
         let (model, _) =
-            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(layers, numerics, true, &d).unwrap();
+            Qwen4::<B>::qwen4_35b_a3b_for_inference(layers, numerics, true, &d).unwrap();
         let free = |what: &str| match burn_tt::gddr_free_bytes(d) {
             Ok((channel, all)) => eprintln!(
                 "{what}: GDDR free {:.2} GB, {:.2} GB on the fullest channel",
@@ -328,7 +342,7 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         free("loaded");
         burn_tt::set_capture_reuse(d, true).unwrap();
         let t0 = std::time::Instant::now();
-        let g = TracedGenerator::<_, TtBackend>::new(&model, shapes, &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&model, shapes, &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         free("traced");
@@ -341,13 +355,14 @@ fn the_whole_model_agrees(shapes: &Shapes) {
         let steps: Vec<f64> = free_run.times[1..].iter().map(ms).collect();
         println!(
             "MEASURE tp qwen4: the whole model on two cards, prompts {prompts:.1?} ms, decode step \
-             (performance contract, traced, TtBackend, host): median {:.2} ms over {} steps",
+             (performance contract, traced, {backend}, host): median {:.2} ms over {} steps",
             median(&steps),
             steps.len()
         );
         eprintln!("free-running tokens: {:?}", free_run.tokens);
         let what = format!(
-            "tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts dealt by id",
+            "tp qwen4: the whole model on two cards, chunks of {:?} rows, BFP8 experts dealt by id, \
+             on {backend}",
             shapes.chunks
         );
         judge(&what, &got, &emulated);

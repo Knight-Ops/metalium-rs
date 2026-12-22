@@ -13,6 +13,9 @@
 //!   eagerly on the card, teacher-forced top-1 equal to burn-flex's at every position, under
 //!   `assert_native_model`.
 //! - **The pretrained first four layers**, reference contract (F32 experts): the same claim.
+//! - **Traced under the performance contract**, the four layers and the QSA selection past the dense
+//!   range, against burn-flex's model holding the stored values: on `TtBackend` and on `burn_tt::Tt`
+//!   (burn-fusion with its fusers), Qwen4's default backend.
 //!
 //! Model workload: silicon only (`docs/learnings/test-tiers.md`).
 
@@ -151,6 +154,22 @@ fn the_first_four_layers_run_eagerly_on_the_card_as_on_flex() {
     ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
 )]
 fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them() {
+    four_layers_traced::<TtBackend>("on TtBackend");
+}
+
+/// [`the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`] on
+/// `burn_tt::Tt` (burn-fusion over `TtBackend`, with its fusers): Qwen4's default backend, whose
+/// joined element-wise ops are bit for bit the ops they stand for (ADR 0005).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn the_first_four_layers_trace_on_tt_as_flex_emulates_them() {
+    four_layers_traced::<burn_tt::Tt>("on Tt");
+}
+
+fn four_layers_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
     const LAYERS: usize = 4;
     const STEPS: usize = 8;
@@ -169,11 +188,11 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
         burn_tt::startup::reset();
         let t0 = std::time::Instant::now();
         let (model, _) =
-            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(LAYERS, numerics, false, &d).unwrap();
+            Qwen4::<B>::qwen4_35b_a3b_for_inference(LAYERS, numerics, false, &d).unwrap();
         eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
         let t0 = std::time::Instant::now();
         let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
-        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes, &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         let mut got = Generation {
@@ -197,7 +216,11 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
                 .map(|t| t.as_secs_f64() * 1e3)
                 .collect::<Vec<_>>()
         );
-        ladder_support::compare("performance contract, traced", &want, &got);
+        ladder_support::compare(
+            &format!("performance contract, traced, {backend}"),
+            &want,
+            &got,
+        );
     });
 }
 
@@ -255,6 +278,21 @@ fn past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex() {
     ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
 )]
 fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it() {
+    selection_traced::<TtBackend>("on TtBackend");
+}
+
+/// [`past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it`] on
+/// `burn_tt::Tt`, Qwen4's default backend.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn past_the_dense_range_the_first_four_layers_trace_their_selection_on_tt_as_flex_emulates_it() {
+    selection_traced::<burn_tt::Tt>("on Tt");
+}
+
+fn selection_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
     const STEPS: usize = 8;
     let config = sparse_four_layers();
@@ -280,7 +318,7 @@ fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emul
         ..Config::default()
     };
     tt_tests::burn_device::with_device(config_tiles, |d| {
-        let (model, _) = Qwen4::<TtBackend>::pretrained_for_inference(
+        let (model, _) = Qwen4::<B>::pretrained_for_inference(
             &config,
             tt_models::qwen4::QWEN4_35B_A3B_MODEL,
             &tt_models::qwen4::QWEN4_35B_A3B_FILES,
@@ -290,7 +328,7 @@ fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emul
         )
         .unwrap();
         let t0 = std::time::Instant::now();
-        let g = TracedGenerator::<_, TtBackend>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
         let mut got = Generation {
             times: Vec::new(),
@@ -313,7 +351,11 @@ fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emul
                 .map(|t| t.as_secs_f64() * 1e3)
                 .collect::<Vec<_>>()
         );
-        ladder_support::compare("performance contract, traced, selecting", &want, &got);
+        ladder_support::compare(
+            &format!("performance contract, traced, selecting, {backend}"),
+            &want,
+            &got,
+        );
     });
 }
 

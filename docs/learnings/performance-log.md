@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B on `Tt` (burn-fusion) by default: four layers, a 1,024-row chunk, kept](#qwen4-35b-a3b-on-tt-burn-fusion-by-default-four-layers-a-1024-row-chunk-kept-2026-12-22-card-1) | 2026-12-22 | the chunk 152.88 -> 149.07 / 148.95 ms a replay on the card (-2.5%), the same tokens; the hyper injection's stranded sigmoid made native |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
@@ -600,6 +601,47 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B on `Tt` (burn-fusion) by default: four layers, a 1,024-row chunk, kept (2026-12-22, card 1)
+
+Qwen4 was the one model still benchmarked and gated on plain `TtBackend` (Inkling, SmolLM2 and Qwen3.5 run on `Tt`,
+burn-fusion over `TtBackend` with burn-tt's fusers). Its last `Tt` measurement was decode in December
+(`docs/plans/qwen4-loop.md` §1.7, Q8). A dummy-card plan of origin/main `9554c722` showed the 1,024-row chunk builds and
+captures on `Tt` today (557 -> 553 barrier groups, 1,004 -> 982 Burn ops, plan estimate -3.5 ms).
+
+Prediction (filed before the run): the chunk -2.5 to -4.5 ms (-2 to -3%), ~-4 groups, -20 to -45 Burn ops; the
+element-wise family -2 to -3 ms; movement, masks, norms and route ops unchanged; `attention/online` in both arms.
+
+Four layers, cache 9,216, 1,024-row chunks, 20 prefills of 8,192 tokens and one sample an arm, default-detail profiles
+(161 chunk replays: the stamp windows cover the chunk ~1.7 times), block choices pinned (one file, a copy an arm), one
+build of `9554c722` with the profile feature, card 1, A B B A. A = `TtBackend`, B = `Tt` (`TT_GEN_FUSION=1` then):
+
+| | A (`TtBackend`) | B (`Tt`) | change |
+|---|---|---|---|
+| the chunk trace on the card, ms a replay (covered ops' median spans) | 152.88 / 152.88 | 149.07 / 148.95 | **-3.80 / -3.93 (-2.5%)** |
+| ops (barrier groups) / Burn ops in them | 602 / 1,078 | 603 / 1,057 | +1 / -21 |
+
+Runs `1797940364` (A), `1797940583` (B), `1797940802` (B), `1797941022` (A); blocks made by `1797940082`. The sample's
+tokens are the same in all four arms. B fused 45 `tt_chain` and 4 `tt_silu_mul` ops a chunk. `attention/online` ran
+in every arm's chunk (on `Tt` only the eager warm-up composed it: the dummy plan's log). Performance contract.
+
+By family, B against A's mean: element-wise -1.25 ms, **groups with a product -2.0**, norms -0.39, route and conv
+-0.41. No product changed: the profile charges every op of a barrier group to the group's row, and on `TtBackend` the
+MoE's SwiGLU (`silu(gate) * up` as `sigmoid`, `float_mul`, `float_mul`) shares the second grouped product's barrier in
+three of the four layers (`matmul_grouped + sigmoid + float_mul` 2.16 ms, then a `float_mul` 0.24, against
+`matmul_grouped` 1.60 alone). On `Tt` the activation is one `tt_chain` op (0.37 ms, `SILU_MUL`): -0.40 ms a layer, 1.6
+of the 2.0. The rest is regrouping: the final norm's `bool_or` leaves a product's group (0.95 -> 0.63 + 0.27 ms on its
+own) and the hyper read's `silu(down(xn) / s)` joins as one op after its product (4 x -0.03 ms).
+
+Eight sigmoids still ran composed on `Tt` (8 `float_log`): each hyper read's injection weights, `sigmoid(inject(xn) /
+s) * 2`. burn-fusion 0.21 hands `Tt` Burn's composed sigmoid, and the `inject` product, which no fuser takes, opens a
+block while the streams' mean graph is still open; that closed block takes the ops reading its result, so the
+composition ran as its eight ops (`BURN_FUSION_LOG=full`: "un-fused (14 ops)"), with other bits than the native
+sigmoid. `burn_tt::sigmoid` (one custom op running `TtBackend`'s sigmoid on `Tt`) now computes them; gate
+`step425_tt_native_sigmoid` (ttsim: bit for bit `TtBackend`'s over the special values in a stream that strands Burn's
+composition, whose control runs the eight ops and differs in 417 of 1,221 values; the hyper read and write on `Tt` run
+no composed sigmoid). With that, `Tt` is Qwen4's default in the benchmark, the plans and the whole-model agreement gates
+(`TT_GEN_FUSION=0`: `TtBackend`), and `step305_qwen4` traces on both.
 
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 
