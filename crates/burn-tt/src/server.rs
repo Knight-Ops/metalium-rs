@@ -1972,6 +1972,14 @@ impl DramBuffers {
         s: &mut Session<T>,
         id: BufferId,
     ) -> Result<Vec<f32>, TtError> {
+        // A BF16 buffer (a trace's BF16 output among them) widened exactly: each value one it was.
+        if let Some(t) = self.bf16.get(&id) {
+            let bits = s.download_bf16(t).map_err(TtError::from)?;
+            return Ok(bits
+                .into_iter()
+                .map(|b| f32::from_bits(u32::from(b) << 16))
+                .collect());
+        }
         if let Ok(t) = self.bfp(id) {
             return s.download_bfp(&t).map_err(TtError::from);
         }
