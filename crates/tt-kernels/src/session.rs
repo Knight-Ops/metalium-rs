@@ -11685,14 +11685,55 @@ impl<T: Transport> Session<T> {
         dilation: usize,
         epilogue: crate::causal_conv::Epilogue,
     ) -> Result<DramTensor, TensorError> {
-        let units = self.spread_for(tiles_of(x));
+        self.causal_conv_cols(x, None, state, taps, dilation, epilogue)
+    }
+
+    /// [`Session::causal_conv`] of the column window `x_cols` of `x` (`None`: all of it), read
+    /// where it lies: a column slice of a joined projection needs no copy
+    /// (`crate::causal_conv::Cols`). The same bits as the op on a copy of the window.
+    pub fn causal_conv_cols(
+        &mut self,
+        x: &DramTensor,
+        x_cols: Option<crate::causal_conv::Cols>,
+        state: &DramTensor,
+        taps: &DramTensor,
+        dilation: usize,
+        epilogue: crate::causal_conv::Epilogue,
+    ) -> Result<DramTensor, TensorError> {
+        let cols = x_cols.map_or(x.cols, |w| w.cols);
+        let units = self.spread_for(x.rows.div_ceil(32) * cols.div_ceil(32));
         let work = crate::causal_conv::build(
             &mut self.dram_state()?.alloc,
             x,
+            x_cols,
             state,
             taps,
             dilation,
             epilogue,
+            units,
+        )?;
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// A padded chunk's next convolution state, `[past, c]`: the rows of the window `[state, x]`
+    /// (`x` `[t, c]`, or the column window `x_cols` of a wider `x`) that `index`
+    /// (`crate::causal_conv::carry_index`, I32 `[past + 2, 32]`) names, as one op of moves
+    /// (`crate::causal_conv::build_carry`): bit for bit the window's row select. Its padding is
+    /// undefined.
+    pub fn conv_carry(
+        &mut self,
+        x: &DramTensor,
+        x_cols: Option<crate::causal_conv::Cols>,
+        state: &DramTensor,
+        index: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(state.grid()[1]);
+        let work = crate::causal_conv::build_carry(
+            &mut self.dram_state()?.alloc,
+            x,
+            x_cols,
+            state,
+            index,
             units,
         )?;
         self.execute_on(work, units, RESET_BUDGET)
