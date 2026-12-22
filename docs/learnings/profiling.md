@@ -566,6 +566,15 @@ about 6.3 us for one with a barrier of its own (a point where every unit waits f
 
 ## What none of this can see
 
+**A profiled image's own cost.** The `profile` image's list loop decides, entry by entry, whether to stamp, and that code
+costs RISCV B ~17-22 cycles an entry in every profiled run, traced or not: with the stamping taken out of the loop (two
+out-of-line calls), an untraced GDDR read cost 194 cycles instead of 216, a copy 285 instead of 303 (card 0, step403
+`what_an_entry_costs_alone`, runs `1797922948`-`52`; moving the stamping's state to local data RAM alone changed nothing,
+`1797927018`-`22`). The shipped image compiles the stamping out, so it should run at the lower cost: inferred, not measured,
+since B's sums exist only in the profile image. So B-bound ops read ~8-10% slow in a profile, and per-kind B prices taken
+from one (the planner's) carry that offset. The calls were not kept: in a traced run they cost 12-18 cycles an entry more
+than the inline code. A loop chosen once a list, traced or not, would remove it, at the cost of a second copy of the loop.
+
 The profile knows when each step began and ended, and what the mover did meanwhile. It does not see inside the compute cores:
 whether the math engine was computing or stalled.
 
