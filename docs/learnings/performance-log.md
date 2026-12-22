@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: `down` as whole 4 KB slot rows, four layers, killed](#qwen4-35b-a3b-down-as-whole-4-kb-slot-rows-four-layers-killed-2026-12-22-card-0) | 2026-12-22 | `down` 1.87 -> 1.65 ms a layer-chunk with 4 KB row writes; the chunk replay -0.50%, under the 1% line |
 | [Qwen4-35B-A3B: the MoE combine as one op, four layers, kept](#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | row layout stage 3: the combine 1.47 -> 0.48 ms a layer-chunk (eight selects and seven adds become one op); the chunk replay -2.60% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept](#qwen4-35b-a3b-the-moe-combine-from-a-down-written-as-dense-rows-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | row layout stages 1-2: the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms for its row writes; the chunk replay -1.99% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
@@ -600,6 +601,32 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: `down` as whole 4 KB slot rows, four layers, killed (2026-12-22, card 0)
+
+Stages 1-2 made `down` write its rows as pieces of ~1.5 KB (a 12-tile run's share of a dense slot row), which cost it
++0.33 ms a layer-chunk against 4 KB tiles (below). This change packed each output tile into its slot's L1 block at a
+4 KB pitch (two 128 KB blocks above `B`, a page's slots alternating) and wrote each slot's 32 rows once, whole, after
+the slot's last run: B's lists unchanged, the same bits (step361's silicon arms on card 0, runs `1797941242`-
+`1797941250`, a shifted column as negative control).
+
+Prediction (filed before building): `down` 1.89 -> 1.57-1.65 ms a layer-chunk, -0.65 to -0.86% of the four-layer
+chunk replay; kill: `down` over 1.73 ms, a refusal at 1,024 rows, or not bit for bit. Under the 1% line by its own
+range; screened as the recovery of a cost stages 1-2 introduced.
+
+The stage 3 screen's conditions, A B B A on card 0, A stage 3 (`0a348ac8`), B this change; the same tokens in all four
+arms. Per layer-chunk (profiles `1797941322` A1, `1797941535` B1, `1797941865` B2, `1797942080` A2):
+
+| | A (row pieces) | B (whole slot rows) | change |
+|---|---|---|---|
+| the chunk replay on the card, four layers, ms | 144.6 / 144.6 | 143.9 / 143.8 | **-0.50%** |
+| `down`, ms | 1.868 / 1.871 | 1.645 / 1.654 | -0.220 |
+| `down`'s writes; busiest unit's NC entries | 114,688; 1,180 | 32,768; 380 | |
+| `down`'s best (bytes), ms | 1.514 | 1.517 | |
+
+**Killed**: inside its filed range, but -0.50% is under the 1% kill line, and it costs +212 KB of L1 a unit at 1,024
+rows, six kernel variants a product instead of two and a pack role of 1,000 words against 389. `down` is now 1.09x its
+bytes floor. Code removed; row in failed-approaches.
 
 ## Qwen4-35B-A3B: the MoE combine as one op, four layers, kept (2026-12-22, card 0)
 
