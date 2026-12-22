@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the MoE combine as one op, four layers, kept](#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | row layout stage 3: the combine 1.47 -> 0.48 ms a layer-chunk (eight selects and seven adds become one op); the chunk replay -2.60% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept](#qwen4-35b-a3b-the-moe-combine-from-a-down-written-as-dense-rows-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | row layout stages 1-2: the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms for its row writes; the chunk replay -1.99% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
@@ -599,6 +600,41 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the MoE combine as one op, four layers, kept (2026-12-22, card 0)
+
+After stages 1-2 (below) the combine was eight dense selects (`Session::select_dense`, ~114 us each: B tilized each
+pick's rows in software, 32 copies a unit, over a 43% uneven deal) and seven adds (~44 us each). Stage 3 makes it one
+op, `Session::combine_dense` (`docs/plans/row-layout.md` Phase 2): a block is 32 tokens by up to `w` tile columns of
+one dense slot; B reads each pick's 32 rows in one read a row into an L1 row-major block, the unpacker tileizes it into
+`Dst` (step367), T1 adds the picks in pick order with `kind::ADD`'s own SFPU program (pick 0 a copy), and the packer
+packs the sum in face order once (step369); NC writes the sum's tiles. No pick is written out. The same bits as the
+selects and adds (gate `step413_combine_dense`: against today's combine and the SFPU interpreter, F32, signed zeros,
+NaN payloads, infinities, subnormals; negative controls: two picks exchanged, the tileize off, the face order off).
+Card 0: the isolated probe and all eight arms passed, including a Qwen4 chunk against today's combine (runs
+`1797935051`-`1797935062`, 2026-12-22).
+
+Prediction (filed before building): the combine section 1.47 -> 0.45-0.60 ms a layer-chunk, the fused op 0.22-0.35 ms
+(bytes floor ~0.15 ms at 512 GB/s), -2.3 to -2.7% of the four-layer chunk replay; kill under -1.0%, the op over
+0.6 ms, or not bit for bit.
+
+Four layers, cache 9,216, an 8,192-token prompt in 1,024-row chunks, twenty prefills an arm, profiled with sections
+(the card clock), A B B A on card 0 with two builds (A: stages 1-2, `perf/rows-combine` `01ef7efa`; B: stage 3). The
+same tokens in all four arms (`234cd87cc571cb2b`). Per layer-chunk (profiles `1797935626` A1, `1797935960` B1,
+`1797936300` B2, `1797936519` A2):
+
+| | A (dense selects and adds) | B (one op) | change |
+|---|---|---|---|
+| the chunk replay on the card, four layers, ms | 148.4 / 148.5 | 144.6 / 144.6 | **-2.60%** |
+| `combine`, ms | 1.472 / 1.469 | 0.480 / 0.483 | -0.989 |
+| `combine`'s ops | 18 | 1 | |
+| `combine`'s busiest unit, B / NC entries (summed over its ops) | 636 / 414 | 293 / 87 | |
+
+**Kept**, inside the filed range. The op itself (0.48 ms) is over its own estimate (0.22-0.35) but under the kill
+line: the profile puts its floor at 0.32 ms, bound by bytes (it counts 156 MB read against 68 MB of picked rows; not
+yet explained), and its busiest unit carries 380 entries against a median of 114 (`part_imbalance_us` 64 us; 64 of
+120 units effective): the blocks (32 tokens by `w` 12 at most, cut at slots) do not divide evenly over 120 units.
+Next: `down`'s rows as whole 4 KB slot rows (its +0.33 ms from stages 1-2), then the deal and the read bytes here.
 
 ## Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept (2026-12-22, card 1)
 

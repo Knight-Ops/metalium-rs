@@ -5771,6 +5771,93 @@ pub fn select_dense<B: burn_backend::Backend>(
     ))
 }
 
+/// The MoE combine as **one op** (`Session::combine_dense`; the row layout's Phase 2, stage 3,
+/// `docs/plans/row-layout.md`): `out[i]` the sum, in pick order from the first, of the rows
+/// `picks[i][0..k]` (I32 `[t, k]`, on the card) of a product laid dense
+/// ([`matmul_grouped_dense`]), `[t, cols]`. Bit for bit [`select_dense`] of each pick column
+/// added in order from the first (`float_add(sum, pick)`, F32), with no pick written out. An
+/// index outside the table's rows stops the mover (`DOMAIN`). `None` where the backend is not the
+/// card's or the picks are not a resident I32 `[t, k]` tensor of at most
+/// `tt_kernels::tensor::COMBINE_PICKS_MAX` picks a row.
+pub fn combine_dense<B: burn_backend::Backend>(
+    table: &DenseRows<B>,
+    picks: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([t, k], [rows, cols]) = (picks.dims(), table.dims());
+    if t == 0 || k == 0 || k > tt_kernels::tensor::COMBINE_PICKS_MAX || picks.dtype() != DType::I32
+    {
+        return None;
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let slots: Tensor<crate::Tt, 2> = cast(table.slots.clone())?;
+        let picks: Tensor<crate::Tt, 2, Int> = cast(picks.clone())?;
+        let TensorPrimitive::Float(fs) = slots.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:combine_dense",
+            vec![fs, picks.into_primitive()],
+            &[(burn_backend::Shape::new([t, cols]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([slots, picks], [out]) = desc.as_fixed::<2, 1>();
+                let table = DenseRows {
+                    slots: Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(slots),
+                    )),
+                    rows,
+                    cols,
+                };
+                let picks = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(picks),
+                );
+                let y = combine_dense(&table, &picks).expect("a dense combine the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float combine")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let slots: Tensor<crate::TtBackend, 2> = cast(table.slots.clone())?;
+    let picks: Tensor<crate::TtBackend, 2, Int> = cast(picks.clone())?;
+    let TensorPrimitive::Float(ts) = slots.into_primitive() else {
+        return None;
+    };
+    let tp = picks.into_primitive();
+    if !crate::server::supports_dram(ts.device) || ts.device != tp.device {
+        return None;
+    }
+    let device = ts.device;
+    let (ds, dp) = (plain_dram(&ts), plain_dram(&tp));
+    let f32_storage =
+        |d: &crate::tensor::DramRef| d.buffer.storage == crate::storage::StorageFormat::F32;
+    if !f32_storage(&ds) || !f32_storage(&dp) || [dp.buffer.rows, dp.buffer.cols] != [t, k] {
+        return None;
+    }
+    let _op = crate::report::enter("combine_dense", true);
+    let (id, dims) =
+        crate::server::combine_dense(device, ds.buffer.id, [rows, cols], dp.buffer.id, t);
+    crate::report::made(true);
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(device_result(device, id, dims)),
+    ))
+}
+
 /// [`matmul_routed`] of one `a` against two matrices of one shape (a mixture-of-experts layer's
 /// `gate` and `up`) as **one joined op** (`Session::matmul_routed_many`;
 /// `docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own, so each

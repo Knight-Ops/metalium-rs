@@ -2454,6 +2454,11 @@ timing):
   tiles. It is bit for bit the tiled product read as rows. In Qwen4's grouped `down` it cost +35 us of kernel time.
   The rows it leaves are written as ~1.5 KB row pieces, which made the bytes-bound product 1.26x its floor against
   1.06x for 4 KB tile writes (+0.33 ms a layer-chunk). The writes, not the pack, are the cost.
+- **Tileize into `Dst`, an SFPU sum and a face-order pack in one kernel** (`Session::combine_dense`, 2026-12-22,
+  `step413_combine_dense` on card 0, runs `1797935051`-`1797935062`): the unpacker tileizes a row-major block at a
+  1,536 B pitch into `Dst`, pick after pick, behind a pick-free semaphore from T1 (`k` up to 8 in the gate); the packer
+  packs one tile at a time in face order with only `L1_Dest_addr` rewritten after the first. Bit for bit the selects
+  and `kind::ADD` it replaces; `-0.0` and NaN payloads survive pick 0's copy.
 - A mask is relative to `StartRow` on silicon as on ttsim: `0b0001` at a `Dst` offset of 1, 2, 3 rows reads rows 1, 2, 3,
   not the group's first as `PACR.md` models it (divergence row 114).
 - `DstAccessMode` with `DEST_ACCESS_CFG_swizzle_32b` and `remap_addrs` set: survives, but even mode 0's addressing moves
