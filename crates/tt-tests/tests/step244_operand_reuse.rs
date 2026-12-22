@@ -571,10 +571,13 @@ fn a_stalled_shared_product_then_an_upload() {
         let t = std::time::Instant::now();
         let probe = values(64 * 64, 11);
         let round = s.upload(&probe, 64, 64).and_then(|x| s.download(&x));
+        // Bit for bit: the probe holds NaN, which `==` never matches (run `1797928907` read a
+        // right round trip as wrong data that way).
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         println!(
             "VERDICT step244 an upload after a stalled shared product: {} ({:.1} s)",
             match &round {
-                Ok(got) if *got == probe => "recovered".to_string(),
+                Ok(got) if bits(got) == bits(&probe) => "recovered".to_string(),
                 Ok(_) => "recovered, wrong data".to_string(),
                 Err(e) => format!(
                     "failed: {}",
@@ -583,7 +586,7 @@ fn a_stalled_shared_product_then_an_upload() {
             },
             t.elapsed().as_secs_f64()
         );
-        assert_eq!(round.unwrap(), probe, "the round trip after a stall");
+        same(&round.unwrap(), &probe, "the round trip after a stall");
         let (shared, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
         same(
             &plain,

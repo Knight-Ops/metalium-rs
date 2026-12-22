@@ -1067,7 +1067,11 @@ fn a_withheld_credit_fails_by_name() {
             let round = s
                 .upload(&probe, 64, 64)
                 .and_then(|t| s.download(&t))
-                .map(|got| got == probe);
+                .map(|got| {
+                    got.iter()
+                        .map(|x| x.to_bits())
+                        .eq(probe.iter().map(|x| x.to_bits()))
+                });
             match round {
                 Ok(same) => {
                     assert!(same, "the round trip after a stall changed the data");
