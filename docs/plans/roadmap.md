@@ -512,6 +512,12 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   **The key selection is one op (2026-12-20):** four layers at an 8,704 cache, decode 10.76 -> 8.92 ms a step, 8k
   prefill -4.2% ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0)). Open: the whole
   model's time and its agreement with transformers.
+  **A short causal convolution is one op (2026-12-22):** the DeltaNet's and the PLE layer's convolutions
+  (`tt_kernels::causal_conv`, taps shifted by unpacker 0's input counters, the window never built), bit for bit the
+  composition; four layers' 8k prefill -9.9% at 1,024-row chunks ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0)).
+  Open: n > 1, BF16 inputs, the op reading its input as a strided slice (167 us of copy a DeltaNet layer-chunk) and a
+  padded chunk's state carry as one row select (258 us); Inkling's convolutions without an extra term (`short_conv::residual`) and
+  Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width

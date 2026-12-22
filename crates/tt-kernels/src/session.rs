@@ -11641,6 +11641,32 @@ impl<T: Transport> Session<T> {
         self.execute(work, RESET_BUDGET)
     }
 
+    /// The causal depthwise convolution of `x` (`[t, c]`, F32) after `state`'s `past = (k - 1)
+    /// dilation` rows (`[past, c]`), with `taps` (`[k, c]`, row `j` the window's `j`th input, the
+    /// oldest first) at `dilation`, then `epilogue`, as one op (`crate::causal_conv`): bit for bit
+    /// the window's `cat`, a slice, product and sum a tap in tap order, and the epilogue's own
+    /// ops. `[t, c]`, its padding undefined. The state is read, not advanced.
+    pub fn causal_conv(
+        &mut self,
+        x: &DramTensor,
+        state: &DramTensor,
+        taps: &DramTensor,
+        dilation: usize,
+        epilogue: crate::causal_conv::Epilogue,
+    ) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(tiles_of(x));
+        let work = crate::causal_conv::build(
+            &mut self.dram_state()?.alloc,
+            x,
+            state,
+            taps,
+            dilation,
+            epilogue,
+            units,
+        )?;
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
     /// Copy complete F32 Y/X planes from a W/Z rectangle, preserving raw bits.
     /// Source storage is `[W * Z * Y, X]`; output is `[dims[0] * dims[1] * Y, X]`.
     /// Reads only logical datums and produces zero padding, including ragged planes.

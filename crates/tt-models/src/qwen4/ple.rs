@@ -990,7 +990,17 @@ impl<B: Backend> PleLayer<B> {
             .reshape([c, kernel])
             .transpose()
             .unsqueeze::<3>();
-        let padded = crate::short_conv::window(&state.clone().cast(DType::F32), x);
+        // As one op where the card takes it: the window never built.
+        let carried = state.clone().cast(DType::F32);
+        let epilogue = burn_tt::ConvEpilogue::Silu;
+        if let Some(y) = burn_tt::causal_conv(&x, &carried, &taps, self.dilation, epilogue) {
+            debug_assert_eq!(state.dims()[1], past);
+            // The next state, F32 as the window's rows are.
+            *state = carried;
+            crate::short_conv::advance_past(state, x, ending.as_ref());
+            return y;
+        }
+        let padded = crate::short_conv::window(&carried, x);
         let tap = |j: usize| taps.clone().slice([0..1, j..j + 1, 0..c]);
         let at = |j: usize| {
             padded

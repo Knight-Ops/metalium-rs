@@ -23,6 +23,7 @@ pub mod barriers;
 pub mod bf16;
 pub mod bfp;
 pub mod cache;
+pub mod causal_conv;
 pub mod channel;
 pub mod code;
 pub mod datapath;

@@ -181,3 +181,146 @@ pub fn conv_state_shift<B: burn_backend::Backend>(
         TensorPrimitive::Float(y),
     ))
 }
+
+/// Whether a prompt chunk's short convolution runs as one op ([`causal_conv`]): on (track 3B of
+/// `docs/plans/l1-dataflow`); off only for gates' comparisons.
+fn conv_knob() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    &ON
+}
+
+/// Turn the one-op causal convolution off (or back on), process-wide: off, [`causal_conv`]
+/// declines and the caller composes it. For gates' comparisons only.
+#[doc(hidden)]
+pub fn set_causal_conv(on: bool) {
+    conv_knob().store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the one-op causal convolution is on ([`set_causal_conv`]).
+#[doc(hidden)]
+pub fn causal_conv_on() -> bool {
+    conv_knob().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub use tt_kernels::causal_conv::Epilogue as ConvEpilogue;
+
+/// `epilogue` of the causal depthwise convolution of `x` (`[1, t, c]`) after the `past = (k -
+/// 1) dilation` rows of `state` (`[1, past, c]`), with `taps` (`[1, k, c]`, row `j` the window's
+/// `j`th input, the oldest first) at `dilation`: `y[i] = sum_j taps[j] [state, x][i + j
+/// dilation]`, summed in tap order, as one op on the card (`Session::causal_conv`), bit for bit
+/// the composition `cat`, slices, `x * tap` and `acc + product` a tap, then the epilogue's ops
+/// (`silu`; or `(y + x) / scale`). The window is never materialized. The state is read, not
+/// advanced. All F32, one sequence, 2..=4 taps carrying at most 32 rows; `None` for anything else,
+/// on another backend, or with the op turned off ([`set_causal_conv`]): the caller composes it.
+pub fn causal_conv<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 3>,
+    state: &burn_tensor::Tensor<B, 3>,
+    taps: &burn_tensor::Tensor<B, 3>,
+    dilation: usize,
+    epilogue: ConvEpilogue,
+) -> Option<burn_tensor::Tensor<B, 3>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [n, t, c] = x.dims();
+    let [sn, past, sc] = state.dims();
+    let [wn, k, wc] = taps.dims();
+    let fits = causal_conv_on()
+        && n == 1
+        && sn == 1
+        && wn == 1
+        && sc == c
+        && wc == c
+        && t > 0
+        && c > 0
+        && tt_kernels::causal_conv::takes(k, dilation)
+        && past == (k - 1) * dilation
+        && [x.dtype(), state.dtype(), taps.dtype()] == [DType::F32; 3];
+    if !fits {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let f = |t: &Tensor<B, 3>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
+            let t: Tensor<crate::Tt, 3> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let (fx, fs, fw) = (f(x)?, f(state)?, f(taps)?);
+        let out = crate::fusion::custom::register(
+            "burn-tt:causal_conv",
+            vec![fx, fs, fw],
+            &[(burn_backend::Shape::new([1, t, c]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x, s, w], [out]) = desc.as_fixed::<3, 1>();
+                let mut g = |id| {
+                    Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(id),
+                    ))
+                };
+                let (x, s, w) = (g(x), g(s), g(w));
+                let y = causal_conv(&x, &s, &w, dilation, epilogue)
+                    .expect("a causal convolution the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float convolution")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 3>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let f = |t: &Tensor<B, 3>| -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, 3> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    };
+    let (tx, ts, tw) = (f(x)?, f(state)?, f(taps)?);
+    let device = tx.device;
+    if ts.device != device
+        || tw.device != device
+        || ![&tx, &ts, &tw].iter().all(|t| t.is_stored_f32())
+        || !crate::server::supports_dram(device)
+    {
+        return None;
+    }
+    let _op = crate::report::enter("conv/causal", true);
+    let (dx, ds, dw) = (
+        super::plain_dram(&tx),
+        super::plain_dram(&ts),
+        super::plain_dram(&tw),
+    );
+    let (id, dims) = crate::server::causal_conv(
+        device,
+        dx.buffer.id,
+        ds.buffer.id,
+        dw.buffer.id,
+        dilation,
+        epilogue,
+    );
+    crate::report::made(true);
+    let y = super::device_result_shaped(
+        device,
+        id,
+        dims,
+        burn_backend::Shape::new([1, t, c]),
+        DType::F32,
+    );
+    cast(Tensor::<crate::TtBackend, 3>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}

@@ -659,6 +659,19 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The causal depthwise convolution of `x` (`[t, c]`) after `state`'s rows with `taps`
+    /// (`[k, c]`) at `dilation`, then `epilogue`, left on the device
+    /// (`tt_kernels::session::Session::causal_conv`).
+    fn causal_conv(
+        &mut self,
+        _x: BufferId,
+        _state: BufferId,
+        _taps: BufferId,
+        _dilation: usize,
+        _epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// `softmax(scale x, masked)` over each row of `x`, `mask` read for rows `r % mask_rows`,
     /// left on the device (`tt_kernels::session::Session::softmax_rows`).
     fn softmax_rows(
@@ -2919,6 +2932,26 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
         let c = s.l2_clip(&ta, eps, scale, cap).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn causal_conv<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        state: BufferId,
+        taps: BufferId,
+        dilation: usize,
+        epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, ts, tw) = (
+            self.get(x)?.clone(),
+            self.get(state)?.clone(),
+            self.get(taps)?.clone(),
+        );
+        let c = s
+            .causal_conv(&tx, &ts, &tw, dilation, epilogue)
+            .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -5423,6 +5456,39 @@ pub(crate) fn l2_clip(
     )
 }
 
+/// The causal depthwise convolution of `x` (`[t, c]`, F32) after `state` with `taps` at
+/// `dilation`, then `epilogue`, `x`'s dims (`Engine::causal_conv`), without waiting.
+pub(crate) fn causal_conv(
+    device: TtDevice,
+    x: BufferId,
+    state: BufferId,
+    taps: BufferId,
+    dilation: usize,
+    epilogue: tt_kernels::causal_conv::Epilogue,
+) -> (BufferId, [usize; 2]) {
+    let dims = dims_of(x);
+    submit(
+        "causal_conv",
+        device,
+        dims,
+        move || {
+            format!(
+                "[{}, {}] at dilation {dilation}, then {epilogue:?}",
+                dims[0], dims[1]
+            )
+        },
+        move |engine, ids| {
+            engine.causal_conv(
+                ids.get(x)?,
+                ids.get(state)?,
+                ids.get(taps)?,
+                dilation,
+                epilogue,
+            )
+        },
+    )
+}
+
 pub(crate) fn scan(
     device: TtDevice,
     a: BufferId,
@@ -6473,6 +6539,17 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.l2_clip(&mut *self.session, a, eps, scale, cap)
+    }
+    fn causal_conv(
+        &mut self,
+        x: BufferId,
+        state: BufferId,
+        taps: BufferId,
+        dilation: usize,
+        epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.causal_conv(&mut *self.session, x, state, taps, dilation, epilogue)
     }
     fn softmax_rows(
         &mut self,
@@ -8010,6 +8087,24 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.l2_clip(self.fabric.chips[0].session(), a, eps, scale, cap)
+    }
+    fn causal_conv(
+        &mut self,
+        x: BufferId,
+        state: BufferId,
+        taps: BufferId,
+        dilation: usize,
+        epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.causal_conv(
+            self.fabric.chips[0].session(),
+            x,
+            state,
+            taps,
+            dilation,
+            epilogue,
+        )
     }
     fn softmax_rows(
         &mut self,

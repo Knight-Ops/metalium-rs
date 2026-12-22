@@ -458,6 +458,9 @@ pub const SMOKE: &[&str] = &[
     "step391_leave_out::each_row",
     "step391_leave_out::the_mask_s_rows",
     "step391_leave_out::burn_s_op",
+    // A short convolution as one op: each tap's shifted rows laid into `Dst` by the unpacker's
+    // counters, bit for bit the composition (l1-dataflow track 3B).
+    "step393_causal_conv::",
     // A matmul reads only the rows of `A`'s last tile row it uses (decode-matmul-bandwidth P1).
     "step190_thin_matmul::",
     // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model (P3).
