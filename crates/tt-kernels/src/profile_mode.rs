@@ -529,6 +529,13 @@ pub struct Touched {
     products: Vec<(usize, u64, u64)>,
     /// Reads of rows an index on the card chooses: where row 0 of the tensor lies, and the bytes.
     picked: Vec<(u64, u64)>,
+    /// Of `read`, what the reading unit had written itself earlier in the op, in its stream's
+    /// order: partial results put back and fetched again, or a value one op of a run hands the
+    /// next on the same unit (a run keeps no barrier, so no other unit's). A read of an address
+    /// the op writes only later reads another op's value.
+    self_read: Vec<(u64, u64)>,
+    /// Per unit, what it has written so far in the op: ranges that do not overlap, by start.
+    written_by: std::collections::HashMap<usize, BTreeMap<u64, u64>>,
     /// The unit whose entries are counted now.
     pub(crate) unit: usize,
 }
@@ -595,9 +602,30 @@ impl Touched {
             _ => return,
         };
         let at = u64::from(e[1]) << 40 | u64::from(e[3]);
-        ranges.push((at, at + u64::from(e[5])));
+        let end = at + u64::from(e[5]);
+        ranges.push((at, end));
+        let mine = self.written_by.entry(self.unit).or_default();
+        if e[0] == op::WRITE {
+            // One range for what overlaps or touches it.
+            let (mut a, mut b) = (at, end);
+            let joined: Vec<(u64, u64)> = mine
+                .range(..=end)
+                .rev()
+                .take_while(|(_, &e)| e >= at)
+                .map(|(&s, &e)| (s, e))
+                .collect();
+            for (s, e) in joined {
+                mine.remove(&s);
+                (a, b) = (a.min(s), b.max(e));
+            }
+            mine.insert(a, b);
+        } else {
+            for (&s, &e) in mine.range(..end).rev().take_while(|(_, &e)| e > at) {
+                self.self_read.push((s.max(at), e.min(end)));
+            }
+        }
         if product && e[0] != op::WRITE {
-            self.products.push((self.unit, at, at + u64::from(e[5])));
+            self.products.push((self.unit, at, end));
         }
     }
 
