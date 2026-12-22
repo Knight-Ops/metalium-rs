@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
+| [B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed](#bs-requests-by-layout-channel-banded-elementwise-reads-and-gathers-from-dense-rows-probed-2026-12-22-card-0) | 2026-12-22 | lone tiles at 120 units: BFP8 204, BF16 299, F32 380 GB/s; bands of 4-8 reach 430-459. Worth under 1% of Qwen4's prefill (expert products at their bytes floor), not built; dense-row gathers 3.1x at 1,024 rows x 8 picks, none at 1 pick |
 | [Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept](#qwen4-35b-a3b-a-row-gather-reads-a-whole-source-tile-at-once-and-a-staged-tile-not-again-expand-once-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | every materialized `expand`'s gather: 8k prefill -4.7% at 4L, tokens identical, decode flat |
 | [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
@@ -646,6 +647,57 @@ The online attention is refused under the reference contract, so the reference c
 - Gates before the arms, with the split on, on card 0: step305's two traced four-layer gates.
 - At 40 layers (10 attention layers): ~-38 ms a 1,024-row chunk, ~0.3 s of an 8k prefill.
 - Pending: the 512-row TP agreement gate (`silicon_tp_qwen4`, both cards).
+
+## B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed (2026-12-22, card 0)
+
+Two probes for a mover-record design that would let B take larger, fewer requests (stage 2 of the per-entry costs work,
+`target/session-2026-12-22-mover/stage2-pattern-records.md`), each with a kill line filed first. Neither changes the
+firmware: both use entries B already runs. Host-timed while other host work ran; the spreads below hold the verdicts.
+
+**P1: an elementwise operand in channel bands** (`silicon_probe_read_cost::banded_reads`, run `1797927610`; BFP8's rows `1797928120`, whose F32 and BF16 rows repeat
+these within 2%). Each unit reads
+its share as plain `READ`s of `k` tiles lying together in one channel, the bands taking the channels in turn (`k` = 1 is
+today's tile-interleaved layout); every run's bytes are checked, and `step386` checks every list on ttsim against a control
+that moves a read to the wrong channel. Wall cycles a tile at 120 units (card GB/s):
+
+| | 1 tile a read | 2 / 4 tiles (F32 / BF16) | 3 / 7 tiles |
+|---|--:|--:|--:|
+| F32 (4,160 B a tile) | 1,775 (380) | 1,537 (439) | 1,486 (454), -16% |
+| BF16 (2,112 B a tile) | 1,143 (299) | 795 (430), -30% | 745 (459), -35% |
+| BFP8 (1,152 B a tile; 4 / 8 tiles) | 917 (204) | 489 (382), -47% | 431 (433), -53% |
+
+The kill line was a cut under 25% for both F32 at 3 tiles and BF16 at 4: **BF16 passes, F32 does not.** A lone BFP8
+tile reads at less than half the card's ceiling, and bands of 8 double it. At 120 units it is a
+bandwidth gain (the card tops out near 459 GB/s at any size), and BF16's 2 KiB requests are the ones that fall short of it.
+With fewer units it is an issue gain: at 8 and 32 units F32 cuts 59% and 33%, BF16 74% and 52%. p10-p90 spreads are 2-4%
+(F32 at 2 tiles 11%); BF16 at 4 tiles cuts 27.8% even from k=1's p10 to its own p90. One unit's rows are not valid: a pass
+(~75 us) is no longer than the idle baseline's jitter that is taken off it.
+
+**P2: picking rows from a dense-row copy of a table** (`step368_dense_select::how_long_a_gather_from_dense_rows_takes`, run
+`1797927546`, 120 units, traced replay, host-timed), against the face-row reads `select_rows` makes:
+
+| rows | picks a row | face rows | dense rows | ratio |
+|--:|--:|--:|--:|--:|
+| 256 | 1 | 238 us | 252 us | 0.94x |
+| 256 | 8 | 682 us | 358 us | 1.9x |
+| 1,024 | 1 | 392 us | 310 us | 1.27x |
+| 1,024 | 8 | 1,990 us | 649 us | **3.07x** |
+
+Each includes a replay's fixed ~200-240 us; without it, 1,024 rows by 8 picks is ~4x and 256 by 8 ~3x. The kill line was
+under 3x at 8 picks a row: **a pass for large tables picked many times a row, none for a pick a row.** The dense copy
+(`Session::dense_rows_copy`, split out of `select_rows_dense`) is not counted: once for a weight table, every use for an
+activation.
+
+- **What it is worth on Qwen4's 8k prefill** (profile `1797911835`, the 4L chunk of 1,024, each op's busiest unit): lone
+  tiles of 2 KB or less are 23% of B's reads and 26% of its read time (13.9 ms). But attention's BF16 gather is SFPU-bound,
+  and the grouped expert products, which read most BFP8 tiles, are at their bytes floor (20.81 ms against 19.50, 1.07x,
+  466-511 GB/s of their own bytes): their wait for room is the card's bandwidth. The BFP8 tiles left (`float_matmul`,
+  `route_pages`, selects) cost B ~2.0 ms on the chunk; halving them is <= ~1 ms a 4L chunk, ~10 ms of a 40-layer chunk's
+  ~1.5 s: under 1%, an upper bound. **Banding is not built.**
+- **What it decides:** stage 2's pattern record covers the expand fan-out and dense rows for large tables picked often
+  (embeddings, expert weights), not per-step activations. Banded layouts are recorded, not built: they would pay where
+  small tiles are read at full width off the bytes floor, which Qwen4's prefill does not have. No contract applies (data
+  movement only; every byte checked).
 
 ## Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept (2026-12-22, card 0)
 
