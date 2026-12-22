@@ -3753,6 +3753,7 @@ pub(crate) fn matmul_dram_prefetching_into(
                     tiles: layout.tiles,
                 },
                 reads.out,
+                crate::matmul::PackLayout::Tiles,
             )?;
             op.share = crate::tile_op::reuse::share(reuse, tiles);
             op.reads = vec![
@@ -3844,6 +3845,7 @@ pub(crate) fn matmul_dram_prefetching_into(
         busy: busy.to_vec(),
         deal: deal.map(<[u32]>::to_vec),
         out: reads.out,
+        pack: crate::matmul::PackLayout::Tiles,
         share,
     };
     let prefetch = &prefetch[..prefetch
@@ -4639,6 +4641,16 @@ pub(crate) fn matmul_routed_joined(
 /// its last row is the slot every pick not on the card reads (a zero row against a zero weight).
 /// Unless `skip` is `b`'s blocks (`route::Unused::Skipped`: one card, no zero block, no pick off
 /// the card): then its id names no block and it is skipped as the others are.
+///
+/// With `dense` (`docs/plans/row-layout.md` Phase 2), the result is not tiles but its rows laid
+/// dense, as [`crate::index::dense_rows_jobs`] lays a table's (`[pages 32, ceil(N / 1024)]`
+/// slots of 1,024 datums, row `r`'s datums in order in tile row `r`'s slots), for
+/// [`crate::index::select_dense_jobs`] to pick rows from with no copy: each page's 32 rows are
+/// written into their slots by its runs' writers, as [`RowsWrite`] says. With the untilize only
+/// the pack and the writes differ: the reads (blocking, order, `A` held) and every datum computed
+/// are the tiled product's, so the bits are its own. Face rows also narrow the runs to
+/// [`FACE_ROWS_RUN`] tile columns, the same datums (`K` whole). An FP32 result with `K` whole in
+/// `Dst` only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
@@ -4653,6 +4665,37 @@ pub(crate) fn matmul_grouped(
     idx_slot: u64,
     out: matmul::Out,
     skip: Option<usize>,
+    dense: Option<RowsWrite>,
+) -> Result<Work> {
+    let narrow = (dense == Some(RowsWrite::FaceRows)).then_some(FACE_ROWS_RUN);
+    grouped_runs(
+        alloc, a, b, pid, block, mode, route, fidelity, units, idx_slot, out, skip, dense, narrow,
+    )
+}
+
+/// The most tile columns a run of a grouped product written as face rows
+/// ([`RowsWrite::FaceRows`]) packs: its 64 writes a tile and its reads fit one packet with the
+/// block's credits ([`tt_isa::dm::LIST_MAX`] entries). `K` is whole in `Dst`, so a narrower run
+/// gives the same datums.
+const FACE_ROWS_RUN: usize = 4;
+
+/// [`matmul_grouped`] with its runs at most `narrow` tile columns wide.
+#[allow(clippy::too_many_arguments)]
+fn grouped_runs(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    b: &DramTensor,
+    pid: &DramTensor,
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+    skip: Option<usize>,
+    dense: Option<RowsWrite>,
+    narrow: Option<usize>,
 ) -> Result<Work> {
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a grouped matmul", edge(route.packed_a()))?;
@@ -4718,10 +4761,16 @@ pub(crate) fn matmul_grouped(
     // `docs/plans/operand-reuse.md` §4.3).
     // `K` whole only: a `K` block is a part of a column.
     let by_column = b.placement.layout() == Layout::ByColumn && kc == kt;
+    if dense.is_some() && (out != matmul::Out::Fp32 || kc < kt) {
+        return Err(TensorError::Shape(format!(
+            "a grouped matmul written as dense rows: an FP32 result with `K` whole in `Dst`, \
+             not {out:?} with [32, {k}] @ [{k}, {n}] in `K` blocks of {kc} tiles"
+        )));
+    }
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m: 32,
-        block: blocks([mt, nt], [mc, nc], 1),
+        block: blocks([mt, nt], [mc, narrow.map_or(nc, |w| nc.min(w))], 1),
         k_block: kc,
         staging: Staging::Slots,
         units: 1,
@@ -4738,30 +4787,49 @@ pub(crate) fn matmul_grouped(
         busy: Vec::new(),
         deal: None,
         out,
+        pack: match dense {
+            Some(RowsWrite::Untilize) => matmul::PackLayout::Rows,
+            Some(RowsWrite::FaceRows) | None => matmul::PackLayout::Tiles,
+        },
         share: None,
     };
-    let c = DramTensor::alloc_elem(
-        alloc,
-        pages * 32,
-        n,
-        crate::tile_op::matmul::result_elem(out),
-    )?;
+    let c = match dense {
+        None => DramTensor::alloc_elem(
+            alloc,
+            pages * 32,
+            n,
+            crate::tile_op::matmul::result_elem(out),
+        )?,
+        // A slot a row for every 32 tile columns ([`crate::index::dense_rows_jobs`]).
+        Some(_) => DramTensor::alloc_elem(alloc, pages * 32 * 32, nt.div_ceil(32) * 32, Elem::F32)?,
+    };
     let units = units.max(1);
     // Each unit's jobs in order; job `r` of unit `u` is laid at `r units + u` (job `j` runs on
     // unit `j % units`), a unit with fewer jobs given empty ones.
     let mut per_unit: Vec<Vec<(usize, Job)>> = vec![Vec::new(); units.min(pages)];
-    let mut desc = crate::graph::OpDesc::new("grouped matmul", [a, b, pid], [&c]);
+    let name = match dense {
+        None => "grouped matmul",
+        Some(_) => "grouped matmul to dense rows",
+    };
+    let mut desc = crate::graph::OpDesc::new(name, [a, b, pid], [&c]);
     for p in 0..pages {
         let mut ra = a.tensor_ref();
         ra.first += (p * a.grid()[1]) as u32;
+        // Dense rows: the scatters name the result's first tile and are then made writes of the
+        // page's rows (`dense_row_writes`).
         let mut rc = c.tensor_ref();
-        rc.first += (p * nt) as u32;
+        if dense.is_none() {
+            rc.first += (p * nt) as u32;
+        }
         // The page's jobs as one unit's (the plan's one unit: its later blocks hold `A`), then
         // routed to its block.
         let mut page = Vec::new();
         let built = plan
             .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
             .and_then(|tile| {
+                if let Some(how) = dense {
+                    dense_row_writes(&mut page, rc, p, &c, how)?;
+                }
                 let skip = skip.filter(|&s| p + 1 < pages || s == bound);
                 let of = [p, block, bound];
                 let page = route_gathers(page, pid, of, mode, idx_slot, skip, by_column)?;
@@ -4812,6 +4880,119 @@ fn page_unit(p: usize, pages: usize, units: usize) -> usize {
         true => p.min(units - 1),
         false => p % units,
     }
+}
+
+/// How a grouped product written as dense rows ([`matmul_grouped`]'s `dense`) gets each run's
+/// rows into their slots. Both write the same bytes to the same places.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowsWrite {
+    /// The kernel packs its tiles as ever ([`matmul::PackLayout::Tiles`]); the writer writes
+    /// each tile's 32 rows as their two 64-byte face rows: 64 writes a tile. What ttsim runs (it
+    /// refuses the untilize), and on the card the untilize's cross-check; 64-byte writes are
+    /// slow there (`docs/plans/row-layout.md` §1).
+    FaceRows,
+    /// The kernel packs a run's tile row as 32 row-major rows, the packer's untilize
+    /// ([`matmul::PackLayout::Rows`]), and the writer writes each row's piece of a slot in one
+    /// write: 32 writes a run of up to 32 tile columns. Silicon only (`step369_pack_rows`).
+    Untilize,
+}
+
+/// `jobs`' scatters of `rc` (one tile row of a page's result, from slots `stride` apart) made the
+/// writes of page `page`'s rows into `dense` ([`crate::index::dense_rows_jobs`]' layout: tile row
+/// `r` of the result is slot row `32 page + r`, its tile column `j` at slot `j / 32`, datums
+/// `32 (j % 32)..`), as `how` says, from the same slots on the same writer. Refused by name where
+/// a record names `rc` in any other way, or a scatter is not one tile row.
+fn dense_row_writes(
+    jobs: &mut [Job],
+    rc: record::TensorRef,
+    page: usize,
+    dense: &DramTensor,
+    how: RowsWrite,
+) -> Result<()> {
+    use tt_isa::dm::op;
+    let enc = rc.encode();
+    let names_rc =
+        |e: &[[u32; 8]], i: usize| e.get(i + 1) == Some(&enc[0]) && e.get(i + 2) == Some(&enc[1]);
+    let ports = tt_isa::dram::PORTS as u32;
+    // A tile row's 32 FP32 datums.
+    let row = 32 * 4u64;
+    for job in jobs.iter_mut() {
+        for step in job.iter_mut() {
+            let Step::List { entries, .. } = step else {
+                continue;
+            };
+            let mut out = Vec::with_capacity(entries.len());
+            let mut i = 0;
+            while i < entries.len() {
+                let h = entries[i];
+                let n = record::len(h[0]).max(1);
+                if !(record::is_record(h[0]) && names_rc(entries, i)) {
+                    out.extend_from_slice(&entries[i..(i + n).min(entries.len())]);
+                    i += n;
+                    continue;
+                }
+                let [_, at, stride, i0, rows, j0, cols, _] = h.map(u64::from);
+                if h[0] != record::SCATTER || i0 != 0 || rows != 1 {
+                    return Err(TensorError::Shape(format!(
+                        "a grouped matmul written as dense rows: its record {:#x} names its \
+                         result other than as one tile row's scatter",
+                        h[0]
+                    )));
+                }
+                let mut port = 0u32;
+                // Row `r`'s datums from `32 j + skip` on, `len` bytes from L1 `from`.
+                let mut write = |r: u64, j: u64, skip: u64, from: u64, len: u64| {
+                    let to = dense.tile(32 * page + r as usize, (j / 32) as usize);
+                    out.push([
+                        op::WRITE,
+                        to.channel().index() as u32,
+                        port,
+                        (to.offset() + TILE_DATA + (j % 32) * row + 4 * skip) as u32,
+                        from as u32,
+                        len as u32,
+                        0,
+                        0,
+                    ]);
+                    port = (port + 1) % ports;
+                };
+                match how {
+                    // Tile row `r` is face row `r % 16` of faces `2 (r / 16)` and `+ 1`.
+                    RowsWrite::FaceRows => {
+                        for k in 0..cols {
+                            for r in 0..32 {
+                                for half in 0..2 {
+                                    let face = 2 * (r / 16) + half;
+                                    let from = at + k * stride + (face * 256 + r % 16 * 16) * 4;
+                                    write(r, j0 + k, 16 * half, from, row / 2);
+                                }
+                            }
+                        }
+                    }
+                    // Row `r` of the run's block at `at + r 128 cols`, each piece within one slot.
+                    RowsWrite::Untilize => {
+                        if stride != TILE_SLOT {
+                            return Err(TensorError::Shape(format!(
+                                "a grouped matmul written as dense rows: its outputs {stride} \
+                                 bytes apart, not a slot"
+                            )));
+                        }
+                        let pitch = cols * row;
+                        for r in 0..32 {
+                            let mut j = j0;
+                            while j < j0 + cols {
+                                let end = (j0 + cols).min((j / 32 + 1) * 32);
+                                write(r, j, 0, at + r * pitch + (j - j0) * row, (end - j) * row);
+                                j = end;
+                            }
+                        }
+                    }
+                }
+                i += 3;
+            }
+            *entries = out;
+        }
+    }
+    Ok(())
 }
 
 /// What a grouped product's jobs ([`matmul_grouped`]) read and write, unit by unit, with the
@@ -5059,6 +5240,7 @@ fn routed_row_jobs(
         Some(packed.tensor_ref()),
         schedule,
         out,
+        crate::matmul::PackLayout::Tiles,
     )?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let (jobs, tile) = op.jobs_described(units, Overlap::Off, first)?;
@@ -6662,6 +6844,7 @@ pub(crate) fn matmul_dram_batched_limited(
                         tiles: layout.tiles,
                     },
                     crate::matmul::Out::Fp32,
+                    crate::matmul::PackLayout::Tiles,
                 )
                 .and_then(|mut op| {
                     op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
@@ -6719,6 +6902,7 @@ pub(crate) fn matmul_dram_batched_limited(
         busy: Vec::new(),
         deal: None,
         out: crate::matmul::Out::Fp32,
+        pack: crate::matmul::PackLayout::Tiles,
         share: None,
     };
     let rows = if batch == 1 { m } else { batch * mt * 32 };
@@ -8342,6 +8526,511 @@ pub(crate) fn select_add_rows_jobs(
 
 /// The most tile columns one [`select_add_rows_jobs`] job takes: as a row select's group.
 const SELECT_ADD_TILES: usize = 24;
+
+/// The most picks a row of [`combine_dense_jobs`]' picks may have: one row of an index tile.
+pub const COMBINE_PICKS_MAX: usize = 32;
+
+/// Where [`combine_dense_jobs`]' kernel holds a tile's running sum in `Dst`, and the pick it adds.
+const COMBINE_SUM_ROW: u32 = crate::sfpu::kernel::A_ROW;
+const COMBINE_PICK_ROW: u32 = crate::sfpu::kernel::B_ROW;
+
+/// A [`combine_dense_jobs`] control ([`probe_combine_dense`]): negative controls for its gate.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombineProbe {
+    /// The op as built.
+    Off = 0,
+    /// The unpacker reads each pick's block with `Tileize_mode` off: 1,024 contiguous datums
+    /// from its first, not 32 rows at the pitch.
+    TileizeOff = 1,
+    /// The packer packs the row-major sum as it lies (a plain pack), not in face order.
+    FaceOrderOff = 2,
+}
+
+static PROBE_COMBINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Turn a [`combine_dense_jobs`] control on, or off with [`CombineProbe::Off`]. Process-wide;
+/// a gate's negative control only (**results wrong**).
+#[doc(hidden)]
+pub fn probe_combine_dense(p: CombineProbe) {
+    PROBE_COMBINE.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn probing_combine() -> CombineProbe {
+    match PROBE_COMBINE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => CombineProbe::TileizeOff,
+        2 => CombineProbe::FaceOrderOff,
+        _ => CombineProbe::Off,
+    }
+}
+
+/// One half of [`combine_dense_jobs`]' double-buffered staging: the picks' index tile, its
+/// columns laid as rows, the picks' rows (`rows`: the first datum of pick 0's block, `TILE_DATA`
+/// mod 64 as a dense slot's datums are) and the sums' output slots.
+#[derive(Clone, Copy, Debug)]
+struct CombineHalf {
+    idx: u64,
+    by_pick: u64,
+    rows: u64,
+    out: u64,
+}
+
+/// [`combine_dense_jobs`]' L1: two halves for blocks of up to `w` tile columns of `k` picks, and
+/// the kernel's four semaphores (`unpacked`, `free`, `computed`, `pick free`).
+#[derive(Clone, Debug)]
+struct CombinePlan {
+    halves: [CombineHalf; 2],
+    sems: [tt_isa::sync::Semaphore; 4],
+    init: Vec<crate::runtime::SemaphoreInit>,
+}
+
+/// What [`combine_dense_jobs`] needs in L1 for blocks of `w` tile columns of `k` picks: per
+/// half, the picks' index tile and its transpose (a slot each), the picks' rows (`k` blocks of
+/// 32 rows of `w 128` bytes, one alignment unit more so the first datum is `TILE_DATA` mod 64)
+/// and `w` output slots; then the semaphores, declared in the SFPU kernel's order (the first
+/// three start as its do).
+fn combine_requirements(
+    k: usize,
+    w: usize,
+) -> (
+    crate::l1::Requirements,
+    [[crate::l1::Buf; 4]; 2],
+    [crate::l1::Sem; 4],
+) {
+    const NAMES: [[&str; 4]; 2] = [
+        [
+            "combine picks 0",
+            "combine picks by pick 0",
+            "combine rows 0",
+            "combine sums 0",
+        ],
+        [
+            "combine picks 1",
+            "combine picks by pick 1",
+            "combine rows 1",
+            "combine sums 1",
+        ],
+    ];
+    let mut req = crate::l1::Requirements::new(1);
+    let rows = (k * w) as u64 * 32 * 128 + 64;
+    let bufs = NAMES.map(|[idx, by_pick, staged, sums]| {
+        [
+            req.scratch(idx, TILE_SLOT, 64, 0..1),
+            req.scratch(by_pick, TILE_SLOT, 64, 0..1),
+            req.scratch(staged, rows, 64, 0..1),
+            req.scratch(sums, w as u64 * TILE_SLOT, 64, 0..1),
+        ]
+    });
+    let sems = [
+        req.semaphore("combine unpacked", 0, 0..1),
+        req.semaphore("combine Dst free", 1, 0..1),
+        req.semaphore("combine computed", 0, 0..1),
+        req.semaphore("combine pick free", 0, 0..1),
+    ];
+    (req, bufs, sems)
+}
+
+/// [`combine_requirements`] placed in the arena, `None` where they do not fit.
+fn combine_plan(k: usize, w: usize) -> Option<CombinePlan> {
+    let (req, bufs, sems) = combine_requirements(k, w);
+    let plan = req.plan(crate::l1::arena()).ok()?;
+    let halves = bufs.map(|[idx, by_pick, rows, out]| CombineHalf {
+        idx: plan.addr(idx),
+        by_pick: plan.addr(by_pick),
+        rows: plan.addr(rows) + TILE_DATA,
+        out: plan.addr(out),
+    });
+    // The mover does not check the records' slots against the data arena: this does.
+    let block = (k * w) as u64 * 32 * 128;
+    let inside = halves.iter().all(|h| {
+        tt_isa::l1::DATA.contains(h.idx, TILE_SLOT)
+            && tt_isa::l1::DATA.contains(h.by_pick, TILE_SLOT)
+            && tt_isa::l1::DATA.contains(h.rows, block)
+            && tt_isa::l1::DATA.contains(h.out, w as u64 * TILE_SLOT)
+    });
+    inside.then(|| CombinePlan {
+        halves,
+        sems: sems.map(|s| plan.semaphore(s)),
+        init: plan.semaphore_init(),
+    })
+}
+
+/// The widest block of [`combine_dense_jobs`] for `k` picks whose two halves fit the arena (at
+/// most 32 tile columns, a dense slot's), and its plan; `None` where not even one column fits.
+fn combine_width(k: usize) -> Option<(usize, CombinePlan)> {
+    (1..=32)
+        .rev()
+        .find_map(|w| combine_plan(k, w).map(|p| (w, p)))
+}
+
+/// The role programs of one [`combine_dense_jobs`] block of `w` tile columns of `k` picks staged
+/// in `half`: per tile column, T0 tileizes each pick's 32 rows into `Dst`
+/// (`datapath::unpack_tileize_block_to_dst`, the row pitch `w 128` bytes) -- pick 0 into the sum's
+/// rows, a copy, so `-0.0` and every NaN stay as they are, each later pick into the pick's --
+/// T1 adds each later pick to the sum in pick order (`sfpu::ops::add_code_at`: `kind::ADD`'s
+/// program, the sum its first operand, as `float_add(sum, pick)`), and T2 packs the row-major sum
+/// in face order (`datapath::pack_face_order_body`) to the column's output slot. The semaphores:
+/// `free` (the sum's and the pick's rows are free: T2 -> T0), `unpacked` (picks 0 and 1, then
+/// each later one, are in `Dst`: T0 -> T1), `pick free` (T1 has added the pick: T1 -> T0) and
+/// `computed` (the sum is whole: T1 -> T2). A run leaves each where it found it.
+fn combine_roles(
+    k: usize,
+    w: usize,
+    half: &CombineHalf,
+    sems: &[tt_isa::sync::Semaphore; 4],
+    probe: CombineProbe,
+) -> Result<crate::code::LoopedRoles> {
+    use crate::datapath as dp;
+    use tt_isa::backend::{self, Before, ConfigWords};
+    use tt_isa::sync::{self, Unit};
+    let [unpacked, free, computed, pick_free] = *sems;
+    let pitch = (w * 128) as u32;
+    let first = |j: usize, c: usize| half.rows + (j * 32 * w * 128 + c * 128) as u64;
+    let refused =
+        |e: dp::TileizeError| TensorError::Shape(format!("a dense combine's tileize: {e:?}"));
+    let tileize = |j: usize, c: usize, row: u32| dp::unpack_tileize_block_to_dst(first(j, c), row);
+
+    let mut unpack = dp::thread_config();
+    unpack.extend(dp::clear_unpacker0_adcs());
+    let mut words = ConfigWords::new();
+    dp::unpack_tileize_block_config(
+        &mut words,
+        tt_isa::tile::L1Format::Fp32,
+        dp::TileizeInto::Dst,
+        first(0, 0),
+        pitch,
+    )
+    .map_err(refused)?;
+    if probe == CombineProbe::TileizeOff {
+        use tt_isa::cfg::generated::thcon;
+        for field in [
+            thcon::THCON_SEC0_REG2_Tileize_mode,
+            thcon::THCON_SEC0_REG2_Shift_amount_cntx0,
+            thcon::THCON_SEC0_REG2_Shift_amount_cntx1,
+            thcon::THCON_SEC0_REG2_Shift_amount_cntx2,
+        ] {
+            words.set(field, 0).expect("a field of unpacker 0's word");
+        }
+    }
+    unpack.extend(dp::config_program(&words));
+    for c in 0..w {
+        unpack.extend(sync::take(free, Before::UNPACKER));
+        unpack.extend(tileize(0, c, COMBINE_SUM_ROW).map_err(refused)?);
+        if k > 1 {
+            unpack.extend(tileize(1, c, COMBINE_PICK_ROW).map_err(refused)?);
+        }
+        unpack.extend(sync::post_after(Unit::Unpacker0, unpacked));
+        for j in 2..k {
+            unpack.extend(sync::take(pick_free, Before::UNPACKER));
+            unpack.extend(tileize(j, c, COMBINE_PICK_ROW).map_err(refused)?);
+            unpack.extend(sync::post_after(Unit::Unpacker0, unpacked));
+        }
+    }
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    // Unpacker 0 left as a plain tile unpack configures it: no later program inherits the
+    // tileize (every unpack configuration writes the word whole as well).
+    let mut plain = ConfigWords::new();
+    dp::tile_unpack_config(&mut plain, half.idx);
+    unpack.extend(dp::config_program(&plain));
+
+    // One tile column's adds, repeated a column.
+    let add = crate::sfpu::ops::add_code_at(COMBINE_SUM_ROW, COMBINE_PICK_ROW, COMBINE_SUM_ROW);
+    let mut math = crate::code::Code::plain(vec![dp::state_id()]);
+    let block = math.ins.len() as u32;
+    math = math.then(crate::code::Code::plain(
+        sync::take(unpacked, Before::SFPU).to_vec(),
+    ));
+    for j in 1..k {
+        if j > 1 {
+            math = math.then(crate::code::Code::plain(
+                sync::take(unpacked, Before::SFPU).to_vec(),
+            ));
+        }
+        math = math.then(add.clone());
+        let next = if j + 1 < k { pick_free } else { computed };
+        math = math.then(crate::code::Code::plain(
+            sync::post_after(Unit::Sfpu, next).to_vec(),
+        ));
+    }
+    if k == 1 {
+        math = math.then(crate::code::Code::plain(
+            sync::post_after(Unit::Sfpu, computed).to_vec(),
+        ));
+    }
+    if w > 1 {
+        math.loops.push(crate::code::Loop {
+            start: block,
+            len: math.ins.len() as u32 - block,
+            count: w as u32,
+        });
+    }
+
+    let mut pack = vec![dp::state_id()];
+    for c in 0..w {
+        pack.extend(sync::take(computed, Before::PACKER));
+        let to = half.out + c as u64 * TILE_SLOT + TILE_DATA;
+        if probe == CombineProbe::FaceOrderOff {
+            pack.extend(dp::pack_tile_from_dst(to, COMBINE_SUM_ROW));
+        } else {
+            let mut words = ConfigWords::new();
+            if c == 0 {
+                dp::pack_face_order_config(&mut words, to, COMBINE_SUM_ROW, 1, dp::TILE_BYTES)
+                    .map_err(|e| {
+                        TensorError::Shape(format!("a dense combine's face-order pack: {e:?}"))
+                    })?;
+            } else {
+                // The configuration stands; only the output moves (`pack_with_config` drains
+                // the last column's `PACR`s first).
+                words
+                    .set(
+                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                        dp::pack_dest_units(to),
+                    )
+                    .unwrap();
+            }
+            pack.extend(dp::pack_with_config(&words, &dp::pack_face_order_body(1)));
+        }
+        pack.extend(sync::post_after(Unit::Packer, free));
+    }
+    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    let loops = [Vec::new(), math.loops, Vec::new()];
+    let code = [unpack, math.ins, pack];
+    for (t, (c, l)) in code.iter().zip(&loops).enumerate() {
+        crate::code::check(l, c.len() as u32)
+            .map_err(|e| TensorError::Shape(format!("a dense combine's role {t} program: {e}")))?;
+    }
+    Ok((code, loops))
+}
+
+/// One block of [`combine_dense_jobs`]: token tile row `ti`, tile columns `j0..j0 + w` (within
+/// one dense slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CombineBlock {
+    ti: usize,
+    j0: usize,
+    w: usize,
+}
+
+/// [`combine_dense_jobs`]' blocks, unit by unit: the `[tile rows, tile columns]` output's tiles
+/// in row-major order dealt as evenly as integer division allows (a unit's run of tiles at most
+/// one more than another's: `runs`), each unit's run cut where a tile row or a dense slot (32
+/// tile columns) ends, and each piece into as few blocks of at most `wmax` columns as it takes,
+/// as even as integer division allows.
+fn combine_blocks([ort, ct]: [usize; 2], units: usize, wmax: usize) -> Vec<Vec<CombineBlock>> {
+    runs(ort * ct, units, ort * ct)
+        .into_iter()
+        .map(|run| {
+            let mut blocks = Vec::new();
+            let mut at = run.start;
+            while at < run.end {
+                let (ti, j) = (at / ct, at % ct);
+                let end = run.end.min(ti * ct + ct).min(ti * ct + (j / 32 + 1) * 32);
+                let len = end - at;
+                let pieces = len.div_ceil(wmax);
+                let mut j0 = j;
+                for p in 0..pieces {
+                    let w = len / pieces + usize::from(p < len % pieces);
+                    blocks.push(CombineBlock { ti, j0, w });
+                    j0 += w;
+                }
+                at = end;
+            }
+            blocks
+        })
+        .collect()
+}
+
+/// The fused MoE combine (`docs/plans/row-layout.md` Phase 2, stage 3): `output[i]` the sum, in
+/// pick order from the first, of the rows `picks[i][0..k]` of a table laid dense (`dense`, its
+/// slots, [`crate::index::dense_rows_jobs`]' layout; `rows` the table's, which no pick may
+/// reach). Bit for bit the composed combine -- each pick's rows selected
+/// ([`crate::index::select_dense_jobs`]) and added in order (`kind::ADD`, `float_add(sum,
+/// pick)`) -- in one op: no pick is written out, and no row is laid out as tiles by B.
+///
+/// A block is 32 tokens (one tile row of `output`) by up to `w` tile columns within one dense
+/// slot, its jobs a unit's run of output tiles ([`combine_blocks`]); blocks alternate between two
+/// halves of L1, double-buffered. Per block:
+/// - **B** reads the tokens' index tile (`picks`, `[t, k]` I32: a token's picks along a row),
+///   lays each pick's column out as a row (two `COPY_WORDS` of 16 indices; the record reads its
+///   indices along a row), then each pick's 32 rows of the block in one read a row
+///   ([`record::SELECT_ROWS_DENSE`]) into its row-major block (pitch `w 128` bytes). Rows past
+///   `t` (a ragged last tile row) are read from `zero` (a zeroed tile) instead, so the sum's
+///   padding rows are `+0.0`, as a select's are.
+/// - **T0/T1/T2** ([`combine_roles`]): each tile column's picks tileized into `Dst`, added in
+///   pick order on the SFPU, the sum packed in face order.
+/// - **NC** writes the block's `w` output tiles.
+///
+/// An index outside `0..rows` is the mover's `DOMAIN`, before any read.
+pub(crate) fn combine_dense_jobs(
+    dense: &DramTensor,
+    rows: usize,
+    picks: &DramTensor,
+    zero: Option<&DramTensor>,
+    output: &DramTensor,
+    units: usize,
+) -> Result<Vec<Job>> {
+    use tt_isa::dm::op;
+    picks.expect("a dense combine's picks", Elem::I32)?;
+    let (t, k) = (picks.rows, picks.cols);
+    let [ort, ct] = output.grid();
+    if t == 0
+        || k == 0
+        || k > COMBINE_PICKS_MAX
+        || output.rows != t
+        || output.elem != Elem::F32
+        || dense.elem != Elem::F32
+        || rows == 0
+        || rows > i32::MAX as usize
+        || dense.grid() != [rows, ct.div_ceil(32)]
+    {
+        return Err(TensorError::Shape(format!(
+            "a dense combine: [t, k] I32 picks (k 1 to {COMBINE_PICKS_MAX}) of the [{rows}, n] \
+             table's rows laid dense into an F32 [t, n] output, not [{t}, {k}] picks, {:?} \
+             [{}, {}] slots and a {:?} [{}, {}] output",
+            dense.elem,
+            dense.grid()[0],
+            dense.grid()[1],
+            output.elem,
+            output.rows,
+            output.cols
+        )));
+    }
+    let zero = match (t % 32, zero) {
+        (0, _) => None,
+        (_, Some(z)) if z.elem == Elem::F32 => Some(z.tile(0, 0)),
+        _ => {
+            return Err(TensorError::Shape(format!(
+                "a dense combine of {t} tokens: a ragged tile row reads its padding rows from \
+                 a zeroed F32 tile"
+            )))
+        }
+    };
+    let (wmax, plan) = combine_width(k).ok_or_else(|| {
+        TensorError::Shape(format!(
+            "a dense combine of {k} picks: one tile column's two halves do not fit the arena"
+        ))
+    })?;
+    let probe = probing_combine();
+    // Each half's programs, a block width each, built once.
+    type Programs = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
+    let mut programs: BTreeMap<(usize, usize), Programs> = BTreeMap::new();
+    let ports = tt_isa::dram::PORTS as u32;
+    let dense_ref = dense.tensor_ref().encode();
+    let mut jobs = Vec::new();
+    for unit in combine_blocks([ort, ct], units, wmax) {
+        let mut job = Vec::new();
+        for (b, CombineBlock { ti, j0, w }) in unit.into_iter().enumerate() {
+            let h = b % 2;
+            let half = &plan.halves[h];
+            let count = 32.min(t - 32 * ti);
+            let range = picks.tile(ti, 0);
+            let mut gather = vec![[
+                op::READ,
+                range.channel().index() as u32,
+                0,
+                range.offset() as u32,
+                half.idx as u32,
+                range.len() as u32,
+                0,
+                0,
+            ]];
+            // Pick `j`'s column of 32 tokens (two faces' column `j % 16`, 16 rows each, 64 bytes
+            // apart) laid as row `j` (its two faces' row `j % 16`).
+            for j in 0..k {
+                for h16 in 0..2 {
+                    let from =
+                        half.idx + TILE_DATA + 4 * tt_isa::dm::face_index(16 * h16, j) as u64;
+                    let to =
+                        half.by_pick + TILE_DATA + 4 * tt_isa::dm::face_index(j, 16 * h16) as u64;
+                    gather.push([op::COPY_WORDS, from as u32, to as u32, 16, 64, 4, 0, 0]);
+                }
+            }
+            let block = (32 * w * 128) as u64;
+            for j in 0..k {
+                // Row `j` of the slot, read as row 0 of one moved by its place in the face layout.
+                let q = j as u64;
+                let row = (q / 16 * 512 + q % 16 * 16) * 4;
+                gather.push([
+                    record::SELECT_ROWS,
+                    (half.by_pick + row) as u32,
+                    count as u32,
+                    rows as u32,
+                    (j0 / 32) as u32,
+                    w as u32,
+                    (half.rows + j as u64 * block) as u32,
+                    record::SELECT_ROWS_DENSE
+                        | ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT,
+                ]);
+                gather.extend(dense_ref);
+            }
+            if let Some(z) = zero.filter(|_| count < 32) {
+                let mut n = 0u32;
+                for j in 0..k as u64 {
+                    let end = half.rows + (j + 1) * block;
+                    let mut at = half.rows + j * block + (count * w * 128) as u64;
+                    while at < end {
+                        let len = (end - at).min(4096);
+                        gather.push([
+                            op::READ,
+                            z.channel().index() as u32,
+                            n % ports,
+                            (z.offset() + TILE_DATA) as u32,
+                            at as u32,
+                            len as u32,
+                            0,
+                            0,
+                        ]);
+                        n += 1;
+                        at += len;
+                    }
+                }
+            }
+            let scatter = (0..w)
+                .map(|c| {
+                    let to = output.tile(ti, j0 + c);
+                    [
+                        op::WRITE,
+                        to.channel().index() as u32,
+                        c as u32 % ports,
+                        (to.offset() + TILE_DATA) as u32,
+                        (half.out + c as u64 * TILE_SLOT + TILE_DATA) as u32,
+                        4096,
+                        0,
+                        0,
+                    ]
+                })
+                .collect();
+            let (roles, loops) = match programs.get(&(h, w)) {
+                Some(p) => p.clone(),
+                None => {
+                    let (code, loops) = combine_roles(k, w, half, &plan.sems, probe)?;
+                    let p = (Arc::new(code), Arc::new(loops));
+                    programs.insert((h, w), p.clone());
+                    p
+                }
+            };
+            job.extend([
+                Step::List {
+                    what: "dense combine gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles,
+                    init: plan.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops,
+                    half: Some(h as u8),
+                },
+                Step::List {
+                    what: "dense combine scatter",
+                    entries: scatter,
+                },
+            ]);
+        }
+        jobs.push(job);
+    }
+    Ok(jobs)
+}
 
 /// `a / sqrt(mean(a a) + eps)` for a decode row `a` (`[1, K]`) whose packed row (`[K / 32, 32]`,
 /// [`pack_row`]) is `packed`: RMSNorm up to its scale, as one op. Each job takes a run of `a`'s
@@ -14700,6 +15389,551 @@ mod tests {
         }
     }
 
+    /// A grouped product written as dense rows (`RowsWrite`; `docs/plans/row-layout.md` Phase 2)
+    /// on the host, for both writers, at Qwen4's `down` (`[32, 512] @ [512, 2048]`, BFP8, two
+    /// slots a row) and a width whose runs may cross a slot (33 tile columns):
+    /// - its reads are the tiled product's, list for list and entry for entry, and its kernels
+    ///   too but for the untilize's pack role;
+    /// - its writes, run on a host model of each job's L1 -- the run's tiles as the kernel packs
+    ///   them, in face order (`FaceRows`) or as the untilize's row block at `128 n` bytes a row
+    ///   (`Untilize`) -- and of GDDR, put every datum of every page's rows in its dense slot
+    ///   (`index::dense_rows_jobs`' layout) once, from L1 the kernel wrote, and nothing else;
+    /// - a BF16 result is refused.
+    #[test]
+    fn dense_rows_writes_put_each_row_in_its_slot() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use std::collections::HashMap;
+        use tt_isa::dm::op;
+        use tt_isa::format::TileFormat;
+        // A scatter's `(at, stride, page, j0, cols)`.
+        type Run = (u64, u64, usize, usize, usize);
+        let bfp8 = Elem::Packed(TileFormat::BFP8);
+        for (pages, ff, n, units) in [(3usize, 512usize, 2048usize, 8usize), (2, 64, 33 * 32, 3)] {
+            let blocks = 4;
+            let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+            let b = DramTensor::alloc_elem(&mut alloc, blocks * ff, n, bfp8).unwrap();
+            let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
+            let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+            let route = SrcRoute::edges(a.format(), b.format()).unwrap();
+            let work = |alloc: &mut DramAlloc, out, dense, narrow| {
+                super::grouped_runs(
+                    alloc,
+                    &a,
+                    &b,
+                    &pid,
+                    ff / 32,
+                    super::Routed::Rows,
+                    route,
+                    Fidelity::HiFi2,
+                    units,
+                    0,
+                    out,
+                    None,
+                    dense,
+                    narrow,
+                )
+            };
+            let nt = n / 32;
+            let what = format!("{pages} pages of [32, {ff}] @ [{ff}, {n}] on {units} units");
+            assert!(
+                work(
+                    &mut alloc,
+                    crate::matmul::Out::Bf16,
+                    Some(super::RowsWrite::FaceRows),
+                    None,
+                )
+                .is_err(),
+                "{what}: a BF16 result is refused"
+            );
+            // Datum `(page, r, c)` of the product, named.
+            let datum =
+                |page: usize, r: usize, c: usize| ((page * 32 + r) << 16 | c) as u32 | 1 << 31;
+            for how in [super::RowsWrite::FaceRows, super::RowsWrite::Untilize] {
+                // The tiled product the writer's runs are as wide as: the untilize's are today's.
+                let narrow = (how == super::RowsWrite::FaceRows).then_some(super::FACE_ROWS_RUN);
+                let tiled = work(&mut alloc, crate::matmul::Out::Fp32, None, narrow).unwrap();
+                // Each scatter of the tiled product: its job, `(at, stride, page, j0, cols)`.
+                let mut runs: Vec<Vec<Run>> = Vec::new();
+                for job in &tiled.jobs {
+                    let mut mine = Vec::new();
+                    for step in job {
+                        let Step::List { entries, .. } = step else {
+                            continue;
+                        };
+                        for (i, e) in entries.iter().enumerate() {
+                            if e[0] == record::SCATTER {
+                                let first =
+                                    record::TensorRef::decode([entries[i + 1], entries[i + 2]])
+                                        .unwrap()
+                                        .first as usize;
+                                assert_eq!([e[3], e[4]], [0, 1], "{what}: one tile row a run");
+                                let page = first / nt;
+                                mine.push((
+                                    u64::from(e[1]),
+                                    u64::from(e[2]),
+                                    page,
+                                    e[5] as usize,
+                                    e[6] as usize,
+                                ));
+                            }
+                        }
+                    }
+                    runs.push(mine);
+                }
+                let what = format!("{what}, {how:?}");
+                // As the session builds it: `matmul_grouped` chooses the runs.
+                let dense = super::matmul_grouped(
+                    &mut alloc,
+                    &a,
+                    &b,
+                    &pid,
+                    ff / 32,
+                    super::Routed::Rows,
+                    route,
+                    Fidelity::HiFi2,
+                    units,
+                    0,
+                    crate::matmul::Out::Fp32,
+                    None,
+                    Some(how),
+                )
+                .unwrap();
+                let d = &dense.out;
+                assert_eq!(
+                    d.grid(),
+                    [pages * 32, nt.div_ceil(32)],
+                    "{what}: a slot a row"
+                );
+                assert_eq!(dense.jobs.len(), tiled.jobs.len(), "{what}");
+                let mut gddr: HashMap<(u8, u64), u32> = HashMap::new();
+                for (j, (dj, tj)) in dense.jobs.iter().zip(&tiled.jobs).enumerate() {
+                    assert_eq!(dj.len(), tj.len(), "{what}: job {j}'s steps");
+                    // A block (gather, kernel, writes) fits one packet with its credits, header,
+                    // launch, waits and barrier (`execution_groups`, `linked_groups`).
+                    for w in dj.windows(3) {
+                        if let [Step::List { entries: g, .. }, Step::Kernel { .. }, Step::List { entries: s, .. }] =
+                            w
+                        {
+                            assert!(
+                                g.len() + s.len() + 6 + 8 + 3 <= tt_isa::dm::LIST_MAX as usize,
+                                "{what}: job {j}'s block of {} + {} entries fits a packet",
+                                g.len(),
+                                s.len()
+                            );
+                        }
+                    }
+                    let mut run = runs[j].iter();
+                    for (ds, ts) in dj.iter().zip(tj) {
+                        match (ds, ts) {
+                            (
+                                Step::List { what: w, entries },
+                                Step::List {
+                                    entries: tiles_entries,
+                                    ..
+                                },
+                            ) if !tiles_entries.iter().any(|e| e[0] == record::SCATTER) => {
+                                assert_eq!(entries, tiles_entries, "{what}: job {j}'s {w}");
+                            }
+                            (Step::List { entries, .. }, Step::List { .. }) => {
+                                let &(at, stride, page, j0, cols) = run.next().unwrap();
+                                // The run's L1 as the kernel packs it.
+                                let mut l1: HashMap<u64, u32> = HashMap::new();
+                                for k in 0..cols {
+                                    for r in 0..32 {
+                                        for c in 0..32 {
+                                            let v = datum(page, r, 32 * (j0 + k) + c);
+                                            let addr = match how {
+                                                super::RowsWrite::FaceRows => {
+                                                    let face = 2 * (r / 16) + c / 16;
+                                                    at + k as u64 * stride
+                                                        + 4 * (face * 256 + r % 16 * 16 + c % 16)
+                                                            as u64
+                                                }
+                                                super::RowsWrite::Untilize => {
+                                                    at + (r * 128 * cols + 128 * k + 4 * c) as u64
+                                                }
+                                            };
+                                            l1.insert(addr, v);
+                                        }
+                                    }
+                                }
+                                let writes = entries.len();
+                                let want = match how {
+                                    super::RowsWrite::FaceRows => 64 * cols,
+                                    // A row's piece in each slot its columns reach.
+                                    super::RowsWrite::Untilize => {
+                                        32 * ((j0 + cols - 1) / 32 - j0 / 32 + 1)
+                                    }
+                                };
+                                assert_eq!(writes, want, "{what}: job {j}'s writes");
+                                for e in entries {
+                                    assert_eq!(e[0], op::WRITE, "{what}: job {j}: plain writes");
+                                    assert_eq!(
+                                        e[3] % 64,
+                                        e[4] % 64,
+                                        "{what}: ends congruent mod 64"
+                                    );
+                                    assert!(e[5] <= 4096 && e[5] % 64 == 0, "{what}: {e:?}");
+                                    for w in 0..u64::from(e[5]) / 4 {
+                                        let v = *l1.get(&(u64::from(e[4]) + 4 * w)).unwrap_or_else(
+                                            || panic!("{what}: job {j} writes L1 not packed"),
+                                        );
+                                        let at = (e[1] as u8, u64::from(e[3]) + 4 * w);
+                                        assert!(
+                                            gddr.insert(at, v).is_none(),
+                                            "{what}: {at:?} written twice"
+                                        );
+                                    }
+                                }
+                            }
+                            (Step::Kernel { roles: dr, .. }, Step::Kernel { roles: tr, .. }) => {
+                                let same = match how {
+                                    super::RowsWrite::FaceRows => 3,
+                                    super::RowsWrite::Untilize => 2,
+                                };
+                                assert_eq!(dr[..same], tr[..same], "{what}: job {j}'s kernel");
+                                if how == super::RowsWrite::Untilize {
+                                    assert_ne!(dr[2], tr[2], "{what}: the untilize's pack");
+                                }
+                            }
+                            _ => panic!("{what}: job {j}: steps differ in kind"),
+                        }
+                    }
+                }
+                assert_eq!(gddr.len(), pages * 32 * n, "{what}: every datum once");
+                for page in 0..pages {
+                    for r in 0..32 {
+                        for c in 0..n {
+                            let slot = d.tile(32 * page + r, c / 1024);
+                            let at = slot.offset() + TILE_DATA + 4 * (c % 1024) as u64;
+                            assert_eq!(
+                                gddr.get(&(slot.channel().index(), at)),
+                                Some(&datum(page, r, c)),
+                                "{what}: page {page} row {r} column {c}"
+                            );
+                        }
+                    }
+                }
+                alloc.free(&dense.out.placement);
+            }
+        }
+    }
+
+    /// The mover entries of a Qwen4-shaped layer chunk's combine, on the busiest unit, from the
+    /// host's job lists with records expanded: today's (`down` tiled, eight face-row selects)
+    /// against the dense rows' (`down` written dense, eight dense selects). `t` 1,024, `k` 8, `H`
+    /// 2,048, 256 experts of `ff` 512 (pages as `route_pages` makes them: `t k / 32 + E`), 120
+    /// units. Card time outside products follows entries (~0.18 us an entry). Prints;
+    /// `cargo test -p tt-kernels --lib combine_entry_census -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a census: prints entry counts, checks nothing"]
+    fn combine_entry_census() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use tt_isa::dm::op;
+        use tt_isa::format::TileFormat;
+        let (t, k, h, experts, ff, units) = (1024usize, 8usize, 2048usize, 256usize, 512usize, 120);
+        let pages = (t * k).div_ceil(32) + experts;
+        // Per unit: B reads, B tilizes, B other entries, NC writes, kernels.
+        #[derive(Default, Clone, Copy, Debug)]
+        struct Count {
+            reads: usize,
+            tilizes: usize,
+            other: usize,
+            writes: usize,
+            kernels: usize,
+        }
+        fn count_into(c: &mut Count, entries: &[[u32; 8]], side_nc: Option<bool>) {
+            let mut i = 0;
+            while i < entries.len() {
+                let n = record::len(entries[i][0]);
+                let mut one = |e: [u32; 8]| {
+                    match e[0] {
+                        op::WRITE => c.writes += 1,
+                        _ if side_nc == Some(true) => c.writes += 1,
+                        op::READ => c.reads += 1,
+                        op::TILIZE => c.tilizes += 1,
+                        _ => c.other += 1,
+                    }
+                    Ok(())
+                };
+                if n == 1 {
+                    one(entries[i]).unwrap();
+                } else {
+                    record::expand(&entries[i..i + n], &mut one).unwrap();
+                }
+                i += n;
+            }
+        }
+        let census = |jobs: &[Job], times: usize| -> Vec<Count> {
+            let width = units.min(jobs.len()).max(1);
+            let mut per = vec![Count::default(); width];
+            for (j, job) in jobs.iter().enumerate() {
+                let c = &mut per[j % width];
+                for step in job {
+                    match step {
+                        Step::List { entries, .. } => count_into(c, entries, None),
+                        Step::Kernel { .. } => c.kernels += 1,
+                        Step::Transfer { batches, .. } => {
+                            for b in batches {
+                                count_into(c, &b.read, Some(false));
+                                count_into(c, &b.write, Some(true));
+                            }
+                        }
+                    }
+                }
+            }
+            for c in &mut per {
+                *c = Count {
+                    reads: c.reads * times,
+                    tilizes: c.tilizes * times,
+                    other: c.other * times,
+                    writes: c.writes * times,
+                    kernels: c.kernels * times,
+                };
+            }
+            per
+        };
+        let show = |what: &str, per: &[Count]| {
+            let b = |c: &Count| c.reads + c.tilizes + c.other;
+            let busy_b = per.iter().max_by_key(|c| b(c)).unwrap();
+            let busy_nc = per.iter().max_by_key(|c| c.writes).unwrap();
+            let total = per.iter().fold(Count::default(), |a, c| Count {
+                reads: a.reads + c.reads,
+                tilizes: a.tilizes + c.tilizes,
+                other: a.other + c.other,
+                writes: a.writes + c.writes,
+                kernels: a.kernels + c.kernels,
+            });
+            println!(
+                "{what}: {} units; busiest B {} (reads {}, tilizes {}, other {}), busiest NC {} \
+                 writes; total B reads {}, tilizes {}, other {}, NC writes {}, kernels {}",
+                per.len(),
+                b(busy_b),
+                busy_b.reads,
+                busy_b.tilizes,
+                busy_b.other,
+                busy_nc.writes,
+                total.reads,
+                total.tilizes,
+                total.other,
+                total.writes,
+                total.kernels
+            );
+        };
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let bfp8 = Elem::Packed(TileFormat::BFP8);
+        let b = DramTensor::alloc_elem(&mut alloc, experts * ff, h, bfp8).unwrap();
+        let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
+        let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+        let route = SrcRoute::edges(a.format(), b.format()).unwrap();
+        let down = |alloc: &mut DramAlloc, dense| {
+            super::matmul_grouped(
+                alloc,
+                &a,
+                &b,
+                &pid,
+                ff / 32,
+                super::Routed::Rows,
+                route,
+                Fidelity::HiFi2,
+                units,
+                0,
+                crate::matmul::Out::Fp32,
+                None,
+                dense,
+            )
+            .unwrap()
+        };
+        let idx = DramTensor::alloc_elem(&mut alloc, 1, t, Elem::I32).unwrap();
+        let out = DramTensor::alloc(&mut alloc, t, h).unwrap();
+        let tiled = down(&mut alloc, None);
+        show("(c) down, tiled", &census(&tiled.jobs, 1));
+        let faces = crate::index::select_rows_jobs(&tiled.out, &idx, &out, units).unwrap();
+        show("(a) 8 face-row selects", &census(&faces, k));
+        for how in [super::RowsWrite::FaceRows, super::RowsWrite::Untilize] {
+            let dense = down(&mut alloc, Some(how));
+            show(&format!("(c) down, dense {how:?}"), &census(&dense.jobs, 1));
+            if how == super::RowsWrite::Untilize {
+                let picks =
+                    crate::index::select_dense_jobs(&dense.out, pages * 32, &idx, &out, units)
+                        .unwrap();
+                show("(b) 8 dense selects", &census(&picks, k));
+                let picks = DramTensor::alloc_elem(&mut alloc, t, k, Elem::I32).unwrap();
+                let fused =
+                    super::combine_dense_jobs(&dense.out, pages * 32, &picks, None, &out, units)
+                        .unwrap();
+                show("(d) the fused combine", &census(&fused, 1));
+                let (w, _) = super::combine_width(k).unwrap();
+                let half = 2 * TILE_SLOT + (k * w) as u64 * 4096 + 64 + w as u64 * TILE_SLOT;
+                let arena = crate::l1::arena();
+                println!(
+                    "(d) blocks of up to {w} tile columns; L1 a unit {} bytes (two halves of \
+                     {half}) of the arena's {}",
+                    2 * half,
+                    arena.end - arena.base
+                );
+            }
+        }
+    }
+
+    /// [`combine_blocks`] deals every output tile once, a unit's run at most one tile longer
+    /// than another's, each block inside one tile row and one dense slot and at most `wmax`
+    /// wide.
+    #[test]
+    fn combine_blocks_deal_every_tile_once_evenly() {
+        use super::*;
+        for (grid, units, wmax) in [
+            ([32, 64], 120, 11),
+            ([1, 64], 120, 11),
+            ([2, 33], 7, 5),
+            ([3, 2], 1, 32),
+            ([5, 100], 13, 3),
+            ([1, 1], 4, 1),
+        ] {
+            let [ort, ct] = grid;
+            let dealt = combine_blocks(grid, units, wmax);
+            let mut seen = vec![0u32; ort * ct];
+            let sizes: Vec<usize> = dealt
+                .iter()
+                .map(|unit| unit.iter().map(|b| b.w).sum())
+                .collect();
+            for b in dealt.iter().flatten() {
+                assert!(
+                    b.w >= 1 && b.w <= wmax,
+                    "{grid:?}: {b:?} at most {wmax} wide"
+                );
+                assert!(b.ti < ort && b.j0 + b.w <= ct, "{grid:?}: {b:?} inside");
+                assert_eq!(
+                    b.j0 / 32,
+                    (b.j0 + b.w - 1) / 32,
+                    "{grid:?}: {b:?} in one slot"
+                );
+                for j in b.j0..b.j0 + b.w {
+                    seen[b.ti * ct + j] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&n| n == 1), "{grid:?}: every tile once");
+            let (lo, hi) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
+            assert!(hi - lo <= 1, "{grid:?} over {units}: runs {lo}..={hi}");
+            assert_eq!(dealt.len(), units.min(ort * ct), "{grid:?}: a run a unit");
+        }
+    }
+
+    /// [`combine_dense_jobs`]' kernels fit: for 1 to 32 picks, the widest block's two halves
+    /// in the arena and its role programs within the runner's slot and loop rules, with each
+    /// negative control too; and every block's lists within a list, ragged or not.
+    #[test]
+    fn combine_dense_programs_and_lists_fit() {
+        use super::*;
+        for k in [1, 2, 3, 8, 16, 32] {
+            let (w, plan) = combine_width(k).unwrap_or_else(|| panic!("{k} picks fit"));
+            assert!(w >= 1);
+            for probe in [
+                CombineProbe::Off,
+                CombineProbe::TileizeOff,
+                CombineProbe::FaceOrderOff,
+            ] {
+                for h in 0..2 {
+                    let (code, loops) =
+                        combine_roles(k, w, &plan.halves[h], &plan.sems, probe).unwrap();
+                    for (c, l) in code.iter().zip(&loops) {
+                        assert!(
+                            c.len() <= tt_isa::mailbox::PROGRAM_MAX as usize,
+                            "{k} picks"
+                        );
+                        crate::code::check(l, c.len() as u32).unwrap();
+                    }
+                }
+            }
+            let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+            let (rows, h) = (96, 33 * 32);
+            // Laid dense: a tile row a table row, a slot every 32 tile columns.
+            let dense = DramTensor::alloc(&mut alloc, rows * 32, 2 * 32).unwrap();
+            let zero = DramTensor::alloc(&mut alloc, 1, 32).unwrap();
+            for t in [1, 32, 37, 64] {
+                let picks = DramTensor::alloc_elem(&mut alloc, t, k, Elem::I32).unwrap();
+                let out = DramTensor::alloc(&mut alloc, t, h).unwrap();
+                for units in [1, 8, 120] {
+                    let jobs =
+                        combine_dense_jobs(&dense, rows, &picks, Some(&zero), &out, units).unwrap();
+                    for step in jobs.iter().flatten() {
+                        if let Step::List { entries, .. } = step {
+                            assert!(entries.len() + 16 < tt_isa::dm::LIST_MAX as usize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What [`combine_dense_jobs`] refuses, by name, before any work: picks not I32, no pick or
+    /// more than a row of an index tile, an output not `[t, n]` F32 or a table not laid dense
+    /// for it, and a ragged tile row with no zeroed tile to read its padding rows from.
+    #[test]
+    fn combine_dense_refuses_what_it_cannot_combine() {
+        use super::*;
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let (rows, t) = (64, 40);
+        let dense = DramTensor::alloc(&mut alloc, rows * 32, 32).unwrap();
+        let zero = DramTensor::alloc(&mut alloc, 1, 32).unwrap();
+        let picks = DramTensor::alloc_elem(&mut alloc, t, 8, Elem::I32).unwrap();
+        let out = DramTensor::alloc(&mut alloc, t, 64).unwrap();
+        let shape = |r: Result<Vec<Job>>| match r {
+            Err(TensorError::Shape(m)) => m,
+            other => panic!("refused by shape, not {:?}", other.map(|j| j.len())),
+        };
+        assert!(combine_dense_jobs(&dense, rows, &picks, Some(&zero), &out, 4).is_ok());
+        let f32_picks = DramTensor::alloc(&mut alloc, t, 8).unwrap();
+        assert!(combine_dense_jobs(&dense, rows, &f32_picks, Some(&zero), &out, 4).is_err());
+        let wide = DramTensor::alloc_elem(&mut alloc, t, 33, Elem::I32).unwrap();
+        shape(combine_dense_jobs(
+            &dense,
+            rows,
+            &wide,
+            Some(&zero),
+            &out,
+            4,
+        ));
+        let short = DramTensor::alloc(&mut alloc, t - 1, 64).unwrap();
+        shape(combine_dense_jobs(
+            &dense,
+            rows,
+            &picks,
+            Some(&zero),
+            &short,
+            4,
+        ));
+        let i32_out = DramTensor::alloc_elem(&mut alloc, t, 64, Elem::I32).unwrap();
+        shape(combine_dense_jobs(
+            &dense,
+            rows,
+            &picks,
+            Some(&zero),
+            &i32_out,
+            4,
+        ));
+        // A table of 65 rows is not this one's dense copy, nor one of 33 slots' columns.
+        shape(combine_dense_jobs(
+            &dense,
+            rows + 1,
+            &picks,
+            Some(&zero),
+            &out,
+            4,
+        ));
+        let wide_out = DramTensor::alloc(&mut alloc, t, 33 * 32).unwrap();
+        shape(combine_dense_jobs(
+            &dense,
+            rows,
+            &picks,
+            Some(&zero),
+            &wide_out,
+            4,
+        ));
+        let m = shape(combine_dense_jobs(&dense, rows, &picks, None, &out, 4));
+        assert!(m.contains("zeroed"), "{m}");
+    }
+
     /// What a grouped product (slice 9) reads, by unit, at Inkling 2 Mini's shapes on one of two
     /// cards (64 experts and the zero block, `ff` 1152, hidden 2304, a 128-token chunk's 96
     /// pages): each page's `A` once a unit, `B` its block once. `cargo test -p tt-kernels
@@ -14739,6 +15973,7 @@ mod tests {
                 units,
                 0,
                 crate::matmul::Out::Fp32,
+                None,
                 None,
             )
             .unwrap();
@@ -14869,6 +16104,7 @@ mod tests {
                         0,
                         crate::matmul::Out::Fp32,
                         skip,
+                        None,
                     )
                     .unwrap();
                     let counted = super::grouped_bytes(&work.jobs, units, &pid, 0);
@@ -15066,6 +16302,7 @@ mod tests {
                     0,
                     out,
                     skip,
+                    None,
                 )
                 .unwrap();
                 let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
@@ -15160,6 +16397,7 @@ mod tests {
                 8,
                 0,
                 crate::matmul::Out::Fp32,
+                None,
                 None,
             )
             .unwrap();

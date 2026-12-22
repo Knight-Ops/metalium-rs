@@ -5,7 +5,8 @@
 //! added in ascending id.
 //!
 //! The claims, on ttsim:
-//! - **One card.** The grouped layer is, bit for bit, the sum over a token's picks in order
+//! - **One card.** Its combine reads each pick from a `down` written as dense rows
+//!   (`step361_rows_combine`), the face-row combine's bits. The grouped layer is, bit for bit, the sum over a token's picks in order
 //!   (ascending id, from the first) of the routed layer of that one pick (`routed_experts` with
 //!   `k` = 1: the pick's `gate`, `up`, activation, weight and `down`, its `K` chain within its
 //!   expert from zero), at 37 tokens (two tile rows of pages' sources, a ragged last), plain
@@ -29,7 +30,8 @@ use burn::tensor::activation::silu;
 use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::{Session, TileChoice};
 use tt_models::moe::{
-    probe_skip_from, routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
+    probe_dense_combine, probe_dense_combines, probe_skip_from, routed_experts, set_grouped_rows,
+    DenseExperts, ExpertLayout, Routing,
 };
 use tt_tests::tp::fractions;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
@@ -250,8 +252,29 @@ fn on_one_card_the_grouped_layer_is_each_picks_routed_layer_added_in_order() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(false, &d);
+        let dense_before = probe_dense_combines();
         let got = grouped::<B>(&e, false, &d);
         assert!(got.iter().any(|&v| v != 0.0), "a result");
+        // One card's experts combine from a `down` written as dense rows (`step361_rows_combine`),
+        // the face-row combine's bits.
+        assert_eq!(
+            probe_dense_combines(),
+            dense_before + 1,
+            "the dense combine ran"
+        );
+        probe_dense_combine(false);
+        let faces = grouped::<B>(&e, false, &d);
+        probe_dense_combine(true);
+        assert_eq!(
+            probe_dense_combines(),
+            dense_before + 1,
+            "the face-row combine ran"
+        );
+        assert_eq!(
+            bits(&got),
+            bits(&faces),
+            "the dense combine is the face rows'"
+        );
         let order: Vec<usize> = (0..K).collect();
         let want = per_pick::<B>(&e, &order, &d);
         assert_eq!(

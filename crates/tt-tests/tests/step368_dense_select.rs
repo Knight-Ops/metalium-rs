@@ -5,6 +5,8 @@
 //! rows laid dense (1,024 datums a slot), and B reads a pick's datums in pieces of up to 2 KB
 //! (`SELECT_ROWS_DENSE`) into a row-major block that it lays out as tiles (`TILIZE`).
 //!
+//! Card 0 (2026-12-22): the isolated probe of the copy kernel and every arm passed (runs `1797947860`-`1797947938`).
+//!
 //! The claims, each against the host indexing a `Vec` (a raw copy: bit for bit):
 //! - every datum comes through unchanged (signed zero, subnormals, NaN payloads, infinities),
 //!   with rows and columns ragged against the tile, a table wider than one dense slot (32 tile
@@ -12,11 +14,27 @@
 //! - the output's padding is zero, as `Session::select_face_rows`' is;
 //! - `Session::select_rows` takes this path where `index::dense_pays`, with the same bits;
 //! - a trace replays it with the indices and the table it finds;
-//! - an index at the row count, or negative, stops the mover with `DOMAIN`.
+//! - an index at the row count, or negative, stops the mover with `DOMAIN`;
+//! - Inkling's dispatch at its own shapes (a 128-row chunk of `[128, 2304]`, 8 picks a token,
+//!   and the pick weights' `[1025, 1]` table by the route table's 5,120 slots) is the host's.
+//!
+//! **The copy** (`Session::dense_rows`, `index::dense_rows_jobs`) reads each source tile once and
+//! writes each row's piece of a slot (up to 2 KB) in one write; the tiles are laid out as rows on
+//! the unit (`index::DenseBuild`): on ttsim by B's `UNTILIZE` (`Mover`: ttsim refuses the packer
+//! untilize, divergence rows 111 and 112), on the card by a copy kernel, T0 unpacking each tile
+//! into `Dst` and T2 packing it untilized (`Packer`). Its table is today's layout datum for datum
+//! (the host's: slot `(r, s)` holds row `r`'s datums `1024 s..` of its whole tile columns), on
+//! each build; the negative control: a block's tiles shifted a column (`probe_dense_rows`) do not
+//! match.
+//!
+//! **Silicon** (card 0): first contact alone, nothing checked
+//! (`silicon_probe_dense_rows_packer_isolated`); then `the_dense_table_is_today_s_layout`,
+//! `silicon_both_builds_are_today_s_table`, `a_shifted_column_mismatches` and every arm above.
 //!
 //! `cargo test --release -p tt-tests --test step368_dense_select`
 
 use tt_device::Transport;
+use tt_kernels::index::{probe_dense_rows, DenseBuild, DenseRowsProbe};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{Elem, Pad};
 use tt_ttsim::fork_scope;
@@ -254,6 +272,217 @@ fn how_long_a_dispatch_takes() {
     });
 }
 
+/// Today's dense table of a `[rows, cols]` table whose whole tiles are `whole` (`[32 rt, 32 ct]`,
+/// row-major, its padding as the card holds it), as `download_padded` returns its slots (`[32
+/// rows, 32 s]`): slot `(r, s)`'s datum `p` (tile row `i`, column `c`: `p = face_index(i, c)`) is
+/// row `r`'s datum `1024 s + p`, or `None` past the table's last tile column (never written).
+fn todays_table(whole: &[u32], rows: usize, cols: usize) -> Vec<Option<u32>> {
+    let ct = cols.div_ceil(32);
+    let slots = ct.div_ceil(32);
+    let width = 32 * slots;
+    let mut out = vec![None; 32 * rows * width];
+    for r in 0..rows {
+        for sl in 0..slots {
+            for i in 0..32 {
+                for c in 0..32 {
+                    let q = 1024 * sl + tt_isa::dm::face_index(i, c);
+                    if q < 32 * ct {
+                        out[(32 * r + i) * width + 32 * sl + c] = Some(whole[r * 32 * ct + q]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The datums of `rows x cols` raw bits' dense copy, made as `how` says (the transport's own for
+/// `None`), that differ from today's table: the copy's slots downloaded whole against
+/// [`todays_table`].
+fn dense_table_misses<T: Transport>(
+    s: &mut Session<T>,
+    rows: usize,
+    cols: usize,
+    how: Option<DenseBuild>,
+) -> usize {
+    let bits = raw_bits((rows * 7 + cols) as u64, rows * cols);
+    let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+    let whole = padded(s, &table);
+    s.set_dense_build(how);
+    let dense = s.dense_rows(&table).unwrap();
+    s.set_dense_build(None);
+    let got = padded(s, dense.slots());
+    let want = todays_table(&whole, rows, cols);
+    assert_eq!(got.len(), want.len(), "[{rows}, {cols}]: the slots' size");
+    let misses = got
+        .iter()
+        .zip(&want)
+        .filter(|(g, w)| w.is_some_and(|w| w != **g))
+        .count();
+    s.free_dense(dense).unwrap();
+    s.free(table).unwrap();
+    misses
+}
+
+/// The shapes the copy's table is checked at: ragged rows and columns, a second tile row, two
+/// slots a row (the last ragged), one tile column of a ragged 33 tile rows (a pick weights'
+/// table), Inkling's 128-row chunk (`[128, 2304]`: three slots, the last of 8 tile columns), and on
+/// the card Qwen4's 1,024-row chunk (`[1024, 2048]`).
+fn table_shapes() -> Vec<(usize, usize)> {
+    let mut v = vec![(4, 70), (33, 64), (3, 1100), (1025, 1), (128, 2304)];
+    if cfg!(feature = "silicon") {
+        v.push((1024, 2048));
+    }
+    v
+}
+
+/// The copy's table is today's layout, datum for datum, by the transport's own build, on one unit
+/// and on 16 (and 120 on the card).
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step368_dense_select::the_dense_table_is_today_s_layout"
+)]
+fn the_dense_table_is_today_s_layout() {
+    let mut counts = vec![1, 16];
+    if cfg!(feature = "silicon") {
+        counts.push(120);
+    }
+    for units in counts {
+        with_units(units, |s| {
+            let own = s.dense_build();
+            let want = if s.is_simulated() {
+                DenseBuild::Mover
+            } else {
+                DenseBuild::Packer
+            };
+            assert_eq!(own, want, "the transport's own build");
+            for (rows, cols) in table_shapes() {
+                let misses = dense_table_misses(s, rows, cols, None);
+                assert_eq!(misses, 0, "[{rows}, {cols}] on {units} units by {own:?}");
+            }
+        });
+    }
+}
+
+/// On the card, both builds (B's `UNTILIZE` and the copy kernel's packer untilize) give today's
+/// table, datum for datum.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+            --include-ignored --filter step368_dense_select::silicon_both_builds_are_today_s_table"]
+fn silicon_both_builds_are_today_s_table() {
+    for how in [DenseBuild::Mover, DenseBuild::Packer] {
+        with_units(120, |s| {
+            for (rows, cols) in table_shapes() {
+                let misses = dense_table_misses(s, rows, cols, Some(how));
+                assert_eq!(misses, 0, "[{rows}, {cols}] by {how:?}");
+            }
+        });
+    }
+}
+
+/// Negative control: a block's tiles each shifted a column of the block (the last to the first)
+/// put datums where today's table has others, by every build the transport runs; and the same
+/// copy unshifted matches.
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step368_dense_select::a_shifted_column_mismatches"
+)]
+fn a_shifted_column_mismatches() {
+    let builds: &[DenseBuild] = if cfg!(feature = "silicon") {
+        &[DenseBuild::Mover, DenseBuild::Packer]
+    } else {
+        &[DenseBuild::Mover]
+    };
+    for &how in builds {
+        with_units(4, |s| {
+            probe_dense_rows(DenseRowsProbe::ColumnShifted);
+            let misses = dense_table_misses(s, 33, 1100, Some(how));
+            probe_dense_rows(DenseRowsProbe::Off);
+            assert!(
+                misses > 0,
+                "{how:?}: the shifted copy matched today's table"
+            );
+            assert_eq!(dense_table_misses(s, 33, 1100, Some(how)), 0, "{how:?}");
+        });
+    }
+}
+
+/// First contact, alone: the copy kernel (T0 unpacking tiles into `Dst`, T2 packing them
+/// untilized into a block at a 2 KB pitch) and its row writes, on one unit, synced. Nothing
+/// checked.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+            --include-ignored --filter step368_dense_select::silicon_probe_dense_rows_packer_isolated"]
+fn silicon_probe_dense_rows_packer_isolated() {
+    with_units(1, |s| {
+        let table = s
+            .upload_bits(&raw_bits(3, 33 * 64), 33, 64, Elem::F32)
+            .unwrap();
+        s.set_dense_build(Some(DenseBuild::Packer));
+        let dense = s.dense_rows(&table).unwrap();
+        s.sync().unwrap();
+        s.free_dense(dense).unwrap();
+        s.free(table).unwrap();
+    });
+}
+
+/// Inkling's dispatch at its own shapes (`tt_models::inkling::INKLING_2_MINI`: hidden 2,304, 8
+/// picks a token, 128 experts; prefill in 128-row chunks): a chunk's rows of `x` (`[128, 2304]`)
+/// picked by its 1,024 picks, and the pick weights (`[128 * 8 + 1, 1]`, the appended zero) by the
+/// route table's `32 (ceil(1024 / 32) + 128)` = 5,120 slots, the unused ones naming the zero.
+/// Both through `Session::select_rows`, which takes the dense copy for each (`dense_pays`), bit
+/// for bit the host's indexing.
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step368_dense_select::inkling_s_dispatch_is_the_host_s_indexing"
+)]
+fn inkling_s_dispatch_is_the_host_s_indexing() {
+    let (t, h, k, experts) = (128usize, 2304usize, 8usize, 128usize);
+    let slots = 32 * ((t * k).div_ceil(32) + experts);
+    with_units(16, |s| {
+        // `x`'s rows, each token's picks in turn.
+        let bits = raw_bits(11, t * h);
+        let table = s.upload_bits(&bits, t, h, Elem::F32).unwrap();
+        let idx: Vec<u32> = (0..t * k).map(|i| ((i * 37) % t) as u32).collect();
+        assert!(tt_kernels::index::dense_pays(idx.len(), t));
+        let di = s.upload_bits(&idx, 1, idx.len(), Elem::I32).unwrap();
+        let out = s.select_rows(&table, &di).unwrap();
+        same(&padded(s, &out), &expected(&bits, h, &idx), "x's picks");
+        for x in [out, di, table] {
+            s.free(x).unwrap();
+        }
+        // The pick weights' table and the route table's slots.
+        let rows = t * k + 1;
+        let w = raw_bits(13, rows);
+        let table = s.upload_bits(&w, rows, 1, Elem::F32).unwrap();
+        let idx: Vec<u32> = (0..slots)
+            .map(|i| match i < t * k {
+                true => ((i * 61) % (t * k)) as u32,
+                false => (t * k) as u32,
+            })
+            .collect();
+        assert!(tt_kernels::index::dense_pays(idx.len(), rows));
+        let di = s.upload_bits(&idx, 1, idx.len(), Elem::I32).unwrap();
+        let out = s.select_rows(&table, &di).unwrap();
+        same(
+            &padded(s, &out),
+            &expected(&w, 1, &idx),
+            "the weights' picks",
+        );
+        for x in [out, di, table] {
+            s.free(x).unwrap();
+        }
+    });
+}
+
 /// Stage 2's probe P2: the gather alone from a table already dense (as a producer that wrote its rows
 /// dense would leave it: the copy is made before the trace), against face rows, us on 120 units: `t`
 /// rows of 2,048 columns, each row picked once and eight times, in a scattered order. Each a trace
@@ -269,7 +498,7 @@ fn how_long_a_gather_from_dense_rows_takes() {
             let cols = 2048;
             let bits = raw_bits(t as u64 + 7, t * cols);
             let table = s.upload_bits(&bits, t, cols, Elem::F32).unwrap();
-            let dense = s.dense_rows_copy(&table).unwrap();
+            let dense = s.dense_rows(&table).unwrap();
             for picks in [1usize, 8] {
                 let n = picks * t;
                 let idx: Vec<u32> = (0..n).map(|i| (i * 37 % t) as u32).collect();
@@ -277,7 +506,7 @@ fn how_long_a_gather_from_dense_rows_takes() {
                 for from_dense in [false, true] {
                     s.begin_trace().unwrap();
                     let out = match from_dense {
-                        true => s.select_from_dense(&dense, &table, &di),
+                        true => s.select_dense(&dense, &di),
                         false => s.select_face_rows(&table, &di),
                     }
                     .unwrap();
@@ -303,7 +532,7 @@ fn how_long_a_gather_from_dense_rows_takes() {
                 }
                 s.free(di).unwrap();
             }
-            s.free(dense).unwrap();
+            s.free_dense(dense).unwrap();
             s.free(table).unwrap();
         }
     });

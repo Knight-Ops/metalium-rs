@@ -3251,6 +3251,21 @@ pub fn code_for_rows_as(
     }
 }
 
+/// `kind::ADD`'s program with its operands at `Dst` rows `a_at` and `b_at` and its sum stored at
+/// `out_at` (each a tile's 64 rows): the instructions [`code_for`] gives `kind::ADD` with no
+/// broadcast, the same loads, add and store, only their rows moved (`out_at` may be `a_at`: each
+/// row group is loaded before it is stored). The add of the fused MoE combine
+/// (`tensor::combine_dense_jobs`), which must be today's `float_add` bit for bit
+/// (`add_at_is_code_for_add`).
+pub(crate) fn add_code_at(a_at: u32, b_at: u32, out_at: u32) -> crate::code::Code {
+    let mut p = Program::new();
+    binary_constants(&mut p, kind::ADD, [0.0, 0.0]);
+    p.for_each_row_group(64, |p, o| {
+        binary_body(p, kind::ADD, a_at + o, b_at + o, out_at + o)
+    });
+    p.finish_code()
+}
+
 /// The program for `kind` with its second operand broadcast as `bcast`, and
 /// what operands it takes; `None` where there is none. A row broadcast reads
 /// the row's two faces from where the kernel lays them, which depends on the
@@ -3960,6 +3975,30 @@ pub fn reference_op(
 mod tests {
     use super::super::interp::Vector;
     use super::*;
+
+    /// [`add_code_at`] at `kind::ADD`'s own rows is [`code_for`]'s `kind::ADD` (the element-wise
+    /// `float_add` on F32, `Session::eltwise`) instruction for instruction, loops included; at
+    /// other rows only the `Dst` rows of its loads and stores differ, which the interpreter
+    /// shows: the in-place sum at rows 0/64 is the plain program's sum at `OUT_ROW`, bit for bit.
+    #[test]
+    fn add_at_is_code_for_add() {
+        let (_, plain) = code_for(kind::ADD, [0.0, 0.0], Broadcast::None).unwrap();
+        let at = add_code_at(A_ROW, B_ROW, OUT_ROW);
+        assert_eq!(at, plain, "the same words at ADD's own rows");
+        let (a, b) = (tile(5), tile(9));
+        let mut v = Vector::new();
+        v.put_tile(A_ROW as usize, &a);
+        v.put_tile(B_ROW as usize, &b);
+        v.run(&plain.expand()).unwrap();
+        let want = v.tile(OUT_ROW as usize);
+        let (s, t) = (256u32, 320u32);
+        let mut v = Vector::new();
+        v.put_tile(s as usize, &a);
+        v.put_tile(t as usize, &b);
+        v.run(&add_code_at(s, t, s).expand()).unwrap();
+        assert_eq!(v.tile(s as usize), want, "in place at other rows");
+        assert_eq!(v.tile(t as usize), b, "the pick's rows untouched");
+    }
 
     #[test]
     fn native_index_cast_is_exact_at_its_range_edges() {
