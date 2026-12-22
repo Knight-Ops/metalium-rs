@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
@@ -598,6 +599,43 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
+
+Phase 4.0 of the L1 dataflow plan runs a hyper-connection boundary (a block's write, then the next block's read:
+2.92 ms and ~0.75 GB a boundary at 1,024-row chunks, 13.8% of a four-layer chunk, profile `1797900339`) as one
+launch a unit: a unit owns a tile row and a column block of every stream, the row statistic is handed from unit to
+unit, and the `down`/`inject` products read the other units' normed rows from their L1. Before building it,
+`crates/tt-tests/tests/probe_l1_region.rs` measured the movements it would make, through the host's checked enqueue
+(no `enqueue_raw`), each run's bytes checked over a poisoned area, every list run on ttsim first. Host-timed from a
+credit that releases every mover to the last one done; medians of 9 after a warmup; kill line 150 us an arm.
+
+| Probe | Result | Verdict |
+|---|---|---|
+| P1 the statistic chained over 1-8 units, F32 through L1 (host, `sfpu::interp`) | the one run's bits at every split; a reordered chain differs | holds |
+| P2 1 / 4 / 8 units reading 1 MiB each of one holder's L1, 4 KiB reads | 113.1 / 248.7 / 352.4 us | KILL at 4 |
+| P2 the same, 16 KiB reads | 30.2 / 97.1 / 189.9 us | holds (97) |
+| P2b four units each reading the other three's 256 KiB, a row (x 3-6) | 4 KiB 186.7 / 185.7, 16 KiB 62.1 / 58.5 us | KILL at 4 KiB, holds at 16 |
+| P2b the same, a 2x2 square | 4 KiB 185.6 / 184.5, 16 KiB 54.9 / 48.9 us | KILL at 4 KiB, holds at 16 |
+| P2b the same, a column (one `x`, y 6-9) | 4 KiB 95.8 / 94.2, 16 KiB **37.4 / 34.1 us** | holds |
+| P3 a 512 KiB multicast to a 30-unit rectangle (2 rounds of 256 KiB), 1 / 4 / 8 senders on disjoint rectangles | 18.6 / 88.5 / 153.8 us | concurrent multicasts serialise |
+| P4 a 16 KiB hop along four units and a 4 KiB multicast back, 64 rounds | 6.12 us a round, **1.53 us a hop** (line 15) | holds |
+| P4 a four-unit barrier, 100 in a row | **1.44 us** a barrier | holds |
+
+(P2b pairs: holders read in the same order by every unit / staggered, unit `u` reading `u + 1`, `u + 2`, `u + 3`.)
+
+- **Read size is the lever.** One holder serves ~43-44 GB/s whatever the reader count; one reader alone gets ~35 GB/s
+  in 16 KiB reads and ~9 GB/s in 4 KiB ones. 16 KiB is a read's most (`MAX_REQUEST_BYTES`); 32 KiB is two entries.
+- **Lay a group out down a column.** Four units on one `x` reading each other run 1.7x a row's rate (34.1 against
+  58.5 us, ~22 GB/s a unit, ~90 GB/s the group) and halve the 4 KiB penalty; a square sits between. A row's reads
+  share its east-going links (NoC 0's ring). Staggering the holders gains 3-11%.
+- **The multicast arm of 4.0 is dead.** One sender moves 512 KiB to 30 units in 18.6 us (~28 GB/s a receiver), but
+  four on disjoint rectangles take 4.75x one (8 take 8.3x): concurrent big multicasts serialise. Each unit reads its
+  own weights instead (bytes -68% against -88%); the -80% bytes line decides 4.1 ([failed approaches](failed-approaches.md)).
+- A row's hand-offs and barriers are ~1.5 us, not design 2's ~7 us: a boundary's syncs are ~10-20 us, not ~45.
+
+Runs `1797907137` (P1-P4, 5/5) and `1797907509` (P2b), card reset checked before and after each. No contract
+applies (data movement only). Decision: 4.0 builds the op, groups laid out down a column, 16 KiB reads, staggered.
 
 ## Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept (2026-12-22, card 0)
 

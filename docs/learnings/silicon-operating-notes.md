@@ -2434,3 +2434,17 @@ timing):
   not diagnosed (ttsim-divergence row 37). A consumer that needs face order takes the block from `Dst`.
 - No packer untilize: Blackhole's `PACR.md` documents no output row stride (`Ystride` is in the Wormhole tree only), so
   rows out of the core still go through the mover.
+
+## Peer L1 reads: 16 KiB reads, a group down a column; big multicasts serialise (2026-12-22, card 0)
+
+`probe_l1_region` (runs `1797907137`, `1797907509`; B movers' `READ_L1`, NC's `WRITE_L1_MCAST`, `BARRIER`, host-timed
+from one credit releasing every mover):
+- **A unit's L1 answers peer reads at ~43-44 GB/s whatever the number of readers** (1, 4 or 8). One reader alone gets
+  ~35 GB/s in 16 KiB reads and ~9 GB/s in 4 KiB ones: a read's size sets a reader's rate, not the holder.
+- **Four units reading each other: a column is 1.7x a row.** Each reading the other three's 256 KiB, 16 KiB reads:
+  one `x` (y 6-9) 34.1 us, a 2x2 square 48.9, a row (x 3-6) 58.5; at 4 KiB 94.2 / 184.5 / 185.7. Reading the holders
+  in a staggered order (unit `u` from `u + 1` on) gains 3-11% over every unit starting at the same one. As NC's
+  multicasts (2026-11-26), a row's traffic shares NoC 0's east-going links.
+- **Concurrent big multicasts serialise:** 512 KiB to a 30-unit rectangle in 18.6 us from one sender, 88.5 us from 4
+  senders to 4 disjoint rectangles, 153.8 from 8.
+- **A 16 KiB hand-off from unit to unit, credit to wait, is ~1.5 us; a four-unit `BARRIER` ~1.4 us.**
