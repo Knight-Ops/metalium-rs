@@ -45,6 +45,7 @@ import collections
 import csv
 import datetime as _dt
 import fcntl
+import io
 import json
 import os
 import re
@@ -301,25 +302,35 @@ def classify(classes, label, what):
     return "other"
 
 
+def profile_rows(root, *args):
+    """`cargo xtask profile <args> --tsv`, as dicts: the one reader of a profile's files, which
+    refuses a column the profile does not have."""
+    r = subprocess.run(["cargo", "xtask", "profile", *args, "--tsv"], capture_output=True, text=True,
+                       cwd=root, env={**os.environ, "CARGO_TERM_QUIET": "true"})
+    if r.returncode:
+        die(f"xtask profile {' '.join(args)}: {r.stderr.strip()}")
+    return list(csv.DictReader(io.StringIO(r.stdout), delimiter="\t", quoting=csv.QUOTE_NONE))
+
+
 def reduce_profile(pdir, trace, classes, pipeline_report=True, root=None):
     """The class table and structural counters of the trace `trace` in profile dir `pdir`."""
-    pdir = Path(pdir)
-    ops = pdir / "ops.tsv"
-    if not ops.exists():
-        die(f"{ops}: no ops.tsv (pass the profile's chip directory)")
-    rows = [r for r in csv.DictReader(open(ops), delimiter="\t") if r["source"] == trace]
+    pdir = Path(pdir).resolve()
+    if not (pdir / "ops.tsv").exists():
+        die(f"{pdir / 'ops.tsv'}: no ops.tsv (pass the profile's chip directory)")
+    cols = ["label", "what", "span_us", "barrier_us", "control_us", "kernels_us", "data_us",
+            "read_bytes"]
+    rows = profile_rows(root, "rows", str(pdir), "ops", "--trace", trace, "--cols", ",".join(cols),
+                        "--all")
+    whole = profile_rows(root, "show", str(pdir), "--trace", trace)[0]
     if not rows:
-        die(f"{ops}: no rows of trace {trace}")
+        die(f"{pdir / 'ops.tsv'}: no rows of trace {trace}")
 
     def f(r, k):
-        try:
-            return float(r.get(k) or 0)
-        except ValueError:
-            return 0.0
+        return float(r[k] or 0)
 
     span = sum(f(r, "span_us") for r in rows)
     out = {"stamped": len(rows), "spans_ms": span / 1e3}
-    for k in ["barrier_us", "control_us", "kernels_us", "data_us", "cb_us", "writer_us"]:
+    for k in ["barrier_us", "control_us", "kernels_us", "data_us"]:
         out[k.replace("_us", "_pct")] = 100 * sum(f(r, k) for r in rows) / span
     small = [r for r in rows if f(r, "span_us") < 20]
     out["small_entries"] = len(small)
@@ -332,18 +343,15 @@ def reduce_profile(pdir, trace, classes, pipeline_report=True, root=None):
         n, s = acc.get(c, (0, 0.0))
         acc[c] = (n + 1, s + f(r, "span_us"))
     out["classes"] = sorted(acc.items(), key=lambda kv: -kv[1][1])
+    if whole["ops"]:
+        out["ops"] = int(whole["ops"])
+    if whole["wall_us"]:
+        out["unstamped_ms"] = max(0.0, float(whole["wall_us"]) - span) / 1e3
+    # The host's side of a replay is in the summary's table only.
     summary = pdir / "summary.md"
     if summary.exists():
-        s = summary.read_text()
-        m = re.search(r"## Trace " + re.escape(trace) + r"\n\n(\d+) ops, (\d+) replays", s)
-        if m:
-            out["ops"] = int(m.group(1))
-        m = re.search(r"## Trace " + re.escape(trace) + r".*?so \*\*([\d.]+) us\*\* is in no covered",
-                      s, re.S)
-        if m:
-            out["unstamped_ms"] = float(m.group(1)) / 1e3
-        m = re.search(r"^\| " + re.escape(trace) + r" \| \d+ \| ([\d.]+) \| [\d.]+ \| ([\d.]+) \|", s,
-                      re.M)
+        m = re.search(r"^\| " + re.escape(trace) + r" \| \d+ \| ([\d.]+) \| [\d.]+ \| ([\d.]+) \|",
+                      summary.read_text(), re.M)
         if m:
             out["host_edge_ms"] = float(m.group(1)) + float(m.group(2))
     if pipeline_report:

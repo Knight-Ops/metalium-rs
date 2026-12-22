@@ -680,7 +680,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **B7 batched readback** (`download_many`, batched `tr_execute`).
 - [ ] **The profile mode:**
   - prefill chunks replay too few times to be covered whole (32-46%);
-  - mesh engines refuse the mode.
+  - mesh engines refuse the mode;
+  - a profile does not say what it was run on: write the commit, uncommitted changes, card, filter and `TT_*` settings
+    beside it (`run.tsv`), for `cargo xtask profile ls` to show;
+  - the tables of `summary.md` have no headings: name them, then `cargo xtask profile section <run> <name>`.
 - [ ] **To verify, then close or carry:**
   - prefill chunks no longer run `mask_where` past the cache (likely fixed by D1).
 

@@ -41,6 +41,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::profile::tsv::{holding, Tsv};
+
 pub const USAGE: &str = "\
 usage: cargo xtask pipeline-report <profile dir> [options]
 
@@ -125,8 +127,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let dir = dir.ok_or(USAGE)?;
     if let Some(other) = against {
         let one = |d: &Path| -> Result<PathBuf, String> {
-            let mut found = Vec::new();
-            find_skews(d, 4, &mut found);
+            let mut found = holding(d, "skew.tsv", 4);
             match found.len() {
                 1 => Ok(found.remove(0)),
                 n => Err(format!(
@@ -151,12 +152,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut found = Vec::new();
-    find_skews(&dir, 4, &mut found);
+    let found = holding(&dir, "skew.tsv", 4);
     if found.is_empty() {
         return Err(format!("no skew.tsv in or below {}", dir.display()));
     }
-    found.sort();
     for d in found {
         let read = |f: &str| std::fs::read_to_string(d.join(f));
         let skew = read("skew.tsv").map_err(|e| format!("{}: {e}", d.display()))?;
@@ -166,25 +165,6 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         print!("{}", report(&ops, &names, units.as_deref(), &model));
     }
     Ok(())
-}
-
-/// Every directory at most `depth` below `dir` (itself included) that holds a `skew.tsv`.
-fn find_skews(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    if dir.join("skew.tsv").is_file() {
-        out.push(dir.to_path_buf());
-        return;
-    }
-    if depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        if e.path().is_dir() {
-            find_skews(&e.path(), depth - 1, out);
-        }
-    }
 }
 
 /// One unit's line on one op.
@@ -207,58 +187,55 @@ struct Op {
     units: Vec<Unit>,
 }
 
+/// A cell's value, or an error naming its file, line (rows are counted from 0) and column.
+fn cell<T: std::str::FromStr<Err: std::fmt::Display>>(
+    t: &Tsv,
+    file: &str,
+    n: usize,
+    col: &str,
+) -> Result<T, String> {
+    t.text(&t.rows[n], col)
+        .parse()
+        .map_err(|e| format!("{file} line {}: {col}: {e}", n + 2))
+}
+
+/// The lines of `t` (by number) that belong to `source` and are whole.
+fn lines_of<'a>(t: &'a Tsv, source: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let whole = move |r: &[String]| r.len() >= t.header.len() && t.text(r, "source") == source;
+    (0..t.rows.len()).filter(move |&n| whole(&t.rows[n]))
+}
+
 /// The source's product ops, in index order, each with its units.
 fn parse(skew: &str, pipeline: Option<&str>, source: &str) -> Result<Vec<Op>, String> {
-    let mut lines = skew.lines();
-    let header: Vec<&str> = lines
-        .next()
-        .ok_or("skew.tsv is empty")?
-        .split('\t')
-        .collect();
-    let col = |name: &str| {
-        header
-            .iter()
-            .position(|h| *h == name)
-            .ok_or_else(|| format!("skew.tsv has no `{name}` column"))
-    };
-    let [c_source, c_index, c_label, c_what, c_unit, c_work, c_span] = [
+    const FILE: &str = "skew.tsv";
+    let t = Tsv::parse(FILE, skew);
+    t.need(&[
         "source", "index", "label", "what", "unit", "work_us", "span_mb",
-    ]
-    .map(col);
-    let (c_source, c_index, c_label, c_what, c_unit, c_work, c_span) = (
-        c_source?, c_index?, c_label?, c_what?, c_unit?, c_work?, c_span?,
-    );
-    let c_p10 = col("work_p10_us").ok();
-    let c_p90 = col("work_p90_us").ok();
+    ])?;
+    let spreads = t.has("work_p10_us") && t.has("work_p90_us");
     let batches = pipeline.map(|p| batch_counts(p, source)).transpose()?;
     let mut ops: BTreeMap<u32, Op> = BTreeMap::new();
-    for (n, line) in lines.enumerate() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < header.len()
-            || f[c_source] != source
-            || !f[c_label].starts_with("float_matmul")
-        {
+    for n in lines_of(&t, source) {
+        if !t.text(&t.rows[n], "label").starts_with("float_matmul") {
             continue;
         }
-        let at = |what: &str| format!("skew.tsv line {}: {what}", n + 2);
-        let num = |c: usize| -> Result<f64, String> {
-            f[c].parse().map_err(|e| at(&format!("{}: {e}", header[c])))
-        };
-        let index: u32 = f[c_index].parse().map_err(|e| at(&format!("index: {e}")))?;
-        let unit: u16 = f[c_unit].parse().map_err(|e| at(&format!("unit: {e}")))?;
-        let spread = match (c_p10, c_p90) {
-            (Some(a), Some(b)) => Some((num(a)?, num(b)?)),
-            _ => None,
+        let num = |c: &str| cell::<f64>(&t, FILE, n, c);
+        let index: u32 = cell(&t, FILE, n, "index")?;
+        let unit: u16 = cell(&t, FILE, n, "unit")?;
+        let spread = if spreads {
+            Some((num("work_p10_us")?, num("work_p90_us")?))
+        } else {
+            None
         };
         let op = ops.entry(index).or_insert_with(|| Op {
             index,
-            what: f[c_what].to_string(),
+            what: t.text(&t.rows[n], "what").to_string(),
             units: Vec::new(),
         });
         op.units.push(Unit {
             unit,
-            work: num(c_work)?,
-            span_mb: num(c_span)?,
+            work: num("work_us")?,
+            span_mb: num("span_mb")?,
             spread,
             batches: batches
                 .as_ref()
@@ -270,18 +247,13 @@ fn parse(skew: &str, pipeline: Option<&str>, source: &str) -> Result<Vec<Op>, St
 
 /// `(op index, unit)` -> its batches in `pipeline.tsv` (one line a batch).
 fn batch_counts(pipeline: &str, source: &str) -> Result<BTreeMap<(u32, u16), u32>, String> {
+    const FILE: &str = "pipeline.tsv";
+    let t = Tsv::parse(FILE, pipeline);
+    t.need(&["source", "index", "unit"])?;
     let mut out = BTreeMap::new();
-    for (n, line) in pipeline.lines().enumerate().skip(1) {
-        let mut f = line.split('\t');
-        if f.next() != Some(source) {
-            continue;
-        }
-        let index = f.next().and_then(|s| s.parse().ok());
-        let unit = f.nth(2).and_then(|s| s.parse().ok());
-        let (Some(index), Some(unit)) = (index, unit) else {
-            return Err(format!("pipeline.tsv line {}: no index or unit", n + 1));
-        };
-        *out.entry((index, unit)).or_default() += 1;
+    for n in lines_of(&t, source) {
+        let at = (cell(&t, FILE, n, "index")?, cell(&t, FILE, n, "unit")?);
+        *out.entry(at).or_default() += 1;
     }
     Ok(out)
 }
@@ -721,38 +693,18 @@ fn report(ops: &[Op], names: &[String], units: Option<&str>, model: &Model) -> S
 
 /// `ops.tsv`'s ops of `source`: `(index, label, span_us)`.
 fn op_spans(ops: &str, source: &str) -> Result<Vec<(u32, String, f64)>, String> {
-    let mut lines = ops.lines();
-    let header: Vec<&str> = lines
-        .next()
-        .ok_or("ops.tsv is empty")?
-        .split('\t')
-        .collect();
-    let col = |name: &str| {
-        header
-            .iter()
-            .position(|h| *h == name)
-            .ok_or_else(|| format!("ops.tsv has no `{name}` column"))
-    };
-    let (c_source, c_index, c_label, c_span) = (
-        col("source")?,
-        col("index")?,
-        col("label")?,
-        col("span_us")?,
-    );
-    let mut out = Vec::new();
-    for (n, line) in lines.enumerate() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < header.len() || f[c_source] != source {
-            continue;
-        }
-        let at = |e: String| format!("ops.tsv line {}: {e}", n + 2);
-        out.push((
-            f[c_index].parse().map_err(|e| at(format!("index: {e}")))?,
-            f[c_label].to_string(),
-            f[c_span].parse().map_err(|e| at(format!("span_us: {e}")))?,
-        ));
-    }
-    Ok(out)
+    const FILE: &str = "ops.tsv";
+    let t = Tsv::parse(FILE, ops);
+    t.need(&["source", "index", "label", "span_us"])?;
+    lines_of(&t, source)
+        .map(|n| {
+            Ok((
+                cell(&t, FILE, n, "index")?,
+                t.text(&t.rows[n], "label").to_string(),
+                cell(&t, FILE, n, "span_us")?,
+            ))
+        })
+        .collect()
 }
 
 /// Profile `b` against profile `a` of the same trace: each label's spans summed over the ops both

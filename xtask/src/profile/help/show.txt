@@ -1,0 +1,28 @@
+usage: cargo xtask profile show <run> [--trace <trace>] [--chip <text>] [--tsv]
+
+  A profile at a glance. For every trace: how much was timed, how long a replay takes, what
+  the time went on, and the five labels that took the most.
+
+  "Where the time went" adds up the parts of every op's time, as in summary.md: issue and
+  land are reads from memory, kernels is computing, imbalance is waiting for slower units.
+  docs/learnings/profiling.md explains them all.
+
+options:
+  --trace <trace>   only this trace
+  --chip <text>     only profiles with this in their path (chip1, or a test's name)
+  --tsv             a row for each trace, with a column for every part, in us
+
+example:
+  $ cargo xtask profile show latest --trace Chunk
+  1797969114/silicon_bench_models__qwen4_traced_generation/chip0
+
+  Chunk { c: 1024, len: 9216 }: 7 of 18 ops timed, 11.70 of 24.95 ms a replay on the card
+  WARNING: partial, 47% of its time. Shares are of the timed ops; do not compare totals with another profile.
+    replays: 3 timed; the median waits 70.60 ms before it starts (programs put back, lists queued)
+    where the time went: unexplained 56.9%, issue 20.8%, kernels 5.6%, trace 2.4%, land 2.3%, imbalance 2.0%, writer 1.4%, credits 1.0%, launch 0.5%
+    timed whole, so not split: 1 ops, 6.8%
+         5.09 ms  43.5%     1 ops  moe_grouped_fused
+         2.63 ms  22.5%     2 ops  broadcast/expand
+         1.66 ms  14.2%     1 ops  float_reshape + float_add_scalar
+         1.53 ms  13.0%     2 ops  float_matmul
+         0.80 ms   6.8%     1 ops  hyper_read_mix + float_matmul + float_div_scalar + sigmoid + float_mul_scalar

@@ -1,0 +1,32 @@
+usage: cargo xtask profile op <run> <op> --trace <trace> [--chip <text>] [--tsv]
+
+  Everything the profile knows about one op, put together from ops.tsv, skew.tsv,
+  channels.tsv and waits.tsv.
+
+  <op> is an op's index, its label, or a part that only one label has. Of several ops with
+  the label, it shows the longest and lists the others.
+
+  what the lines say:
+    parts       what the time went on
+    best        the least time its bytes, reads or products allow, and which of them
+    traffic     what it moved, and how often it read the same bytes
+    idle units  the units' time not spent on it, and why
+    units       the slowest unit beside the others: far apart means uneven work
+    channels    whether one memory channel served most of it
+    mover       what the slowest unit's data mover did
+
+example:
+  $ cargo xtask profile op latest float_matmul --trace Step
+  Step(9216): 12 of 12 ops timed, 2.35 of 2.40 ms a replay on the card
+  3 ops have the label `float_matmul`; this is the longest: 11 (1452 us), 1 (96 us), 6 (95 us)
+  op          11 float_matmul
+  kernels     matmul gather
+  time        1452.3 us, 61.9% of the timed ops, on 96 units (replays that timed it: 1)
+  parts       issue 611.4 us (42.1%), land 336.6 us (23.2%), imbalance 234.9 us (16.2%), unexplained 207.2 us (14.3%), trace 38.5 us (2.7%), slot 9.8 us (0.7%), kernels 8.3 us (0.6%)
+  best        1153.9 us possible, held by bytes; 298.5 us lost
+  traffic     572.13 MB read in 38800 reads, 32.78 MB written; 572.13 MB of it different, read 1.0 times over
+  read sizes  38800 to 16384 B
+  idle units  33% of the units' time: 20% given nothing, 13% done before the slowest, 0% waiting for the other card; the slowest had neither more entries nor more bytes
+  units       the slowest (unit 26) worked 1453.0 us, the middle one 1376.2, the fastest (unit 84) 760.7
+  channels    the busiest (6) served 71.52 of 572.13 MB, 12.5% (an eighth is even)
+  mover       busy 1453.3 us on unit 26 (mean 1216.8), 1.6 of it hidden behind the barrier before; mostly room 712.4, slots 315.1, packed 197.8, gather 155.3, control 30.9
