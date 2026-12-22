@@ -1904,6 +1904,35 @@ mailboxes, the probes' scratch, NC's list ring), `TRACE` (the timestamper's buff
   driver cleanup holds them again when the process ends; processes outside a `Session` (the harness's single-core
   runs, probes) are not covered if they crash, so start with a `Session` gate. The first run after M2 was
   `step185`/`step187`/`step188`/`step191`/`step219`/`step221`, then `step221` again in a new process.
+- **A refusal's stopped queue stays in L1 for the next process; a mover's start holds its core, writes its words
+  whole and checks them (2026-12-22, card 0).** `step350 rows_by_index_outside_the_table_over_units_is_domain` (on a
+  branch), run in a new process straight after a 1-unit refusal with no reset between, failed at its first plain op
+  with `Mover(Queued { list: 0, code: 10 })` (run `1797954376`). The mover's own refusal writes `QUEUE_ERROR_AT` (the
+  list, from 1) before `QUEUE_ERROR`, so an error word with no failed list is one the mover did not write in that queue.
+  A probe that prints what each mover's start found before it zeroed anything
+  (`step368 silicon_probe_what_a_session_finds`, `Session::movers_found`) then ran straight after each refusal, twice
+  for each refusal path (script `card-carry.sh`, log `target/session-2026-12-19-overseer/card-carry-outer.log`).
+  - **Main's `select_rows_dense` refusal** (`step368 an_index_outside_the_table_is_domain`, a 1-unit `DOMAIN` that
+    recovers through `recover(kernel=false)` and then ends its process) left its stopped queue on the refusing unit,
+    both times: `[seq done error queue_head queue_done queue_error queue_error_at]` = `[0, 0, 0, 4, 3, 0xb, 4]`, i.e.
+    list 4 refused with `DOMAIN` and never cleared. Every other unit found `queue_head` = `queue_done`, error 0.
+  - **The row-gather refusal** (the branch's `step350 rows_by_index_outside_the_table_is_domain`, which computes again
+    after its refusal) left nothing: every unit found `queue_head` = `queue_done`, error 0.
+  - The plain arm after each refusal passed in every pair.
+
+  The stale words are not by themselves the card's failure. `DataMover::start` zeroed these seven words before too,
+  `prepare_unit`'s tile reset holds B and NC before any start writes, and the driver's cleanup write holds them at
+  process exit. No route was found for an old image to write between the zeroing of `QUEUE_ERROR` and
+  `QUEUE_ERROR_AT`. ttsim cannot show it either: its clock does not move between host writes, and `reset_tile` skips
+  the simulator (ttsim-divergence row 116). So bring-up no longer relies on what the previous process did:
+  - A start holds its own core before it reads or writes a mover word.
+  - It writes the queue's words, its 16 slots, its single descriptor, `ACK_WAIT`, `TRACE_WINDOW` and the probe and
+    barrier-poll scratch whole.
+  - It refuses by name (`DmError::Unsettled`) if the seven words are not all zero once the image runs.
+  - A recovery after a failed list holds the unit's B and NC instead of dropping them while they run.
+  - A list-0 queue error says it has no failed list.
+
+  On the card the start cleared the refusal's words and every arm after it passed.
 - **Growing `DATA` is not free even when nothing moves into it.** The first form of this change gave `DATA` the 88 KiB
   (to `0x116000`); every choice sized from the arena changed with it: a `K` = 1024 product took 6 columns, not 5, and
   left its residency region half the room; a `[512]^3` product's blocks and an element-wise op's run lengths changed

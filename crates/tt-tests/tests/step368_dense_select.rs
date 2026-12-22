@@ -308,3 +308,149 @@ fn how_long_a_gather_from_dense_rows_takes() {
         }
     });
 }
+
+/// A session starts each unit's movers from nothing a process before it left (L1 keeps every
+/// mover word between processes; card 0, 2026-12-22: after this file's
+/// `an_index_outside_the_table_is_domain`, the next process's mover found its stopped queue,
+/// `[seq done error queue_head queue_done queue_error queue_error_at]` = `[0, 0, 0, 4, 3, 0xb, 4]`).
+/// One unit refuses an index and the session ends on the refusal, as that arm does; a new
+/// 8-unit session finds the refusal's words on that unit's mover (`DOMAIN` at the failed list),
+/// and its select is the host's. Then every mover word a refusal or a queue leaves -- the single
+/// descriptor's, the queue's head, completion, error and failed list, its slots -- is planted stale
+/// on every tile (cores held, as the driver's cleanup write leaves them), and a third session's
+/// select is the host's, its movers having found exactly the planted words.
+///
+/// Negative control: the same stale error under a running mover is the card's failure of
+/// 2026-12-22 word for word (`queued list 0 failed (code 10, DIRECTION)`, run `1797954376`): a
+/// `QUEUE_ERROR` with no failed list, which the mover's own refusal never writes (it writes the
+/// list, from 1).
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_new_session_starts_its_movers_from_nothing_left_behind() {
+    use tt_device::tlb::WindowKind;
+    use tt_isa::dm;
+    let (rows, cols, n) = (40, 256, 64);
+    let bits = raw_bits(5, rows * cols);
+    let good: Vec<u32> = (0..n as u32).map(|i| (i * 7) % rows as u32).collect();
+    let want = expected(&bits, cols, &good);
+    // Stale: what a stopped queue and a finished descriptor leave, past anything a session
+    // would number.
+    let planted = [3u32, 2, 10, 7, 5, 10, 0];
+    fork_scope(|| {
+        let mut sim = tt_ttsim::Simulator::open().unwrap();
+        let open = |dev, units| {
+            let mut s = Session::open(
+                dev,
+                tt_firmware_images::ROLES,
+                TileChoice::Count(units),
+                |_, _| Ok(None),
+            )
+            .unwrap();
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .unwrap();
+            s
+        };
+        let select = |s: &mut Session<Link<'_>>, idx: &[u32]| {
+            let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+            let di = s.upload_bits(idx, 1, n, Elem::I32).unwrap();
+            let out = s.select_rows_dense(&table, &di);
+            let got = out.and_then(|o| {
+                s.sync()?;
+                Ok(padded(s, &o))
+            });
+            got.map_err(|e| e.to_string())
+        };
+        // One unit refuses, and its session ends there.
+        let mut a = open(tt_device::Device::open(sim.transport()).unwrap(), 1);
+        let mut bad = good.clone();
+        bad[50] = rows as u32;
+        let err = select(&mut a, &bad).expect_err("an index past the table");
+        assert!(err.contains("code 11"), "{err}");
+        let mut b = open(a.into_device(), 8);
+        same(&select(&mut b, &good).unwrap(), &want, "after a refusal");
+        let left = b.movers_found()[0].expect("unit 0's mover started");
+        assert!(
+            left[5] == dm::error::DOMAIN && left[6] != 0 && left[6] == left[3],
+            "unit 0's mover found the refusal's stopped queue: {left:x?}"
+        );
+        // Every word stale, on every tile.
+        let tiles = b.tiles();
+        let mut dev = b.into_device();
+        let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
+        for &tile in &tiles {
+            dev.write32(
+                &w,
+                tile,
+                tt_isa::tensix::SOFT_RESET_0,
+                tt_kernels::session::ALL_BABIES_HELD,
+            )
+            .unwrap();
+            for mover in [dm::Mover::B, dm::Mover::NC] {
+                for (&word, &v) in tt_kernels::dm::FOUND_WORDS.iter().zip(&planted) {
+                    dev.write32(&w, tile, mover.at(word), v).unwrap();
+                }
+                for i in 0..dm::QUEUE_LEN as u64 {
+                    dev.write32(&w, tile, mover.at(dm::QUEUE_SLOTS + 4 * i), 0xdead_beef)
+                        .unwrap();
+                }
+            }
+        }
+        drop(w);
+        let mut c = open(dev, 8);
+        same(&select(&mut c, &good).unwrap(), &want, "a new session");
+        for (u, found) in c.movers_found().iter().enumerate() {
+            assert_eq!(
+                *found,
+                Some(planted),
+                "unit {u}'s mover found the planted words"
+            );
+        }
+        // The negative control: the stale error under a running mover.
+        let tile = c.tile();
+        let dev = c.device();
+        let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
+        dev.write32(&w, tile, dm::QUEUE_ERROR_AT, 0).unwrap();
+        dev.write32(&w, tile, dm::QUEUE_ERROR, dm::error::DIRECTION)
+            .unwrap();
+        drop(w);
+        let err = select(&mut c, &good).expect_err("a stale queue error");
+        assert!(
+            err.contains("queued list 0 failed (code 10, DIRECTION)"),
+            "the card's failure: {err}"
+        );
+    })
+    .unwrap();
+}
+
+/// A plain select on eight units, the host's, that prints what each unit's mover found as it
+/// started (`Session::movers_found`: the words a process before left). Run straight after a
+/// refusal with no reset between (`card-carry.sh`): the refusal's process is the one before.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "a probe: cargo xtask silicon --release --profile --device 0 --include-ignored \
+            --filter step368_dense_select::silicon_probe_what_a_session_finds"]
+fn silicon_probe_what_a_session_finds() {
+    with_units(8, |s| {
+        let (rows, cols, n) = (40, 256, 64);
+        let bits = raw_bits(5, rows * cols);
+        let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+        let idx: Vec<u32> = (0..n as u32).map(|i| (i * 7) % rows as u32).collect();
+        let di = s.upload_bits(&idx, 1, n, Elem::I32).unwrap();
+        let out = s.select_rows_dense(&table, &di);
+        let tiles = s.tiles();
+        for (u, found) in s.movers_found().iter().enumerate() {
+            println!(
+                "PROBE found unit {u} tile ({}, {}) [seq done error queue_head queue_done \
+                 queue_error queue_error_at]: {found:x?}",
+                tiles[u].x(),
+                tiles[u].y()
+            );
+        }
+        let out = out.unwrap_or_else(|e| panic!("{e}"));
+        same(
+            &padded(s, &out),
+            &expected(&bits, cols, &idx),
+            "a plain select",
+        );
+    });
+}

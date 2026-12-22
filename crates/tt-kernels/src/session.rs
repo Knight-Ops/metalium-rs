@@ -16038,7 +16038,18 @@ impl<T: Transport> Session<T> {
                     eprintln!("session: recovery after a failed kernel failed as well: {e}");
                 }
             } else {
-                self.units[u].mover = None;
+                // Held, not only forgotten: a mover left running keeps its stopped queue's words
+                // (and waits on, or once the barrier words are reset runs past, what the failed
+                // region queued) under the next `DataMover::start`, in this process or the next.
+                let unit = &mut self.units[u];
+                let window = unit.resident.as_ref().map(|r| r.window());
+                for m in [unit.mover.take(), unit.nc.take()].into_iter().flatten() {
+                    if let Some(w) = window {
+                        if let Err(e) = m.stop(&mut self.dev, w) {
+                            eprintln!("session: holding a failed unit's mover failed: {e}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -16100,6 +16111,17 @@ impl<T: Transport> Session<T> {
     /// with [`TileChoice::Count`] or [`TileChoice::All`].
     pub fn tile(&self) -> NocCoord<Noc0> {
         self.units[0].tile
+    }
+
+    /// Each unit's RISCV B mover's words as its start found them, before it zeroed them
+    /// (`DataMover::found_at_start`): what the mover before it left. `None` for a unit whose mover
+    /// has not started. For gates.
+    #[doc(hidden)]
+    pub fn movers_found(&self) -> Vec<Option<[u32; 7]>> {
+        self.units
+            .iter()
+            .map(|u| u.mover.as_ref().map(|m| m.found_at_start()))
+            .collect()
     }
 
     /// Every tile the session computes on, in unit order.
