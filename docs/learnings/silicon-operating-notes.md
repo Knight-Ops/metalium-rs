@@ -2432,5 +2432,37 @@ timing):
   whatever the row's bytes, so the 16-bit formats lose their plain unpack's advantage.
 - A face-order reorder of a tileized `SrcA` block by 64 one-row `MOVA2D`s moved rows 0-7 and put zeros from row 8 on;
   not diagnosed (ttsim-divergence row 37). A consumer that needs face order takes the block from `Dst`.
-- No packer untilize: Blackhole's `PACR.md` documents no output row stride (`Ystride` is in the Wormhole tree only), so
-  rows out of the core still go through the mover.
+- The packer's side is the next section: a face-order pack of this row-major block, and a packer untilize.
+
+## The packer writes face order from a row-major `Dst` block, and rows from a tile (2026-12-22, card 0)
+
+`step369_pack_rows` (runs `1797907341`-`1797907353`), FP32, bit for bit, special values included:
+
+- **Face order from a tileized block** (`datapath::pack_face_order_from_row_major`): `ReadIntfSel` `0b0101` at `StartRow`
+  0, 4, ..., 28 reads `Dst` rows 0, 2, ..., 30 (face 0), `0b1010` rows 1, 3, ..., 31 (face 1), the same from row 32
+  faces 2 and 3, appended contiguously: 32 `PACR`s a tile, **109.2 pack cycles a tile against 186.0 for a plain pack
+  (0.59x)**. So a block loaded by unpack tileize leaves the core as an ordinary tile at no cost.
+- **Packer untilize** (`datapath::pack_rows_untilized`): a face-order tile to 32 row-major rows at a row pitch, through
+  the output address generator's channel 1 as the Wormhole page's Blackhole branch models it (bytes, 16 B aligned):
+  `PCK0_ADDR_CTRL_XY_REG_1_Ystride` = the pitch, the output ADC Y stepped a row by the `PACR`'s address modifier,
+  `Last` on each row's second `PACR`, the chunk's next tile 128 B right by output Z (`ZW_REG_1_Zstride` = 128). Pitches
+  256 B and 8,192 B. **218.6 cycles a tile (1.18x)**. ttsim refuses its single-interface masks and the output Z
+  (divergence rows 111, 112): silicon-only.
+- A mask is relative to `StartRow` on silicon as on ttsim: `0b0001` at a `Dst` offset of 1, 2, 3 rows reads rows 1, 2, 3,
+  not the group's first as `PACR.md` models it (divergence row 114).
+- `DstAccessMode` with `DEST_ACCESS_CFG_swizzle_32b` and `remap_addrs` set: survives, but even mode 0's addressing moves
+  (`0b0011` at offset 4 read rows 8, 9); dropped (divergence row 113).
+
+## Peer L1 reads: 16 KiB reads, a group down a column; big multicasts serialise (2026-12-22, card 0)
+
+`probe_l1_region` (runs `1797907137`, `1797907509`; B movers' `READ_L1`, NC's `WRITE_L1_MCAST`, `BARRIER`, host-timed
+from one credit releasing every mover):
+- **A unit's L1 answers peer reads at ~43-44 GB/s whatever the number of readers** (1, 4 or 8). One reader alone gets
+  ~35 GB/s in 16 KiB reads and ~9 GB/s in 4 KiB ones: a read's size sets a reader's rate, not the holder.
+- **Four units reading each other: a column is 1.7x a row.** Each reading the other three's 256 KiB, 16 KiB reads:
+  one `x` (y 6-9) 34.1 us, a 2x2 square 48.9, a row (x 3-6) 58.5; at 4 KiB 94.2 / 184.5 / 185.7. Reading the holders
+  in a staggered order (unit `u` from `u + 1` on) gains 3-11% over every unit starting at the same one. As NC's
+  multicasts (2026-11-26), a row's traffic shares NoC 0's east-going links.
+- **Concurrent big multicasts serialise:** 512 KiB to a 30-unit rectangle in 18.6 us from one sender, 88.5 us from 4
+  senders to 4 disjoint rectangles, 153.8 from 8.
+- **A 16 KiB hand-off from unit to unit, credit to wait, is ~1.5 us; a four-unit `BARRIER` ~1.4 us.**

@@ -45,11 +45,8 @@
 //! silicon-only. Tileize into `SrcA` (FP32 as TF32, BF16) runs on ttsim and matches the model; the
 //! one-row `MOVA2D` that would reorder its row-major block to face order on the Matrix Unit is
 //! refused (divergence row 37; `ttsim_refuses_the_one_row_reorder`), so that reorder is
-//! silicon-only. No packer untilize probe: Blackhole's `PACR.md`
-//! documents only the `Dst` read interfaces and points to the Wormhole tree for the output
-//! address generator (`PCK0_ADDR_CTRL_XY_REG_1_Ystride`), so there is no Blackhole-applicable
-//! row-stride configuration to probe; rows out of a row-major `Dst` block are a contiguous
-//! 128 B-pitch pack, or one `PACR` a row with `L1_Dest_addr` retargeted.
+//! silicon-only. The packer's side (a face-order pack of a tileized block, the packer untilize)
+//! is `step369_pack_rows`.
 //!
 //! **Silicon** (every arm `#[ignore]`d with its command; one card, card 0), in this order:
 //! 1. first contact, each alone, nothing checked:
