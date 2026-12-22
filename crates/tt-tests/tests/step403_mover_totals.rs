@@ -15,10 +15,14 @@
 //!   writes back, and in no other.
 //!
 //! - **Rows without reads wait for none**: neither for room nor for the NoC's command register.
+//! - **Each entry's own time is in the sum for what it is** (`bt::of_entry`), from reading it out of the
+//!   list to its end, less the other sums inside it: a record's in its record sum, a credit's in the
+//!   other entries', and a wait's in none. No other entry sum holds it.
 //! - **What an entry costs when nothing holds it up**: lists of one kind of entry on a unit alone, 100 and
-//!   200 of them, so that the difference is the entries' own. It prints cycles an entry; on a card
-//!   these, times a trace's entries, are what its mover needs for single moves at least, and
-//!   the time beyond them is waiting. The simulator only says that every entry is accepted.
+//!   200 of them, so that the difference is the entries' own. It prints cycles an entry, its own sum
+//!   and what is in none (B adding up the sums between entries); on a card these, times a trace's
+//!   entries, are what its mover needs for single moves at least, and the time beyond them is
+//!   waiting. The simulator only says that every entry is accepted and timed where it belongs.
 //!
 //! Waits for GDDR are zero here: the simulator's reads land at once (divergence row 72). They are a
 //! card's to check, and so is a command register found busy: nothing here makes one busy for sure.
@@ -50,6 +54,20 @@ fn start(d: &mut Dev<'_>, w: &Window) -> DataMover<Noc0> {
 fn barrier(n: u32) -> [u32; 8] {
     let (x, y) = GATE_TILE;
     [op::BARRIER, n, x as u32, y as u32, 0, 0, 0, 0]
+}
+
+/// An entry whose own time goes to entry sum `s` (`bt::of_entry`).
+fn entry_op(s: usize) -> u32 {
+    [
+        record::GATHER,
+        record::SELECT_ROWS,
+        record::GATHER_INDEXED,
+        record::READ_RUN,
+        op::READ,
+        op::READ_L1,
+        op::COPY_WORDS,
+        op::CREDIT,
+    ][s - bt::ENTRIES]
 }
 
 fn copy(words: u32) -> [u32; 8] {
@@ -185,6 +203,17 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         assert!(of(2, What::Records) > 0 && of(2, What::Records) < 4 * of(1, What::Records));
         assert!(of(3, What::Credits) > 0 && of(3, What::Records) == 0);
         assert_eq!(of(1, What::Credits) + of(2, What::Credits), 0);
+        // Each entry's own time is in its sum alone: a `READ_RUN` is an other record, a credit an
+        // other entry of its own (its wait is the credits').
+        let entries = |k: usize| -> Vec<What> {
+            (bt::ENTRIES..bt::CYCLES)
+                .filter(|&s| rows[k].sums[s] > 0)
+                .map(|s| bt::of_entry(entry_op(s)).unwrap())
+                .collect()
+        };
+        assert_eq!(entries(1), [What::Records]);
+        assert_eq!(entries(2), [What::Records]);
+        assert_eq!(entries(3), [What::Singles]);
         for (k, r) in rows.iter().enumerate().skip(1) {
             let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
             let busy = r.arrived.wrapping_sub(r.released);
@@ -283,33 +312,35 @@ fn what_an_entry_costs_alone() {
         };
         // Output batches already written out: nothing to wait for.
         let out = d.read32(&w, t, tt_isa::dataflow::OUTPUT + 4).unwrap() & 0xffff;
-        type Entry<'a> = (&'a str, &'a dyn Fn(u32) -> [u32; 8]);
+        // Each kind with the sum its own time goes to (`bt::of_entry`): a wait's is in none.
+        type Entry<'a> = (&'a str, Option<What>, &'a dyn Fn(u32) -> [u32; 8]);
         let kinds: [Entry; 11] = [
-            ("copy 2 words", &|_| copy(2)),
-            ("copy 16 words", &|_| copy(16)),
-            ("read 64 bytes", &|i| read(i, 64)),
-            ("read 1152 bytes", &|i| read(i, 1152)),
-            ("read 4160 bytes", &|i| read(i, 4160)),
-            ("read 64 bytes of L1", &|i| near(i, 64)),
-            ("read 4096 bytes of L1", &|i| near(i, 4096)),
-            ("credit", &|_| {
+            ("copy 2 words", Some(What::Copies), &|_| copy(2)),
+            ("copy 16 words", Some(What::Copies), &|_| copy(16)),
+            ("read 64 bytes", Some(What::Reads), &|i| read(i, 64)),
+            ("read 1152 bytes", Some(What::Reads), &|i| read(i, 1152)),
+            ("read 4160 bytes", Some(What::Reads), &|i| read(i, 4160)),
+            ("read 64 bytes of L1", Some(What::L1), &|i| near(i, 64)),
+            ("read 4096 bytes of L1", Some(What::L1), &|i| near(i, 4096)),
+            ("credit", Some(What::Singles), &|_| {
                 [op::CREDIT, x, y, end as u32 - 64, 1, 0, 0, 0]
             }),
-            ("output released", &|_| {
+            ("output released", Some(What::Singles), &|_| {
                 [op::RELEASED, out, 0, 0, 0, 0, 0, 0]
             }),
-            ("wait, nothing in flight", &|_| {
+            ("wait, nothing in flight", None, &|_| {
                 [op::WAIT, 0, 0, 0, 0, 0, 0, 0]
             }),
-            ("fill a whole tile's padding", &|_| {
+            ("fill a whole tile's padding", Some(What::Copies), &|_| {
                 [op::FILL, 0, 0, DST, 0, 0, 0, 0]
             }),
         ];
         let mut at = 1;
         eprintln!(
-            "cycles an entry: in no sum | register, room, land, copy, credits, loops, written"
+            "cycles an entry: its own | in no sum | register, room, land, copy, credits, loops, \
+             written"
         );
-        for (name, entry) in kinds {
+        for (name, into, entry) in kinds {
             let mut told = Vec::new();
             for n in [100u32, 200] {
                 d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
@@ -329,8 +360,15 @@ fn what_an_entry_costs_alone() {
             let each = |a: u32, b: u32| (f64::from(b) - f64::from(a)) / 100.0;
             let rest = each(told[0].0, told[1].0);
             let sum = |k: What| each(told[0].1[k as usize], told[1].1[k as usize]);
+            // Its own time is in its sum and in no other entry sum.
+            let entries = |s: &[u32; bt::COUNT]| -> u32 { s[bt::ENTRIES..bt::CYCLES].iter().sum() };
+            let own = each(entries(&told[0].1), entries(&told[1].1));
+            match into {
+                Some(k) => assert!(sum(k) > 0.0 && sum(k) == own, "{name}: {told:?}"),
+                None => assert_eq!((entries(&told[0].1), entries(&told[1].1)), (0, 0), "{name}"),
+            }
             eprintln!(
-                "{name}: {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+                "{name}: {own:.1} | {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
                 sum(What::Register),
                 sum(What::Room),
                 sum(What::Land),
@@ -339,6 +377,7 @@ fn what_an_entry_costs_alone() {
                 sum(What::Loops),
                 sum(What::Written),
             );
+            // What B does between entries to add up their time.
             assert!(rest > 0.0, "{name}: {told:?}");
         }
         b.stop(d, &w).unwrap();

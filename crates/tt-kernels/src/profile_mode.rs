@@ -500,7 +500,16 @@ pub struct OpBytes {
     pub moves: mover::Moves,
     /// Of `sizes`, the reads that are entries of their own, not a record's.
     pub plain_sizes: [u64; READ_SIZES.len()],
+    /// Core B's entries by the sum it adds their own time to (`tt_isa::dm::b_totals::of_entry`,
+    /// from `ENTRIES`), a record once ([`OpBytes::timed`]), and what they expand to: an entry of
+    /// its own one, a record its moves.
+    pub timed: [u32; TIMED],
+    pub timed_steps: [u32; TIMED],
 }
+
+/// The sums of core B's rows that hold its entries' own time (`tt_isa::dm::b_totals::ENTRIES` to
+/// `CYCLES`).
+pub const TIMED: usize = tt_isa::dm::b_totals::CYCLES - tt_isa::dm::b_totals::ENTRIES;
 
 /// What [`OpBytes`] knows the size of and not the place ([`OpBytes::hidden`]). An upper bound: an
 /// index that repeats writes its row once, and a page marked empty is not read.
@@ -677,6 +686,12 @@ impl OpBytes {
         for (s, o) in self.steps.iter_mut().zip(o.steps) {
             *s += o;
         }
+        for (s, o) in self.timed.iter_mut().zip(o.timed) {
+            *s += o;
+        }
+        for (s, o) in self.timed_steps.iter_mut().zip(o.timed_steps) {
+            *s += o;
+        }
         self.peer_reads += o.peer_reads;
         self.peer_bytes += o.peer_bytes;
         self.hidden.reads += o.hidden.reads;
@@ -777,6 +792,13 @@ impl OpBytes {
             let n = record::len(head[0]).max(1);
             let slots = n.min(entries.len() - i) as u32;
             self.slots[core as usize][entries::Kind::of(&head) as usize] += slots;
+            let timed = tt_isa::dm::b_totals::of_entry(head[0])
+                .filter(|_| core == entries::Core::B)
+                .map(|w| w as usize - tt_isa::dm::b_totals::ENTRIES);
+            let steps_before = self.steps[core as usize];
+            if let Some(k) = timed {
+                self.timed[k] += 1;
+            }
             if record::is_record(head[0]) {
                 let Some(rec) = entries.get(i..i + n) else {
                     return;
@@ -851,6 +873,9 @@ impl OpBytes {
                 if let Some(t) = touched.as_deref_mut() {
                     t.see(&head, false);
                 }
+            }
+            if let Some(k) = timed {
+                self.timed_steps[k] += self.steps[core as usize] - steps_before;
             }
             i += n;
         }
@@ -3208,8 +3233,13 @@ struct Window {
     bare: bool,
 }
 
+/// The most ops a window times: B writes a row at each of their barriers and at the one before
+/// them (`tt_isa::dm::b_totals`), and more rows than its table holds are lost.
+const WINDOW_OPS: usize = tt_isa::dm::b_totals::ROWS as usize - 1;
+
 /// The window that starts timing at op `first` of a trace whose ops stamp `stamps` events on their
-/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer. The op
+/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer, and
+/// whose rows fit B's table ([`WINDOW_OPS`]). The op
 /// before is stamped bare where it and the first would not fit together, and an op that does not
 /// fit even so is timed whole in a window of its own.
 fn window_at(stamps: &[u32], first: usize) -> Window {
@@ -3225,7 +3255,7 @@ fn window_at(stamps: &[u32], first: usize) -> Window {
         };
     }
     let mut end = first;
-    while end < stamps.len() && events + stamps[end] <= room {
+    while end < stamps.len() && end - first < WINDOW_OPS && events + stamps[end] <= room {
         events += stamps[end];
         end += 1;
     }
@@ -8014,6 +8044,11 @@ mod tests {
             assert!(
                 9 * (hi - lo) as u32 <= WINDOW_EVENTS,
                 "window {lo}..{hi} overflows"
+            );
+            // Each op's barrier and the one before the first each write B a row.
+            assert!(
+                hi - lo <= tt_isa::dm::b_totals::ROWS as usize,
+                "window {lo}..{hi} outruns B's rows"
             );
             for s in &mut seen[first..hi] {
                 *s = true;
