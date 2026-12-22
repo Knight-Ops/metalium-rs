@@ -778,6 +778,10 @@ pub(crate) struct Trace {
     /// each unit's held programs, released with it. It holds what a trace holds until released,
     /// and is never replayed.
     pub(crate) unstored: Option<Vec<Vec<(u64, u64)>>>,
+    /// Whether every unit that runs it has been ordered after the op that stored it ("store
+    /// trace", queued on a few units): until then a unit's B mover may copy programs back from
+    /// a program store not yet written (`Session::queue_replay`).
+    pub(crate) store_landed: bool,
 }
 
 impl Trace {

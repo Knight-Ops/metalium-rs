@@ -117,11 +117,29 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
   a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
+  - [x] Phase 1's dense copy built on the core (2026-12-22, `step368_dense_select` on card 0): each source tile read
+    once and untilized on the unit, rows written in pieces of up to 2 KB; Qwen4 4L chunk replay -1.66% on the card
+    clock, the dispatch's copy 0.548 -> 0.081 ms a layer-chunk, the same table.
+  - [x] Phase 2 stages 1-2, the MoE combine from a `down` written as dense rows (2026-12-22, `step361_rows_combine`
+    on card 0; Qwen4 4L chunk replay -1.99% on the card clock, the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms).
+  - [x] Stage 3: the combine as one op (tileize into `Dst`, SFPU sum in pick order, face-order pack; 2026-12-22,
+    `Session::combine_dense`, `step413_combine_dense` on card 0; Qwen4 4L chunk replay -2.60% on the card clock, the
+    combine 1.47 -> 0.48 ms a layer-chunk, bit for bit).
+  - [-] `down`'s rows written as whole 4 KB slot rows: killed 2026-12-22 (-0.50% of the chunk, under the 1% line;
+    failed-approaches).
+  - [ ] The MoE dispatch without its `x` select (Phase 1's full form): the grouped product reads each page's `A` rows
+    by index and tileizes them on the core (Qwen4 4L: the select is 3.81 ms of a 144.6 ms chunk).
 - [x] **Expand once** (2026-12-22): a row gather (every materialized `expand`) read 64 face rows an output tile whatever
   its rows. Now a tile whose rows are one aligned source tile is one read, and a tile its batch already staged is not
   read (`tensor::gather_rows`; gate `step416_expand_once`). Card 0, Qwen4 four layers, 1,024-row chunks: 8k prefill
   -4.69%, tokens identical, decode flat ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-row-gather-reads-a-whole-source-tile-at-once-and-a-staged-tile-not-again-expand-once-four-layers-kept-2026-12-22-card-0)).
   - [ ] Tiles built from a few repeated rows (a row repeated down a tile): the mover's pattern records.
+- [x] **R1-general: consumers read views where they lie** (2026-12-22). Stage 1a: the grouped RMSNorm reads heads as
+  blocks of their parent (q / k norms, the DeltaNet gated norm; `burn_tt::rms_norm_heads`, gate `step422`). Card 1, Qwen4
+  four layers, 1,024-row chunks: chunk replay -2.25% (-3.24 ms), ~-32 ms at 40 layers ([log](../learnings/performance-log.md#qwen4-35b-a3b-rmsnorms-reading-their-heads-where-they-lie-r1-general-stage-1a-four-layers-kept-2026-12-22-card-1)).
+  Killed: the WY op reading `Kd` transposed (step 1b, a mover transpose serializes its chain) and grouped heads read in
+  place (stage 2, a lost fusion and moved repacks); stage 3 (two-sided broadcasts) not built, stage 4 nothing left.
+  - [ ] Per-layer constants (masks, position grids) computed once a chunk: reuse at capture, sized first.
 - [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
   - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
   - [ ] Inkling's six-layer chunk at 512 rows timed with it (Inkling's card work is on hold).
@@ -462,6 +480,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     where the chain fuser sees the whole composition in one block, and the two differ in bits (`step194`). The same model
     on `Tt` then differs with what runs around it (Inkling's halves oracle: 6 of 19 rows, up to 8.7e-4). Fix: the
     composition always replaced (or the native sigmoid reached without it), gated by a stream where it straddles blocks.
+    **Found 2026-12-22** (Qwen4's hyper injection weights, `BURN_FUSION_LOG=full`): an op no fuser takes (a product, a
+    slice) opens a block that closes every fuser, and while another block of the stream is still open that block goes
+    on taking the ops reading its result, so a composition after it runs as its eight ops. `burn_tt::sigmoid` reaches
+    the native sigmoid without the composition (one custom op on `Tt`), gated by `step425_tt_native_sigmoid` in such a
+    stream; Qwen4's one stranded site uses it. Left: a general fix in the stream (any model's sigmoid after such a block).
 
 ## Models: what is left beyond W5
 
@@ -525,6 +548,12 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   ms a chunk against the 1.0 ms line (~1.04% at 40 layers), kept at the line on one run an arm ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0)).
   Still a copy: the unpadded chunk's state shift (`conv_state_shift`) materialises the slice when no carry is given. Inkling's convolutions without an extra term (`short_conv::residual`) and
   Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
+  **The online attention's SFPU steps trimmed (2026-12-22):** the scale folded into the queries (a power of two),
+  the combine's column steps in column 0 alone, exp over non-positive arguments with its lower check alone, `a` and `c`
+  whole once a head: a block job executes 34% fewer SFPU instructions, bit for bit; op 514 -1.675 ms, the four-layer
+  chunk -1.71 ms (-1.2%) on the card ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-online-attentions-sfpu-steps-trimmed-bit-for-bit-four-layers-kept-2026-12-22-card-1)).
+  Killed beside it: the gather pipelined under the kernels (G3, failed-approaches). Next for the op: skipping dead
+  blocks' work (`SKIP_IF`), and the score steps' SFPU work.
   **A hyper-connection boundary as one launch a unit (L1 dataflow Phase 4.0), probed (2026-12-22):** peer L1 reads
   hold at 16 KiB in a column of four (34 us for 768 KiB a unit), a hand-off ~1.5 us; concurrent multicasts serialise,
   so each unit reads its own weights ([log](../learnings/performance-log.md#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0)).

@@ -4033,6 +4033,64 @@ where
             bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
         })
     }
+    fn matmul_grouped_dense(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        // Experts dealt by expert combine over the cards from tiles (`Engine::sum_cards`).
+        if let Some(Placed::Experts(_)) = self.placed.get(&b) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: a grouped product written as dense rows over experts dealt \
+                 by expert (their combine sums the cards' tiles)"
+                    .to_string(),
+            ));
+        }
+        if self.any_local(&[Some(a), Some(pid)]) {
+            return self.local_op("matmul_grouped_dense", |bf, s, m| {
+                bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+            });
+        }
+        self.rep_op("matmul_grouped_dense", |bf, s, m| {
+            bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+        })
+    }
+    fn select_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(slots), Some(indices)]) {
+            return self.local_op("select_dense", |bf, s, m| {
+                bf.select_dense(s, m.id(slots)?, table, m.id(indices)?)
+            });
+        }
+        self.rep_op("select_dense", |bf, s, m| {
+            bf.select_dense(s, m.id(slots)?, table, m.id(indices)?)
+        })
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(slots), Some(picks)]) {
+            return self.local_op("combine_dense", |bf, s, m| {
+                bf.combine_dense(s, m.id(slots)?, table, m.id(picks)?)
+            });
+        }
+        self.rep_op("combine_dense", |bf, s, m| {
+            bf.combine_dense(s, m.id(slots)?, table, m.id(picks)?)
+        })
+    }
 
     fn eltwise(
         &mut self,
@@ -4374,6 +4432,19 @@ where
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         self.rep_op("rms_norm_grouped", |bf, s, m| {
             bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, out)
+        })
+    }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rms_norm_blocks", |bf, s, m| {
+            bf.rms_norm_blocks(s, m.id(src)?, rows, width, &at, m.opt(gamma)?, eps)
         })
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {

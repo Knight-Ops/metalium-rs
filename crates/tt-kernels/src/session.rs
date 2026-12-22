@@ -505,6 +505,16 @@ pub fn probe_corrupt_program_store(on: bool) {
 static PROBE_SKIP_STREAM_RESTORE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static PROBE_UNFENCED_STORE: AtomicBool = AtomicBool::new(false);
+
+/// A gate's negative control (`step354_program_segments`, the simulator only): from here on a trace's
+/// first replay queues its units' program copies without first ordering them after the op that
+/// stored the trace (`Session::queue_replay`), as before 2026-12-22.
+#[doc(hidden)]
+pub fn probe_unfenced_store(on: bool) {
+    PROBE_UNFENCED_STORE.store(on, Ordering::Relaxed);
+}
+
 /// A gate's negative control (`step354_program_segments`, the simulator only): captures from here
 /// on that begin program segments ([`Session::set_program_segments`]) put no program copy in their
 /// streams, so a replay runs whatever an earlier segment's programs left at the addresses.
@@ -1252,6 +1262,10 @@ pub struct Session<T: Transport> {
     unpack_transposed_b: bool,
     /// [`Session::set_derived_fidelity`].
     derived_fidelity: bool,
+    /// [`Session::set_rows_write`]: `None`, the transport's own.
+    rows_write: Option<tensor::RowsWrite>,
+    /// [`Session::set_dense_build`]: `None`, the transport's own.
+    dense_build: Option<crate::index::DenseBuild>,
     /// [`Session::set_thin_stream_units`].
     thin_stream_units: bool,
     /// [`Session::set_thin_stream_count`].
@@ -3562,6 +3576,7 @@ fn op_stamps(
         options(Detail::Release),
     ];
     let mut count = [0u32; DETAILS];
+    debug_assert_eq!(details.len() + 1, DETAILS);
     let mut log_words = 0u32;
     let mut nc_words = 0u32;
     let mut add = |entries: &[[u32; 8]]| {
@@ -3623,6 +3638,10 @@ fn op_stamps(
     }
     count[2] += crate::profile_mode::batch_log_cost(log_words);
     count[2] += crate::profile_mode::nc_log_cost(nc_words);
+    // Tile counters at the default detail: its stamps, and NC's log.
+    let ops = count[Detail::Ops as usize];
+    count[crate::profile_mode::OPS_WITH_COUNTERS] =
+        ops + crate::profile_mode::nc_log_cost(nc_words);
     count.map(|c| c + fetches + waits)
 }
 
@@ -3963,6 +3982,8 @@ impl<T: Transport> Session<T> {
             resident_matmul_a: true,
             unpack_transposed_b: true,
             derived_fidelity: std::env::var("TT_DERIVED_FIDELITY").is_ok_and(|v| v == "1"),
+            rows_write: None,
+            dense_build: None,
             thin_stream_units: true,
             // `TT_THIN_STREAM_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             thin_stream_count: units_from_env("TT_THIN_STREAM_UNITS", THIN_STREAM_UNITS),
@@ -4194,7 +4215,7 @@ impl<T: Transport> Session<T> {
         let counters = self
             .profiler
             .as_ref()
-            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .filter(|p| p.options.logs_nc())
             .and_then(|p| p.options.counters);
         let profile_generation = (self.units[0]
             .resident
@@ -4440,26 +4461,28 @@ impl<T: Transport> Session<T> {
             (events, _) => events?,
         };
         // The pipeline detail's batch log (`dm::BATCH_LOG`), read with the stamps that name its
-        // records and emptied for the next.
+        // records and emptied for the next; and NC's entry log, in that detail or with tile
+        // counters at the default one (whose `BATCH_LOG` holds B's sums instead).
         let events = match profiler.as_ref() {
-            Some(pr)
-                if pr.options.detail == crate::profile_mode::Detail::Pipeline
-                    && units[u].mover.is_some() =>
-            {
-                let used = dev
-                    .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
-                    .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
-                let mut bytes = vec![0u8; used as usize * 4];
-                if used > 0 {
-                    dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
-                    dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
-                }
-                let log: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                    .collect();
-                let events = crate::profile_mode::splice_batch_log(events, &log);
-                // And NC's entry log, placed on the counter as it reads now.
+            Some(pr) if pr.options.logs_nc() && units[u].mover.is_some() => {
+                let events = if pr.options.detail == crate::profile_mode::Detail::Pipeline {
+                    let used = dev
+                        .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
+                        .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
+                    let mut bytes = vec![0u8; used as usize * 4];
+                    if used > 0 {
+                        dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
+                        dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
+                    }
+                    let log: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    crate::profile_mode::splice_batch_log(events, &log)
+                } else {
+                    events
+                };
+                // NC's entry log, placed on the counter as it reads now.
                 let (log, lost) = take_nc_log(dev, r.window(), tile)?;
                 if log.is_empty() && lost == 0 {
                     events
@@ -6806,7 +6829,7 @@ impl<T: Transport> Session<T> {
         let counters = self
             .profiler
             .as_ref()
-            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .filter(|p| p.options.logs_nc())
             .and_then(|p| Some((p.options.counters?, p.counter_generation)));
         let Session {
             dev,
@@ -9264,6 +9287,7 @@ impl<T: Transport> Session<T> {
                     ops,
                     unit_barriers,
                     unstored: Some(held),
+                    store_landed: true,
                 },
             );
             return Ok(TraceId(id));
@@ -9365,6 +9389,7 @@ impl<T: Transport> Session<T> {
                 ops,
                 unit_barriers,
                 unstored: None,
+                store_landed: false,
             },
         );
         Ok(TraceId(id))
@@ -10038,10 +10063,20 @@ impl<T: Transport> Session<T> {
         check: (std::time::Instant, tt_device::Traffic),
         (profiled, queued, lead): (bool, u64, &mut Option<(std::time::Instant, HostTimes)>),
     ) -> Result<bool, TensorError> {
+        // Its first replay: every unit that runs it waits for the ops before it first, the trace's
+        // store among them. Its B mover's program copies (`Session::restore_programs`) are queued
+        // before the catch-ups below, so that they overlap the ops before; the first time, they
+        // read a program store that the "store trace" op, queued on other units, may not have
+        // written yet (on the simulator a role then runs words of zeros; on the card a Qwen4
+        // 1,024-row chunk's tokens changed from process to process: `step354_program_segments`).
+        let store_landed = self.traces[&id.0].store_landed;
         // Its programs where it names them: another trace's may have taken the room since
         // (`ProgramCache::restore`).
         for (u, call) in calls.iter().enumerate() {
             if call.is_some() {
+                if !store_landed && !PROBE_UNFENCED_STORE.load(Ordering::Relaxed) {
+                    self.catch_up(u)?;
+                }
                 self.restore_programs(u, id, &mut records[u])?;
             }
             if u == 0 && profiled && self.units[0].lists != queued {
@@ -10060,6 +10095,9 @@ impl<T: Transport> Session<T> {
             }
         }
         self.stage(HostStage::ReplayCatchUp, catch_up);
+        if let Some(t) = self.traces.get_mut(&id.0) {
+            t.store_landed = true;
+        }
         let start_calls = self.mark();
         // The profile mode stamps a window of the trace's ops on every unit.
         let window = match self.profiler.is_some() {
@@ -10885,7 +10923,7 @@ impl<T: Transport> Session<T> {
         let detail = self
             .profiler
             .as_ref()
-            .map_or(0, |p| p.options.detail as usize);
+            .map_or(0, |p| p.options.stamp_column());
         let (ops, unit_barriers) = self
             .traces
             .get(&id.0)
@@ -12231,25 +12269,27 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::select_rows`] through a copy of `table` with its rows laid dense: two ops, the
-    /// copy ([`crate::index::dense_rows_jobs`]) and a gather that reads each pick's datums in
-    /// pieces of up to 2 KB, not two face rows a tile column
-    /// ([`crate::index::select_dense_jobs`]). An F32 table.
+    /// copy ([`Session::dense_rows`]) and a gather that reads each pick's datums in pieces of up
+    /// to 2 KB, not two face rows a tile column ([`Session::select_dense`]). An F32 table.
     pub fn select_rows_dense(
         &mut self,
         table: &DramTensor,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
-        let dense = self.dense_rows_copy(table)?;
-        let out = self.select_from_dense(&dense, table, indices);
-        self.free(dense)?;
+        let dense = self.dense_rows(table)?;
+        let out = self.select_dense(&dense, indices);
+        self.free_dense(dense)?;
         out
     }
 
-    /// The first op of [`Session::select_rows_dense`]: a copy of the F32 `table` with its rows laid
-    /// dense, one row a tile row ([`crate::index::dense_rows_jobs`]). Apart for the probes that time
-    /// the gather alone, as a producer that wrote its rows dense would leave it.
-    #[doc(hidden)]
-    pub fn dense_rows_copy(&mut self, table: &DramTensor) -> Result<DramTensor, TensorError> {
+    /// A copy of the F32 `table` with its rows laid dense ([`crate::index::dense_rows_jobs`]):
+    /// what [`Session::select_dense`] picks rows from. Each source tile read once, laid out as
+    /// rows on the unit as [`Session::dense_build`] says, and each row's piece of a slot written
+    /// in one write.
+    pub fn dense_rows(
+        &mut self,
+        table: &DramTensor,
+    ) -> Result<crate::index::DenseRows, TensorError> {
         table.expect("a dense row select's table", tensor::Elem::F32)?;
         let ct = table.grid()[1];
         let dense = DramTensor::alloc_elem(
@@ -12261,46 +12301,102 @@ impl<T: Transport> Session<T> {
         dense.set_pad(tensor::Pad::Undefined);
         let units = self.spread_for(table.rows * ct);
         let desc = crate::graph::OpDesc::new("dense_rows", [table], [&dense]);
-        match crate::index::dense_rows_jobs(table, &dense, units)
-            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
-        {
-            Ok(()) => Ok(dense),
-            Err(error) => {
-                self.free(dense)?;
-                Err(error)
-            }
+        let how = self.dense_build();
+        let copied = crate::index::dense_rows_jobs(table, &dense, units, how)
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
+        if let Err(e) = copied {
+            self.free(dense)?;
+            return Err(e);
         }
+        // The copy takes whole tile columns: a row's datums past `cols` are the table's padding.
+        crate::index::DenseRows::new(dense, table.rows, table.cols, table.pad())
     }
 
-    /// The second op of [`Session::select_rows_dense`]: `table`'s rows picked by `indices` from its
-    /// dense copy `dense` ([`Session::dense_rows_copy`]), each pick's datums in pieces of up to 2 KB
-    /// ([`crate::index::select_dense_jobs`]).
-    #[doc(hidden)]
-    pub fn select_from_dense(
+    /// Rows of a table laid dense ([`crate::index::DenseRows`]: a [`Session::dense_rows`] copy, or a
+    /// product written so, [`Session::matmul_grouped_dense`]) chosen by `indices`, a resident
+    /// `[1, n]` I32 tensor: `out[i] = table[indices[i]]`, bit for bit, each pick's datums read in
+    /// pieces of up to 2 KB and laid out as tiles by B ([`crate::index::select_dense_jobs`]). An
+    /// index outside `0..table.rows` is `DOMAIN` from the mover. The rows past `n` are zero, the
+    /// columns past `table.cols` what the table's padding claim says.
+    pub fn select_dense(
         &mut self,
-        dense: &DramTensor,
-        table: &DramTensor,
+        table: &crate::index::DenseRows,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
-        let ct = table.grid()[1];
-        let out = {
-            let alloc = &mut self.dram_state()?.alloc;
-            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)?
-        };
-        let units = self.spread_for(out.grid()[0] * ct);
-        let desc = crate::graph::OpDesc::new("select_dense", [dense, indices], [&out]);
-        let jobs = crate::index::select_dense_jobs(dense, table.rows, indices, &out, units);
+        let slots = table.slots();
+        let out = DramTensor::alloc_elem(
+            &mut self.dram_state()?.alloc,
+            indices.cols,
+            table.cols,
+            slots.elem,
+        )?;
+        let units = self.spread_for(out.grid()[0] * out.grid()[1]);
+        let desc = crate::graph::OpDesc::new("select_dense", [slots, indices], [&out]);
+        let jobs = crate::index::select_dense_jobs(slots, table.rows, indices, &out, units);
         if let Err(error) =
             jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
         {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
-        out.set_pad(match table.pad() {
+        out.set_pad(match table.pad {
             tensor::Pad::Zero => tensor::Pad::Zero,
             _ => tensor::Pad::Undefined,
         });
         Ok(out)
+    }
+
+    /// The MoE combine as one op (`docs/plans/row-layout.md` Phase 2, stage 3): `out[i]` the sum,
+    /// in pick order from the first, of the rows `picks[i][0..k]` of a table laid dense
+    /// (`picks` a resident `[t, k]` I32 tensor, `k` at most `tensor::COMBINE_PICKS_MAX`). Bit for
+    /// bit [`Session::select_dense`] of each pick column, added in order from the first
+    /// (`kind::ADD` on F32, the running sum the first operand), with no pick written out: each
+    /// pick's rows read in one piece a row, tileized into `Dst` by the unpacker, summed on the
+    /// SFPU and packed in face order (`tensor::combine_dense_jobs`). An index outside
+    /// `0..table.rows` is `DOMAIN` from the mover. The rows past `t` are zero, the columns past
+    /// `table.cols` what the table's padding claim says (as a select's, and their sum's).
+    pub fn combine_dense(
+        &mut self,
+        table: &crate::index::DenseRows,
+        picks: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        picks.expect("a dense combine's picks", tensor::Elem::I32)?;
+        let slots = table.slots();
+        // A ragged last tile row's padding rows read a kept zero row's tile, made outside a
+        // capture (as a row gather's), so no replay writes it again.
+        let zero = match picks.rows % 32 {
+            0 => None,
+            _ => Some(self.zero_row_uncaptured(32, tensor::Elem::F32)?),
+        };
+        let out = DramTensor::alloc_elem(
+            &mut self.dram_state()?.alloc,
+            picks.rows,
+            table.cols,
+            tensor::Elem::F32,
+        )?;
+        let units = self.spread_for(out.grid()[0] * out.grid()[1]);
+        let desc = crate::graph::OpDesc::new(
+            "combine_dense",
+            [slots, picks].into_iter().chain(zero.as_ref()),
+            [&out],
+        );
+        let jobs = tensor::combine_dense_jobs(slots, table.rows, picks, zero.as_ref(), &out, units);
+        if let Err(error) =
+            jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
+            self.dram_state()?.alloc.free(&out.placement);
+            return Err(error);
+        }
+        out.set_pad(match table.pad {
+            tensor::Pad::Zero => tensor::Pad::Zero,
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(out)
+    }
+
+    /// Free a table's dense rows ([`Session::free`] of its slots).
+    pub fn free_dense(&mut self, table: crate::index::DenseRows) -> Result<(), TensorError> {
+        self.free(table.into_slots())
     }
 
     /// [`Session::select_rows`] by face rows, two 64-byte reads a tile column of each pick.
@@ -13416,6 +13512,67 @@ impl<T: Transport> Session<T> {
         let work = tensor::row_statistic_apply_grouped(
             &mut self.dram_state()?.alloc,
             a,
+            crate::sfpu::norm::Statistic::Rms { eps },
+            gamma,
+            groups,
+            per_group,
+            out,
+        )?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// [`Session::rms_norm_grouped_as`] over each group's `[rows, width]` block of `src`, read
+    /// where it lies (`at[g]`, whole tiles; R1-general step 1, `tensor::RowSource::Blocks`): the
+    /// rows a view's tile-aligned column blocks make (a joined projection's heads, a head-major
+    /// tensor read token-major), with no copy of them made first. The result `[rows, groups
+    /// width]`, bit for bit what the norm of the copy gives (the same tiles into the same
+    /// slots). `gamma` is `[1, groups width]` or `[1, width]` (every group's own scale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_grouped_blocks_as(
+        &mut self,
+        src: &DramTensor,
+        rows: usize,
+        width: usize,
+        at: &[[usize; 2]],
+        gamma: Option<&DramTensor>,
+        eps: f32,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let div = tensor::Eltwise {
+            kind: crate::sfpu::ops::kind_sfpu::DIV,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let groups = at.len();
+        if groups == 0 || width == 0 || width % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "a grouped RMSNorm over {groups} blocks of {width} columns: whole tiles a group"
+            )));
+        }
+        if div.in_mode(self.math).kind != div.kind {
+            return Err(TensorError::Shape(
+                "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
+            ));
+        }
+        let tpg = width / 32;
+        let jobs = rows.div_ceil(32) * groups;
+        let tiles = rows.div_ceil(32) * tpg * groups;
+        let per_group = (self.spread_for(tiles) / jobs)
+            .min(tpg.div_ceil(RMS_DIVIDE_TILES))
+            .max(1);
+        let source = tensor::RowSource::Blocks {
+            tensor: src,
+            rows,
+            width,
+            at: at.to_vec(),
+        };
+        let work = tensor::row_statistic_apply_from(
+            &mut self.dram_state()?.alloc,
+            &source,
             crate::sfpu::norm::Statistic::Rms { eps },
             gamma,
             groups,
@@ -14884,7 +15041,7 @@ impl<T: Transport> Session<T> {
         skip: Option<usize>,
     ) -> Result<DramTensor, TensorError> {
         let (tensor::Work { out: c, jobs, desc }, units, _) =
-            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip)?;
+            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip, None)?;
         // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
         // and `N` the result's in both modes.
         self.note_flops(
@@ -14922,14 +15079,74 @@ impl<T: Transport> Session<T> {
         skip: Option<usize>,
         pid_values: &[u32],
     ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
-        let (work, units, slot) =
-            self.grouped_work(a, b, pid, block, mode, fidelity, tensor::Elem::F32, skip)?;
+        let (work, units, slot) = self.grouped_work(
+            a,
+            b,
+            pid,
+            block,
+            mode,
+            fidelity,
+            tensor::Elem::F32,
+            skip,
+            None,
+        )?;
         let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
         self.dram_state()?.alloc.free(&work.out.placement);
         Ok(bytes)
     }
 
-    /// A grouped product's work, its units and the indices' slot, not submitted.
+    /// [`Session::matmul_grouped_skipping`] of an FP32 result written as its **rows laid dense**
+    /// (`tensor::matmul_grouped`'s `dense`; `docs/plans/row-layout.md` Phase 2): the slots
+    /// [`Session::select_dense`] picks rows from with no copy, each pick one read of its datums
+    /// where the tiles' face rows took two 64-byte reads a tile column. The same reads and the same
+    /// datums as the tiled product, so a row picked from it is bit for bit the row picked from
+    /// that ([`Session::select_rows`]); only the pack and the writes differ, as
+    /// [`Session::rows_write`] says (face rows also narrow the runs: the same datums). `K` must
+    /// stay whole in `Dst` (refused otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_dense(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        skip: Option<usize>,
+    ) -> Result<crate::index::DenseRows, TensorError> {
+        let how = self.rows_write();
+        let (tensor::Work { out: c, jobs, desc }, units, _) = self.grouped_work(
+            a,
+            b,
+            pid,
+            block,
+            mode,
+            fidelity,
+            tensor::Elem::F32,
+            skip,
+            Some(how),
+        )?;
+        let (rows, cols) = match mode {
+            tensor::Routed::Columns => (a.rows, block * 32),
+            tensor::Routed::Rows => (a.rows, b.cols),
+        };
+        self.note_flops(
+            2 * a.rows as u64 * a.cols as u64 * cols as u64,
+            Some(fidelity),
+        );
+        if let Err(e) = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+            if let Ok(d) = self.dram_state() {
+                d.alloc.free(&c.placement);
+            }
+            return Err(e);
+        }
+        c.set_pad(tensor::Pad::Undefined);
+        // Whole tile columns: a row has no datums past `cols` for a select's padding to take.
+        crate::index::DenseRows::new(c, rows, cols, tensor::Pad::Zero)
+    }
+
+    /// A grouped product's work, its units and the indices' slot, not submitted: its result tiles,
+    /// or with `dense` its rows laid dense, written as that says.
     #[allow(clippy::too_many_arguments)]
     fn grouped_work(
         &mut self,
@@ -14941,6 +15158,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         out_elem: tensor::Elem,
         skip: Option<usize>,
+        dense: Option<tensor::RowsWrite>,
     ) -> Result<(tensor::Work, usize, u64), TensorError> {
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
@@ -14984,6 +15202,7 @@ impl<T: Transport> Session<T> {
                 slot,
                 out,
                 skip,
+                dense,
             )
         });
         crate::l1::set_arena_end(arena_was);
@@ -18119,6 +18338,42 @@ impl<T: Transport> Session<T> {
     /// the default one (ADR 0005). A product asked for at fewer phases runs at them either way.
     pub fn set_derived_fidelity(&mut self, on: bool) {
         self.derived_fidelity = on;
+    }
+
+    /// How [`Session::matmul_grouped_dense`] writes its rows (`tensor::RowsWrite`): `None`, the
+    /// transport's own -- the packer untilize on silicon, face-row writes on the simulator, which
+    /// refuses the untilize (divergence rows 111, 112). The two are the same bytes; a gate sets one
+    /// to check it against the other on the card.
+    pub fn set_rows_write(&mut self, how: Option<tensor::RowsWrite>) {
+        self.rows_write = how;
+    }
+
+    /// [`Session::set_rows_write`]'s choice, or the transport's own.
+    pub fn rows_write(&mut self) -> tensor::RowsWrite {
+        let simulated = self.is_simulated();
+        match self.rows_write {
+            Some(how) => how,
+            None if simulated => tensor::RowsWrite::FaceRows,
+            None => tensor::RowsWrite::Untilize,
+        }
+    }
+
+    /// How [`Session::dense_rows`] lays its blocks out as rows (`index::DenseBuild`): `None`, the
+    /// transport's own -- the packer untilize in a copy kernel on silicon, B's `UNTILIZE` on the
+    /// simulator, which refuses the packer untilize (divergence rows 111, 112). The two are the
+    /// same bytes; a gate sets one to check it against the other on the card.
+    pub fn set_dense_build(&mut self, how: Option<crate::index::DenseBuild>) {
+        self.dense_build = how;
+    }
+
+    /// [`Session::set_dense_build`]'s choice, or the transport's own.
+    pub fn dense_build(&mut self) -> crate::index::DenseBuild {
+        let simulated = self.is_simulated();
+        match self.dense_build {
+            Some(how) => how,
+            None if simulated => crate::index::DenseBuild::Mover,
+            None => crate::index::DenseBuild::Packer,
+        }
     }
 
     /// Whether a one-tile-row GDDR product over a long `K` (at least [`THIN_STREAM_K_TILES`]

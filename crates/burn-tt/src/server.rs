@@ -779,6 +779,21 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A grouped RMSNorm over each group's `[rows, width]` block of `src`, read where it lies
+    /// (`tt_kernels::session::Session::rms_norm_grouped_blocks_as`; R1-general step 1): a view's
+    /// heads as tile-aligned blocks, no copy of them made first. `gamma` `[1, groups width]` or
+    /// `[1, width]`.
+    fn rms_norm_blocks(
+        &mut self,
+        _src: BufferId,
+        _rows: usize,
+        _width: usize,
+        _at: Vec<[usize; 2]>,
+        _gamma: Option<BufferId>,
+        _eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -844,6 +859,43 @@ pub trait Engine {
         _mode: tt_kernels::tensor::Routed,
         _fidelity: Option<Fidelity>,
         _skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::matmul_grouped`] with its result's rows laid dense
+    /// (`tt_kernels::session::Session::matmul_grouped_dense`): the slots, as a buffer of their own
+    /// shape, for [`Engine::select_dense`].
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_grouped_dense(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _pid: BufferId,
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+        _skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Rows of the `[rows, cols]` table whose dense rows are `slots` ([`Engine::matmul_grouped_dense`])
+    /// chosen by the resident `[1, n]` I32 `indices` (`tt_kernels::session::Session::select_dense`).
+    fn select_dense(
+        &mut self,
+        _slots: BufferId,
+        _table: [usize; 2],
+        _indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// The MoE combine as one op (`tt_kernels::session::Session::combine_dense`): the sum, in
+    /// pick order from the first, of the rows `picks` (a resident `[t, k]` I32 buffer) names of
+    /// the `[rows, cols]` table whose dense rows are `slots` ([`Engine::matmul_grouped_dense`]).
+    fn combine_dense(
+        &mut self,
+        _slots: BufferId,
+        _table: [usize; 2],
+        _picks: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -3113,6 +3165,29 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
+    /// A grouped RMSNorm over each group's block of `src` (`Session::rms_norm_grouped_blocks_as`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: &[[usize; 2]],
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(src)?.clone();
+        let tg = match gamma {
+            Some(g) => Some(self.get(g)?.clone()),
+            None => None,
+        };
+        let c = s
+            .rms_norm_grouped_blocks_as(&ta, rows, width, at, tg.as_ref(), eps, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(c))
+    }
+
     pub fn argmax_row<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3287,6 +3362,69 @@ impl DramBuffers {
             .matmul_grouped_skipping(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, skip)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, tp) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(pid)?.clone(),
+        );
+        let dense = s
+            .matmul_grouped_dense(&ta, &tb, &tp, block, mode, fidelity, skip)
+            .map_err(TtError::from)?;
+        Ok(self.insert(dense.into_slots()))
+    }
+
+    pub fn select_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        slots: BufferId,
+        [rows, cols]: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Whole tile columns have no padding datums past `cols`; a ragged table's are unknown.
+        let pad = match cols % 32 {
+            0 => tt_kernels::tensor::Pad::Zero,
+            _ => tt_kernels::tensor::Pad::Undefined,
+        };
+        let table =
+            tt_kernels::index::DenseRows::from_slots(self.get(slots)?.clone(), rows, cols, pad)
+                .map_err(TtError::from)?;
+        let indices = self.get(indices)?.clone();
+        let out = s.select_dense(&table, &indices).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn combine_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        slots: BufferId,
+        [rows, cols]: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // As [`DramBuffers::select_dense`]: whole tile columns have no padding datums past `cols`.
+        let pad = match cols % 32 {
+            0 => tt_kernels::tensor::Pad::Zero,
+            _ => tt_kernels::tensor::Pad::Undefined,
+        };
+        let table =
+            tt_kernels::index::DenseRows::from_slots(self.get(slots)?.clone(), rows, cols, pad)
+                .map_err(TtError::from)?;
+        let picks = self.get(picks)?.clone();
+        let out = s.combine_dense(&table, &picks).map_err(TtError::from)?;
+        Ok(self.insert(out))
     }
 
     pub fn scan<T: tt_device::Transport>(
@@ -5263,6 +5401,80 @@ pub(crate) fn matmul_grouped(
     )
 }
 
+/// [`matmul_grouped`] with its result's rows laid dense, without waiting
+/// (`Engine::matmul_grouped_dense`): the slots, `[pages 32 32, ceil(N / 1024) 32]`.
+pub(crate) fn matmul_grouped_dense(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    pid: BufferId,
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+    skip: Option<usize>,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_grouped_dense",
+        device,
+        [dims_of(a)[0] * 32, n.div_ceil(32).div_ceil(32) * 32],
+        move || format!("grouped matmul ({mode:?}) to dense rows"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_grouped_dense(
+                    i.get(a)?,
+                    i.get(b)?,
+                    i.get(pid)?,
+                    block,
+                    mode,
+                    fidelity,
+                    skip,
+                )
+            }
+        },
+    )
+}
+
+/// Rows of the `table`-shaped product whose dense rows are `slots`, chosen by `indices` (a
+/// resident `[1, n]` I32 buffer), without waiting (`Engine::select_dense`): `[n, cols]`.
+pub(crate) fn select_dense(
+    device: TtDevice,
+    slots: BufferId,
+    table: [usize; 2],
+    indices: BufferId,
+    n: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "select_dense",
+        device,
+        [n, table[1]],
+        || "a row select from dense rows".into(),
+        move |engine, i| engine.select_dense(i.get(slots)?, table, i.get(indices)?),
+    )
+}
+
+/// The sum, in pick order from the first, of the rows of the `table`-shaped product whose dense
+/// rows are `slots` that `picks` (a resident `[t, k]` I32 buffer) names, without waiting
+/// (`Engine::combine_dense`): `[t, cols]`.
+pub(crate) fn combine_dense(
+    device: TtDevice,
+    slots: BufferId,
+    table: [usize; 2],
+    picks: BufferId,
+    t: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "combine_dense",
+        device,
+        [t, table[1]],
+        || "the MoE combine from dense rows".into(),
+        move |engine, i| engine.combine_dense(i.get(slots)?, table, i.get(picks)?),
+    )
+}
+
 /// Routed products of `a` against `bs` as one joined op on the device, without waiting
 /// (`Engine::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
 pub(crate) fn matmul_routed_many(
@@ -5355,6 +5567,38 @@ pub(crate) fn rms_norm_as(
                 false => engine.rms_norm(ids.get(a)?, gamma, eps),
                 true => engine.rms_norm_as(ids.get(a)?, gamma, eps, true),
             }
+        },
+    )
+}
+
+/// A grouped RMSNorm over each group's block of `src` (`Engine::rms_norm_blocks`), without
+/// waiting: the result `[rows, at.len() width]`.
+pub(crate) fn rms_norm_blocks(
+    device: TtDevice,
+    src: BufferId,
+    rows: usize,
+    width: usize,
+    at: Vec<[usize; 2]>,
+    gamma: Option<BufferId>,
+    eps: f32,
+) -> (BufferId, [usize; 2]) {
+    let dims = [rows, width * at.len()];
+    submit(
+        "rms_norm_blocks",
+        device,
+        dims,
+        move || {
+            format!(
+                "{rows} rows, groups of {width}, eps {eps:e}, scaled {}",
+                gamma.is_some()
+            )
+        },
+        move |engine, ids| {
+            let gamma = match gamma {
+                Some(g) => Some(ids.get(g)?),
+                None => None,
+            };
+            engine.rms_norm_blocks(ids.get(src)?, rows, width, at, gamma, eps)
         },
     )
 }
@@ -6711,6 +6955,18 @@ where
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_grouped(&mut *self.session, a, gamma, group, eps, out)
     }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.rms_norm_blocks(&mut *self.session, src, rows, width, &at, gamma, eps)
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.argmax_row(&mut *self.session, a)
@@ -6769,6 +7025,38 @@ where
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f, skip)
+    }
+    fn matmul_grouped_dense(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_grouped_dense(&mut *self.session, a, b, pid, block, mode, f, skip)
+    }
+    fn select_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.select_dense(&mut *self.session, slots, table, indices)
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.combine_dense(&mut *self.session, slots, table, picks)
     }
     fn route_pages(
         &mut self,
@@ -8274,6 +8562,26 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms_norm_grouped(self.fabric.chips[0].session(), a, gamma, group, eps, out)
     }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.rms_norm_blocks(
+            self.fabric.chips[0].session(),
+            src,
+            rows,
+            width,
+            &at,
+            gamma,
+            eps,
+        )
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.argmax_row(self.fabric.chips[0].session(), a)
@@ -8359,6 +8667,47 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             f,
             skip,
         )
+    }
+    fn matmul_grouped_dense(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_grouped_dense(
+            self.fabric.chips[0].session(),
+            a,
+            b,
+            pid,
+            block,
+            mode,
+            f,
+            skip,
+        )
+    }
+    fn select_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.select_dense(self.fabric.chips[0].session(), slots, table, indices)
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.combine_dense(self.fabric.chips[0].session(), slots, table, picks)
     }
     fn route_pages(
         &mut self,

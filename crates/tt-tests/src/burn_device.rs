@@ -766,6 +766,18 @@ fn sim_chips_factory(
             self.buffers
                 .rms_norm_grouped(&mut self.session, a, gamma, group, eps, out)
         }
+        fn rms_norm_blocks(
+            &mut self,
+            src: burn_tt::BufferId,
+            rows: usize,
+            width: usize,
+            at: Vec<[usize; 2]>,
+            gamma: Option<burn_tt::BufferId>,
+            eps: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .rms_norm_blocks(&mut self.session, src, rows, width, &at, gamma, eps)
+        }
         fn argmax_row(
             &mut self,
             a: burn_tt::BufferId,
@@ -828,6 +840,38 @@ fn sim_chips_factory(
             let f = fidelity.unwrap_or(self.config.fidelity);
             self.buffers
                 .matmul_grouped(&mut self.session, a, b, pid, block, mode, f, skip)
+        }
+        fn matmul_grouped_dense(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+            skip: Option<usize>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_grouped_dense(&mut self.session, a, b, pid, block, mode, f, skip)
+        }
+        fn select_dense(
+            &mut self,
+            slots: burn_tt::BufferId,
+            table: [usize; 2],
+            indices: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .select_dense(&mut self.session, slots, table, indices)
+        }
+        fn combine_dense(
+            &mut self,
+            slots: burn_tt::BufferId,
+            table: [usize; 2],
+            picks: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .combine_dense(&mut self.session, slots, table, picks)
         }
         fn route_pages(
             &mut self,

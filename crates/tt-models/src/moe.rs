@@ -464,6 +464,23 @@ pub fn grouped_experts<B: Backend>(
     let h = act(g, u) * wp;
     drop(s);
     let s = section("down");
+    // One card's experts, not the halves' oracle: `down` writes its rows laid dense and each pick
+    // is read from there in one piece (`docs/plans/row-layout.md` Phase 2), the same rows and the
+    // same adds in the same order, so the same bits.
+    if cards < 2 && !layout.halves() && dense_combine() {
+        let d = burn_tt::matmul_grouped_dense(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
+        drop(s);
+        let _s = section("combine");
+        debug_assert_eq!(d.dims()[0], p32);
+        DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Each token's picks' rows added in pick order from the first, as one op (stage 3): the
+        // card took the dense product, so a combine it then refuses is an error, not another
+        // form. On one card the cards' sum is the card's own (`burn_tt::sum_cards`).
+        return Some(
+            burn_tt::combine_dense(&d, &slots)
+                .expect("the combine of the dense rows of the grouped `down`"),
+        );
+    }
     let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
     drop(s);
     let _s = section("combine");
@@ -493,6 +510,31 @@ pub fn grouped_experts<B: Backend>(
         return Some(sum(first)? + sum(second)?);
     }
     burn_tt::sum_cards(&sum(slots)?)
+}
+
+/// Whether [`grouped_experts`] on one card's experts writes `down`'s rows dense and picks each
+/// token's rows from them ([`probe_dense_combine`]): on by default.
+fn dense_combine() -> bool {
+    DENSE_COMBINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static DENSE_COMBINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static DENSE_COMBINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many layers [`grouped_experts`] has combined from a `down` written as dense rows in this
+/// process: for gates that show the form ran.
+#[doc(hidden)]
+pub fn probe_dense_combines() -> usize {
+    DENSE_COMBINES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set whether [`grouped_experts`] combines from a `down` written as dense rows (on by default)
+/// or from its tiles by face rows, as before: the same bits. Process-wide, for gates that compare
+/// the two forms.
+#[doc(hidden)]
+pub fn probe_dense_combine(on: bool) {
+    DENSE_COMBINE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).

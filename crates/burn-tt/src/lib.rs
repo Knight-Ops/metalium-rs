@@ -68,6 +68,7 @@ pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
+    rms_norm_heads, rms_norm_heads_count,
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
@@ -75,6 +76,7 @@ pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
 #[doc(hidden)]
 pub use ops::short_conv::{causal_conv_on, conv_one_op, set_causal_conv, set_conv_one_op};
+pub use ops::sigmoid::sigmoid;
 #[doc(hidden)]
 pub use ops::{
     attention_fallbacks_named, kv_write_fused, pick_normalize, route_joined, set_kv_write_fused,
@@ -82,11 +84,12 @@ pub use ops::{
 };
 pub use ops::{
     attention_online, attention_online_folded, attention_partials, attention_partials_folded,
-    attention_sinks, attention_sinks_folded, fold_row, leave_out, matmul_grouped, matmul_routed,
-    matmul_routed_pair, route_pages, routed_rows_max, row_products, set_accurate_matmul_slicing,
-    set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
-    set_softmax_rows_auto, set_softmax_short, sum_cards, top_k_ids, top_k_pick_normalize, Pages,
-    ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
+    attention_sinks, attention_sinks_folded, combine_dense, fold_row, leave_out, matmul_grouped,
+    matmul_grouped_dense, matmul_routed, matmul_routed_pair, route_pages, routed_rows_max,
+    row_products, select_dense, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
+    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
+    sum_cards, top_k_ids, top_k_pick_normalize, DenseRows, Pages, ATTENTION_COMPOSED,
+    ATTENTION_MAX_BLOCKS,
 };
 #[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};

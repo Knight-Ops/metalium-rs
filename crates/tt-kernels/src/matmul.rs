@@ -776,12 +776,14 @@ pub fn matmul_kernel_with(
         b_transposed,
         live,
         Out::Fp32,
+        PackLayout::Tiles,
     )
 }
 
 /// [`matmul_kernel_with`], each output packed as `out` says: FP32, or rounded to BF16 by the
 /// compress's quantize in the math role once its `K` chain is done, then packed as BF16
-/// ([`Out`]; roadmap W1, native BF16 arithmetic).
+/// ([`Out`]; roadmap W1, native BF16 arithmetic); laid in L1 as `pack_layout` says
+/// ([`PackLayout`]).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_kernel_as(
     outputs: &[OutputTile],
@@ -792,9 +794,19 @@ pub fn matmul_kernel_as(
     b_transposed: bool,
     live: LiveRows,
     out: Out,
+    pack_layout: PackLayout,
 ) -> ([Vec<Instruction>; 3], [Option<MopConfig>; 3]) {
-    let [unpack, math, pack] =
-        matmul_items_reloading(outputs, sems, fmts, fidelity, None, b_transposed, live, out);
+    let [unpack, math, pack] = matmul_items_laid(
+        outputs,
+        sems,
+        fmts,
+        fidelity,
+        None,
+        b_transposed,
+        live,
+        out,
+        pack_layout,
+    );
     // With `allow_mop`, a `MOP` on the math role only: on silicon (row AE) one
     // on the unpack or pack role made MNIST inference slower (0.487 -> 0.500,
     // 0.528 ms a batch), and the math role's is no faster end to end on the
@@ -3185,6 +3197,112 @@ pub(crate) fn matmul_items_continuing(
     live: LiveRows,
     out: Out,
 ) -> [Vec<Item>; 3] {
+    matmul_items_laid(
+        outputs,
+        sems,
+        fmts,
+        fidelity,
+        reload,
+        b_transposed,
+        live,
+        out,
+        PackLayout::Tiles,
+    )
+}
+
+/// How a product's pack role lays its output tiles in L1.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PackLayout {
+    /// Each output tile in face order at its own `out` (the tiles a scatter writes).
+    #[default]
+    Tiles,
+    /// **Rows** (`docs/plans/row-layout.md` Phase 2): the outputs, one tile row of `n` tiles
+    /// laid one slot apart from the first's `out`, packed by the packer untilize
+    /// ([`crate::datapath::pack_rows_untilized_body`]) as the 32 rows of one row-major
+    /// `[32, 32 n]` FP32 block from the first's `out`: row `r` at `out + r 128 n`, tile `o`'s
+    /// datums of it at `+ 128 o`. Each tile is unpacked and computed as for [`PackLayout::Tiles`];
+    /// only where the packer writes its datums differs, so the bits are the same. Silicon only:
+    /// ttsim refuses the untilize's single-interface `PACR`s (divergence rows 111, 112).
+    Rows,
+}
+
+/// The pack role's configuration and `PACR`s of output `o` of `n` under [`PackLayout::Rows`]:
+/// the untilize's whole configuration (at the pitch of `n` tiles) before the first, then only its
+/// first row's address (`L1_Dest_addr`, the column `o` of the block from `first`).
+fn untilized_output(first: u64, o: usize, n: usize, out: Out) -> (ConfigWords, Vec<Item>) {
+    let at = first + o as u64 * u64::from(crate::datapath::TILE_ROW_BYTES);
+    let mut pw = ConfigWords::new();
+    if o == 0 {
+        let pitch = crate::datapath::TILE_ROW_BYTES * n as u32;
+        crate::datapath::pack_rows_untilized_config(&mut pw, at, pitch, 0, 1)
+            .expect("a row block the builder checked ([`untilized_fits`])");
+        with_throttle_override(&mut pw);
+        pw.set(
+            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
+            out_format(out),
+        )
+        .unwrap();
+    } else {
+        pw.set(
+            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+            crate::datapath::pack_dest_units(at),
+        )
+        .unwrap();
+    }
+    let body = crate::datapath::pack_rows_untilized_body(1)
+        .into_iter()
+        .map(Item::I)
+        .collect();
+    (pw, body)
+}
+
+/// Whether `n` output tiles from `first` (one slot apart) can be packed as [`PackLayout::Rows`]:
+/// the pitch of `n` tiles within the packer's output stride and the block in L1.
+pub(crate) fn untilized_fits(first: u64, n: usize) -> bool {
+    let mut words = ConfigWords::new();
+    n > 0
+        && n as u64 * u64::from(crate::datapath::TILE_ROW_BYTES)
+            <= u64::from(crate::datapath::MAX_PACK_OUT_STRIDE_BYTES)
+        && crate::datapath::pack_rows_untilized_config(
+            &mut words,
+            first,
+            crate::datapath::TILE_ROW_BYTES * n as u32,
+            0,
+            1,
+        )
+        .is_ok()
+}
+
+/// [`matmul_items_continuing`] with its outputs packed as `pack` lays them ([`PackLayout`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_items_laid(
+    outputs: &[OutputTile],
+    sems: MatmulSemaphores,
+    fmts: SrcFormats,
+    fidelity: Fidelity,
+    reload: Option<Continuation<'_>>,
+    b_transposed: bool,
+    live: LiveRows,
+    out: Out,
+    pack_layout: PackLayout,
+) -> [Vec<Item>; 3] {
+    if pack_layout == PackLayout::Rows {
+        assert!(
+            reload.is_none() && out == Out::Fp32 && live == LiveRows::All,
+            "an untilized pack is of whole FP32 outputs, K whole"
+        );
+        assert!(
+            outputs
+                .iter()
+                .enumerate()
+                .all(|(o, t)| t.out == outputs[0].out + o as u64 * tt_isa::dm::TILE_SLOT),
+            "an untilized pack's outputs lie one slot apart"
+        );
+        assert!(
+            untilized_fits(outputs[0].out, outputs.len()),
+            "an untilized pack's block fits the packer's stride and L1"
+        );
+    }
     if let Some(r) = reload {
         assert_eq!(
             r.priors.len(),
@@ -3309,25 +3427,33 @@ pub(crate) fn matmul_items_continuing(
         // goes, the one word that differs (`docs/plans/long-context.md` A3): every `PACR` sees what
         // a whole rewrite a tile gave it, at a few words an output instead of the configuration's
         // dozens, so a block's pack role no longer grows by those with its outputs.
-        let mut pw = ConfigWords::new();
-        if pack.is_empty() {
-            crate::datapath::pack_config(&mut pw, output.out);
-            with_throttle_override(&mut pw);
-            pw.set(
-                tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
-                out_format(out),
-            )
-            .unwrap();
-        } else {
-            pw.set(
-                tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                crate::datapath::pack_dest_units(output.out),
-            )
-            .unwrap();
-        }
+        let (pw, pacrs) = match pack_layout {
+            PackLayout::Tiles => {
+                let mut pw = ConfigWords::new();
+                if pack.is_empty() {
+                    crate::datapath::pack_config(&mut pw, output.out);
+                    with_throttle_override(&mut pw);
+                    pw.set(
+                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
+                        out_format(out),
+                    )
+                    .unwrap();
+                } else {
+                    pw.set(
+                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                        crate::datapath::pack_dest_units(output.out),
+                    )
+                    .unwrap();
+                }
+                (pw, crate::datapath::pack_rows_items(TILE_DST_ROWS))
+            }
+            // The previous output's `PACR`s drained before `sems.free` was posted, so its
+            // configuration words land on an idle packer, as the tiles' do.
+            PackLayout::Rows => untilized_output(outputs[0].out, o, outputs.len(), out),
+        };
         pack.extend(i(config_program(&pw)));
         pack.extend(i(sync::take(sems.ready, Before::PACKER)));
-        pack.extend(crate::datapath::pack_rows_items(TILE_DST_ROWS));
+        pack.extend(pacrs);
         pack.extend(i(sync::post_after(Unit::Packer, sems.free)));
     }
     unpack.push(Item::I(
