@@ -3008,8 +3008,9 @@ fn qwen4_pipeline_generation_on_cards() {
 /// Qwen4-35B-A3B's decode step (performance contract, BFP8 experts and matrices), as
 /// `silicon_tp_qwen4`'s whole-model gate times it but with no agreement asserted, so that
 /// probes can leave work out: `TT_QWEN4_LAYERS` layers (default all forty, which need two cards:
-/// `TT_TOPOLOGY=tp:0,1`, the experts then dealt by id; four fit card 0), on `TtBackend` as the
-/// gate runs it or on `burn_tt::Tt` (`TT_GEN_FUSION=1`). Traces built as the gate builds them
+/// `TT_TOPOLOGY=tp:0,1`, the experts then dealt by id; four fit card 0), on `burn_tt::Tt`
+/// (burn-fusion over `TtBackend`, with its fusers) as the gate runs it, or on `TtBackend` itself
+/// (`TT_GEN_FUSION=0`, its rows named "on TtBackend"). Traces built as the gate builds them
 /// (`Shapes::new(64, &[8, 16])`, capture reuse on); then `TT_GEN_SAMPLES` greedy runs (default 3)
 /// of 32 tokens from the prompt set's first prompt, every step past each run's first timed;
 /// `TT_GEN_PREFILLS` prefills of `TT_GEN_PREFILL_LEN` tokens (default 56; a comma list for
@@ -3030,10 +3031,10 @@ fn qwen4_pipeline_generation_on_cards() {
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_traced_generation"]
 fn qwen4_traced_generation() {
-    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "1") {
-        qwen4_traced_generation_on::<burn_tt::Tt>(", on Tt");
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_traced_generation_on::<TtBackend>(", on TtBackend");
     } else {
-        qwen4_traced_generation_on::<TtBackend>("");
+        qwen4_traced_generation_on::<burn_tt::Tt>("");
     }
 }
 

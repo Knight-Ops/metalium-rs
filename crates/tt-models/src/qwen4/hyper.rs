@@ -141,10 +141,12 @@ impl<B: Backend> HyperConnection<B> {
                 })
                 .div_scalar(s as f64)
         };
-        let w = self
-            .block_inject_weight
-            .as_ref()
-            .map(|inject| sigmoid(inject.forward(xn).div_scalar(s as f64)).mul_scalar(2.0));
+        // The backend's own sigmoid wherever the stream puts it (`burn_tt::sigmoid`): on `Tt` this
+        // product reads `xn` while the mean's graph is still open, so Burn's composed sigmoid
+        // after it would run as its eight ops, with other bits (`step425_tt_native_sigmoid`).
+        let w = self.block_inject_weight.as_ref().map(|inject| {
+            burn_tt::sigmoid(inject.forward(xn).div_scalar(s as f64)).mul_scalar(2.0)
+        });
         (mixed, w)
     }
 }

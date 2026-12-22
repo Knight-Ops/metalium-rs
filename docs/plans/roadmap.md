@@ -471,6 +471,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     where the chain fuser sees the whole composition in one block, and the two differ in bits (`step194`). The same model
     on `Tt` then differs with what runs around it (Inkling's halves oracle: 6 of 19 rows, up to 8.7e-4). Fix: the
     composition always replaced (or the native sigmoid reached without it), gated by a stream where it straddles blocks.
+    **Found 2026-12-22** (Qwen4's hyper injection weights, `BURN_FUSION_LOG=full`): an op no fuser takes (a product, a
+    slice) opens a block that closes every fuser, and while another block of the stream is still open that block goes
+    on taking the ops reading its result, so a composition after it runs as its eight ops. `burn_tt::sigmoid` reaches
+    the native sigmoid without the composition (one custom op on `Tt`), gated by `step425_tt_native_sigmoid` in such a
+    stream; Qwen4's one stranded site uses it. Left: a general fix in the stream (any model's sigmoid after such a block).
 
 ## Models: what is left beyond W5
 

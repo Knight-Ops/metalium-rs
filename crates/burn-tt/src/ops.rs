@@ -6877,6 +6877,7 @@ pub(crate) mod rope;
 pub(crate) mod rounded;
 mod scan;
 pub(crate) mod short_conv;
+pub(crate) mod sigmoid;
 mod sort;
 
 pub mod module {
