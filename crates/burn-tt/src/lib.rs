@@ -68,6 +68,7 @@ pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
+    rms_norm_heads, rms_norm_heads_count,
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};

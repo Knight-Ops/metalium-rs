@@ -13,6 +13,16 @@ use tt_models::qwen4::model::Qwen4;
 use tt_models::qwen4::ple::{NgramHash, NgramTable, TablePlacement};
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
+/// The n-gram table's page cache, shared by every test here: each reads it under `read()`, and the
+/// cold probe, which evicts its pages and counts what stays resident, holds `write()` so no other
+/// test's lookups refill them meanwhile (it failed so, "the probe evicted nothing", beside the
+/// whole-model tests on parallel threads).
+static PAGES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn pages() -> std::sync::RwLockReadGuard<'static, ()> {
+    PAGES.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The n-gram table's 128 parts are found in the shards, and they hold exactly the rows the hash
 /// addresses. Each row decodes to `dim` BF16 values, and a lookup concatenates them in hash order.
 #[test]
@@ -21,6 +31,7 @@ use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
     ignore = "needs --features tt-models/weights"
 )]
 fn the_ngram_table_is_the_one_the_hash_addresses() {
+    let _pages = pages();
     let cfg = QWEN4_35B_A3B;
     let hash = NgramHash::new(&cfg, 0);
     let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
@@ -49,6 +60,7 @@ fn the_ngram_table_is_the_one_the_hash_addresses() {
     ignore = "needs --features tt-models/weights"
 )]
 fn a_split_lookup_is_the_rows_one_at_a_time() {
+    let _pages = pages();
     let cfg = QWEN4_35B_A3B;
     let hash = NgramHash::new(&cfg, 0);
     let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
@@ -74,6 +86,7 @@ fn a_split_lookup_is_the_rows_one_at_a_time() {
     ignore = "needs --features tt-models/weights"
 )]
 fn the_table_in_ram_is_the_mapped_table() {
+    let _pages = pages();
     let cfg = QWEN4_35B_A3B;
     let hash = NgramHash::new(&cfg, 0);
     let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
@@ -110,6 +123,7 @@ fn the_table_in_ram_is_the_mapped_table() {
     ignore = "needs --features tt-models/weights"
 )]
 fn the_hash_is_the_checkpoints() {
+    let _pages = pages();
     let cfg = QWEN4_35B_A3B;
     let hash = NgramHash::new(&cfg, 0);
     let prefix = format!(
@@ -158,6 +172,7 @@ const FRANCE: [u32; 5] = [760, 6511, 314, 9338, 369];
     ignore = "needs --features tt-models/weights"
 )]
 fn the_hash_and_the_lookup_are_the_references_bit_for_bit() {
+    let _pages = pages();
     let cfg = QWEN4_35B_A3B;
     let hash = NgramHash::new(&cfg, 0);
     let ids = hash.ids(&mut hash.context(), &FRANCE);
@@ -240,6 +255,7 @@ fn close(got: f32, want: f32) -> bool {
     ignore = "needs --features tt-models/weights"
 )]
 fn four_layers_load_completely_and_reproduce_the_reference_implementation() {
+    let _pages = pages();
     let dev = FlexDevice;
     let (model, loaded) =
         Qwen4::<Flex>::qwen4_35b_a3b(4, Precision::F32, &dev).unwrap_or_else(|e| panic!("{e}"));
@@ -350,6 +366,7 @@ const FRANCE_ANSWER: [i32; 12] = [
     ignore = "needs --features tt-models/weights"
 )]
 fn the_whole_model_reproduces_the_reference_implementation() {
+    let _pages = pages();
     let dev = FlexDevice;
     let (model, loaded) =
         Qwen4::<Flex>::qwen4_35b_a3b(QWEN4_35B_A3B.mixer.layers, Precision::F32, &dev)
@@ -426,6 +443,7 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     ignore = "needs --features tt-models/weights"
 )]
 fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
+    let _pages = PAGES.write().unwrap_or_else(|e| e.into_inner());
     use std::time::Instant;
     use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
     use tt_models::qwen4::ple::NgramRows;
@@ -549,6 +567,7 @@ fn synthetic(n: usize) -> Vec<u32> {
     ignore = "needs --features tt-models/weights"
 )]
 fn four_layers_select_keys_as_the_reference_implementation_does() {
+    let _pages = pages();
     let dev = FlexDevice;
     let config = tt_models::qwen4::Qwen4Config {
         indexer_budget: 16,
@@ -611,6 +630,7 @@ const QSA_2100_DENSE: [f32; 10] = [
     ignore = "needs --features tt-models/weights"
 )]
 fn four_layers_select_keys_as_the_reference_does_at_the_checkpoints_budget() {
+    let _pages = pages();
     let dev = FlexDevice;
     let ids = synthetic(2100);
     let logits = |budget: usize| {

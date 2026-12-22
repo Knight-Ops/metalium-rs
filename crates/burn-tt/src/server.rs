@@ -779,6 +779,21 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A grouped RMSNorm over each group's `[rows, width]` block of `src`, read where it lies
+    /// (`tt_kernels::session::Session::rms_norm_grouped_blocks_as`; R1-general step 1): a view's
+    /// heads as tile-aligned blocks, no copy of them made first. `gamma` `[1, groups width]` or
+    /// `[1, width]`.
+    fn rms_norm_blocks(
+        &mut self,
+        _src: BufferId,
+        _rows: usize,
+        _width: usize,
+        _at: Vec<[usize; 2]>,
+        _gamma: Option<BufferId>,
+        _eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -3113,6 +3128,29 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
+    /// A grouped RMSNorm over each group's block of `src` (`Session::rms_norm_grouped_blocks_as`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: &[[usize; 2]],
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(src)?.clone();
+        let tg = match gamma {
+            Some(g) => Some(self.get(g)?.clone()),
+            None => None,
+        };
+        let c = s
+            .rms_norm_grouped_blocks_as(&ta, rows, width, at, tg.as_ref(), eps, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(c))
+    }
+
     pub fn argmax_row<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -5359,6 +5397,38 @@ pub(crate) fn rms_norm_as(
     )
 }
 
+/// A grouped RMSNorm over each group's block of `src` (`Engine::rms_norm_blocks`), without
+/// waiting: the result `[rows, at.len() width]`.
+pub(crate) fn rms_norm_blocks(
+    device: TtDevice,
+    src: BufferId,
+    rows: usize,
+    width: usize,
+    at: Vec<[usize; 2]>,
+    gamma: Option<BufferId>,
+    eps: f32,
+) -> (BufferId, [usize; 2]) {
+    let dims = [rows, width * at.len()];
+    submit(
+        "rms_norm_blocks",
+        device,
+        dims,
+        move || {
+            format!(
+                "{rows} rows, groups of {width}, eps {eps:e}, scaled {}",
+                gamma.is_some()
+            )
+        },
+        move |engine, ids| {
+            let gamma = match gamma {
+                Some(g) => Some(ids.get(g)?),
+                None => None,
+            };
+            engine.rms_norm_blocks(ids.get(src)?, rows, width, at, gamma, eps)
+        },
+    )
+}
+
 /// A grouped RMSNorm on the device (`Engine::rms_norm_grouped`), without waiting.
 pub(crate) fn rms_norm_grouped(
     device: TtDevice,
@@ -6710,6 +6780,18 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_grouped(&mut *self.session, a, gamma, group, eps, out)
+    }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.rms_norm_blocks(&mut *self.session, src, rows, width, &at, gamma, eps)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
@@ -8273,6 +8355,26 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         let bufs = &mut self.buffers;
         bufs.rms_norm_grouped(self.fabric.chips[0].session(), a, gamma, group, eps, out)
+    }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.rms_norm_blocks(
+            self.fabric.chips[0].session(),
+            src,
+            rows,
+            width,
+            &at,
+            gamma,
+            eps,
+        )
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;

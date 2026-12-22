@@ -8665,6 +8665,59 @@ pub fn row_statistic_apply_grouped(
     units: usize,
     out: Elem,
 ) -> Result<Work> {
+    row_statistic_apply_from(alloc, &RowSource::Whole(a), stat, gamma, groups, units, out)
+}
+
+/// What [`row_statistic_apply_from`] reads its rows from.
+#[derive(Clone, Debug)]
+pub enum RowSource<'a> {
+    /// A tensor's rows, its groups side by side.
+    Whole(&'a DramTensor),
+    /// Each group's `[rows, width]` block of `tensor`, read where it lies at its own origin
+    /// (whole tiles: R1-general's read in place, `restores/r1-general-spec.md` step 1): the
+    /// groups of a row as the tile-aligned column blocks a view names (attention's heads of a
+    /// joined projection, a head-major tensor's heads read token-major), with no copy made of
+    /// them first. The result is `[rows, groups width]`, as the copy's would be.
+    Blocks {
+        tensor: &'a DramTensor,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+    },
+}
+
+impl RowSource<'_> {
+    fn tensor(&self) -> &DramTensor {
+        match self {
+            RowSource::Whole(t) | RowSource::Blocks { tensor: t, .. } => t,
+        }
+    }
+
+    /// `[rows, cols]` of the rows read.
+    fn dims(&self) -> [usize; 2] {
+        match self {
+            RowSource::Whole(t) => [t.rows, t.cols],
+            RowSource::Blocks {
+                rows, width, at, ..
+            } => [*rows, width * at.len()],
+        }
+    }
+}
+
+/// [`row_statistic_apply_grouped`] over a [`RowSource`]: a tensor, or each group's block of one.
+/// With blocks, `gamma` is `[1, cols]` (each group its own columns of it) or `[1, width]` (every
+/// group the same scale), and `groups` is the blocks' count.
+pub fn row_statistic_apply_from(
+    alloc: &mut DramAlloc,
+    source: &RowSource<'_>,
+    stat: crate::sfpu::norm::Statistic,
+    gamma: Option<&DramTensor>,
+    groups: usize,
+    units: usize,
+    out: Elem,
+) -> Result<Work> {
+    let a = source.tensor();
+    let [a_rows, a_cols] = source.dims();
     use crate::session::RowStatProbe;
     use crate::sfpu::kernel::{self as sk, Formats};
     use crate::sfpu::norm::{self, Statistic};
@@ -8673,20 +8726,29 @@ pub fn row_statistic_apply_grouped(
     let probe = crate::session::probing_row_stat();
     let gamma = gamma.filter(|_| probe != RowStatProbe::SkipGamma);
     a.expect("a row statistic's apply", Elem::F32)?;
-    if (groups == 1 && !norm::fits(a.cols)) || a.cols < 2 {
+    if let RowSource::Blocks { at, width, .. } = source {
+        if at.len() != groups || width % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "a row statistic over {} blocks of {width} columns in {groups} groups: one whole \
+                 number of tiles a group",
+                at.len()
+            )));
+        }
+    }
+    if (groups == 1 && !norm::fits(a_cols)) || a_cols < 2 {
         return Err(TensorError::Shape(format!(
             "a row statistic applied to rows of {} columns: one job takes 2 to {}",
-            a.cols,
+            a_cols,
             32 * norm::MAX_TILES
         )));
     }
-    if groups == 0 || a.cols % groups != 0 {
+    if groups == 0 || a_cols % groups != 0 {
         return Err(TensorError::Shape(format!(
             "{} columns in {groups} groups: not a whole number of columns a group",
-            a.cols
+            a_cols
         )));
     }
-    let width = a.cols / groups;
+    let width = a_cols / groups;
     if groups > 1 && (width % 32 != 0 || !norm::fits(width)) {
         return Err(TensorError::Shape(format!(
             "groups of {width} columns: a grouped statistic takes whole tiles a group, 32 to {}",
@@ -8719,14 +8781,15 @@ pub fn row_statistic_apply_grouped(
     let applied = if gamma.is_some() { Formats::FP32 } else { last };
     if let Some(g) = gamma {
         g.expect("a row statistic's scale", Elem::F32)?;
-        if (g.rows, g.cols) != (1, a.cols) {
+        let shared = matches!(source, RowSource::Blocks { width, .. } if g.cols == *width);
+        if g.rows != 1 || (g.cols != a_cols && !shared) {
             return Err(TensorError::Shape(format!(
                 "a row statistic of [{}, {}] scaled by [{}, {}]",
-                a.rows, a.cols, g.rows, g.cols
+                a_rows, a_cols, g.rows, g.cols
             )));
         }
     }
-    let [rt, per] = a.grid();
+    let [rt, per] = [a_rows.div_ceil(32), a_cols.div_ceil(32)];
     // The tiles of a group: all of them for one group.
     let tpg = per / groups;
     // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
@@ -8736,7 +8799,7 @@ pub fn row_statistic_apply_grouped(
         apply.kind,
         [0.0, 0.0],
         Broadcast::Col,
-        eltwise_rows(apply.kind, a.rows),
+        eltwise_rows(apply.kind, a_rows),
         applied.out.quantized(),
     )
     .ok_or_else(|| TensorError::Shape("no column-broadcast program to apply".into()))?;
@@ -8745,7 +8808,7 @@ pub fn row_statistic_apply_grouped(
         scalar: 0.0,
         scalar2: 0.0,
     };
-    let scale_bcast = if a.rows == 1 {
+    let scale_bcast = if a_rows == 1 {
         Broadcast::None
     } else {
         Broadcast::Row
@@ -8756,7 +8819,7 @@ pub fn row_statistic_apply_grouped(
                 mul.kind,
                 [0.0, 0.0],
                 scale_bcast,
-                eltwise_rows(mul.kind, a.rows),
+                eltwise_rows(mul.kind, a_rows),
                 last.out.quantized(),
             )
             .ok_or_else(|| TensorError::Shape("no MUL program for a scale".into()))?,
@@ -8821,10 +8884,27 @@ pub fn row_statistic_apply_grouped(
             let roles: StatRoles = (Arc::new(roles), Arc::new(loops));
             (Some(roles.clone()), roles)
         }
-        _ => statistic_roles(a.rows, tpg, valid, stat, &stat_layout),
+        _ => statistic_roles(a_rows, tpg, valid, stat, &stat_layout),
     };
-    let result = DramTensor::alloc_elem(alloc, a.rows, a.cols, result_elem(apply.kind, last))?;
+    let result = DramTensor::alloc_elem(alloc, a_rows, a_cols, result_elem(apply.kind, last))?;
     let (ra, ro) = (a.tensor_ref(), result.tensor_ref());
+    // Where group `s` of tile row `k` is read: the tensor's row at the group's columns, or the
+    // group's block at its tile row.
+    let group_refs: Option<Vec<TensorRef>> = match source {
+        RowSource::Whole(_) => None,
+        RowSource::Blocks {
+            tensor,
+            rows,
+            width,
+            at,
+        } => Some(
+            at.iter()
+                .map(|&o| block_ref(tensor, o, [*rows, *width], "a row statistic's group"))
+                .collect::<Result<_>>()?,
+        ),
+    };
+    // A scale `[1, width]` every group shares: read from its own first tile for each group.
+    let gamma_shared = gamma.is_some_and(|g| g.cols != a_cols);
     let rg = gamma.map(|g| g.tensor_ref());
     let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
         [
@@ -8896,9 +8976,17 @@ pub fn row_statistic_apply_grouped(
             let result_at = scaled
                 .as_ref()
                 .map_or(applied_at, |(product, _, _)| product.out_at);
-            let mut gather = read(&ra, k * per + read_first, tpg, tiles_at, per).to_vec();
+            let mut gather = match &group_refs {
+                None => read(&ra, k * per + read_first, tpg, tiles_at, per).to_vec(),
+                Some(refs) => read(&refs[read_first / tpg], k * tpg, tpg, tiles_at, tpg).to_vec(),
+            };
             if let (Some(rg), Some((g_at, _))) = (&rg, scale_at) {
-                gather.extend(read(rg, first + run.start, len, g_at, per));
+                let (at, grid) = if gamma_shared {
+                    (run.start, tpg)
+                } else {
+                    (first + run.start, per)
+                };
+                gather.extend(read(rg, at, len, g_at, grid));
             }
             let scatter = vec![
                 [

@@ -4376,6 +4376,19 @@ where
             bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, out)
         })
     }
+    fn rms_norm_blocks(
+        &mut self,
+        src: BufferId,
+        rows: usize,
+        width: usize,
+        at: Vec<[usize; 2]>,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rms_norm_blocks", |bf, s, m| {
+            bf.rms_norm_blocks(s, m.id(src)?, rows, width, &at, m.opt(gamma)?, eps)
+        })
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         if let Some(r) = self.split_argmax(a)? {
             return Ok(r);

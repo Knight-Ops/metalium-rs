@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B: the online attention's SFPU steps trimmed, bit for bit, four layers, kept](#qwen4-35b-a3b-the-online-attentions-sfpu-steps-trimmed-bit-for-bit-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | the scale folded into the queries, the combine's column steps in column 0, exp over non-positive arguments, `a` and `c` whole once a head: a block job executes 34% fewer SFPU instructions; op 514 -1.675 ms, the chunk -1.71 ms (-1.2%), the same tokens |
+| [Qwen4-35B-A3B: RMSNorms reading their heads where they lie (R1-general, stage 1a), four layers, kept](#qwen4-35b-a3b-rmsnorms-reading-their-heads-where-they-lie-r1-general-stage-1a-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | q / k and DeltaNet-output norms on head views, no reshape copy: chunk replay -2.25% at 4L; the WY op's transposed read killed; stages 2-4 killed or not built |
 | [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
 | [B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed](#bs-requests-by-layout-channel-banded-elementwise-reads-and-gathers-from-dense-rows-probed-2026-12-22-card-0) | 2026-12-22 | lone tiles at 120 units: BFP8 204, BF16 299, F32 380 GB/s; bands of 4-8 reach 430-459. Worth under 1% of Qwen4's prefill (expert products at their bytes floor), not built; dense-row gathers 3.1x at 1,024 rows x 8 picks, none at 1 pick |
 | [Light ops on the SFPU against ElementwiseMode::Matrix, and their counters](#light-ops-on-the-sfpu-against-elementwisemodematrix-and-their-counters-2026-12-22-card-1) | 2026-12-22 | mul/add at [1024, 4096]: Matrix loses (F32 +9-13%); light ops are feed-bound, exp / silu*y math-bound |
@@ -658,6 +659,56 @@ trims, B with them. On #200's balance (`dfcd0ca7`).
 - Runs: trim-screen (log `target/session-2026-12-19-overseer/trim-screen-outer.log`), trim-screen2 `1797944378` /
   `1797944583` / `1797944790` / `1797945002`, trim-ab2 (log `target/session-2026-12-19-overseer/trim-ab2-outer.log`).
 - Left: the `O` rescale's `MUL` (4,320) and the score steps (mask fill 4,224, exp 28,592) are most of what remains.
+
+## Qwen4-35B-A3B: RMSNorms reading their heads where they lie (R1-general, stage 1a), four layers, kept (2026-12-22, card 1)
+
+The grouped RMSNorm (`tensor::row_statistic_apply_from`, `RowSource::Blocks`; `Session::rms_norm_grouped_blocks_as`;
+`burn_tt::rms_norm_heads`) now reads each head as a tile-aligned block of its parent. Before, a view of heads reached
+it as a `float_reshape` copy. Two sites take it:
+- attention's q / k norms, on head slices of the joined projection;
+- the DeltaNet gated norm, on the rule's head-major output.
+
+Movement only: bit for bit the copy's norm, within step370's bound of burn-flex (gate `step422_heads_read_in_place`,
+with negative controls and refusals). R1-general's other stages are in the outcomes below; spec in the 2026-12-18
+session tree, `restores/r1-general-spec.md`.
+
+**Plan** (calibrated model, 4L, c1024, len 9,216, against #208's plan): -3.84 ms a 4L chunk, 601 -> 572 ops,
+busiest-unit entries 129,587 -> 118,867. That figure included step 1b: the delta rule's WY op reading `Kd` transposed
+(`READ_RUN` bit 3) instead of its `Kd^T` copy, priced -1.12 ms.
+
+**First screen** (card 1, default-detail profiles, gate-only knob `TT_PROBE_R1G`, since deleted; off / on / off / on
+`1797947071` / `1797947270` / `1797947466` / `1797947665`):
+- The chunk replay went 144.28 -> 142.89 ms, only -1.39.
+- By op wall, the WY op went **1,748 -> 2,735 us a DeltaNet layer**, against the 376 us copy it replaced.
+- The cause: the mover's transposed read lands everything before it, then transposes each tile's 1,024 words in scalar
+  code (`transpose_from_scratch`), ~7.7 us a tile on the WY op's in-order chain.
+- **Step 1b was killed** (failed-approaches). Plans price a transposed read as a plain one; it needs pricing as a
+  landing barrier plus ~7-8 us a tile in an in-order chain.
+- Measure by op wall (`ops.tsv` span): the busiest-unit work (`waits.tsv`) gives the WY op, timed whole, none.
+
+**Stage 1a screen** (`94b806c5`, card 1, Qwen4 first four layers, cache 9,216, 1,024-row chunks, one-chunk prefills,
+110 a run, pinned blocks, performance contract, default-detail profiles):
+
+| arm | run | chunk replay, card wall median (ms) |
+|---|---|--:|
+| off | `1797948710` | 144.28 |
+| on | `1797948914` | 141.05 |
+| off | `1797949108` | 144.30 |
+| on | `1797949306` | 141.06 |
+
+- The replay goes **144.29 -> 141.05 ms (-3.24 ms, -2.25%)**, against a filed -3.1 (card / filed 1.05).
+- attn.core -2.73 (filed -2.71), attn.index -0.37 (-0.29), deltanet.out -0.19 (-0.20).
+- No other section moves over 0.06 ms.
+- At 40 layers (10 attention layers, 30 DeltaNet): ~-27 -3.7 -1.9 ≈ **-32 ms a 1,024-row chunk (~2.4%)**.
+
+**R1-general's other stages:**
+- **Stage 2** (grouped `q` / `k` read in place, not widened) was built and ttsim-gated, and **killed on the plan**:
+  +0.20 ms modelled. The consumer lost its fusion, and the column repacks moved rather than went (failed-approaches;
+  local branch `probe/r1g-stage2-killed`).
+- **Stage 3** (two-sided and mask broadcasts) was sized at ~0.8-1.0 of a filed 1.8 ms modelled. It needs new SFPU forms
+  with both operands broadcast and would move repacks: not built. Its ops are per-layer constants (masks, position
+  grids), for a capture-time reuse instead.
+- **Stage 4** (2-D products and casts as blocks) has no copies left in the chunk trace: nothing to build.
 
 ## Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept (2026-12-22, card 0)
 

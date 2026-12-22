@@ -244,6 +244,15 @@ impl<B: Backend> CenteredNorm<B> {
     pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
         let dtype = x.dtype();
         let scale = self.scale();
+        // Heads `[n, t, heads, d]` that are tile-aligned blocks of one buffer (a chunk's q and k
+        // heads of the joined projection): normed where they lie, no copy of the view first
+        // (`burn_tt::rms_norm_heads`, R1-general); a decode step's heads are not such blocks.
+        if D == 4 {
+            let x4 = Tensor::<B, 4>::from_primitive(x.clone().into_primitive());
+            if let Some(y) = burn_tt::rms_norm_heads(&x4, &scale, self.eps) {
+                return Tensor::<B, D>::from_primitive(y.into_primitive());
+            }
+        }
         if let Some(y) = burn_tt::rms_norm(&x, &scale, self.eps) {
             return y;
         }
@@ -300,6 +309,19 @@ impl<B: Backend> GatedNorm<B> {
     /// [`Self::forward`] over token-major rows `[n, t, heads width]` of `x` and `z`: on the card one
     /// grouped norm in groups of `width` (`burn_tt::rms_norm_grouped`, gamma `weight_heads`), so
     /// neither `x`, `z` nor the result is laid out by head; else the heads' norms as rows.
+    /// [`Self::forward_grouped`] over heads `x` `[n, t, heads, width]` read where they lie
+    /// (`burn_tt::rms_norm_heads`, gamma `weight_heads`), `z` and the result `[n, t, heads
+    /// width]`; `None` where the heads are not tile-aligned blocks of one buffer.
+    fn forward_heads(&self, x: Tensor<B, 4>, z: Tensor<B, 3>) -> Option<Tensor<B, 3>> {
+        let [n, t, heads, width] = x.dims();
+        let w = self.weight_heads.as_ref().map(Param::val)?;
+        if x.dtype() != DType::F32 || w.dtype() != DType::F32 {
+            return None;
+        }
+        let normed = burn_tt::rms_norm_heads(&x, &w, self.eps)?.reshape([n, t, heads * width]);
+        Some(self.gate(z) * normed)
+    }
+
     fn forward_grouped(&self, x: Tensor<B, 3>, z: Tensor<B, 3>, heads: usize) -> Tensor<B, 3> {
         let [n, t, cols] = x.dims();
         let width = cols / heads;
@@ -988,8 +1010,18 @@ impl<B: Backend> GatedDeltaNet<B> {
         // token's 32 heads fill a tile row, where its one row would be 1/32 of each of
         // `value_dim / 32` tiles (+0.27 ms a four-layer step on the card).
         let out = if t >= GROUPED_NORM_ROWS {
-            let out = out.reshape([n, t, value_dim]);
-            self.norm.forward_grouped(out.cast(stream), z, vh)
+            // The rule's head-major heads normed where they lie (`burn_tt::rms_norm_heads`,
+            // R1-general: no token-major copy first), else that copy and the grouped norm.
+            let heads = (out.dtype() == stream)
+                .then(|| self.norm.forward_heads(out.clone(), z.clone()))
+                .flatten();
+            match heads {
+                Some(y) => y,
+                None => {
+                    let out = out.reshape([n, t, value_dim]);
+                    self.norm.forward_grouped(out.cast(stream), z, vh)
+                }
+            }
         } else {
             let z = z.reshape([n, t, vh, vd]);
             self.norm
@@ -1303,6 +1335,7 @@ pub fn delta_blocks_wide<B: Backend>(
 /// [`DeltaBlocks`] from the wide part's tensors before `T`: `T` from [`unit_lower_inverse`] (power
 /// products on blocks of up to 4 rows), `W` and `U` one product of it.
 fn blocks_from<B: Backend>(x: Wide<B>) -> DeltaBlocks<B> {
+    let kdt = x.kdt();
     let [n, h, c, kd] = x.rw.dims();
     let vd = x.ru.dims()[3];
     let vh = x.vh;
@@ -1318,7 +1351,7 @@ fn blocks_from<B: Backend>(x: Wide<B>) -> DeltaBlocks<B> {
         u: u.reshape([n, vh, tp, vd]),
         qg: x.qg,
         p: x.p,
-        kdt: x.kdt,
+        kdt,
         gamma: x.gamma,
     }
 }
@@ -1350,9 +1383,21 @@ struct Wide<B: Backend> {
     ru: Tensor<B, 4>,
     qg: Tensor<B, 4>,
     p: Tensor<B, 4>,
-    kdt: Tensor<B, 4>,
+    /// `Kd` per block, `[n, vh nb, 32, kd]`: `Kd^T` is its blocks transposed ([`Wide::kdt`]).
+    kd: Tensor<B, 4>,
     gamma: Tensor<B, 4>,
     vh: usize,
+}
+
+impl<B: Backend> Wide<B> {
+    /// `Kd^T` stacked, `[n, vh, nb kd, 32]`: each block's `Kd` transposed (a copy).
+    fn kdt(&self) -> Tensor<B, 4> {
+        let [n, h, c, kd] = self.kd.dims();
+        self.kd
+            .clone()
+            .swap_dims(2, 3)
+            .reshape([n, self.vh, h / self.vh * kd, c])
+    }
 }
 
 /// Everything of the wide part but `T` and its products.
@@ -1440,14 +1485,13 @@ fn wy_wide<B: Backend>(
     let last = big_g.clone().slice([0..n, 0..h, C - 1..C]);
     let gamma = last.clone().exp().expand([n, h, C]).reshape([n, vh, tp, 1]);
     let tail = (last.expand([n, h, C]) - big_g).exp().unsqueeze_dim::<4>(3);
-    let kdt = (k * tail).swap_dims(2, 3).reshape([n, vh, nb * kd, C]);
     Wide {
         a,
         rw: kbeta * grow,
         ru: (v * bb.clone().reshape([n, vh, nb, C, 1])).reshape([n, h, C, vd]),
         qg: qg.reshape([n, vh, tp, kd]),
         p: p.reshape([n, vh, tp, C]),
-        kdt,
+        kd: k * tail,
         gamma,
         vh,
     }
@@ -1469,6 +1513,7 @@ pub fn delta_wy_wide<B: Backend>(
 
 /// [`DeltaWy`] from the wide part's tensors before `T`.
 fn wy_from<B: Backend>(x: Wide<B>) -> DeltaWy<B> {
+    let kdt = x.kdt();
     let [n, h, c, kd] = x.rw.dims();
     let vd = x.ru.dims()[3];
     let tp = h / x.vh * c;
@@ -1478,7 +1523,7 @@ fn wy_from<B: Backend>(x: Wide<B>) -> DeltaWy<B> {
         ru: x.ru.reshape([n, x.vh, tp, vd]),
         qg: x.qg,
         p: x.p,
-        kdt: x.kdt,
+        kdt,
         gamma: x.gamma,
     }
 }
