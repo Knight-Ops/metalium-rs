@@ -331,8 +331,7 @@ pub fn causal_conv<B: burn_backend::Backend>(
 /// (`tt_kernels::causal_conv::Cols`), so a slice costs no copy.
 fn column_window(t: &TtTensor) -> (DramRef, Option<tt_kernels::causal_conv::Cols>) {
     let shape = t.shape().to_vec();
-    let window = wrappers_gone().then(|| super::block_view(t)).flatten();
-    let window = window.and_then(|(v, [rows, cols])| {
+    let window = super::block_view(t).and_then(|(v, [rows, cols])| {
         let plain = crate::views::plain_strides(&shape);
         let row_major = shape
             .iter()
@@ -361,15 +360,6 @@ fn column_window(t: &TtTensor) -> (DramRef, Option<tt_kernels::causal_conv::Cols
     }
 }
 
-/// Whether the convolution reads a column slice where it lies and a padded chunk's carry runs as
-/// one op ([`column_window`], [`window_rows`]): on unless `TT_PROBE_CONV_WRAPPERS=0`, which
-/// restores the slice's copy and the composed carry for the card A/B
-/// (perf/conv-wrappers). Gate-only: deleted with the A/B's verdict.
-fn wrappers_gone() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_PROBE_CONV_WRAPPERS").map_or(true, |v| v != "0"))
-}
-
 /// The rows of a short convolution's window `[state, x]` (`state` `[1, past, c]`, `x` `[1, t,
 /// c]`) that a padded chunk's next state takes, `rows` (`[past]`, window positions, ascending:
 /// the `past` before the chunk's padding), and, on the card, the one op's index tile
@@ -394,8 +384,7 @@ impl<B: burn_backend::Backend> WindowRows<B> {
         let card = TypeId::of::<B>() == TypeId::of::<crate::TtBackend>();
         #[cfg(feature = "fusion")]
         let card = card || TypeId::of::<B>() == TypeId::of::<crate::Tt>();
-        let takes =
-            card && wrappers_gone() && (1..=tt_kernels::causal_conv::MAX_CARRY).contains(&past);
+        let takes = card && (1..=tt_kernels::causal_conv::MAX_CARRY).contains(&past);
         let index = takes.then(|| {
             let device = rows.device();
             let from_x = rows.clone().sub_scalar(past as i64).clamp_min(0);
