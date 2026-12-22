@@ -337,7 +337,9 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// (`ProfileOptions::entries`; ~94 cycles an entry, so ops bound by entries run slower),
 /// `TT_PROFILE_COUNTERS=<set>` for the tile counters RISCV NC reads at
 /// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`), at the default detail
-/// (B's stamps as without them, NC's entry log added) or the pipeline one.
+/// (B's stamps as without them, NC's entry log added) or the pipeline one, `TT_PROFILE_FROM=<op>`
+/// for the op each trace's windows start at (an index in `ops.tsv`, or a label or section:
+/// `ProfileOptions::from`).
 ///
 /// # Panics
 ///
@@ -365,6 +367,14 @@ pub fn options_from_env() -> ProfileOptions {
         totals: std::env::var("TT_PROFILE_TOTALS").as_deref() != Ok("0"),
         entries: std::env::var("TT_PROFILE_ENTRIES").as_deref() == Ok("1"),
         counters,
+        from: std::env::var("TT_PROFILE_FROM")
+            .ok()
+            .map(|v| match v.parse() {
+                Ok(k) => tt_kernels::profile_mode::WindowFrom::Op(k),
+                Err(_) => {
+                    tt_kernels::profile_mode::WindowFrom::Named(Box::leak(v.into_boxed_str()))
+                }
+            }),
         ..ProfileOptions::default()
     }
 }

@@ -265,6 +265,12 @@ cut short: every op still gets its row, and a trace of many tiny ops (a decode s
 2026-12-22, when the table held 45 rows and windows were not capped by it. Should a row still not fit, the summary says how
 many were lost ("rows did not fit the table"), and those ops are missing from the tables above, not shown as zero.
 
+**Reaching the ops you want in a long trace: `TT_PROFILE_FROM`.** A replay stamps one window, the next replay the next, so
+the ops at the end of a long trace (a 40-layer chunk's last layers, an op that appears late) are stamped only after a window
+over everything before them. `TT_PROFILE_FROM=<op>` starts each trace's windows at that op and wraps back to it: an index
+(`op` in `ops.tsv`), or a label or a `TT_SECTIONS` section (its first op). The ops before it are never stamped, and the
+summary says so beside the tables rather than leaving them out silently. Their whole time is still in the replay's wall.
+
 **Which requests did that time go to?** Below the classes of ops, the report counts what the slowest unit asked for in
 each op: its reads from memory by size (64 bytes or less, to 1 KB, to a tile, larger), with those that are entries of their
 own told from those a record expands, and its moves within L1, its copies and its credits. The counts come from the trace, so
