@@ -350,8 +350,39 @@ fn what_an_entry_costs_alone() {
         };
         // Output batches already written out: nothing to wait for.
         let out = d.read32(&w, t, tt_isa::dataflow::OUTPUT + 4).unwrap() & 0xffff;
+        // A record of four whole tiles from GDDR, as they lie (its reads planned) and transposed (each
+        // through `exec`, then rearranged): a record's start and moves.
+        let tensor = record::TensorRef {
+            n: 8,
+            channels: std::array::from_fn(|c| c as u8),
+            base: [(300 << 20) + 0x200_0000; 8],
+            first: 0,
+            ct: 4,
+            col_tiles: 0,
+            slot: 0,
+        }
+        .encode();
+        let read_run = |flags: u32, ct: u32| {
+            vec![
+                [record::READ_RUN, 0, 4, DST, flags, ct, 0, 0],
+                tensor[0],
+                tensor[1],
+            ]
+        };
         // Each kind with the sum its own time goes to (`bt::of_entry`): a wait's is in none.
         type Entry<'a> = (&'a str, Option<What>, &'a dyn Fn(u32) -> [u32; 8]);
+        let records: [(&str, u32, Vec<[u32; 8]>); 2] = [
+            (
+                "record: 4 tiles read as they lie (a move)",
+                4,
+                read_run(0, 4),
+            ),
+            (
+                "record: 4 tiles read transposed (a move)",
+                4,
+                read_run(8, 1),
+            ),
+        ];
         let kinds: [Entry; 11] = [
             ("copy 2 words", Some(What::Copies), &|_| copy(2)),
             ("copy 16 words", Some(What::Copies), &|_| copy(16)),
@@ -432,6 +463,34 @@ fn what_an_entry_costs_alone() {
             );
             // What B does between entries to add up their time.
             assert!(rest > 0.0, "{name}: {told:?}");
+        }
+        // The records, a move: their own time (meter on) and their whole cost (meter off).
+        for (name, moves, rec) in &records {
+            let mut cost = |word: u32, at: &mut u32| -> f64 {
+                let mut got = Vec::new();
+                for n in [25u32, 50] {
+                    d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+                    let mut list = vec![barrier(*at)];
+                    for _ in 0..n {
+                        list.extend(rec.iter().copied());
+                    }
+                    list.push(barrier(*at + 1));
+                    *at += 2;
+                    run_with(d, &w, &mut b, &list, word);
+                    let (rows, lost) = read_rows(d, &w);
+                    assert_eq!((rows.len(), lost), (2, 0), "{name}");
+                    let r = &rows[1];
+                    got.push(match word & dm::trace_mode::ENTRIES {
+                        0 => r.arrived.wrapping_sub(r.released),
+                        _ => r.sums[What::Records as usize],
+                    });
+                }
+                (f64::from(got[1]) - f64::from(got[0])) / f64::from(25 * moves)
+            };
+            let own = cost(dm::trace_mode::TOTALS | dm::trace_mode::ENTRIES, &mut at);
+            let whole = cost(dm::trace_mode::TOTALS, &mut at);
+            assert!(own > 0.0 && whole > 0.0, "{name}");
+            eprintln!("{name}: {own:.1} | | | {whole:.1}");
         }
         b.stop(d, &w).unwrap();
     });
