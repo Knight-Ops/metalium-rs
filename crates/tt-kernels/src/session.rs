@@ -15294,12 +15294,14 @@ impl<T: Transport> Session<T> {
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(chains.len()).max(1);
-        // The balance (gate-only, `attention::probe_online_split`): the chains past the units'
-        // last whole round would give some units one chain more than the rest. Each is cut into
-        // as many pieces of its blocks as the units leave for it, the pieces dealt after the
-        // whole chains (one a unit), and a second op merges each chain's pieces.
+        // The balance: the chains past the units' last whole round would give some units one
+        // chain more than the rest, and the op is as long as its busiest unit. Each is cut into as
+        // many pieces of its blocks as the units leave for it, the pieces dealt after the whole
+        // chains (one a unit), and a second op merges each chain's pieces (card 0, Qwen4 four
+        // layers, 1,024-row chunks: -30.7 ms an 8k prefill, attn-ab 2026-12-22). Performance
+        // contract only: the online attention is refused under the reference contract.
         let (chains, merges) = match chains.len() % units {
-            extra if extra > 0 && chains.len() > units && crate::attention::online_split() => {
+            extra if extra > 0 && chains.len() > units => {
                 let whole = chains.len() - extra;
                 let mut cut: Vec<crate::attention::OnlineChain> = chains[..whole].to_vec();
                 let mut merges = Vec::new();

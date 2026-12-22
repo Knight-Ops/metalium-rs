@@ -2162,32 +2162,6 @@ pub fn online_partial_cols(dv: usize) -> usize {
     dv + 64
 }
 
-/// Whether a long chain list is dealt whole (`Some(false)`), or the chains past the units' last
-/// whole round split into pieces over the units (`Some(true)`); `None`: `TT_PROBE_ONLINE_SPLIT=1`
-/// says. Gate-only (`Session::attention_online`'s balance, perf/attn-online-balance), off by
-/// default until its card A/B decides.
-static ONLINE_SPLIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Set the online attention's split (`None`: the environment's `TT_PROBE_ONLINE_SPLIT`).
-#[doc(hidden)]
-pub fn probe_online_split(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    ONLINE_SPLIT.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether [`probe_online_split`] (or the environment) splits.
-pub(crate) fn online_split() -> bool {
-    match ONLINE_SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => std::env::var("TT_PROBE_ONLINE_SPLIT").is_ok_and(|v| v == "1"),
-    }
-}
-
 /// The negative control of the split's gate: each merge leaves its last piece out (**results
 /// wrong**).
 static MERGE_DROP_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

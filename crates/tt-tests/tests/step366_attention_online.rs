@@ -283,7 +283,7 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
     })
 }
 
-/// The balance (`tt_kernels::attention::probe_online_split`, gate-only): six chains on four units,
+/// The balance (`Session::attention_online`): six chains on four units,
 /// the two past the units' whole round each cut into two pieces of its blocks, dealt one a unit after
 /// the whole chains, and a second op merging each chain's pieces with the op's own combine steps.
 /// Held to the same derived bound as a whole chain: a block's weight goes through no more
@@ -294,10 +294,7 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
 fn chains_split_over_the_units_are_combined_within_the_bound() {
     with_device(config(), |d| {
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
-            use tt_kernels::attention::{
-                online_merges, probe_online_merge_drop_last, probe_online_split,
-            };
-            probe_online_split(Some(true));
+            use tt_kernels::attention::{online_merges, probe_online_merge_drop_last};
             // Chains of four heads, three tile rows each of two key/value heads: six chains on
             // four units, four blocks of 64 each.
             let c = case(&d, 2, 4, 96, 256, 64, 120, false, 11);
@@ -315,7 +312,6 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
                 "{}: a merge without its last piece gave the same rows",
                 c.what
             );
-            probe_online_split(Some(false));
         })
     })
 }
