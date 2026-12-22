@@ -5,7 +5,9 @@
 //! That is either the B mover fetching, decoding and checking each entry, or the 64-byte NoC read
 //! itself. Three paths move the same bytes:
 //!
-//! - **gather**: `Session::gather_rows`, one host-built `READ` entry per face row;
+//! - **gather**: `Session::gather_rows`, one host-built `READ` entry per face row (since
+//!   2026-12-22 a permutation of whole tile rows is read a tile at a time, so the gather's face-row
+//!   cost is measured on the scattered rows);
 //! - **select**: `Session::select_rows`, one `record::SELECT_ROWS` (two list entries) per staged
 //!   group of up to 24 output tiles, which B expands on the card into the same 64-byte face-row
 //!   reads, its indices in L1 (F32: 32-bit datums, so no aside region);
@@ -322,7 +324,11 @@ fn the_three_paths_move_the_same_rows_bit_for_bit() {
                     entries as f64 / c.face_rows() as f64
                 );
                 match path {
-                    // At least one entry a face row.
+                    // At least one entry a face row; whole tile rows in order are read a tile at
+                    // a time (the gather's whole-tile read, `step411_expand_once`).
+                    Path::Gather if pick == Pick::TileRows => {
+                        assert!(8 * entries <= c.face_rows(), "{entries} entries")
+                    }
                     Path::Gather => assert!(entries >= c.face_rows(), "{entries} entries"),
                     // A record per tile group: far fewer entries than face rows (at these
                     // sizes, one tile a unit, its index read and chunk padding weigh most).
