@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed](#bs-requests-by-layout-channel-banded-elementwise-reads-and-gathers-from-dense-rows-probed-2026-12-22-card-0) | 2026-12-22 | BF16 bands of 4-7 tiles in one channel: 299 -> 430-459 GB/s at 120 units (kept as a direction); F32 only -16% (dropped); dense-row gathers 3.1x at 1,024 rows x 8 picks, none at 1 pick |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
@@ -600,6 +601,47 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed (2026-12-22, card 0)
+
+Two probes for a mover-record design that would let B take larger, fewer requests (stage 2 of the per-entry costs work,
+`target/session-2026-12-22-mover/stage2-pattern-records.md`), each with a kill line filed first. Neither changes the
+firmware: both use entries B already runs. Host-timed while other host work ran; the spreads below hold the verdicts.
+
+**P1: an elementwise operand in channel bands** (`silicon_probe_read_cost::banded_reads`, run `1797927610`). Each unit reads
+its share as plain `READ`s of `k` tiles lying together in one channel, the bands taking the channels in turn (`k` = 1 is
+today's tile-interleaved layout); every run's bytes are checked, and `step386` checks every list on ttsim against a control
+that moves a read to the wrong channel. Wall cycles a tile at 120 units (card GB/s):
+
+| | 1 tile a read | 2 / 4 tiles | 3 / 7 tiles |
+|---|--:|--:|--:|
+| F32 (4,160 B a tile) | 1,775 (380) | 1,537 (439) | 1,486 (454), -16% |
+| BF16 (2,176 B a tile) | 1,143 (299) | 795 (430), -30% | 745 (459), -35% |
+
+The kill line was a cut under 25% for both F32 at 3 tiles and BF16 at 4: **BF16 passes, F32 does not.** At 120 units it is a
+bandwidth gain (the card tops out near 459 GB/s at any size), and BF16's 2 KiB requests are the ones that fall short of it.
+With fewer units it is an issue gain: at 8 and 32 units F32 cuts 59% and 33%, BF16 74% and 52%. p10-p90 spreads are 2-4%
+(F32 at 2 tiles 11%); BF16 at 4 tiles cuts 27.8% even from k=1's p10 to its own p90. One unit's rows are not valid: a pass
+(~75 us) is no longer than the idle baseline's jitter that is taken off it.
+
+**P2: picking rows from a dense-row copy of a table** (`step368_dense_select::how_long_a_gather_from_dense_rows_takes`, run
+`1797927546`, 120 units, traced replay, host-timed), against the face-row reads `select_rows` makes:
+
+| rows | picks a row | face rows | dense rows | ratio |
+|--:|--:|--:|--:|--:|
+| 256 | 1 | 238 us | 252 us | 0.94x |
+| 256 | 8 | 682 us | 358 us | 1.9x |
+| 1,024 | 1 | 392 us | 310 us | 1.27x |
+| 1,024 | 8 | 1,990 us | 649 us | **3.07x** |
+
+Each includes a replay's fixed ~200-240 us; without it, 1,024 rows by 8 picks is ~4x and 256 by 8 ~3x. The kill line was
+under 3x at 8 picks a row: **a pass for large tables picked many times a row, none for a pick a row.** The dense copy
+(`Session::dense_rows_copy`, split out of `select_rows_dense`) is not counted: once for a weight table, every use for an
+activation.
+
+- **What it decides:** a pattern record that reads BF16 operands in channel bands of 4-7 tiles, and dense rows for large
+  tables picked often (embeddings, expert weights), not per-step activations; F32 banding is not worth a layout change at
+  full width. No contract applies (data movement only; every byte checked).
 
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 
