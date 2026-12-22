@@ -682,25 +682,30 @@ const R_READ: usize = 64;
 /// `down` (`[S H, R_READ]`), `inject` (`[S H, S]`) and `up` (`[R_READ, S H]`) as stored BFP8
 /// weights.
 fn read_weights(s: &mut Session<Transport<'_>>, seed: u64) -> [tt_kernels::tensor::DramTensor; 3] {
+    weights_of(s, seed, H, R_READ)
+}
+
+/// `down` (`[S h, r]`), `inject` (`[S h, S]`) and `up` (`[r, S h]`), BFP8.
+fn weights_of(
+    s: &mut Session<Transport<'_>>,
+    seed: u64,
+    h: usize,
+    r: usize,
+) -> [tt_kernels::tensor::DramTensor; 3] {
     let small = |seed, n, by: f32| -> Vec<f32> {
         floats(&data(seed, n, false))
             .into_iter()
             .map(|v| v / by)
             .collect()
     };
-    let w = S * H;
+    let w = S * h;
     [
-        s.upload_bfp(&small(seed, w * R_READ, 64.0), w, R_READ, BfpFormat::Bfp8)
+        s.upload_bfp(&small(seed, w * r, 64.0), w, r, BfpFormat::Bfp8)
             .unwrap(),
         s.upload_bfp(&small(seed + 1, w * S, 64.0), w, S, BfpFormat::Bfp8)
             .unwrap(),
-        s.upload_bfp(
-            &small(seed + 2, R_READ * w, 16.0),
-            R_READ,
-            w,
-            BfpFormat::Bfp8,
-        )
-        .unwrap(),
+        s.upload_bfp(&small(seed + 2, r * w, 16.0), r, w, BfpFormat::Bfp8)
+            .unwrap(),
     ]
 }
 
@@ -779,6 +784,17 @@ fn fused_read(
     k: usize,
     w: &[tt_kernels::tensor::DramTensor; 3],
 ) -> Option<([Vec<u32>; 3], bool)> {
+    fused_read_as(s, i, k, w, false)
+}
+
+/// [`fused_read`], `traced`: captured in a trace and replayed.
+fn fused_read_as(
+    s: &mut Session<Transport<'_>>,
+    i: &Inputs,
+    k: usize,
+    w: &[tt_kernels::tensor::DramTensor; 3],
+    traced: bool,
+) -> Option<([Vec<u32>; 3], bool)> {
     let (r, h) = (i.rows, i.h);
     let x = s.upload(&floats(&i.x), r, S * h).unwrap();
     let y = s.upload(&floats(&i.y), r, h).unwrap();
@@ -798,7 +814,12 @@ fn fused_read(
         route: SrcRoute::Tf32FromFp32,
         fidelity: Fidelity::HiFi4,
     };
-    let out = s.hyper_boundary(&b, k, Some(mix)).unwrap()?;
+    let out = if traced {
+        // Captured, replayed twice, and read after the replays (`time_trace`).
+        time_trace(s, 2, |s| s.hyper_boundary(&b, k, Some(mix)).unwrap()).0?
+    } else {
+        s.hyper_boundary(&b, k, Some(mix)).unwrap()?
+    };
     assert!(
         out.low.is_none() && out.injected.is_none() && out.gated.is_none(),
         "the read's intermediates given back"
@@ -933,6 +954,58 @@ fn the_models_footprint_lowers() {
     });
 }
 
+/// The read against its composition (`x'`, `mixed`, `weights`), eager and traced, at `rows` rows
+/// of `h` a stream, a rank of `r`, groups of `k`, under each block of `blocks`.
+fn read_agrees(rows: usize, h: usize, r: usize, ks: &[usize], blocks: &[[usize; 3]], seed: u64) {
+    with_session(120, |s| {
+        let w = weights_of(s, seed, h, r);
+        let i = inputs_of(rows, h, seed + 1);
+        for &block in blocks {
+            s.set_block_stream(BlockStream::Fixed(block));
+            let (x, xn) = composed(s, &i);
+            let (mixed, weights) = composed_read(s, &i, &xn, &w);
+            for &k in ks {
+                for traced in [false, true] {
+                    let what = format!(
+                        "{rows} rows, h {h}, r {r}, k {k}, block {block:?}, traced {traced}"
+                    );
+                    let ([fx, fmixed, fweights], _) =
+                        fused_read_as(s, &i, k, &w, traced).expect("placed");
+                    let d = [
+                        first_difference(&fx, &x),
+                        first_difference(&fmixed, &mixed),
+                        first_difference(&fweights, &weights),
+                    ];
+                    eprintln!("{what}: first differences x', mixed, weights {d:?}");
+                    assert_eq!(d, [None, None, None], "{what}");
+                }
+            }
+        }
+        s.set_block_stream(BlockStream::Auto);
+    });
+}
+
+/// The whole read, captured and replayed, keeps the composition's bits (the gate's sizes).
+#[test]
+fn a_traced_read_replays_the_compositions_bits() {
+    read_agrees(64, H, R_READ, &[3, 5], &[[2, 2, 4]], 51);
+}
+
+/// The whole read over a 1,024-row chunk, every group of the grid busy at once (the gate's
+/// width), eager and traced: the composition's bits.
+#[test]
+fn the_read_over_a_whole_chunk_is_the_compositions_bits() {
+    read_agrees(1024, H, R_READ, &[3], &[[2, 2, 4]], 81);
+}
+
+/// The whole read at Qwen4's width (4 streams of 2,048, a rank of 256, BFP8) with the card's
+/// `K` chunks (down's 16, up's 2: run `1797950419`'s pinned blocks), eager and traced: the
+/// composition's bits.
+#[test]
+fn the_read_at_the_models_width_is_the_compositions_bits() {
+    read_agrees(64, 2048, 256, &[3], &[[9, 2, 9], [2, 16, 5]], 61);
+}
+
 /// The model's write then read (`qwen4::hyper::write`, `HyperConnection::read` from 32 rows), as
 /// Burn ops: `[x', mixed, weights]`.
 #[allow(clippy::too_many_arguments)]
@@ -993,14 +1066,16 @@ where
             .with_storage(stored)
     };
     let (r, h) = (i.rows, i.h);
+    // The rank, from `down`'s length.
+    let rank = w[0].len() / (S * h);
     let x = t3(&i.x, [1, r, S * h]);
     let y = t3(&i.y, [1, r, h]);
     let wt = t3(&i.w, [1, r, S]);
     let scale =
         Tensor::<B, 1>::from_data(TensorData::new(floats(&i.scale), [S * h]), (d, DType::F32));
-    let down = t2(&w[0], [S * h, R_READ]);
+    let down = t2(&w[0], [S * h, rank]);
     let inject = t2(&w[1], [S * h, S]);
-    let up = t2(&w[2], [R_READ, S * h]);
+    let up = t2(&w[2], [rank, S * h]);
     burn_tt::set_hyper_boundary(k);
     let before = burn_tt::hyper_boundary_count();
     let traffic = burn_tt::tensor_traffic();
@@ -1012,7 +1087,7 @@ where
     // first use): no staged intermediate, nothing read back (on `Tt` the stream runs at the first
     // read, so this sees `TtBackend`'s).
     let moved = burn_tt::tensor_traffic() - traffic;
-    let inputs = 4 * (r * S * h + r * h + r * S + S * h + 2 * S * h * R_READ + S * h * S) as u64;
+    let inputs = 4 * (r * S * h + r * h + r * S + S * h + 2 * S * h * rank + S * h * S) as u64;
     assert!(
         moved.downloads == 0 && moved.uploaded <= inputs,
         "the boundary moved {moved:?} (its inputs are {inputs} bytes)"
@@ -1092,6 +1167,56 @@ fn through_burn_the_boundary_is_the_models_composition() {
                 );
             }
         }
+    });
+}
+
+/// Through Burn at Qwen4's width (4 streams of 2,048, a rank of 256, BFP8-stored weights) with
+/// the card's `K` chunks (up's 2, then down's 16), groups of 3: one op, the Burn composition's
+/// bits, on `TtBackend` and on `Tt`'s fusion stream.
+#[test]
+fn through_burn_at_the_models_width() {
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(120)),
+        budget: 1 << 40,
+        ..tt_tests::burn_device::Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let (h, r) = (2048, 256);
+        let small = |seed, n, by: f32| -> Vec<u32> {
+            floats(&data(seed, n, false))
+                .into_iter()
+                .map(|v| (v / by).to_bits())
+                .collect()
+        };
+        let wd = S * h;
+        let w = [
+            small(71, wd * r, 64.0),
+            small(72, wd * S, 64.0),
+            small(73, r * wd, 16.0),
+        ];
+        let stored = burn_tt::storage::StorageFormat::Bfp8;
+        let i = inputs_of(64, h, 74);
+        for block in [[9, 2, 9], [2, 16, 5]] {
+            burn_tt::set_block_stream(d, BlockStream::Fixed(block)).unwrap();
+            let (want, composed) = burn_boundary::<burn_tt::TtBackend>(&d, &i, &w, 0, stored);
+            assert!(!composed, "off: composed");
+            let (plain, native) = burn_boundary::<burn_tt::TtBackend>(&d, &i, &w, 3, stored);
+            let (fused, native_fused) = burn_boundary::<burn_tt::Tt>(&d, &i, &w, 3, stored);
+            let d_plain: Vec<_> = (0..3)
+                .map(|n| first_difference(&plain[n], &want[n]))
+                .collect();
+            let d_fused: Vec<_> = (0..3)
+                .map(|n| first_difference(&fused[n], &want[n]))
+                .collect();
+            eprintln!(
+                "block {block:?}: native {native}/{native_fused}; TtBackend {d_plain:?}, Tt {d_fused:?}; {}",
+                burn_tt::hyper_boundary_report()
+            );
+            assert!(native && native_fused, "one op, block {block:?}");
+            assert_eq!(d_plain, [None, None, None], "TtBackend, block {block:?}");
+            assert_eq!(d_fused, [None, None, None], "Tt, block {block:?}");
+        }
+        burn_tt::set_block_stream(d, BlockStream::Auto).unwrap();
     });
 }
 
