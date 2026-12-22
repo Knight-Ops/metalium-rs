@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
 | [Qwen4-35B-A3B: a select of the rows behind leading ones takes the row select, four layers, kept](#qwen4-35b-a3b-a-select-of-the-rows-behind-leading-ones-takes-the-row-select-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the n-gram state's `select(1, rows)` took the element gather (1.09 GB written, 7.7 ms a chunk); one row select: 8k steady prefill -57.8 ms (-3.6%), decode flat, same tokens |
@@ -597,6 +598,45 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept (2026-12-22, card 0)
+
+Every short convolution of a prompt chunk was composed: the state and the chunk concatenated into a window, then a
+`mul` and an `add` a tap, then `silu` (the Gated DeltaNet's, `short_conv::silu`) or the n-gram layer's (PLE,
+`PleLayer::convolve`, dilation 3). Profile `1797900339` put them at 5.03 ms a DeltaNet layer's 1,024-row chunk and
+6.36 ms the PLE layer's, about 21.5 ms of a four-layer chunk's ~175 ms (12%). `tt_kernels::causal_conv` is the one op:
+unpacker 0 aims each tap's shifted rows straight at `Dst` by its input counters (four words a run of face rows, the
+counters' silicon note of the same date), the window is never built, and T1 runs the taps, the sum and the epilogue
+(`SILU`, or a residual `x + y` divided by a scale) per row group. A job runs down a tile column, its first tile's past
+rows read from the carried state. It is bit for bit the composition it replaces (step393, reference contract; every
+shape against the composed ops, a ragged output into a sum, refusals for what it does not take: n > 1, not F32, taps
+outside 2..=4, a past over 32 rows). The state's next value no longer needs the window: `short_conv::advance_past`
+shifts it in place, or for a padded chunk selects its rows from the state and the chunk.
+
+Prediction (filed before the run): steady prefill 7-12% faster, kill under 1%; the DeltaNet op 0.25-0.6 ms a
+layer-chunk, the PLE one 0.3-0.7, kill above 1.5 ms.
+
+Four layers, cache 9,216, an 8,192-token prompt in 1,024-row chunks, three prefills and eight decode steps an arm,
+unprofiled, A B B A on one build; A composes the convolutions (`burn_tt::set_causal_conv(false)`, through a bench knob
+since deleted), B runs the op:
+
+| | A (composed) | B (one op) | change |
+|---|---|---|---|
+| steady prefill of 8,192 tokens, ms (median of 2) | 1,393.7 / 1,392.8 | 1,255.7 / 1,255.1 | **-9.9%** |
+| first prefill, ms | 1,534.4 / 1,548.7 | 1,409.5 / 1,402.7 | -8.8% |
+| decode step, ms | 8.57 / 8.65 | 8.57 / 8.48 | flat |
+
+Every B prefill is under every A one; the tokens are the same in all four arms. Runs `1797904204` (A), `1797904441`
+(B), `1797904660` (B), `1797904759` (A); gates `1797903958` (step393 5/5, step318 4/4) and `1797904015` (step305's
+four layers eager and traced), card reset checked before and after. Performance contract.
+
+The profiled B (`1797904876`): the DeltaNet layer's conv op takes **467 us** a 1,024-row chunk (op 44, inside the
+prediction), fed by a 167 us copy of its slice of the joined input projection (op 43) and followed by the padded
+chunk's state carry, three small ops at 258 us (ops 45-47): 0.89 ms of what was 5.03. The PLE layer's op is past the
+profile's window (173 of the chunk trace's 598 ops are stamped), so it is not timed. By difference: the ABBA saves
+17.2 ms a chunk, three DeltaNet layers 4.1 ms each of it, which leaves ~4.8 ms for the PLE layer, so its op, the taps'
+transpose it makes a call and its carry together come to ~1.5 ms of the 6.36 (an inference, not a measurement). Next on this path: the slice copy (the op
+could read the strided slice) and the carry's three ops (one masked row select).
 
 ## Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept (2026-12-21, cards 0 and 1)
 

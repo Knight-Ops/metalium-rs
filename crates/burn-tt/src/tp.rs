@@ -4249,6 +4249,18 @@ where
             bf.l2_clip(s, m.id(a)?, eps, scale, cap)
         })
     }
+    fn causal_conv(
+        &mut self,
+        x: BufferId,
+        state: BufferId,
+        taps: BufferId,
+        dilation: usize,
+        epilogue: tt_kernels::causal_conv::Epilogue,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("causal_conv", |bf, s, m| {
+            bf.causal_conv(s, m.id(x)?, m.id(state)?, m.id(taps)?, dilation, epilogue)
+        })
+    }
     fn softmax_rows(
         &mut self,
         x: BufferId,

@@ -2381,6 +2381,41 @@ The rest is as the registers suggest. No first read is stale: all five banks rea
 after the selects (run `1797799471`). A bank's cycles can be read while it counts and rise between reads, about 55 cycles a read apart
 (run `1797799473`), so a sampler need not stop a bank to read it. A select leaves a stopped window's cycles as they are (run `1797799472`).
 
+## Unpacker 0's input X and Z counters aim a run of face rows, back to back (2026-12-22, card 0)
+
+The first silicon use of unpacker 0's *input* address counters to pick what an unpack reads (track 3B of the
+l1-dataflow plan, a causal convolution's shifted taps). With a flat descriptor, `FirstDatum = Z * XDim + X`
+(`UNPACR_Regular.md`): `SETADCXX` puts the run's first datum in channel 0's `X` and its last in channel 1's, `SETADC`
+channel 0 `Z` picks the source tile, and `SETADC` channel 1 `Y` with a 64-byte `Ystride` picks the `Dst` row. Four
+words a run and no configuration write. A tile row shifted down by `s` rows is at most eight such runs of whole face
+rows (`probe_conv_shift`).
+
+On card 0 the counters do what the specification says (`cargo xtask silicon --release --profile --device 0
+--include-ignored --filter probe_conv_shift`, run `1797901341`, card reset checked before and after). All 6 tests
+passed, every arm bit for bit against a raw-bit oracle: signed zeros, subnormals, infinities, NaN payloads, dilation 1
+and 3 shifts, a carried state's rows. Changing the counters straight after an `UNPACR` issues, with no wait for it to
+retire, is exact: each unpack latches its counters at issue. `adc_copy`'s rule (retire before changing a counter) is
+not needed for this. What a tile costs, cycles of T0 a shifted output tile:
+
+| Arm | Cycles a tile |
+|---|--:|
+| Kernel 4 window, dilation 1 (25 runs, 100 words) | 306.1 |
+| Kernel 4 window, dilation 3 | 306.0 |
+| Shift 1, counters (8 runs) | 114.2 |
+| Shift 1, counters, the runs replayed | 62.8 |
+| Shift 1, counters, each unpack retired first | 214.1 |
+| Kernel 4 window, a configuration write a run | 799.5 |
+| Shift 1, a configuration write a run | 272.1 |
+| Whole tile, configuration | 75.2 |
+| Whole tile, counters | 51.5 |
+
+So aiming runs by counters costs about 3 cycles a word; a configuration write a run costs 2.6 times as much. Words are
+what the unpack role pays (it is push-bound), so the replay buffer halves a short sequence's cost. The convolution
+op (`tt_kernels::causal_conv`) uses the counter path without replay: its unpack role stays far below its SFPU role.
+`XDim` is a tile slot's 1,040 datums there, so `Z` steps whole 4,160-byte slots: on card 0 that op is bit for bit
+its composition at every shape step393 takes (dilations 1, 3 and 16, kernels 2-4, ragged and carried chunks, run
+`1797903958`), and Qwen4's four layers through it produce the same tokens as the composition (runs `1797904204`-`1797904876`).
+
 ## The unpacker tileizes row-major rows into `Dst` at a plain tile's cost for FP32 (2026-12-22, card 0)
 
 One `UNPACR` with `Tileize_mode` reads 32 datums from each of 32 rows of a row-major matrix in L1, `RowStride` bytes

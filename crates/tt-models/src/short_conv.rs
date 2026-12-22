@@ -28,6 +28,44 @@ pub fn advance<B: Backend>(state: &mut Tensor<B, 3>, window: &Tensor<B, 3>, t: u
         .unwrap_or_else(|| window.clone().narrow(1, t, past));
 }
 
+/// `state` advanced past a step's `x` (`[n, t, c]`) without its window: the window's last `past`
+/// rows, or the rows `carry` selects of it (`[past]`, window positions), taken from `x` and the
+/// state where they lie -- the same rows, moved, so the bits [`advance`] or a `select` of the
+/// window would give. For a step whose window is never built ([`burn_tt::causal_conv`]). A step
+/// shorter than its state, without `carry`, builds the window (`past + t` rows) and advances
+/// that.
+pub fn advance_past<B: Backend>(
+    state: &mut Tensor<B, 3>,
+    x: Tensor<B, 3>,
+    carry: Option<&Tensor<B, 1, Int>>,
+) {
+    let [n, past, c] = state.dims();
+    let t = x.dims()[1];
+    match carry {
+        None if t >= past => {
+            *state = burn_tt::conv_state_shift(state, &x, t - past)
+                .unwrap_or_else(|| x.narrow(1, t - past, past));
+        }
+        None => {
+            let padded = window(state, x);
+            advance(state, &padded, t)
+        }
+        Some(rows) => {
+            // Window row `p` is `x`'s row `p - past`, or the state's row `p` below `past`.
+            let from_x = x.select(1, rows.clone().sub_scalar(past as i64).clamp_min(0));
+            let from_state = state
+                .clone()
+                .select(1, rows.clone().clamp_max(past as i64 - 1));
+            let carried = rows
+                .clone()
+                .lower_elem(past as i64)
+                .reshape([1, past, 1])
+                .expand([n, past, c]);
+            *state = from_x.mask_where(carried, from_state);
+        }
+    }
+}
+
 /// Inkling's short convolution (`Inkling2LoopShortConvolution`): a depthwise causal convolution
 /// of `x` (`[1, t, c]`) after the `kernel - 1` inputs in `state` (`[1, kernel - 1, c]`), whose
 /// taps are `taps` (`[1, kernel, c]`, row `j` the window's `j`th input, the oldest first) plus, for each token, `extra(j)` (`[1, t, c]`, the dynamic taps), plus `x`,
@@ -45,6 +83,14 @@ pub fn residual<B: Backend>(
     let [_, kernel, _] = taps.dims();
     let past = kernel - 1;
     let x = x.cast(DType::F32);
+    // A chunk's, as one op where the card takes it: the window never built.
+    if t > 1 && extra.is_none() {
+        let epilogue = burn_tt::ConvEpilogue::Residual(scale as f32);
+        if let Some(y) = burn_tt::causal_conv(&x, state, &taps, 1, epilogue) {
+            advance_past(state, x, carry);
+            return y;
+        }
+    }
     let padded = window(state, x.clone());
     let out = if t == 1 {
         let taps = match extra {
@@ -94,7 +140,17 @@ pub fn silu<B: Backend>(
     use burn::tensor::activation::silu;
     let [n, t, c] = x.dims();
     let [_, kernel, _] = taps.dims();
-    let padded = window(state, x.cast(taps.dtype()));
+    let x = x.cast(taps.dtype());
+    // A chunk's, as one op where the card takes it: the window never built. One token's keeps its
+    // sum over the window (another order).
+    if t > 1 {
+        let epilogue = burn_tt::ConvEpilogue::Silu;
+        if let Some(y) = burn_tt::causal_conv(&x, state, &taps, 1, epilogue) {
+            advance_past(state, x, carry);
+            return y;
+        }
+    }
+    let padded = window(state, x);
     let past = kernel - 1;
     // `out[i] = sum_j taps[j] padded[i + j]` (a cross-correlation, as `conv1d`): for one token,
     // its window times the taps summed over the window, two ops; for more, in tap order.
