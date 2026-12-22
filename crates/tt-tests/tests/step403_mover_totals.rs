@@ -407,7 +407,7 @@ fn what_an_entry_costs_alone() {
         let mut at = 1;
         eprintln!(
             "cycles an entry: its own | in no sum | register, room, land, copy, credits, loops, \
-             written | all of it, meter off"
+             written | all of it, meter off | the same traced (OPS, on a card)"
         );
         for (name, into, entry) in kinds {
             let mut told = Vec::new();
@@ -442,6 +442,37 @@ fn what_an_entry_costs_alone() {
                 busy.push(rows[1].arrived.wrapping_sub(rows[1].released));
             }
             let whole = each(busy[0], busy[1]);
+            // On a card, the same in a traced list (`trace_mode::OPS`, the profile mode's default
+            // detail, no window): what deciding whether to stamp each entry costs a profiled run,
+            // beyond its stamps (an entry of these kinds has none in `OPS`; the barriers do).
+            #[cfg(feature = "silicon")]
+            let traced = {
+                use tt_isa::mailbox::{TRACE_BUFFER, TRACE_BUFFER_BYTES};
+                let mut busy = Vec::new();
+                for n in [100u32, 200] {
+                    d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+                    d.configure_trace(&w, t, TRACE_BUFFER, TRACE_BUFFER_BYTES)
+                        .unwrap();
+                    d.write32(&w, t, Mover::B.at(dm::TRACE_WINDOW), 0).unwrap();
+                    let mut list = vec![barrier(at)];
+                    list.extend((0..n).map(entry));
+                    list.push(barrier(at + 1));
+                    at += 2;
+                    run_with(
+                        d,
+                        &w,
+                        &mut b,
+                        &list,
+                        dm::trace_mode::OPS | dm::trace_mode::TOTALS,
+                    );
+                    let (rows, lost) = read_rows(d, &w);
+                    assert_eq!((rows.len(), lost), (2, 0), "{name}, traced");
+                    busy.push(rows[1].arrived.wrapping_sub(rows[1].released));
+                }
+                format!(" | {:.1} traced", each(busy[0], busy[1]))
+            };
+            #[cfg(not(feature = "silicon"))]
+            let traced = "";
             let rest = each(told[0].0, told[1].0);
             let sum = |k: What| each(told[0].1[k as usize], told[1].1[k as usize]);
             // Its own time is in its sum and in no other entry sum.
@@ -452,7 +483,7 @@ fn what_an_entry_costs_alone() {
                 None => assert_eq!((entries(&told[0].1), entries(&told[1].1)), (0, 0), "{name}"),
             }
             eprintln!(
-                "{name}: {own:.1} | {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} | {whole:.1}",
+                "{name}: {own:.1} | {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} | {whole:.1}{traced}",
                 sum(What::Register),
                 sum(What::Room),
                 sum(What::Land),
