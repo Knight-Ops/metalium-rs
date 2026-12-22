@@ -58,6 +58,12 @@ pub enum DmError {
         ring: u32,
         held: u32,
     },
+    /// The mover's own words (`[SEQ, DONE, ERROR, QUEUE_HEAD, QUEUE_DONE, QUEUE_ERROR,
+    /// QUEUE_ERROR_AT]`) were not all zero once its image ran, though the host zeroed them with
+    /// the core held ([`DataMover::start_on`]): something else wrote them.
+    Unsettled {
+        words: [u32; 7],
+    },
 }
 
 impl From<TransportError> for DmError {
@@ -96,8 +102,21 @@ impl std::fmt::Display for DmError {
                     f,
                     "queued list {list} failed (code {code}, {}); the queue has stopped",
                     tt_isa::dm::error::name(*code)
-                )
+                )?;
+                if *list == 0 {
+                    // The mover's own refusal names the list, from 1.
+                    write!(
+                        f,
+                        " (no failed list: an error word the mover did not write)"
+                    )?;
+                }
+                Ok(())
             }
+            DmError::Unsettled { words } => write!(
+                f,
+                "the data mover's words [seq done error queue_head queue_done queue_error \
+                 queue_error_at] were {words:x?} once it started, after the host zeroed them"
+            ),
             DmError::RingFull { need, ring, held } => write!(
                 f,
                 "the mover's {ring}-entry list ring has no room for {need} more entries until \
@@ -111,6 +130,19 @@ impl std::fmt::Display for DmError {
 impl std::error::Error for DmError {}
 
 pub type Result<T> = std::result::Result<T, DmError>;
+
+/// The mover's words [`DataMover::start_on`] reads before it zeroes them
+/// ([`DataMover::found_at_start`]): its single descriptor's sequence, completion and error, and its
+/// queue's head, completion, error and failed list.
+pub const FOUND_WORDS: [u64; 7] = [
+    dm::SEQ,
+    dm::DONE,
+    dm::ERROR,
+    dm::QUEUE_HEAD,
+    dm::QUEUE_DONE,
+    dm::QUEUE_ERROR,
+    dm::QUEUE_ERROR_AT,
+];
 
 /// Where a list of `n` entries fits in the queue's ring (`tt_isa::dm::LIST`,
 /// `LIST_MAX` entries) beside the lists in flight, oldest first, the next
@@ -269,6 +301,9 @@ pub struct DataMover<N: NocId> {
     write_at: u32,
     /// What the image said it can do (`dm::CAPS`), read as it started.
     caps: u32,
+    /// What the mover's own words held before the host zeroed them to start it
+    /// ([`DataMover::found_at_start`]).
+    found: [u32; FOUND_WORDS.len()],
     /// Where this mover's [`op::WRITE_L1`] entries may write ([`DataMover::set_l1_writes`]): none
     /// until the session says.
     l1_writes: L1Writes,
@@ -322,28 +357,50 @@ impl<N: NocId> DataMover<N> {
         if image.len() as u64 > mover.image_max {
             return Err(DmError::NotStarted);
         }
+        // Held first: a mover image still running (a recovery that dropped the host's handle,
+        // a session given back with `into_device`) would act on the words below as they change
+        // -- a queue head zeroed under a `QUEUE_DONE` it had reached is lists to run, from slots
+        // of the last process.
+        d.set_core_reset(w, tile, mover.core, true)?;
+        let mut found = [0u32; FOUND_WORDS.len()];
+        for (f, &word) in found.iter_mut().zip(FOUND_WORDS.iter()) {
+            *f = d.read32(w, tile, mover.at(word))?;
+        }
         d.write32(w, tile, mover.at(dm::MY_X), tile.x() as u32)?;
         d.write32(w, tile, mover.at(dm::MY_Y), tile.y() as u32)?;
         d.write32(w, tile, mover.at(dm::USABLE), dram.usable_mask() as u32)?;
-        // L1 survives between processes: a stale `TRACE` from a profiled run
-        // would have the mover store to a timestamper ttsim does not model.
-        for word in [
-            mover.at(dm::SEQ),
-            mover.at(dm::DONE),
-            mover.at(dm::ERROR),
-            mover.at(dm::TRACE),
-            mover.at(dm::THROTTLE_STALLS),
-            mover.at(dm::THROTTLE_CYCLES),
-            mover.at(dm::WRITE_NOC),
-            mover.at(dm::READ_FAST),
-            mover.at(dm::CAPS),
-            mover.at(dm::QUEUE_HEAD),
-            mover.at(dm::QUEUE_DONE),
-            mover.at(dm::QUEUE_ERROR),
-            mover.at(dm::QUEUE_ERROR_AT),
-            mover.at(dm::TRACE_PROGRESS),
-        ] {
-            d.write32(w, tile, word, 0)?;
+        // L1 survives between processes, and so does every word of the mover's own: a stale
+        // `TRACE` from a profiled run would have the mover store to a timestamper ttsim does not
+        // model; the queue's words, its slots and its single descriptor are written whole.
+        let slots = (0..dm::QUEUE_LEN as u64).map(|i| dm::QUEUE_SLOTS + 4 * i);
+        for word in FOUND_WORDS
+            .iter()
+            .copied()
+            .chain([
+                dm::OP,
+                dm::CHANNEL,
+                dm::PORT,
+                dm::DRAM_OFFSET,
+                dm::L1_ADDR,
+                dm::LEN,
+                dm::TRACE,
+                dm::THROTTLE_STALLS,
+                dm::THROTTLE_CYCLES,
+                dm::WRITE_NOC,
+                dm::READ_FAST,
+                dm::CAPS,
+                dm::TRACE_PROGRESS,
+                dm::TRACE_WINDOW,
+                dm::PROBE_GATHER,
+                dm::BARRIER_POLL,
+                dm::BARRIER_RET,
+                dm::CREDIT_RET,
+                dm::ACK_WAIT,
+                dm::ACK_WAIT + 4,
+            ])
+            .chain(slots)
+        {
+            d.write32(w, tile, mover.at(word), 0)?;
         }
         // B's own reads' cap: `TILE_IN_FLIGHT_CAP`, or `TT_IN_FLIGHT_CAP` (a development knob,
         // decode-to-bandwidth.md Phase 8, "The stream's rate": whether a lower cap evens the NoC's
@@ -415,6 +472,14 @@ impl<N: NocId> DataMover<N> {
                 |c| c & dm::caps::VALID != 0,
             )?
             .map_err(|_| DmError::NotStarted)?;
+        // Nothing but this image writes them now, and it has queued nothing.
+        let mut words = [0u32; 7];
+        for (v, word) in words.iter_mut().zip(FOUND_WORDS) {
+            *v = d.read32(w, tile, mover.at(word))?;
+        }
+        if words != [0; 7] {
+            return Err(DmError::Unsettled { words });
+        }
         Ok(DataMover {
             tile,
             mover,
@@ -424,6 +489,7 @@ impl<N: NocId> DataMover<N> {
             in_flight: Default::default(),
             write_at: 0,
             caps,
+            found,
             l1_writes: L1Writes::default(),
             held: Vec::new(),
             eth_writes: EthWrites::default(),
@@ -431,6 +497,12 @@ impl<N: NocId> DataMover<N> {
             arena: tt_isa::l1::DATA,
             deadline: Duration::from_secs(1),
         })
+    }
+
+    /// What [`FOUND_WORDS`] held before the host zeroed them to start this mover: what the
+    /// mover before it (this process's, or a previous process's) left behind.
+    pub fn found_at_start(&self) -> [u32; FOUND_WORDS.len()] {
+        self.found
     }
 
     pub fn tile(&self) -> NocCoord<N> {
