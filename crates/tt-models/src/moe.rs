@@ -473,20 +473,13 @@ pub fn grouped_experts<B: Backend>(
         let _s = section("combine");
         debug_assert_eq!(d.dims()[0], p32);
         DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut y: Option<Tensor<B, 2>> = None;
-        for j in 0..k {
-            let rows = slots.clone().narrow(1, j, 1).reshape([t]);
-            // The card took the dense product: a select it then refuses is an error, not another
-            // form.
-            let r = burn_tt::select_dense(&d, &rows)
-                .expect("a row select from the dense rows of the grouped `down`");
-            y = Some(match y {
-                None => r,
-                Some(s) => s + r,
-            });
-        }
-        // On one card the cards' sum is the card's own (`burn_tt::sum_cards`).
-        return y;
+        // Each token's picks' rows added in pick order from the first, as one op (stage 3): the
+        // card took the dense product, so a combine it then refuses is an error, not another
+        // form. On one card the cards' sum is the card's own (`burn_tt::sum_cards`).
+        return Some(
+            burn_tt::combine_dense(&d, &slots)
+                .expect("the combine of the dense rows of the grouped `down`"),
+        );
     }
     let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
     drop(s);

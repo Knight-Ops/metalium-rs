@@ -119,8 +119,11 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
   - [x] Phase 2 stages 1-2, the MoE combine from a `down` written as dense rows (2026-12-22, `step361_rows_combine`
     on card 0; Qwen4 4L chunk replay -1.99% on the card clock, the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms).
-  - [ ] Stage 3: the combine as one op (tileize into `Dst`, SFPU sum in pick order, face-order pack); then `down`'s
-    rows written as whole 4 KB slot rows.
+  - [x] Stage 3: the combine as one op (tileize into `Dst`, SFPU sum in pick order, face-order pack; 2026-12-22,
+    `Session::combine_dense`, `step413_combine_dense` on card 0; Qwen4 4L chunk replay -2.60% on the card clock, the
+    combine 1.47 -> 0.48 ms a layer-chunk, bit for bit).
+  - [ ] `down`'s rows written as whole 4 KB slot rows; then the fused combine's deal (busiest unit 380 entries against
+    a median of 114) and its read bytes.
 - [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
   - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
   - [ ] Inkling's six-layer chunk at 512 rows timed with it (Inkling's card work is on hold).

@@ -82,7 +82,7 @@ pub use ops::{
 };
 pub use ops::{
     attention_online, attention_online_folded, attention_partials, attention_partials_folded,
-    attention_sinks, attention_sinks_folded, fold_row, leave_out, matmul_grouped,
+    attention_sinks, attention_sinks_folded, combine_dense, fold_row, leave_out, matmul_grouped,
     matmul_grouped_dense, matmul_routed, matmul_routed_pair, route_pages, routed_rows_max,
     row_products, select_dense, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
     set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,

@@ -859,6 +859,17 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The MoE combine as one op (`tt_kernels::session::Session::combine_dense`): the sum, in
+    /// pick order from the first, of the rows `picks` (a resident `[t, k]` I32 buffer) names of
+    /// the `[rows, cols]` table whose dense rows are `slots` ([`Engine::matmul_grouped_dense`]).
+    fn combine_dense(
+        &mut self,
+        _slots: BufferId,
+        _table: [usize; 2],
+        _picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
     /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
@@ -3317,6 +3328,26 @@ impl DramBuffers {
         Ok(self.insert(out))
     }
 
+    pub fn combine_dense<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        slots: BufferId,
+        [rows, cols]: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // As [`DramBuffers::select_dense`]: whole tile columns have no padding datums past `cols`.
+        let pad = match cols % 32 {
+            0 => tt_kernels::tensor::Pad::Zero,
+            _ => tt_kernels::tensor::Pad::Undefined,
+        };
+        let table =
+            tt_kernels::index::DenseRows::from_slots(self.get(slots)?.clone(), rows, cols, pad)
+                .map_err(TtError::from)?;
+        let picks = self.get(picks)?.clone();
+        let out = s.combine_dense(&table, &picks).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
     pub fn scan<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -5346,6 +5377,25 @@ pub(crate) fn select_dense(
     )
 }
 
+/// The sum, in pick order from the first, of the rows of the `table`-shaped product whose dense
+/// rows are `slots` that `picks` (a resident `[t, k]` I32 buffer) names, without waiting
+/// (`Engine::combine_dense`): `[t, cols]`.
+pub(crate) fn combine_dense(
+    device: TtDevice,
+    slots: BufferId,
+    table: [usize; 2],
+    picks: BufferId,
+    t: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "combine_dense",
+        device,
+        [t, table[1]],
+        || "the MoE combine from dense rows".into(),
+        move |engine, i| engine.combine_dense(i.get(slots)?, table, i.get(picks)?),
+    )
+}
+
 /// Routed products of `a` against `bs` as one joined op on the device, without waiting
 /// (`Engine::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
 pub(crate) fn matmul_routed_many(
@@ -6834,6 +6884,15 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.select_dense(&mut *self.session, slots, table, indices)
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.combine_dense(&mut *self.session, slots, table, picks)
     }
     fn route_pages(
         &mut self,
@@ -8444,6 +8503,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.select_dense(self.fabric.chips[0].session(), slots, table, indices)
+    }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.combine_dense(self.fabric.chips[0].session(), slots, table, picks)
     }
     fn route_pages(
         &mut self,

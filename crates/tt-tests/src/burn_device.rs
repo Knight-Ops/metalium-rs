@@ -834,6 +834,15 @@ fn sim_chips_factory(
             self.buffers
                 .select_dense(&mut self.session, slots, table, indices)
         }
+        fn combine_dense(
+            &mut self,
+            slots: burn_tt::BufferId,
+            table: [usize; 2],
+            picks: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .combine_dense(&mut self.session, slots, table, picks)
+        }
         fn route_pages(
             &mut self,
             ids: burn_tt::BufferId,

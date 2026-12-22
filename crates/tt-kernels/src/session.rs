@@ -12105,6 +12105,54 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// The MoE combine as one op (`docs/plans/row-layout.md` Phase 2, stage 3): `out[i]` the sum,
+    /// in pick order from the first, of the rows `picks[i][0..k]` of a table laid dense
+    /// (`picks` a resident `[t, k]` I32 tensor, `k` at most `tensor::COMBINE_PICKS_MAX`). Bit for
+    /// bit [`Session::select_dense`] of each pick column, added in order from the first
+    /// (`kind::ADD` on F32, the running sum the first operand), with no pick written out: each
+    /// pick's rows read in one piece a row, tileized into `Dst` by the unpacker, summed on the
+    /// SFPU and packed in face order (`tensor::combine_dense_jobs`). An index outside
+    /// `0..table.rows` is `DOMAIN` from the mover. The rows past `t` are zero, the columns past
+    /// `table.cols` what the table's padding claim says (as a select's, and their sum's).
+    pub fn combine_dense(
+        &mut self,
+        table: &crate::index::DenseRows,
+        picks: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        picks.expect("a dense combine's picks", tensor::Elem::I32)?;
+        let slots = table.slots();
+        // A ragged last tile row's padding rows read a kept zero row's tile, made outside a
+        // capture (as a row gather's), so no replay writes it again.
+        let zero = match picks.rows % 32 {
+            0 => None,
+            _ => Some(self.zero_row_uncaptured(32, tensor::Elem::F32)?),
+        };
+        let out = DramTensor::alloc_elem(
+            &mut self.dram_state()?.alloc,
+            picks.rows,
+            table.cols,
+            tensor::Elem::F32,
+        )?;
+        let units = self.spread_for(out.grid()[0] * out.grid()[1]);
+        let desc = crate::graph::OpDesc::new(
+            "combine_dense",
+            [slots, picks].into_iter().chain(zero.as_ref()),
+            [&out],
+        );
+        let jobs = tensor::combine_dense_jobs(slots, table.rows, picks, zero.as_ref(), &out, units);
+        if let Err(error) =
+            jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
+            self.dram_state()?.alloc.free(&out.placement);
+            return Err(error);
+        }
+        out.set_pad(match table.pad {
+            tensor::Pad::Zero => tensor::Pad::Zero,
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(out)
+    }
+
     /// Free a table's dense rows ([`Session::free`] of its slots).
     pub fn free_dense(&mut self, table: crate::index::DenseRows) -> Result<(), TensorError> {
         self.free(table.into_slots())

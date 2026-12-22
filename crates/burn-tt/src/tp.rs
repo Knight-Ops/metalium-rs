@@ -4076,6 +4076,21 @@ where
             bf.select_dense(s, m.id(slots)?, table, m.id(indices)?)
         })
     }
+    fn combine_dense(
+        &mut self,
+        slots: BufferId,
+        table: [usize; 2],
+        picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(slots), Some(picks)]) {
+            return self.local_op("combine_dense", |bf, s, m| {
+                bf.combine_dense(s, m.id(slots)?, table, m.id(picks)?)
+            });
+        }
+        self.rep_op("combine_dense", |bf, s, m| {
+            bf.combine_dense(s, m.id(slots)?, table, m.id(picks)?)
+        })
+    }
 
     fn eltwise(
         &mut self,
