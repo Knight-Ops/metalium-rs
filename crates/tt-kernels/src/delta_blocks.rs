@@ -393,25 +393,6 @@ fn read_run(
     ])
 }
 
-/// `t`'s `[32, kd]` block at `at`, one tile row, read as its transpose `[kd, 32]` into slots
-/// from `dst` ([`record::READ_RUN`] bit 3: tile `(i, 0)` of the run is the block's tile `(0, i)`
-/// transposed): the same datums in the same slots as a run over its transposed copy.
-fn read_run_transposed(
-    t: &DramTensor,
-    at: [usize; 2],
-    extent: [usize; 2],
-    dst: u64,
-    what: &str,
-) -> Result<[[u32; 8]; 3]> {
-    let x = block_ref(t, at, extent, what)?;
-    let count = extent[1].div_ceil(32);
-    Ok([
-        [record::READ_RUN, 0, count as u32, dst as u32, 8, 1, 0, 0],
-        x.encode()[0],
-        x.encode()[1],
-    ])
-}
-
 /// A run of `count` whole tiles from the slots at `src` to `t`'s block at `at` (`extent`
 /// elements, one tile row or a run of whole tile rows as wide as `t`). A block of several tile
 /// rows narrower than `t` is [`write_rows`].
@@ -523,10 +504,6 @@ pub fn delta_blocks(
         return Err(shape_error(format!("head {h}'s block {x:?}: its outputs")));
     }
     let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
-    // `Kd` (`[.., kd]`) rather than `Kd^T` (`[.., 32]`): each block's `[32, kd]` rows of it read
-    // transposed into `Kd^T`'s slots (R1-general: the transpose's copy never made). The forms
-    // share a shape only where `kd` is 32, which stays `Kd^T`.
-    let kd_given = kd != BLOCK && kdt.cols == kd;
     let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
     let fresh = match s_out {
         Some(_) => None,
@@ -563,11 +540,14 @@ pub fn delta_blocks(
                 )?);
                 gather.extend(read_run(a, x.a, [BLOCK, BLOCK], 1, at.a, "a block's A")?);
                 gather.extend(read_run(qg, x.qg, [BLOCK, kd], kt, at.qg, "a block's Qg")?);
-                gather.extend(if kd_given {
-                    read_run_transposed(kdt, x.kdt, [BLOCK, kd], at.kdt, "a block's Kd")?
-                } else {
-                    read_run(kdt, x.kdt, [kd, BLOCK], 1, at.kdt, "a block's Kd^T")?
-                });
+                gather.extend(read_run(
+                    kdt,
+                    x.kdt,
+                    [kd, BLOCK],
+                    1,
+                    at.kdt,
+                    "a block's Kd^T",
+                )?);
                 gather.extend(read_run(p, x.p, [BLOCK, BLOCK], 1, at.p, "a block's P")?);
                 gather.extend(read_run(
                     gamma,

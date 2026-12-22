@@ -1324,8 +1324,7 @@ struct Wide<B: Backend> {
     ru: Tensor<B, 4>,
     qg: Tensor<B, 4>,
     p: Tensor<B, 4>,
-    /// `Kd` per block, `[n, vh nb, 32, kd]`: `Kd^T` is its blocks transposed ([`Wide::kdt`]),
-    /// which the fused op reads in place of a transposed copy.
+    /// `Kd` per block, `[n, vh nb, 32, kd]`: `Kd^T` is its blocks transposed ([`Wide::kdt`]).
     kd: Tensor<B, 4>,
     gamma: Tensor<B, 4>,
     vh: usize,
@@ -1339,12 +1338,6 @@ impl<B: Backend> Wide<B> {
             .clone()
             .swap_dims(2, 3)
             .reshape([n, self.vh, h / self.vh * kd, c])
-    }
-
-    /// `Kd` as the fused op takes it untransposed, `[n, vh, nb 32, kd]` (the same buffer).
-    fn kd_rows(&self) -> Tensor<B, 4> {
-        let [n, h, c, kd] = self.kd.dims();
-        self.kd.clone().reshape([n, self.vh, h / self.vh * c, kd])
     }
 }
 
@@ -1526,24 +1519,8 @@ pub fn delta_rule_blocks<B: Backend>(
 ) -> Tensor<B, 4> {
     let [n, t, vh, vd] = v.dims();
     let wide = wy_wide(q, k, v, g, beta);
-    // The fused op reading `Kd` untransposed where it lies (R1-general: no transposed copy of
-    // it), else `Kd^T` as before.
-    let fused = {
-        let [n, h, c, kd] = wide.rw.dims();
-        let vd = wide.ru.dims()[3];
-        let (vh, tp) = (wide.vh, h / wide.vh * c);
-        let (a, rw, ru) = (
-            wide.a.clone().reshape([n, vh, tp, c]),
-            wide.rw.clone().reshape([n, vh, tp, kd]),
-            wide.ru.clone().reshape([n, vh, tp, vd]),
-        );
-        let (qg, p, gamma) = (&wide.qg, &wide.p, &wide.gamma);
-        burn_tt::r1_general_on()
-            .then(|| burn_tt::delta_wy(s, &a, &rw, &ru, qg, p, &wide.kd_rows(), gamma))
-            .flatten()
-            .or_else(|| burn_tt::delta_wy(s, &a, &rw, &ru, qg, p, &wide.kdt(), gamma))
-    };
-    let out = match fused {
+    let x = wy_from(wide.clone());
+    let out = match burn_tt::delta_wy(s, &x.a, &x.rw, &x.ru, &x.qg, &x.p, &x.kdt, &x.gamma) {
         Some((out, next)) => {
             *s = next;
             out

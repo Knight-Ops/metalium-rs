@@ -264,26 +264,6 @@ pub fn delta_rule<B: burn_backend::Backend>(
 /// `w` and `qg` `[1, vh, nb 32, kd]`, `u` `[1, vh, nb 32, vd]`, `p` `[1, vh, nb 32, 32]`, `kdt`
 /// `[1, vh, nb kd, 32]` and `gamma` `[1, vh, nb 32, 1]` and `a` `[1, vh, nb 32, 32]`, every
 /// one F32.
-/// Whether the WY op's `kdt` operand of `shape` is given untransposed, as `Kd` `[1, vh, rows, kd]`
-/// (R1-general, `restores/r1-general-spec.md` step 1): each block's `Kd^T` then read as its
-/// transpose where `Kd` lies, no transposed copy made first. Never for `kd = 32`, where the two
-/// forms share a shape.
-/// WY ops run reading `Kd` where it lies since the process started ([`delta_wy_kd_count`]).
-static KD_FORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How many WY ops have read `Kd` untransposed where it lies (no transposed copy made first) in
-/// this process: a gate's route probe. Dev-facing.
-#[doc(hidden)]
-pub fn delta_wy_kd_count() -> u64 {
-    KD_FORM.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-fn kd_form(shape: &[usize], [vh, rows, kd]: [usize; 3]) -> bool {
-    kd != tt_kernels::delta_blocks::BLOCK
-        && shape == [1, vh, rows, kd]
-        && crate::views::r1_general_on()
-}
-
 fn block_dims_of(shapes: &[Vec<usize>], dtypes: &[DType]) -> Option<[usize; 4]> {
     const C: usize = tt_kernels::delta_blocks::BLOCK;
     if dtypes.iter().any(|&d| d != DType::F32) || shapes.len() != 8 {
@@ -303,7 +283,7 @@ fn block_dims_of(shapes: &[Vec<usize>], dtypes: &[DType]) -> Option<[usize; 4]> 
         && shapes[3] == shapes[1]
         && shapes[2] == [1, vh, rows, vd]
         && shapes[4] == [1, vh, rows, C]
-        && (shapes[5] == [1, vh, nb * kd, C] || kd_form(&shapes[5], [vh, rows, kd]))
+        && shapes[5] == [1, vh, nb * kd, C]
         && shapes[6] == [1, vh, rows, 1]
         && shapes[7] == [1, vh, rows, C]
         && tt_kernels::delta_blocks::fits([kd, vd]);
@@ -340,11 +320,6 @@ pub(crate) fn delta_wy_tt(all: &[&TtTensor; 8]) -> Option<(TtTensor, TtTensor)> 
         return None;
     }
     let rows = nb * C;
-    // `Kd` rather than `Kd^T`: each block's rows of it, read transposed (`delta_blocks`).
-    let kd_given = kd_form(&shapes[5], [vh, rows, kd]);
-    if kd_given {
-        KD_FORM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
     // Head `h`'s block `b`: rows `h rows + b 32` of the row operands and of the head-major
     // `[vh rows, vd]` output, `(h nb + b) kd` of `Kd^T`'s.
     let items: Vec<tt_kernels::delta_blocks::Item> = (0..vh)
@@ -359,11 +334,7 @@ pub(crate) fn delta_wy_tt(all: &[&TtTensor; 8]) -> Option<(TtTensor, TtTensor)> 
                         u: [r, 0],
                         qg: [r, 0],
                         p: [r, 0],
-                        kdt: if kd_given {
-                            [r, 0]
-                        } else {
-                            [(h * nb + b) * kd, 0]
-                        },
+                        kdt: [(h * nb + b) * kd, 0],
                         gamma: [r, 0],
                         o: [r, 0],
                     }

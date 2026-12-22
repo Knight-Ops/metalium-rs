@@ -64,7 +64,7 @@ pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMod
 pub use numerics::{numerics, with_numerics, Numerics};
 pub use ops::delta_rule::{delta_rule, delta_wy};
 #[doc(hidden)]
-pub use ops::delta_rule::{delta_rule_one_op, delta_wy_kd_count, set_delta_rule_one_op};
+pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
