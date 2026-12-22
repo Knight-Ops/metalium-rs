@@ -537,6 +537,7 @@ fn kernels(
         bool,
         u64,
         Softmax,
+        OnlineTrim,
     );
     // Each job's steps with what their plans reached and needed, noted again on every hit
     // (`crate::l1::note_planned`); by the arena's end too, where they were planned.
@@ -552,6 +553,7 @@ fn kernels(
         unpack_b,
         crate::l1::arena().end,
         softmax,
+        online_trim(scale),
     );
     let memo = MEMO.get_or_init(Default::default);
     if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
@@ -725,6 +727,72 @@ fn build_kernels(
             half: None,
         })
     };
+    // An element-wise kernel of `operands` running `code` over `tiles` tiles: `b` held once (each
+    // item's, over runs of `per`, where `per` is given) or a tile each.
+    let kernel_of = |operands: sk::Operands,
+                     code: crate::code::Code,
+                     tiles: usize,
+                     [a, b, c]: [Option<u64>; 3],
+                     b_once: bool,
+                     b_per: Option<usize>,
+                     out: u64| {
+        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
+        let layout = sk::Layout {
+            tiles,
+            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
+            b_at: b,
+            b_once,
+            b_per,
+            c_at: c,
+            out_at: out,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code(&layout, operands, &code);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init,
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
+    let program = |kind: u32, bcast: Broadcast| {
+        crate::sfpu::ops::code_for_rows(kind, [0.0, 0.0], bcast, rows as u32)
+            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))
+    };
+    // A column step whose result is then copied from column 0 into every column
+    // ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not
+    // broadcast again, tile by tile ([`OnlineTrim`]).
+    let col_whole = |kind: u32, abc: [Option<u64>; 3], out: u64| {
+        let (operands, code) = program(kind, Broadcast::None)?;
+        let mut p = crate::sfpu::Program::new();
+        p.broadcast_col0(sk::OUT_ROW);
+        kernel_of(
+            operands,
+            code.then(p.finish_code()),
+            g,
+            abc,
+            false,
+            None,
+            out,
+        )
+    };
+    // `kind` of `a`, `tiles` of them a head, by its head's whole-tile `b` (from [`col_whole`]),
+    // held over the head's run; `per_item: false` (the trim's negative control) holds the first
+    // head's for every head.
+    let held = |kind: u32, a: u64, b: u64, tiles: usize, per_item: bool, out: u64| {
+        let (operands, code) = program(kind, Broadcast::None)?;
+        kernel_of(
+            operands,
+            code,
+            g * tiles,
+            [Some(a), Some(b), None],
+            true,
+            per_item.then_some(tiles),
+            out,
+        )
+    };
     // A head's `nt` scores into its own output slot.
     let reduce_step = |op: ReduceOp, clamp: Option<f32>, input: u64, out: u64| {
         let planned = reduce::plan_layout(g, nt).map_err(shape_error)?;
@@ -778,6 +846,10 @@ fn build_kernels(
         };
         let none = None;
         let gn = g * nt;
+        // The trim ([`OnlineTrim`]): with the scale folded into the queries, the products land in
+        // `t`, where the scale's step would have put the scaled scores.
+        let trim = online_trim(scale);
+        let scores = if trim.fold_scale { at.t } else { at.s };
         // One block of keys and values for every head.
         let qk = (0..g)
             .flat_map(|i| {
@@ -785,7 +857,7 @@ fn build_kernels(
                     pairs: (0..kt)
                         .map(|kk| (slot(at.q, i * kt + kk), kv(at.k, kk * nt + j)))
                         .collect(),
-                    out: slot(at.s, i * nt + j) + TILE_DATA,
+                    out: slot(scores, i * nt + j) + TILE_DATA,
                 })
             })
             .collect();
@@ -799,16 +871,36 @@ fn build_kernels(
                 })
             })
             .collect();
+        // Column-0 programs for the combine's column steps, and the scores' exponentials over
+        // arguments known `<= 0` ([`OnlineTrim`]).
+        let col0 = |on: bool, f: &dyn Fn() -> Result<Step>| match on {
+            true => crate::sfpu::with_col0(f),
+            false => f(),
+        };
+        let nonpos = |f: &dyn Fn() -> Result<Step>| crate::sfpu::ops::with_nonpositive_exp(f);
         let mut steps = vec![
             matmul_step(qk, [1, kt, gn], unpack_b)?,
-            sfpu_on(
-                crate::kind::MUL_SCALAR,
-                [scale, 0.0],
-                Broadcast::None,
-                gn,
-                [Some(at.s), none, none],
-                at.t,
-            )?,
+            if trim.fold_scale {
+                // Not a block's step: the queries scaled in place once a chain, before its first
+                // block's products (`(q s) k = (q k) s` exactly for `s` a power of two).
+                sfpu_on(
+                    crate::kind::MUL_SCALAR,
+                    [scale, 0.0],
+                    Broadcast::None,
+                    g * kt,
+                    [Some(at.q), none, none],
+                    at.q,
+                )?
+            } else {
+                sfpu_on(
+                    crate::kind::MUL_SCALAR,
+                    [scale, 0.0],
+                    Broadcast::None,
+                    gn,
+                    [Some(at.s), none, none],
+                    at.t,
+                )?
+            },
             sfpu_per(
                 kind_sfpu::MASK_FILL,
                 [f32::NEG_INFINITY, 0.0],
@@ -820,46 +912,55 @@ fn build_kernels(
             )?,
             // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0).
             reduce_step(ReduceOp::Max, Some(-f32::MAX), at.s, at.max)?,
-            sfpu_per(
-                kind_sfpu::SUB_EXP,
-                [0.0, 0.0],
-                Broadcast::Col,
-                gn,
-                [Some(at.s), Some(at.max), none],
-                nt,
-                at.t,
-            )?,
+            nonpos(&|| {
+                sfpu_per(
+                    kind_sfpu::SUB_EXP,
+                    [0.0, 0.0],
+                    Broadcast::Col,
+                    gn,
+                    [Some(at.s), Some(at.max), none],
+                    nt,
+                    at.t,
+                )
+            })?,
             reduce_step(ReduceOp::Sum, None, at.t, at.sum)?,
             matmul_step(pv, [1, nt, g * dvt], false)?,
         ];
         let col = |kind, abc, out| sfpu_on(kind, [0.0, 0.0], Broadcast::None, g, abc, out);
-        // `x Col(y)` over `tiles` a head (`O` and `o_b` by `a` or `c`, `L` and `l_b` by them).
-        let by = |x: u64, y: u64, tiles: usize, out: u64| {
-            sfpu_per(
-                crate::kind::MUL,
-                [0.0, 0.0],
-                Broadcast::Col,
-                g * tiles,
-                [Some(x), Some(y), none],
-                tiles,
-                out,
-            )
-        };
         for p in 0..2 {
             let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
             steps.extend([
-                // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`.
-                col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)?,
-                col(
-                    kind_sfpu::MASK_WHERE,
-                    [Some(m_in), Some(at.lt), Some(at.max)],
-                    m_out,
-                )?,
-                col(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)?,
-                col(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)?,
-                // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`).
-                by(at.o, at.se, dvt, at.s)?,
-                by(at.os[p], at.top, dvt, at.t)?,
+                // `M' = max_pair(M, m_b)`: `mask_where(M < m_b, m_b)`. Column steps: their every
+                // reader reads column 0 (a column broadcast, or the next block's column steps).
+                col0(true, &|| {
+                    col(kind_sfpu::LT, [Some(m_in), Some(at.max), none], at.lt)
+                })?,
+                col0(true, &|| {
+                    col(
+                        kind_sfpu::MASK_WHERE,
+                        [Some(m_in), Some(at.lt), Some(at.max)],
+                        m_out,
+                    )
+                })?,
+                // `a` and `c`, made whole tiles here, once a head.
+                col0(true, &|| {
+                    nonpos(&|| {
+                        col_whole(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)
+                    })
+                })?,
+                col0(true, &|| {
+                    nonpos(&|| {
+                        col_whole(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)
+                    })
+                })?,
+                // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`), each
+                // head's whole `c` and `a` held over its run. Every column is read: column 0 alone
+                // here is a negative control (`wrong`), as is the first head's `c` for every head
+                // (`wrong_head`).
+                col0(trim.wrong, &|| {
+                    held(crate::kind::MUL, at.o, at.se, dvt, !trim.wrong_head, at.s)
+                })?,
+                held(crate::kind::MUL, at.os[p], at.top, dvt, true, at.t)?,
                 sfpu_on(
                     crate::kind::ADD,
                     [0.0, 0.0],
@@ -868,14 +969,20 @@ fn build_kernels(
                     [Some(at.s), Some(at.t), none],
                     at.os[1 - p],
                 )?,
-                // `L' = L a + l_b c`.
-                by(at.sum, at.se, 1, at.x1)?,
-                by(at.ls[p], at.top, 1, at.y1)?,
-                col(
-                    crate::kind::ADD,
-                    [Some(at.x1), Some(at.y1), none],
-                    at.ls[1 - p],
-                )?,
+                // `L' = L a + l_b c`: column steps.
+                col0(true, &|| {
+                    held(crate::kind::MUL, at.sum, at.se, 1, true, at.x1)
+                })?,
+                col0(true, &|| {
+                    held(crate::kind::MUL, at.ls[p], at.top, 1, true, at.y1)
+                })?,
+                col0(true, &|| {
+                    col(
+                        crate::kind::ADD,
+                        [Some(at.x1), Some(at.y1), none],
+                        at.ls[1 - p],
+                    )
+                })?,
             ]);
         }
         let fill = |value: f32, tiles: usize, out: u64| {
@@ -2119,6 +2226,47 @@ struct OnlineSteps {
     result: [usize; 2],
 }
 
+/// The online steps' SFPU trim, bit for bit (`docs/learnings/performance-log.md`, the online
+/// attention's SFPU trim), always taken: (E) the scale folded into the queries, once a chain, where
+/// it is a power of two (`(q s) k = (q k) s` exactly), so a block has no scale step; (A) the
+/// combine's column steps (`M`'s merge, its two exponentials, `L`'s update) computed in column 0
+/// alone, which is all their readers read ([`crate::sfpu::with_col0`]); (B1) the exponentials of
+/// the scores less their maximum and of `M - M'`, `m_b - M'`, whose arguments are never positive
+/// or NaN, with the lower range check alone ([`crate::sfpu::ops::with_nonpositive_exp`]); and `a`
+/// and `c` made whole tiles where they are computed (column 0 copied into every column, once a
+/// head), so the `O` rescale and `L`'s update hold each head's tile over its run instead of
+/// copying the column out again tile by tile.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct OnlineTrim {
+    /// The scale is a power of two, so it folds into the queries (E).
+    fold_scale: bool,
+    /// The gate's negative controls (**results wrong**, [`probe_attn_trim_wrong`]): the `O`
+    /// rescale, whose every column is read, computed in column 0 alone (`wrong`); the `O` rescale
+    /// by the first head's `c` for every head (`wrong_head`).
+    wrong: bool,
+    wrong_head: bool,
+}
+
+/// [`probe_attn_trim_wrong`]'s setting: 0 none, 1 `wrong`, 2 `wrong_head`.
+static ATTN_TRIM_WRONG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The trim's negative controls for a gate (**results wrong**): 0 none (the default), 1 the `O`
+/// rescale in column 0 alone, 2 the `O` rescale by the first head's `c` for every head.
+#[doc(hidden)]
+pub fn probe_attn_trim_wrong(mode: u8) {
+    ATTN_TRIM_WRONG.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The trim the online steps take for `scale`: the fold only for a power of two.
+fn online_trim(scale: f32) -> OnlineTrim {
+    let wrong = ATTN_TRIM_WRONG.load(std::sync::atomic::Ordering::Relaxed);
+    OnlineTrim {
+        fold_scale: scale.is_normal() && scale.to_bits() & 0x007f_ffff == 0,
+        wrong: wrong == 1,
+        wrong_head: wrong == 2,
+    }
+}
+
 const ONLINE_STEPS: OnlineSteps = OnlineSteps {
     part: 7,
     combine: 10,
@@ -2278,6 +2426,7 @@ pub fn attention_online(
     let result = (|| {
         let rq = q.tensor_ref().encode();
         let steps = kernels([kt, nt, dvt], g, 32, scale, route, fidelity, true, softmax)?;
+        let folded = online_trim(scale).fold_scale;
         let at = plan_slots([kt, nt, dvt], g, route.b_slot(), softmax)
             .ok_or_else(|| shape_error("the job does not fit L1"))?;
         let run = |x: &DramTensor, at_: [usize; 2], extent: [usize; 2], slot: u64, what| {
@@ -2408,8 +2557,19 @@ pub fn attention_online(
                 let mut chosen: Vec<&Step> = Vec::new();
                 if b == 0 {
                     chosen.extend(&steps[init..init + 3]);
+                    if folded {
+                        // The queries scaled once, before the chain's first products.
+                        chosen.push(&steps[1]);
+                    }
                 }
-                chosen.extend(&steps[..part]);
+                // Folded, the part has no scale step.
+                chosen.extend(
+                    steps[..part]
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| !(folded && i == 1))
+                        .map(|(_, s)| s),
+                );
                 chosen.extend(&steps[part + p * combine..part + (p + 1) * combine]);
                 if b + 1 == nb && chain.partial.is_none() {
                     let r = result[nb % 2];

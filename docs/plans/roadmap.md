@@ -539,6 +539,12 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   ms a chunk against the 1.0 ms line (~1.04% at 40 layers), kept at the line on one run an arm ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0)).
   Still a copy: the unpadded chunk's state shift (`conv_state_shift`) materialises the slice when no carry is given. Inkling's convolutions without an extra term (`short_conv::residual`) and
   Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
+  **The online attention's SFPU steps trimmed (2026-12-22):** the scale folded into the queries (a power of two),
+  the combine's column steps in column 0 alone, exp over non-positive arguments with its lower check alone, `a` and `c`
+  whole once a head: a block job executes 34% fewer SFPU instructions, bit for bit; op 514 -1.675 ms, the four-layer
+  chunk -1.71 ms (-1.2%) on the card ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-online-attentions-sfpu-steps-trimmed-bit-for-bit-four-layers-kept-2026-12-22-card-1)).
+  Killed beside it: the gather pipelined under the kernels (G3, failed-approaches). Next for the op: skipping dead
+  blocks' work (`SKIP_IF`), and the score steps' SFPU work.
   **A hyper-connection boundary as one launch a unit (L1 dataflow Phase 4.0), probed (2026-12-22):** peer L1 reads
   hold at 16 KiB in a column of four (34 us for 768 KiB a unit), a hand-off ~1.5 us; concurrent multicasts serialise,
   so each unit reads its own weights ([log](../learnings/performance-log.md#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0)).

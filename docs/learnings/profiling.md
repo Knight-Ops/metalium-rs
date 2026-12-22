@@ -265,6 +265,12 @@ cut short: every op still gets its row, and a trace of many tiny ops (a decode s
 2026-12-22, when the table held 45 rows and windows were not capped by it. Should a row still not fit, the summary says how
 many were lost ("rows did not fit the table"), and those ops are missing from the tables above, not shown as zero.
 
+**Reaching the ops you want in a long trace: `TT_PROFILE_FROM`.** A replay stamps one window, the next replay the next, so
+the ops at the end of a long trace (a 40-layer chunk's last layers, an op that appears late) are stamped only after a window
+over everything before them. `TT_PROFILE_FROM=<op>` starts each trace's windows at that op and wraps back to it: an index
+(`op` in `ops.tsv`), or a label or a `TT_SECTIONS` section (its first op). The ops before it are never stamped, and the
+summary says so beside the tables rather than leaving them out silently. Their whole time is still in the replay's wall.
+
 **Which requests did that time go to?** Below the classes of ops, the report counts what the slowest unit asked for in
 each op: its reads from memory by size (64 bytes or less, to 1 KB, to a tile, larger), with those that are entries of their
 own told from those a record expands, and its moves within L1, its copies and its credits. The counts come from the trace, so
@@ -659,12 +665,23 @@ To score a plan made before this prior with it, use `cargo xtask plan-score --pl
 
 ## What none of this can see
 
+**A profiled image's own cost.** The `profile` image's list loop decides, entry by entry, whether to stamp, and that code
+costs RISCV B ~17-22 cycles an entry in every profiled run, traced or not: with the stamping taken out of the loop (two
+out-of-line calls), an untraced GDDR read cost 194 cycles instead of 216, a copy 285 instead of 303 (card 0, step403
+`what_an_entry_costs_alone`, runs `1797922948`-`52`; moving the stamping's state to local data RAM alone changed nothing,
+`1797927018`-`22`). The shipped image compiles the stamping out, so it should run at the lower cost: inferred, not measured,
+since B's sums exist only in the profile image. So B-bound ops read ~8-10% slow in a profile, and per-kind B prices taken
+from one (the planner's) carry that offset. The calls were not kept: in a traced run they cost 12-18 cycles an entry more
+than the inline code. A loop chosen once a list, traced or not, would remove it, at the cost of a second copy of the loop.
+
 The profile knows when each step began and ended, and what the mover did meanwhile. It does not see inside the compute cores:
 whether the math engine was computing or stalled.
 
 The chip's hardware counters answer part of this, for traced ops. `TT_PROFILE_COUNTERS=<set>` has each tile's writer core read
-a few counters as it takes an op's writer section and again once that op's writes have landed. It implies the pipeline detail.
-summary.md then gives a table by label, each counter as a share of the cycles between the two reads, and counters.tsv gives the
+a few counters as it takes an op's writer section and again once that op's writes have landed. It works at the default detail,
+which adds only the writer core's log to what B stamps, so an op whose batches would outrun the pipeline detail's window (a
+long attention op: each batch is stamped) is still counted; with `TT_PROFILE_DETAIL=pipeline` the same counts come beside the
+batches. summary.md then gives a table by label, each counter as a share of the cycles between the two reads, and counters.tsv gives the
 same by unit. A bank shows one counter at a time, so a set holds one counter a bank and a question may need two runs:
 
 - `compute`: whether the math unit was busy, whether it had its operands, and how often the math thread's next instruction
