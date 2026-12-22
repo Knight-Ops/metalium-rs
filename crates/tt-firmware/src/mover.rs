@@ -791,6 +791,40 @@ fn issue_request(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
     }
 }
 
+/// A list's `READ_L1` entry `w` on RISCV B, before [`exec`]: decoded by its own arm of
+/// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
+#[link_section = ".text.hot"]
+#[inline(never)]
+fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
+    match Entry::decode_l1(*w)? {
+        Entry::L1Read {
+            x,
+            y,
+            from,
+            to,
+            len,
+        } => read_l1_at(me, (x, y), from, to, len),
+        _ => Err(dm::error::OP),
+    }
+}
+
+/// A decoded `READ_L1`'s one request: `len` bytes of tile `at`'s L1 at `from` to this tile's at
+/// `to`, encoded with `Command::Read`'s registers and checks (`DramRequest::l1_read`) and issued
+/// from arguments as a GDDR read is ([`noc::issue_l1_read`]), not through a register array.
+#[inline(always)]
+fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Result<(), u32> {
+    use tt_isa::noc::niu::{DramRequest, Endpoint};
+    let txn = read_txn();
+    let from = Endpoint {
+        x: at.0,
+        y: at.1,
+        addr: from,
+    };
+    let r = DramRequest::l1_read(from, to, len, me, txn).map_err(|_| dm::error::ALIGNMENT)?;
+    noc::issue_l1_read(r, txn);
+    Ok(())
+}
+
 /// A list's plain READ entry `w` on RISCV B: checked and encoded once by
 /// [`dm::ReadPlan::read_from`], the endpoint looked up, as a record's tile reads are. A read of no
 /// bytes or of more than one request, and every read on the fast read path, go to
@@ -2050,12 +2084,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             len,
         } => {
             reader_only()?;
-            let cmd = Command::Read {
-                from: tt_isa::noc::niu::Endpoint { x, y, addr: from },
-                to_local: to,
-                len,
-            };
-            noc::issue(Niu::Noc0, &cmd, me, read_txn()).map_err(|_| dm::error::ALIGNMENT)?;
+            read_l1_at(me, (x, y), from, to, len)?;
         }
         Entry::L1Multicast {
             start,
@@ -2667,6 +2696,8 @@ fn run_entries_based(
             if n == 1 {
                 let ran = if !IS_NC && head[0] == op::READ {
                     read_one(me, usable, &head)
+                } else if !IS_NC && head[0] == op::READ_L1 {
+                    read_l1(me, &head)
                 } else {
                     exec(me, usable, head)
                 };
