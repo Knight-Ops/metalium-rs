@@ -212,6 +212,33 @@ fn an_index_outside_the_table_is_domain() {
     }
 }
 
+/// [`an_index_outside_the_table_is_domain`] over eight units: the unit whose picks hold the bad
+/// index refuses, every other unit finishes or waits at the op's barrier for it, and the sync
+/// reports `DOMAIN` (code 11), where it reported the first waiting unit's time-out, after ttsim's
+/// whole budget (`DataMover::drain_watching`). The session goes on.
+#[test]
+fn an_index_outside_the_table_over_units_is_domain() {
+    with_units(8, |s| {
+        let (rows, cols, n) = (40, 2048, 256);
+        let bits = raw_bits(5, rows * cols);
+        let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+        let mut idx: Vec<u32> = (0..n as u32).map(|i| i % rows as u32).collect();
+        idx[200] = rows as u32;
+        let bad = s.upload_bits(&idx, 1, n, Elem::I32).unwrap();
+        let _pending = s.select_rows_dense(&table, &bad).unwrap();
+        let err = s.sync().unwrap_err().to_string();
+        assert!(err.contains("code 11"), "{err}");
+        idx[200] = 0;
+        s.write_bits(&bad, &idx).unwrap();
+        let out = s.select_rows_dense(&table, &bad).unwrap();
+        same(
+            &padded(s, &out),
+            &expected(&bits, cols, &idx),
+            "after the refusal",
+        );
+    });
+}
+
 /// One chunk's dispatch, us, on 120 units: `t` rows of 2,048 columns picked into the pages a route
 /// table makes (8 picks a token, 256 experts, `ceil(8 t / 32) + 256` pages of 32 slots, the used
 /// slots first), by face rows and through the dense copy, with an unused slot naming token 0 and

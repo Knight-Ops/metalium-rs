@@ -238,6 +238,29 @@ cargo xtask silicon --release --include-ignored --filter step60_streaming::strea
 cargo xtask silicon --release --include-ignored --timeout-secs 600 --filter step60_streaming::streaming_stress
 ```
 
+### A refusal on one unit of several (2026-12-22, ttsim)
+
+A unit whose queue stops on a refusal never arrives at the op's closing barrier, and every other unit
+waits there. The sync, draining the units in turn, reported the first waiting unit's time-out instead of
+the refusal: 1 s on silicon, ttsim's whole 50M-cycle budget (about 30 s). On ttsim,
+`step368 an_index_outside_the_table_over_units_is_domain` (`DOMAIN` on 8 units) reported "descriptor 6 did
+not finish (last finished: 5)" after 29.7 s, with the waiting unit's credit words clear. This is not a
+ttsim divergence.
+
+- **Watching the peers.** `DataMover::drain_watching` asks whether another unit's `QUEUE_ERROR` is set
+  each time a queue has stood still for 20 ms (1M simulated cycles). It never asks about a queue that is
+  moving.
+- **Settling before the reset.** If another unit's queue has stopped, the session waits while any unit
+  still moves (`Session::settle_after_refusal`): its queue, its replay's chunks, or its pair's dataflow
+  words. It checks all units at once, 20 ms or 5M simulated cycles at a time, bounded by the movers'
+  deadline, so that the reset after the failed sync does not catch a unit's roles mid-kernel.
+- **Reporting the refusal.** The sync then reports the refusing unit's own error.
+
+The gates are that 8-unit arm, which then computes again and is checked against the host bit for bit, and
+`step413 a_pick_outside_the_table_over_units_is_domain` (`combine_dense`, `DOMAIN` on 8 units), which computes again
+on silicon only: its refusal comes inside the launched pair, which ttsim's recovery cannot clear (ttsim divergence
+row 115).
+
 ## Prefill chunks: what barriers and data movement cost (measured 2026-12-19)
 
 Measured on main `88a53ca0`, performance contract, from a profile and the barrier dump (`TT_PROBE_BARRIERS`) of the

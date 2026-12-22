@@ -3230,6 +3230,11 @@ enum Item {
 /// record, a launch, a wait and a scatter record.
 const GROUP_MAX: usize = 40;
 
+/// [`crate::dm::PEER_WATCH`] on ttsim while [`Session::settle_after_refusal`] waits, in
+/// simulated cycles: a unit that moved none of its words in as long has stopped. Silicon's 20 ms
+/// is some 27M cycles; one pair's block on ttsim can outlast 1M.
+const SETTLE_CYCLES: u64 = 5_000_000;
+
 /// [`Session::probe_block_scores`]: a candidate's block, reuse and measured time, us, to the
 /// score compared.
 pub type BlockScores = fn([usize; 3], tensor::Reuse, f64) -> f64;
@@ -6652,12 +6657,34 @@ impl<T: Transport> Session<T> {
         }
         self.drains += 1;
         let Session { dev, units, .. } = self;
-        let unit = &mut units[u];
+        // The units this one may wait for at a barrier: those with lists queued. One whose queue
+        // stopped on a refusal never arrives ([`DataMover::drain_watching`]).
+        let (before, rest) = units.split_at_mut(u);
+        let (unit, after) = rest.split_first_mut().expect("unit u");
+        let peers: Vec<_> = before
+            .iter()
+            .chain(after.iter())
+            .filter(|p| !p.queued.is_empty())
+            .filter_map(|p| {
+                Some((
+                    p.resident.as_ref()?,
+                    p.tile,
+                    p.mover.as_ref()?.queue_error_at(),
+                ))
+            })
+            .collect();
         let (Some(r), Some(m)) = (unit.resident.as_mut(), unit.mover.as_mut()) else {
             unit.queued.clear();
             return Ok(());
         };
-        let result = m.drain(dev, r.window());
+        let mut peer_refused = |dev: &mut tt_device::Device<T>| {
+            peers.iter().any(|(r, tile, at)| {
+                dev.read32(r.window(), *tile, *at)
+                    .is_ok_and(|e| e != tt_isa::dm::error::NONE)
+            })
+        };
+        let result = m.drain_watching(dev, r.window(), &mut peer_refused);
+        let peer = matches!(result, Err(crate::dm::DmError::PeerRefused { .. }));
         let ok = result.is_ok();
         while let Some(q) = unit.queued.front() {
             if q.kernels {
@@ -6675,6 +6702,20 @@ impl<T: Transport> Session<T> {
             self.drain(u)?;
             return Ok(());
         }
+        // The refusal is the other unit's: report it (its queue has stopped, so at once), once
+        // every unit still at work has finished or stopped (the reset after a sync's failure
+        // would otherwise catch a unit's roles mid-kernel, which ttsim cannot recover).
+        if peer {
+            self.settle_after_refusal();
+            for v in (0..self.units.len()).filter(|&v| v != u) {
+                self.refused_unit(v)?;
+            }
+        }
+        let unit = &mut self.units[u];
+        let (Some(r), Some(_)) = (unit.resident.as_ref(), unit.mover.as_ref()) else {
+            unreachable!("a unit with a mover above")
+        };
+        let dev = &mut self.dev;
         let (what, number) = unit.queued.front().map_or(("", 0), |q| (q.what, q.number));
         let operation = dev
             .read32(
@@ -6689,6 +6730,91 @@ impl<T: Transport> Session<T> {
             unit.tile.y(),
             result.err().map_or_else(String::new, |e| e.to_string())
         )))
+    }
+
+    /// After a unit's refusal ([`DataMover::drain_watching`]): wait while any other unit still
+    /// moves -- its queue, its replay's chunks, or its pair's dataflow words (credits, the roles'
+    /// progress), which move inside one long list -- [`crate::dm::PEER_WATCH`] (on ttsim
+    /// [`SETTLE_CYCLES`]) at a time, for all of them at once, so each has finished, refused, or
+    /// stopped at the barrier the refusing unit never reaches. Bounded by the movers' deadline
+    /// (ttsim: their cycle budget).
+    fn settle_after_refusal(&mut self) {
+        use crate::dm::PEER_WATCH;
+        use tt_device::core_control::CYCLES_PER_POLL;
+        let simulated = self.dev.transport().is_simulated();
+        let Session { dev, units, .. } = self;
+        let deadline = units
+            .iter()
+            .filter_map(|u| u.mover.as_ref().map(|m| m.deadline))
+            .max()
+            .unwrap_or_default();
+        let progress = |dev: &mut Device<T>, u: &mut Unit| -> Option<Vec<u32>> {
+            if u.queued.is_empty() {
+                return None;
+            }
+            let (Some(r), Some(m)) = (u.resident.as_ref(), u.mover.as_mut()) else {
+                return None;
+            };
+            let (done, chunks) = m.progress(dev, r.window()).ok().flatten()?;
+            let mut words = vec![done, chunks];
+            let mut at = tt_isa::dataflow::INPUT;
+            while at < tt_isa::dataflow::END {
+                words.push(dev.read32(r.window(), u.tile, at).ok()?);
+                at += 4;
+            }
+            Some(words)
+        };
+        let mut moving: Vec<(usize, Vec<u32>)> = (0..units.len())
+            .filter_map(|v| Some((v, progress(dev, &mut units[v])?)))
+            .collect();
+        let (started, mut ticks) = (std::time::Instant::now(), 0u64);
+        while !moving.is_empty() {
+            let (since, from) = (std::time::Instant::now(), ticks);
+            while match simulated {
+                true => ticks < from + SETTLE_CYCLES,
+                false => since.elapsed() < PEER_WATCH,
+            } {
+                if simulated {
+                    dev.tick(CYCLES_PER_POLL);
+                    ticks += CYCLES_PER_POLL as u64;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            moving.retain_mut(|(v, last)| match progress(dev, &mut units[*v]) {
+                Some(now) if now != *last => {
+                    *last = now;
+                    true
+                }
+                _ => false,
+            });
+            if match simulated {
+                true => ticks > 50_000_000,
+                false => started.elapsed() > deadline,
+            } {
+                break;
+            }
+        }
+    }
+
+    /// Unit `v`'s queued error, as [`Session::drain_unit`] reports it, if its queue has stopped on
+    /// a refusal; `Ok` otherwise (nothing is waited for).
+    fn refused_unit(&mut self, v: usize) -> Result<(), TensorError> {
+        let unit = &self.units[v];
+        let (Some(r), Some(m)) = (unit.resident.as_ref(), unit.mover.as_ref()) else {
+            return Ok(());
+        };
+        if unit.queued.is_empty() {
+            return Ok(());
+        }
+        let error = self
+            .dev
+            .read32(r.window(), unit.tile, m.queue_error_at())
+            .unwrap_or(tt_isa::dm::error::NONE);
+        match error {
+            tt_isa::dm::error::NONE => Ok(()),
+            _ => self.drain_unit(v),
+        }
     }
 
     /// Start unit `u`'s roles and mover if they are not running.
