@@ -13,6 +13,8 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
+| [Qwen4-35B-A3B: the online attention's SFPU steps trimmed, bit for bit, four layers, kept](#qwen4-35b-a3b-the-online-attentions-sfpu-steps-trimmed-bit-for-bit-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | the scale folded into the queries, the combine's column steps in column 0, exp over non-positive arguments, `a` and `c` whole once a head: a block job executes 34% fewer SFPU instructions; op 514 -1.675 ms, the chunk -1.71 ms (-1.2%), the same tokens |
+| [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
@@ -647,6 +649,96 @@ most 0.6% of the chunk, since B waits on the compute cores in some of those ops.
 - **Gates:** `step172_encoded_reads`, `step173_mover_differential`, `step218_l1_write_records` (peer reads of 64 B to 16 KiB
   from two peers, and their refusals) 18 of 18 on card 0 for B and C, and on ttsim with `step244_operand_reuse`; `step403`
   5 of 5. Both cards reset after B's run, all four link ends at 0. No contract applies (data movement only).
+## Qwen4-35B-A3B: the online attention's SFPU steps trimmed, bit for bit, four layers, kept (2026-12-22, card 1)
+
+A hollow screen (every attention SFPU program run empty, every handshake kept) put the online attention's SFPU
+programs on its critical path: op 448 (512 rows) 807.2 -> 515.5 us, -36%. Four trims cut what a block job executes,
+each bit for bit (`tt_kernels::attention::OnlineTrim`, always taken):
+- **(E)** Where the scale is a power of two (Qwen4's `1/16`), the queries are scaled in place once a chain, before its
+  first block's products, and a block has no scale step: `(q s) k = (q k) s` exactly. One 16-tile kernel fewer a block.
+- **(A)** The combine's column steps (`M`'s merge, its two exponentials, `L`'s update) are built for column 0 alone
+  (`sfpu::with_col0`): the 8 of a tile's 32 row groups that hold it (face 0's and face 2's even-column loads), which is
+  all their readers read.
+- **(B1)** The exponentials of the scores less their row maximum and of `M - M'`, `m_b - M'` keep only `exp_range`'s
+  lower check (`sfpu::ops::with_nonpositive_exp`): their arguments are never positive or NaN, where the dropped upper
+  bound and NaN restore would fire. 14 words a row group fewer.
+- **`a` and `c` whole once a head:** the two combine exponentials copy column 0 into every column where they are
+  computed, and the `O` rescale and `L`'s update hold each head's tile over its run (a plain `MUL`), instead of copying
+  the column out again for every tile.
+
+Executed SFPU instructions a block job (g = 2, nt = dvt = 8; host count, `attention_trim_counts`; reductions apart):
+**63,484 -> 41,876 (-34.0%)**: the scores' exp 35,760 -> 28,592; `a`, `c` 8,508 -> 1,820; `O` rescale 7,776 -> 4,320;
+`M` and `L` column steps 3,392 -> 1,192; the scale step 1,664 -> 0 (once a chain instead).
+
+**Gates (ttsim):** host interpreter tests (B1 bit for bit for every difference `<= 0` or `-inf`, `-0`, denormals and
+`-f32::MAX` among them, and different where a dropped check would fire; A's column 0 bit for bit with the odd faces
+untouched); step366: the trimmed steps the untrimmed bits in five cases (heads of 32 and 64, where the scale folds; the
+split chains), then, with the untrimmed steps deleted, each case within the op's bound and two negative controls (the
+`O` rescale in column 0 alone, and by the first head's `c` for every head) changing the bits; step332 and step385.
+
+**Prediction (filed before the card):** op 514 -1.0 to -1.6 ms a four-layer 1,024-row chunk; kill under 1.0 ms.
+
+**Conditions:** four layers, one card (card 1), cache 9,216, 1,024-row chunks, performance contract, default-detail
+profiles (the chunk replay's card wall from `replays.tsv`, the median of ~110 chunk replays a run), matmul blocks pinned
+(one `TT_BLOCK_CHOICES` file, a fresh copy a run). One build with a gate-only knob (since deleted): A without the
+trims, B with them. On #200's balance (`dfcd0ca7`).
+
+| run | measure | A (untrimmed) | B (trimmed) | change |
+|---|---|---|---|---|
+| trim-screen (512 rows, cache 512; E, A, B1) | op 448 span, median of 3 a side | 618.3 us | 575.5 us | -42.9 us (-6.9%) |
+| trim-screen2 (all four; 1,024 rows) | op 514 span, mean of 2 a side | 12,048.6 us | 10,373.6 us | **-1.675 ms (-13.9%)** |
+| trim-ab2 (all four; A B B A) | chunk replay's card wall | 147.71 ms | 145.99 ms | **-1.71 ms (-1.2%)**, pairs -1.712 / -1.710 |
+
+- Against the prediction: -1.675 ms on op 514 and -1.71 ms on the whole chunk, above the filed range's top (-1.6) and
+  the kill line (1.0 ms). The chunk falls by op 514's fall: nothing else moved.
+- The same tokens in all four A/B arms (one digest); step305's two traced four-layer gates pass on card 1 with the
+  trims on. Bit for bit, so the two-card agreement gate was waived.
+- At 40 layers (10 attention layers): ~-17 ms a 1,024-row chunk.
+- Runs: trim-screen (log `target/session-2026-12-19-overseer/trim-screen-outer.log`), trim-screen2 `1797944378` /
+  `1797944583` / `1797944790` / `1797945002`, trim-ab2 (log `target/session-2026-12-19-overseer/trim-ab2-outer.log`).
+- Left: the `O` rescale's `MUL` (4,320) and the score steps (mask fill 4,224, exp 28,592) are most of what remains.
+
+## Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept (2026-12-22, card 0)
+
+The online attention (`attention/online`, `tt_kernels::attention::attention_online`) deals its chains over the units
+in turn. A chain is one key/value head's tile row of queries for two query heads, against every key block in order.
+At 1,024-row chunks Qwen4 has 256 chains on 120 units, so 16 units run three chains while the rest run two.
+
+Profile `1797900339` put the op at 16.56 ms a four-layer chunk (op 514). Its busiest unit's mover waited 11.60 ms of
+that on the compute cores, so the op is as long as its busiest unit's compute.
+
+**What changed.** `Session::attention_online` now cuts each chain past the last whole round into `units / extra`
+pieces of its blocks: 7 pieces of 5-6 of the 36 blocks here.
+- The pieces are dealt one a unit after the whole chains.
+- A piece's last block writes its running state (`O`, `L`, `M`) to a scratch tensor.
+- A second op, `attention_online_merge`, folds each chain's pieces with the op's own combine steps and writes
+  `O / L` in place.
+
+Performance contract: the same combine in another association, held by step366 to the whole chain's derived bound.
+The online attention is refused under the reference contract, so the reference contract is not affected.
+
+**Prediction (filed before the run, attn-kv-reuse.md §6):** at most -4.8 ms a chunk, from the busiest unit's
+108 block jobs to ~78, less the merge op and a barrier. Kill under 1.7 ms (1% of the chunk).
+
+**Conditions:**
+- Four layers, one card (card 0).
+- Cache 9,216, an 8,192-token prompt in 1,024-row chunks, two prefills and 93 decode steps an arm.
+- Matmul blocks pinned: one `TT_BLOCK_CHOICES` file, a fresh copy for each run.
+- Unprofiled. A B B A on one build (bae93058). A ran without the split, B with it, through a gate-only knob that
+  has since been deleted.
+
+| | A (dealt in turn) | B (split) | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 1,247.6 / 1,251.0 | 1,217.4 / 1,219.9 | **-30.7 ms (-2.45%)**, ~-3.8 ms a chunk |
+| decode step, ms | 8.505 / 8.499 | 8.416 / 8.494 | flat |
+
+- Within the prediction: -3.8 ms a chunk, against a bound of -4.8 ms and a kill line of 1.7 ms.
+- The tokens are the same in all four arms.
+- Runs: `1797915934` (A), `1797916030` (B), `1797916127` (B), `1797916224` (A); the block file was made by
+  `1797915720`.
+- Gates before the arms, with the split on, on card 0: step305's two traced four-layer gates.
+- At 40 layers (10 attention layers): ~-38 ms a 1,024-row chunk, ~0.3 s of an 8k prefill.
+- Pending: the 512-row TP agreement gate (`silicon_tp_qwen4`, both cards).
 
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 

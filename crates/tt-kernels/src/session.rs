@@ -1220,6 +1220,10 @@ pub struct Session<T: Transport> {
     residency_rows: crate::residency::Rows,
     /// [`Session::set_residency_drop`].
     residency_drop: bool,
+    /// [`Session::set_residency_below`].
+    residency_below: bool,
+    /// [`Session::probe_below_unguarded`].
+    below_unguarded: bool,
     /// The plan the last plain capture made, for a planned capture of the same graph to apply
     /// ([`Session::begin_trace_planned`]).
     last_plan: Option<std::sync::Arc<crate::residency::Applied>>,
@@ -4058,6 +4062,8 @@ impl<T: Transport> Session<T> {
             planned_base: None,
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
+            residency_below: std::env::var("TT_RESIDENCY_BELOW").is_ok_and(|v| v == "1"),
+            below_unguarded: false,
             last_plan: None,
             last_graph: None,
             plans: Default::default(),
@@ -8725,6 +8731,25 @@ impl<T: Transport> Session<T> {
                 None
             }
         };
+        // What a plan keeps below its region (1B) is clear of every op it lives across, as each op
+        // was laid out here (before barriers join ops into runs): an op that reached into one
+        // would overwrite it.
+        let refused = refused.or_else(|| {
+            let a = capture
+                .applied
+                .as_ref()
+                .filter(|a| capture.planned && !self.below_unguarded && !a.plan.below.is_empty())?;
+            capture.ops.iter().enumerate().find_map(|(k, op)| {
+                let floor = a.plan.below_floor_at(&a.graph, k)?;
+                (op.l1_top == 0 || op.l1_top > floor).then(|| {
+                    format!(
+                        "captured op {k} ({}, {}) plans L1 up to {:#x}, into a tensor kept below \
+                         the region at {floor:#x}",
+                        op.label, op.what, op.l1_top
+                    )
+                })
+            })
+        });
         // A joined op's parts held to its moves: parts that race across units refuse the trace
         // (`crate::barriers::check_parts`).
         let coords_parts: Vec<(u8, u8)> = self
@@ -15409,22 +15434,99 @@ impl<T: Transport> Session<T> {
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(chains.len()).max(1);
-        let work = self.dram_state().and_then(|s| {
-            crate::attention::attention_online(
-                &mut s.alloc,
-                q,
-                k,
-                v,
-                mask,
-                chains,
-                dims,
-                rows,
-                scale,
-                fidelity,
-                units,
-            )
-        });
-        let out = self.execute_on(work?, units, budget)?;
+        // The balance: the chains past the units' last whole round would give some units one
+        // chain more than the rest, and the op is as long as its busiest unit. Each is cut into as
+        // many pieces of its blocks as the units leave for it, the pieces dealt after the whole
+        // chains (one a unit), and a second op merges each chain's pieces (card 0, Qwen4 four
+        // layers, 1,024-row chunks: -30.7 ms an 8k prefill, attn-ab 2026-12-22). Performance
+        // contract only: the online attention is refused under the reference contract.
+        let (chains, merges) = match chains.len() % units {
+            extra if extra > 0 && chains.len() > units => {
+                let whole = chains.len() - extra;
+                let mut cut: Vec<crate::attention::OnlineChain> = chains[..whole].to_vec();
+                let mut merges = Vec::new();
+                let mut piece = 0;
+                for c in &chains[whole..] {
+                    let n = (units / extra).min(c.blocks.len());
+                    if n < 2 {
+                        cut.push(c.clone());
+                        continue;
+                    }
+                    let mut pieces = Vec::with_capacity(n);
+                    let (each, more) = (c.blocks.len() / n, c.blocks.len() % n);
+                    let mut at = 0;
+                    for p in 0..n {
+                        let len = each + usize::from(p < more);
+                        cut.push(crate::attention::OnlineChain {
+                            blocks: c.blocks[at..at + len].to_vec(),
+                            partial: Some(piece),
+                            ..c.clone()
+                        });
+                        pieces.push(piece);
+                        (at, piece) = (at + len, piece + 1);
+                    }
+                    merges.push(crate::attention::OnlineMerge {
+                        pieces,
+                        o: c.o.clone(),
+                    });
+                }
+                (std::borrow::Cow::Owned(cut), merges)
+            }
+            _ => (std::borrow::Cow::Borrowed(chains), Vec::new()),
+        };
+        let g = chains.first().map_or(0, |c| c.q.len());
+        let pieces = merges.iter().map(|m| m.pieces.len()).sum::<usize>();
+        let partials = match pieces {
+            0 => None,
+            n => Some(tensor::DramTensor::alloc(
+                &mut self.dram_state()?.alloc,
+                n * g * 32,
+                crate::attention::online_partial_cols(dv),
+            )?),
+        };
+        let result = (|| {
+            let work = self.dram_state().and_then(|s| {
+                crate::attention::attention_online(
+                    &mut s.alloc,
+                    q,
+                    k,
+                    v,
+                    mask,
+                    &chains,
+                    partials.as_ref(),
+                    dims,
+                    rows,
+                    scale,
+                    fidelity,
+                    units,
+                )
+            });
+            let out = self.execute_on(work?, units, budget)?;
+            if let Some(p) = &partials {
+                let merge_units = merges.len().min(units).max(1);
+                let merged = crate::attention::attention_online_merge(
+                    p,
+                    &out,
+                    &merges,
+                    g,
+                    k.elem,
+                    dims,
+                    scale,
+                    fidelity,
+                    merge_units,
+                )
+                .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));
+                if let Err(e) = merged {
+                    self.free(out)?;
+                    return Err(e);
+                }
+            }
+            Ok(out)
+        })();
+        if let Some(p) = partials {
+            self.free(p)?;
+        }
+        let out = result?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -17445,6 +17547,25 @@ impl<T: Transport> Session<T> {
         self.planned_base = None;
     }
 
+    /// Whether a plan also keeps what its region left out for room in the ops' own room below
+    /// it (`crate::residency::Plan::place_below`, L1 dataflow 1B; `TT_RESIDENCY_BELOW=1` at open,
+    /// off by default): owner-local tensors, each clear of every op it lives across. Only where
+    /// the planned capture lays its ops out as the plan pass did (a region above `DATA`, or one
+    /// the pass kept); a planned capture whose op reaches into one is refused
+    /// ([`TraceError::Planned`], before barriers join its ops). For the plans made from now on.
+    pub fn set_residency_below(&mut self, on: bool) {
+        self.residency_below = on;
+        self.plans.clear();
+        self.planned_base = None;
+    }
+
+    /// A gate's negative control: a planned capture whose op reaches into a tensor kept below the
+    /// region is kept, not refused. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_below_unguarded(&mut self, on: bool) {
+        self.below_unguarded = on;
+    }
+
     /// Whether a residency plan drops the writes of the tensors its graph makes and never reads
     /// ([`crate::residency::Plan::dropped`]; on by default, `TT_RESIDENCY_DROP=0` at open turns it
     /// off, `docs/completed-plans/planned-l1-residency.md` 2g). For the plans made from now on.
@@ -17653,7 +17774,7 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
-            window: base..region_top_of(base),
+            window: applied.floor()..region_top_of(base),
             reads: self.l1_writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
@@ -17740,6 +17861,14 @@ impl<T: Transport> Session<T> {
             tt_isa::l1::DATA.base
         };
         let base = kept.min(end - region.min(end - floor));
+        // Below the region, in the ops' own room (1B): only where the planned capture lays its ops
+        // out as the pass did, so each op's `l1_top` here is its top there.
+        if self.residency_below
+            && (base >= tt_isa::l1::DATA.end || c.region_base == Some(base))
+            && plan.place_below(&g, base.min(tt_isa::l1::DATA.end)) > 0
+        {
+            plan.check(&g).ok()?;
+        }
         let shapes = c.ops.iter().map(|o| o.shape).collect();
         let coords = self
             .units

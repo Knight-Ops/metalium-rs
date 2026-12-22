@@ -7194,6 +7194,7 @@ pub mod module {
                         row: if ms[2] == 1 { 0 } else { tr },
                         blocks: (0..nb).map(|blk| blk * lb).collect(),
                         o: heads,
+                        partial: None,
                     });
                 }
             }
