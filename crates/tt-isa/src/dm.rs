@@ -677,6 +677,18 @@ pub mod op {
     /// `addr` a word inside `crate::l1::LISTED` or [`super::CREDITS`] ([`super::credit_addr`]).
     /// Both movers. Only in a list entry.
     pub const WAIT_CREDIT: u32 = 0x4E;
+    /// The rest of a batch's data work skipped on a word in L1: `[SKIP_IF, at, bound, 0, 0, 0, 0,
+    /// 0]`. B reads the word at `at` (4-aligned, inside `crate::l1::LISTED`) and, if
+    /// [`crate::dataflow::dead`]`(word, bound)`, steps over every following data entry
+    /// ([`super::skippable`]: a record whole, by its length, undecoded) until the next [`CB`],
+    /// which runs and ends the skip, or the pair's end; any other entry under the skip is refused
+    /// ([`super::error::OP`]), so a credit, a release, a barrier or a launch is never left out.
+    /// B lands its reads first, so the word may be an earlier entry's of the same list (a page's id
+    /// read just before its row reads) or an earlier batch's (in a streamed batch, which opens
+    /// with the gate, nothing is then in flight). A gated batch's kernels read the same word
+    /// ([`crate::dataflow::gate`]) and skip their bodies, their credits kept.
+    /// B's only. Only in a list entry.
+    pub const SKIP_IF: u32 = 0x4C;
     /// Run [`super::LEN`] list entries ([`super::Entry`]) from [`super::LIST`],
     /// in order. The other descriptor words are unused.
     pub const LIST: u32 = 3;
@@ -1232,6 +1244,58 @@ const _: () = assert!(TILE_SLOT == 4160 && BF16_TILE_SLOT == 2112);
 pub const TILE_DATA: u64 = 16;
 const _: () = assert!(TILE_SLOT % crate::dram::ALIGN == 0);
 const _: () = assert!(TILE_DATA + 4096 <= TILE_SLOT);
+
+/// An [`op::SKIP_IF`] entry's word and bound, checked: `at` 4-aligned inside `crate::l1::LISTED`
+/// ([`error::ALIGNMENT`]), words 3-7 zero ([`error::OP`]). Not an [`Entry`]: B's list loop runs it
+/// before any decode (it sets the loop's skip), and [`Entry::decode`] refuses it as any mover's
+/// `exec` would; the host checks a list's with this.
+pub fn skip_if(w: &[u32; 8]) -> Result<(u32, u32), u32> {
+    if w[0] != op::SKIP_IF || w[3] | w[4] | w[5] | w[6] | w[7] != 0 {
+        return Err(error::OP);
+    }
+    // In 32 bits: the arena lies below 4 GiB, and the mover's image has no room for 64-bit sums.
+    const LO: u32 = crate::l1::LISTED.base as u32;
+    const HI: u32 = crate::l1::LISTED.end as u32;
+    if w[1] % 4 != 0 || !(LO..=HI - 4).contains(&w[1]) {
+        return Err(error::ALIGNMENT);
+    }
+    Ok((w[1], w[2]))
+}
+
+/// Whether B may step over an entry headed `op` while an [`op::SKIP_IF`] holds: a move into its
+/// own L1 or a copy inside it (no credit, release, barrier, launch, write or call), or such a
+/// record, skipped whole by [`record::len`]. Everything else under a skip is refused.
+pub const fn skippable(op: u32) -> bool {
+    op < 128 && SKIPPABLE[(op >> 5) as usize] >> (op & 31) & 1 != 0
+}
+
+/// [`skippable`]'s ops as a bit table (one word each 32 ops; every one is under 128): a mover's
+/// test is a load and a shift.
+const SKIPPABLE: [u32; 4] = {
+    let mut t = [0u32; 4];
+    let ops = [
+        op::READ,
+        op::READ_TRANSPOSED,
+        op::READ_BROADCAST_COL,
+        op::READ_L1,
+        op::FILL,
+        op::FILL_HALFWORDS,
+        op::COPY_WORDS,
+        op::COPY_HALFWORDS,
+        op::INDEX_PICK,
+        record::GATHER,
+        record::GATHER_INDEXED,
+        record::READ_RUN,
+        record::SELECT_ROWS,
+    ];
+    let mut k = 0;
+    while k < ops.len() {
+        assert!(ops[k] < 128);
+        t[(ops[k] >> 5) as usize] |= 1 << (ops[k] & 31);
+        k += 1;
+    }
+    t
+};
 
 /// The datum index of tile position `(row, col)` in the face order `tt_layout`
 /// and the packer use: four 16x16 faces, `[0 1; 2 3]`, each row-major.
@@ -3448,6 +3512,76 @@ mod tests {
         let mut extra = wait;
         extra[3] = 1;
         assert_eq!(Entry::decode(ALL, extra), Err(error::OP));
+    }
+
+    /// `SKIP_IF` decodes its word and bound, and refuses a word outside the listed arena, a
+    /// misaligned one, or a trailing word set; `dead` is `>=` unsigned; what a skip may step over
+    /// is the reads, fills, copies and their records, never a credit, release, barrier, launch,
+    /// write or call (the negative controls of `skippable`).
+    #[test]
+    fn skip_if_decodes_refuses_and_skips_only_data() {
+        let at = crate::l1::LISTED.base as u32 + 0x40;
+        assert_eq!(skip_if(&[op::SKIP_IF, at, 7, 0, 0, 0, 0, 0]), Ok((at, 7)));
+        // Not an entry: B's loop runs it before any decode, and `exec` refuses it (NC's too).
+        assert!(Entry::decode(ALL, [op::SKIP_IF, at, 7, 0, 0, 0, 0, 0]).is_err());
+        for bad in [at + 2, 0x10, crate::l1::LISTED.end as u32] {
+            assert_eq!(
+                skip_if(&[op::SKIP_IF, bad, 7, 0, 0, 0, 0, 0]),
+                Err(error::ALIGNMENT),
+                "{bad:#x}"
+            );
+        }
+        for k in 3..8 {
+            let mut w = [op::SKIP_IF, at, 7, 0, 0, 0, 0, 0];
+            w[k] = 1;
+            assert_eq!(skip_if(&w), Err(error::OP), "word {k}");
+        }
+        use crate::dataflow::{dead, gate};
+        assert!(dead(7, 7) && dead(8, 7) && !dead(6, 7) && dead(u32::MAX, 7) && !dead(7, u32::MAX));
+        assert!(dead(0, 0), "a bound of 0 is always dead");
+        assert!(gate(0, 0) && gate(at, 3) && !gate(0, 3) && !gate(at + 1, 3) && !gate(0x10, 3));
+        for op in [
+            op::READ,
+            op::READ_TRANSPOSED,
+            op::READ_BROADCAST_COL,
+            op::FILL,
+            op::COPY_WORDS,
+            op::INDEX_PICK,
+            record::GATHER,
+            record::GATHER_INDEXED,
+            record::READ_RUN,
+            record::SELECT_ROWS,
+        ] {
+            assert!(skippable(op), "{op:#x}");
+        }
+        for op in [
+            op::CB,
+            op::RELEASED,
+            op::BARRIER,
+            op::KERNEL,
+            op::LAUNCH,
+            op::KERNEL_WAIT,
+            op::CREDIT,
+            op::WAIT_CREDIT,
+            op::WRITE,
+            op::WRITE_L1,
+            op::WRITE_L1_MCAST,
+            op::CALL,
+            op::PAIR,
+            op::PAIR_CALL,
+            op::SHARED,
+            op::SKIP_IF,
+            op::POKE,
+            op::CHECK_FLAGS,
+            record::SCATTER,
+            record::WRITE_RUN,
+            record::SCATTER_ROWS,
+            record::FILL_PAD,
+            record::PAD_WRITE,
+            record::POKE_RUN,
+        ] {
+            assert!(!skippable(op), "{op:#x}");
+        }
     }
 
     #[test]

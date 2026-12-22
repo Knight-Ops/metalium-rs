@@ -767,7 +767,15 @@ impl<N: NocId> DataMover<N> {
             if !mover.permits(entries[i][0]) {
                 return Err(DmError::Invalid(dm::error::DIRECTION));
             }
-            if n == 1 {
+            if n == 1 && entries[i][0] == op::SKIP_IF {
+                // A gate: not an `Entry` (B's loop runs it before any decode). Its word, checked
+                // as B checks it, is one the list may name; B's only.
+                let (at, _) = tt_isa::dm::skip_if(&entries[i]).map_err(DmError::Invalid)?;
+                if mover != dm::Mover::B {
+                    return Err(DmError::Invalid(dm::error::DIRECTION));
+                }
+                contained(self.arena, op::SKIP_IF, at, 4)?;
+            } else if n == 1 {
                 decode_contained(self.arena, usable, entries[i]).map_err(DmError::Invalid)?;
                 let e = entries[i];
                 let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
@@ -1383,6 +1391,11 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
             if count > 1 {
                 // Only the L1 -> GDDR records may be the writer's.
                 if writer && record::direction(head[0]) != Some(record::Direction::Write) {
+                    return Err(dm::error::OP);
+                }
+            } else if head[0] == op::SKIP_IF {
+                // A gate: B's, the reader's only (checked entry by entry already).
+                if writer {
                     return Err(dm::error::OP);
                 }
             } else {

@@ -1,7 +1,7 @@
 //! Shared B-reader / role-stream / NC-writer ownership protocol.
 //!
 //! A streamed program is `[VERSION, batches, capacity, role]` followed by
-//! `[body_address, body_length, 0, 0]` per batch. Body lengths retain the
+//! `[body_address, body_length, gate_at, bound]` per batch (a gate, [`gate`], or `0, 0`). Body lengths retain the
 //! existing loop flag but cannot themselves name streamed programs. Credits
 //! represent contiguous compute-sized batches, with one producer and consumer.
 //! Counter pairs are received/consumed pages, wrapping modulo 2^16; capacities
@@ -277,6 +277,23 @@ pub fn packet_length(header: [u32; 8]) -> Result<usize, u32> {
     Ok(length as usize)
 }
 
+/// A gated batch is dead when the word read is at least its bound, unsigned: B's
+/// [`dm::op::SKIP_IF`] and a role's gated step ([`gate`]) take the same test.
+pub const fn dead(value: u32, bound: u32) -> bool {
+    value >= bound
+}
+
+/// Whether a streamed step's words 2-3, `[gate_at, bound]`, are a gate a role may take: none
+/// (`0, 0`), or a 4-aligned word inside `l1::LISTED`. A role whose gate reads
+/// [`dead`] skips the step's body only: its stream credits, pops, pushes and retire all run, so
+/// the batch's counts stay the host's. The host places the word in an earlier batch's gather,
+/// which landed before that batch was pushed.
+pub fn gate(gate_at: u32, bound: u32) -> bool {
+    // In 32 bits: the roles' images have no room for 64-bit sums.
+    const LO: u32 = l1::LISTED.base as u32;
+    const HI: u32 = l1::LISTED.end as u32;
+    gate_at == 0 && bound == 0 || gate_at % 4 == 0 && (LO..=HI - 4).contains(&gate_at)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

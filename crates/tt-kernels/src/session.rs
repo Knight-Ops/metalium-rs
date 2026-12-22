@@ -1939,6 +1939,9 @@ struct Segment {
     /// Each kernel's block repeats, beside its roles: stored with its
     /// programs (`crate::code::Code::stored`).
     kernel_loops: Vec<Arc<[Vec<crate::code::Loop>; 3]>>,
+    /// Each streamed kernel's gate, `[gate_at, bound]` of its step script (`(0, 0)` ungated; the
+    /// batch's `SKIP_IF`, [`gate_of`]). Absent for a list's kernels past its end: ungated.
+    kernel_gates: Vec<(u32, u32)>,
     /// Do its kernels run resident programs (`crate::program_cache`), each
     /// entry naming its own? Otherwise they all run the one program set the
     /// host stages in the fixed slots, `roles`.
@@ -2315,8 +2318,10 @@ fn place_programs<T: Transport>(
                     capacity,
                     role as u32,
                 ];
-                for programs in &placed {
-                    words.extend([programs[role].0, programs[role].1, 0, 0]);
+                for (k, programs) in placed.iter().enumerate() {
+                    // Words 2-3: the batch's gate (`tt_isa::dataflow::gate`), or none.
+                    let (gate_at, bound) = seg.kernel_gates.get(k).copied().unwrap_or((0, 0));
+                    words.extend([programs[role].0, programs[role].1, gate_at, bound]);
                 }
                 let length = words.len() as u32 | tt_isa::dataflow::STREAMED;
                 let words: Arc<[u32]> = words.into();
@@ -2684,6 +2689,73 @@ fn close_segment(cur: &mut Segment, out: &mut Vec<Segment>) {
     }
 }
 
+/// A list's gate (`op::SKIP_IF`): `(gate_at, bound)` for a streamed batch's kernel's step script,
+/// from the `SKIP_IF` its gather holds (`tensor::gate_triples`), or a list's own; `(0, 0)` without
+/// one. B lands its reads before it reads the word, and the roles read it after B's push, so the
+/// word may come from this list's entries before the `SKIP_IF` (a page's id read just before its
+/// row reads) or from an earlier list or batch on the unit (`written`, each one's gather footprint
+/// in order). Refused by name: two different gates in one list (a kernel takes one); a word nobody
+/// wrote; a word an unmodelled list (`None`), part of a later list, or an entry after the
+/// `SKIP_IF` may write (B and the roles would then read different words); and any entry after the
+/// `SKIP_IF` that a dead skip may not step over (`tt_isa::dm::skippable`, up to a `CB`).
+fn gate_of(
+    what: &str,
+    gather: &[[u32; 8]],
+    written: &[Option<Vec<std::ops::Range<u64>>>],
+) -> Result<(u32, u32), TensorError> {
+    use tt_isa::dm::op;
+    let Some(first) = gather.iter().position(|e| e[0] == op::SKIP_IF) else {
+        return Ok((0, 0));
+    };
+    let gate = (gather[first][1], gather[first][2]);
+    let refuse = |why: &str| {
+        Err(TensorError::Shape(format!(
+            "`{what}`: a gate (`SKIP_IF`) on the word at {:#x}: {why}",
+            gate.0
+        )))
+    };
+    if gather
+        .iter()
+        .any(|e| e[0] == op::SKIP_IF && (e[1], e[2]) != gate)
+    {
+        return refuse("a batch's kernel takes one gate, and this list has two");
+    }
+    // What follows the gate up to a `CB` is what a dead skip steps over.
+    let mut i = first;
+    while i < gather.len() && gather[i][0] != op::CB {
+        if gather[i][0] != op::SKIP_IF && !tt_isa::dm::skippable(gather[i][0]) {
+            return refuse("an entry after it is not one a dead skip may step over");
+        }
+        i += tt_isa::dm::record::len(gather[i][0]);
+    }
+    let word = gate.0 as u64..gate.0 as u64 + 4;
+    let covers = |r: &Vec<std::ops::Range<u64>>| {
+        r.iter().any(|r| r.start <= word.start && word.end <= r.end)
+    };
+    let meets =
+        |r: &Vec<std::ops::Range<u64>>| r.iter().any(|r| r.start < word.end && word.start < r.end);
+    match l1_footprint(&gather[first..i.min(gather.len())], true) {
+        None => return refuse("the list after it is not modelled, so it may write the word"),
+        Some(r) if meets(&r) => return refuse("an entry after it writes the word"),
+        Some(_) => {}
+    }
+    match l1_footprint(&gather[..first], true) {
+        None => return refuse("the list before it is not modelled"),
+        Some(r) if covers(&r) => return Ok(gate),
+        Some(r) if meets(&r) => return refuse("the list before it writes part of the word"),
+        Some(_) => {}
+    }
+    for earlier in written.iter().rev() {
+        match earlier {
+            None => return refuse("a list since its writer is not modelled"),
+            Some(r) if covers(r) => return Ok(gate),
+            Some(r) if meets(r) => return refuse("a later list writes part of the word"),
+            Some(_) => {}
+        }
+    }
+    refuse("no earlier list or batch on the unit wrote it")
+}
+
 /// The L1 bytes a list touches, sorted and merged: what its reads write
 /// (`gather`), or what its writes read -- from record headers, without
 /// expanding them, and over-approximated where that is simpler (safe: a wider
@@ -2703,7 +2775,12 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
             match head[0] {
                 record::READ_RUN if gather => ranges.push(slots(head[3], head[2] as u64)),
                 record::WRITE_RUN if !gather => ranges.push(slots(head[3], head[2] as u64)),
-                record::GATHER if gather => {
+                // An indexed gather moves only where in GDDR its `B` is read: its header, flags and
+                // L1 slots are the `GATHER`'s (`record::GATHER_INDEXED`), and a skipped page reads
+                // into fewer of them. Unmodelled, every grouped expert product's slot reuse waited
+                // for NC's write of the batch before last, not its pack: 4.1 of the slowest unit's
+                // 20.9 ms over Qwen4's 12 a chunk (profile `1797932984`).
+                record::GATHER | record::GATHER_INDEXED if gather => {
                     let kt = record::gather_kt(head[1]) as u64;
                     // A resident `A` is not written: its slots hold what an earlier gather read.
                     // A packed operand's tiles are slots of its format in L1
@@ -2730,6 +2807,11 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                 _ => return None,
             }
         } else {
+            // A gate (`op::SKIP_IF`) reads a word and writes nothing.
+            if head[0] == op::SKIP_IF {
+                index += 1;
+                continue;
+            }
             match Entry::decode(u32::MAX, head).ok()? {
                 Entry::Move {
                     descriptor,
@@ -2742,6 +2824,22 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                     ranges.push(descriptor.l1 as u64..descriptor.l1 as u64 + len);
                 }
                 Entry::Fill { dst, .. } if gather => ranges.push(slots(dst, 1)),
+                // A copy within L1 writes its `count` words (or halfwords) from `dst`, `dst_stride`
+                // bytes apart (the integer division's row broadcast); what it reads is the gather's
+                // own. Its words in a scatter list stay unmodelled.
+                Entry::CopyWords {
+                    dst,
+                    count,
+                    dst_stride,
+                    halfwords,
+                    ..
+                } if gather => {
+                    if count > 0 {
+                        let width = if halfwords { 2 } else { 4 };
+                        let end = dst as u64 + (count as u64 - 1) * dst_stride as u64 + width;
+                        ranges.push(dst as u64..end);
+                    }
+                }
                 // A copy from another tile lands where a read would (`tile_op::reuse`); a credit
                 // and its wait touch one word of the credit words or a channel's, no slot.
                 Entry::L1Read { to, len, .. } if gather => {
@@ -2927,6 +3025,9 @@ fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, Tens
     let mut control = Vec::new();
     let mut transfers = Vec::new();
     let mut last_what = "";
+    // Each earlier batch's gather footprint on the unit, in order (`None` where unmodelled, or a
+    // list outside a group), for the gates' rule ([`gate_of`]).
+    let mut written: Vec<Option<Vec<std::ops::Range<u64>>>> = Vec::new();
     for item in execution_groups(steps, cache) {
         let blocks = match item {
             Item::Group(blocks) => blocks,
@@ -2961,8 +3062,11 @@ fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, Tens
                 if !transfers.is_empty() {
                     result.extend(transfer_segments(std::mem::take(&mut transfers)));
                 }
-                if let Step::List { what, .. } = &step {
+                if let Step::List { what, entries } = &step {
                     last_what = what;
+                    // A list's own gate (a page's row reads skipped on its id): no kernel to gate.
+                    gate_of(what, entries, &written)?;
+                    written.push(l1_footprint(entries, true));
                 }
                 control.push(step);
                 continue;
@@ -3005,10 +3109,28 @@ fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, Tens
                 )
             })
             .collect();
+        // A gate (`op::SKIP_IF`) leaves no multicast sender's strip unsent: refused beside one.
+        let gated = blocks
+            .iter()
+            .any(|b| b.gather.1.iter().any(|e| e[0] == op::SKIP_IF));
+        if gated
+            && blocks
+                .iter()
+                .any(|b| b.scatter.1.iter().any(|e| e[0] == op::WRITE_L1_MCAST))
+        {
+            return Err(TensorError::Shape(format!(
+                "`{}`: a gate (`SKIP_IF`) beside a multicast",
+                blocks[0].gather.0
+            )));
+        }
         for (index, block) in blocks.into_iter().enumerate() {
             if segment.what.is_empty() {
                 segment.what = block.gather.0;
             }
+            segment
+                .kernel_gates
+                .push(gate_of(block.gather.0, &block.gather.1, &written)?);
+            written.push(l1_footprint(&block.gather.1, true));
             last_what = block.scatter.0;
             segment.init = block.init;
             segment.mop = block.mop;
@@ -7039,6 +7161,17 @@ impl<T: Transport> Session<T> {
         // segments at the same chunks on every unit, a hole one placeholder a segment
         // ([`linked_groups`]).
         let mut linked = linked_groups(&jobs, spread)?;
+        // A gate (`op::SKIP_IF`, `tensor::gate_triples`) in an op whose units hand each other data:
+        // refused, not checked against what a peer waits for.
+        if linked.is_some()
+            && jobs.iter().flatten().any(|step| {
+                matches!(step, Step::List { entries, .. } if entries.iter().any(|e| e[0] == tt_isa::dm::op::SKIP_IF))
+            })
+        {
+            return Err(TensorError::Shape(
+                "a gate (`SKIP_IF`) in an op whose units hand each other data (a linked op)".into(),
+            ));
+        }
         let lens: Vec<usize> = jobs.iter().map(Vec::len).collect();
         // Queue `q` is unit `q`: the op's queues are units `first..first + width`
         // ([`Session::deal_start`]), the ones before it empty. Dealt from past unit 0, an op of
@@ -17202,6 +17335,25 @@ impl<T: Transport> Session<T> {
         self.ttinsn = on;
     }
 
+    /// **Gate-only probe** (`step418_skip_if`): [`tensor::probe_gated_sum`], one job a unit (a
+    /// tile row of `x` each; at most the session's units).
+    #[doc(hidden)]
+    pub fn probe_gated_sum(
+        &mut self,
+        x: &DramTensor,
+        bound: Option<u32>,
+    ) -> Result<DramTensor, TensorError> {
+        let work = tensor::probe_gated_sum(&mut self.dram_state()?.alloc, x, bound)?;
+        let units = work.jobs.len();
+        if units > self.units.len() {
+            return Err(TensorError::Shape(format!(
+                "a gated sum of {units} jobs on {} units",
+                self.units.len()
+            )));
+        }
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
     /// [`Session::set_ttinsn`].
     pub fn ttinsn(&self) -> bool {
         self.ttinsn
@@ -18891,6 +19043,317 @@ mod tests {
             }
         }
         assert_eq!(waits(dependent.concat()), [[1, 0], [2, 0]]);
+    }
+
+    /// A gate's word (`op::SKIP_IF`, `tensor::gate_triples`) must have been written by an earlier
+    /// batch's gather on the unit and by nothing since, this batch's own gather included; each
+    /// refusal is named, and the ungated batch takes `(0, 0)`.
+    #[test]
+    fn a_gate_word_comes_from_an_earlier_gather_and_nothing_since() {
+        use super::gate_of;
+        use tt_isa::dm::{op, TILE_SLOT};
+        let base = tt_isa::l1::LISTED.base;
+        let word = base as u32 + 0x100;
+        let gate = [op::SKIP_IF, word, 3, 0, 0, 0, 0, 0];
+        // A fill of the slot at `at`: its footprint is the slot.
+        let fill = |at: u64| [op::FILL, 0, 0, at as u32, 0, 0, 0, 0];
+        let slot = |at: u64| Some(std::iter::once(at..at + TILE_SLOT).collect::<Vec<_>>());
+        let far = base + 0x8000;
+        let ok = |gather: &[[u32; 8]], written: &[Option<Vec<std::ops::Range<u64>>>]| {
+            gate_of("x", gather, written).ok()
+        };
+        // Ungated.
+        assert_eq!(ok(&[fill(far)], &[]), Some((0, 0)));
+        // Written by an earlier list, nothing since; or the latest to write it whole.
+        assert_eq!(
+            ok(&[gate, fill(far)], &[slot(base), slot(far)]),
+            Some((word, 3))
+        );
+        assert_eq!(
+            ok(&[gate, fill(far)], &[slot(far), slot(base)]),
+            Some((word, 3))
+        );
+        // Written by this list before the gate (a page's id read just before its row reads).
+        assert_eq!(ok(&[fill(base), gate, fill(far)], &[]), Some((word, 3)));
+        // The same gate twice is one gate; a `CB` ends what the skip covers.
+        let cb = [op::CB, 0, 1, 1, 0, 0, 0, 0];
+        let wait = [op::WAIT_CREDIT, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            ok(&[gate, fill(far), gate, cb, wait], &[slot(base)]),
+            Some((word, 3))
+        );
+        // Negative controls: never written; part of it written since; unmodelled since; an entry
+        // after the gate writes it; two different gates; a non-data entry under the skip.
+        assert_eq!(ok(&[gate], &[slot(far)]), None);
+        assert_eq!(
+            ok(
+                &[gate],
+                &[
+                    slot(base),
+                    Some(std::iter::once(base + 0x102..base + 0x200).collect())
+                ]
+            ),
+            None
+        );
+        assert_eq!(ok(&[gate], &[slot(base), None]), None);
+        assert_eq!(ok(&[gate, fill(base)], &[slot(base)]), None);
+        let other = [op::SKIP_IF, word, 4, 0, 0, 0, 0, 0];
+        assert_eq!(ok(&[gate, other], &[slot(base)]), None);
+        assert_eq!(ok(&[gate, wait], &[slot(base)]), None);
+    }
+
+    /// `gate_triples` puts the gate first in each batch's gather, and refuses a batch whose scatter
+    /// writes, a step that is not a batch, and a word B would refuse.
+    #[test]
+    fn gate_triples_gates_batches_and_refuses_what_a_dead_batch_cannot_do() {
+        use crate::tensor::{gate_triples, Gate, Step};
+        use tt_isa::dm::op;
+        let kernel = || Step::Kernel {
+            roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
+            init: Vec::new(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
+            half: None,
+        };
+        let list = |entries: Vec<[u32; 8]>| Step::List { what: "x", entries };
+        let read = [op::READ, 0, 0, 0, 0, 0, 0, 0];
+        let job = || {
+            vec![
+                list(vec![read]),
+                kernel(),
+                list(vec![]),
+                list(vec![read]),
+                kernel(),
+                list(vec![]),
+            ]
+        };
+        let gate = Gate {
+            at: tt_isa::l1::LISTED.base + 0x40,
+            bound: 2,
+        };
+        let mut j = job();
+        gate_triples(&mut j, 1..2, gate).unwrap();
+        let Step::List { entries, .. } = &j[3] else {
+            unreachable!()
+        };
+        assert_eq!(entries, &vec![gate.entry(), read]);
+        let Step::List { entries, .. } = &j[0] else {
+            unreachable!()
+        };
+        assert_eq!(entries, &vec![read], "batch 0 is not gated");
+        let mut writes = job();
+        writes[5] = list(vec![[op::WRITE, 0, 0, 0, 0, 0, 0, 0]]);
+        assert!(
+            gate_triples(&mut writes, 1..2, gate).is_err(),
+            "a batch that writes"
+        );
+        assert!(
+            gate_triples(&mut job(), 2..3, gate).is_err(),
+            "no such batch"
+        );
+        let mut shifted = job();
+        shifted.remove(0);
+        assert!(
+            gate_triples(&mut shifted, 0..1, gate).is_err(),
+            "not a batch"
+        );
+        let misaligned = Gate {
+            at: gate.at + 2,
+            ..gate
+        };
+        assert!(
+            gate_triples(&mut job(), 0..1, misaligned).is_err(),
+            "a misaligned word"
+        );
+    }
+
+    /// A grouped expert product's indexed gathers (`record::GATHER_INDEXED`) land in the slots
+    /// their `GATHER` would, so its slot reuse waits for the batch's pack, not for NC to have
+    /// written it: Qwen4's shapes (hidden 2048, `ff` 512), both modes, a few units each with
+    /// several pages. Negative control: the footprint is the `GATHER`'s, header for header.
+    #[test]
+    fn grouped_products_wait_for_pack_not_write_back() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use crate::tensor::{DramAlloc, DramTensor, Elem, Routed};
+        use tt_isa::dataflow::Release;
+        use tt_isa::dm::record;
+        use tt_isa::format::TileFormat;
+        let (hidden, ff, blocks, pages, units) = (2048, 512, 9, 24, 4);
+        let bfp8 = Elem::Packed(TileFormat::BFP8);
+        for mode in [Routed::Columns, Routed::Rows] {
+            let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+            let (k, b) = match mode {
+                Routed::Columns => (
+                    hidden,
+                    DramTensor::alloc_elem(&mut alloc, hidden, blocks * ff, bfp8).unwrap(),
+                ),
+                Routed::Rows => (
+                    ff,
+                    DramTensor::alloc_elem(&mut alloc, blocks * ff, hidden, bfp8).unwrap(),
+                ),
+            };
+            let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
+            let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+            let route = SrcRoute::edges(a.format(), b.format()).unwrap();
+            let work = crate::tensor::matmul_grouped(
+                &mut alloc,
+                &a,
+                &b,
+                &pid,
+                ff / 32,
+                mode,
+                route,
+                Fidelity::HiFi2,
+                units,
+                0,
+                crate::matmul::Out::Fp32,
+                Some(blocks),
+            )
+            .unwrap();
+            let (mut packed, mut indexed) = (0, 0);
+            for u in 0..units {
+                let steps: Vec<Step> = work
+                    .jobs
+                    .iter()
+                    .skip(u)
+                    .step_by(units)
+                    .flatten()
+                    .cloned()
+                    .collect();
+                for step in &steps {
+                    let Step::List { entries, .. } = step else {
+                        continue;
+                    };
+                    let mut i = 0;
+                    while i < entries.len() {
+                        let n = record::len(entries[i][0]).max(1);
+                        if entries[i][0] == record::GATHER_INDEXED {
+                            indexed += 1;
+                            let mut plain = entries[i..i + n - 1].to_vec();
+                            plain[0][0] = record::GATHER;
+                            let footprint = super::l1_footprint(&entries[i..i + n], true);
+                            assert!(
+                                footprint.is_some(),
+                                "{mode:?}: an indexed gather is modelled"
+                            );
+                            assert_eq!(footprint, super::l1_footprint(&plain, true), "{mode:?}");
+                        }
+                        i += n;
+                    }
+                }
+                let mut written = 0;
+                for region in streaming_segments(steps, tt_isa::l1::PROGRAM_CACHE.len()).unwrap() {
+                    for e in region.entries.iter().filter(|e| e[0] == op::RELEASED) {
+                        match Release::decode(e[2]) {
+                            Some(Release::Packed) => packed += 1,
+                            Some(Release::Written) => written += 1,
+                            other => panic!("{mode:?} unit {u}: {other:?}"),
+                        }
+                    }
+                }
+                // `Rows` (`ff` 512 to hidden 2048): a page's last, narrower block packs its results
+                // where the next page's first block reads `B`, so that one batch a page waits for
+                // NC's write; `Columns`' blocks are all alike.
+                match mode {
+                    Routed::Columns => assert_eq!(written, 0, "{mode:?} unit {u}"),
+                    Routed::Rows => assert!(
+                        (1..pages / units).contains(&written),
+                        "{mode:?} unit {u}: {written}, and the overlap must still wait"
+                    ),
+                }
+            }
+            assert!(indexed > 0, "{mode:?}: the product gathers by index");
+            assert!(packed > 0, "{mode:?}: slots are reused, after their pack");
+        }
+    }
+
+    /// The kinds `l1_footprint` models beyond moves and the plain records, against their own
+    /// negative controls: an indexed gather (`record::GATHER_INDEXED`, a header as the `GATHER`'s
+    /// and a row for its index) and a copy within L1 (`op::COPY_WORDS`, `COPY_HALFWORDS`) wait
+    /// only for the pack where they land apart from an older batch's scatter, and for NC's write
+    /// where they land on what it reads.
+    #[test]
+    fn indexed_and_copied_gathers_wait_for_write_back_only_where_they_meet_a_scatter() {
+        use tt_isa::dm::record;
+        // `A` 2 tiles from 0x2_0000, `B` 2 tiles from 0x3_0000 (`kt` 1, one row and two columns).
+        let mut indexed = vec![[0u32; 8]; record::len(record::GATHER_INDEXED)];
+        indexed[0] = [
+            record::GATHER_INDEXED,
+            1 << 8,
+            0x2_0000,
+            0x3_0000,
+            0,
+            1,
+            0,
+            2,
+        ];
+        assert_eq!(record::gather_kt(indexed[0][1]), 1);
+        let copy = |halfwords: bool| {
+            let op = if halfwords {
+                op::COPY_HALFWORDS
+            } else {
+                op::COPY_WORDS
+            };
+            vec![
+                [op::READ, 0, 0, 0, 0x2_0000, 4096, 0, 0],
+                [op, 0x2_0000, 0x4_0000, 16, 4, 64, 0, 0],
+            ]
+        };
+        let block = |gather: Vec<[u32; 8]>, output: u32| {
+            [
+                Step::List {
+                    what: "gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
+                    init: Vec::new(),
+                    mop: Box::new([None; 3]),
+                    loops: Default::default(),
+                    half: None,
+                },
+                Step::List {
+                    what: "scatter",
+                    entries: vec![[op::WRITE, 0, 0, 0, output, 4096, 0, 0]],
+                },
+            ]
+        };
+        let waits = |gather: Vec<[u32; 8]>, output: u32| -> Vec<[u32; 2]> {
+            let steps: Vec<Step> = (0..3).flat_map(|_| block(gather.clone(), output)).collect();
+            let regions = streaming_segments(steps, tt_isa::l1::PROGRAM_CACHE.len()).unwrap();
+            assert_eq!(regions.len(), 1);
+            regions[0]
+                .entries
+                .iter()
+                .filter(|entry| entry[0] == op::RELEASED)
+                .map(|entry| [entry[1], entry[2]])
+                .collect()
+        };
+        let (pack, write) = ([[1, 1], [2, 1]], [[1, 0], [2, 0]]);
+        assert!(super::l1_footprint(&indexed, true).is_some());
+        assert_eq!(waits(indexed.clone(), 0x5_0000), pack);
+        // On its `A`, on its `B`: NC's write.
+        assert_eq!(waits(indexed.clone(), 0x2_0800), write);
+        assert_eq!(waits(indexed.clone(), 0x3_1000), write);
+        // A resident `A` is not written: a scatter reading there need not be waited for.
+        let mut resident = indexed.clone();
+        resident[0][1] |= record::GATHER_A_RESIDENT;
+        assert_eq!(waits(resident, 0x2_0800), pack);
+        for halfwords in [false, true] {
+            assert_eq!(waits(copy(halfwords), 0x5_0000), pack, "{halfwords}");
+            // The copy writes up to its last word, at 0x4_0000 + 15 * 64: a scatter ending just past
+            // it is waited for; one from the next 64 bytes is not.
+            assert_eq!(
+                waits(copy(halfwords), 0x4_0000 + 16 * 64 - 4096),
+                write,
+                "{halfwords}"
+            );
+            assert_eq!(
+                waits(copy(halfwords), 0x4_0000 + 16 * 64),
+                pack,
+                "{halfwords}"
+            );
+        }
     }
 
     /// The streamed packets' words, pinned: the in-core streams' credits,

@@ -871,8 +871,7 @@ where
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
         let (address, length) = (read(offset), read(offset + 1));
         if !(address == 0 && length == 0 || dataflow::program(address, length))
-            || read(offset + 2) != 0
-            || read(offset + 3) != 0
+            || !dataflow::gate(read(offset + 2), read(offset + 3))
         {
             return Err(dm::error::PROGRAM);
         }
@@ -905,9 +904,16 @@ where
         }
         batches.record(index, 1);
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
+        // A gated step whose word reads dead (`dataflow::gate`, B's `SKIP_IF`'s word) pushes no
+        // body, as an empty step: its credits, pops, pushes and retire all run below. Here, before
+        // `push_body`, never inside fused code. The word landed before an earlier batch was pushed.
+        let gate_at = read(offset + 2);
+        // SAFETY: a 4-aligned word inside `l1::LISTED`, checked above.
+        let dead = gate_at != 0 && dataflow::dead(unsafe { l1_read32(gate_at as u64) }, read(offset + 3));
+        let (address, length) = if dead { (0, 0) } else { (read(offset), read(offset + 1)) };
         push_body::<Riscv, Thread>(
-            read(offset),
-            read(offset + 1),
+            address,
+            length,
             push_window,
             tracing && index + 1 == count,
             totals,

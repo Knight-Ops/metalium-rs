@@ -2104,6 +2104,172 @@ pub const TRANSFER_SIDE_MAX: usize = 240;
 /// any order, and give the same bits.
 pub type Job = Vec<Step>;
 
+/// A batch's data work gated on a word in L1 (`tt_isa::dm::op::SKIP_IF`, [`gate_triples`]): the
+/// batch is dead when the `u32` at `at` is at least `bound` (`tt_isa::dataflow::dead`). Its reads
+/// are left out and its kernel pushes no body, while every credit, pop, push, retire and
+/// generation still runs, so a dead batch is never a hang: its outputs keep what their slots held.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Gate {
+    pub at: u64,
+    pub bound: u32,
+}
+
+impl Gate {
+    /// The list entry B runs first in a gated batch's gather.
+    pub fn entry(&self) -> [u32; 8] {
+        [
+            tt_isa::dm::op::SKIP_IF,
+            self.at as u32,
+            self.bound,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
+}
+
+/// Gate `job`'s batches `range` (each a gather list, a kernel and a scatter list, in order) on
+/// `gate`: a `SKIP_IF` first in each one's gather, which the session also writes into its kernel's
+/// step script (`Session`'s streamed segments read it from there). Refused by name: a word outside
+/// `tt_isa::l1::LISTED` or misaligned, a batch that is not a gather, a kernel and a scatter, and a
+/// batch whose scatter writes (phase 1: RISCV NC runs no `SKIP_IF`, so a dead batch must write
+/// nothing). The session refuses the rest: a gate outside a streamed group, in a linked op or
+/// beside a multicast, and a word not read by an earlier batch's gather on the unit or written
+/// again before its batch.
+pub fn gate_triples(job: &mut Job, range: std::ops::Range<usize>, gate: Gate) -> Result<()> {
+    tt_isa::dm::skip_if(&gate.entry())
+        .map_err(|code| TensorError::Shape(format!("a gate at {:#x}: error {code}", gate.at)))?;
+    for t in range {
+        let batch = job.get_mut(3 * t..3 * t + 3).ok_or_else(|| {
+            TensorError::Shape(format!("a gate on batch {t}: the job has no such batch"))
+        })?;
+        let [Step::List { entries, .. }, Step::Kernel { .. }, Step::List {
+            entries: writes, ..
+        }] = batch
+        else {
+            return Err(TensorError::Shape(format!(
+                "a gate on batch {t}: not a gather, a kernel and a scatter"
+            )));
+        };
+        if !writes.is_empty() {
+            return Err(TensorError::Shape(format!(
+                "a gate on batch {t}: its scatter writes, which a dead batch must not"
+            )));
+        }
+        entries.insert(0, gate.entry());
+    }
+    Ok(())
+}
+
+/// **Gate-only probe** (`step418_skip_if`): an op whose job `j` sums tile row `j` of `x` (`ct`
+/// tiles of 32 x 32, F32) in order into one tile through an SFPU kernel a tile, and writes it to
+/// row `j` of the result. Batch 0 reads tile `(j, 0)` and copies it to the sum; batch `t` reads
+/// tile `(j, t)` and adds it; the last batch also writes the sum. With `bound` given, batches
+/// `1..ct - 1` are gated (`gate_triples`) on tile `(j, 0)`'s first datum, as read by batch 0
+/// (`bound` against its bits): a dead job's sum is tiles 0 and `ct - 1` alone, its credits and
+/// generations those of a live job. One job a unit, `units` units.
+#[doc(hidden)]
+pub fn probe_gated_sum(alloc: &mut DramAlloc, x: &DramTensor, bound: Option<u32>) -> Result<Work> {
+    use crate::sfpu::kernel as sk;
+
+    let (rows, ct) = (x.rows / 32, x.cols / 32);
+    if x.rows % 32 != 0 || x.cols % 32 != 0 || ct < 3 {
+        return Err(TensorError::Shape(
+            "a gated sum takes whole tiles, three or more a row".into(),
+        ));
+    }
+    let out = DramTensor::alloc(alloc, x.rows, 32)?;
+    let arena = crate::l1::arena().base;
+    // The first tile's slot (holding the gate's word), the next tiles' slot, the sum's.
+    let (first, next, sum) = (arena, arena + TILE_SLOT, arena + 2 * TILE_SLOT);
+    let kernel = |kind: u32, scalar: f32, a: u64, b: Option<u64>| {
+        let bcast = crate::sfpu::ops::Broadcast::None;
+        let (operands, code) = crate::sfpu::ops::code_for_rows(kind, [scalar, 0.0], bcast, 32)
+            .ok_or_else(|| TensorError::Shape(format!("no program for kind {kind:#x}")))?;
+        let planned =
+            sk::plan_layout(1, operands).map_err(|e| TensorError::Shape(e.to_string()))?;
+        let layout = sk::Layout {
+            tiles: 1,
+            a_at: a,
+            b_at: b,
+            b_once: false,
+            b_per: None,
+            c_at: None,
+            out_at: sum,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code(&layout, operands, &code);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init,
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
+    let copy = kernel(crate::kind::MUL_SCALAR, 1.0, first, None)?;
+    let add = kernel(crate::kind::ADD, 0.0, sum, Some(next))?;
+    let read = |j: usize, t: usize, at: u64| -> Result<Vec<[u32; 8]>> {
+        let r = block_ref(x, [32 * j, 32 * t], [32, 32], "a gated sum's tile")?;
+        Ok(vec![
+            [record::READ_RUN, 0, 1, at as u32, 0, 1, 0, 0],
+            r.encode()[0],
+            r.encode()[1],
+        ])
+    };
+    let mut jobs = Vec::with_capacity(rows);
+    for j in 0..rows {
+        let mut job = Vec::with_capacity(3 * ct);
+        for t in 0..ct {
+            let (gather, kernel) = match t {
+                0 => (read(j, 0, first)?, copy.clone()),
+                _ => (read(j, t, next)?, add.clone()),
+            };
+            let scatter = if t + 1 == ct {
+                let r = block_ref(&out, [32 * j, 0], [32, 32], "a gated sum's row")?;
+                vec![
+                    [record::WRITE_RUN, 0, 1, sum as u32, 0, 0, 0, 0],
+                    r.encode()[0],
+                    r.encode()[1],
+                ]
+            } else {
+                Vec::new()
+            };
+            job.extend([
+                Step::List {
+                    what: "gated sum gather",
+                    entries: gather,
+                },
+                kernel,
+                Step::List {
+                    what: "gated sum scatter",
+                    entries: scatter,
+                },
+            ]);
+        }
+        share_semaphore_init(&mut job);
+        if let Some(bound) = bound {
+            gate_triples(
+                &mut job,
+                1..ct - 1,
+                Gate {
+                    at: first + TILE_DATA,
+                    bound,
+                },
+            )?;
+        }
+        jobs.push(job);
+    }
+    Ok(Work {
+        desc: crate::graph::OpDesc::new("probe_gated_sum", [x], [&out]),
+        out,
+        jobs,
+    })
+}
+
 /// What an op leaves to run: its output, already allocated, and its jobs.
 pub struct Work {
     pub out: DramTensor,

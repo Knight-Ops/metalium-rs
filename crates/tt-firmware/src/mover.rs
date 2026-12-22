@@ -2371,6 +2371,8 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
         return Err(dm::error::LENGTH);
     }
+    // SAFETY: one core, no interrupts.
+    unsafe { DEAD = false };
     let base = M.list + first as u64 * dm::ENTRY_BYTES;
     // A `CALL` is a list of its own (a replay's), run here rather than from
     // the list loop: there it makes the loop recursive. `exec` checks it, as
@@ -2413,6 +2415,10 @@ const IS_CALL: u32 = u32::MAX;
 
 static mut CALL_BASE: u32 = 0;
 static mut PAIR_ACTIVE: bool = false;
+/// B: an `op::SKIP_IF` read dead, and the batch's data entries are stepped over until its `CB`
+/// ([`run_entries_based`]). Cleared at a pair's and a list's start.
+#[link_section = ".local"]
+static mut DEAD: bool = false;
 #[link_section = ".local"]
 static mut TRACE_DEPTH: u32 = 0;
 // These four are in local data RAM: not in L1, where the profile image has few bytes left, and
@@ -2467,6 +2473,7 @@ fn begin_pair() -> Result<u32, u32> {
     }
     unsafe {
         PAIR_ACTIVE = true;
+        DEAD = false;
     }
     if STAMPS {
         arm_nc_log();
@@ -2673,6 +2680,18 @@ fn run_entries_based(
                 _ => {}
             }
             let n = record::len(head[0]) as u64;
+            // Under an `op::SKIP_IF` read dead (B's only): data entries stepped over (a record whole,
+            // undecoded), the `CB` that ends the batch runs and ends the skip, anything else refused.
+            if !IS_NC && (head[0] == op::SKIP_IF || unsafe { DEAD }) {
+                match skip_step(&head, i + n > count as u64) {
+                    0 => {}
+                    SKIP_STEP => {
+                        i += n;
+                        continue;
+                    }
+                    code => return Err(code),
+                }
+            }
             // `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths;
             // `trace_mode::OPS` stamps only what bounds an op's phases; a window
             // (`dm::TRACE_WINDOW`) only the ops within it.
@@ -3523,4 +3542,44 @@ fn empty_pump_slot() {
     if STAMPS && IS_NC {
         unsafe { COUNTERS = (0, 0, [0; dm::nc_counters::MAX_READS as usize], false) };
     }
+}
+
+/// What [`skip_step`] returns for an entry it steps over: no `dm::error` code.
+const SKIP_STEP: u32 = u32::MAX - 1;
+
+/// B's `op::SKIP_IF` and what follows one read dead ([`run_entries_based`]): [`SKIP_STEP`] steps over the
+/// entry (a live `SKIP_IF` once run; under the skip a data entry or record, `dm::skippable`, whole,
+/// or a later `SKIP_IF`), 0 runs it (the `CB` that ends the batch, ending the skip); any other
+/// value is the refusal (`OP` for anything else under the skip, `LENGTH` one past the list). A
+/// `SKIP_IF` waits for B's reads to land before it reads its word (an earlier entry may have read
+/// it); in a streamed batch none are in flight. Out of the loop: the hot path pays a compare, a load and a branch.
+#[cold]
+#[inline(never)]
+fn skip_step(head: &[u32; 8], past_end: bool) -> u32 {
+    let op = head[0];
+    // SAFETY (each access below): one core, no interrupts.
+    let code = if !unsafe { DEAD } {
+        match dm::skip_if(head) {
+            Ok((at, bound)) => {
+                // The word may be an earlier entry's of this list (a page's id read just before):
+                // B's reads land first. In a streamed batch nothing is in flight here (its gather
+                // opens with the gate, after the last batch's push waited), so it costs a poll.
+                land();
+                unsafe { DEAD = tt_isa::dataflow::dead(rd(at as u64), bound) };
+                return SKIP_STEP;
+            }
+            Err(code) => code,
+        }
+    } else if op == op::CB {
+        unsafe { DEAD = false };
+        return 0;
+    } else if !dm::skippable(op) && op != op::SKIP_IF {
+        dm::error::OP
+    } else if past_end {
+        dm::error::LENGTH
+    } else {
+        return SKIP_STEP;
+    };
+    wr(M.mailbox + offset::RESULT, op);
+    code
 }
