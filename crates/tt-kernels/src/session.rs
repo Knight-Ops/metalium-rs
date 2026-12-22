@@ -1220,6 +1220,10 @@ pub struct Session<T: Transport> {
     residency_rows: crate::residency::Rows,
     /// [`Session::set_residency_drop`].
     residency_drop: bool,
+    /// [`Session::set_residency_below`].
+    residency_below: bool,
+    /// [`Session::probe_below_unguarded`].
+    below_unguarded: bool,
     /// The plan the last plain capture made, for a planned capture of the same graph to apply
     /// ([`Session::begin_trace_planned`]).
     last_plan: Option<std::sync::Arc<crate::residency::Applied>>,
@@ -3931,6 +3935,8 @@ impl<T: Transport> Session<T> {
             planned_base: None,
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
+            residency_below: std::env::var("TT_RESIDENCY_BELOW").is_ok_and(|v| v == "1"),
+            below_unguarded: false,
             last_plan: None,
             last_graph: None,
             plans: Default::default(),
@@ -8585,6 +8591,25 @@ impl<T: Transport> Session<T> {
                 None
             }
         };
+        // What a plan keeps below its region (1B) is clear of every op it lives across, as each op
+        // was laid out here (before barriers join ops into runs): an op that reached into one
+        // would overwrite it.
+        let refused = refused.or_else(|| {
+            let a = capture
+                .applied
+                .as_ref()
+                .filter(|a| capture.planned && !self.below_unguarded && !a.plan.below.is_empty())?;
+            capture.ops.iter().enumerate().find_map(|(k, op)| {
+                let floor = a.plan.below_floor_at(&a.graph, k)?;
+                (op.l1_top == 0 || op.l1_top > floor).then(|| {
+                    format!(
+                        "captured op {k} ({}, {}) plans L1 up to {:#x}, into a tensor kept below \
+                         the region at {floor:#x}",
+                        op.label, op.what, op.l1_top
+                    )
+                })
+            })
+        });
         // A joined op's parts held to its moves: parts that race across units refuse the trace
         // (`crate::barriers::check_parts`).
         let coords_parts: Vec<(u8, u8)> = self
@@ -17286,6 +17311,25 @@ impl<T: Transport> Session<T> {
         self.planned_base = None;
     }
 
+    /// Whether a plan also keeps what its region left out for room in the ops' own room below
+    /// it (`crate::residency::Plan::place_below`, L1 dataflow 1B; `TT_RESIDENCY_BELOW=1` at open,
+    /// off by default): owner-local tensors, each clear of every op it lives across. Only where
+    /// the planned capture lays its ops out as the plan pass did (a region above `DATA`, or one
+    /// the pass kept); a planned capture whose op reaches into one is refused
+    /// ([`TraceError::Planned`], before barriers join its ops). For the plans made from now on.
+    pub fn set_residency_below(&mut self, on: bool) {
+        self.residency_below = on;
+        self.plans.clear();
+        self.planned_base = None;
+    }
+
+    /// A gate's negative control: a planned capture whose op reaches into a tensor kept below the
+    /// region is kept, not refused. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_below_unguarded(&mut self, on: bool) {
+        self.below_unguarded = on;
+    }
+
     /// Whether a residency plan drops the writes of the tensors its graph makes and never reads
     /// ([`crate::residency::Plan::dropped`]; on by default, `TT_RESIDENCY_DROP=0` at open turns it
     /// off, `docs/completed-plans/planned-l1-residency.md` 2g). For the plans made from now on.
@@ -17494,7 +17538,7 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
-            window: base..region_top_of(base),
+            window: applied.floor()..region_top_of(base),
             reads: self.l1_writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
@@ -17581,6 +17625,14 @@ impl<T: Transport> Session<T> {
             tt_isa::l1::DATA.base
         };
         let base = kept.min(end - region.min(end - floor));
+        // Below the region, in the ops' own room (1B): only where the planned capture lays its ops
+        // out as the pass did, so each op's `l1_top` here is its top there.
+        if self.residency_below
+            && (base >= tt_isa::l1::DATA.end || c.region_base == Some(base))
+            && plan.place_below(&g, base.min(tt_isa::l1::DATA.end)) > 0
+        {
+            plan.check(&g).ok()?;
+        }
         let shapes = c.ops.iter().map(|o| o.shape).collect();
         let coords = self
             .units
