@@ -280,9 +280,11 @@ Phases 3-5 ask for numbers when they start.
     unpack for FP32 and 1.38x for BF16 (57.0 and 56.1 cycles a tile), under the 2x kill line;
   - into `SrcA` the block lands row-major, and a one-row `MOVA2D` reorder to face order failed past row 8 (not
     diagnosed), so there is no `SrcA` face-order path;
-  - no packer untilize: Blackhole documents no packer output row stride.
-  - So the combine (Phase 2) loads rows into `Dst` by tileize; rows out of a product go through mover `UNTILIZE` or a
-    product's writer; numbers in `silicon-operating-notes.md`.
+  - the packer's side (`step369_pack_rows`, the same day): a tileized `Dst` block packs to face order at 0.59x a plain
+    pack, and the packer untilizes a tile to rows at a pitch at 1.18x (output `Ystride`, the Wormhole page's Blackhole
+    branch; silicon-only).
+  - So the combine (Phase 2) loads rows into `Dst` by tileize, adds on the SFPU and packs face order; a product writes
+    rows through the packer untilize; numbers in `silicon-operating-notes.md`.
 
 ### Phase 1: MoE dispatch by row index ((a)+(b), the biggest slice in both models)
 
