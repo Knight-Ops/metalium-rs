@@ -26,7 +26,7 @@ use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Distribution, Int, Tensor};
+use burn::tensor::{DType, Distribution, Tensor};
 
 use super::hyper::GroupedNorm;
 use super::Qwen4Config;
@@ -954,7 +954,7 @@ impl<B: Backend> PleLayer<B> {
         x: Tensor<B, 3>,
         rows: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<Tensor<B, 1, Int>>,
+        ending: Option<crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         let [n, t, width] = x.dims();
         let (s, h) = (self.streams, self.hidden);
@@ -978,7 +978,7 @@ impl<B: Backend> PleLayer<B> {
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<Tensor<B, 1, Int>>,
+        ending: Option<crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         let [n, t, c] = x.dims();
         let past = self.past();
@@ -1014,7 +1014,7 @@ impl<B: Backend> PleLayer<B> {
         let y = silu(out);
         // The next state after the window's last reader: in place on the card where it can be.
         match ending {
-            Some(rows) => *state = padded.select(1, rows),
+            Some(rows) => *state = padded.select(1, rows.rows),
             None => {
                 debug_assert_eq!(state.dims()[1], past);
                 crate::short_conv::advance(state, &padded, t)
