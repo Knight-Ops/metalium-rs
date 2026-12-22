@@ -12067,6 +12067,17 @@ impl<T: Transport> Session<T> {
         table: &DramTensor,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
+        let dense = self.dense_rows_copy(table)?;
+        let out = self.select_from_dense(&dense, table, indices);
+        self.free(dense)?;
+        out
+    }
+
+    /// The first op of [`Session::select_rows_dense`]: a copy of the F32 `table` with its rows laid
+    /// dense, one row a tile row ([`crate::index::dense_rows_jobs`]). Apart for the probes that time
+    /// the gather alone, as a producer that wrote its rows dense would leave it.
+    #[doc(hidden)]
+    pub fn dense_rows_copy(&mut self, table: &DramTensor) -> Result<DramTensor, TensorError> {
         table.expect("a dense row select's table", tensor::Elem::F32)?;
         let ct = table.grid()[1];
         let dense = DramTensor::alloc_elem(
@@ -12078,26 +12089,41 @@ impl<T: Transport> Session<T> {
         dense.set_pad(tensor::Pad::Undefined);
         let units = self.spread_for(table.rows * ct);
         let desc = crate::graph::OpDesc::new("dense_rows", [table], [&dense]);
-        let copied = crate::index::dense_rows_jobs(table, &dense, units)
-            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
-        let out = copied.and_then(|()| {
-            let alloc = &mut self.dram_state()?.alloc;
-            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)
-        });
-        let out = out.and_then(|out| {
-            let units = self.spread_for(out.grid()[0] * ct);
-            let desc = crate::graph::OpDesc::new("select_dense", [&dense, indices], [&out]);
-            let jobs = crate::index::select_dense_jobs(&dense, table.rows, indices, &out, units);
-            match jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)) {
-                Ok(()) => Ok(out),
-                Err(error) => {
-                    self.dram_state()?.alloc.free(&out.placement);
-                    Err(error)
-                }
+        match crate::index::dense_rows_jobs(table, &dense, units)
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
+            Ok(()) => Ok(dense),
+            Err(error) => {
+                self.free(dense)?;
+                Err(error)
             }
-        });
-        self.free(dense)?;
-        let out = out?;
+        }
+    }
+
+    /// The second op of [`Session::select_rows_dense`]: `table`'s rows picked by `indices` from its
+    /// dense copy `dense` ([`Session::dense_rows_copy`]), each pick's datums in pieces of up to 2 KB
+    /// ([`crate::index::select_dense_jobs`]).
+    #[doc(hidden)]
+    pub fn select_from_dense(
+        &mut self,
+        dense: &DramTensor,
+        table: &DramTensor,
+        indices: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let ct = table.grid()[1];
+        let out = {
+            let alloc = &mut self.dram_state()?.alloc;
+            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)?
+        };
+        let units = self.spread_for(out.grid()[0] * ct);
+        let desc = crate::graph::OpDesc::new("select_dense", [dense, indices], [&out]);
+        let jobs = crate::index::select_dense_jobs(dense, table.rows, indices, &out, units);
+        if let Err(error) =
+            jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
+            self.dram_state()?.alloc.free(&out.placement);
+            return Err(error);
+        }
         out.set_pad(match table.pad() {
             tensor::Pad::Zero => tensor::Pad::Zero,
             _ => tensor::Pad::Undefined,
@@ -15361,22 +15387,99 @@ impl<T: Transport> Session<T> {
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(chains.len()).max(1);
-        let work = self.dram_state().and_then(|s| {
-            crate::attention::attention_online(
-                &mut s.alloc,
-                q,
-                k,
-                v,
-                mask,
-                chains,
-                dims,
-                rows,
-                scale,
-                fidelity,
-                units,
-            )
-        });
-        let out = self.execute_on(work?, units, budget)?;
+        // The balance: the chains past the units' last whole round would give some units one
+        // chain more than the rest, and the op is as long as its busiest unit. Each is cut into as
+        // many pieces of its blocks as the units leave for it, the pieces dealt after the whole
+        // chains (one a unit), and a second op merges each chain's pieces (card 0, Qwen4 four
+        // layers, 1,024-row chunks: -30.7 ms an 8k prefill, attn-ab 2026-12-22). Performance
+        // contract only: the online attention is refused under the reference contract.
+        let (chains, merges) = match chains.len() % units {
+            extra if extra > 0 && chains.len() > units => {
+                let whole = chains.len() - extra;
+                let mut cut: Vec<crate::attention::OnlineChain> = chains[..whole].to_vec();
+                let mut merges = Vec::new();
+                let mut piece = 0;
+                for c in &chains[whole..] {
+                    let n = (units / extra).min(c.blocks.len());
+                    if n < 2 {
+                        cut.push(c.clone());
+                        continue;
+                    }
+                    let mut pieces = Vec::with_capacity(n);
+                    let (each, more) = (c.blocks.len() / n, c.blocks.len() % n);
+                    let mut at = 0;
+                    for p in 0..n {
+                        let len = each + usize::from(p < more);
+                        cut.push(crate::attention::OnlineChain {
+                            blocks: c.blocks[at..at + len].to_vec(),
+                            partial: Some(piece),
+                            ..c.clone()
+                        });
+                        pieces.push(piece);
+                        (at, piece) = (at + len, piece + 1);
+                    }
+                    merges.push(crate::attention::OnlineMerge {
+                        pieces,
+                        o: c.o.clone(),
+                    });
+                }
+                (std::borrow::Cow::Owned(cut), merges)
+            }
+            _ => (std::borrow::Cow::Borrowed(chains), Vec::new()),
+        };
+        let g = chains.first().map_or(0, |c| c.q.len());
+        let pieces = merges.iter().map(|m| m.pieces.len()).sum::<usize>();
+        let partials = match pieces {
+            0 => None,
+            n => Some(tensor::DramTensor::alloc(
+                &mut self.dram_state()?.alloc,
+                n * g * 32,
+                crate::attention::online_partial_cols(dv),
+            )?),
+        };
+        let result = (|| {
+            let work = self.dram_state().and_then(|s| {
+                crate::attention::attention_online(
+                    &mut s.alloc,
+                    q,
+                    k,
+                    v,
+                    mask,
+                    &chains,
+                    partials.as_ref(),
+                    dims,
+                    rows,
+                    scale,
+                    fidelity,
+                    units,
+                )
+            });
+            let out = self.execute_on(work?, units, budget)?;
+            if let Some(p) = &partials {
+                let merge_units = merges.len().min(units).max(1);
+                let merged = crate::attention::attention_online_merge(
+                    p,
+                    &out,
+                    &merges,
+                    g,
+                    k.elem,
+                    dims,
+                    scale,
+                    fidelity,
+                    merge_units,
+                )
+                .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));
+                if let Err(e) = merged {
+                    self.free(out)?;
+                    return Err(e);
+                }
+            }
+            Ok(out)
+        })();
+        if let Some(p) = partials {
+            self.free(p)?;
+        }
+        let out = result?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }

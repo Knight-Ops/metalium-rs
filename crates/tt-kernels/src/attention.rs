@@ -2141,6 +2141,46 @@ pub struct OnlineChain {
     pub blocks: Vec<usize>,
     /// Each head's first result row (a multiple of 32).
     pub o: Vec<usize>,
+    /// A piece of a chain (its `blocks` a contiguous part of the chain's): its index among the
+    /// pieces of [`attention_online`]'s `partials`, where its last block writes the running state
+    /// (`O`, `L`, `M`) instead of `O / L`, for [`attention_online_merge`] to combine. `None`: a
+    /// whole chain, its result written at `o`.
+    pub partial: Option<usize>,
+}
+
+/// One merge of [`attention_online_merge`]: a chain's pieces' states (indices into `partials`, in
+/// the chain's block order) combined in that order, `O / L` written at each head's `o`.
+#[derive(Clone, Debug)]
+pub struct OnlineMerge {
+    pub pieces: Vec<usize>,
+    pub o: Vec<usize>,
+}
+
+/// Columns of [`attention_online`]'s `partials` a head's state takes: `O` (`dv`), then `L` and `M`
+/// a tile each (a tile row of 32 positions a head and piece, at rows `(piece g + head) 32`).
+pub fn online_partial_cols(dv: usize) -> usize {
+    dv + 64
+}
+
+/// The negative control of the split's gate: each merge leaves its last piece out (**results
+/// wrong**).
+static MERGE_DROP_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn probe_online_merge_drop_last(on: bool) {
+    MERGE_DROP_LAST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn merge_drop_last() -> bool {
+    MERGE_DROP_LAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Merges [`attention_online_merge`] has built in this process: a gate's proof the split ran.
+static ONLINE_MERGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[doc(hidden)]
+pub fn online_merges() -> usize {
+    ONLINE_MERGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether [`attention_online`] takes `g` heads of `d`, blocks of `lb` keys and values of `dv` and
@@ -2170,6 +2210,7 @@ pub fn attention_online(
     v: &DramTensor,
     mask: &DramTensor,
     chains: &[OnlineChain],
+    partials: Option<&DramTensor>,
     [d, lb, dv]: [usize; 3],
     rows: usize,
     scale: f32,
@@ -2204,6 +2245,13 @@ pub fn attention_online(
             || c.q.iter().any(|&r| !tile_row(r, q.rows))
             || c.o.iter().any(|&r| !tile_row(r, rows))
             || (row_mask && !tile_row(c.row, mask.rows))
+            || c.partial.is_some_and(|pi| {
+                partials.is_none_or(|p| {
+                    p.elem != Elem::F32
+                        || p.cols != online_partial_cols(dv)
+                        || (pi + 1) * g * 32 > p.rows
+                })
+            })
             || c.blocks.iter().any(|&c0| {
                 c0 % 32 != 0
                     || c0 + lb > l
@@ -2216,7 +2264,11 @@ pub fn attention_online(
             return Err(shape_error(format!("chain {c:?}")));
         }
     }
-    let mut written: Vec<usize> = chains.iter().flat_map(|c| c.o.iter().copied()).collect();
+    let mut written: Vec<usize> = chains
+        .iter()
+        .filter(|c| c.partial.is_none())
+        .flat_map(|c| c.o.iter().copied())
+        .collect();
     written.sort_unstable();
     if written.windows(2).any(|w| w[0] == w[1]) {
         return Err(shape_error("two chains' rows written to one row"));
@@ -2310,7 +2362,29 @@ pub fn attention_online(
                 ]);
                 let mut writes = Vec::new();
                 if b + 1 == nb {
-                    for (i, &r) in chain.o.iter().enumerate() {
+                    if let (Some(pi), Some(p)) = (chain.partial, partials) {
+                        // A piece: its state from the parity its last combine left, each head's
+                        // `O` (`dvt` tiles), `L` and `M` (a tile each) on its tile row.
+                        let s = nb % 2;
+                        for i in 0..g {
+                            let row = (pi * g + i) * 32;
+                            for (slot, col, tiles) in [
+                                (slot_at(at.os[s], i * dvt), 0, dvt),
+                                (slot_at(at.ls[s], i), dv, 1),
+                                (slot_at(at.mm[s], i), dv + 32, 1),
+                            ] {
+                                let x =
+                                    block_ref(p, [row, col], [32, tiles * 32], "a piece's state")?;
+                                writes.extend([
+                                    [record::WRITE_RUN, 0, tiles as u32, slot as u32, 0, 0, 0, 0],
+                                    x.encode()[0],
+                                    x.encode()[1],
+                                ]);
+                            }
+                        }
+                    }
+                    let whole = chain.partial.is_none();
+                    for (i, &r) in chain.o.iter().enumerate().filter(|_| whole) {
                         let x = block_ref(&out, [r, 0], [32, dv], "a head's tile row out")?;
                         writes.extend([
                             [
@@ -2337,7 +2411,7 @@ pub fn attention_online(
                 }
                 chosen.extend(&steps[..part]);
                 chosen.extend(&steps[part + p * combine..part + (p + 1) * combine]);
-                if b + 1 == nb {
+                if b + 1 == nb && chain.partial.is_none() {
                     let r = result[nb % 2];
                     chosen.extend(&steps[r..r + 2]);
                 }
@@ -2377,7 +2451,12 @@ pub fn attention_online(
     })();
     match result {
         Ok(jobs) => Ok(Work {
-            desc: crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out]),
+            desc: match partials {
+                Some(p) => {
+                    crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out, p])
+                }
+                None => crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out]),
+            },
             out,
             jobs,
         }),
@@ -2386,6 +2465,162 @@ pub fn attention_online(
             Err(e)
         }
     }
+}
+
+/// The pieces of split chains ([`OnlineChain::partial`]) combined, each [`OnlineMerge`] on one unit:
+/// the first piece's state (`O`, `L`, `M`) read as the running state, each next piece's as a
+/// block's (`o_b`, `l_b`, `m_b`) and folded in by [`attention_online`]'s own combine steps, in the
+/// chain's block order; the last writes `O / L` at each head's `o` in `out`, in place (the rows
+/// [`attention_online`] left to the pieces). The same steps as a whole chain's, in another
+/// association: [`Softmax::Online`]'s performance contract (ADR 0008), each block's weight through
+/// at most as many exponentials and roundings as along the whole chain.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_online_merge(
+    partials: &DramTensor,
+    out: &DramTensor,
+    merges: &[OnlineMerge],
+    g: usize,
+    kv: Elem,
+    [d, lb, dv]: [usize; 3],
+    scale: f32,
+    fidelity: Fidelity,
+    units: usize,
+) -> Result<(Vec<crate::tensor::Job>, crate::graph::OpDesc)> {
+    partials.expect("an online attention's pieces", Elem::F32)?;
+    out.expect("an online attention's result", Elem::F32)?;
+    let route = kv_route(kv).ok_or_else(|| shape_error(format!("keys and values of {kv:?}")))?;
+    let softmax = Softmax::Online { row_mask: true };
+    let tile_row = |x: usize, n: usize| x % 32 == 0 && x + 32 <= n;
+    if g == 0
+        || !online_fits([d, lb, dv], g, kv)
+        || partials.cols != online_partial_cols(dv)
+        || out.cols != dv
+        || merges.iter().any(|m| {
+            m.pieces.len() < 2
+                || m.o.len() != g
+                || m.o.iter().any(|&r| !tile_row(r, out.rows))
+                || m.pieces.iter().any(|&p| (p + 1) * g * 32 > partials.rows)
+        })
+    {
+        return Err(shape_error(format!(
+            "{} merges of {g} heads into [{}, {}] from [{}, {}]",
+            merges.len(),
+            out.rows,
+            out.cols,
+            partials.rows,
+            partials.cols
+        )));
+    }
+    let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
+    let steps = kernels([kt, nt, dvt], g, 32, scale, route, fidelity, true, softmax)?;
+    let at = plan_slots([kt, nt, dvt], g, route.b_slot(), softmax)
+        .ok_or_else(|| shape_error("the job does not fit L1"))?;
+    let OnlineSteps {
+        part,
+        combine,
+        result,
+        ..
+    } = ONLINE_STEPS;
+    // A piece's state, head by head: `O` into `o` (`dvt` slots a head), `L` into `l`, `M` into `m`.
+    let state = |piece: usize, [o, l, m]: [u64; 3]| -> Result<Vec<[u32; 8]>> {
+        let mut entries = Vec::new();
+        for i in 0..g {
+            let row = (piece * g + i) * 32;
+            for (slot, col, tiles) in [
+                (slot_at(o, i * dvt), 0, dvt),
+                (slot_at(l, i), dv, 1),
+                (slot_at(m, i), dv + 32, 1),
+            ] {
+                let r = block_ref(partials, [row, col], [32, tiles * 32], "a piece's state")?;
+                let n = tiles as u32;
+                entries.extend([
+                    [record::READ_RUN, 0, n, slot as u32, 0, n, 0, 0],
+                    r.encode()[0],
+                    r.encode()[1],
+                ]);
+            }
+        }
+        Ok(entries)
+    };
+    let units = units.max(1);
+    let mut per_unit: Vec<Vec<crate::tensor::Job>> = vec![Vec::new(); units];
+    for (n, merge) in merges.iter().enumerate() {
+        let pieces: &[usize] = if merge_drop_last() {
+            &merge.pieces[..merge.pieces.len() - 1]
+        } else {
+            &merge.pieces
+        };
+        let folds = pieces.len() - 1;
+        for j in 1..=folds.max(1) {
+            let mut gather = Vec::new();
+            if j == 1 {
+                gather.extend(state(pieces[0], [at.os[0], at.ls[0], at.mm[0]])?);
+            }
+            if j <= folds {
+                gather.extend(state(pieces[j], [at.o, at.sum, at.max])?);
+            }
+            let mut chosen: Vec<&Step> = Vec::new();
+            if j <= folds {
+                let p = (j - 1) % 2;
+                chosen.extend(&steps[part + p * combine..part + (p + 1) * combine]);
+            }
+            let mut writes = Vec::new();
+            if j == folds.max(1) {
+                let r = result[folds % 2];
+                chosen.extend(&steps[r..r + 2]);
+                for (i, &row) in merge.o.iter().enumerate() {
+                    let x = block_ref(out, [row, 0], [32, dv], "a head's tile row out")?;
+                    writes.extend([
+                        [
+                            record::WRITE_RUN,
+                            0,
+                            dvt as u32,
+                            slot_at(at.s, i * dvt) as u32,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        x.encode()[0],
+                        x.encode()[1],
+                    ]);
+                }
+            }
+            let last = chosen.len() - 1;
+            let mut job = Vec::with_capacity(3 * chosen.len());
+            for (s, kernel) in chosen.into_iter().enumerate() {
+                job.push(Step::List {
+                    what: "online attention merge gather",
+                    entries: if s == 0 {
+                        std::mem::take(&mut gather)
+                    } else {
+                        Vec::new()
+                    },
+                });
+                job.push(kernel.clone());
+                job.push(Step::List {
+                    what: "online attention merge scatter",
+                    entries: if s == last {
+                        std::mem::take(&mut writes)
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            crate::tensor::share_semaphore_init(&mut job);
+            per_unit[n % units].push(job);
+        }
+    }
+    ONLINE_MERGES.fetch_add(merges.len(), std::sync::atomic::Ordering::Relaxed);
+    let depth = per_unit.iter().map(Vec::len).max().unwrap_or(0);
+    let mut laid: Vec<crate::tensor::Job> = vec![Vec::new(); depth * units];
+    for (u, js) in per_unit.into_iter().enumerate() {
+        for (r, job) in js.into_iter().enumerate() {
+            laid[r * units + u] = job;
+        }
+    }
+    let desc = crate::graph::OpDesc::new("attention_online merge", [partials, out], [out]);
+    Ok((laid, desc))
 }
 
 #[cfg(test)]
