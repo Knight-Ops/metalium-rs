@@ -3182,6 +3182,8 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
             };
             eprintln!("{}", burn_tt::startup::report());
             eprintln!("fused at build: {:?}", burn_tt::fused_counts());
+            // Whether an A/B's arm ran its op: native calls, and each reason one composed.
+            eprintln!("HYPER at build: {}", burn_tt::hyper_boundary_report());
             let mut steps = Vec::new();
             let mut put_back = burn_tt::probe_restored_bytes(d).unwrap();
             for i in 0..samples {
@@ -3267,6 +3269,7 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                     })
                     .collect();
                 let what = format!("{prefills} prefills of {prefill_len} tokens");
+                eprintln!("HYPER after {what}: {}", burn_tt::hyper_boundary_report());
                 put_back = restored(put_back, &what);
                 let steady = report_prefills(&pname, prefill_len, &first, &readback);
                 // What the prefill waited on the host for its n-gram rows: the first chunk's wait

@@ -67,7 +67,9 @@ pub use ops::delta_rule::{delta_rule, delta_wy};
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 pub use ops::hyper::hyper_boundary;
 #[doc(hidden)]
-pub use ops::hyper::{hyper_boundary_count, set_hyper_boundary};
+pub use ops::hyper::{
+    hyper_boundary_count, hyper_boundary_groups, hyper_boundary_report, set_hyper_boundary,
+};
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,

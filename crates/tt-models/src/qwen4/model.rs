@@ -1169,12 +1169,23 @@ impl<B: Backend> Qwen4<B> {
                 }
                 _ => unreachable!("a layer has one mixer"),
             };
-            let attn_out = section::<B>(&dev, "attn.out");
-            x = write(x, y, w.expect("a block's read"));
-            drop(attn_out);
-            let mlp_in = section::<B>(&dev, "mlp.in");
-            let (h, w) = layer.mlp_hyper_connection.read(x.clone());
-            drop(mlp_in);
+            // The attention's write and the MLP's read: one op where `burn_tt::hyper_boundary` is
+            // switched on and takes the shape (`HyperConnection::boundary`), in `attn.out`'s section.
+            let (h, w) = if burn_tt::hyper_boundary_groups() > 0 {
+                let _s = section::<B>(&dev, "attn.out");
+                let (next, h, w) =
+                    layer
+                        .mlp_hyper_connection
+                        .boundary(x, y, w.expect("a block's read"));
+                x = next;
+                (h, w)
+            } else {
+                let attn_out = section::<B>(&dev, "attn.out");
+                x = write(x, y, w.expect("a block's read"));
+                drop(attn_out);
+                let _s = section::<B>(&dev, "mlp.in");
+                layer.mlp_hyper_connection.read(x.clone())
+            };
             let y = self.moe(i, h);
             let _s = section::<B>(&dev, "mlp.out");
             x = write(x, y, w.expect("a block's read"));

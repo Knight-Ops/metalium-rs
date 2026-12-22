@@ -1362,6 +1362,11 @@ pub struct Session<T: Transport> {
     /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
     /// moves it failed on the card.
     recoveries: u64,
+    /// Why the session refuses all further work: a tile a recovery restarted failed its first
+    /// work since, so the recovery did not take and only a card reset will
+    /// (`step394_hyper_boundary::a_withheld_credit_fails_by_name` on silicon, run `1797922223`:
+    /// the upload after a stalled hyper boundary waited out its deadline on the recovered tile).
+    broken: Option<String>,
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
@@ -1395,6 +1400,9 @@ struct Unit {
     /// catch-up ([`Session::catch_up`]): behind [`Session::barriers`] while it
     /// sits ops out.
     barrier_seen: u32,
+    /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
+    /// first work since fails as well, the tile did not recover ([`Session::broken`]).
+    recovered: bool,
 }
 
 /// A list on a mover's queue: its number, whether it reserved kernels (to
@@ -3999,6 +4007,7 @@ impl<T: Transport> Session<T> {
             captures_begun: 0,
             epoch: 0,
             recoveries: 0,
+            broken: None,
             _cleanup: Vec::new(),
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
@@ -4016,6 +4025,7 @@ impl<T: Transport> Session<T> {
                 queued: Default::default(),
                 nc: None,
                 barrier_seen: 0,
+                recovered: false,
             });
             match session.prepare_unit(session.units.len() - 1) {
                 Ok(()) => Ok(true),
@@ -6293,12 +6303,23 @@ impl<T: Transport> Session<T> {
     /// whose list failed -- after recovering every unit (a unit waiting at a
     /// barrier for the one that failed is stopped too).
     pub fn sync(&mut self) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         let mut first: Option<TensorError> = None;
         for u in 0..self.units.len() {
             if let Err(e) = self.drain_unit(u) {
                 // The others wait behind it, or are reset below all the same: waiting out each
                 // one's deadline in turn reported a withheld mesh gather after 84 s on 120 units
                 // (run `1795983709`).
+                if self.units[u].recovered {
+                    let t = self.units[u].tile;
+                    self.broken = Some(format!(
+                        "tile ({}, {}) did not recover from an earlier failed op: its first work \
+                         since failed too ({e}). The session refuses further work; reset the card \
+                         (`cargo xtask card-reset`) and open a new one",
+                        t.x(),
+                        t.y()
+                    ));
+                }
                 first.get_or_insert(e);
                 break;
             }
@@ -6306,6 +6327,10 @@ impl<T: Transport> Session<T> {
         if let Some(e) = first {
             for u in 0..self.units.len() {
                 let had_kernels = self.units[u].queued.iter().any(|q| q.roles);
+                // A unit with work queued was stopped mid-op: it must show it recovered.
+                if !self.units[u].queued.is_empty() {
+                    self.units[u].recovered = true;
+                }
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
@@ -6314,6 +6339,9 @@ impl<T: Transport> Session<T> {
             self.apply_pending_frees();
             self.staging_at = 0;
             self.staging_busy = false;
+            if let Some(why) = &self.broken {
+                return Err(TensorError::Shape(why.clone()));
+            }
             return Err(e);
         }
         self.apply_pending_frees();
@@ -6615,6 +6643,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if ok {
+            unit.recovered = false;
             unit.programs.unpin_all();
             self.drain(u)?;
             return Ok(());
@@ -6637,6 +6666,7 @@ impl<T: Transport> Session<T> {
 
     /// Start unit `u`'s roles and mover if they are not running.
     fn ensure_unit(&mut self, u: usize) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         if self.units[u].resident.is_none() {
             self.prepare_unit(u)?;
         }
@@ -11754,7 +11784,19 @@ impl<T: Transport> Session<T> {
         k: usize,
         mix: Option<&crate::hyper_boundary::MixAsk>,
     ) -> Result<bool, TensorError> {
-        Ok(self.hyper_plan(b, k, mix)?.is_some())
+        Ok(self.hyper_boundary_refusal(b, k, mix)?.is_none())
+    }
+
+    /// Why the session would compose this boundary rather than run it as one op
+    /// ([`Session::hyper_boundary`]), or `None` where it takes it: what an A/B prints to show the
+    /// arm ran.
+    pub fn hyper_boundary_refusal(
+        &mut self,
+        b: &crate::hyper_boundary::Boundary,
+        k: usize,
+        mix: Option<&crate::hyper_boundary::MixAsk>,
+    ) -> Result<Option<String>, TensorError> {
+        Ok(self.hyper_plan(b, k, mix)?.err())
     }
 
     /// The boundary's placement and its products' `K` chunks (down's, up's), or `None` where it
@@ -11766,10 +11808,13 @@ impl<T: Transport> Session<T> {
         k: usize,
         mix: Option<&crate::hyper_boundary::MixAsk>,
     ) -> Result<
-        Option<(
-            crate::hyper_boundary::Placement,
-            Option<(usize, Option<usize>, SrcRoute, Fidelity)>,
-        )>,
+        Result<
+            (
+                crate::hyper_boundary::Placement,
+                Option<(usize, Option<usize>, SrcRoute, Fidelity)>,
+            ),
+            String,
+        >,
         TensorError,
     > {
         use crate::hyper_boundary as hb;
@@ -11783,23 +11828,36 @@ impl<T: Transport> Session<T> {
         let arena = crate::l1::arena();
         let reads = &self.l1_writes.reads;
         if reads.start > arena.base || reads.end < arena.end {
-            return Ok(None);
+            return Ok(Err(format!(
+                "the movers may not read the whole arena ({:#x}..{:#x} of {:#x}..{:#x})",
+                reads.start, reads.end, arena.base, arena.end
+            )));
         }
         let Some(p) = hb::place(&tiles, k, b.x.rows.div_ceil(32)) else {
-            return Ok(None);
+            return Ok(Err(format!(
+                "no groups of {k} units down a column for {} rows on {} units",
+                b.x.rows,
+                tiles.len()
+            )));
         };
         let Some(ask) = mix else {
-            return Ok(Some((p, None)));
+            return Ok(Ok((p, None)));
         };
         // The read whole: `up` must fit where the write's `y` was.
         if ask.up.is_some() && !hb::holds_low(b, k, ask.down.cols) {
-            return Ok(None);
+            return Ok(Err(format!(
+                "the read's low row of {} columns does not fit a member's y slot in groups of {k}",
+                ask.down.cols
+            )));
         }
         // `xn`'s shape is `x`'s: the product's question over it.
         let Some((block, route, fidelity)) =
             self.product_block(b.x, ask.down, ask.route, ask.fidelity, RESET_BUDGET)?
         else {
-            return Ok(None);
+            return Ok(Err(format!(
+                "down's product ([{}, {}] @ [{}, {}], {:?}) takes no 2-D block",
+                b.x.rows, b.x.cols, ask.down.rows, ask.down.cols, ask.down.elem
+            )));
         };
         let up = match ask.up {
             None => None,
@@ -11815,11 +11873,16 @@ impl<T: Transport> Session<T> {
                 self.dram_state()?.alloc.free(&low.placement);
                 match block? {
                     Some((block, ..)) => Some(block[1]),
-                    None => return Ok(None),
+                    None => {
+                        return Ok(Err(format!(
+                            "up's product ([{}, {}] @ [{}, {}], {:?}) takes no 2-D block",
+                            b.x.rows, ask.down.cols, up.rows, up.cols, up.elem
+                        )))
+                    }
                 }
             }
         };
-        Ok(Some((p, Some((block[1], up, route, fidelity)))))
+        Ok(Ok((p, Some((block[1], up, route, fidelity)))))
     }
 
     /// A hyper-connection boundary in groups of `k` units down the grid's columns
@@ -11837,7 +11900,7 @@ impl<T: Transport> Session<T> {
         mix: Option<crate::hyper_boundary::MixAsk>,
     ) -> Result<Option<crate::hyper_boundary::Written>, TensorError> {
         use crate::hyper_boundary as hb;
-        let Some((p, chosen)) = self.hyper_plan(b, k, mix.as_ref())? else {
+        let Ok((p, chosen)) = self.hyper_plan(b, k, mix.as_ref())? else {
             return Ok(None);
         };
         let tiles: Vec<(u8, u8)> = self
@@ -16107,6 +16170,21 @@ impl<T: Transport> Session<T> {
             }
         };
         queued.and(synced)
+    }
+
+    /// Refuse by name once a recovery did not take ([`Session::broken`]): further work would wait
+    /// out its deadline on the tile that did not recover, or worse.
+    fn refuse_if_broken(&self) -> Result<(), TensorError> {
+        match &self.broken {
+            Some(why) => Err(TensorError::Shape(why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the session refuses all work, if a recovery did not take: a tile a recovery
+    /// restarted failed its first work since. Only a card reset clears it.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
     }
 
     /// After a failed queue: restart the mover of a unit whose list failed, and

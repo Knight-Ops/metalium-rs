@@ -3131,10 +3131,14 @@ impl DramBuffers {
             fidelity,
         };
         if dry {
-            let takes = s
-                .hyper_boundary_takes(&b, k, Some(&ask))
-                .map_err(TtError::from)?;
-            return Ok(takes.then(Vec::new));
+            // A refusal by name, for the caller's report ([`hyper_boundary_takes`]).
+            return match s
+                .hyper_boundary_refusal(&b, k, Some(&ask))
+                .map_err(TtError::from)?
+            {
+                None => Ok(Some(Vec::new())),
+                Some(why) => Err(TtError::Unsupported { what: why }),
+            };
         }
         let Some(out) = s.hyper_boundary(&b, k, Some(ask)).map_err(TtError::from)? else {
             return Ok(None);
@@ -5437,16 +5441,19 @@ pub(crate) fn hyper_boundary_takes(
     ins: [BufferId; 7],
     eps: f32,
     k: usize,
-) -> bool {
+) -> Result<(), String> {
     let fidelity = crate::matmul_mode::fidelity_override();
-    timed_run("hyper_boundary_takes", device, move |engine, ids| {
+    match timed_run("hyper_boundary_takes", device, move |engine, ids| {
         let mut got = [0; 7];
         for (g, &i) in got.iter_mut().zip(&ins) {
             *g = ids.get(i)?;
         }
         engine.hyper_boundary(got, eps, k, fidelity, true)
-    })
-    .is_ok_and(|takes| takes.is_some())
+    }) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("the engine refused it".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// A hyper-connection boundary and the next read as one op (`Engine::hyper_boundary`), without

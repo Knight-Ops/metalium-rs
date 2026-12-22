@@ -16,16 +16,54 @@ static GROUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// Boundaries run as one native op since the process started ([`hyper_boundary_count`]).
 static NATIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Each shape's answer from the session, asked once (`server::hyper_boundary_takes`).
+/// Each shape's answer from the session, asked once (`server::hyper_boundary_takes`): `Err` its
+/// refusal by name.
 #[allow(clippy::type_complexity)]
-static TAKES: std::sync::Mutex<Vec<((crate::TtDevice, [usize; 6]), bool)>> =
+static TAKES: std::sync::Mutex<Vec<((crate::TtDevice, [usize; 6]), Result<(), String>)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Each reason a boundary was composed rather than run as one op while switched on, and how many
+/// times ([`hyper_boundary_report`]).
+static FELL_BACK: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn fell_back(why: String) {
+    let mut all = FELL_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(w, _)| *w == why) {
+        Some((_, n)) => *n += 1,
+        None => all.push((why, 1)),
+    }
+}
+
+/// What the boundaries did in this process while switched on: `hyper boundary: k K, native N,
+/// composed M` and each reason one composed, by count. What an A/B prints to show its arm ran (the
+/// arm's op, not the composition it replaces). Dev-facing.
+#[doc(hidden)]
+pub fn hyper_boundary_report() -> String {
+    let all = FELL_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    let composed: u64 = all.iter().map(|(_, n)| n).sum();
+    let mut out = format!(
+        "hyper boundary: k {}, native {}, composed {composed}",
+        GROUPS.load(std::sync::atomic::Ordering::SeqCst),
+        hyper_boundary_count()
+    );
+    for (why, n) in all.iter() {
+        out.push_str(&format!("; fell back {n}x: {why}"));
+    }
+    out
+}
 
 /// Run [`hyper_boundary`] in groups of `k` units (0: off, the default; the caller composes). A
 /// gate's switch (the ABBA arms k = 3 and k = 5). Dev-facing.
 #[doc(hidden)]
 pub fn set_hyper_boundary(k: usize) {
     GROUPS.store(k, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The groups' height [`set_hyper_boundary`] set, 0 when off: a model keeps its own composition
+/// (and its profile sections) while it is off. Dev-facing.
+#[doc(hidden)]
+pub fn hyper_boundary_groups() -> usize {
+    GROUPS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// How many boundaries ran as one native op in this process: what a gate reads to see the op
@@ -88,31 +126,47 @@ fn composed(
 
 /// The buffers the native op reads, where each input is stored as it takes it: F32 rows of
 /// their own width (`x`, `y`, `w`, `scale`) and untransposed weights, all on `x`'s card.
-fn native_inputs(ins: &[&TtTensor; 7]) -> Option<[crate::server::BufferId; 7]> {
+fn native_inputs(ins: &[&TtTensor; 7]) -> Result<[crate::server::BufferId; 7], String> {
+    const NAMES: [&str; 7] = ["x", "y", "w", "scale", "down", "up", "inject"];
     let device = ins[0].device;
     if !crate::server::supports_dram(device) {
-        return None;
+        return Err("the device keeps no GDDR tensors".into());
     }
     let mut ids = [0; 7];
     for (i, t) in ins.iter().enumerate() {
+        let name = NAMES[i];
         if t.device != device || t.dtype() != DType::F32 || !t.is_storable() {
-            return None;
+            return Err(format!(
+                "{name} is {:?} on {:?}{}",
+                t.dtype(),
+                t.device,
+                if t.is_storable() {
+                    ""
+                } else {
+                    ", not storable"
+                }
+            ));
         }
         let d = if i < 4 {
             if t.storage_format() != crate::storage::StorageFormat::F32 {
-                return None;
+                return Err(format!("{name} is stored {:?}", t.storage_format()));
             }
             super::plain_dram(t)
         } else {
             t.to_dram().clone()
         };
-        let cols = *t.shape().to_vec().last()?;
+        let cols = *t.shape().to_vec().last().ok_or("a scalar input")?;
         if d.transposed || d.buffer.cols != cols {
-            return None;
+            return Err(format!(
+                "{name} ({:?}) is stored {}{} columns for {cols}",
+                t.storage_format(),
+                if d.transposed { "transposed, " } else { "" },
+                d.buffer.cols
+            ));
         }
         ids[i] = d.buffer.id;
     }
-    Some(ids)
+    Ok(ids)
 }
 
 /// The boundary as one native op where the session takes it, else [`composed`].
@@ -124,7 +178,11 @@ pub(crate) fn hyper_boundary_tt(ins: [TtTensor; 7], eps: f32, k: usize) -> [TtTe
     let refs = [
         &ins[0], &ins[1], &ins[2], &ins[3], &ins[4], &ins[5], &ins[6],
     ];
-    if let Some(ids) = native_inputs(&refs) {
+    let native = native_inputs(&refs);
+    if let Err(why) = &native {
+        fell_back(format!("inputs: {why}"));
+    }
+    if let Ok(ids) = native {
         let device = ins[0].device;
         let rows = shape.iter().product::<usize>() / shape[2].max(1);
         let key = (
@@ -143,16 +201,22 @@ pub(crate) fn hyper_boundary_tt(ins: [TtTensor; 7], eps: f32, k: usize) -> [TtTe
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|(q, _)| *q == key)
-            .map(|(_, takes)| *takes);
+            .map(|(_, takes)| takes.clone());
         let takes = known.unwrap_or_else(|| {
             let takes = crate::server::hyper_boundary_takes(device, ids, eps, k);
             TAKES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((key, takes));
+                .push((key, takes.clone()));
             takes
         });
-        if takes {
+        if let Err(why) = &takes {
+            fell_back(format!(
+                "the session, {} rows of {}: {why}",
+                key.1[0], key.1[1]
+            ));
+        }
+        if takes.is_ok() {
             let [x, mixed, weights] = crate::server::hyper_boundary(device, ids, eps, k);
             NATIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             crate::report::made(true);
@@ -276,13 +340,19 @@ pub fn hyper_boundary<B: burn_backend::Backend>(
     }
     let k = GROUPS.load(std::sync::atomic::Ordering::SeqCst);
     let [n, t, _] = x.dims();
-    if k == 0 || n * t < 32 {
+    if k == 0 {
         return None;
     }
-    if [x.dtype(), y.dtype(), w.dtype(), scale.dtype()] != [DType::F32; 4] {
+    if n * t < 32 {
+        fell_back(format!("{} rows, under 32", n * t));
         return None;
     }
-    if [down.dtype(), up.dtype(), inject.dtype()] != [DType::F32; 3] {
+    let dtypes = [x.dtype(), y.dtype(), w.dtype(), scale.dtype()];
+    let weights = [down.dtype(), up.dtype(), inject.dtype()];
+    if dtypes != [DType::F32; 4] || weights != [DType::F32; 3] {
+        fell_back(format!(
+            "x, y, w, scale are {dtypes:?}, down, up, inject {weights:?}"
+        ));
         return None;
     }
     let eps = eps as f32;
@@ -297,7 +367,10 @@ pub fn hyper_boundary<B: burn_backend::Backend>(
             let inject: Tensor<$b, 2> = cast(inject.clone())?;
             let float = |t: TensorPrimitive<$b>| match t {
                 TensorPrimitive::Float(t) => Some(t),
-                TensorPrimitive::QFloat(_) => None,
+                TensorPrimitive::QFloat(_) => {
+                    fell_back("a quantized input".into());
+                    None
+                }
             };
             let ins = [
                 float(x.into_primitive())?,
@@ -326,5 +399,6 @@ pub fn hyper_boundary<B: burn_backend::Backend>(
     if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
         on!(crate::Tt, |ins| fused::hyper_boundary(ins, eps, k));
     }
+    fell_back(format!("the backend is {}", std::any::type_name::<B>()));
     None
 }

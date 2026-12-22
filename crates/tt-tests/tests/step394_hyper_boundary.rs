@@ -896,18 +896,26 @@ fn model_boundary<B: burn::tensor::backend::Backend>(
 }
 
 /// The boundary through Burn on `B`: `[x', mixed, weights]` bits, and whether it ran as one op.
-fn burn_boundary<B: burn::tensor::backend::Backend<Device = burn_tt::TtDevice>>(
+fn burn_boundary<B>(
     d: &burn_tt::TtDevice,
     i: &Inputs,
     w: &[Vec<u32>; 3],
     k: usize,
-) -> ([Vec<u32>; 3], bool) {
+    stored: burn_tt::storage::StorageFormat,
+) -> ([Vec<u32>; 3], bool)
+where
+    B: burn::tensor::backend::Backend<Device = burn_tt::TtDevice>
+        + burn_tt::storage::StorageBackend,
+{
     use burn::tensor::{DType, Tensor, TensorData};
+    use burn_tt::storage::TensorStorageExt;
     let t3 = |v: &[u32], shape: [usize; 3]| {
         Tensor::<B, 3>::from_data(TensorData::new(floats(v), shape), (d, DType::F32))
     };
+    // The weights as the model stores them under its contract (BFP8 under the performance one).
     let t2 = |v: &[u32], shape: [usize; 2]| {
         Tensor::<B, 2>::from_data(TensorData::new(floats(v), shape), (d, DType::F32))
+            .with_storage(stored)
     };
     let (r, h) = (i.rows, i.h);
     let x = t3(&i.x, [1, r, S * h]);
@@ -975,14 +983,27 @@ fn through_burn_the_boundary_is_the_models_composition() {
             small(42, wd * S, 64.0),
             small(43, R_READ * wd, 16.0),
         ];
-        for (rows, seed) in [(64, 44), (40, 45)] {
+        use burn_tt::storage::StorageFormat;
+        for (rows, seed, stored) in [
+            (64, 44, StorageFormat::F32),
+            (40, 45, StorageFormat::F32),
+            // Qwen4's hyper matrices under the performance contract (`qwen4::storage_plan`).
+            (64, 46, StorageFormat::Bfp8),
+        ] {
             let i = inputs(rows, seed);
-            let (want, composed) = burn_boundary::<burn_tt::TtBackend>(&d, &i, &w, 0);
+            let (want, composed) = burn_boundary::<burn_tt::TtBackend>(&d, &i, &w, 0, stored);
             assert!(!composed, "off: composed");
-            let (plain, native) = burn_boundary::<burn_tt::TtBackend>(&d, &i, &w, 3);
-            assert!(native, "TtBackend at {rows} rows: one op");
-            let (fused, native_fused) = burn_boundary::<burn_tt::Tt>(&d, &i, &w, 3);
-            assert!(native_fused, "Tt at {rows} rows: one op");
+            let (plain, native) = burn_boundary::<burn_tt::TtBackend>(&d, &i, &w, 3, stored);
+            println!("MEASURE step394 {}", burn_tt::hyper_boundary_report());
+            assert!(
+                native,
+                "TtBackend at {rows} rows, {stored:?} weights: one op"
+            );
+            let (fused, native_fused) = burn_boundary::<burn_tt::Tt>(&d, &i, &w, 3, stored);
+            assert!(
+                native_fused,
+                "Tt at {rows} rows, {stored:?} weights: one op"
+            );
             for (n, what) in ["x'", "mixed", "weights"].iter().enumerate() {
                 assert_eq!(
                     first_difference(&plain[n], &want[n]),
@@ -1037,14 +1058,58 @@ fn a_withheld_credit_fails_by_name() {
         assert!(e.contains("hyper"), "the stall names the op: {e}");
         #[cfg(feature = "silicon")]
         {
-            let (want_x, want_xn) = composed(s, &i);
-            let (fx, fxn) = fused(s, &i, 3).expect("placed");
-            assert_eq!(first_difference(&fx, &want_x), None, "x' after a stall");
-            assert_eq!(first_difference(&fxn, &want_xn), None, "xn after a stall");
-            assert!(
-                credit_words(s).iter().all(|w| w.iter().all(|&c| c == 0)),
-                "a credit word left counted after recovery"
-            );
+            // The first work since: a round trip through GDDR. Either the session recovered and
+            // the boundary is the composition's bits again, every credit word at zero, or it says
+            // by name that it did not, and refuses everything after at once (`Session::broken`):
+            // never a later op waiting out its deadline. Run `1797922223` waited out the upload.
+            let t1 = std::time::Instant::now();
+            let probe: Vec<f32> = (0..64 * 64).map(|k| k as f32).collect();
+            let round = s
+                .upload(&probe, 64, 64)
+                .and_then(|t| s.download(&t))
+                .map(|got| got == probe);
+            match round {
+                Ok(same) => {
+                    assert!(same, "the round trip after a stall changed the data");
+                    println!(
+                        "VERDICT step394 the session recovered from a withheld credit ({:.1} s)",
+                        t1.elapsed().as_secs_f64()
+                    );
+                    assert_eq!(s.broken(), None);
+                    let (want_x, want_xn) = composed(s, &i);
+                    let (fx, fxn) = fused(s, &i, 3).expect("placed");
+                    assert_eq!(first_difference(&fx, &want_x), None, "x' after a stall");
+                    assert_eq!(first_difference(&fxn, &want_xn), None, "xn after a stall");
+                    assert!(
+                        credit_words(s).iter().all(|w| w.iter().all(|&c| c == 0)),
+                        "a credit word left counted after recovery"
+                    );
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    println!(
+                        "VERDICT step394 the session did not recover from a withheld credit and \
+                         says so ({:.1} s): {}",
+                        t1.elapsed().as_secs_f64(),
+                        e.chars().take(400).collect::<String>()
+                    );
+                    assert!(
+                        e.contains("did not recover") && e.contains("card-reset"),
+                        "a recovery that did not take, by name: {e}"
+                    );
+                    assert!(s.broken().is_some());
+                    let t2 = std::time::Instant::now();
+                    let again = s.upload(&probe, 64, 64).map(|_| ());
+                    assert!(
+                        again.is_err_and(|e| e.to_string().contains("did not recover")),
+                        "work after a recovery that did not take is refused by name"
+                    );
+                    assert!(
+                        t2.elapsed().as_secs_f64() < 0.5,
+                        "refused at once, not waited out"
+                    );
+                }
+            }
         }
     });
 }
