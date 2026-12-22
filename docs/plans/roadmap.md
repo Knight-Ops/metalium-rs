@@ -518,6 +518,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   Open: n > 1, BF16 inputs, the op reading its input as a strided slice (167 us of copy a DeltaNet layer-chunk) and a
   padded chunk's state carry as one row select (258 us); Inkling's convolutions without an extra term (`short_conv::residual`) and
   Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
+  **A hyper-connection boundary as one launch a unit (L1 dataflow Phase 4.0), probed (2026-12-22):** peer L1 reads
+  hold at 16 KiB in a column of four (34 us for 768 KiB a unit), a hand-off ~1.5 us; concurrent multicasts serialise,
+  so each unit reads its own weights ([log](../learnings/performance-log.md#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0)).
+  Open: the op (`burn_tt::hyper_boundary`), filed at 0.8-1.2 ms a boundary against 2.92, kill above 1.46.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
