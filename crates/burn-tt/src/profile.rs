@@ -333,7 +333,8 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// The profile mode's settings from the environment: `TT_PROFILE_DETAIL=full` for every entry,
 /// `pipeline` for each streamed batch's steps, `release` for each barrier's release taken apart, `TT_PROFILE_PUSH=0` for no math-role push totals
 /// (`ProfileOptions::push`), `TT_PROFILE_TOTALS=0` for no sums of what the data mover did
-/// (`ProfileOptions::totals`),
+/// (`ProfileOptions::totals`), `TT_PROFILE_ENTRIES=1` to have it time every list entry by kind
+/// (`ProfileOptions::entries`; ~94 cycles an entry, so ops bound by entries run slower),
 /// `TT_PROFILE_COUNTERS=<set>` for the tile counters RISCV NC reads at
 /// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`; pipeline detail, which it
 /// implies).
@@ -364,6 +365,7 @@ pub fn options_from_env() -> ProfileOptions {
         detail,
         push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),
         totals: std::env::var("TT_PROFILE_TOTALS").as_deref() != Ok("0"),
+        entries: std::env::var("TT_PROFILE_ENTRIES").as_deref() == Ok("1"),
         counters,
         ..ProfileOptions::default()
     }

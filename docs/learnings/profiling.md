@@ -223,12 +223,47 @@ The table follows the unit that finished last in each op, because the op is over
 a line, with the mean over all units beside the slowest one. If the slowest unit is far above the mean, the work is uneven, and
 that is the first thing to fix.
 
-**Single moves are not timed one by one.** Timing each would slow the mover's tightest loop. They are what is left when everything else
-is taken away, together with the time the mover needs to step through its list and to read back each request it sends. If that line is
-large, count the moves
-("the mover's own work") before drawing a conclusion. `step403_mover_totals::what_an_entry_costs_alone` measures what each kind
-of move costs the mover on a card where nothing else runs. Times the count, that is the part that is work. The rest is
-waiting, however much it looks like work.
+**Records are timed by kind; every entry, when asked.** With the sums on, the mover reads the clock before each record and
+after it ends, takes away what the other sums counted inside it, and adds the rest to a sum for its kind: gather, row-select,
+indexed-gather or other records (read, expanded and issued). With `TT_PROFILE_ENTRIES=1` it does the same for every entry,
+from before it is read out of the list: GDDR reads, L1 moves, copies (their checks, not their loops) and other entries of
+their own. Entries the profile stamps (launches, kernels, slot handovers, barriers) and those that stamp a wait inside them
+are in none, so nothing is counted twice. What is left in no sum and no stamp is stepping past the stamped entries, the
+mover adding up its sums between entries, and, without `TT_PROFILE_ENTRIES`, the entries of their own. If that line is large
+in a run with it, something new is untimed.
+
+**The per-entry meter is not free.** It costs the mover ~94 cycles an entry (`step403_mover_totals::what_an_entry_costs_alone`
+on card 0: a plain read is 194 cycles without it, 219 of its own plus 69 between entries with it), against ~200 for the
+entry itself. An op bound by its entries runs up to ~50% slower, and a Qwen4 1,024-row chunk ~4% (6.5 ms of 156, profile
+`1797911835`). So it is off in a plain `--profile` run: use it to learn what a request costs, and take op times from a run
+without it. The summary says beside the table which it was, and how much the meter added on the path.
+
+**What does one request cost the mover, and is it the mover or the memory?** Below the classes of ops the report has *What an
+entry costs B, measured*: for each kind, on each op's slowest unit, how many entries the trace gave it, how many moves they expand
+to, and the cycles an entry and a move took there, with the wait for room in flight beside it as cycles a GDDR read. Read it
+before designing a cheaper record or a different read path:
+
+| if | then | and not |
+|---|---|---|
+| a record's cycles a move are near a plain read's | the record saves list entries, not work: its loop is as slow as the list | more records of the same kind |
+| a record's cycles a move are far below a plain read's | expanding is cheap: turn more plain reads into records | a faster loop |
+| room is large beside the moves' own cycles | the memory is behind (often 64-byte reads on many units): fewer, larger reads | a faster mover |
+| copies or other entries of their own are large | the plan makes the mover check and fence many small things: merge them | more bandwidth |
+
+The rates are a profiled mover's: each entry's own time holds ~25 cycles of the meter, so take that off for the cost without
+it. Compare kinds within one profile, and the same kind across profiles. Records are always in the table; entries of their own
+only with `TT_PROFILE_ENTRIES=1`.
+
+*Qwen4, four layers, one 1,024-row chunk on card 0* (profile `1797911835`, meter on, ~25 cycles taken off): own GDDR reads
+~216 cycles, L1 moves ~395, copies' checks ~247, other entries ~241; a row-select's 64-byte read ~226 (the rate 120 units
+reading 64 bytes get from the memory, whatever the loop); a gather's tile ~320 and an indexed gather's ~302, each record's
+start spread over its moves; other records ~385 a move. Waiting for room: ~201 cycles a GDDR read beside them.
+
+**A window times at most 30 ops.** Each op's barrier, and the one before the window's first op, writes the mover a row of
+these sums, and its table holds 31 rows (23 words each). So a run of more than 30 small ops is split over more replays, never
+cut short: every op still gets its row, and a trace of many tiny ops (a decode step) takes more replays to profile than before
+2026-12-22, when the table held 45 rows and windows were not capped by it. Should a row still not fit, the summary says how
+many were lost ("rows did not fit the table"), and those ops are missing from the tables above, not shown as zero.
 
 **Which requests did that time go to?** Below the classes of ops, the report counts what the slowest unit asked for in
 each op: its reads from memory by size (64 bytes or less, to 1 KB, to a tile, larger), with those that are entries of their
@@ -273,7 +308,8 @@ parts add up to within 3%. Then the questions, in order:
 1. *Where is most of the time?* In a chunk of 256 rows, about 400 ms, the mover spends 201 issuing moves.
 2. *Is the network holding it up?* No: the command register was found busy for 0.6 ms.
 3. *Is it work or waiting?* The single moves are 109 ms of the 201. Their count, times what each costs on an idle card, is 69. So at
-   least 40 ms of that line are waiting, most of it in softmax and the products.
+   least 40 ms of that line are waiting, most of it in softmax and the products. (Measured then from counts; the entries' own sums
+   and *What an entry costs B* now tell it in one profile.)
 4. *Why does one move cost so much?* A plain read takes the mover about 400 cycles in a profiled run, whatever its size. Counting the
    instructions of the mover's image (326 a read, without profiling) shows why: about 130 only pass values through memory
    from one function to the next, and about 50 repeat a check or a lookup already done. That is the mover's code and can be changed.
