@@ -11667,6 +11667,55 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
+    /// A hyper-connection boundary as one launch a unit, in groups of `k` units down the grid's
+    /// columns (`crate::hyper_boundary`): `None` where the session's units hold no such group
+    /// (the caller composes the boundary). One op a wave of tile rows.
+    pub fn hyper_boundary(
+        &mut self,
+        b: &crate::hyper_boundary::Boundary,
+        k: usize,
+    ) -> Result<Option<crate::hyper_boundary::Written>, TensorError> {
+        use crate::hyper_boundary as hb;
+        b.shape()?;
+        let tiles: Vec<(u8, u8)> = self
+            .units
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect();
+        // Members read each other's slots (`op::READ_L1`): only where the movers may.
+        let arena = crate::l1::arena();
+        let reads = &self.l1_writes.reads;
+        if reads.start > arena.base || reads.end < arena.end {
+            return Ok(None);
+        }
+        let Some(p) = hb::place(&tiles, k, b.x.rows.div_ceil(32)) else {
+            return Ok(None);
+        };
+        let out = hb::outputs(&mut self.dram_state()?.alloc, b)?;
+        let run = |s: &mut Self| -> Result<(), TensorError> {
+            for wave in 0..p.waves() {
+                let jobs = hb::wave_jobs(b, &out, &p, &tiles, wave)?;
+                let desc = crate::graph::OpDesc::new(
+                    "hyper boundary",
+                    [b.x, b.y, b.w, b.scale],
+                    [&out.x, &out.xn],
+                );
+                s.submit_jobs_on(jobs, desc, tiles.len(), RESET_BUDGET)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = run(self) {
+            if let Ok(dram) = self.dram_state() {
+                dram.alloc.free(&out.x.placement);
+                dram.alloc.free(&out.xn.placement);
+            }
+            return Err(e);
+        }
+        out.x.set_pad(tensor::Pad::Undefined);
+        out.xn.set_pad(tensor::Pad::Undefined);
+        Ok(Some(out))
+    }
+
     /// Copy complete F32 Y/X planes from a W/Z rectangle, preserving raw bits.
     /// Source storage is `[W * Z * Y, X]`; output is `[dims[0] * dims[1] * Y, X]`.
     /// Reads only logical datums and produces zero padding, including ragged planes.

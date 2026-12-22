@@ -107,6 +107,539 @@ pub fn holders(c: usize, k: usize) -> impl Iterator<Item = usize> {
     (1..k).map(move |i| (c + i) % k)
 }
 
+// ---------------------------------------------------------------------------------------------
+// The jobs.
+
+use std::sync::Arc;
+
+use tt_isa::dm::{credit_word, op, record, TILE_DATA, TILE_SLOT};
+
+use crate::sfpu::kernel::{self as sk, Formats, A_ROW, OUT_ROW};
+use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+use crate::sfpu::{norm, reduce, Format, LReg, Program};
+use crate::tensor::{
+    eltwise_rows, share_semaphore_init, DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError,
+};
+
+/// The op-level credit word in which a member counts the accumulators handed to it, one a stream.
+pub const CARRIED: u32 = 0;
+/// The op-level credit word in which a member counts the statistics its group's last member
+/// returns to it, one a stream.
+pub const RETURNED: u32 = 1;
+
+/// A boundary's inputs: the streams `x` (`[rows, S H]`), the block's output `y` (`[rows, H]`),
+/// its weights `w` (`[rows, S]`), and the norm's scale `1 + g` (`[1, S H]`), all F32.
+pub struct Boundary<'a> {
+    pub x: &'a DramTensor,
+    pub y: &'a DramTensor,
+    pub w: &'a DramTensor,
+    pub scale: &'a DramTensor,
+    pub eps: f32,
+}
+
+/// What a boundary writes: the streams after the write (`x' = x + cat_s(y w_s)`) and their norm.
+pub struct Written {
+    pub x: DramTensor,
+    pub xn: DramTensor,
+}
+
+impl Boundary<'_> {
+    /// Streams, and a stream's column tiles; or why the op does not take these inputs.
+    pub fn shape(&self) -> Result<(usize, usize)> {
+        let refuse = |why: String| Err(TensorError::Shape(format!("a hyper boundary: {why}")));
+        for (t, what) in [
+            (self.x, "x"),
+            (self.y, "y"),
+            (self.w, "w"),
+            (self.scale, "scale"),
+        ] {
+            t.expect(what, Elem::F32)?;
+        }
+        let (rows, s) = (self.x.rows, self.w.cols);
+        if self.y.rows != rows || self.w.rows != rows {
+            return refuse(format!(
+                "rows x {rows}, y {}, w {}",
+                self.y.rows, self.w.rows
+            ));
+        }
+        if s == 0 || s > 32 || self.x.cols != s * self.y.cols || self.y.cols % 32 != 0 {
+            return refuse(format!(
+                "x of {} columns, {s} streams of y's {}",
+                self.x.cols, self.y.cols
+            ));
+        }
+        if (self.scale.rows, self.scale.cols) != (1, self.x.cols) {
+            return refuse(format!(
+                "a scale of [{}, {}] for {} columns",
+                self.scale.rows, self.scale.cols, self.x.cols
+            ));
+        }
+        let tps = self.y.cols / 32;
+        if !norm::fits(self.y.cols) {
+            return refuse(format!("a stream of {} columns", self.y.cols));
+        }
+        Ok((s, tps))
+    }
+}
+
+static REVERSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A gate's negative control: the statistic visits a group's blocks in reverse order, so its
+/// sums run in another order and the norm must differ. Read as a wave is built.
+#[doc(hidden)]
+pub fn probe_reverse_chain(on: bool) {
+    REVERSED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `Dst`'s accumulator handed in: the carried tile, unpacked to `A_ROW`, copied as it is.
+fn carry_in() -> Vec<tt_isa::isa::Instruction> {
+    let mut p = Program::new();
+    p.for_each_row_group(64, |p, o| {
+        p.load(LReg::L0, Format::Int32, A_ROW + o);
+        p.store(LReg::L0, Format::Int32, OUT_ROW + o);
+    });
+    p.finish()
+}
+
+/// Where one unit's tiles lie: every unit of a boundary the same.
+struct Slots {
+    /// `x`, then `x'`, then `xn` in place: stream `s`'s block at `x + s nb`.
+    x: u64,
+    y: u64,
+    w: u64,
+    /// Stream `s`'s weight column in column 0.
+    wc: u64,
+    inj: u64,
+    /// Stream `s`'s accumulator handed in.
+    carry: u64,
+    /// Stream `s`'s accumulator, or on the last member its statistic.
+    acc: u64,
+    /// Stream `s`'s statistic returned.
+    stat: u64,
+    /// Stream `s`'s block of the scale.
+    gamma: u64,
+    applied: u64,
+}
+
+fn slots(streams: usize, nb: usize) -> Result<Slots> {
+    let mut req = crate::l1::Requirements::new(1);
+    let align = tt_isa::dram::ALIGN;
+    let n = |t: usize| t as u64 * TILE_SLOT;
+    for (name, t) in [
+        ("hyper x", streams * nb),
+        ("hyper y", nb),
+        ("hyper w", 1),
+        ("hyper w columns", streams),
+        ("hyper injection", nb),
+        ("hyper carried", streams),
+        ("hyper accumulator", streams),
+        ("hyper statistic", streams),
+        ("hyper scale", streams * nb),
+        ("hyper applied", nb),
+    ] {
+        req.scratch(name, n(t), align, 0..1);
+    }
+    let req = Arc::new(req);
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(format!("a hyper boundary's L1: {e}")))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    Ok(Slots {
+        x: l1.addr("hyper x"),
+        y: l1.addr("hyper y"),
+        w: l1.addr("hyper w"),
+        wc: l1.addr("hyper w columns"),
+        inj: l1.addr("hyper injection"),
+        carry: l1.addr("hyper carried"),
+        acc: l1.addr("hyper accumulator"),
+        stat: l1.addr("hyper statistic"),
+        gamma: l1.addr("hyper scale"),
+        applied: l1.addr("hyper applied"),
+    })
+}
+
+fn read_run(t: &DramTensor, first: usize, n: usize, at: u64) -> [[u32; 8]; 3] {
+    let r = t.tensor_ref().encode();
+    [
+        [
+            record::READ_RUN,
+            first as u32,
+            n as u32,
+            at as u32,
+            0,
+            t.grid()[1] as u32,
+            0,
+            0,
+        ],
+        r[0],
+        r[1],
+    ]
+}
+
+fn write_run(t: &DramTensor, first: usize, n: usize, from: u64) -> [[u32; 8]; 3] {
+    let r = t.tensor_ref().encode();
+    [
+        [
+            record::WRITE_RUN,
+            first as u32,
+            n as u32,
+            from as u32,
+            0,
+            0,
+            0,
+            0,
+        ],
+        r[0],
+        r[1],
+    ]
+}
+
+fn kernel(
+    roles: [Vec<tt_isa::isa::Instruction>; 3],
+    loops: [Vec<crate::code::Loop>; 3],
+    init: Vec<crate::runtime::SemaphoreInit>,
+) -> Step {
+    Step::Kernel {
+        roles: Arc::new(roles),
+        init,
+        mop: Box::new([None; 3]),
+        loops: Arc::new(loops),
+        half: None,
+    }
+}
+
+fn list(what: &'static str, entries: Vec<[u32; 8]>) -> Step {
+    Step::List { what, entries }
+}
+
+/// The SFPU program of an element-wise `kind` over `a`'s rows as the separate op runs it
+/// (`tensor::sfpu_eltwise`), its operands and code.
+fn eltwise_code(
+    kind: u32,
+    bcast: Broadcast,
+    rows: usize,
+) -> Result<(sk::Operands, crate::code::Code)> {
+    code_for_rows_as(kind, [0.0, 0.0], bcast, eltwise_rows(kind, rows), false)
+        .ok_or_else(|| TensorError::Shape(format!("no SFPU program for kind {kind}")))
+}
+
+/// An element-wise kernel over `tiles` slots from `a` (and `b`) into `out`.
+fn eltwise_kernel(
+    code: &(sk::Operands, crate::code::Code),
+    tiles: usize,
+    a: u64,
+    b: u64,
+    b_once: bool,
+    out: u64,
+) -> Result<Step> {
+    let planned = sk::plan_layout(tiles, code.0).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let layout = sk::Layout {
+        tiles,
+        a_at: a,
+        b_at: Some(b),
+        b_once,
+        b_per: None,
+        c_at: None,
+        out_at: out,
+        sems: planned.sems,
+        init: planned.init,
+    };
+    let (roles, loops) = sk::roles_code_as(&layout, code.0, &code.1, Formats::FP32);
+    Ok(kernel(roles, loops, layout.init))
+}
+
+/// Wave `wave`'s jobs, one a session unit (`tiles`, in unit order; empty for a unit with no
+/// row this wave): each tile row of the wave on its group, member `c` owning block `c` of every
+/// stream. A job is whole chunks (a gather list, a kernel, a scatter list), the same number on
+/// every unit, as a linked op's must be (`Session`'s linked groups).
+pub fn wave_jobs(
+    b: &Boundary,
+    out: &Written,
+    p: &Placement,
+    tiles: &[(u8, u8)],
+    wave: usize,
+) -> Result<Vec<Job>> {
+    let (streams, tps) = b.shape()?;
+    let bl = blocks(tps, p.k);
+    let nb = bl[0].len();
+    if nb == 0 {
+        return Err(TensorError::Shape(format!(
+            "a hyper boundary of {tps} tiles a stream in groups of {}",
+            p.k
+        )));
+    }
+    let at = slots(streams, nb)?;
+    let rows = b.x.rows;
+    let rt = rows.div_ceil(32);
+    let (xct, yct, wct) = (b.x.grid()[1], b.y.grid()[1], b.w.grid()[1]);
+    let mul = eltwise_code(crate::kind::MUL, Broadcast::Col, rows)?;
+    let add = eltwise_code(crate::kind::ADD, Broadcast::None, rows)?;
+    let div = eltwise_code(kind_sfpu::DIV, Broadcast::Col, rows)?;
+    let scale = eltwise_code(
+        crate::kind::MUL,
+        if rows == 1 {
+            Broadcast::None
+        } else {
+            Broadcast::Row
+        },
+        rows,
+    )?;
+    let stat = norm::Statistic::Rms { eps: b.eps };
+    let slot = |base: u64, i: usize| base + i as u64 * TILE_SLOT;
+    let mut jobs: Vec<Job> = vec![Vec::new(); tiles.len()];
+    // The members in the order the statistic visits their blocks: column order, as the
+    // separate op accumulates; reversed only by a gate's negative control.
+    let order: Vec<usize> = match REVERSED.load(std::sync::atomic::Ordering::Relaxed) {
+        true => (0..p.k).rev().collect(),
+        false => (0..p.k).collect(),
+    };
+    for (g, group) in p.groups.iter().enumerate() {
+        let r = wave * p.groups.len() + g;
+        if r >= p.rows.min(rt) {
+            continue;
+        }
+        // The statistic's rows: a ragged last tile row's, as the separate op limits them.
+        let valid_rows = if r + 1 == rt && rows % 32 != 0 {
+            rows % 32
+        } else {
+            32
+        } as u32;
+        let (_, fin) = norm::math_of(tps, 32, stat, valid_rows);
+        for (c, &u) in group.iter().enumerate() {
+            let blk = bl[c].clone();
+            let n = blk.len();
+            let pos = order.iter().position(|&o| o == c).expect("a member");
+            let last = pos + 1 == p.k;
+            let mut job = Vec::new();
+            // The write: every read first, then each stream's `y w_s` and `x + y w_s`.
+            let mut gather = Vec::new();
+            for s in 0..streams {
+                gather.extend(read_run(
+                    b.x,
+                    r * xct + s * tps + blk.start,
+                    n,
+                    slot(at.x, s * nb),
+                ));
+                gather.extend(read_run(
+                    b.scale,
+                    s * tps + blk.start,
+                    n,
+                    slot(at.gamma, s * nb),
+                ));
+            }
+            gather.extend(read_run(b.y, r * yct + blk.start, n, at.y));
+            gather.extend(read_run(b.w, r * wct, 1, at.w));
+            // Stream `s`'s weight to column 0 of its own tile, face rows 0-15 of faces 0 and 2:
+            // what the composition's narrow of `w` lays out; the tile's header with it.
+            for s in 0..streams {
+                gather.push([
+                    op::COPY_WORDS,
+                    at.w as u32,
+                    slot(at.wc, s) as u32,
+                    (TILE_DATA / 4) as u32,
+                    4,
+                    4,
+                    0,
+                    0,
+                ]);
+                for face in [0u32, 2] {
+                    gather.push([
+                        op::COPY_WORDS,
+                        (at.w + TILE_DATA) as u32 + 4 * (face * 256 + s as u32),
+                        (slot(at.wc, s) + TILE_DATA) as u32 + 4 * face * 256,
+                        16,
+                        64,
+                        64,
+                        0,
+                        0,
+                    ]);
+                }
+            }
+            for s in 0..streams {
+                let x = slot(at.x, s * nb);
+                job.push(list("hyper gather", std::mem::take(&mut gather)));
+                job.push(eltwise_kernel(&mul, n, at.y, slot(at.wc, s), true, at.inj)?);
+                job.push(list("hyper", Vec::new()));
+                job.push(list("hyper", Vec::new()));
+                job.push(eltwise_kernel(&add, n, x, at.inj, false, x)?);
+                job.push(list(
+                    "hyper write",
+                    write_run(&out.x, r * xct + s * tps + blk.start, n, x).to_vec(),
+                ));
+            }
+            // The statistic, handed down the group a stream at a time.
+            let next = (!last).then(|| tiles[group[order[pos + 1]]]);
+            for s in 0..streams {
+                let x = slot(at.x, s * nb);
+                let mut inputs = Vec::new();
+                if pos > 0 {
+                    inputs.push(carry_in());
+                }
+                for j in 0..n {
+                    inputs.push(reduce::accumulate_squares(
+                        pos == 0 && j == 0,
+                        None,
+                        valid_rows,
+                    ));
+                }
+                let planned = reduce::plan_layout(1, inputs.len())
+                    .map_err(|e| TensorError::Shape(e.to_string()))?;
+                let layout = reduce::Layout {
+                    in_at: x,
+                    out_at: slot(at.acc, s),
+                    ..planned
+                };
+                let carried = pos > 0;
+                let finish: &[tt_isa::isa::Instruction] = if last { &fin } else { &[] };
+                let (roles, loops) =
+                    reduce::roles_code_at(&layout, &inputs, finish, |_, i| match (carried, i) {
+                        (true, 0) => slot(at.carry, s),
+                        (true, i) => slot(x, i - 1),
+                        (false, i) => slot(x, i),
+                    });
+                // A member pulls its predecessor's accumulator once credited for it: a session's
+                // movers may read each other's arena (operand reuse's copies), never write it.
+                let wait = match carried.then(|| tiles[group[order[pos - 1]]]) {
+                    Some((px, py)) => vec![
+                        [
+                            op::WAIT_CREDIT,
+                            credit_word(CARRIED),
+                            s as u32 + 1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        [
+                            op::READ_L1,
+                            px as u32,
+                            py as u32,
+                            slot(at.acc, s) as u32,
+                            slot(at.carry, s) as u32,
+                            TILE_SLOT as u32,
+                            0,
+                            0,
+                        ],
+                    ],
+                    None => Vec::new(),
+                };
+                let credit = |(x, y): (u8, u8), word: u32| {
+                    [
+                        op::CREDIT,
+                        x as u32,
+                        y as u32,
+                        credit_word(word),
+                        1,
+                        0,
+                        0,
+                        0,
+                    ]
+                };
+                let hand: Vec<[u32; 8]> = match next {
+                    Some(n) => vec![credit(n, CARRIED)],
+                    None => order[..pos]
+                        .iter()
+                        .map(|&m| credit(tiles[group[m]], RETURNED))
+                        .collect(),
+                };
+                job.push(list("hyper statistic wait", wait));
+                job.push(kernel(roles, loops, layout.init));
+                job.push(list("hyper statistic hand-off", hand));
+            }
+            // The norm: each stream divided by its statistic, then scaled.
+            for s in 0..streams {
+                let x = slot(at.x, s * nb);
+                let (lx, ly) = tiles[group[order[p.k - 1]]];
+                let (stat_at, wait) = if last {
+                    (slot(at.acc, s), Vec::new())
+                } else {
+                    (
+                        slot(at.stat, s),
+                        vec![
+                            [
+                                op::WAIT_CREDIT,
+                                credit_word(RETURNED),
+                                s as u32 + 1,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ],
+                            [
+                                op::READ_L1,
+                                lx as u32,
+                                ly as u32,
+                                slot(at.acc, s) as u32,
+                                slot(at.stat, s) as u32,
+                                TILE_SLOT as u32,
+                                0,
+                                0,
+                            ],
+                        ],
+                    )
+                };
+                job.push(list("hyper norm wait", wait));
+                job.push(eltwise_kernel(&div, n, x, stat_at, true, at.applied)?);
+                job.push(list("hyper", Vec::new()));
+                job.push(list("hyper", Vec::new()));
+                job.push(eltwise_kernel(
+                    &scale,
+                    n,
+                    at.applied,
+                    slot(at.gamma, s * nb),
+                    false,
+                    x,
+                )?);
+                job.push(list(
+                    "hyper norm write",
+                    write_run(&out.xn, r * xct + s * tps + blk.start, n, x).to_vec(),
+                ));
+            }
+            // Each word back to zero: every credit aimed at it counted first.
+            let (ux, uy) = tiles[u];
+            let mut restore = Vec::new();
+            for (word, total) in [
+                (CARRIED, if pos > 0 { streams } else { 0 }),
+                (RETURNED, if last { 0 } else { streams }),
+            ] {
+                if total > 0 {
+                    restore.push([
+                        op::CREDIT,
+                        ux as u32,
+                        uy as u32,
+                        credit_word(word),
+                        (total as u32).wrapping_neg(),
+                        0,
+                        0,
+                        0,
+                    ]);
+                }
+            }
+            if let Some(Step::List { entries, .. }) = job.last_mut() {
+                entries.extend(restore);
+            }
+            share_semaphore_init(&mut job);
+            jobs[u] = job;
+        }
+    }
+    Ok(jobs)
+}
+
+/// Allocate a boundary's outputs.
+pub fn outputs(alloc: &mut DramAlloc, b: &Boundary) -> Result<Written> {
+    let x = DramTensor::alloc_elem(alloc, b.x.rows, b.x.cols, Elem::F32)?;
+    let xn = match DramTensor::alloc_elem(alloc, b.x.rows, b.x.cols, Elem::F32) {
+        Ok(t) => t,
+        Err(e) => {
+            alloc.free(&x.placement);
+            return Err(e);
+        }
+    };
+    Ok(Written { x, xn })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
