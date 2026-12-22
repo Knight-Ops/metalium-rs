@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Light ops on the SFPU against ElementwiseMode::Matrix, and their counters](#light-ops-on-the-sfpu-against-elementwisemodematrix-and-their-counters-2026-12-22-card-1) | 2026-12-22 | mul/add at [1024, 4096]: Matrix loses (F32 +9-13%); light ops are feed-bound, exp / silu*y math-bound |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
@@ -600,6 +601,58 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Light ops on the SFPU against ElementwiseMode::Matrix, and their counters (2026-12-22, card 1)
+
+The question: would Qwen4's light ops (`float_mul` / `float_add`: 87 SFPU ops, 7.98 ms of the 4L 1,024-row chunk in
+profile `1797911835`) run faster on the FPU (`ElementwiseMode::Matrix`)? And is an SFPU op's tile pipeline
+(unpack, math, pack) serial per tile or bound by math?
+
+Setup: bench `silicon_bench_tensix_ops::light_ops_route` (branch `probe/sfpu-hollow`), `[1024, 4096]`, 120 units, each
+case its own trace, replay-timed (2 warmups, 7 samples). SFPU arms equal burn-flex bit for bit. Matrix arms are within
+step90's derived bound. No contract applies to the timing; Matrix is outside the reference contract.
+
+| case | SFPU (us, mean of 2 runs) | Matrix (us) | Matrix against SFPU |
+|---|--:|--:|--:|
+| mul F32 equal | 371.5 | 409.7 | +10.3% |
+| add F32 equal | 369.5 | 408.5 | +10.6% |
+| mul F32 row | 373.8 | 408.3 | +9.2% |
+| add F32 row | 366.1 | 411.8 | +12.5% |
+| mul BF16 equal | 527.4 | 650.7 | +23.4% |
+| add BF16 equal | 546.7 | 602.3 | +10.2% |
+| mul BF16 row | 752.5 | 626.7 | -16.7% |
+| add BF16 row | 665.0 | 608.6 | -8.5% |
+
+- **Runs:** routes S M M S, `1797937709` / `1797937724` / `1797937741` / `1797937758`.
+- **Profiles:** SFPU `1797937774`, Matrix `1797937793`.
+  - The F32 op on the SFPU spans ~146-151 us on 120 units, with ~41-47 us of work a unit. The parts are launch 4.9,
+    issue ~16, kernels 7-9, writer 4.8, and ~108 us of units finishing apart.
+  - On Matrix the op spans ~200-206 us with ~103 us of work a unit.
+  - BF16 on Matrix is an F32 result cast back: a second ~78 us op.
+  - BF16 row broadcasts gain on Matrix only because the SFPU kernel has no BF16 row form. There both operands are
+    widened first: two ops, the second ~209 us.
+- **Not adopted** ([failed approaches](failed-approaches.md)). Separately, Matrix mode now declines shapes it does not
+  take instead of panicking.
+
+**Counters** (`TT_PROFILE_COUNTERS=compute` / `pack` / `unpack`, pipeline detail). Each is a share of the cycles NC
+sampled, units and replays summed. Runs: `1797937817` / `824` / `844` / `850` / `870` / `876`.
+
+| op | math busy | unpacker A busy | packer busy | T0 held back | T1 held back | T2 held back | work a unit (max / median us) |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| exp F32 | 65.9% | 1.8% | 2.8% | 75.5% | 16.2% | 77.7% | 79.4 / 75.7 |
+| exp F32, SFPU program hollow | 0.1% | 5.8% | 8.9% | 34.0% | 60.2% | 22.5% | 31.0 / 30.0 |
+| silu(x)*y F32 | 74.1% | 1.8% | 1.5% | 81.0% | 12.3% | 88.6% | 147.9 / 140.4 |
+| silu(x)*y F32, hollow | 0.1% | 6.8-8.9% | 6.9-7.0% | 17-22% | 70-77% | 41.3% | 60-69 / 46-49 |
+| mul F32 equal | 9.5-10.9% | 7.0% | 6.4% | 26.4% | 65.8% | 49.4% | 50.5 / 43.6 |
+| add F32 equal | 8.4-11.2% | 6.2% | 6.6% | 23.3% | 65.5% | 48.8% | 54.1 / 45.0 |
+| mul / add BF16 equal | 41.4% | 9.6% | 2.8% | 66.0% | 43.1% | 79.0% | 83.4 / 79.6 |
+
+**What the counters say:**
+- **exp and silu(x)*y are math-bound.** The SFPU is busy 66-74% of the window. T0 and T2 are held back 75-89% while it
+  works. Overlapping unpack and pack with math ((H)) would save little there.
+- **The light F32 ops are fed, not computed.** Math, unpacker and packer are each busy under 11%, and T1 is held back
+  ~65% waiting for operands. Their time is the mover feeding tiles and the op's fixed cost. Neither a faster engine
+  nor (H) is the lever; removing the op is (a join or epilogue: restores/light-ops.md).
 
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 
