@@ -42,7 +42,7 @@ use crate::kv_cache::{CacheLayout, FixedCache};
 use crate::llama::{project, Precision};
 use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
 use crate::moe::{
-    bank_experts, dense_experts, routed_experts, softmax_routing, swiglu, DenseExperts,
+    bank_experts, dense_experts, routed_experts_swiglu, softmax_routing, swiglu, DenseExperts,
     ExpertLayout,
 };
 use crate::pipeline::{Enter, StagedDecoder};
@@ -691,7 +691,7 @@ impl<B: Backend> Qwen4<B> {
                 &swiglu,
             ),
             (None, [one]) => {
-                match routed_experts(self.layout(), one, flat.clone(), &routing, &swiglu) {
+                match routed_experts_swiglu(self.layout(), one, flat.clone(), &routing) {
                     Some(y) => y,
                     None => dense_experts(self.layout(), &moe.dense, flat, &routing, &swiglu),
                 }
@@ -735,13 +735,39 @@ impl<B: Backend> Qwen4<B> {
         let table = (!state.index_keys.is_empty())
             .then(|| Rope::new(0, total, m.rotary_dim, m.rope_theta, DType::F32, &device));
         let mut attention = 0;
+        let mut pending_mlp: Option<(Tensor<B, 3>, Tensor<B, 3>)> = None;
         for (i, layer) in self.layers.iter().enumerate() {
-            each(i, &x);
             if let Some(ple) = &layer.ple {
                 let conv = state.ple_conv.as_mut().expect("an n-gram state");
-                x = x.clone() + ple.forward(x, rows.clone().expect("n-gram rows"), conv, None);
+                let rows = rows.clone().expect("n-gram rows");
+                let delta = match pending_mlp.take() {
+                    Some((y, w)) => {
+                        let (x_next, delta) = ple.write_and_forward(x, y, w, rows, conv, None);
+                        x = x_next;
+                        each(i, &x);
+                        delta
+                    }
+                    None => {
+                        each(i, &x);
+                        ple.forward(x.clone(), rows, conv, None)
+                    }
+                };
+                x = x + delta;
             }
-            let (h, w) = layer.attn_hyper_connection.read(x.clone());
+            let (h, w) = match pending_mlp.take() {
+                Some((y, w_prev)) => {
+                    let (x_next, h, w) = layer.attn_hyper_connection.write_and_read(x, y, w_prev);
+                    x = x_next;
+                    each(i, &x);
+                    (h, w)
+                }
+                None => {
+                    if layer.ple.is_none() {
+                        each(i, &x);
+                    }
+                    layer.attn_hyper_connection.read(x.clone())
+                }
+            };
             let y = match (&mut state.layers[i], &layer.linear_attn, &layer.self_attn) {
                 (LayerState::Recurrent { conv, s }, Some(net), None) => {
                     net.forward(m, h, conv, s, None, self.delta_blocks)
@@ -770,10 +796,16 @@ impl<B: Backend> Qwen4<B> {
                 }
                 _ => unreachable!("a layer's state is of its mixer's kind"),
             };
-            x = write(x, y, w.expect("a block's read"));
-            let (h, w) = layer.mlp_hyper_connection.read(x.clone());
+            let (x_next, h, w) =
+                layer
+                    .mlp_hyper_connection
+                    .write_and_read(x, y, w.expect("a block's read"));
+            x = x_next;
             let y = self.moe(i, h);
-            x = write(x, y, w.expect("a block's read"));
+            pending_mlp = Some((y, w.expect("a block's read")));
+        }
+        if let Some((y, w)) = pending_mlp {
+            x = write(x, y, w);
         }
         state.len += t;
         x
@@ -1089,18 +1121,38 @@ impl<B: Backend> Qwen4<B> {
         let mut index_new = Vec::new();
         let mut pooled_new = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
+        let mut pending_mlp: Option<(Tensor<B, 3>, Tensor<B, 3>)> = None;
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
-                let _s = section::<B>(&dev, "ple");
                 let state = ple_state.as_mut().expect("an n-gram state");
                 let rows = rows.clone().expect("the host's n-gram rows");
-                x = x.clone() + ple.forward(x, rows, state, ending.clone());
+                let delta = match pending_mlp.take() {
+                    Some((y, w)) => {
+                        let _s = section::<B>(&dev, "ple");
+                        let (x_next, delta) =
+                            ple.write_and_forward(x, y, w, rows, state, ending.clone());
+                        x = x_next;
+                        delta
+                    }
+                    None => {
+                        let _s = section::<B>(&dev, "ple");
+                        ple.forward(x.clone(), rows, state, ending.clone())
+                    }
+                };
+                x = x + delta;
             }
             // After the n-gram part, which the whole model runs once, whatever its layers.
             let (kind, here, of) = m.layer_kind(self.span.start + i, self.span());
             let _layer = burn_tt::profile::layer::<B>(&dev, kind, here, of);
             let attn_in = section::<B>(&dev, "attn.in");
-            let (h, w) = layer.attn_hyper_connection.read(x.clone());
+            let (h, w) = match pending_mlp.take() {
+                Some((y, w_prev)) => {
+                    let (x_next, h, w) = layer.attn_hyper_connection.write_and_read(x, y, w_prev);
+                    x = x_next;
+                    (h, w)
+                }
+                None => layer.attn_hyper_connection.read(x.clone()),
+            };
             drop(attn_in);
             let y = match (&layer.linear_attn, &layer.self_attn) {
                 (Some(net), None) => {
@@ -1178,21 +1230,30 @@ impl<B: Backend> Qwen4<B> {
                 }
                 _ => unreachable!("a layer has one mixer"),
             };
-            let attn_out = section::<B>(&dev, "attn.out");
-            x = write(x, y, w.expect("a block's read"));
-            drop(attn_out);
             let mlp_in = section::<B>(&dev, "mlp.in");
-            let (h, w) = layer.mlp_hyper_connection.read(x.clone());
+            let (x_next, h, w) =
+                layer
+                    .mlp_hyper_connection
+                    .write_and_read(x, y, w.expect("a block's read"));
+            x = x_next;
             drop(mlp_in);
             let y = self.moe(i, h);
-            let _s = section::<B>(&dev, "mlp.out");
-            x = write(x, y, w.expect("a block's read"));
+            pending_mlp = Some((y, w.expect("a block's read")));
         }
         let hidden = m.hidden;
         let out = match self.lm_head {
             Some(_) => {
                 let last_section = section::<B>(&dev, "final");
-                let mixed = self.mixed(x);
+                let mixed = match pending_mlp.take() {
+                    Some((y, w)) => {
+                        self.hyper_connection_mixer
+                            .as_ref()
+                            .expect("the last layers' mixer")
+                            .write_and_read(x, y, w)
+                            .1
+                    }
+                    None => self.mixed(x),
+                };
                 let row = match at {
                     At::Step(_) => mixed.reshape([1, hidden]),
                     At::Chunk { last, .. } => mixed
@@ -1204,7 +1265,13 @@ impl<B: Backend> Qwen4<B> {
                 let _head = section::<B>(&dev, "head");
                 row.matmul(self.head_weight())
             }
-            None => x.reshape([t, cfg.streams()]),
+            None => {
+                if let Some((y, w)) = pending_mlp.take() {
+                    let _s = section::<B>(&dev, "mlp.out");
+                    x = write(x, y, w);
+                }
+                x.reshape([t, cfg.streams()])
+            }
         };
         kv_new.extend(rec_new);
         if let Some((_, keys)) = index {

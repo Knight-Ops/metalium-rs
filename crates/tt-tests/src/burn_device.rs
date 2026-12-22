@@ -855,6 +855,60 @@ fn sim_chips_factory(
             self.buffers
                 .matmul_grouped_dense(&mut self.session, a, b, pid, block, mode, f, skip)
         }
+        fn moe_grouped_fused(
+            &mut self,
+            x: burn_tt::BufferId,
+            page_rows: burn_tt::BufferId,
+            wp: burn_tt::BufferId,
+            gate: burn_tt::BufferId,
+            up: burn_tt::BufferId,
+            down: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+            h_bf16: bool,
+            skip: Option<usize>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers.moe_grouped_fused(
+                &mut self.session,
+                x,
+                page_rows,
+                wp,
+                gate,
+                up,
+                down,
+                pid,
+                block,
+                f,
+                h_bf16,
+                skip,
+            )
+        }
+        fn hyper_write_norm(
+            &mut self,
+            x: burn_tt::BufferId,
+            y: burn_tt::BufferId,
+            w: burn_tt::BufferId,
+            scale: burn_tt::BufferId,
+            streams: usize,
+            eps: f32,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers
+                .hyper_write_norm(&mut self.session, x, y, w, scale, streams, eps)
+        }
+        fn hyper_read_mix(
+            &mut self,
+            m_low: burn_tt::BufferId,
+            w_up: burn_tt::BufferId,
+            xn: burn_tt::BufferId,
+            streams: usize,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .hyper_read_mix(&mut self.session, m_low, w_up, xn, streams, f)
+        }
         fn select_dense(
             &mut self,
             slots: burn_tt::BufferId,
@@ -968,6 +1022,23 @@ fn sim_chips_factory(
                 in_place,
                 items,
                 out,
+                dims,
+                c.route,
+                c.fidelity,
+                c.budget,
+            )
+        }
+        fn delta_blocks_raw(
+            &mut self,
+            operands: [burn_tt::BufferId; 6],
+            in_place: bool,
+            dims: [usize; 4],
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            let c = &self.config;
+            self.buffers.delta_blocks_raw(
+                &mut self.session,
+                operands,
+                in_place,
                 dims,
                 c.route,
                 c.fidelity,

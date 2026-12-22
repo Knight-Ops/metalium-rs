@@ -4061,6 +4061,119 @@ where
             bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
         })
     }
+    fn moe_grouped_fused(
+        &mut self,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Option<Fidelity>,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        if matches!(self.placed.get(&gate), Some(Placed::Experts(_)))
+            || matches!(self.placed.get(&up), Some(Placed::Experts(_)))
+            || matches!(self.placed.get(&down), Some(Placed::Experts(_)))
+        {
+            return Err(TtError::unsupported(
+                "tensor parallelism: fused grouped MoE over experts dealt by expert".to_string(),
+            ));
+        }
+        if self.any_local(&[Some(x), Some(page_rows), Some(wp), Some(pid)]) {
+            return self.local_op("moe_grouped_fused", |bf, s, m| {
+                bf.moe_grouped_fused(
+                    s,
+                    m.id(x)?,
+                    m.id(page_rows)?,
+                    m.id(wp)?,
+                    m.id(gate)?,
+                    m.id(up)?,
+                    m.id(down)?,
+                    m.id(pid)?,
+                    block,
+                    f,
+                    h_bf16,
+                    skip,
+                )
+            });
+        }
+        self.rep_op("moe_grouped_fused", |bf, s, m| {
+            bf.moe_grouped_fused(
+                s,
+                m.id(x)?,
+                m.id(page_rows)?,
+                m.id(wp)?,
+                m.id(gate)?,
+                m.id(up)?,
+                m.id(down)?,
+                m.id(pid)?,
+                block,
+                f,
+                h_bf16,
+                skip,
+            )
+        })
+    }
+    fn hyper_write_norm(
+        &mut self,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let local = self.any_local(&[Some(x), Some(y), Some(w), Some(scale)]);
+        let r = self.each_with("hyper_write_norm", None, local, |bf, s, m| {
+            bf.hyper_write_norm(s, m.id(x)?, m.id(y)?, m.id(w)?, m.id(scale)?, streams, eps)
+        })?;
+        if r[0].len() != r[1].len() || r[0].iter().zip(&r[1]).any(|(a, b)| a.1 != b.1) {
+            for (c, list) in r.into_iter().enumerate() {
+                for (i, _) in list {
+                    self.bufs[c].free(self.mesh.card(c), i);
+                }
+            }
+            return Err(TtError::Device(
+                "tensor parallelism: the cards made mismatched hyper_write_norm outputs".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(r[0].len());
+        for (a, b) in r[0].iter().zip(&r[1]) {
+            let id = if local {
+                self.name(Placed::Local(Local {
+                    ids: [a.0, b.0],
+                    made: intern("hyper_write_norm of each card's experts".to_string()),
+                }))
+            } else {
+                self.rep([*a, *b])?.0
+            };
+            out.push((id, a.1));
+        }
+        Ok(out)
+    }
+    fn hyper_read_mix(
+        &mut self,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        if self.any_local(&[Some(m_low), Some(w_up), Some(xn)]) {
+            return self.local_op("hyper_read_mix", |bf, s, m| {
+                bf.hyper_read_mix(s, m.id(m_low)?, m.id(w_up)?, m.id(xn)?, streams, f)
+            });
+        }
+        self.rep_op("hyper_read_mix", |bf, s, m| {
+            bf.hyper_read_mix(s, m.id(m_low)?, m.id(w_up)?, m.id(xn)?, streams, f)
+        })
+    }
     fn select_dense(
         &mut self,
         slots: BufferId,
@@ -4508,6 +4621,35 @@ where
                 m.id(operands[7])?,
             ];
             bf.delta_blocks(s, ops, in_place, items, out, dims, route, fidelity, budget)
+        })?;
+        let mut made = vec![self.rep([a[0], b[0]])?];
+        if !in_place {
+            made.push(self.rep([a[1], b[1]])?);
+        }
+        Ok(made)
+    }
+    fn delta_blocks_raw(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: a raw delta rule's state written in place that is not replicated",
+            ));
+        }
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        let [a, b] = self.each("delta_blocks_raw", |bf, s, m| {
+            let ops = [
+                m.id(operands[0])?,
+                m.id(operands[1])?,
+                m.id(operands[2])?,
+                m.id(operands[3])?,
+                m.id(operands[4])?,
+                m.id(operands[5])?,
+            ];
+            bf.delta_blocks_raw(s, ops, in_place, dims, route, fidelity, budget)
         })?;
         let mut made = vec![self.rep([a[0], b[0]])?];
         if !in_place {

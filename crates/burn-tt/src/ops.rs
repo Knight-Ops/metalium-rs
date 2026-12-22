@@ -5692,7 +5692,468 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
     Some(wrap(cast(slots)?))
 }
 
-/// Rows of a product laid dense ([`matmul_grouped_dense`]) chosen by `indices` (I32 `[n]`, on
+/// Fused L1-resident grouped MoE expert-page stage (`Session::moe_grouped_fused`): gathers each
+/// page's 32 token rows from `x` directly into L1, runs `gate`, `up`, `silu(g) * u * wp`, and
+/// `down` wholly in L1, writing dense output rows consumed unchanged by [`combine_dense`].
+/// `None` where the backend is not the card's or the shape does not fit the L1 arena.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_fused<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 2>,
+    page_rows: &burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+    wp: &burn_tensor::Tensor<B, 2>,
+    gate: &burn_tensor::Tensor<B, 2>,
+    up: &burn_tensor::Tensor<B, 2>,
+    down: &burn_tensor::Tensor<B, 2>,
+    pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    block: usize,
+    skip: Option<usize>,
+) -> Option<DenseRows<B>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([xr, xc], [p32], [wpr, wpc]) = (x.dims(), page_rows.dims(), wp.dims());
+    let ([gr, gc], [ur, uc], [dr, dc], [pr, _]) = (gate.dims(), up.dims(), down.dims(), pid.dims());
+    let ff = block.checked_mul(32)?;
+    let fits_shape = xr > 0
+        && xc > 0
+        && xc % 32 == 0
+        && block > 0
+        && pr > 0
+        && p32 == pr * 32
+        && wpr == p32
+        && wpc == 1
+        && gr == xc
+        && ur == xc
+        && dc == xc
+        && gc == uc
+        && gc % ff == 0
+        && dr == gc
+        && page_rows.dtype() == DType::I32
+        && pid.dtype() == DType::I32
+        && wp.dtype() == DType::F32
+        && tt_kernels::moe_fused::fits(
+            xc,
+            ff,
+            tt_isa::format::TileFormat::FP32,
+            tt_isa::format::TileFormat::FP32,
+            tt_kernels::tensor::Elem::F32,
+            tt_kernels::tensor::RowsWrite::FaceRows,
+        );
+    let dims = [p32 * 32, xc.div_ceil(32).div_ceil(32) * 32];
+    let wrap = |slots| DenseRows {
+        slots,
+        rows: p32,
+        cols: xc,
+    };
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && x.dtype() == DType::F32 && fits_shape {
+        let dev: &dyn std::any::Any = &x.device();
+        let caller_numerics = dev
+            .downcast_ref::<crate::TtDevice>()
+            .and_then(|&d| crate::numerics::numerics(d).ok())
+            .unwrap_or(crate::Numerics::Reference);
+        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
+        let page_rows: Tensor<crate::Tt, 1, Int> = cast(page_rows.clone())?;
+        let wp: Tensor<crate::Tt, 2> = cast(wp.clone())?;
+        let gate: Tensor<crate::Tt, 2> = cast(gate.clone())?;
+        let up: Tensor<crate::Tt, 2> = cast(up.clone())?;
+        let down: Tensor<crate::Tt, 2> = cast(down.clone())?;
+        let pid: Tensor<crate::Tt, 2, Int> = cast(pid.clone())?;
+        let (
+            TensorPrimitive::Float(fx),
+            TensorPrimitive::Float(fwp),
+            TensorPrimitive::Float(fg),
+            TensorPrimitive::Float(fu),
+            TensorPrimitive::Float(fd),
+        ) = (
+            x.into_primitive(),
+            wp.into_primitive(),
+            gate.into_primitive(),
+            up.into_primitive(),
+            down.into_primitive(),
+        )
+        else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:moe_grouped_fused",
+            vec![
+                fx,
+                page_rows.into_primitive(),
+                fwp,
+                fg,
+                fu,
+                fd,
+                pid.into_primitive(),
+            ],
+            &[(burn_backend::Shape::new(dims), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x, page_rows, wp, gate, up, down, pid], [out]) = desc.as_fixed::<7, 1>();
+                let f =
+                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
+                let (x, wp, gate, up, down) = (
+                    f(h.get_float_tensor::<crate::TtBackend>(x)),
+                    f(h.get_float_tensor::<crate::TtBackend>(wp)),
+                    f(h.get_float_tensor::<crate::TtBackend>(gate)),
+                    f(h.get_float_tensor::<crate::TtBackend>(up)),
+                    f(h.get_float_tensor::<crate::TtBackend>(down)),
+                );
+                let page_rows = Tensor::<crate::TtBackend, 1, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(page_rows),
+                );
+                let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(pid),
+                );
+                let y = crate::numerics::with_numerics(caller_numerics, || {
+                    moe_grouped_fused(&x, &page_rows, &wp, &gate, &up, &down, &pid, block, skip)
+                })
+                .expect("a fused grouped MoE stage the stream took");
+                let TensorPrimitive::Float(y) = y.slots.into_primitive() else {
+                    unreachable!("float slots")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        let slots: Tensor<crate::Tt, 2> =
+            Tensor::from_primitive(TensorPrimitive::Float(out.into_iter().next()?));
+        return Some(wrap(cast(slots)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>()
+        || x.dtype() != DType::F32
+        || !fits_shape
+    {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
+    let page_rows: Tensor<crate::TtBackend, 1, Int> = cast(page_rows.clone())?;
+    let wp: Tensor<crate::TtBackend, 2> = cast(wp.clone())?;
+    let gate: Tensor<crate::TtBackend, 2> = cast(gate.clone())?;
+    let up: Tensor<crate::TtBackend, 2> = cast(up.clone())?;
+    let down: Tensor<crate::TtBackend, 2> = cast(down.clone())?;
+    let pid: Tensor<crate::TtBackend, 2, Int> = cast(pid.clone())?;
+    let (
+        TensorPrimitive::Float(tx),
+        TensorPrimitive::Float(twp),
+        TensorPrimitive::Float(tg),
+        TensorPrimitive::Float(tu),
+        TensorPrimitive::Float(td),
+    ) = (
+        x.into_primitive(),
+        wp.into_primitive(),
+        gate.into_primitive(),
+        up.into_primitive(),
+        down.into_primitive(),
+    )
+    else {
+        return None;
+    };
+    let (tpr, tp) = (page_rows.into_primitive(), pid.into_primitive());
+    if !crate::server::supports_dram(tx.device) {
+        return None;
+    }
+    let device = tx.device;
+    let _op = crate::report::enter("moe_grouped_fused", true);
+    let (dx, dpr, dwp, dg, du, dd, dp) = (
+        plain_dram(&tx),
+        plain_dram(&tpr),
+        plain_dram(&twp),
+        tg.to_dram(),
+        tu.to_dram(),
+        td.to_dram(),
+        plain_dram(&tp),
+    );
+    if dg.transposed || du.transposed || dd.transposed {
+        return None;
+    }
+    let (id, made) = crate::server::moe_grouped_fused(
+        device,
+        dx.buffer.id,
+        dpr.buffer.id,
+        dwp.buffer.id,
+        dg.buffer.id,
+        du.buffer.id,
+        dd.buffer.id,
+        dp.buffer.id,
+        block,
+        skip,
+    );
+    debug_assert_eq!(made, dims);
+    crate::report::made(true);
+    let slots = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+        device_result(device, id, made),
+    ));
+    Some(wrap(cast(slots)?))
+}
+
+/// Fused L1-resident hyper-connection write + grouped RMSNorm (`Session::hyper_write_norm`):
+/// computes `x_next = x + w_s * y` and `xn = rms_norm_grouped(x_next, scale, H, eps)` keeping
+/// `x_next` wholly in L1 between the two phases. Returns `None` on non-`burn-tt` backends or
+/// shapes that do not fit the L1 arena.
+pub fn hyper_write_norm<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 3>,
+    y: &burn_tensor::Tensor<B, 3>,
+    w: &burn_tensor::Tensor<B, 3>,
+    scale: &burn_tensor::Tensor<B, 1>,
+    streams: usize,
+    eps: f64,
+) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 3>)> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([n, t, width], [yn, yt, h], [wn, wt, ws], [sc]) =
+        (x.dims(), y.dims(), w.dims(), scale.dims());
+    let rows = n * t;
+    let fits = rows > 0
+        && streams > 0
+        && streams <= 32
+        && width > 0
+        && width % streams == 0
+        && h == width / streams
+        && h % 32 == 0
+        && yn == n
+        && yt == t
+        && wn == n
+        && wt == t
+        && ws == streams
+        && sc == width
+        && x.dtype() == DType::F32
+        && y.dtype() == DType::F32
+        && w.dtype() == DType::F32
+        && scale.dtype() == DType::F32
+        && tt_kernels::hyper_fused::write_norm_fits(h, streams);
+    if !fits {
+        return None;
+    }
+    let eps = eps as f32;
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let x: Tensor<crate::Tt, 3> = cast(x.clone())?;
+        let y: Tensor<crate::Tt, 3> = cast(y.clone())?;
+        let w: Tensor<crate::Tt, 3> = cast(w.clone())?;
+        let scale: Tensor<crate::Tt, 1> = cast(scale.clone())?;
+        let (
+            TensorPrimitive::Float(fx),
+            TensorPrimitive::Float(fy),
+            TensorPrimitive::Float(fw),
+            TensorPrimitive::Float(fs),
+        ) = (
+            x.into_primitive(),
+            y.into_primitive(),
+            w.into_primitive(),
+            scale.into_primitive(),
+        )
+        else {
+            return None;
+        };
+        let shape = burn_backend::Shape::new([n, t, width]);
+        let outs = crate::fusion::custom::register(
+            "burn-tt:hyper_write_norm",
+            vec![fx, fy, fw, fs],
+            &[(shape.clone(), DType::F32), (shape, DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x, y, w, scale], [o0, o1]) = desc.as_fixed::<4, 2>();
+                let x = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let y = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(y),
+                ));
+                let w = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(w),
+                ));
+                let scale = Tensor::<crate::TtBackend, 1>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(scale),
+                ));
+                let (x_next, xn) = hyper_write_norm(&x, &y, &w, &scale, streams, eps as f64)
+                    .expect("hyper_write_norm the stream took");
+                let (TensorPrimitive::Float(x_next), TensorPrimitive::Float(xn)) =
+                    (x_next.into_primitive(), xn.into_primitive())
+                else {
+                    unreachable!("float outputs")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&o0.id, x_next);
+                h.register_float_tensor::<crate::TtBackend>(&o1.id, xn);
+            }),
+        );
+        let mut it = outs.into_iter();
+        let o0: Tensor<crate::Tt, 3> = Tensor::from_primitive(TensorPrimitive::Float(it.next()?));
+        let o1: Tensor<crate::Tt, 3> = Tensor::from_primitive(TensorPrimitive::Float(it.next()?));
+        return Some((cast(o0)?, cast(o1)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 3> = cast(x.clone())?;
+    let y: Tensor<crate::TtBackend, 3> = cast(y.clone())?;
+    let w: Tensor<crate::TtBackend, 3> = cast(w.clone())?;
+    let scale: Tensor<crate::TtBackend, 1> = cast(scale.clone())?;
+    let (
+        TensorPrimitive::Float(tx),
+        TensorPrimitive::Float(ty),
+        TensorPrimitive::Float(tw),
+        TensorPrimitive::Float(ts),
+    ) = (
+        x.reshape([rows, width]).into_primitive(),
+        y.reshape([rows, h]).into_primitive(),
+        w.reshape([rows, streams]).into_primitive(),
+        scale.reshape([1, width]).into_primitive(),
+    )
+    else {
+        return None;
+    };
+    if !crate::server::supports_dram(tx.device) {
+        return None;
+    }
+    let device = tx.device;
+    let _op = crate::report::enter("hyper_write_norm", true);
+    let (dx, dy, dw, ds) = (
+        plain_dram(&tx),
+        plain_dram(&ty),
+        plain_dram(&tw),
+        plain_dram(&ts),
+    );
+    let outs = crate::server::hyper_write_norm(
+        device,
+        dx.buffer.id,
+        dy.buffer.id,
+        dw.buffer.id,
+        ds.buffer.id,
+        streams,
+        eps,
+    );
+    crate::report::made(true);
+    let mut it = outs.into_iter();
+    let (id0, d0) = it.next()?;
+    let (id1, d1) = it.next()?;
+    let x_next = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+        device_result(device, id0, d0),
+    ))
+    .reshape([n, t, width]);
+    let xn = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(device_result(
+        device, id1, d1,
+    )))
+    .reshape([n, t, width]);
+    Some((cast(x_next)?, cast(xn)?))
+}
+
+/// Fused L1-resident hyper-connection read mix (`Session::hyper_read_mix`): computes
+/// `mean_s(sigmoid(m_low @ w_up_s) * xn_s)` keeping `W_up` for all streams, `m_low`, `logits`,
+/// and the running sum wholly in L1. Returns `None` on non-`burn-tt` backends or shapes that do
+/// not fit the L1 arena.
+pub fn hyper_read_mix<B: burn_backend::Backend>(
+    m_low: &burn_tensor::Tensor<B, 3>,
+    w_up: &burn_tensor::Tensor<B, 2>,
+    xn: &burn_tensor::Tensor<B, 3>,
+    streams: usize,
+) -> Option<burn_tensor::Tensor<B, 3>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([n, t, r], [wr, wc], [xn_n, xn_t, width]) = (m_low.dims(), w_up.dims(), xn.dims());
+    let rows = n * t;
+    let h = width.checked_div(streams)?;
+    let fits = rows > 0
+        && streams > 0
+        && width > 0
+        && width % streams == 0
+        && h % 32 == 0
+        && r > 0
+        && r % 32 == 0
+        && xn_n == n
+        && xn_t == t
+        && wr == r
+        && wc == width
+        && m_low.dtype() == DType::F32
+        && xn.dtype() == DType::F32
+        && tt_kernels::hyper_fused::read_mix_fits(h, r, streams, tt_isa::format::TileFormat::FP32);
+    if !fits {
+        return None;
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let m_low: Tensor<crate::Tt, 3> = cast(m_low.clone())?;
+        let w_up: Tensor<crate::Tt, 2> = cast(w_up.clone())?;
+        let xn: Tensor<crate::Tt, 3> = cast(xn.clone())?;
+        let (TensorPrimitive::Float(fm), TensorPrimitive::Float(fw), TensorPrimitive::Float(fx)) = (
+            m_low.into_primitive(),
+            w_up.into_primitive(),
+            xn.into_primitive(),
+        ) else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:hyper_read_mix",
+            vec![fm, fw, fx],
+            &[(burn_backend::Shape::new([n, t, h]), DType::F32)],
+            std::sync::Arc::new(move |desc, hd| {
+                let ([m_low, w_up, xn], [out]) = desc.as_fixed::<3, 1>();
+                let m_low = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                    hd.get_float_tensor::<crate::TtBackend>(m_low),
+                ));
+                let w_up = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    hd.get_float_tensor::<crate::TtBackend>(w_up),
+                ));
+                let xn = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                    hd.get_float_tensor::<crate::TtBackend>(xn),
+                ));
+                let y = hyper_read_mix(&m_low, &w_up, &xn, streams)
+                    .expect("hyper_read_mix the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("float output")
+                };
+                hd.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        let y: Tensor<crate::Tt, 3> =
+            Tensor::from_primitive(TensorPrimitive::Float(out.into_iter().next()?));
+        return cast(y);
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let m_low: Tensor<crate::TtBackend, 3> = cast(m_low.clone())?;
+    let w_up: Tensor<crate::TtBackend, 2> = cast(w_up.clone())?;
+    let xn: Tensor<crate::TtBackend, 3> = cast(xn.clone())?;
+    let (TensorPrimitive::Float(tm), TensorPrimitive::Float(tw), TensorPrimitive::Float(tx)) = (
+        m_low.reshape([rows, r]).into_primitive(),
+        w_up.into_primitive(),
+        xn.reshape([rows, width]).into_primitive(),
+    ) else {
+        return None;
+    };
+    if !crate::server::supports_dram(tm.device) {
+        return None;
+    }
+    let device = tm.device;
+    let _op = crate::report::enter("hyper_read_mix", true);
+    let (dm, dw, dx) = (plain_dram(&tm), tw.to_dram(), plain_dram(&tx));
+    if dw.transposed {
+        return None;
+    }
+    let (id, made) =
+        crate::server::hyper_read_mix(device, dm.buffer.id, dw.buffer.id, dx.buffer.id, streams);
+    crate::report::made(true);
+    let y = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(device_result(
+        device, id, made,
+    )))
+    .reshape([n, t, h]);
+    cast(y)
+}
 /// the card): `out[i] = table[indices[i]]`, `[n, cols]`, bit for bit the row a select from the
 /// product's tiles gives (`Session::select_dense`; each pick one read of up to 2 KB). An index
 /// outside the table's rows stops the mover (`DOMAIN`). `None` where the backend is not the card's

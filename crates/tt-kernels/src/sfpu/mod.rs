@@ -502,25 +502,28 @@ impl Program {
     }
 
     /// `Dst`'s tile at `at` with its column 0 in every column, as raw bits: datum `(r, c)`
-    /// from `(r, 0)`, the tile the mover's `READ_BROADCAST_COL` makes -- in the row groups
-    /// this program computes ([`with_rows`]). Column 0 is the first lane of each lane row of
-    /// face 0's and face 2's even-column loads; seven rotations within each lane row, its
-    /// first lane held, carry it to the other seven, which are then stored to the group's
-    /// four places (even and odd columns, both faces of its rows). Uses `L0..L4` and `L7`.
-    pub fn broadcast_col0(&mut self, at: u32) {
+    /// Broadcast column `col` (`0..32`) across every column of `at` — in the row groups this
+    /// program computes ([`with_rows`]). Uses `L0..L4` and `L7`.
+    pub fn broadcast_col(&mut self, at: u32, col: u32) {
         assert!(!self.in_loop, "a broadcast inside a row loop");
+        assert!(col < 32, "column {col} outside 0..32");
         let bases: Vec<u32> = reduce::row_offsets(self.rows)
             .into_iter()
             .filter(|o| o % 4 == 0 && o % 32 < 16)
             .collect();
-        // `L7` = `2 * (lane & 7)`: zero only in a lane row's first lane.
+        let src_off = (col / 16) * 16 + (col % 2) * 2;
+        let lane = ((col % 16) / 2) as i32;
+        // `L7` = `2 * (lane & 7) - 2 * lane`: zero only in the lane holding column `col`.
         self.loadi_bits(LReg::L7, 14);
         self.and(LReg::LANE_X2, LReg::L7, LReg::L7);
+        if lane > 0 {
+            self.iadd_imm(LReg::L7, -2 * lane, LReg::L7);
+        }
         let regs = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
         for batch in bases.chunks(regs.len()) {
             let regs = &regs[..batch.len()];
             for (&o, &r) in batch.iter().zip(regs) {
-                self.load(r, Format::Int32, at + o);
+                self.load(r, Format::Int32, at + o + src_off);
             }
             self.if_(Cond::Ne0(LReg::L7), |p| {
                 for _ in 0..7 {
@@ -535,6 +538,11 @@ impl Program {
                 }
             }
         }
+    }
+
+    /// Broadcast column 0 across every column of `at` — [`Self::broadcast_col`]`(at, 0)`.
+    pub fn broadcast_col0(&mut self, at: u32) {
+        self.broadcast_col(at, 0);
     }
 
     /// Transpose each lane column's 4x4 block of `L0..L4` (and of `L4..L8`):
@@ -1141,5 +1149,53 @@ mod tests {
             .map(|i| i.operand("Imm10").unwrap())
             .collect();
         assert_eq!(addrs, [0, 2], "group 0, both halves");
+    }
+
+    #[test]
+    fn broadcast_col_copies_any_column_bit_for_bit() {
+        use super::interp::Vector;
+        let special = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x0000_0007),
+        ];
+        let mut tile = vec![0u32; 1024];
+        for r in 0..32 {
+            for c in 0..32 {
+                let face = (r / 16) * 2 + (c / 16);
+                let v = if c == 0 || c == 31 || (r + c) % 13 == 0 {
+                    special[(r + c) % special.len()].to_bits()
+                } else {
+                    ((r * 100 + c + 1) as f32 * if (r ^ c) & 1 != 0 { -0.5 } else { 0.25 })
+                        .to_bits()
+                };
+                tile[face * 256 + (r % 16) * 16 + (c % 16)] = v;
+            }
+        }
+        for col in [0u32, 1, 2, 3, 7, 8, 15, 16, 17, 23, 31] {
+            let mut v = Vector::new();
+            v.put_tile(0, &tile);
+            let mut p = Program::with_policy(LoopPolicy::Unrolled);
+            p.broadcast_col(0, col);
+            v.run(&p.finish()).unwrap();
+            let got = v.tile(0);
+            for r in 0..32 {
+                let src_face = (r / 16) * 2 + (col as usize / 16);
+                let want = tile[src_face * 256 + (r % 16) * 16 + (col as usize % 16)];
+                for c in 0..32 {
+                    let face = (r / 16) * 2 + (c / 16);
+                    assert_eq!(
+                        got[face * 256 + (r % 16) * 16 + (c % 16)],
+                        want,
+                        "col={col} r={r} c={c}"
+                    );
+                }
+            }
+        }
     }
 }

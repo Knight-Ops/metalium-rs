@@ -475,6 +475,11 @@ pub const SMOKE: &[&str] = &[
     // `burn_tt::sigmoid`: the native sigmoid on `Tt` where the stream strands Burn's composition
     // after a block no fuser takes (Qwen4's hyper injection weights).
     "step425_tt_native_sigmoid::",
+    // Fused L1-resident grouped MoE expert-page stage (Slice 1 of prefill co-design).
+    "step426_moe_fused::",
+    // Fused L1-resident hyper-connection residual boundaries (Slice 2 of prefill co-design).
+    "step427_hyper_fused::",
+    "step428_delta_wy_raw::",
     // RMSNorm up to its scale as one kernel on `Tt` (decode-small-ops.md S3).
     "step195_fused_rms_norm::",
     // RMSNorm's statistic over only the row groups a tile row's rows occupy (decode-small-ops.md S3).

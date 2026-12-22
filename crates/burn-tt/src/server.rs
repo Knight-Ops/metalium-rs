@@ -369,6 +369,16 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
+    /// The fused L1-resident chunkwise delta rule starting from token-major
+    /// `[s, q, k, v, g, beta]` (`Session::delta_blocks_raw_with`).
+    fn delta_blocks_raw(
+        &mut self,
+        _operands: [BufferId; 6],
+        _in_place: bool,
+        _dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// Attention for a few query rows a key/value head, as one op
     /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
     /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
@@ -896,6 +906,51 @@ pub trait Engine {
         _slots: BufferId,
         _table: [usize; 2],
         _picks: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Fused L1-resident grouped MoE expert-page stage
+    /// (`tt_kernels::session::Session::moe_grouped_fused`): gathers `x` rows, runs `gate`, `up`,
+    /// `silu(g) * u * wp`, and `down` wholly in L1, writing dense rows consumed unchanged by
+    /// [`Engine::combine_dense`].
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped_fused(
+        &mut self,
+        _x: BufferId,
+        _page_rows: BufferId,
+        _wp: BufferId,
+        _gate: BufferId,
+        _up: BufferId,
+        _down: BufferId,
+        _pid: BufferId,
+        _block: usize,
+        _fidelity: Option<Fidelity>,
+        _h_bf16: bool,
+        _skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Fused L1-resident hyper-connection write + grouped RMSNorm (`Session::hyper_write_norm`):
+    /// returns `[x_next, xn]`.
+    fn hyper_write_norm(
+        &mut self,
+        _x: BufferId,
+        _y: BufferId,
+        _w: BufferId,
+        _scale: BufferId,
+        _streams: usize,
+        _eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// Fused L1-resident hyper-connection read mix (`Session::hyper_read_mix`).
+    fn hyper_read_mix(
+        &mut self,
+        _m_low: BufferId,
+        _w_up: BufferId,
+        _xn: BufferId,
+        _streams: usize,
+        _fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -2292,6 +2347,37 @@ impl DramBuffers {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn delta_blocks_raw<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        operands: [BufferId; 6],
+        in_place: bool,
+        dims: [usize; 4],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t = operands
+            .iter()
+            .map(|&id| self.get(id).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: [&_; 6] = std::array::from_fn(|i| &t[i]);
+        let (o, fresh) = s
+            .delta_blocks_raw_with(
+                refs,
+                in_place.then_some(&t[0]),
+                dims,
+                route,
+                fidelity,
+                budget,
+            )
+            .map_err(TtError::from)?;
+        let mut made = vec![self.insert(o)];
+        made.extend(fresh.map(|f| self.insert(f)));
+        Ok(made)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn attention_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3385,6 +3471,83 @@ impl DramBuffers {
             .matmul_grouped_dense(&ta, &tb, &tp, block, mode, fidelity, skip)
             .map_err(TtError::from)?;
         Ok(self.insert(dense.into_slots()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_fused<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Fidelity,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, tpr, twp, tg, tu, td, tp) = (
+            self.get(x)?.clone(),
+            self.get(page_rows)?.clone(),
+            self.get(wp)?.clone(),
+            self.get(gate)?.clone(),
+            self.get(up)?.clone(),
+            self.get(down)?.clone(),
+            self.get(pid)?.clone(),
+        );
+        let h_elem = if h_bf16 { Elem::BF16 } else { Elem::F32 };
+        let dense = s
+            .moe_grouped_fused(
+                &tx, &tpr, &twp, &tg, &tu, &td, &tp, block, fidelity, h_elem, skip,
+            )
+            .map_err(TtError::from)?;
+        Ok(self.insert(dense.into_slots()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_write_norm<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let (tx, ty, tw, ts) = (
+            self.get(x)?.clone(),
+            self.get(y)?.clone(),
+            self.get(w)?.clone(),
+            self.get(scale)?.clone(),
+        );
+        let (x_next, xn) = s
+            .hyper_write_norm(&tx, &ty, &tw, &ts, streams, eps)
+            .map_err(TtError::from)?;
+        Ok(vec![self.insert(x_next), self.insert(xn)])
+    }
+
+    pub fn hyper_read_mix<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tm, tw, tx) = (
+            self.get(m_low)?.clone(),
+            self.get(w_up)?.clone(),
+            self.get(xn)?.clone(),
+        );
+        let out = s
+            .hyper_read_mix(&tm, &tw, &tx, streams, fidelity)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
     }
 
     pub fn select_dense<T: tt_device::Transport>(
@@ -5438,6 +5601,96 @@ pub(crate) fn matmul_grouped_dense(
     )
 }
 
+/// Fused L1-resident grouped MoE expert-page stage, without waiting
+/// (`Engine::moe_grouped_fused`): the slots, `[pages 32 32, ceil(H / 1024) 32]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_grouped_fused(
+    device: TtDevice,
+    x: BufferId,
+    page_rows: BufferId,
+    wp: BufferId,
+    gate: BufferId,
+    up: BufferId,
+    down: BufferId,
+    pid: BufferId,
+    block: usize,
+    skip: Option<usize>,
+) -> (BufferId, [usize; 2]) {
+    let p32 = dims_of(wp)[0];
+    let n = dims_of(down)[1];
+    let h_bf16 = crate::numerics::reorders(device);
+    submit(
+        "moe_grouped_fused",
+        device,
+        [p32 * 32, n.div_ceil(32).div_ceil(32) * 32],
+        || "fused L1-resident grouped MoE stage".into(),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.moe_grouped_fused(
+                    i.get(x)?,
+                    i.get(page_rows)?,
+                    i.get(wp)?,
+                    i.get(gate)?,
+                    i.get(up)?,
+                    i.get(down)?,
+                    i.get(pid)?,
+                    block,
+                    fidelity,
+                    h_bf16,
+                    skip,
+                )
+            }
+        },
+    )
+}
+
+/// Fused L1-resident hyper-connection write + grouped RMSNorm (`Engine::hyper_write_norm`).
+pub(crate) fn hyper_write_norm(
+    device: TtDevice,
+    x: BufferId,
+    y: BufferId,
+    w: BufferId,
+    scale: BufferId,
+    streams: usize,
+    eps: f32,
+) -> Vec<(BufferId, [usize; 2])> {
+    let dims = dims_of(x);
+    submit_many(
+        "hyper_write_norm",
+        device,
+        vec![dims, dims],
+        || "fused hyper-connection write and grouped RMSNorm".into(),
+        move |engine, i| {
+            engine.hyper_write_norm(i.get(x)?, i.get(y)?, i.get(w)?, i.get(scale)?, streams, eps)
+        },
+    )
+}
+
+/// Fused L1-resident hyper-connection read mix (`Engine::hyper_read_mix`).
+pub(crate) fn hyper_read_mix(
+    device: TtDevice,
+    m_low: BufferId,
+    w_up: BufferId,
+    xn: BufferId,
+    streams: usize,
+) -> (BufferId, [usize; 2]) {
+    let [t, _] = dims_of(m_low);
+    let h_cols = dims_of(xn)[1] / streams;
+    submit(
+        "hyper_read_mix",
+        device,
+        [t, h_cols],
+        || "fused hyper-connection read mix".into(),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.hyper_read_mix(i.get(m_low)?, i.get(w_up)?, i.get(xn)?, streams, fidelity)
+            }
+        },
+    )
+}
+
 /// Rows of the `table`-shaped product whose dense rows are `slots`, chosen by `indices` (a
 /// resident `[1, n]` I32 buffer), without waiting (`Engine::select_dense`): `[n, cols]`.
 pub(crate) fn select_dense(
@@ -6075,6 +6328,69 @@ pub(crate) fn delta_blocks_in_place(
             let o = |i: usize| ids.get(operands[i]);
             let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?, o(6)?, o(7)?];
             let made = engine.delta_blocks(ops, true, &items, out, dims)?;
+            Ok(made[0])
+        },
+    );
+    Ok((made, next_generation(s)))
+}
+
+/// The fused raw chunkwise delta rule (`Engine::delta_blocks_raw`), returning token-major output
+/// `[T, vh * vd]` and next state (`s`'s dims).
+pub(crate) fn delta_blocks_raw(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    dims: [usize; 4],
+) -> [(BufferId, [usize; 2]); 2] {
+    let state = dims_of(operands[0]);
+    let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
+    let made = submit_many(
+        "delta_blocks_raw",
+        device,
+        vec![out, state],
+        || "the raw delta rule's blocks".to_string(),
+        move |engine, ids| {
+            let ops = [
+                ids.get(operands[0])?,
+                ids.get(operands[1])?,
+                ids.get(operands[2])?,
+                ids.get(operands[3])?,
+                ids.get(operands[4])?,
+                ids.get(operands[5])?,
+            ];
+            engine.delta_blocks_raw(ops, false, dims)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// [`delta_blocks_raw`] writing `s` in place (for state of an open capture).
+pub(crate) fn delta_blocks_raw_in_place(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    dims: [usize; 4],
+) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+    let s = operands[0];
+    if donated_since(s).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {s} is not state of the open capture: it is not written in place"
+        )));
+    }
+    let out = [dims_of(operands[1])[0], dims[1] * dims[3]];
+    let made = submit(
+        "delta_blocks_raw",
+        device,
+        out,
+        || "the raw delta rule's blocks, its state in place".to_string(),
+        move |engine, ids| {
+            let ops = [
+                ids.get(operands[0])?,
+                ids.get(operands[1])?,
+                ids.get(operands[2])?,
+                ids.get(operands[3])?,
+                ids.get(operands[4])?,
+                ids.get(operands[5])?,
+            ];
+            let made = engine.delta_blocks_raw(ops, true, dims)?;
             Ok(made[0])
         },
     );
@@ -7058,6 +7374,61 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.combine_dense(&mut *self.session, slots, table, picks)
     }
+    fn moe_grouped_fused(
+        &mut self,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Option<Fidelity>,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.moe_grouped_fused(
+            &mut *self.session,
+            x,
+            page_rows,
+            wp,
+            gate,
+            up,
+            down,
+            pid,
+            block,
+            f,
+            h_bf16,
+            skip,
+        )
+    }
+    fn hyper_write_norm(
+        &mut self,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.hyper_write_norm(&mut *self.session, x, y, w, scale, streams, eps)
+    }
+    fn hyper_read_mix(
+        &mut self,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.hyper_read_mix(&mut *self.session, m_low, w_up, xn, streams, f)
+    }
     fn route_pages(
         &mut self,
         ids: BufferId,
@@ -7146,6 +7517,23 @@ where
             in_place,
             items,
             out,
+            dims,
+            self.route,
+            self.fidelity,
+            self.budget,
+        )
+    }
+    fn delta_blocks_raw(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.delta_blocks_raw(
+            &mut *self.session,
+            operands,
+            in_place,
             dims,
             self.route,
             self.fidelity,
@@ -8690,6 +9078,61 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             f,
             skip,
         )
+    }
+    fn moe_grouped_fused(
+        &mut self,
+        x: BufferId,
+        page_rows: BufferId,
+        wp: BufferId,
+        gate: BufferId,
+        up: BufferId,
+        down: BufferId,
+        pid: BufferId,
+        block: usize,
+        fidelity: Option<Fidelity>,
+        h_bf16: bool,
+        skip: Option<usize>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.moe_grouped_fused(
+            self.fabric.chips[0].session(),
+            x,
+            page_rows,
+            wp,
+            gate,
+            up,
+            down,
+            pid,
+            block,
+            f,
+            h_bf16,
+            skip,
+        )
+    }
+    fn hyper_write_norm(
+        &mut self,
+        x: BufferId,
+        y: BufferId,
+        w: BufferId,
+        scale: BufferId,
+        streams: usize,
+        eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        self.buffers
+            .hyper_write_norm(self.fabric.chips[0].session(), x, y, w, scale, streams, eps)
+    }
+    fn hyper_read_mix(
+        &mut self,
+        m_low: BufferId,
+        w_up: BufferId,
+        xn: BufferId,
+        streams: usize,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        self.buffers
+            .hyper_read_mix(self.fabric.chips[0].session(), m_low, w_up, xn, streams, f)
     }
     fn select_dense(
         &mut self,

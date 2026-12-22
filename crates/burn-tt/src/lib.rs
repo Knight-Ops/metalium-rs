@@ -62,7 +62,7 @@ mod views;
 pub use error::TtError;
 pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMode};
 pub use numerics::{numerics, with_numerics, Numerics};
-pub use ops::delta_rule::{delta_rule, delta_wy};
+pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
@@ -84,9 +84,10 @@ pub use ops::{
 };
 pub use ops::{
     attention_online, attention_online_folded, attention_partials, attention_partials_folded,
-    attention_sinks, attention_sinks_folded, combine_dense, fold_row, leave_out, matmul_grouped,
-    matmul_grouped_dense, matmul_routed, matmul_routed_pair, route_pages, routed_rows_max,
-    row_products, select_dense, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
+    attention_sinks, attention_sinks_folded, combine_dense, fold_row, hyper_read_mix,
+    hyper_write_norm, leave_out, matmul_grouped, matmul_grouped_dense, matmul_routed,
+    matmul_routed_pair, moe_grouped_fused, route_pages, routed_rows_max, row_products,
+    select_dense, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
     set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
     sum_cards, top_k_ids, top_k_pick_normalize, DenseRows, Pages, ATTENTION_COMPOSED,
     ATTENTION_MAX_BLOCKS,

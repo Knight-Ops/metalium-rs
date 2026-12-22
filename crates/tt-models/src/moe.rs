@@ -422,6 +422,17 @@ pub fn grouped_experts<B: Backend>(
     routing: &Routing<B>,
     act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
 ) -> Option<Tensor<B, 2>> {
+    grouped_experts_inner(layout, experts, x, routing, act, false)
+}
+
+fn grouped_experts_inner<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+    is_swiglu: bool,
+) -> Option<Tensor<B, 2>> {
     use burn_tt::Routed;
     let [t, _] = x.dims();
     let (k, ff) = (routing.k(), layout.ff);
@@ -446,18 +457,42 @@ pub fn grouped_experts<B: Backend>(
     };
     let slots = pages.slots.clone();
     let p32 = pages.rows.dims()[0];
-    // Each page slot's token row of `x`, and its pick's weight (an unused slot's, the zero
-    // appended at `t k`).
-    let xp = x.select(0, pages.rows.clone());
     let w = Tensor::cat(
         vec![
             routing.weights.clone().reshape([t * k, 1]),
-            Tensor::<B, 2>::zeros([1, 1], (&xp.device(), DType::F32)),
+            Tensor::<B, 2>::zeros([1, 1], (&x.device(), DType::F32)),
         ],
         0,
     );
     let wp = w.select(0, pages.picks.clone());
     drop(s);
+    // Slice 1: fused L1-resident grouped MoE stage for one card's SwiGLU experts (skips
+    // `x.select(0, pages.rows)` and keeps `a_page`, `g_page`, `u_page`, `h_page` wholly in L1).
+    if is_swiglu && cards < 2 && !layout.halves() && dense_combine() {
+        let s = section("experts_fused");
+        if let Some(d) = burn_tt::moe_grouped_fused(
+            &x,
+            &pages.rows,
+            &wp,
+            &gate,
+            &up,
+            &down,
+            &pages.ids,
+            block,
+            unused,
+        ) {
+            drop(s);
+            let _s = section("combine");
+            debug_assert_eq!(d.dims()[0], p32);
+            DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(
+                burn_tt::combine_dense(&d, &slots)
+                    .expect("the combine of the dense rows of the fused grouped MoE"),
+            );
+        }
+    }
+    // Each page slot's token row of `x`.
+    let xp = x.select(0, pages.rows.clone());
     let s = section("gate_up");
     let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns, unused)?;
     let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns, unused)?;
@@ -569,12 +604,34 @@ pub fn probe_moe_joined(on: Option<bool>) {
 /// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
 /// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
 /// `burn_tt::routed_rows_max` at once, each row's bits its own product's.
+/// [`routed_experts`] for exact SwiGLU (`silu(g) * u`), allowing the fused L1-resident grouped
+/// MoE expert-page stage when one card runs it.
+pub fn routed_experts_swiglu<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+) -> Option<Tensor<B, 2>> {
+    routed_experts_inner(layout, experts, x, routing, &swiglu, true)
+}
+
 pub fn routed_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
     x: Tensor<B, 2>,
     routing: &Routing<B>,
     act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    routed_experts_inner(layout, experts, x, routing, act, false)
+}
+
+fn routed_experts_inner<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+    is_swiglu: bool,
 ) -> Option<Tensor<B, 2>> {
     use burn_tt::Routed;
     let [t, _] = x.dims();
@@ -584,7 +641,8 @@ pub fn routed_experts<B: Backend>(
     }
     let block = ff / 32;
     if t >= grouped_rows() {
-        if let Some(y) = grouped_experts(layout, experts, x.clone(), routing, act) {
+        if let Some(y) = grouped_experts_inner(layout, experts, x.clone(), routing, act, is_swiglu)
+        {
             return Some(y);
         }
     }
