@@ -791,7 +791,7 @@ fn issue_request(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
     }
 }
 
-/// A list's `READ_L1` entry `w` on RISCV B, before [`exec`]: decoded by its own arm of
+/// A list's `READ_L1` entry `w` on RISCV B, first thing in [`exec`]: decoded by its own arm of
 /// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
 #[link_section = ".text.hot"]
 #[inline(never)]
@@ -1919,6 +1919,10 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     if IS_NC && matches!(w[0], dm::op::COPY_WORDS | dm::op::COPY_HALFWORDS) {
         return Err(dm::error::DIRECTION);
     }
+    // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
+    if !IS_NC && w[0] == op::READ_L1 {
+        return read_l1(me, &w);
+    }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
             reader_only()?;
@@ -2696,8 +2700,6 @@ fn run_entries_based(
             if n == 1 {
                 let ran = if !IS_NC && head[0] == op::READ {
                     read_one(me, usable, &head)
-                } else if !IS_NC && head[0] == op::READ_L1 {
-                    read_l1(me, &head)
                 } else {
                     exec(me, usable, head)
                 };

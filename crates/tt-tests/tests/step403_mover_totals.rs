@@ -376,7 +376,7 @@ fn what_an_entry_costs_alone() {
         let mut at = 1;
         eprintln!(
             "cycles an entry: its own | in no sum | register, room, land, copy, credits, loops, \
-             written"
+             written | all of it, meter off"
         );
         for (name, into, entry) in kinds {
             let mut told = Vec::new();
@@ -396,6 +396,21 @@ fn what_an_entry_costs_alone() {
                 told.push((busy - parts, r.sums));
             }
             let each = |a: u32, b: u32| (f64::from(b) - f64::from(a)) / 100.0;
+            // And without the per-entry meter (the sums alone, as a plain profile keeps them): the
+            // entry's whole cost, from one barrier's release to the next one's arrival.
+            let mut busy = Vec::new();
+            for n in [100u32, 200] {
+                d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+                let mut list = vec![barrier(at)];
+                list.extend((0..n).map(entry));
+                list.push(barrier(at + 1));
+                at += 2;
+                run_with(d, &w, &mut b, &list, dm::trace_mode::TOTALS);
+                let (rows, lost) = read_rows(d, &w);
+                assert_eq!((rows.len(), lost), (2, 0), "{name}");
+                busy.push(rows[1].arrived.wrapping_sub(rows[1].released));
+            }
+            let whole = each(busy[0], busy[1]);
             let rest = each(told[0].0, told[1].0);
             let sum = |k: What| each(told[0].1[k as usize], told[1].1[k as usize]);
             // Its own time is in its sum and in no other entry sum.
@@ -406,7 +421,7 @@ fn what_an_entry_costs_alone() {
                 None => assert_eq!((entries(&told[0].1), entries(&told[1].1)), (0, 0), "{name}"),
             }
             eprintln!(
-                "{name}: {own:.1} | {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+                "{name}: {own:.1} | {rest:.1} | {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} | {whole:.1}",
                 sum(What::Register),
                 sum(What::Room),
                 sum(What::Land),
