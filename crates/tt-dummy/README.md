@@ -56,12 +56,19 @@ its `BENCH` records' `block_cache`) and pins the copy, so nothing reaches the ca
 
 `plan.json`: the bench, commit, fixture, block file, unanswered questions and each trace's totals.
 
-`est_us`: without a fit, `op_us + entry_us * entries_busiest + barrier_us * barrier + max(move_us *
-moves_busiest + unit_bytes_busiest / unit_gbps, read / card_read_gbps + write / card_write_gbps) + flops /
-peak`, with priors of 23.5 us an op, 0.19 us a read inside an entry, 0.33 us an entry, 1.5 us a barrier,
-81.4 GB/s a unit, 487/389 GB/s the card and 663 TFLOP/s. Until 2026-12-19 `op_us` and `move_us` were missing and
-the estimate was 2.4x low on Inkling's chunks (now ~1.1-1.2x) ([operand-reuse.md](../../docs/plans/operand-reuse.md) §4.5): **do not
-compare `est_us` with an older plan's**; `plan.json` names the model each was made with. With `TT_PLAN_COST=<file>` from `cargo xtask plan-fit`: each
+`est_us`: without a fit, `op_us + max(entries, bytes, flops / peak)`. `entries` prices each entry slot on
+the op's busiest unit by its core and kind (`load.kinds_busiest`), plus each step a core runs beyond its slots,
+a record's expansion (`load.b_run`/`nc_run`). B's prices are the mover's measured cycles (a GDDR read 0.309 us
+with its wait for room, an L1 move 0.293, a copy 0.183, a credit 0.179, a record's step 0.20); NC's are fitted
+(a write 0.310, a record 0.709, a credit 3.31, which stands for waiting on a producer). `bytes` is 0.0024 us a
+KB of the card's GDDR traffic and 0.0468 a KB of the busiest unit's L1 bytes; `op_us` is 1.41 and the peak 663
+TFLOP/s. Calibrated on 2026-12-22 against profile `1797911835`
+([profiling.md](../../docs/learnings/profiling.md#why-did-the-plan-predict-a-gain-the-card-did-not-give)).
+Earlier priors priced every entry alike and are not comparable: until 2026-12-19 `op_us` and `move_us` were
+missing (2.4x low on Inkling's chunks), and until 2026-12-22 the estimate was ~30% low on Qwen4's 1,024-row
+chunks and priced bytes moved to L1 as if saved. **Do not compare `est_us` with an older plan's**; `plan.json`
+names the model each was made with, and `cargo xtask plan-score --model-of <newer plan>` rescores an older
+one. With `TT_PLAN_COST=<file>` from `cargo xtask plan-fit`: each
 op class (its first list's name: `matmul gather`, `native repack`, `delta rule gather`...) costs
 `intercept + entry * entries_busiest + unit * unit_KB_busiest + l1 * l1_KB_busiest + flop * MFLOPs`,
 fitted to a profile of the same build by non-negative least squares; a class the profile did not show

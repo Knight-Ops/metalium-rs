@@ -675,6 +675,8 @@ pub const SMOKE: &[&str] = &[
     // ... and on one card with no zero block: unused pages name a block past the weight's and are
     // skipped, the last page too (`route::Unused::Skipped`).
     "step410_one_card_skipped_pages::",
+    // A trace's BF16 output read widened, its eager op's bits (ttsim cannot pack BF16).
+    "step421_traced_bf16_outputs::",
     // A grouped RMSNorm with a scale a column as one op (Qwen4's hyper-connection stream norms):
     // the composition group by group, bit for bit, and its derived bound of a host oracle.
     "step370_grouped_rms_norm::",

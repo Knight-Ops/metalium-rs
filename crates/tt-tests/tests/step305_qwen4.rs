@@ -470,3 +470,42 @@ fn probe_streams_by_layer_against_the_emulation() {
         }
     });
 }
+
+/// The performance contract's router (one matmul) against the SFPU's products, the reference
+/// contract's: the first four layers on card 0 under the performance contract, eagerly, a 512-token prompt in
+/// one pass and an 8,192-token prompt in 1,024-token chunks, with `TT_ROUTER_COMPARE=1` printing
+/// for each router call the rows whose top-8 expert set the matmul changes and the near ties. A
+/// probe, not a gate: on 2026-12-22 (card 1) 101 of 34,816 rows changed (0.29%), the largest
+/// logit difference ~6-7e-3.
+#[test]
+#[ignore = "probe, silicon: TT_ROUTER_COMPARE=1 cargo xtask silicon --release --device 0 \
+            --include-ignored --filter step305_qwen4::probe_router"]
+fn probe_router_matmul_expert_sets() {
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
+            4,
+            burn_tt::Numerics::Performance,
+            false,
+            &d,
+        )
+        .unwrap();
+        for (tokens, chunk) in [(512, 512), (8192, 1024)] {
+            eprintln!("MEASURE router sets: a {tokens}-token prompt in {chunk}-token chunks");
+            let ids: Vec<u32> = long_prompt(tokens).iter().map(|&t| t as u32).collect();
+            let mut state = model.state(tokens, burn::tensor::DType::F32, &d);
+            for part in ids.chunks(chunk) {
+                let logits = model.forward(part, &mut state);
+                assert!(logits
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.is_finite()));
+            }
+        }
+    });
+}
