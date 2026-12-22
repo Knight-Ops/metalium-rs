@@ -985,6 +985,168 @@ fn read_agrees(rows: usize, h: usize, r: usize, ks: &[usize], blocks: &[[usize; 
     });
 }
 
+/// The whole read captured once (seed `seeds[0]`'s inputs) and replayed on each seed's inputs,
+/// copied into the captured inputs, against the eager composition of that seed: whether each
+/// replay agrees (`x'`, `mixed`, `weights`). With `cut`, every unit's program cache is first cut
+/// to that fraction (in hundredths) of the most program bytes the trace takes on a unit, so the
+/// capture begins program segments and its replays copy programs back (as Qwen4's 4-layer
+/// 1,024-row chunk trace does on the card).
+fn read_replays(
+    s: &mut Session<Transport<'_>>,
+    seeds: &[u64],
+    cut: Option<u64>,
+) -> Vec<[Option<(usize, u32, u32)>; 3]> {
+    s.set_block_stream(BlockStream::Fixed([2, 2, 4]));
+    let w = read_weights(s, 31);
+    let mut want = Vec::new();
+    for &seed in seeds {
+        let i = inputs(64, seed);
+        let (x, xn) = composed(s, &i);
+        let (mixed, weights) = composed_read(s, &i, &xn, &w);
+        want.push([x, mixed, weights]);
+    }
+    let i0 = inputs(64, seeds[0]);
+    let (r, h) = (i0.rows, i0.h);
+    let up = |s: &mut Session<Transport<'_>>, i: &Inputs| {
+        [
+            s.upload(&floats(&i.x), r, S * h).unwrap(),
+            s.upload(&floats(&i.y), r, h).unwrap(),
+            s.upload(&floats(&i.w), r, S).unwrap(),
+            s.upload(&floats(&i.scale), 1, S * h).unwrap(),
+        ]
+    };
+    let ins = up(s, &i0);
+    let capture = |s: &mut Session<Transport<'_>>| {
+        let b = Boundary {
+            x: &ins[0],
+            y: &ins[1],
+            w: &ins[2],
+            scale: &ins[3],
+            eps: EPS,
+        };
+        let mix = MixAsk {
+            down: &w[0],
+            inject: Some(&w[1]),
+            up: Some(&w[2]),
+            route: SrcRoute::Tf32FromFp32,
+            fidelity: Fidelity::HiFi4,
+        };
+        s.begin_trace().unwrap();
+        let out = s.hyper_boundary(&b, 3, Some(mix));
+        let id = s.end_trace().unwrap();
+        match out {
+            Ok(out) => Ok((out.expect("placed"), id)),
+            Err(e) => {
+                s.release_trace(id).unwrap();
+                Err(e)
+            }
+        }
+    };
+    if let Some(cut) = cut {
+        let (out, id) = capture(s).unwrap();
+        let most = s
+            .trace_footprint(id)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|f| f.program_bytes)
+            .max()
+            .unwrap();
+        s.release_trace(id).unwrap();
+        for t in out.tensors() {
+            s.free(t.clone()).unwrap();
+        }
+        let bytes = (most * cut / 100).next_multiple_of(16);
+        eprintln!("the trace's programs: at most {most} bytes a unit; the cache cut to {bytes}");
+        s.limit_program_cache(bytes).unwrap();
+    }
+    let (out, id) = match capture(s) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("captured in the cut cache: refused, {e:?}");
+            s.limit_program_cache(tt_isa::l1::PROGRAM_CACHE.len())
+                .unwrap();
+            s.set_block_stream(BlockStream::Auto);
+            return Vec::new();
+        }
+    };
+    let restores: u32 = s
+        .trace_footprint(id)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(|f| f.stream_restores)
+        .sum();
+    eprintln!("the trace's stream copies programs {restores} times a replay");
+    if cut.is_some() {
+        assert!(restores > 0, "the cut cache's trace copies no program");
+    }
+    let mut got = Vec::new();
+    for (n, &seed) in seeds.iter().enumerate() {
+        // The first replay straight after the capture, on its inputs: nothing run between, so
+        // the op that stored the trace may still be running on other units.
+        if n > 0 {
+            let fresh = up(s, &inputs(64, seed));
+            for (from, to) in fresh.iter().zip(&ins) {
+                s.copy_into(from, to).unwrap();
+            }
+        }
+        s.replay(id).unwrap();
+        let mut get = |t: &tt_kernels::tensor::DramTensor| bits(s.download(t).unwrap());
+        let have = [
+            get(&out.x),
+            get(out.mixed.as_ref().unwrap()),
+            get(out.weights.as_ref().unwrap()),
+        ];
+        got.push([0, 1, 2].map(|k| first_difference(&have[k], &want[n][k])));
+    }
+    s.release_trace(id).unwrap();
+    s.limit_program_cache(tt_isa::l1::PROGRAM_CACHE.len())
+        .unwrap();
+    s.set_block_stream(BlockStream::Auto);
+    got
+}
+
+/// Captured once and replayed on new inputs each time, the read keeps each input's composition's
+/// bits: in the whole program cache, and in a cache cut to 60% of the trace's programs (program
+/// segments, programs copied back during each replay).
+#[test]
+fn a_traced_read_replays_new_inputs_and_copied_programs() {
+    with_session(120, |s| {
+        let seeds = [101, 102, 103, 101];
+        let whole = read_replays(s, &seeds, None);
+        eprintln!("whole cache, replays against eager: {whole:?}");
+        assert!(
+            whole.iter().all(|d| d == &[None, None, None]),
+            "whole cache"
+        );
+        let cut = read_replays(s, &seeds, Some(95));
+        eprintln!("cache cut to 95%, replays against eager: {cut:?}");
+        assert!(!cut.is_empty(), "the cut cache refused the capture");
+        assert!(cut.iter().all(|d| d == &[None, None, None]), "cut to 95%");
+    });
+}
+
+/// The negative control: the first replay's program copies queued before their units are ordered
+/// after the op that stored the trace (`probe_unfenced_store`, the code before 2026-12-22) copy
+/// back a program store not yet written, and a role runs words of zeros: the simulator stops the
+/// child (`UndefinedBehavior: tensix_decode_and_execute: opcode=0x0`, measured), which exits with
+/// status 1; a panic in it (a refusal) is not the expected failure.
+#[test]
+#[should_panic(expected = "the forked child exited with status 1")]
+fn the_first_replay_unfenced_runs_programs_not_yet_stored() {
+    with_session(120, |s| {
+        tt_kernels::session::probe_unfenced_store(true);
+        let cut = read_replays(s, &[101], Some(95));
+        assert!(!cut.is_empty(), "the cut cache refused the capture");
+        // Agreeing, it did not fail as the control expects: not the child's failure either.
+        if cut.iter().all(|d| d == &[None, None, None]) {
+            eprintln!("the unfenced first replay agreed: the control did not fail");
+            std::process::exit(0);
+        }
+    });
+}
+
 /// The whole read, captured and replayed, keeps the composition's bits (the gate's sizes).
 #[test]
 fn a_traced_read_replays_the_compositions_bits() {
