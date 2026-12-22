@@ -346,6 +346,14 @@ plan of the example, which comes to 39.8 ms because its trace is not quite the o
 
 A value written by one op and read by the next is the kind that joining two ops can save.
 
+**A run's reads of another run's output were credited to itself** (fixed 2026-12-22). An op of the table is a run of
+Burn ops between two barriers, and a later op of a run may write where an earlier one read: the place of a tensor freed
+inside the run. Every address the run wrote counted as its own, so such a read went to "the same op" and its true
+writer's bytes to "read by no op". A read is now the run's own only where the unit that reads it wrote that place
+earlier in the run, and what a run reads back itself counts as used. In a plan of Qwen4's first four layers at 1,024
+rows, "read by no op" fell from 2.28 GB to 0.28 GB and "the same op" from 2.80 GB to 1.86 GB; the rest moved to the ops
+that wrote it.
+
 **Which op reads back what which other wrote?** The table "who reads back what who wrote" names the pairs, the largest over the whole
 model first. Both the report and the plan have it. From the example, inside the experts:
 
