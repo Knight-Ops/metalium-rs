@@ -33,6 +33,7 @@ pub mod dm;
 pub mod fp16;
 pub mod fpu;
 pub mod graph;
+pub mod hyper_boundary;
 pub mod index;
 pub mod kind;
 pub mod l1;
