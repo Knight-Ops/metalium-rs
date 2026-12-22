@@ -12,6 +12,9 @@
 //! - **A table off the lists is refused before any access** (the negative control), by the host and,
 //!   written past it, by NC, which then samples nothing and logs as before; and with no table set,
 //!   nothing is sampled.
+//! - **Counters need no pipeline detail**: at the default detail, with a table, a traced copy's
+//!   pairs are sampled on the units the pipeline detail samples, as many pairs; without a table,
+//!   nothing is (`counters_at_the_default_detail`, on a card: ttsim has no timestamper stream).
 //!
 //! On a card, `known_answers_on_a_card` first checks the counters against work whose answer is known
 //! before any model's ops are read through them:
@@ -443,6 +446,74 @@ fn known_answers_on_a_card() {
         s.probe_counter_table(None).unwrap();
         s.probe_nc_log(false).unwrap();
         assert!(failed.is_empty(), "known answers failed: {failed:?}");
+    });
+}
+
+/// One traced copy, replayed three times, profiled at `detail` with `counters`: per op, the units
+/// sampled and the pairs. (ttsim has no timestamper stream:
+/// divergence row 54.)
+#[cfg(feature = "silicon")]
+fn counted_copy<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    detail: tt_kernels::profile_mode::Detail,
+    counters: Option<CounterTable>,
+) -> (Vec<std::collections::BTreeSet<u16>>, Vec<u64>) {
+    use tt_kernels::profile_mode::ProfileOptions;
+    let options = ProfileOptions {
+        detail,
+        counters,
+        ..ProfileOptions::default()
+    };
+    s.profile_mode(Some(options)).unwrap();
+    let t = s.upload(&values(256 * 512, 5), 256, 512).unwrap();
+    s.sync().unwrap();
+    s.begin_trace().unwrap();
+    let out = s.copy(&t).unwrap();
+    let id = s.end_trace().unwrap();
+    for _ in 0..3 {
+        s.replay(id).unwrap();
+    }
+    s.sync().unwrap();
+    let report = s.profile_mode(None).unwrap().expect("the mode was on");
+    s.release_trace(id).unwrap();
+    s.free(t).unwrap();
+    s.free(out).unwrap();
+    let tr = report.traces.values().next().expect("one trace");
+    (
+        tr.counter_units.clone(),
+        tr.counters.iter().map(|c| c.pairs).collect(),
+    )
+}
+
+/// `TT_PROFILE_COUNTERS` at the default detail: an op too big for the pipeline detail's window
+/// (its batches' stamps) can still be counted. NC's entry log is armed without B's credit stamps,
+/// and the counts are the pipeline detail's: the same units sampled, as many pairs. (That the
+/// default detail adds no credit stamps is `profile_mode`'s unit test: a copy streams no batches
+/// to tell them by.)
+#[cfg(feature = "silicon")]
+#[test]
+fn counters_at_the_default_detail() {
+    use tt_kernels::profile_mode::Detail;
+    with_session(TileChoice::Rect { cols: 4, rows: 2 }, |s| {
+        let table = CounterTable::named("noc").unwrap();
+        let (pipe_units, pipe_pairs) = counted_copy(s, Detail::Pipeline, Some(table));
+        let (units, pairs) = counted_copy(s, Detail::Ops, Some(table));
+        let (none, none_pairs) = counted_copy(s, Detail::Ops, None);
+        eprintln!(
+            "pipeline: {pipe_units:?} {pipe_pairs:?}; default: {units:?} {pairs:?}; no table: \
+             {none_pairs:?}"
+        );
+        let sampled: std::collections::BTreeSet<u16> = units.iter().flatten().copied().collect();
+        assert!(
+            sampled.len() > 1,
+            "the copy's units were sampled: {units:?}"
+        );
+        assert_eq!(units, pipe_units, "the same units, op by op");
+        assert_eq!(pairs, pipe_pairs, "as many pairs, op by op");
+        assert!(
+            none.iter().all(|u| u.is_empty()) && none_pairs.iter().all(|&p| p == 0),
+            "no table, nothing sampled"
+        );
     });
 }
 
