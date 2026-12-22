@@ -223,13 +223,20 @@ The table follows the unit that finished last in each op, because the op is over
 a line, with the mean over all units beside the slowest one. If the slowest unit is far above the mean, the work is uneven, and
 that is the first thing to fix.
 
-**Every entry is timed by what it is.** With the sums on, the mover reads the clock before it reads each entry out of its list
-and after the entry ends, takes away what the other sums counted inside it, and adds the rest to one sum for what the entry is:
-gather, row-select, indexed-gather or other records (read, expanded and issued), GDDR reads, L1 moves, copies (their checks, not
-their loops) and other entries of their own. Entries the profile stamps (launches, kernels, slot handovers, barriers) and those
-that stamp a wait inside them are in none, so nothing is counted twice. What is left in no sum and no stamp is small: stepping past
-the stamped entries, and the mover adding up its sums between entries, which the meter costs (`step403_mover_totals::
-what_an_entry_costs_alone` prints both on a card where nothing else runs). If that line is large, something new is untimed.
+**Records are timed by kind; every entry, when asked.** With the sums on, the mover reads the clock before each record and
+after it ends, takes away what the other sums counted inside it, and adds the rest to a sum for its kind: gather, row-select,
+indexed-gather or other records (read, expanded and issued). With `TT_PROFILE_ENTRIES=1` it does the same for every entry,
+from before it is read out of the list: GDDR reads, L1 moves, copies (their checks, not their loops) and other entries of
+their own. Entries the profile stamps (launches, kernels, slot handovers, barriers) and those that stamp a wait inside them
+are in none, so nothing is counted twice. What is left in no sum and no stamp is stepping past the stamped entries, the
+mover adding up its sums between entries, and, without `TT_PROFILE_ENTRIES`, the entries of their own. If that line is large
+in a run with it, something new is untimed.
+
+**The per-entry meter is not free.** It costs the mover ~94 cycles an entry (`step403_mover_totals::what_an_entry_costs_alone`
+on card 0: a plain read is 194 cycles without it, 219 of its own plus 69 between entries with it), against ~200 for the
+entry itself. An op bound by its entries runs up to ~50% slower, and a Qwen4 1,024-row chunk ~4% (6.5 ms of 156, profile
+`1797911835`). So it is off in a plain `--profile` run: use it to learn what a request costs, and take op times from a run
+without it. The summary says beside the table which it was, and how much the meter added on the path.
 
 **What does one request cost the mover, and is it the mover or the memory?** Below the classes of ops the report has *What an
 entry costs B, measured*: for each kind, on each op's slowest unit, how many entries the trace gave it, how many moves they expand
@@ -243,8 +250,14 @@ before designing a cheaper record or a different read path:
 | room is large beside the moves' own cycles | the memory is behind (often 64-byte reads on many units): fewer, larger reads | a faster mover |
 | copies or other entries of their own are large | the plan makes the mover check and fence many small things: merge them | more bandwidth |
 
-The rates are a profiled mover's, with the meter's two clock reads an entry inside them, so they are a little above an unprofiled
-run's. Compare kinds within one profile, and the same kind across profiles; for the cost without the meter, `TT_PROFILE_TOTALS=0`.
+The rates are a profiled mover's: each entry's own time holds ~25 cycles of the meter, so take that off for the cost without
+it. Compare kinds within one profile, and the same kind across profiles. Records are always in the table; entries of their own
+only with `TT_PROFILE_ENTRIES=1`.
+
+*Qwen4, four layers, one 1,024-row chunk on card 0* (profile `1797911835`, meter on, ~25 cycles taken off): own GDDR reads
+~216 cycles, L1 moves ~395, copies' checks ~247, other entries ~241; a row-select's 64-byte read ~226 (the rate 120 units
+reading 64 bytes get from the memory, whatever the loop); a gather's tile ~320 and an indexed gather's ~302, each record's
+start spread over its moves; other records ~385 a move. Waiting for room: ~201 cycles a GDDR read beside them.
 
 **A window times at most 30 ops.** Each op's barrier, and the one before the window's first op, writes the mover a row of
 these sums, and its table holds 31 rows (23 words each). So a run of more than 30 small ops is split over more replays, never

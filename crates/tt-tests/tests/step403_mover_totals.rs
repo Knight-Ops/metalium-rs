@@ -17,7 +17,8 @@
 //! - **Rows without reads wait for none**: neither for room nor for the NoC's command register.
 //! - **Each entry's own time is in the sum for what it is** (`bt::of_entry`), from reading it out of the
 //!   list to its end, less the other sums inside it: a record's in its record sum, a credit's in the
-//!   other entries', and a wait's in none. No other entry sum holds it.
+//!   other entries', and a wait's in none. No other entry sum holds it. Without
+//!   `trace_mode::ENTRIES` (a plain profile's sums) only records are timed.
 //! - **What an entry costs when nothing holds it up**: lists of one kind of entry on a unit alone, 100 and
 //!   200 of them, so that the difference is the entries' own. It prints cycles an entry, its own sum
 //!   and what is in none (B adding up the sums between entries); on a card these, times a trace's
@@ -85,10 +86,24 @@ fn rows(d: &mut Dev<'_>, w: &Window) -> (Vec<Row>, u32) {
     (Row::parse(&words), lost)
 }
 
-/// Run `list` with the sums asked for, and nothing stamped: the simulator has no timestamper.
+/// [`rows`], where a test's own `rows` hides it.
+fn read_rows(d: &mut Dev<'_>, w: &Window) -> (Vec<Row>, u32) {
+    rows(d, w)
+}
+
+/// Run `list` with the sums asked for, every entry timed, and nothing stamped: the simulator has
+/// no timestamper.
 fn run(d: &mut Dev<'_>, w: &Window, b: &mut DataMover<Noc0>, list: &[[u32; 8]], on: bool) {
+    let word = if on {
+        dm::trace_mode::TOTALS | dm::trace_mode::ENTRIES
+    } else {
+        0
+    };
+    run_with(d, w, b, list, word);
+}
+
+fn run_with(d: &mut Dev<'_>, w: &Window, b: &mut DataMover<Noc0>, list: &[[u32; 8]], word: u32) {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    let word = if on { dm::trace_mode::TOTALS } else { 0 };
     d.write32(w, t, Mover::B.at(dm::TRACE), word).unwrap();
     for part in list.chunks(dm::LIST_MAX as usize) {
         b.run_list(d, w, part).unwrap();
@@ -214,6 +229,29 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         assert_eq!(entries(1), [What::Records]);
         assert_eq!(entries(2), [What::Records]);
         assert_eq!(entries(3), [What::Singles]);
+        // Without `ENTRIES` (a plain profile's sums) only the records are timed: the credit's own
+        // time is in no sum, its wait still in the credits'.
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+        let again: Vec<[u32; 8]> = list
+            .iter()
+            .map(|e| match e[0] {
+                op::BARRIER => barrier(e[1] + 4),
+                _ => *e,
+            })
+            .collect();
+        run_with(d, &w, &mut b, &again, dm::trace_mode::TOTALS);
+        let (records_only, lost) = read_rows(d, &w);
+        assert_eq!((records_only.len(), lost), (4, 0));
+        let entries = |k: usize| -> Vec<What> {
+            (bt::ENTRIES..bt::CYCLES)
+                .filter(|&s| records_only[k].sums[s] > 0)
+                .map(|s| bt::of_entry(entry_op(s)).unwrap())
+                .collect()
+        };
+        assert_eq!(entries(1), [What::Records]);
+        assert_eq!(entries(2), [What::Records]);
+        assert!(entries(3).is_empty() && records_only[3].sums[What::Credits as usize] > 0);
         for (k, r) in rows.iter().enumerate().skip(1) {
             let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
             let busy = r.arrived.wrapping_sub(r.released);

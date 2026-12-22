@@ -108,6 +108,10 @@ pub struct ProfileOptions {
     /// Have B add up what it did between its barriers (`tt_isa::dm::b_totals`, [`waits`]), in
     /// [`Detail::Ops`] and [`Detail::Release`]. No stamps.
     pub totals: bool,
+    /// With [`ProfileOptions::totals`]: B also times every list entry by what it is, not only its
+    /// records (`tt_isa::dm::trace_mode::ENTRIES`): what one request costs it, by kind. It costs
+    /// ~94 cycles an entry, so ops bound by their entries run slower: off by default.
+    pub entries: bool,
     /// [`Detail::Pipeline`]: the tile counters RISCV NC samples at each pair it is logged for
     /// ([`CounterTable`], [`NcCounts`]). None by default.
     pub counters: Option<CounterTable>,
@@ -275,6 +279,7 @@ impl Default for ProfileOptions {
             window: true,
             push: true,
             totals: true,
+            entries: false,
             counters: None,
         }
     }
@@ -291,7 +296,12 @@ impl ProfileOptions {
             Detail::Full => m::FULL,
             Detail::Release => m::OPS | m::RELEASE,
         };
-        detail | if self.counts_totals() { m::TOTALS } else { 0 }
+        let totals = match (self.counts_totals(), self.entries) {
+            (false, _) => 0,
+            (true, false) => m::TOTALS,
+            (true, true) => m::TOTALS | m::ENTRIES,
+        };
+        detail | totals
     }
 
     /// Whether B keeps its sums: the other details stamp what the sums count, or use the log the
@@ -5598,6 +5608,40 @@ impl ProfileReport {
         out
     }
 
+    /// The ops timed whole by their barriers ([`TraceSamples::whole_medians`]): their stamps outran a
+    /// window by themselves, so no table built from an op's stamps holds them. Said beside such a
+    /// table (`what`), so a short table or a blank column is not read as an op that took nothing.
+    fn left_out_line(&self, out: &mut String, t: &TraceSamples, what: &str) {
+        let whole = t.whole_medians();
+        let ops: Vec<String> = whole
+            .iter()
+            .enumerate()
+            .filter_map(|(k, w)| {
+                let w = (*w)?;
+                Some(format!(
+                    "op {k} `{}`, {:.1} us ({} stamps on its busiest unit, {} a window)",
+                    t.ops[k].label,
+                    self.us(w),
+                    t.stamps.get(k).copied().unwrap_or(0),
+                    window_events()
+                ))
+            })
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        let us: u64 = whole.iter().flatten().sum();
+        let _ = writeln!(
+            out,
+            "\n**Not in {what}: the ops whose stamps outran a window by themselves ({}, {:.1} us \
+             a replay), whose kernels, pushing and drains were not seen** (only their whole time, \
+             and the mover's own sums in `waits.tsv`): {}.\n",
+            ops.len(),
+            self.us(us),
+            ops.join("; ")
+        );
+    }
+
     /// What of a trace the profile covers, first: its ops and its time on the card, against a
     /// replay's (`covered`, cycles, the covered ops' spans), and the ops too big for any window,
     /// timed whole by their barriers, on how many units.
@@ -5938,6 +5982,11 @@ impl ProfileReport {
                     .zip(&t.samples)
                     .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
             );
+            self.left_out_line(
+                &mut out,
+                t,
+                "the table above and the parts and kernel tables below",
+            );
             self.pieces_table(&mut out, t);
             self.plans_table(&mut out, t);
             self.units_table(&mut out, t, self.replay_wall_us(id));
@@ -5964,6 +6013,11 @@ impl ProfileReport {
             self.skew_table(&mut out, t);
             self.products_table(&mut out, t, &medians);
             self.push_table(&mut out, t);
+            self.left_out_line(
+                &mut out,
+                t,
+                "the math role's table above (push, push-bound, drain)",
+            );
             self.pipeline_table(&mut out, t);
             self.counter_table(&mut out, t);
             let mut top: Vec<(usize, &OpTime)> = medians
@@ -8534,6 +8588,14 @@ mod tests {
         );
         assert!(
             s.contains("op 1 `x` (2 units, 928 stamps on the busiest): 85.0 us"),
+            "{s}"
+        );
+        // Named beside the tables its stamps would have filled, not left as a blank there.
+        assert!(
+            s.contains(
+                "**Not in the table above and the parts and kernel tables below: the ops whose \
+                 stamps outran a window by themselves (1, 85.0 us a replay)"
+            ) && s.contains("op 1 `x`, 85.0 us (928 stamps on its busiest unit,"),
             "{s}"
         );
         let tsv = report.tsv(&|_| "T".into());

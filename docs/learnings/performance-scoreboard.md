@@ -320,7 +320,15 @@ reductions stage through L1 on chip 0 and are limited by L1/program capacity.
     and 128 KiB (run 1790970443).
   - The single-port write path changed in nothing else: port hint 0 maps to port
     0 on NoC #0.
-- [ ] **Per-request cost** (checklist 9.14). The detailed observations below
+- [ ] **Per-request cost** (checklist 9.14). **Current (2026-12-22):** a list's plain GDDR read, alone on an idle
+  card 0, costs B **194 cycles** in the profile image without the per-entry meter (`step403_mover_totals::
+  what_an_entry_costs_alone`, run `1797805396`, 2026-12-20, after the read took the records' checked request),
+  against ~350 in October. With the meter on (`TT_PROFILE_ENTRIES=1`, run `1797911830`): 219 of its own plus 69
+  between entries, so the meter costs ~94 cycles an entry, ~25 of them inside what it measures. In a Qwen4 four-layer
+  1,024-row chunk on 120 units (profile `1797911835`, meter on, ~25 cycles backed out): own GDDR reads ~216 cycles,
+  L1 moves ~395, copies' checks ~247, row-select reads ~226 a 64-byte read (memory-bound on 120 units), gather records
+  ~320 a tile with each record's start spread over its tiles, other records ~385 a move; waiting for room ~201 cycles
+  a GDDR read beside them. The detailed observations below
   are from the 2026-10-02 profile, before streaming consolidation and the
   direction-specialized images; removed symbols such as `dm::Peer` are historical.
   - **Where a 4 KiB read entry's ~350 cycles go** (2026-10-02). Measured with a

@@ -475,9 +475,12 @@ impl ProfileReport {
             ms(room),
             room as f64 / reads.max(1) as f64,
         );
+        // Records are timed in every profile with the sums; entries of their own only with the
+        // per-entry meter (`trace_mode::ENTRIES`), which then costs every entry.
+        let metered = cycles[4..].iter().any(|&c| c != 0);
         for (k, name) in ENTRY_NAMES.iter().enumerate() {
             let (n, m, c) = (entries[k], steps[k], cycles[k]);
-            if n == 0 && c == 0 {
+            if n == 0 && c == 0 || k >= 4 && !metered {
                 continue;
             }
             let each = |d: u64| c as f64 / d.max(1) as f64;
@@ -490,8 +493,30 @@ impl ProfileReport {
                 each(m) * self.us(1),
             );
         }
+        let timed: u64 = entries.iter().sum();
+        if metered {
+            let _ = writeln!(
+                out,
+                "\n**Measured with the per-entry meter on** (`TT_PROFILE_ENTRIES=1`): it costs B ~{METER_CYCLES} \
+                 cycles an entry, ~{METER_INSIDE} of them inside each entry's own time above, so these \
+                 {timed} entries ran ~{:.2} ms longer on this path, and ops bound by their entries ran up \
+                 to ~50% slower than without it. Take op times from a run without it.",
+                ms((METER_CYCLES * timed) as i64)
+            );
+        } else {
+            out.push_str(
+                "\nEntries of their own are not timed in this run (`TT_PROFILE_ENTRIES=1` times them, at a \
+                 cost to every entry); their time is in no sum.\n",
+            );
+        }
     }
 }
+
+/// What the per-entry meter (`tt_isa::dm::trace_mode::ENTRIES`) costs B an entry, and how much of it
+/// falls inside the entry's own time: a plain read alone, 194 cycles without it (run `1797805396`),
+/// 219 of its own and 69 between entries with it (`step403_mover_totals`, card 0, run `1797911830`).
+const METER_CYCLES: u64 = 94;
+const METER_INSIDE: u64 = 25;
 
 #[cfg(test)]
 mod tests {

@@ -138,6 +138,11 @@ pub mod trace_mode {
     /// Flag: B keeps its totals ([`super::b_totals`]), one row a barrier inside the window. Not with
     /// [`NC_LOG`] or the batch tables, whose log the rows lie in.
     pub const TOTALS: u32 = 1 << 11;
+    /// Flag, with [`TOTALS`]: B also times every list entry by what it is
+    /// ([`super::b_totals::of_entry`]), not only its records. Two clock reads and a sum an entry,
+    /// ~94 cycles on card 0 (`step403_mover_totals`), so ops bound by their entries run slower:
+    /// asked for alone (`TT_PROFILE_ENTRIES=1`), never by a plain profile.
+    pub const ENTRIES: u32 = 1 << 12;
 
     /// Is an entry headed by `op` stamped in `OPS` mode?
     pub const fn ops_stamped(op: u32) -> bool {
@@ -1015,8 +1020,9 @@ pub mod nc {
 
 /// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
 /// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do.
-/// Every entry the sums time by what it is ([`b_totals::of_entry`]) pays two clock reads for it, and
-/// what B does to add them up falls between entries, in no sum. Word 0 counts the rows and word 1 the
+/// A record pays two clock reads for its own sum, and with [`trace_mode::ENTRIES`] every entry the sums
+/// time by what it is ([`b_totals::of_entry`]) does; what B does to add them up falls between
+/// entries, in no sum. Word 0 counts the rows and word 1 the
 /// rows that did not fit; the host zeroes both when it reads them.
 pub mod b_totals {
     /// One of a row's sums, in the order they lie in it. All but the last are tile cycles of which
@@ -1047,9 +1053,10 @@ pub mod b_totals {
         /// (`crate::dataflow::Release::Packed`): they are behind. Right after [`What::Written`]: the
         /// mover adds one for it.
         Packed = 8,
-        /// From here to [`What::Singles`], each entry's own time by what it is ([`of_entry`]): from
-        /// reading it out of the list to its end, less what the sums above count inside it. A
-        /// [`super::record::GATHER`]: expanding it and issuing its moves.
+        /// From here to [`What::Singles`], each entry's own time by what it is ([`of_entry`]), less
+        /// what the sums above count inside it. A record's always, from its header read to its end;
+        /// the others' only with [`super::trace_mode::ENTRIES`], from reading the entry out of the
+        /// list to its end. A [`super::record::GATHER`]: expanding it and issuing its moves.
         Gather = 9,
         /// A [`super::record::SELECT_ROWS`].
         Select = 10,

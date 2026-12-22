@@ -2598,8 +2598,10 @@ fn run_entries_based(
     let mode = word & dm::trace_mode::MODE;
     let credits = word & dm::trace_mode::CREDITS != 0;
     let traced = mode != 0;
-    // Each entry's own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for.
+    // Records' own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for; every
+    // entry's with `ENTRIES` too, from before it is read out of the list.
     let metered = TOTALS_BUILT && word & dm::trace_mode::TOTALS != 0;
+    let every = metered && word & dm::trace_mode::ENTRIES != 0;
     let logged = nc_log_armed();
     if logged {
         nc_log_begin();
@@ -2622,7 +2624,7 @@ fn run_entries_based(
         let at = |i: u64| entry_at(base + i * dm::ENTRY_BYTES);
         let mut i = 0u64;
         while i < count as u64 {
-            let mut begun = if metered { entry_begin() } else { (0, 0) };
+            let mut begun = if every { entry_begin() } else { (0, 0) };
             let mut head = at(i);
             match head[0] {
                 op::KERNEL | op::LAUNCH | op::KERNEL_WAIT => {
@@ -2643,7 +2645,7 @@ fn run_entries_based(
                     return Err(code);
                 }
                 // Its wait for the barrier is the barrier's, stamped as such: not the entry's.
-                if metered {
+                if every {
                     begun = entry_begin();
                 }
             }
@@ -2676,13 +2678,16 @@ fn run_entries_based(
                 if i + n > count as u64 {
                     return Err(dm::error::LENGTH);
                 }
+                if metered && !every {
+                    begun = entry_begin();
+                }
                 if let Err(code) = run_record(me, usable, base + i * dm::ENTRY_BYTES, n as usize) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
             }
             trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
-            if metered && !entry_traced {
+            if metered && !entry_traced && (every || n > 1) {
                 entry_spent(head[0], begun);
             }
             if traced && head[0] == op::BARRIER {
