@@ -2459,6 +2459,12 @@ timing):
   1,536 B pitch into `Dst`, pick after pick, behind a pick-free semaphore from T1 (`k` up to 8 in the gate); the packer
   packs one tile at a time in face order with only `L1_Dest_addr` rewritten after the first. Bit for bit the selects
   and `kind::ADD` it replaces; `-0.0` and NaN payloads survive pick 0's copy.
+- **The pack role's untilize at a 4 KB pitch into an L1 block above `B`, and 4 KB row writes from it** (2026-12-22,
+  `step361_rows_combine` on card 0, runs `1797941242`-`1797941250`): each output tile of the grouped product packed at
+  its column of a 32-row block whose rows are 4 KB apart, two blocks alternating by slot, and NC writing each block's
+  rows whole once the last run had packed. Bit for bit the tiled product read as rows; a column shifted by one tile
+  mismatches. It cut Qwen4's `down` writes 3.5x (114,688 -> 32,768) and the product 1.870 -> 1.649 ms a layer-chunk, but
+  was killed at -0.50% of the chunk (failed-approaches); the encoding is proven if a later writer needs it.
 - A mask is relative to `StartRow` on silicon as on ttsim: `0b0001` at a `Dst` offset of 1, 2, 3 rows reads rows 1, 2, 3,
   not the group's first as `PACR.md` models it (divergence row 114).
 - `DstAccessMode` with `DEST_ACCESS_CFG_swizzle_32b` and `remap_addrs` set: survives, but even mode 0's addressing moves
