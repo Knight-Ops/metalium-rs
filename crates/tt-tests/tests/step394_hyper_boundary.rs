@@ -220,22 +220,42 @@ fn the_write_and_the_norm_are_the_compositions_bits() {
     });
 }
 
-/// A session whose units make shorter columns: one row of units has no column of 2, three rows
-/// none of 4 but every column 3.
+/// The most units any grid column of the session holds: the largest group it can place.
+fn tallest_column(s: &Session<Transport<'_>>) -> usize {
+    let mut by: std::collections::BTreeMap<u8, usize> = Default::default();
+    for t in s.tiles() {
+        *by.entry(t.x()).or_default() += 1;
+    }
+    by.into_values().max().unwrap_or(0)
+}
+
+/// A session of fewer units makes shorter columns (which units a count picks is the session's:
+/// ttsim and a card pick differently, so the expectation is read from the session's own units):
+/// a group one unit taller than its tallest column places nothing (`None`: the caller composes),
+/// and a group as tall as it places and keeps the composition's bits.
 #[test]
 fn a_shorter_grid_places_fewer_groups_or_none() {
-    with_session(14, |s| {
-        let i = inputs(32, 4);
-        assert!(fused(s, &i, 2).is_none(), "one unit a column");
-    });
-    with_session(36, |s| {
-        let i = inputs(64, 5);
-        assert!(fused(s, &i, 4).is_none(), "three units a column");
-        let (x, xn) = composed(s, &i);
-        let (fx, fxn) = fused(s, &i, 3).expect("a column of 3");
-        assert_eq!(first_difference(&fx, &x), None);
-        assert_eq!(first_difference(&fxn, &xn), None);
-    });
+    for (units, rows, seed) in [(14, 32, 4), (36, 64, 5)] {
+        with_session(units, |s| {
+            let i = inputs(rows, seed);
+            let tall = tallest_column(s);
+            assert!(
+                tall < 10,
+                "{units} units: a column of {tall} is the whole grid's"
+            );
+            assert!(
+                fused(s, &i, tall + 1).is_none(),
+                "{units} units, no column of {}",
+                tall + 1
+            );
+            if tall >= 2 {
+                let (x, xn) = composed(s, &i);
+                let (fx, fxn) = fused(s, &i, tall).expect("a column of `tall`");
+                assert_eq!(first_difference(&fx, &x), None, "{units} units, k {tall}");
+                assert_eq!(first_difference(&fxn, &xn), None, "{units} units, k {tall}");
+            }
+        });
+    }
 }
 
 /// Negative control: the statistic handed down the group in reverse order sums the squares in
