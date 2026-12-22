@@ -14,6 +14,7 @@ The chronology is the [Change log](#change-log).
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
+| [Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept](#qwen4-35b-a3b-the-routers-logits-as-one-matmul-under-the-performance-contract-four-layers-kept-2026-12-22-cards-0-and-1) | 2026-12-22 | the SFPU's F32 row products replaced by one TF32 HiFi4 matmul a chunk: first 8k prefill -6.3% at 4L, 0.29% of expert sets changed |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
 | [Qwen4-35B-A3B: the indexer keys' write shares the attention write's causal mask, four layers, kept](#qwen4-35b-a3b-the-indexer-keys-write-shares-the-attention-writes-causal-mask-four-layers-kept-2026-12-21-card-0) | 2026-12-21 | the mask built once a pass, `visible = min(own + 1, len)`: 8k steady prefill -17.6 ms (-1.2%), decode -0.8%, same tokens |
@@ -317,6 +318,7 @@ the top). Use each section's own date, and this table for the chronology.
 | 2026-12-21 | `1797882482` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `burn_tt::attention_online`: a flash attention's whole rows as one op, the blocks combined in L1 as they come (a chain of two query heads a unit, each block's keys, values and mask read once for both, the running maximum, sum and output kept, the normalized rows written). Performance contract, within its derived bound (`step366_attention_online`). Filed 13-16 ms at 36 blocks, kill line 20 | Qwen4's attention core at a 1,024-row chunk over all 36 blocks: **16.66 ms** against composed 19.72 (the in-model composition adds ~5.5 ms of mask work: ~-8.4 ms a layer-chunk on paper); the partials alone 10.50, so the in-op state and normalization cost ~6 ms. No model number yet: the adoption follows ([plan](../plans/qwen4-flash-attention.md)) |
 | 2026-12-21 | `1797877368` against `1797872768` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `attention_partials` reads a block of keys and values once a job: the items of one block share a job of up to 8 rounds (each unit keeps four jobs), the first round gathering the block. A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at eight groups: 256), each of which read the block again. Bit for bit (`step366_partials_rounds`). Predicted, read-bound: 36 blocks 21.03 -> 7-10 ms, the 20 live 12.58 -> 4-6 | Qwen4's attention core at a 1,024-row chunk, every unit, performance contract: the op over 36 blocks 21.03 -> **10.55 ms** (-50%), the 20 live blocks 12.58 -> **6.25 ms**; composed unchanged (19.79 / 19.63). The live blocks with their combine 15.77 ms: the combine (~9.5 ms) is now the larger part. No model number yet: Qwen4 composes its attention until the adoption ([plan](../plans/qwen4-flash-attention.md)); Inkling's prefill (which runs the op) not rerun, Inkling on hold |
 | 2026-12-21 | `1797865130`, `1797866103` (A, main `0f0e1da1`) against `1797865499`, `1797865869` (B); gates step305 (four layers), step12_mnist on B (card 0); screen profiles `1797860459`, `1797861887` (A) | Integer and Boolean `expand`s are broadcast views, as F32's were (`burn_tt` `broadcast_view`): an element-wise op reads the tensor it repeats as the kernel's row, column or block, any other consumer copies as before. Qwen4's first four layers, cache 9,216, 1,024-row chunks, performance contract: the gated delta rule's causal masks (`[1, 1, 32, 32]` over `[1, h, 32, 32]`) read as blocks, and the cache's chunk mask (`[1, len]` against `[c, 1]`) copies only its row. Predicted from A's own spans of the copies removed: -6.1 ms a chunk (-2.9%), whole model -26 ms of 1,512 (-1.7%) | 8,192-token prefill 1,873.9 -> 1,813.5 ms (**-3.2%**, p10 -3.3%); decode 8.900 -> 8.697 ms (**-2.2%**, not predicted: the step trace runs 23 fewer ops, 388 -> 365, the position mask's one-row `[1, len]` copies); the same tokens |
+| 2026-12-22 | `1797909378`, `1797909811` against `1797909523`, `1797909667` (card 0) | L1 dataflow 1B, what the residency region leaves out kept below it in each op's own room (`9640e9a2`, `TT_RESIDENCY_BELOW=1`, one binary), Qwen4's first four layers on one card, 1,024-row chunks at a cache of 9,216, pinned blocks | 8,192-token prefill -0.31% (1,318.5 -> 1,314.4 ms, A 1,317.1 / 1,319.9, B 1,314.2 / 1,314.7), decode 8.455 -> 8.476 ms (flat); tokens identical. Predicted -2.0%; under the 1% kill line, deleted ([failed-approaches.md](failed-approaches.md)) |
 | 2026-12-20 | `1797794773` (sums off), `1797795006`, `1797796284` (on, 256 rows), `1797795253`, `1797796530` (on, 512), `1797796266` (an entry alone) (card 0, `profile` build) | The profile mode's sums of what the mover does, Qwen4's first four layers: they cost +0.05% of a chunk, +0.12% more with the sum for a busy command register. Scaled to one card's twenty layers, 216.5 ms for every further 256 rows against 210 measured (+3%). Of a 256-row chunk of about 402 ms the mover spends 201 issuing moves and 0.6 finding the command register busy. Alone on an idle card an entry costs (cycles, profiled mover, in no sum): read 396-398 at 64 to 4,160 bytes, L1 read 353, copy 228, credit 251, result slot released 308, wait 196. Between two ops alike the gate's median gap is 326 cycles, 0.24 us an op | None: a measurement |
 | 2026-12-20 | `1797757315`, `1797757643` against `1797757424`, `1797757534` (card 0) | Planned residency puts back what its fit left out where it still fits (`7b1915b0`), Qwen4's first four layers on one card, 256-row chunks at a cache of 8,448 ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md)) | 8,192-token prefill -1.17% (4,490 -> 4,437 ms), decode -0.28%, the same tokens; no whole-model run |
 | 2026-12-20 | `1797756559`, `1797757163` against `1797756760`, `1797756961` (cards 0 and 1) | A chunk's host rows made while the chunk before it runs (`0f00e059`), Qwen4's first four layers on two cards, 256-row chunks at a cache of 8,448 | 8,192-token prefill -6.7% (4,134 -> 3,856 ms: 8.7 ms a chunk, whatever the number of layers), decode level, the same tokens |
@@ -684,6 +686,41 @@ credit that releases every mover to the last one done; medians of 9 after a warm
 
 Runs `1797907137` (P1-P4, 5/5) and `1797907509` (P2b), card reset checked before and after each. No contract
 applies (data movement only). Decision: 4.0 builds the op, groups laid out down a column, 16 KiB reads, staggered.
+
+## Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept (2026-12-22, cards 0 and 1)
+
+A prompt chunk's router logits were the SFPU's F32 row products (`burn_tt::row_products`, chosen because TF32 swapped the
+8th and 9th experts): three ops a layer, x's transpose (`block copy list`, ~160 us), the products (`products gather`,
+~2.4 ms a 1,024-row chunk metered, ~80% of its slowest unit waiting on the Tensix, the FPU idle) and a select of every
+32nd row (~43 us). Profile `1797911835` put them at the four slowest single ops of a four-layer chunk. Under the
+performance contract (ADR 0008) a prompt chunk of 32 rows or more now takes one matmul on the Matrix Unit
+(`MatmulMode::Fast`: TF32 operands, HiFi4, the device default; the plan records 4 phases a flop). The reference contract
+and decode keep the row products. Row 170 of failed-approaches (`MatmulMode::Accurate`, +4.9%) named this single matmul
+as its retry condition, held to the agreement gate.
+
+Prediction (filed first, the calibrated planner with the SFPU at its measured rate): the router 0.1-0.3 ms a
+layer-chunk (host check 0.26 ms against 2.4), 4L prefill -5.5 to -6.5% (point -5.8%), decode flat; kill under 2%, the
+agreement gate failing, or more than 0.5% of rows changing their top-8 expert set.
+
+Four layers, card 0, cache 9,216, an 8,192-token prompt in 1,024-row chunks, blocks pinned, one prefill an arm (so
+each figure is a **first** prefill), A B B A on one build (A: the row products through a gate-only knob, since deleted):
+
+| | A (row products) | B (one matmul) | change |
+|---|---|---|---|
+| first prefill of 8,192 tokens, ms | 1,317.9 / 1,315.5 | 1,233.4 / 1,233.9 | **-6.3%** (-83 ms, ~10.4 ms a chunk; planner 8.6) |
+| decode step, ms | 8.49 / 8.46 | 8.49 / 8.50 | flat |
+| tokens (32, greedy) | the same | the same | all four arms alike |
+
+Runs `1797917959`, `1797918097`, `1797918223`, `1797918342`. The steady prefill (the second of a process, as the rows
+beside this one report) was not run: at this base it is ~1,247 ms against a first 1,316-1,318 (`1797915720`,
+`1797915934`), the difference being first-use costs, and the router's saving is device time in every chunk, so the
+next A B B A on main measures it with the router in.
+
+Numerics: the eager probe `step305_qwen4::probe_router_matmul_expert_sets` (kept, ignored; the tool for any later
+router change), card 1, a 512-token prompt and an 8,192-token one in 1,024-token chunks, four layers: 101 of 34,816
+rows' top-8 sets changed (0.29%), all near ties; the largest logit difference ~6-7e-3 (TF32's 10-bit operands; Accurate
+was 1.2-2.1e-4). step305's traced gate passes. The whole model on two cards at 512-row chunks against HuggingFace:
+top-1 95.31%, top-5 100%, PCC mean 0.992535 (least 0.931966), decode 53.60 ms (`1797920540`).
 
 ## Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept (2026-12-22, card 0)
 

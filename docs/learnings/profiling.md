@@ -555,14 +555,62 @@ cargo xtask plan-score --plan <plan folder> --profile <profile folder>
 | ten ops of a grouped norm made one, prefill | +4.3% | -1.9 to -1.6% |
 | fewer ops a chunk | -16.4 ms | -2.1 ms |
 | chunks of 512 rows in place of 256, prefill | -15.4% | -12 to -10% |
+| tensors kept in L1 below the residency region, prefill | -0.31% | -2.0% (-0.9% by today's prior) |
 
 The second miss shows why counts matter as much as estimates. About two thirds of the 16.4 ms was one padding row being
 read again and again from a single memory channel. The model prices those reads like any others, so it saw almost
 nothing to gain. The question about memory channels above is the one that finds it.
 
-Be careful with a constant that was fitted to whole runs. It can absorb time nobody has explained: the model charges 23.5 us
-for each op, while a probe that added small ops to a trace measured about 4.7 us for an op joined to its neighbour and
+Be careful with a constant that was fitted to whole runs. It can absorb time nobody has explained: the prior before 2026-12-22
+charged 23.5 us for each op, while a probe that added small ops to a trace measured about 4.7 us for an op joined to its neighbour and
 about 6.3 us for one with a barrier of its own (a point where every unit waits for the others).
+
+## Why did the plan predict a gain the card did not give?
+
+Usually because it priced bytes where the card spends time on entries. Outside products, an op's time follows the
+entries its busiest unit's mover works through, not the bytes they move. Keeping tensors in L1 below the residency region
+(L1 dataflow 1B) swapped GDDR reads for L1 moves, but the entries stayed the same: 0.74% more of them, the same count the plan gave. The old prior priced the
+saved bytes at about 2.3 ms a GB and predicted -2.0%. The card gave -0.31%, about 0.5 ms a GB.
+
+The prior (`tt_tests::plan::CostModel::prior`) now prices each entry slot on the op's busiest unit by its core and kind,
+and each step a record expands to. It takes the longest of those entries, the op's bytes and its arithmetic, plus a cost
+an op. The B mover's prices are its own cycles, measured by its entry-loop stamps (profile `1797911835`, main `35ddf977`,
+card 0, the meter's own cost removed, on each op's slowest unit, at 1.35 GHz):
+
+| B slot | us | cycles |
+|---|--:|--:|
+| a GDDR read of its own, at 64 B or 4 KB | 0.160 | 216 |
+| waiting for room, a GDDR read on average | 0.149 | 201 |
+| an L1 move | 0.293 | 395 |
+| a copy, fill or pick (its check; its loops apart) | 0.183 | 247 |
+| a credit or release | 0.179 | 241 |
+| a record's step: a 64 B face row, a gathered tile, an indexed gather, a fill | 0.168 to 0.285 | 226 to 385 |
+
+A plan cannot tell one kind of record from another yet, so a step costs 0.20 us. A free fit gives 0.197.
+
+The rest is fitted to the same profile by non-negative least squares (`target/session-2026-12-19-overseer/entrycost/fit4.py`):
+- an NC write costs 0.310 us, a record 0.709 and a credit 3.31. The credit stands for the wait on a producer, not the credit's own cycles;
+- a KB of the card's GDDR traffic costs 0.0024 us, and a KB of the busiest unit's L1 bytes 0.0468;
+- an op costs 1.41 us.
+
+Qwen4's four layers, at a cache of 9,216 (plan `entry-stamped`, the profile's build):
+
+| trace | card | old prior | today's prior |
+|---|--:|--:|--:|
+| a 1,024-row chunk | 149.0 ms (156.1 metered) | 108.8 ms (-27%) | 143.0 ms (-4.0%) |
+| a decode step | 9.02 ms | 10.38 ms (+15%) | 9.05 ms (+0.3%) |
+| 1B's change to the chunk (held out) | -0.31% | -1.98% | -0.90% |
+
+`plan-score` compares with the profile as recorded, meter included (-8.4% on the chunk's 583 ops it joins); take off
+the meter's ~4.6% before reading it against a run without one.
+
+Most of what the chunk misses is in one kind of op. The four `products gather` ops, each layer's router logits
+(`burn_tt::row_products`), take 2.4 ms each, and the model gives them 0.74 ms. Without them the estimate is within 0.5%
+of the card. They are F32 products on the SFPU: the mover waits on the compute cores for 80% of the op, and the model
+prices their FLOPs at the Matrix Unit's peak.
+
+To score a plan made before this prior with it, use `cargo xtask plan-score --plan <older plan> --profile <dir> --model-of <newer plan>`.
+`--set b.read=0.16,...` changes the prior's prices, including a kind it prices at nothing.
 
 ## What none of this can see
 
