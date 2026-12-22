@@ -253,3 +253,58 @@ fn how_long_a_dispatch_takes() {
         }
     });
 }
+
+/// Stage 2's probe P2: the gather alone from a table already dense (as a producer that wrote its rows
+/// dense would leave it: the copy is made before the trace), against face rows, us on 120 units: `t`
+/// rows of 2,048 columns, each row picked once and eight times, in a scattered order. Each a trace
+/// of one select, the median of nine synced replays; every output checked.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "a timing: the simulator's clock says nothing"
+)]
+fn how_long_a_gather_from_dense_rows_takes() {
+    with_units(120, |s| {
+        for t in [256usize, 1024] {
+            let cols = 2048;
+            let bits = raw_bits(t as u64 + 7, t * cols);
+            let table = s.upload_bits(&bits, t, cols, Elem::F32).unwrap();
+            let dense = s.dense_rows(&table).unwrap();
+            for picks in [1usize, 8] {
+                let n = picks * t;
+                let idx: Vec<u32> = (0..n).map(|i| (i * 37 % t) as u32).collect();
+                let di = s.upload_bits(&idx, 1, n, Elem::I32).unwrap();
+                for from_dense in [false, true] {
+                    s.begin_trace().unwrap();
+                    let out = match from_dense {
+                        true => s.select_dense(&dense, &di),
+                        false => s.select_face_rows(&table, &di),
+                    }
+                    .unwrap();
+                    let id = s.end_trace().unwrap();
+                    let mut us: Vec<f64> = (0..12)
+                        .map(|_| {
+                            let start = std::time::Instant::now();
+                            s.replay(id).unwrap();
+                            s.sync().unwrap();
+                            start.elapsed().as_secs_f64() * 1e6
+                        })
+                        .skip(3)
+                        .collect();
+                    us.sort_by(f64::total_cmp);
+                    println!(
+                        "MEASURE [host] row select, {t} rows, {picks} picks a row, {}: {:.1} us ({:.1} to {:.1})",
+                        if from_dense { "gather from dense rows" } else { "face rows" },
+                        us[4], us[0], us[8]
+                    );
+                    same(&padded(s, &out), &expected(&bits, cols, &idx), "timed");
+                    s.release_trace(id).unwrap();
+                    s.free(out).unwrap();
+                }
+                s.free(di).unwrap();
+            }
+            s.free_dense(dense).unwrap();
+            s.free(table).unwrap();
+        }
+    });
+}
