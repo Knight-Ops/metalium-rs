@@ -282,3 +282,40 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
         })
     })
 }
+
+/// The balance (`tt_kernels::attention::probe_online_split`, gate-only): six chains on four units,
+/// the two past the units' whole round each cut into two pieces of its blocks, dealt one a unit after
+/// the whole chains, and a second op merging each chain's pieces with the op's own combine steps.
+/// Held to the same derived bound as a whole chain: a block's weight goes through no more
+/// exponentials and roundings (its piece's combines and the merge's, at most the chain's `nb`).
+///
+/// **Negative control:** a merge that leaves its last piece out falls outside the bound.
+#[test]
+fn chains_split_over_the_units_are_combined_within_the_bound() {
+    with_device(config(), |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            use tt_kernels::attention::{
+                online_merges, probe_online_merge_drop_last, probe_online_split,
+            };
+            probe_online_split(Some(true));
+            // Chains of four heads, three tile rows each of two key/value heads: six chains on
+            // four units, four blocks of 64 each.
+            let c = case(&d, 2, 4, 96, 256, 64, 120, false, 11);
+            let before = online_merges();
+            check(&c, &d);
+            assert!(online_merges() > before, "{}: no chain was split", c.what);
+            probe_online_merge_drop_last(true);
+            let parts = partials(&c, &d);
+            let (want, bound) = exact(&c, &parts, None);
+            let (dropped, _) = online(&c, &c.mask);
+            probe_online_merge_drop_last(false);
+            let (n, _) = outside(&dropped, &want, &bound);
+            assert!(
+                n > 0,
+                "{}: a merge without its last piece gave the same rows",
+                c.what
+            );
+            probe_online_split(Some(false));
+        })
+    })
+}
