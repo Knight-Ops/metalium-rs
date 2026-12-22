@@ -1538,6 +1538,15 @@ Small moves are bound by the movers' entries, not by GDDR. What a decode step's 
   `1792298755`). Neither the reads' latency nor their bytes bounds it: it is ~96 entries a unit (32 reads, 64
   `COPY_WORDS`), ~0.3 us an entry.
 
+## B's peer L1 read cost what the general path cost (2026-12-22, card 0)
+
+A list's `READ_L1` (B reading another unit's L1) cost B **371 cycles** alone, the same at 64 B and 4 KiB, against 216 for a
+GDDR read (meter off, `step403_mover_totals::what_an_entry_costs_alone`, `1797916501`). Neither the data nor the NoC: it took
+the general entry path (the whole `Entry::decode` chain, `Command::registers`' register array, `issue_on`), which the GDDR read
+had already left. Issued from arguments as a GDDR read is, it costs **268** (`1797916503`). A request's cost on B is its
+software path; when a kind costs far more than a GDDR read, look at the path it takes first
+([performance log](performance-log.md#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0)).
+
 ## A barrier released by multicast from a mover (2026-10-19, cards 0 and 1)
 
 The B mover now issues NoC multicast writes in normal operation (it was only the probe image before): unit 0's B, after

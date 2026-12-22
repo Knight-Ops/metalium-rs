@@ -1394,6 +1394,64 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// [`Entry::decode`] of an [`op::READ_L1`] or [`op::WRITE_L1`] (`w[0]` is one of them): what the
+    /// mover's own `READ_L1` path runs before its request, so the two refuse alike.
+    #[inline(always)]
+    pub fn decode_l1(w: [u32; 8]) -> Result<Self, u32> {
+        // The same five words: the remote address third, the local fourth.
+        let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
+        if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
+            return Err(error::LENGTH);
+        }
+        if w[0] == op::WRITE_L1
+            && x <= 0x3f
+            && y <= 0x3f
+            && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
+        {
+            // Into an Ethernet tile's ring TX slots only
+            // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
+            if from % 16 != to % 16
+                || !crate::l1::LISTED.contains(from as u64, len as u64)
+                || !crate::eth::tensix_may_write(to as u64, len as u64)
+            {
+                return Err(error::ALIGNMENT);
+            }
+            return Ok(Entry::L1Write {
+                x: x as u8,
+                y: y as u8,
+                to,
+                from,
+                len,
+            });
+        }
+        if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
+            return Err(error::RANGE);
+        }
+        if from % 16 != to % 16
+            || !crate::l1::LISTED.contains(from as u64, len as u64)
+            || !crate::l1::LISTED.contains(to as u64, len as u64)
+        {
+            return Err(error::ALIGNMENT);
+        }
+        Ok(if w[0] == op::READ_L1 {
+            Entry::L1Read {
+                x: x as u8,
+                y: y as u8,
+                from: to,
+                to: from,
+                len,
+            }
+        } else {
+            Entry::L1Write {
+                x: x as u8,
+                y: y as u8,
+                to,
+                from,
+                len,
+            }
+        })
+    }
+
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
     #[inline(always)]
@@ -1539,58 +1597,7 @@ impl Entry {
             return Ok(Entry::WaitCredit { addr, target });
         }
         if w[0] == op::WRITE_L1 || w[0] == op::READ_L1 {
-            // The same five words: the remote address third, the local fourth.
-            let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
-            if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
-                return Err(error::LENGTH);
-            }
-            if w[0] == op::WRITE_L1
-                && x <= 0x3f
-                && y <= 0x3f
-                && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
-            {
-                // Into an Ethernet tile's ring TX slots only
-                // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
-                if from % 16 != to % 16
-                    || !crate::l1::LISTED.contains(from as u64, len as u64)
-                    || !crate::eth::tensix_may_write(to as u64, len as u64)
-                {
-                    return Err(error::ALIGNMENT);
-                }
-                return Ok(Entry::L1Write {
-                    x: x as u8,
-                    y: y as u8,
-                    to,
-                    from,
-                    len,
-                });
-            }
-            if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
-                return Err(error::RANGE);
-            }
-            if from % 16 != to % 16
-                || !crate::l1::LISTED.contains(from as u64, len as u64)
-                || !crate::l1::LISTED.contains(to as u64, len as u64)
-            {
-                return Err(error::ALIGNMENT);
-            }
-            return Ok(if w[0] == op::READ_L1 {
-                Entry::L1Read {
-                    x: x as u8,
-                    y: y as u8,
-                    from: to,
-                    to: from,
-                    len,
-                }
-            } else {
-                Entry::L1Write {
-                    x: x as u8,
-                    y: y as u8,
-                    to,
-                    from,
-                    len,
-                }
-            });
+            return Self::decode_l1(w);
         }
         if w[0] == op::INDEX_PICK {
             let (bytes, columns, tiles) = (
