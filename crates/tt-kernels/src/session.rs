@@ -12036,6 +12036,17 @@ impl<T: Transport> Session<T> {
         table: &DramTensor,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
+        let dense = self.dense_rows_copy(table)?;
+        let out = self.select_from_dense(&dense, table, indices);
+        self.free(dense)?;
+        out
+    }
+
+    /// The first op of [`Session::select_rows_dense`]: a copy of the F32 `table` with its rows laid
+    /// dense, one row a tile row ([`crate::index::dense_rows_jobs`]). Apart for the probes that time
+    /// the gather alone, as a producer that wrote its rows dense would leave it.
+    #[doc(hidden)]
+    pub fn dense_rows_copy(&mut self, table: &DramTensor) -> Result<DramTensor, TensorError> {
         table.expect("a dense row select's table", tensor::Elem::F32)?;
         let ct = table.grid()[1];
         let dense = DramTensor::alloc_elem(
@@ -12047,26 +12058,41 @@ impl<T: Transport> Session<T> {
         dense.set_pad(tensor::Pad::Undefined);
         let units = self.spread_for(table.rows * ct);
         let desc = crate::graph::OpDesc::new("dense_rows", [table], [&dense]);
-        let copied = crate::index::dense_rows_jobs(table, &dense, units)
-            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
-        let out = copied.and_then(|()| {
-            let alloc = &mut self.dram_state()?.alloc;
-            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)
-        });
-        let out = out.and_then(|out| {
-            let units = self.spread_for(out.grid()[0] * ct);
-            let desc = crate::graph::OpDesc::new("select_dense", [&dense, indices], [&out]);
-            let jobs = crate::index::select_dense_jobs(&dense, table.rows, indices, &out, units);
-            match jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)) {
-                Ok(()) => Ok(out),
-                Err(error) => {
-                    self.dram_state()?.alloc.free(&out.placement);
-                    Err(error)
-                }
+        match crate::index::dense_rows_jobs(table, &dense, units)
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
+            Ok(()) => Ok(dense),
+            Err(error) => {
+                self.free(dense)?;
+                Err(error)
             }
-        });
-        self.free(dense)?;
-        let out = out?;
+        }
+    }
+
+    /// The second op of [`Session::select_rows_dense`]: `table`'s rows picked by `indices` from its
+    /// dense copy `dense` ([`Session::dense_rows_copy`]), each pick's datums in pieces of up to 2 KB
+    /// ([`crate::index::select_dense_jobs`]).
+    #[doc(hidden)]
+    pub fn select_from_dense(
+        &mut self,
+        dense: &DramTensor,
+        table: &DramTensor,
+        indices: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let ct = table.grid()[1];
+        let out = {
+            let alloc = &mut self.dram_state()?.alloc;
+            DramTensor::alloc_elem(alloc, indices.cols, table.cols, table.elem)?
+        };
+        let units = self.spread_for(out.grid()[0] * ct);
+        let desc = crate::graph::OpDesc::new("select_dense", [dense, indices], [&out]);
+        let jobs = crate::index::select_dense_jobs(dense, table.rows, indices, &out, units);
+        if let Err(error) =
+            jobs.and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
+            self.dram_state()?.alloc.free(&out.placement);
+            return Err(error);
+        }
         out.set_pad(match table.pad() {
             tensor::Pad::Zero => tensor::Pad::Zero,
             _ => tensor::Pad::Undefined,
