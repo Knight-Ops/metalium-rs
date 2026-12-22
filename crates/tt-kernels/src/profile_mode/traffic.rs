@@ -85,7 +85,8 @@ pub struct Traffic {
     /// inputs.
     pub picked_made: u64,
     pub picked_constant: u64,
-    /// Bytes written, each once: read by a later op of the trace.
+    /// Bytes written, each once: read by a later op of the trace, or by the op itself (a run's op
+    /// handing the next its value).
     pub used: u64,
     /// Read by the next replay (carried state), or still held when the capture ended.
     pub kept: u64,
@@ -236,8 +237,11 @@ impl Sources {
                 None => self.picked.push((k, at, bytes)),
             }
         }
+        // Its own: what a unit read after writing it itself in this op. A read of an address the
+        // op overwrites only later (a run's later op reusing a freed tensor's place) is the writer's
+        // before it.
         let mut own = Ranges::default();
-        for &(at, end) in &written {
+        for &(at, end) in &replays::merged(touched.self_read.clone()) {
             own.set(at, end, k);
         }
         // Each stretch of addresses read the same number of times.
@@ -293,6 +297,18 @@ impl Sources {
             t.unread += end - at;
             self.writer.set(at, end, k);
             self.waiting.set(at, end, k);
+        }
+        // What it read back itself is used: a run's op handing the next its value on a unit.
+        for (a, e) in replays::merged(touched.self_read.clone()) {
+            let mut found = Vec::new();
+            self.waiting
+                .over(a, e, |a, e, by| found.extend(by.map(|j| (a, e, j))));
+            for (a, e, j) in found {
+                if j == k {
+                    t.used += e - a;
+                    self.waiting.set(a, e, usize::MAX);
+                }
+            }
         }
         self.ops.push(t);
     }
@@ -405,7 +421,7 @@ impl Traffic {
     /// The bytes written, by what becomes of them.
     pub fn written_parts(&self) -> [(&'static str, u64); 6] {
         [
-            ("read by a later op", self.used),
+            ("read by a later op, or by the op itself", self.used),
             ("kept after the trace: results and carried state", self.kept),
             (
                 "perhaps read by a later op that picks rows on the card",
@@ -580,12 +596,61 @@ mod tests {
     use super::super::*;
     use super::*;
 
+    /// An op that wrote `write` before it read `read`: a read of what it wrote is its own.
     fn touched(read: &[(u64, u64)], write: &[(u64, u64)]) -> Touched {
+        let self_read = read
+            .iter()
+            .flat_map(|&(a, b)| {
+                write
+                    .iter()
+                    .filter(move |&&(c, d)| c < b && a < d)
+                    .map(move |&(c, d)| (a.max(c), b.min(d)))
+            })
+            .collect();
         Touched {
             read: read.to_vec(),
             write: write.to_vec(),
+            self_read,
             ..Touched::default()
         }
+    }
+
+    /// An op's moves in its units' stream order.
+    fn in_order(moves: &[(usize, u32, u32, u32)]) -> Touched {
+        let mut t = Touched::default();
+        for &(unit, kind, at, len) in moves {
+            t.unit = unit;
+            t.see(&[kind, 0, 0, at, 0, len, 0, 0], false);
+        }
+        t
+    }
+
+    /// A run whose later op writes where its earlier op read (the place of a tensor freed inside the
+    /// run): the read is of the op before's value, which is used, not the run's own. What a unit
+    /// wrote and then read itself (an op of the run handing the next its value) is the run's own.
+    #[test]
+    fn a_runs_read_of_a_place_it_overwrites_later_is_the_writers_before() {
+        use tt_isa::dm::op::{READ, WRITE};
+        let mut s = Sources::default();
+        let none = OpBytes::default();
+        s.op(&in_order(&[(0, WRITE, 0, 100)]), &none);
+        // Unit 0 reads 0..100, then writes 200..300 and reads it back, then writes 0..100 over the
+        // value it read.
+        s.op(
+            &in_order(&[
+                (0, READ, 0, 100),
+                (0, WRITE, 200, 100),
+                (0, READ, 200, 100),
+                (0, WRITE, 0, 100),
+            ]),
+            &none,
+        );
+        let t = s.finish(vec![(0, u64::MAX)]);
+        assert_eq!(read(&t[1], Source::Before), [100, 0]);
+        assert_eq!(read(&t[1], Source::Itself), [100, 0]);
+        assert_eq!((t[0].used, t[0].unread), (100, 0));
+        // What it read back itself is used; what it wrote over the value it read, nobody reads.
+        assert_eq!((t[1].used, t[1].unread), (100, 100));
     }
 
     fn of(ops: &[Touched]) -> Vec<Traffic> {
