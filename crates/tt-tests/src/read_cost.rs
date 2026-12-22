@@ -200,17 +200,21 @@ pub fn holds(d: &mut Dev<'_>, card: &Placed, at: NocCoord<Noc0>, work: &Work) ->
 }
 
 /// An elementwise operand's shapes for [`band`]: what it reads, `k` tiles a read, its slot, its tiles a unit.
-pub const BANDS: [(&str, u32, u32, u32); 6] = [
+pub const BANDS: [(&str, u32, u32, u32); 9] = [
     ("F32, a tile a read", 1, SLOT, 48),
     ("F32, 2 tiles a read", 2, SLOT, 48),
     ("F32, 3 tiles a read", 3, SLOT, 48),
     ("BF16, a tile a read", 1, BF16_SLOT, 56),
     ("BF16, 4 tiles a read", 4, BF16_SLOT, 56),
     ("BF16, 7 tiles a read", 7, BF16_SLOT, 56),
+    ("BFP8, a tile a read", 1, BFP8, 56),
+    ("BFP8, 4 tiles a read", 4, BFP8, 56),
+    ("BFP8, 8 tiles a read", 8, BFP8, 56),
 ];
 const BF16_SLOT: u32 = tt_isa::dm::BF16_TILE_SLOT as u32;
 const _: () = assert!(48 * SLOT <= IDX - L1 && 56 * BF16_SLOT <= IDX - L1);
 const _: () = assert!(120 * 48 / 8 * SLOT <= SPAN as u32 && 7 * BF16_SLOT <= 16 << 10);
+const _: () = assert!(56 * BFP8 <= IDX - L1 && 8 * BFP8 <= 16 << 10);
 
 /// One unit's share of an elementwise operand, read as plain `READ` entries of `k` slots each, a band of
 /// `k` tiles lying together in one channel and the bands taking the channels in turn (the audit's
