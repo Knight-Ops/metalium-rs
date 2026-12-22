@@ -565,10 +565,57 @@ const PARTS: [(&str, &str, bt::What); bt::CYCLES] = [
         bt::What::Written,
     ),
     (
+        "gather",
+        "gather records: read from the list, expanded, their requests made and issued",
+        bt::What::Gather,
+    ),
+    (
+        "select",
+        "row-select records: read from the list, expanded, their requests made and issued",
+        bt::What::Select,
+    ),
+    (
+        "indexed",
+        "indexed gather records: read from the list, expanded, their requests made and issued",
+        bt::What::Indexed,
+    ),
+    (
         "records",
-        "expanding records and issuing them, each request's read-back included",
+        "other records: read from the list, expanded, their requests made and issued",
         bt::What::Records,
     ),
+    (
+        "reads",
+        "GDDR reads of their own: read from the list, checked, made and issued",
+        bt::What::Reads,
+    ),
+    (
+        "l1",
+        "L1 moves of their own: read from the list, checked and issued",
+        bt::What::L1,
+    ),
+    (
+        "copies",
+        "copies, fills, picks and tilizing: read from the list and checked, their loops not",
+        bt::What::Copies,
+    ),
+    (
+        "singles",
+        "other entries of their own (credits, releases): read from the list and run, their waits not",
+        bt::What::Singles,
+    ),
+];
+
+/// The sums that hold entries' own time (`bt::ENTRIES` to `bt::CYCLES`).
+pub(super) const ENTRY_SUMS: [bt::What; super::TIMED] = [
+    bt::What::Gather,
+    bt::What::Select,
+    bt::What::Indexed,
+    bt::What::Records,
+    bt::What::Reads,
+    bt::What::L1,
+    bt::What::Copies,
+    bt::What::Singles,
 ];
 
 /// Ops' parts added up, in cycles.
@@ -744,7 +791,7 @@ impl ProfileReport {
                 line(what, all.stamped[p as usize]);
             }
             line(
-                "single moves, each request's read-back included, and stepping through the list",
+                "in no sum and no stamp: stepping past the stamped entries, and adding up the sums",
                 all.rest,
             );
             if all.blind != 0 {
@@ -780,7 +827,7 @@ impl ProfileReport {
                     ms(p.sum(&[bt::What::Register])),
                     ms(p.sum(&[bt::What::Credits])),
                     ms(p.sum(&[bt::What::Copy, bt::What::Rearrange, bt::What::Loops])),
-                    ms(p.sum(&[bt::What::Records]) + p.rest),
+                    ms(p.sum(&ENTRY_SUMS) + p.rest),
                     ms(p.sum(&[bt::What::Packed])
                         + p.stamped[Stamped::Compute as usize]
                         + p.stamped[Stamped::Slots as usize]),
@@ -1045,7 +1092,10 @@ mod tests {
             (rows[0].barrier, rows[0].sat_out, rows[0].busy()),
             (5, true, 150)
         );
-        assert_eq!(rows[0].sums[bt::What::Words as usize], 20);
+        assert_eq!(
+            rows[0].sums[bt::What::Words as usize],
+            10 + bt::What::Words as u32
+        );
         // Half a row is none.
         assert!(Row::parse(&words[..5]).is_empty());
     }

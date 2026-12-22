@@ -1220,10 +1220,6 @@ pub struct Session<T: Transport> {
     residency_rows: crate::residency::Rows,
     /// [`Session::set_residency_drop`].
     residency_drop: bool,
-    /// [`Session::set_residency_below`].
-    residency_below: bool,
-    /// [`Session::probe_below_unguarded`].
-    below_unguarded: bool,
     /// The plan the last plain capture made, for a planned capture of the same graph to apply
     /// ([`Session::begin_trace_planned`]).
     last_plan: Option<std::sync::Arc<crate::residency::Applied>>,
@@ -1366,6 +1362,12 @@ pub struct Session<T: Transport> {
     /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
     /// moves it failed on the card.
     recoveries: u64,
+    /// Why the session refuses all further work: a tile a recovery restarted failed its first
+    /// work since, so the recovery did not take and only a card reset will
+    /// (silicon run `1797922223`, a stalled hyper boundary on perf/hyper-boundary-m3: the upload
+    /// after it waited out its deadline on the recovered tile, once in 12 tries;
+    /// `step244_operand_reuse::a_stalled_shared_product_then_an_upload` is the general case).
+    broken: Option<String>,
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
@@ -1399,6 +1401,9 @@ struct Unit {
     /// catch-up ([`Session::catch_up`]): behind [`Session::barriers`] while it
     /// sits ops out.
     barrier_seen: u32,
+    /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
+    /// first work since fails as well, the tile did not recover ([`Session::broken`]).
+    recovered: bool,
 }
 
 /// A list on a mover's queue: its number, whether it reserved kernels (to
@@ -3935,8 +3940,6 @@ impl<T: Transport> Session<T> {
             planned_base: None,
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
-            residency_below: std::env::var("TT_RESIDENCY_BELOW").is_ok_and(|v| v == "1"),
-            below_unguarded: false,
             last_plan: None,
             last_graph: None,
             plans: Default::default(),
@@ -4005,6 +4008,7 @@ impl<T: Transport> Session<T> {
             captures_begun: 0,
             epoch: 0,
             recoveries: 0,
+            broken: None,
             _cleanup: Vec::new(),
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
@@ -4022,6 +4026,7 @@ impl<T: Transport> Session<T> {
                 queued: Default::default(),
                 nc: None,
                 barrier_seen: 0,
+                recovered: false,
             });
             match session.prepare_unit(session.units.len() - 1) {
                 Ok(()) => Ok(true),
@@ -6299,12 +6304,23 @@ impl<T: Transport> Session<T> {
     /// whose list failed -- after recovering every unit (a unit waiting at a
     /// barrier for the one that failed is stopped too).
     pub fn sync(&mut self) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         let mut first: Option<TensorError> = None;
         for u in 0..self.units.len() {
             if let Err(e) = self.drain_unit(u) {
                 // The others wait behind it, or are reset below all the same: waiting out each
                 // one's deadline in turn reported a withheld mesh gather after 84 s on 120 units
                 // (run `1795983709`).
+                if self.units[u].recovered {
+                    let t = self.units[u].tile;
+                    self.broken = Some(format!(
+                        "tile ({}, {}) did not recover from an earlier failed op: its first work \
+                         since failed too ({e}). The session refuses further work; reset the card \
+                         (`cargo xtask card-reset`) and open a new one",
+                        t.x(),
+                        t.y()
+                    ));
+                }
                 first.get_or_insert(e);
                 break;
             }
@@ -6312,6 +6328,10 @@ impl<T: Transport> Session<T> {
         if let Some(e) = first {
             for u in 0..self.units.len() {
                 let had_kernels = self.units[u].queued.iter().any(|q| q.roles);
+                // A unit with work queued was stopped mid-op: it must show it recovered.
+                if !self.units[u].queued.is_empty() {
+                    self.units[u].recovered = true;
+                }
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
@@ -6320,6 +6340,9 @@ impl<T: Transport> Session<T> {
             self.apply_pending_frees();
             self.staging_at = 0;
             self.staging_busy = false;
+            if let Some(why) = &self.broken {
+                return Err(TensorError::Shape(why.clone()));
+            }
             return Err(e);
         }
         self.apply_pending_frees();
@@ -6621,6 +6644,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if ok {
+            unit.recovered = false;
             unit.programs.unpin_all();
             self.drain(u)?;
             return Ok(());
@@ -6643,6 +6667,7 @@ impl<T: Transport> Session<T> {
 
     /// Start unit `u`'s roles and mover if they are not running.
     fn ensure_unit(&mut self, u: usize) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         if self.units[u].resident.is_none() {
             self.prepare_unit(u)?;
         }
@@ -8591,25 +8616,6 @@ impl<T: Transport> Session<T> {
                 None
             }
         };
-        // What a plan keeps below its region (1B) is clear of every op it lives across, as each op
-        // was laid out here (before barriers join ops into runs): an op that reached into one
-        // would overwrite it.
-        let refused = refused.or_else(|| {
-            let a = capture
-                .applied
-                .as_ref()
-                .filter(|a| capture.planned && !self.below_unguarded && !a.plan.below.is_empty())?;
-            capture.ops.iter().enumerate().find_map(|(k, op)| {
-                let floor = a.plan.below_floor_at(&a.graph, k)?;
-                (op.l1_top == 0 || op.l1_top > floor).then(|| {
-                    format!(
-                        "captured op {k} ({}, {}) plans L1 up to {:#x}, into a tensor kept below \
-                         the region at {floor:#x}",
-                        op.label, op.what, op.l1_top
-                    )
-                })
-            })
-        });
         // A joined op's parts held to its moves: parts that race across units refuse the trace
         // (`crate::barriers::check_parts`).
         let coords_parts: Vec<(u8, u8)> = self
@@ -15934,6 +15940,21 @@ impl<T: Transport> Session<T> {
         queued.and(synced)
     }
 
+    /// Refuse by name once a recovery did not take ([`Session::broken`]): further work would wait
+    /// out its deadline on the tile that did not recover, or worse.
+    fn refuse_if_broken(&self) -> Result<(), TensorError> {
+        match &self.broken {
+            Some(why) => Err(TensorError::Shape(why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the session refuses all work, if a recovery did not take: a tile a recovery
+    /// restarted failed its first work since. Only a card reset clears it.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
     /// After a failed queue: restart the mover of a unit whose list failed, and
     /// reset and restart the roles of a unit whose kernel did.
     fn recover(&mut self, failed: &[(usize, bool)]) {
@@ -17388,25 +17409,6 @@ impl<T: Transport> Session<T> {
         self.planned_base = None;
     }
 
-    /// Whether a plan also keeps what its region left out for room in the ops' own room below
-    /// it (`crate::residency::Plan::place_below`, L1 dataflow 1B; `TT_RESIDENCY_BELOW=1` at open,
-    /// off by default): owner-local tensors, each clear of every op it lives across. Only where
-    /// the planned capture lays its ops out as the plan pass did (a region above `DATA`, or one
-    /// the pass kept); a planned capture whose op reaches into one is refused
-    /// ([`TraceError::Planned`], before barriers join its ops). For the plans made from now on.
-    pub fn set_residency_below(&mut self, on: bool) {
-        self.residency_below = on;
-        self.plans.clear();
-        self.planned_base = None;
-    }
-
-    /// A gate's negative control: a planned capture whose op reaches into a tensor kept below the
-    /// region is kept, not refused. Dev-facing.
-    #[doc(hidden)]
-    pub fn probe_below_unguarded(&mut self, on: bool) {
-        self.below_unguarded = on;
-    }
-
     /// Whether a residency plan drops the writes of the tensors its graph makes and never reads
     /// ([`crate::residency::Plan::dropped`]; on by default, `TT_RESIDENCY_DROP=0` at open turns it
     /// off, `docs/completed-plans/planned-l1-residency.md` 2g). For the plans made from now on.
@@ -17615,7 +17617,7 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
-            window: applied.floor()..region_top_of(base),
+            window: base..region_top_of(base),
             reads: self.l1_writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
@@ -17702,14 +17704,6 @@ impl<T: Transport> Session<T> {
             tt_isa::l1::DATA.base
         };
         let base = kept.min(end - region.min(end - floor));
-        // Below the region, in the ops' own room (1B): only where the planned capture lays its ops
-        // out as the pass did, so each op's `l1_top` here is its top there.
-        if self.residency_below
-            && (base >= tt_isa::l1::DATA.end || c.region_base == Some(base))
-            && plan.place_below(&g, base.min(tt_isa::l1::DATA.end)) > 0
-        {
-            plan.check(&g).ok()?;
-        }
         let shapes = c.ops.iter().map(|o| o.shape).collect();
         let coords = self
             .units
