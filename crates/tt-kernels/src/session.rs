@@ -15446,22 +15446,99 @@ impl<T: Transport> Session<T> {
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(chains.len()).max(1);
-        let work = self.dram_state().and_then(|s| {
-            crate::attention::attention_online(
-                &mut s.alloc,
-                q,
-                k,
-                v,
-                mask,
-                chains,
-                dims,
-                rows,
-                scale,
-                fidelity,
-                units,
-            )
-        });
-        let out = self.execute_on(work?, units, budget)?;
+        // The balance: the chains past the units' last whole round would give some units one
+        // chain more than the rest, and the op is as long as its busiest unit. Each is cut into as
+        // many pieces of its blocks as the units leave for it, the pieces dealt after the whole
+        // chains (one a unit), and a second op merges each chain's pieces (card 0, Qwen4 four
+        // layers, 1,024-row chunks: -30.7 ms an 8k prefill, attn-ab 2026-12-22). Performance
+        // contract only: the online attention is refused under the reference contract.
+        let (chains, merges) = match chains.len() % units {
+            extra if extra > 0 && chains.len() > units => {
+                let whole = chains.len() - extra;
+                let mut cut: Vec<crate::attention::OnlineChain> = chains[..whole].to_vec();
+                let mut merges = Vec::new();
+                let mut piece = 0;
+                for c in &chains[whole..] {
+                    let n = (units / extra).min(c.blocks.len());
+                    if n < 2 {
+                        cut.push(c.clone());
+                        continue;
+                    }
+                    let mut pieces = Vec::with_capacity(n);
+                    let (each, more) = (c.blocks.len() / n, c.blocks.len() % n);
+                    let mut at = 0;
+                    for p in 0..n {
+                        let len = each + usize::from(p < more);
+                        cut.push(crate::attention::OnlineChain {
+                            blocks: c.blocks[at..at + len].to_vec(),
+                            partial: Some(piece),
+                            ..c.clone()
+                        });
+                        pieces.push(piece);
+                        (at, piece) = (at + len, piece + 1);
+                    }
+                    merges.push(crate::attention::OnlineMerge {
+                        pieces,
+                        o: c.o.clone(),
+                    });
+                }
+                (std::borrow::Cow::Owned(cut), merges)
+            }
+            _ => (std::borrow::Cow::Borrowed(chains), Vec::new()),
+        };
+        let g = chains.first().map_or(0, |c| c.q.len());
+        let pieces = merges.iter().map(|m| m.pieces.len()).sum::<usize>();
+        let partials = match pieces {
+            0 => None,
+            n => Some(tensor::DramTensor::alloc(
+                &mut self.dram_state()?.alloc,
+                n * g * 32,
+                crate::attention::online_partial_cols(dv),
+            )?),
+        };
+        let result = (|| {
+            let work = self.dram_state().and_then(|s| {
+                crate::attention::attention_online(
+                    &mut s.alloc,
+                    q,
+                    k,
+                    v,
+                    mask,
+                    &chains,
+                    partials.as_ref(),
+                    dims,
+                    rows,
+                    scale,
+                    fidelity,
+                    units,
+                )
+            });
+            let out = self.execute_on(work?, units, budget)?;
+            if let Some(p) = &partials {
+                let merge_units = merges.len().min(units).max(1);
+                let merged = crate::attention::attention_online_merge(
+                    p,
+                    &out,
+                    &merges,
+                    g,
+                    k.elem,
+                    dims,
+                    scale,
+                    fidelity,
+                    merge_units,
+                )
+                .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));
+                if let Err(e) = merged {
+                    self.free(out)?;
+                    return Err(e);
+                }
+            }
+            Ok(out)
+        })();
+        if let Some(p) = partials {
+            self.free(p)?;
+        }
+        let out = result?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
