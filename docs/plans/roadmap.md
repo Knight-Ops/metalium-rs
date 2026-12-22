@@ -515,8 +515,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   **A short causal convolution is one op (2026-12-22):** the DeltaNet's and the PLE layer's convolutions
   (`tt_kernels::causal_conv`, taps shifted by unpacker 0's input counters, the window never built), bit for bit the
   composition; four layers' 8k prefill -9.9% at 1,024-row chunks ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0)).
-  Open: n > 1, BF16 inputs, the op reading its input as a strided slice (167 us of copy a DeltaNet layer-chunk) and a
-  padded chunk's state carry as one row select (258 us); Inkling's convolutions without an extra term (`short_conv::residual`) and
+  Open: n > 1, BF16 inputs; the op reading its input as a strided slice (167 us of copy a DeltaNet layer-chunk) and a
+  padded chunk's state carry as one op (258 us) are built on `perf/conv-wrappers` (`Cols`, `Session::conv_carry`,
+  `burn_tt::window_rows`; step393, ttsim) behind a gate-only knob (`TT_PROBE_CONV_WRAPPERS=0` is main's path), awaiting
+  their card A/B (filed -1.4 ms a 4L chunk, kept at >= 1.0 ms of the DeltaNet part); Inkling's convolutions without an extra term (`short_conv::residual`) and
   Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
   **A hyper-connection boundary as one launch a unit (L1 dataflow Phase 4.0), probed (2026-12-22):** peer L1 reads
   hold at 16 KiB in a column of four (34 us for 768 KiB a unit), a hand-off ~1.5 us; concurrent multicasts serialise,

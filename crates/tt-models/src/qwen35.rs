@@ -1658,8 +1658,9 @@ impl<B: Backend> Layer<B> {
 pub(crate) struct Padding<B: Backend> {
     /// `[1, c, v_heads]`: set on the rows past the prompt's last.
     rows: Tensor<B, 3, Bool>,
-    /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token.
-    conv_rows: Tensor<B, 1, Int>,
+    /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token,
+    /// and their reads, made once a chunk for every DeltaNet layer.
+    conv_rows: crate::short_conv::Carry<B>,
 }
 
 /// What every layer of a fixed-shape step shares: where an attention layer writes and what it
@@ -2167,8 +2168,7 @@ impl<B: Backend> HybridCache<B> {
                             .greater(last.clone().expand([t]))
                             .reshape([1, t, 1])
                             .expand([1, t, vh]),
-                        conv_rows: self.positions.clone().narrow(0, 0, past)
-                            + last.clone().add_scalar(1).expand([past]),
+                        conv_rows: crate::short_conv::carry(&self.positions, last, past),
                     }
                 })
             }

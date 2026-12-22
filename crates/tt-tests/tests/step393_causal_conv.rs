@@ -17,12 +17,23 @@
 //! - **Padding:** the output's is undefined, the inputs' claims untouched; a ragged output
 //!   chained into a sum over columns is the oracle's sum.
 //!
+//! - **A column window read where it lies** (`Session::causal_conv_cols`): a slice of a wider
+//!   tensor's columns (Gated DeltaNet's convolution inputs, the first part of its joined input
+//!   projection) is the op on a copy of the slice, bit for bit, with no copy made.
+//! - **The padded chunk's carry as one op** (`Session::conv_carry`, `burn_tt::window_rows`): the
+//!   next state is the window's rows `last + 1 .. last + 1 + past`, bit for bit, whether they
+//!   come from `x` (from a column window too), from the state, or both (a chunk of fewer real rows
+//!   than the state), ragged columns included; through the models, the same state as the
+//!   composition's `select`s and `mask_where`, one op and nothing downloaded.
+//!
 //! **Negative controls:** the device's output is not the oracle's with the taps in reverse order
-//! (a wrong tap), at another dilation (a wrong shift), or after a zero state (a stale one); and an
-//! op the card does not take (five taps, a state of the wrong length, an I32 input) is refused
-//! before it runs.
+//! (a wrong tap), at another dilation (a wrong shift), or after a zero state (a stale one), nor
+//! the window's at another column offset; the carry's is not the window's rows one row on, nor
+//! with every row taken from `x`; and an op the card does not take (five taps, a state of the
+//! wrong length, an I32 input, a window off a tile column, a carry's indices of the wrong shape)
+//! is refused before it runs.
 use tt_kernels::{
-    causal_conv::Epilogue,
+    causal_conv::{carry_index, Cols, Epilogue},
     kind,
     session::{Session, TileChoice},
     sfpu::ops::{kind_sfpu, reference},
@@ -398,7 +409,7 @@ enum Model {
 
 mod models {
     use super::*;
-    use burn::tensor::{backend::Backend, DType, Int, Tensor, TensorData};
+    use burn::tensor::{backend::Backend, DType, Tensor, TensorData};
     use tt_models::short_conv;
 
     pub(super) fn up<B: Backend>(v: &[u32], shape: [usize; 3], d: &B::Device) -> Tensor<B, 3> {
@@ -421,7 +432,7 @@ mod models {
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
         taps: Tensor<B, 3>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         match model {
             Model::Silu => short_conv::silu(x, state, taps, carry),
@@ -442,7 +453,7 @@ mod models {
                     out = out + at(j) * tap(j);
                 }
                 *state = match carry {
-                    Some(rows) => padded.select(1, rows.clone()),
+                    Some(rows) => padded.select(1, rows.rows.clone()),
                     None => padded.narrow(1, t, (k - 1) * d),
                 };
                 burn::tensor::activation::silu(out)
@@ -453,67 +464,121 @@ mod models {
 
 /// The models' convolutions take the one op on `TtBackend` and on `Tt` (burn-fusion, a custom op
 /// in its stream), bit for bit the composition's outputs and next states, with and without a
-/// padded chunk's carried rows, and download nothing.
+/// padded chunk's carried rows (from `x`, or from the state and `x` for a chunk shorter than the
+/// state), and download nothing. Where `x` is a tile-aligned column slice of a wider tensor (the
+/// joined input projection's part), the convolution and the carry read it where it lies: no copy.
+/// A padded chunk's state is one op too.
 #[test]
 fn the_models_convolutions_take_the_one_op_bit_for_bit() {
-    use burn::tensor::{backend::Backend, Int, Tensor, TensorData};
+    use burn::tensor::{backend::Backend, Bool, Int, Tensor, TensorData};
     use burn_tt::{Tt, TtBackend, TtDevice};
+
+    /// Jobs that materialise a view (a copy of the slice).
+    fn copies() -> u64 {
+        burn_tt::device_time()
+            .iter()
+            .filter(|(k, _, _)| {
+                matches!(*k, "copy_blocks" | "repack" | "repack_many" | "split_row")
+            })
+            .map(|(_, n, _)| n)
+            .sum()
+    }
     use tt_tests::burn_device::{with_device, Config};
 
+    /// `[model, t, c, carried: the chunk's last real row, x's columns of a wider tensor: (its
+    /// width, the slice's first column)]`.
+    type Row = (Model, usize, usize, Option<usize>, Option<(usize, usize)>);
     fn run<B: Backend<Device = TtDevice>>(d: &TtDevice) {
-        for (model, t, c, padded) in [
-            (Model::Silu, 37, 70, false),
-            (Model::Silu, 64, 64, true),
-            (Model::Residual, 40, 48, true),
-            (Model::Dilated, 50, 40, false),
-            (Model::Dilated, 70, 40, true),
-        ] {
+        let rows_of: [Row; 9] = [
+            (Model::Silu, 37, 70, None, None),
+            (Model::Silu, 64, 64, Some(58), None),
+            (Model::Residual, 40, 48, Some(34), None),
+            (Model::Dilated, 50, 40, None, None),
+            (Model::Dilated, 70, 40, Some(64), None),
+            // A slice of the joined projection: the state from `x`, from both, a ragged edge.
+            (Model::Silu, 96, 64, Some(90), Some((160, 32))),
+            (Model::Silu, 40, 64, Some(0), Some((128, 64))),
+            (Model::Dilated, 70, 40, Some(3), Some((104, 64))),
+            (Model::Silu, 1024, 96, Some(700), Some((224, 0))),
+        ];
+        for (model, t, c, padded, wide) in rows_of {
             let (k, dil) = match model {
                 Model::Dilated => (4, 3),
                 _ => (4, 1),
             };
             let past = (k - 1) * dil;
+            let (width, first) = wide.unwrap_or((c, 0));
             let case = Case {
                 t,
-                c,
+                c: width,
                 k,
                 d: dil,
                 epilogue: Epilogue::None,
             };
-            let (x, st, w) = inputs(case, true);
+            let (x, _, _) = inputs(case, true);
+            let (_, st, w) = inputs(Case { c, ..case }, true);
             // A padded chunk's last real row, and the window rows after it that become the state.
-            let last = t - 6;
-            let rows: Vec<i64> = (0..past as i64).map(|m| (last + 1) as i64 + m).collect();
+            let rows: Option<Vec<i64>> =
+                padded.map(|last| (0..past as i64).map(|m| (last + 1) as i64 + m).collect());
             let go = |on: bool| {
                 burn_tt::set_causal_conv(on);
                 let mut state = models::up::<B>(&st, [1, past, c], d);
-                let carry = padded.then(|| {
-                    Tensor::<B, 1, Int>::from_data(TensorData::new(rows.clone(), [past]), d)
+                let carry = rows.as_ref().map(|rows| {
+                    burn_tt::WindowRows::new(Tensor::<B, 1, Int>::from_data(
+                        TensorData::new(rows.clone(), [past]),
+                        d,
+                    ))
                 });
                 // Every thread's counts: on `Tt` the op runs where the fusion stream runs it.
                 let count = |r: &burn_tt::Report, f: fn(&burn_tt::OpStat) -> u64| {
                     r.0.iter().map(f).sum::<u64>()
                 };
-                let convs = |r: &burn_tt::Report| r.op("conv/causal").map_or(0, |s| s.calls);
+                let stat = |r: &burn_tt::Report, op: &str| r.op(op).map_or(0, |s| s.calls);
+                // The wide tensor on the card (a mask fill of nothing keeps every bit), so the slice
+                // is a view of its buffer, as the joined projection's part is.
+                let mut xw = models::up::<B>(&x, [1, t, width], d);
+                if wide.is_some() {
+                    let none = TensorData::new(vec![false; t * width], [1, t, width]);
+                    xw = xw.mask_fill(Tensor::<B, 3, Bool>::from_data(none, d), 0.0);
+                    B::sync(d).unwrap();
+                }
+                let copied = copies();
                 let before = burn_tt::report();
+                let xs = xw.slice([0..1, 0..t, first..first + c]);
                 let y = models::step(
                     model,
-                    models::up::<B>(&x, [1, t, c], d),
+                    xs,
                     &mut state,
                     models::up::<B>(&w, [1, k, c], d),
                     carry.as_ref(),
                 );
                 B::sync(d).unwrap();
                 let after = burn_tt::report();
-                let ops = convs(&after) - convs(&before);
+                let delta = |op| stat(&after, op) - stat(&before, op);
                 let downloads = count(&after, |s| s.downloads) - count(&before, |s| s.downloads);
-                (models::host(y), models::host(state), ops, downloads)
+                let ops = (delta("conv/causal"), delta("conv/carry"));
+                let copied = copies() - copied;
+                (
+                    models::host(y),
+                    models::host(state),
+                    (ops, copied),
+                    downloads,
+                )
             };
-            let (y_on, s_on, ops, downloads) = go(true);
-            let (y_off, s_off, none, _) = go(false);
+            let (y_on, s_on, (ops, copied), downloads) = go(true);
+            let (y_off, s_off, (none, _), _) = go(false);
             burn_tt::set_causal_conv(true);
-            let what = format!("{model:?} t {t} c {c} carried {padded}");
-            assert_eq!((ops, none), (1, 0), "{what}: one op, and none turned off");
+            let what = format!("{model:?} t {t} c {c} carried {padded:?} of {wide:?}");
+            let carried = u64::from(padded.is_some());
+            assert_eq!(
+                (ops, none),
+                ((1, carried), (0, 0)),
+                "{what}: one op and the carry's, and none turned off"
+            );
+            // A slice the op and the carry read where it lies: no copy of it.
+            if wide.is_some() {
+                assert_eq!(copied, 0, "{what}: a copy of the slice");
+            }
             assert_eq!(downloads, 0, "{what}: downloads");
             assert_eq!(y_on, y_off, "{what}: the output against the composition");
             assert_eq!(s_on, s_off, "{what}: the state against the composition");
@@ -527,5 +592,166 @@ fn the_models_convolutions_take_the_one_op_bit_for_bit() {
     with_device(config, |d| {
         run::<TtBackend>(&d);
         run::<Tt>(&d);
+    });
+}
+
+/// `x`'s columns `first..first + c` of a `[t, width]` matrix.
+fn columns(x: &[u32], width: usize, first: usize, c: usize) -> Vec<u32> {
+    x.chunks(width)
+        .flat_map(|r| r[first..first + c].to_vec())
+        .collect()
+}
+
+/// A column window of a wider tensor is the op on a copy of it, bit for bit: in the middle of
+/// the tensor and at its ragged edge, every epilogue. The same window at another column offset
+/// is not (the window is where it says).
+#[test]
+fn a_column_window_is_read_where_it_lies() {
+    with_session(4, |s| {
+        for (case, width, first) in [
+            (CASES[5], 160, 64),
+            (CASES[3], 134, 64),
+            (CASES[7], 80, 32),
+            (CASES[4], 50 + 96, 96),
+        ] {
+            let wide = Case { c: width, ..case };
+            let (xw, _, _) = inputs(wide, true);
+            let (_, st, w) = inputs(case, true);
+            let x = columns(&xw, width, first, case.c);
+            let tx = s.upload_bits(&xw, case.t, width, Elem::F32).unwrap();
+            let ts = s.upload_bits(&st, case.past(), case.c, Elem::F32).unwrap();
+            let tw = s.upload_bits(&w, case.k, case.c, Elem::F32).unwrap();
+            let cols = Cols {
+                first,
+                cols: case.c,
+            };
+            let out = s
+                .causal_conv_cols(&tx, Some(cols), &ts, &tw, case.d, case.epilogue)
+                .unwrap();
+            let got: Vec<u32> = s
+                .download(&out)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            s.free(out).unwrap();
+            let want = oracle(case, &x, &st, &w);
+            if let Some(m) = first_mismatch(&got, &want, case.c) {
+                panic!("{case:?} of {width} from {first}: {m}");
+            }
+            let left = columns(&xw, width, first - 32, case.c);
+            assert_ne!(
+                got,
+                oracle(case, &left, &st, &w),
+                "{case:?}: the window one tile left"
+            );
+            // Off a tile column, or past the tensor: refused.
+            for bad in [
+                Cols {
+                    first: first + 16,
+                    ..cols
+                },
+                Cols {
+                    first: width,
+                    cols: 32,
+                },
+            ] {
+                assert!(s
+                    .causal_conv_cols(&tx, Some(bad), &ts, &tw, case.d, case.epilogue)
+                    .is_err());
+            }
+            for t in [tx, ts, tw] {
+                s.free(t).unwrap();
+            }
+        }
+    });
+}
+
+/// The carry's oracle: rows `rows` of the window `[state, x]`.
+fn window_rows(rows: &[i64], x: &[u32], st: &[u32], c: usize) -> Vec<u32> {
+    let window: Vec<u32> = st.iter().chain(x).copied().collect();
+    rows.iter()
+        .flat_map(|&r| window[r as usize * c..(r as usize + 1) * c].to_vec())
+        .collect()
+}
+
+/// The carry is the window's rows, bit for bit: all from `x` (a chunk's last rows, its first, a
+/// window of a wider `x`), from the state and `x` (a chunk of fewer real rows than the state), the
+/// state's 3 and 9 rows, whole and ragged columns, wide enough for several groups a unit.
+/// Rows one on, or every row from `x`, give another state; indices of the wrong shape are refused.
+#[test]
+fn the_carry_is_the_windows_rows_bit_for_bit() {
+    with_session(4, |s| {
+        // `(t, c, past, last, x's width and window's first column)`.
+        for (t, c, past, last, wide) in [
+            (64, 64, 3, 63, None),
+            (64, 64, 3, 2, None),
+            (64, 64, 3, 0, None),
+            (37, 70, 3, 20, None),
+            (1024, 96, 3, 1000, Some((224, 64))),
+            (70, 40, 9, 3, Some((104, 64))),
+            (70, 40, 9, 69, None),
+            (100, 600, 9, 50, Some((696, 96))),
+            (40, 33, 30, 10, None),
+        ] {
+            let (width, first) = wide.unwrap_or((c, 0));
+            let xw = data((t * 7 + c + past) as u64, t * width, true);
+            let st = data((t + c * 3 + past) as u64, past * c, true);
+            let x = columns(&xw, width, first, c);
+            let rows: Vec<i64> = (0..past as i64).map(|m| (last + 1) as i64 + m).collect();
+            let tx = s.upload_bits(&xw, t, width, Elem::F32).unwrap();
+            let ts = s.upload_bits(&st, past, c, Elem::F32).unwrap();
+            let cols = wide.map(|_| Cols { first, cols: c });
+            let mut carry = |index: &[i32]| -> Vec<u32> {
+                let bits: Vec<u32> = index.iter().map(|&v| v as u32).collect();
+                let ti = s.upload_bits(&bits, past + 2, 32, Elem::I32).unwrap();
+                let out = s.conv_carry(&tx, cols, &ts, &ti).unwrap();
+                assert_eq!(out.pad(), Pad::Undefined, "a carry's padding");
+                let got = s
+                    .download(&out)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                s.free(out).unwrap();
+                s.free(ti).unwrap();
+                got
+            };
+            let what = format!("t {t} c {c} past {past} last {last} of {wide:?}");
+            let got = carry(&carry_index(&rows));
+            let want = window_rows(&rows, &x, &st, c);
+            if let Some(m) = first_mismatch(&got, &want, c) {
+                panic!("{what}: {m}");
+            }
+            // Negative controls: the rows one on (where there is one more), and every row from `x`.
+            if last + 1 < t {
+                let on: Vec<i64> = rows.iter().map(|r| r + 1).collect();
+                assert_ne!(carry(&carry_index(&on)), want, "{what}: rows one on");
+            }
+            if (last as i64 + 1) < past as i64 {
+                let mut all_x = carry_index(&rows);
+                for p in 0..past {
+                    for col in 0..32 {
+                        all_x[p * 32 + col] = col as i32 + 32;
+                    }
+                }
+                assert_ne!(carry(&all_x), want, "{what}: every row from x");
+            }
+            for t in [tx, ts] {
+                s.free(t).unwrap();
+            }
+        }
+        // Indices of the wrong shape, a state of more rows than the index tile holds: refused.
+        let x = s.upload(&vec![1.0; 64 * 32], 64, 32).unwrap();
+        let st3 = s.upload(&vec![1.0; 3 * 32], 3, 32).unwrap();
+        let st31 = s.upload(&vec![1.0; 31 * 32], 31, 32).unwrap();
+        let i4 = s.upload_bits(&vec![0; 4 * 32], 4, 32, Elem::I32).unwrap();
+        let i5 = s.upload_bits(&vec![0; 5 * 32], 5, 32, Elem::I32).unwrap();
+        let f5 = s.upload(&vec![0.0; 5 * 32], 5, 32).unwrap();
+        let i33 = s.upload_bits(&vec![0; 33 * 32], 33, 32, Elem::I32).unwrap();
+        assert!(s.conv_carry(&x, None, &st3, &i4).is_err());
+        assert!(s.conv_carry(&x, None, &st3, &f5).is_err());
+        assert!(s.conv_carry(&x, None, &st31, &i33).is_err());
+        assert!(s.conv_carry(&x, None, &st3, &i5).is_ok());
     });
 }
