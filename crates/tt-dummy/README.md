@@ -52,7 +52,7 @@ its `BENCH` records' `block_cache`) and pins the copy, so nothing reaches the ca
   with `units`, `entries` and `entries_busiest`, `programs`/`programs_busiest` and their bytes
   (what the op added to the capture: `trace::OpCost`), `barrier`, `gddr_read`, `gddr_write`,
   `l1_bytes`, `unit_bytes_busiest`, `flops` (products built by `matmul_dram_inner`; other product
-  paths report none yet), `stamps` (what a profile would add), and `est_us`.
+  paths report none yet) and `sfpu_flops` (those of them on the SFPU), `stamps` (what a profile would add), and `est_us`.
 
 `plan.json`: the bench, commit, fixture, block file, unanswered questions and each trace's totals.
 
@@ -61,8 +61,8 @@ the op's busiest unit by its core and kind (`load.kinds_busiest`), plus each ste
 a record's expansion (`load.b_run`/`nc_run`). B's prices are the mover's measured cycles (a GDDR read 0.309 us
 with its wait for room, an L1 move 0.293, a copy 0.183, a credit 0.179, a record's step 0.20); NC's are fitted
 (a write 0.310, a record 0.709, a credit 3.31, which stands for waiting on a producer). `bytes` is 0.0024 us a
-KB of the card's GDDR traffic and 0.0468 a KB of the busiest unit's L1 bytes; `op_us` is 1.41 and the peak 663
-TFLOP/s. Calibrated on 2026-12-22 against profile `1797911835`
+KB of the card's GDDR traffic and 0.0468 a KB of the busiest unit's L1 bytes; `op_us` is 1.41. Arithmetic is the
+Matrix Unit's FLOPs at 663 TFLOP/s plus the SFPU's (`sfpu_flops`, F32 products summed on the vector unit) at 0.465. Calibrated on 2026-12-22 against profile `1797911835`
 ([profiling.md](../../docs/learnings/profiling.md#why-did-the-plan-predict-a-gain-the-card-did-not-give)).
 Earlier priors priced every entry alike and are not comparable: until 2026-12-19 `op_us` and `move_us` were
 missing (2.4x low on Inkling's chunks), and until 2026-12-22 the estimate was ~30% low on Qwen4's 1,024-row
