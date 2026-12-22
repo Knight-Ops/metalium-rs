@@ -2448,6 +2448,10 @@ timing):
   `Last` on each row's second `PACR`, the chunk's next tile 128 B right by output Z (`ZW_REG_1_Zstride` = 128). Pitches
   256 B and 8,192 B. **218.6 cycles a tile (1.18x)**. ttsim refuses its single-interface masks and the output Z
   (divergence rows 111, 112): silicon-only.
+- **A copy kernel that untilizes a tile at a time, T0 straight to T2** (`index::DenseBuild::Packer`, 2026-12-22,
+  `step368_dense_select` on card 0, runs `1797947860`-`1797947938`): T0 unpacks each tile into `Dst` (rows 0 and 64 in turn), T2 packs it
+  untilized at its column at a 2 KB pitch (16 tile columns), joined by two semaphores with T1 idle. T0 sets `Dst` to
+  F32 itself: a BF16 op before it can leave `Dst` 16-bit, and T0 runs ahead of T2. Bit for bit B's `UNTILIZE`.
 - **The untilize inside a product's pack role** (`matmul::PackLayout::Rows`, 2026-12-22, `step361_rows_combine` on card 0,
   runs `1797922304`-`1797922311`): one tile at a time, the run's first output with the whole configuration at the
   run's pitch and each later output changing only `L1_Dest_addr` (128 B right), behind the same half-sync semaphores as

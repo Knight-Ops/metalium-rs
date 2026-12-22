@@ -117,6 +117,9 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
   a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
+  - [x] Phase 1's dense copy built on the core (2026-12-22, `step368_dense_select` on card 0): each source tile read
+    once and untilized on the unit, rows written in pieces of up to 2 KB; Qwen4 4L chunk replay -1.66% on the card
+    clock, the dispatch's copy 0.548 -> 0.081 ms a layer-chunk, the same table.
   - [x] Phase 2 stages 1-2, the MoE combine from a `down` written as dense rows (2026-12-22, `step361_rows_combine`
     on card 0; Qwen4 4L chunk replay -1.99% on the card clock, the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms).
   - [x] Stage 3: the combine as one op (tileize into `Dst`, SFPU sum in pick order, face-order pack; 2026-12-22,

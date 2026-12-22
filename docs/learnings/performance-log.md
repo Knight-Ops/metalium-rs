@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the dense copy built on the core, four layers, kept](#qwen4-35b-a3b-the-dense-copy-built-on-the-core-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the copy behind every dense select reads each tile once and writes rows of up to 2 KB: 0.548 -> 0.081 ms a layer-chunk at the MoE dispatch; the chunk replay -1.66% on the card clock, the same bits |
 | [Qwen4-35B-A3B: the MoE combine as one op, four layers, kept](#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | row layout stage 3: the combine 1.47 -> 0.48 ms a layer-chunk (eight selects and seven adds become one op); the chunk replay -2.60% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept](#qwen4-35b-a3b-the-moe-combine-from-a-down-written-as-dense-rows-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | row layout stages 1-2: the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms for its row writes; the chunk replay -1.99% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
@@ -600,6 +601,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the dense copy built on the core, four layers, kept (2026-12-22, card 0)
+
+Every dense select (row layout Phase 1: the MoE dispatch's `x` and weight selects, attention's index select) first
+copies its table with rows laid dense (`Session::dense_rows`). The copy wrote 64-byte face rows and read each source
+tile about eight times: at Qwen4's 1,024-row chunk the dispatch's copy of `x` (8 MB) made 131,072 writes and read 74 MB,
+0.55 ms a layer-chunk against a bytes floor of 0.16 ms, bound by NC (writer 192 us, credits 169 us). Now each unit's
+tiles are cut into blocks of up to 16 tile columns: B reads each tile once, a copy kernel lays them out as rows on the
+unit (T0 unpacks to `Dst`, T2 packs untilized at a 2 KB pitch), and NC writes each row's piece of its slot in one write.
+The table's layout and bytes are unchanged, so no consumer changed. On ttsim, which refuses the packer untilize, B's
+`UNTILIZE` lays the rows out, with the same reads and writes. Gate `step368_dense_select` (the table against the host's
+layout in both forms, a shifted column as negative control, Inkling's dispatch shapes; card 0, runs `1797947860`-`1797947938`).
+
+Prediction (filed before building): the copy 0.55 -> 0.06-0.10 ms a layer-chunk, -1.2 to -1.4% of the four-layer chunk
+replay; kill under -1.0%, the copy over 0.2 ms, a refusal or spill, or any dense select not bit for bit.
+
+The stage 3 screen's conditions, A B B A on card 0, A stage 3 (`ec59307f`), B this change; the same tokens in all four
+arms. Per layer-chunk (profiles `1797948047` A1, `1797948261` B1, `1797948586` B2, `1797948798` A2):
+
+| | A (face-row copy) | B (copy on the core) | change |
+|---|---|---|---|
+| the chunk replay on the card, four layers, ms | 144.6 / 144.6 | 142.2 / 142.2 | **-1.66%** |
+| the dispatch's copy, ms | 0.548 / 0.548 | 0.081 / 0.080 | -0.467 |
+| its writes; busiest unit's NC entries | 131,072; 1,195 | 7,680; 98 | |
+| its reads | 74 MB | 12 MB | |
+| attention's index select (the same copy), ms | 0.145 / 0.145 | 0.052 / 0.052 | -0.093 |
+| the `dispatch` section, ms | 2.494 / 2.499 | 2.027 / 2.025 | -0.471 |
+
+**Kept**, above its filed range: attention's index select takes the same copy and gained too (0.37% of the chunk).
+The copy is now 2x its bytes floor (0.04 ms). The x select itself (0.95 ms a layer-chunk) is next: the grouped product
+reading its rows by index from this table.
 
 ## Qwen4-35B-A3B: the MoE combine as one op, four layers, kept (2026-12-22, card 0)
 
