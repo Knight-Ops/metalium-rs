@@ -781,6 +781,24 @@ is resident. It adds to the plan the fit alone chooses: nothing that plan holds 
 - What is left out after this is bound by the region's size: one limit for the whole trace, set by
   its neediest op ([roadmap](../plans/roadmap.md)).
 
+### Below the region: what it leaves out, in the ops' own room (L1 dataflow 1B, 2026-12-22, opt-in)
+
+The region is one limit for a whole trace, set by its neediest op; most ops reach far less of the arena. `Plan::place_below`
+(`Session::set_residency_below`, `TT_RESIDENCY_BELOW=1`, off by default) keeps what the region left out, for room, under the
+region instead: each tensor at a depth where it clears the `l1_top` of every op it lives across (each op's own envelope, not
+the trace's). Only owner-local tensors (each unit reads only tiles it wrote itself), never a held row, and only where the
+planned capture lays its ops out as the plan pass did (a region above `DATA`, or one the pass kept).
+
+- **Checked twice.** `Plan::check` refuses a tensor in an op's scratch (`Hazard::OverlapsOpScratch`) or one read off its
+  writer's unit (`Hazard::NotOwnerLocal`). The planned capture compares each op's `l1_top` to what is kept below while it
+  runs, before barriers join ops into runs (a joined run's index is not the graph's op), and refuses by name.
+- **The gate** (`step411_residency_below`, ttsim): a fixed 4 KiB region that holds nothing; two tensors kept below it, bit
+  for bit over a capture and two replays, 1,335,296 GDDR bytes against 2,408,448 plain. The negative control moves one into
+  its writer's buffers: refused by `Plan::check` and by the capture; captured anyway, other bits.
+- **Dry run** (dummy engine, one card, `685d178a` with the change, before the fused convolution; Qwen4's four layers, 1,024-row chunk, cache 9,216,
+  performance contract, pinned blocks): the chunk's estimate 119.94 -> 117.57 ms (-2.0%), 0.53 GB fewer read and 0.50 GB
+  fewer written, 606 runs against 607.
+
 ### Later phases
 
 5. **Sub-traces on the plan** (`layer-sub-traces.md`, 5b): one stored layer whose only arguments are GDDR references.
