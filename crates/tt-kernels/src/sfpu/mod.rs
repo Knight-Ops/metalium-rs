@@ -169,11 +169,15 @@ pub struct Program {
     /// The tensor rows of a tile a whole-tile row loop runs over ([`with_rows`]): 32, or
     /// fewer for a program built for tiles whose rows past these are padding.
     rows: u32,
+    /// Built for tiles of which only column 0 is computed ([`with_col0`]).
+    col0: bool,
 }
 
 std::thread_local! {
     /// The row limit programs built now take ([`with_rows`]).
     static ROWS: std::cell::Cell<u32> = const { std::cell::Cell::new(32) };
+    /// Whether programs built now compute column 0 alone ([`with_col0`]).
+    static COL0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `f`'s programs, built for tiles of which only the first `rows` (1..=32) tensor rows are
@@ -192,6 +196,23 @@ pub fn with_rows<R>(rows: u32, f: impl FnOnce() -> R) -> R {
 /// The row limit programs built now take ([`with_rows`]): 32 outside it.
 pub(crate) fn row_limit() -> u32 {
     ROWS.with(|r| r.get())
+}
+
+/// `f`'s programs, built for tiles of which only column 0 is read: each whole-tile row loop runs only
+/// the row groups that hold it (face 0's and face 2's even-column loads, 8 of 32: the bases
+/// [`Program::broadcast_col0`] reads), unrolled; the other columns of the output are left as `Dst`
+/// held them. Only for a lanewise kind (`ops::row_limited`), whose computed lanes then keep their
+/// bits, and whose every reader reads column 0 alone (a column broadcast, a column's state).
+pub fn with_col0<R>(f: impl FnOnce() -> R) -> R {
+    let old = COL0.with(|c| c.replace(true));
+    let out = f();
+    COL0.with(|c| c.set(old));
+    out
+}
+
+/// Whether programs built now compute column 0 alone ([`with_col0`]).
+pub(crate) fn col0() -> bool {
+    COL0.with(|c| c.get())
 }
 
 impl Default for Program {
@@ -218,6 +239,7 @@ impl Program {
             policy,
             repeats: Vec::new(),
             rows: ROWS.with(|r| r.get()),
+            col0: col0(),
         };
         // `SFPENCC_MOD1_EI | SFPENCC_MOD1_RI`, both immediate bits set.
         p.push(encode::sfpencc(3, 0, 2 | 8).unwrap());
@@ -804,6 +826,7 @@ impl Program {
             policy: self.policy,
             repeats: Vec::new(),
             rows: self.rows,
+            col0: self.col0,
         };
         body(&mut b, 0);
         assert_eq!(
@@ -826,9 +849,14 @@ impl Program {
                 .first()
                 .is_some_and(|i| !i.stalls_automatically_after_mad());
         let fits = b.ins.len() + usize::from(wraps_nop) <= frontend::REPLAY_BUFFER as usize;
-        if rows == 64 && self.rows < 32 {
-            // Built for tiles of `self.rows` rows ([`with_rows`]): their row groups, unrolled.
-            for o in reduce::row_offsets(self.rows) {
+        if rows == 64 && (self.rows < 32 || self.col0) {
+            // Built for tiles of `self.rows` rows ([`with_rows`]), or for column 0 alone
+            // ([`with_col0`]): their row groups, unrolled.
+            let col0 = self.col0;
+            for o in reduce::row_offsets(self.rows)
+                .into_iter()
+                .filter(|o| !col0 || (o % 4 == 0 && o % 32 < 16))
+            {
                 body(self, o);
             }
             self.loops.push(LoopForm::Unrolled { body: b.ins.len() });

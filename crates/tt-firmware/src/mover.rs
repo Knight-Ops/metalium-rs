@@ -2413,11 +2413,17 @@ const IS_CALL: u32 = u32::MAX;
 
 static mut CALL_BASE: u32 = 0;
 static mut PAIR_ACTIVE: bool = false;
+#[link_section = ".local"]
 static mut TRACE_DEPTH: u32 = 0;
+// These four are in local data RAM: not in L1, where the profile image has few bytes left, and
+// written at start (`run`), as nothing initialises local data RAM.
 /// `BARRIER` entries the outermost traced list has run (`dm::TRACE_WINDOW`), and that list's window.
+#[link_section = ".local"]
 static mut TRACE_BARRIERS: u32 = 0;
+#[link_section = ".local"]
 static mut TRACE_WINDOW: (u32, u32) = (0, 0);
 /// A replay ([`call`]) is running: its chunks are lists of one stamped scope, not each its own.
+#[link_section = ".local"]
 static mut IN_CALL: bool = false;
 
 /// Whether stamps now fall inside the scope's window (`dm::TRACE_WINDOW`): every stamp the mover
@@ -3111,6 +3117,15 @@ pub extern "Rust" fn firmware_main() -> ! {
     unsafe {
         PUMP_ERROR = 0;
         READ_MARKED = noc::read_bytes();
+    }
+    if STAMPS {
+        // SAFETY: as `pump_slot`; before the first list.
+        unsafe {
+            TRACE_DEPTH = 0;
+            TRACE_BARRIERS = 0;
+            TRACE_WINDOW = (0, 0);
+            IN_CALL = false;
+        }
     }
     let mut stalls = noc::stalls();
     loop {

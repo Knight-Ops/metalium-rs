@@ -8,3 +8,5 @@ larger expert reads	%	-3.9	-3.3	-3.3	prefill
 256 to 512 rows	%	-15.4	-12	-10	Qwen4, four layers, one card, 8,192 tokens: prefill at twice the chunk
 product cut into 86 chunks	us	400.4	117.3	117.3	Qwen4, 256-row chunks: one op, with a product of 8x256x1 tiles in blocks of 1x3x1 (eight such ops, 395 to 401 us)
 residency below	%	-0.31	-2.0	-2.0	Qwen4, four layers, 1,024-row chunks: tensors kept in L1 below the residency region (L1 dataflow 1B), moved within L1 in place of read from GDDR, the same entries
+R1g stage 1, delta rule	ms	1.84	-1.12	-1.12	Qwen4, four layers, 1,024-row chunks: the delta rule reads Kd^T from Kd transposed (READ_RUN bit 3) in place of a copy; deltanet.rule, which the mover transposes tile by tile in software
+R1g stage 1, prefill	%	-0.86	-2.9	-2.9	the same change and the heads normed in place, the whole chunk

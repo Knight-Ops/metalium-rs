@@ -1435,7 +1435,7 @@ impl<B: Backend> Conv<B> {
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         let taps = self
             .taps
@@ -1455,7 +1455,7 @@ impl<B: Backend> KvConv<B> {
         x: Tensor<B, 3>,
         input: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         let k = cfg.conv_kernel;
         let prepared = match &self.taps {
@@ -1649,7 +1649,7 @@ impl<B: Backend> Attention<B> {
         v_in: Tensor<B, 3>,
         kv: &mut dyn KvSlot<B>,
         conv: [&mut Tensor<B, 3>; 2],
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
         ones: &Ones<B>,
     ) -> Tensor<B, 3> {
@@ -1826,7 +1826,7 @@ impl<B: Backend> Inkling<B> {
         messages: Option<&[Tensor<B, 3>; 4]>,
         kv: &mut dyn KvSlot<B>,
         convs: &mut Convs<B>,
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
         let cfg = &self.config;
@@ -1962,7 +1962,7 @@ impl<B: Backend> Inkling<B> {
         x: Tensor<B, 3>,
         kv: &mut [Box<dyn KvSlot<B> + '_>],
         convs: &mut [Convs<B>],
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
         self.decode_tapped(x, kv, convs, carry, at, &[], &mut Vec::new())
@@ -1977,7 +1977,7 @@ impl<B: Backend> Inkling<B> {
         x: Tensor<B, 3>,
         kv: &mut [Box<dyn KvSlot<B> + '_>],
         convs: &mut [Convs<B>],
-        carry: Option<&Tensor<B, 1, Int>>,
+        carry: Option<&crate::short_conv::Carry<B>>,
         at: &RelativeIndex<B>,
         taps: &[usize],
         taps_out: &mut Vec<Tensor<B, 3>>,
@@ -3221,8 +3221,7 @@ impl<B: Backend> Inkling<B> {
         // The convolutions carry the inputs that end at the prompt's last token: rows
         // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
         let past = self.config.conv_kernel - 1;
-        let carry =
-            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
+        let carry = crate::short_conv::carry(&cache.positions, &last, past);
         let x = {
             let _s = section::<B>(&tokens.device(), "embed");
             self.embed(tokens)
@@ -3339,7 +3338,7 @@ enum FixedAt<B: Backend> {
     /// chunk that continues the state, the prompt started apart), read logits from row
     /// `last`.
     Chunk {
-        carry: Tensor<B, 1, Int>,
+        carry: crate::short_conv::Carry<B>,
         fresh: Option<Tensor<B, 1, Int>>,
         last: Tensor<B, 1, Int>,
     },

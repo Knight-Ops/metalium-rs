@@ -101,7 +101,23 @@ fn case(
     one_row: bool,
     seed: u64,
 ) -> Case {
-    let dim = 32;
+    case_dim(d, kv, groups, t, len, lb, at, one_row, seed, 32)
+}
+
+/// [`case`] with heads of `dim`.
+#[allow(clippy::too_many_arguments)]
+fn case_dim(
+    d: &burn_tt::TtDevice,
+    kv: usize,
+    groups: usize,
+    t: usize,
+    len: usize,
+    lb: usize,
+    at: usize,
+    one_row: bool,
+    seed: u64,
+    dim: usize,
+) -> Case {
     let m = groups * t;
     // Resident before the op (as `step332`'s): an op reads what the device holds.
     let f = |x: Vec<f32>, s: [usize; 4]| {
@@ -122,7 +138,7 @@ fn case(
     };
     Case {
         what: format!(
-            "{kv} key/value heads of {groups}, {t} rows at {at}, {len} positions in blocks of {lb}{}",
+            "{kv} key/value heads of {groups} of {dim}, {t} rows at {at}, {len} positions in blocks of {lb}{}",
             if one_row { ", one mask row" } else { "" }
         ),
         kv,
@@ -312,6 +328,57 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
                 "{}: a merge without its last piece gave the same rows",
                 c.what
             );
+        })
+    })
+}
+
+/// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, always taken): the scale
+/// folded into the queries where it is a power of two (heads of 64: `1/8`), the combine's column
+/// steps in column 0 alone, the exponentials over non-positive arguments with their lower range
+/// check alone, `a` and `c` made whole tiles once a head (the `O` rescale and `L`'s update hold
+/// each head's tile). Each case within the op's bound of the exact combine ([`check`]), heads of
+/// 64 among them (the folded scale) and the split chains. (Bit for bit the untrimmed steps: held
+/// against them in all five cases, and by identical tokens in every arm of the card A/B, before the
+/// untrimmed steps and their knob were deleted; `docs/learnings/performance-log.md`.)
+///
+/// **Negative controls** (`probe_attn_trim_wrong`): the `O` rescale, whose every column is read,
+/// computed in column 0 alone, and by the first head's `c` for every head, change the bits.
+#[test]
+fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
+    use tt_kernels::attention::probe_attn_trim_wrong;
+    with_device(config(), |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let cases = [
+                case(&d, 2, 4, 64, 256, 64, 120, false, 3),
+                case(&d, 2, 2, 32, 256, 64, 150, true, 7),
+                case(&d, 2, 4, 96, 256, 64, 120, false, 11),
+                case_dim(&d, 2, 4, 64, 256, 64, 120, false, 13, 64),
+                case_dim(&d, 2, 2, 96, 256, 64, 150, true, 17, 64),
+            ];
+            let bits = |c: &Case, mode| {
+                probe_attn_trim_wrong(mode);
+                let (out, jobs) = online(c, &c.mask);
+                probe_attn_trim_wrong(0);
+                assert!(jobs > 0, "{}: not one op", c.what);
+                out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            };
+            for c in &cases {
+                check(c, &d);
+                let right = bits(c, 0);
+                for (mode, what) in [
+                    (1, "the O rescale in column 0 alone"),
+                    (2, "the O rescale by the first head's c for every head"),
+                ] {
+                    let wrong = bits(c, mode);
+                    let changed = wrong.iter().zip(&right).filter(|(a, b)| a != b).count();
+                    println!(
+                        "MEASURE {}: {what} changed {changed} of {}",
+                        c.what,
+                        wrong.len()
+                    );
+                    assert!(changed > 0, "{}: {what} left the bits", c.what);
+                }
+            }
         })
     })
 }

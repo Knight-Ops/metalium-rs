@@ -963,3 +963,79 @@ fn broadcast_traces_read_changed_rhs_without_materialization() {
         });
     }
 }
+
+/// Under `ElementwiseMode::Matrix` a shape the matrix route does not take is declined, not refused
+/// (`burn_tt::ops::matrix_float_op`): a broadcast on the left (mul, add, sub) and an F32 operand
+/// beside a BF16 one ran into an `assert!` and panicked. Now each takes the generic path, which
+/// builds a shape the route does take (the broadcast swapped to the right or expanded, the BF16
+/// operand widened), and equals burn-flex. Small integers, exact on either unit. Equal shapes
+/// still take the matrix route (`Report::matrix_eltwise`, the route's own count).
+#[test]
+fn matrix_mode_declines_left_broadcasts_and_mixed_dtypes() {
+    use burn::tensor::{bf16, Tensor, TensorData};
+    use burn_flex::{Flex, FlexDevice};
+    use burn_tt::{ElementwiseMode, SrcPrecision, TtBackend};
+    use tt_tests::burn_device::{with_device, Config};
+    let (m, n) = (40, 70);
+    let ints = |seed: usize, len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7 + seed) % 9) as f32 - 4.0)
+            .collect()
+    };
+    let flex = |v: &[f32], shape: [usize; 2]| {
+        Tensor::<Flex, 2>::from_data(TensorData::new(v.to_vec(), shape), &FlexDevice)
+    };
+    let values = |t: Tensor<TtBackend, 2>| t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+    let want = |t: Tensor<Flex, 2>| t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+    with_device(
+        Config {
+            elementwise: ElementwiseMode::Matrix {
+                precision: SrcPrecision::Tf32,
+                fidelity: Fidelity::HiFi4,
+            },
+            tiles: Some(TileChoice::Count(2)),
+            ..Config::default()
+        },
+        |d| {
+            let (row, full) = (ints(1, n), ints(2, m * n));
+            let tt = |v: &[f32], shape: [usize; 2]| {
+                Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), shape), &d)
+            };
+            // A broadcast on the left: `[1, n] (op) [m, n]`.
+            for (name, f, g) in [
+                (
+                    "mul",
+                    (|a: Tensor<TtBackend, 2>, b: Tensor<TtBackend, 2>| a * b)
+                        as fn(Tensor<TtBackend, 2>, Tensor<TtBackend, 2>) -> Tensor<TtBackend, 2>,
+                    (|a: Tensor<Flex, 2>, b: Tensor<Flex, 2>| a * b)
+                        as fn(Tensor<Flex, 2>, Tensor<Flex, 2>) -> Tensor<Flex, 2>,
+                ),
+                ("add", |a, b| a + b, |a, b| a + b),
+                ("sub", |a, b| a - b, |a, b| a - b),
+            ] {
+                let got = values(f(tt(&row, [1, n]), tt(&full, [m, n])));
+                let expected = want(g(flex(&row, [1, n]), flex(&full, [m, n])));
+                assert_eq!(got, expected, "{name} with a broadcast on the left");
+            }
+            // An F32 operand beside a BF16 one (exact in BF16: small integers).
+            let packed: Vec<bf16> = full.iter().map(|&x| bf16::from_f32(x)).collect();
+            let b16 = Tensor::<TtBackend, 2>::from_data(TensorData::new(packed, [m, n]), &d);
+            let got = values(tt(&full, [m, n]) + b16.clone());
+            let expected = want(flex(&full, [m, n]) + flex(&full, [m, n]));
+            assert_eq!(got, expected, "F32 + BF16");
+            let got = values(tt(&full, [m, n]) * b16);
+            let expected = want(flex(&full, [m, n]) * flex(&full, [m, n]));
+            assert_eq!(got, expected, "F32 * BF16");
+            // Equal shapes still take the matrix route.
+            let (out, report) =
+                burn_tt::with_report(|| values(tt(&full, [m, n]) * tt(&row.repeat(m), [m, n])));
+            let routed = report.op("float_mul").map_or(0, |s| s.matrix_eltwise);
+            assert_eq!(
+                routed, 1,
+                "an equal-shape mul did not take the matrix route"
+            );
+            let expected = want(flex(&full, [m, n]) * flex(&row.repeat(m), [m, n]));
+            assert_eq!(out, expected, "equal-shape mul");
+        },
+    );
+}

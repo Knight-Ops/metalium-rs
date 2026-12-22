@@ -468,6 +468,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     where the chain fuser sees the whole composition in one block, and the two differ in bits (`step194`). The same model
     on `Tt` then differs with what runs around it (Inkling's halves oracle: 6 of 19 rows, up to 8.7e-4). Fix: the
     composition always replaced (or the native sigmoid reached without it), gated by a stream where it straddles blocks.
+    **Found 2026-12-22** (Qwen4's hyper injection weights, `BURN_FUSION_LOG=full`): an op no fuser takes (a product, a
+    slice) opens a block that closes every fuser, and while another block of the stream is still open that block goes
+    on taking the ops reading its result, so a composition after it runs as its eight ops. `burn_tt::sigmoid` reaches
+    the native sigmoid without the composition (one custom op on `Tt`), gated by `step425_tt_native_sigmoid` in such a
+    stream; Qwen4's one stranded site uses it. Left: a general fix in the stream (any model's sigmoid after such a block).
 
 ## Models: what is left beyond W5
 
@@ -526,9 +531,17 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   **A short causal convolution is one op (2026-12-22):** the DeltaNet's and the PLE layer's convolutions
   (`tt_kernels::causal_conv`, taps shifted by unpacker 0's input counters, the window never built), bit for bit the
   composition; four layers' 8k prefill -9.9% at 1,024-row chunks ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0)).
-  Open: n > 1, BF16 inputs, the op reading its input as a strided slice (167 us of copy a DeltaNet layer-chunk) and a
-  padded chunk's state carry as one row select (258 us); Inkling's convolutions without an extra term (`short_conv::residual`) and
+  Open: n > 1, BF16 inputs. **Its slice read where it lies and a padded chunk's carry as one op (2026-12-22)**
+  (`causal_conv::Cols`, `Session::conv_carry`, `burn_tt::window_rows`): 8k prefill -0.79% at 4L, the DeltaNet part 1.02
+  ms a chunk against the 1.0 ms line (~1.04% at 40 layers), kept at the line on one run an arm ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0)).
+  Still a copy: the unpadded chunk's state shift (`conv_state_shift`) materialises the slice when no carry is given. Inkling's convolutions without an extra term (`short_conv::residual`) and
   Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
+  **The online attention's SFPU steps trimmed (2026-12-22):** the scale folded into the queries (a power of two),
+  the combine's column steps in column 0 alone, exp over non-positive arguments with its lower check alone, `a` and `c`
+  whole once a head: a block job executes 34% fewer SFPU instructions, bit for bit; op 514 -1.675 ms, the four-layer
+  chunk -1.71 ms (-1.2%) on the card ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-online-attentions-sfpu-steps-trimmed-bit-for-bit-four-layers-kept-2026-12-22-card-1)).
+  Killed beside it: the gather pipelined under the kernels (G3, failed-approaches). Next for the op: skipping dead
+  blocks' work (`SKIP_IF`), and the score steps' SFPU work.
   **A hyper-connection boundary as one launch a unit (L1 dataflow Phase 4.0), probed (2026-12-22):** peer L1 reads
   hold at 16 KiB in a column of four (34 us for 768 KiB a unit), a hand-off ~1.5 us; concurrent multicasts serialise,
   so each unit reads its own weights ([log](../learnings/performance-log.md#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0)).

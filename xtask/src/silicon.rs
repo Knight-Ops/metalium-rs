@@ -472,6 +472,9 @@ pub const SMOKE: &[&str] = &[
     "step193_fusion_decode_trace::",
     // Burn's default sigmoid, silu and silu(gate) * up fused on `Tt` (kernel-fusion.md Phase 2).
     "step194_fused_sigmoid_silu::",
+    // `burn_tt::sigmoid`: the native sigmoid on `Tt` where the stream strands Burn's composition
+    // after a block no fuser takes (Qwen4's hyper injection weights).
+    "step425_tt_native_sigmoid::",
     // RMSNorm up to its scale as one kernel on `Tt` (decode-small-ops.md S3).
     "step195_fused_rms_norm::",
     // RMSNorm's statistic over only the row groups a tile row's rows occupy (decode-small-ops.md S3).

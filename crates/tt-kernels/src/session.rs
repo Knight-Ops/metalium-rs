@@ -1146,6 +1146,8 @@ pub struct Session<T: Transport> {
     pending_flops: u64,
     /// [`Session::pending_flops`] times each product's phases ([`trace::OpCost::flop_phases`]).
     pending_flop_phases: u64,
+    /// Of [`Session::pending_flops`], those on the SFPU ([`trace::OpCost::sfpu_flops`]).
+    pending_sfpu_flops: u64,
     /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
     /// as unanswered and runs what a failed measurement runs.
     measurement: bool,
@@ -3555,6 +3557,7 @@ fn op_stamps(
         options(Detail::Release),
     ];
     let mut count = [0u32; DETAILS];
+    debug_assert_eq!(details.len() + 1, DETAILS);
     let mut log_words = 0u32;
     let mut nc_words = 0u32;
     let mut add = |entries: &[[u32; 8]]| {
@@ -3616,6 +3619,10 @@ fn op_stamps(
     }
     count[2] += crate::profile_mode::batch_log_cost(log_words);
     count[2] += crate::profile_mode::nc_log_cost(nc_words);
+    // Tile counters at the default detail: its stamps, and NC's log.
+    let ops = count[Detail::Ops as usize];
+    count[crate::profile_mode::OPS_WITH_COUNTERS] =
+        ops + crate::profile_mode::nc_log_cost(nc_words);
     count.map(|c| c + fetches + waits)
 }
 
@@ -3878,6 +3885,7 @@ impl<T: Transport> Session<T> {
             measurement: true,
             pending_flops: 0,
             pending_flop_phases: 0,
+            pending_sfpu_flops: 0,
             // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
             // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
@@ -4186,7 +4194,7 @@ impl<T: Transport> Session<T> {
         let counters = self
             .profiler
             .as_ref()
-            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .filter(|p| p.options.logs_nc())
             .and_then(|p| p.options.counters);
         let profile_generation = (self.units[0]
             .resident
@@ -4432,26 +4440,28 @@ impl<T: Transport> Session<T> {
             (events, _) => events?,
         };
         // The pipeline detail's batch log (`dm::BATCH_LOG`), read with the stamps that name its
-        // records and emptied for the next.
+        // records and emptied for the next; and NC's entry log, in that detail or with tile
+        // counters at the default one (whose `BATCH_LOG` holds B's sums instead).
         let events = match profiler.as_ref() {
-            Some(pr)
-                if pr.options.detail == crate::profile_mode::Detail::Pipeline
-                    && units[u].mover.is_some() =>
-            {
-                let used = dev
-                    .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
-                    .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
-                let mut bytes = vec![0u8; used as usize * 4];
-                if used > 0 {
-                    dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
-                    dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
-                }
-                let log: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                    .collect();
-                let events = crate::profile_mode::splice_batch_log(events, &log);
-                // And NC's entry log, placed on the counter as it reads now.
+            Some(pr) if pr.options.logs_nc() && units[u].mover.is_some() => {
+                let events = if pr.options.detail == crate::profile_mode::Detail::Pipeline {
+                    let used = dev
+                        .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
+                        .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
+                    let mut bytes = vec![0u8; used as usize * 4];
+                    if used > 0 {
+                        dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
+                        dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
+                    }
+                    let log: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    crate::profile_mode::splice_batch_log(events, &log)
+                } else {
+                    events
+                };
+                // NC's entry log, placed on the counter as it reads now.
                 let (log, lost) = take_nc_log(dev, r.window(), tile)?;
                 if log.is_empty() && lost == 0 {
                     events
@@ -6677,7 +6687,7 @@ impl<T: Transport> Session<T> {
         let counters = self
             .profiler
             .as_ref()
-            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .filter(|p| p.options.logs_nc())
             .and_then(|p| Some((p.options.counters?, p.counter_generation)));
         let Session {
             dev,
@@ -6914,6 +6924,7 @@ impl<T: Transport> Session<T> {
                 cost: trace::OpCost {
                     flops: std::mem::take(&mut self.pending_flops),
                     flop_phases: std::mem::take(&mut self.pending_flop_phases),
+                    sfpu_flops: std::mem::take(&mut self.pending_sfpu_flops),
                     ..cost
                 },
                 programs,
@@ -8173,6 +8184,7 @@ impl<T: Transport> Session<T> {
         program_meter_reset();
         self.pending_flops = 0;
         self.pending_flop_phases = 0;
+        self.pending_sfpu_flops = 0;
         tensor::count_products(self.profiler.is_some() || self.count_trace_bytes);
         self.captures_begun += 1;
         self.deal_seed = None;
@@ -10754,7 +10766,7 @@ impl<T: Transport> Session<T> {
         let detail = self
             .profiler
             .as_ref()
-            .map_or(0, |p| p.options.detail as usize);
+            .map_or(0, |p| p.options.stamp_column());
         let (ops, unit_barriers) = self
             .traces
             .get(&id.0)
@@ -11685,14 +11697,55 @@ impl<T: Transport> Session<T> {
         dilation: usize,
         epilogue: crate::causal_conv::Epilogue,
     ) -> Result<DramTensor, TensorError> {
-        let units = self.spread_for(tiles_of(x));
+        self.causal_conv_cols(x, None, state, taps, dilation, epilogue)
+    }
+
+    /// [`Session::causal_conv`] of the column window `x_cols` of `x` (`None`: all of it), read
+    /// where it lies: a column slice of a joined projection needs no copy
+    /// (`crate::causal_conv::Cols`). The same bits as the op on a copy of the window.
+    pub fn causal_conv_cols(
+        &mut self,
+        x: &DramTensor,
+        x_cols: Option<crate::causal_conv::Cols>,
+        state: &DramTensor,
+        taps: &DramTensor,
+        dilation: usize,
+        epilogue: crate::causal_conv::Epilogue,
+    ) -> Result<DramTensor, TensorError> {
+        let cols = x_cols.map_or(x.cols, |w| w.cols);
+        let units = self.spread_for(x.rows.div_ceil(32) * cols.div_ceil(32));
         let work = crate::causal_conv::build(
             &mut self.dram_state()?.alloc,
             x,
+            x_cols,
             state,
             taps,
             dilation,
             epilogue,
+            units,
+        )?;
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// A padded chunk's next convolution state, `[past, c]`: the rows of the window `[state, x]`
+    /// (`x` `[t, c]`, or the column window `x_cols` of a wider `x`) that `index`
+    /// (`crate::causal_conv::carry_index`, I32 `[past + 2, 32]`) names, as one op of moves
+    /// (`crate::causal_conv::build_carry`): bit for bit the window's row select. Its padding is
+    /// undefined.
+    pub fn conv_carry(
+        &mut self,
+        x: &DramTensor,
+        x_cols: Option<crate::causal_conv::Cols>,
+        state: &DramTensor,
+        index: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(state.grid()[1]);
+        let work = crate::causal_conv::build_carry(
+            &mut self.dram_state()?.alloc,
+            x,
+            x_cols,
+            state,
+            index,
             units,
         )?;
         self.execute_on(work, units, RESET_BUDGET)
@@ -16380,6 +16433,9 @@ impl<T: Transport> Session<T> {
     /// SFPU.
     pub(crate) fn note_flops(&mut self, flops: u64, fidelity: Option<Fidelity>) {
         self.pending_flops = self.pending_flops.saturating_add(flops);
+        if fidelity.is_none() {
+            self.pending_sfpu_flops = self.pending_sfpu_flops.saturating_add(flops);
+        }
         let phases = fidelity.map_or(0, |f| u64::from(f.phases()));
         self.pending_flop_phases = self
             .pending_flop_phases
