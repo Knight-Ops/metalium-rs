@@ -5555,6 +5555,222 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
     ))
 }
 
+/// A grouped product's result with its **rows laid dense** ([`matmul_grouped_dense`]; the
+/// row layout's Phase 2, `docs/plans/row-layout.md`): storage that [`select_dense`] picks rows
+/// from, one read of up to 2 KB a pick, not a matrix. Its rows and columns are the product's.
+#[derive(Clone, Debug)]
+pub struct DenseRows<B: burn_backend::Backend> {
+    /// The slots (`tt_kernels::index::DenseRows`), held as a tensor of their own shape.
+    slots: burn_tensor::Tensor<B, 2>,
+    rows: usize,
+    cols: usize,
+}
+
+impl<B: burn_backend::Backend> DenseRows<B> {
+    /// The product's `[rows, cols]`.
+    pub fn dims(&self) -> [usize; 2] {
+        [self.rows, self.cols]
+    }
+}
+
+/// [`matmul_grouped`] written as dense rows (`Session::matmul_grouped_dense`): the same reads
+/// and the same datums, its result's rows laid for [`select_dense`] to pick with no copy. An FP32
+/// result with `K` whole in `Dst` (the card refuses the product otherwise). `None` where
+/// [`matmul_grouped`] would be.
+pub fn matmul_grouped_dense<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b: &burn_tensor::Tensor<B, 2>,
+    pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+    skip: Option<usize>,
+) -> Option<DenseRows<B>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([ar, ac], [br, bc], [pr, _]) = (a.dims(), b.dims(), pid.dims());
+    let fits = ar % 32 == 0
+        && ar > 0
+        && pr * 32 >= ar
+        && block > 0
+        && match mode {
+            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
+            tt_kernels::tensor::Routed::Rows => ac == block * 32 && br % (32 * block) == 0,
+        };
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => block * 32,
+        tt_kernels::tensor::Routed::Rows => bc,
+    };
+    // The slots' own shape: a tile row a product row, a tile for every 32 tile columns.
+    let dims = [ar * 32, n.div_ceil(32).div_ceil(32) * 32];
+    let wrap = |slots| DenseRows {
+        slots,
+        rows: ar,
+        cols: n,
+    };
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
+        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
+        let b: Tensor<crate::Tt, 2> = cast(b.clone())?;
+        let pid: Tensor<crate::Tt, 2, Int> = cast(pid.clone())?;
+        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(fb)) =
+            (a.into_primitive(), b.into_primitive())
+        else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:matmul_grouped_dense",
+            vec![fa, fb, pid.into_primitive()],
+            &[(burn_backend::Shape::new(dims), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([a, b, pid], [out]) = desc.as_fixed::<3, 1>();
+                let f =
+                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
+                let (a, b) = (
+                    f(h.get_float_tensor::<crate::TtBackend>(a)),
+                    f(h.get_float_tensor::<crate::TtBackend>(b)),
+                );
+                let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(pid),
+                );
+                let y = matmul_grouped_dense(&a, &b, &pid, block, mode, skip)
+                    .expect("a grouped product the stream took");
+                let TensorPrimitive::Float(y) = y.slots.into_primitive() else {
+                    unreachable!("float slots")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        let slots: Tensor<crate::Tt, 2> =
+            Tensor::from_primitive(TensorPrimitive::Float(out.into_iter().next()?));
+        return Some(wrap(cast(slots)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 || !fits {
+        return None;
+    }
+    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
+    let b: Tensor<crate::TtBackend, 2> = cast(b.clone())?;
+    let pid: Tensor<crate::TtBackend, 2, Int> = cast(pid.clone())?;
+    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(tb)) =
+        (a.into_primitive(), b.into_primitive())
+    else {
+        return None;
+    };
+    let tp = pid.into_primitive();
+    if !crate::server::supports_dram(ta.device) {
+        return None;
+    }
+    let device = ta.device;
+    let _op = crate::report::enter("matmul_grouped_dense", true);
+    let (da, db, dp) = (plain_dram(&ta), tb.to_dram(), plain_dram(&tp));
+    if db.transposed {
+        return None;
+    }
+    let (id, made) = crate::server::matmul_grouped_dense(
+        device,
+        da.buffer.id,
+        db.buffer.id,
+        dp.buffer.id,
+        block,
+        mode,
+        skip,
+    );
+    debug_assert_eq!(made, dims);
+    crate::report::made(true);
+    let slots = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+        device_result(device, id, made),
+    ));
+    Some(wrap(cast(slots)?))
+}
+
+/// Rows of a product laid dense ([`matmul_grouped_dense`]) chosen by `indices` (I32 `[n]`, on
+/// the card): `out[i] = table[indices[i]]`, `[n, cols]`, bit for bit the row a select from the
+/// product's tiles gives (`Session::select_dense`; each pick one read of up to 2 KB). An index
+/// outside the table's rows stops the mover (`DOMAIN`). `None` where the backend is not the card's
+/// or the indices are not a resident I32 row.
+pub fn select_dense<B: burn_backend::Backend>(
+    table: &DenseRows<B>,
+    indices: &burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([n], [rows, cols]) = (indices.dims(), table.dims());
+    if n == 0 || indices.dtype() != DType::I32 {
+        return None;
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let slots: Tensor<crate::Tt, 2> = cast(table.slots.clone())?;
+        let idx: Tensor<crate::Tt, 1, Int> = cast(indices.clone())?;
+        let TensorPrimitive::Float(fs) = slots.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:select_dense",
+            vec![fs, idx.into_primitive()],
+            &[(burn_backend::Shape::new([n, cols]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([slots, idx], [out]) = desc.as_fixed::<2, 1>();
+                let table = DenseRows {
+                    slots: Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(slots),
+                    )),
+                    rows,
+                    cols,
+                };
+                let idx = Tensor::<crate::TtBackend, 1, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(idx),
+                );
+                let y = select_dense(&table, &idx).expect("a dense select the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float select")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let slots: Tensor<crate::TtBackend, 2> = cast(table.slots.clone())?;
+    let idx: Tensor<crate::TtBackend, 1, Int> = cast(indices.clone())?;
+    let TensorPrimitive::Float(ts) = slots.into_primitive() else {
+        return None;
+    };
+    let ti = idx.into_primitive();
+    if !crate::server::supports_dram(ts.device) || ts.device != ti.device {
+        return None;
+    }
+    let device = ts.device;
+    let (ds, di) = (plain_dram(&ts), plain_dram(&ti));
+    let f32_storage =
+        |d: &crate::tensor::DramRef| d.buffer.storage == crate::storage::StorageFormat::F32;
+    if !f32_storage(&ds) || !f32_storage(&di) || [di.buffer.rows, di.buffer.cols] != [1, n] {
+        return None;
+    }
+    let _op = crate::report::enter("select_dense", true);
+    let (id, dims) =
+        crate::server::select_dense(device, ds.buffer.id, [rows, cols], di.buffer.id, n);
+    crate::report::made(true);
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(device_result(device, id, dims)),
+    ))
+}
+
 /// [`matmul_routed`] of one `a` against two matrices of one shape (a mixture-of-experts layer's
 /// `gate` and `up`) as **one joined op** (`Session::matmul_routed_many`;
 /// `docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own, so each

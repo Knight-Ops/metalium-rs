@@ -2448,6 +2448,12 @@ timing):
   `Last` on each row's second `PACR`, the chunk's next tile 128 B right by output Z (`ZW_REG_1_Zstride` = 128). Pitches
   256 B and 8,192 B. **218.6 cycles a tile (1.18x)**. ttsim refuses its single-interface masks and the output Z
   (divergence rows 111, 112): silicon-only.
+- **The untilize inside a product's pack role** (`matmul::PackLayout::Rows`, 2026-12-22, `step361_rows_combine` on card 0,
+  runs `1797922304`-`1797922311`): one tile at a time, the run's first output with the whole configuration at the
+  run's pitch and each later output changing only `L1_Dest_addr` (128 B right), behind the same half-sync semaphores as
+  tiles. It is bit for bit the tiled product read as rows. In Qwen4's grouped `down` it cost +35 us of kernel time.
+  The rows it leaves are written as ~1.5 KB row pieces, which made the bytes-bound product 1.26x its floor against
+  1.06x for 4 KB tile writes (+0.33 ms a layer-chunk). The writes, not the pack, are the cost.
 - A mask is relative to `StartRow` on silicon as on ttsim: `0b0001` at a `Dst` offset of 1, 2, 3 rows reads rows 1, 2, 3,
   not the group's first as `PACR.md` models it (divergence row 114).
 - `DstAccessMode` with `DEST_ACCESS_CFG_swizzle_32b` and `remap_addrs` set: survives, but even mode 0's addressing moves

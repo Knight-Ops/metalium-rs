@@ -1,6 +1,6 @@
 //! B copies selected raw datums using checked resident indices; no arithmetic.
 use crate::tensor::{
-    runs, DramTensor, Elem, Job, Placement, Result, Step, TensorError, TransferBatch,
+    runs, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, TransferBatch,
 };
 use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 
@@ -290,6 +290,67 @@ const DENSE_TILES: usize = 16;
 /// (card 0, `1797794375`, `1797795006`, `step58_tile_layout`).
 pub fn dense_pays(n: usize, rows: usize) -> bool {
     n >= 4 * rows
+}
+
+/// A `[rows, cols]` table's rows laid dense ([`dense_rows_jobs`]' layout): its slots, `[rows,
+/// ceil(ceil(cols / 32) / 32)]` tiles of 1,024 datums, row `r`'s 32-bit datums in order in the
+/// slots of tile row `r`. Not a tensor of rows and columns: only [`select_dense_jobs`] reads it
+/// (`Session::select_dense`). Made by a copy of a table (`Session::dense_rows`) or by a product
+/// that writes its result so (`Session::matmul_grouped_dense`).
+#[derive(Debug)]
+pub struct DenseRows {
+    slots: DramTensor,
+    /// The table's rows and columns.
+    pub rows: usize,
+    pub cols: usize,
+    /// What a row's datums past `cols`, to its last tile column's end, hold: the padding
+    /// columns of a select from it.
+    pub pad: Pad,
+}
+
+impl DenseRows {
+    /// `slots` as the dense rows of a `[rows, cols]` table, F32, checked for shape.
+    pub(crate) fn new(slots: DramTensor, rows: usize, cols: usize, pad: Pad) -> Result<DenseRows> {
+        let ct = cols.div_ceil(32);
+        if rows == 0
+            || cols == 0
+            || slots.grid() != [rows, ct.div_ceil(32)]
+            || slots.elem != Elem::F32
+        {
+            return Err(TensorError::Shape(format!(
+                "the dense rows of a [{rows}, {cols}] table: F32 slots [{rows}, {}] tiles, not \
+                 {:?} [{}, {}]",
+                ct.div_ceil(32),
+                slots.elem,
+                slots.grid()[0],
+                slots.grid()[1]
+            )));
+        }
+        Ok(DenseRows {
+            slots,
+            rows,
+            cols,
+            pad,
+        })
+    }
+
+    /// Its slots: storage, not a matrix.
+    pub fn slots(&self) -> &DramTensor {
+        &self.slots
+    }
+
+    /// Its slots, to keep as a tensor (a backend's buffer) or free; [`DenseRows::from_slots`]
+    /// takes them back.
+    pub fn into_slots(self) -> DramTensor {
+        self.slots
+    }
+
+    /// Slots that [`DenseRows::into_slots`] gave, taken back as the dense rows of the `[rows,
+    /// cols]` table they were, whose padding columns hold what `pad` says. The shape is checked;
+    /// that they are a table's dense rows is the caller's word.
+    pub fn from_slots(slots: DramTensor, rows: usize, cols: usize, pad: Pad) -> Result<DenseRows> {
+        DenseRows::new(slots, rows, cols, pad)
+    }
 }
 
 /// `table`'s rows laid dense: `[table.rows, s]` slots, `s = ceil(tile columns / 32)`, row `r`'s
