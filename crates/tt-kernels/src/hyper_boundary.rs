@@ -201,14 +201,19 @@ fn carry_in() -> Vec<tt_isa::isa::Instruction> {
     p.finish()
 }
 
-/// Where one unit's tiles lie: every unit of a boundary the same.
+/// Where one unit's tiles lie: every unit of a boundary the same. Blocks a phase uses alone share
+/// a slot (the write's `y` and the norm's scale; the write's injection and the norm's quotient), so
+/// a unit holds `S nb + 2 nb + 4 S + 1` tiles: at the model's width (64 tiles a stream) 149 at
+/// `k = 3`, 113 at 4 and 95 at 5, against the arena's ~220 FP32 slots.
 struct Slots {
     /// `x`, then `x'`, then `xn` in place: stream `s`'s block at `x + s nb`.
     x: u64,
+    /// The write's `y`; in the norm, the stream's block of the scale.
     y: u64,
     w: u64,
     /// Stream `s`'s weight column in column 0.
     wc: u64,
+    /// The write's `y w_s`; in the norm, the quotient before it is scaled.
     inj: u64,
     /// Stream `s`'s accumulator handed in.
     carry: u64,
@@ -216,27 +221,42 @@ struct Slots {
     acc: u64,
     /// Stream `s`'s statistic returned.
     stat: u64,
-    /// Stream `s`'s block of the scale.
-    gamma: u64,
-    applied: u64,
+}
+
+impl Slots {
+    fn gamma(&self) -> u64 {
+        self.y
+    }
+
+    fn applied(&self) -> u64 {
+        self.inj
+    }
+}
+
+/// FP32 tiles a unit holds at `streams` streams of blocks of `nb` tiles.
+pub fn unit_tiles(streams: usize, nb: usize) -> usize {
+    streams * nb + 2 * nb + 4 * streams + 1
 }
 
 fn slots(streams: usize, nb: usize) -> Result<Slots> {
     let mut req = crate::l1::Requirements::new(1);
     let align = tt_isa::dram::ALIGN;
     let n = |t: usize| t as u64 * TILE_SLOT;
-    for (name, t) in [
+    let named = [
         ("hyper x", streams * nb),
-        ("hyper y", nb),
+        ("hyper y or scale", nb),
         ("hyper w", 1),
         ("hyper w columns", streams),
-        ("hyper injection", nb),
+        ("hyper injection or quotient", nb),
         ("hyper carried", streams),
         ("hyper accumulator", streams),
         ("hyper statistic", streams),
-        ("hyper scale", streams * nb),
-        ("hyper applied", nb),
-    ] {
+    ];
+    debug_assert_eq!(
+        named.iter().map(|(_, t)| t).sum::<usize>(),
+        unit_tiles(streams, nb)
+    );
+    for (name, t) in named {
         req.scratch(name, n(t), align, 0..1);
     }
     let req = Arc::new(req);
@@ -246,15 +266,13 @@ fn slots(streams: usize, nb: usize) -> Result<Slots> {
     let l1 = crate::l1::Placed::new(req, plan, 0);
     Ok(Slots {
         x: l1.addr("hyper x"),
-        y: l1.addr("hyper y"),
+        y: l1.addr("hyper y or scale"),
         w: l1.addr("hyper w"),
         wc: l1.addr("hyper w columns"),
-        inj: l1.addr("hyper injection"),
+        inj: l1.addr("hyper injection or quotient"),
         carry: l1.addr("hyper carried"),
         acc: l1.addr("hyper accumulator"),
         stat: l1.addr("hyper statistic"),
-        gamma: l1.addr("hyper scale"),
-        applied: l1.addr("hyper applied"),
     })
 }
 
@@ -420,12 +438,6 @@ pub fn wave_jobs(
                     n,
                     slot(at.x, s * nb),
                 ));
-                gather.extend(read_run(
-                    b.scale,
-                    s * tps + blk.start,
-                    n,
-                    slot(at.gamma, s * nb),
-                ));
             }
             gather.extend(read_run(b.y, r * yct + blk.start, n, at.y));
             gather.extend(read_run(b.w, r * wct, 1, at.w));
@@ -581,14 +593,18 @@ pub fn wave_jobs(
                     )
                 };
                 job.push(list("hyper norm wait", wait));
-                job.push(eltwise_kernel(&div, n, x, stat_at, true, at.applied)?);
+                job.push(eltwise_kernel(&div, n, x, stat_at, true, at.applied())?);
                 job.push(list("hyper", Vec::new()));
-                job.push(list("hyper", Vec::new()));
+                // The stream's block of the scale, where the write's `y` was.
+                job.push(list(
+                    "hyper scale",
+                    read_run(b.scale, s * tps + blk.start, n, at.gamma()).to_vec(),
+                ));
                 job.push(eltwise_kernel(
                     &scale,
                     n,
-                    at.applied,
-                    slot(at.gamma, s * nb),
+                    at.applied(),
+                    at.gamma(),
                     false,
                     x,
                 )?);
@@ -704,6 +720,17 @@ mod tests {
         assert!(seen.iter().all(|&n| n == 1));
         assert_eq!(p.rows_of(0).count(), 2);
         assert_eq!(p.rows_of(8).count(), 1);
+    }
+
+    /// At Qwen4's width (four streams of 64 tiles) a unit's blocks fit the arena at k 3, 4 and 5.
+    #[test]
+    fn the_models_width_fits_a_unit() {
+        for (k, tiles) in [(3, 149), (4, 113), (5, 95)] {
+            let nb = blocks(64, k)[0].len();
+            assert_eq!(unit_tiles(4, nb), tiles, "k {k}");
+            assert!(slots(4, nb).is_ok(), "k {k}: {tiles} FP32 tiles");
+        }
+        assert!(slots(4, 40).is_err(), "257 tiles: past the arena");
     }
 
     #[test]

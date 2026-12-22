@@ -109,6 +109,8 @@ fn eltwise(kind: u32) -> Eltwise {
 
 struct Inputs {
     rows: usize,
+    /// A stream's columns.
+    h: usize,
     x: Vec<u32>,
     y: Vec<u32>,
     w: Vec<u32>,
@@ -127,12 +129,17 @@ fn with_specials(seed: u64, rows: usize, cols: usize) -> Vec<u32> {
 }
 
 fn inputs(rows: usize, seed: u64) -> Inputs {
+    inputs_of(rows, H, seed)
+}
+
+fn inputs_of(rows: usize, h: usize, seed: u64) -> Inputs {
     Inputs {
         rows,
-        x: with_specials(seed, rows, S * H),
-        y: with_specials(seed + 1, rows, H),
+        h,
+        x: with_specials(seed, rows, S * h),
+        y: with_specials(seed + 1, rows, h),
         w: data(seed + 2, rows * S, false),
-        scale: data(seed + 3, S * H, false),
+        scale: data(seed + 3, S * h, false),
     }
 }
 
@@ -142,38 +149,38 @@ fn bits(v: Vec<f32>) -> Vec<u32> {
 
 /// The composition on the device: `(x', xn)`.
 fn composed(s: &mut Session<Transport<'_>>, i: &Inputs) -> (Vec<u32>, Vec<u32>) {
-    let r = i.rows;
-    let y = s.upload(&floats(&i.y), r, H).unwrap();
-    let mut written = vec![0u32; r * S * H];
+    let (r, h) = (i.rows, i.h);
+    let y = s.upload(&floats(&i.y), r, h).unwrap();
+    let mut written = vec![0u32; r * S * h];
     for st in 0..S {
         let col: Vec<u32> = (0..r).map(|row| i.w[row * S + st]).collect();
         let ws = s.upload(&floats(&col), r, 1).unwrap();
         let xs: Vec<u32> = (0..r)
-            .flat_map(|row| i.x[row * S * H + st * H..][..H].to_vec())
+            .flat_map(|row| i.x[row * S * h + st * h..][..h].to_vec())
             .collect();
-        let xs = s.upload(&floats(&xs), r, H).unwrap();
+        let xs = s.upload(&floats(&xs), r, h).unwrap();
         let inj = s.eltwise(eltwise(kind::MUL), &y, Some(&ws)).unwrap();
         let sum = s.eltwise(eltwise(kind::ADD), &xs, Some(&inj)).unwrap();
         let sum = bits(s.download(&sum).unwrap());
         for row in 0..r {
-            written[row * S * H + st * H..][..H].copy_from_slice(&sum[row * H..][..H]);
+            written[row * S * h + st * h..][..h].copy_from_slice(&sum[row * h..][..h]);
         }
     }
-    let x = s.upload(&floats(&written), r, S * H).unwrap();
-    let scale = s.upload(&floats(&i.scale), 1, S * H).unwrap();
+    let x = s.upload(&floats(&written), r, S * h).unwrap();
+    let scale = s.upload(&floats(&i.scale), 1, S * h).unwrap();
     let xn = s
-        .rms_norm_grouped_as(&x, Some(&scale), H, EPS, Elem::F32)
+        .rms_norm_grouped_as(&x, Some(&scale), h, EPS, Elem::F32)
         .unwrap();
     (written, bits(s.download(&xn).unwrap()))
 }
 
 /// The boundary as one op, `None` where the session holds no group of `k`.
 fn fused(s: &mut Session<Transport<'_>>, i: &Inputs, k: usize) -> Option<(Vec<u32>, Vec<u32>)> {
-    let r = i.rows;
-    let x = s.upload(&floats(&i.x), r, S * H).unwrap();
-    let y = s.upload(&floats(&i.y), r, H).unwrap();
+    let (r, h) = (i.rows, i.h);
+    let x = s.upload(&floats(&i.x), r, S * h).unwrap();
+    let y = s.upload(&floats(&i.y), r, h).unwrap();
     let w = s.upload(&floats(&i.w), r, S).unwrap();
-    let scale = s.upload(&floats(&i.scale), 1, S * H).unwrap();
+    let scale = s.upload(&floats(&i.scale), 1, S * h).unwrap();
     let b = Boundary {
         x: &x,
         y: &y,
@@ -247,5 +254,254 @@ fn a_reversed_chain_is_not_the_composition() {
             first_difference(&fxn, &xn).is_some(),
             "a reversed chain's norm"
         );
+    });
+}
+
+/// What a traced boundary was timed at.
+struct Timed {
+    /// The median replay, host-timed, us.
+    host_us: f64,
+    /// Per op of the trace: its median span on the card, us; and per unit its median work and the
+    /// math role's pushing in it, us (the profile mode; empty without the `profile` feature).
+    spans: Vec<f64>,
+    units: Vec<Vec<(usize, f64, f64)>>,
+    whats: Vec<String>,
+}
+
+/// Capture `ops` as a trace, replay it, and time it: the median of `replays` host-timed replays,
+/// then (with the `profile` feature, on silicon) the profile mode over as many again.
+fn time_trace<O>(
+    s: &mut Session<Transport<'_>>,
+    replays: usize,
+    ops: impl FnOnce(&mut Session<Transport<'_>>) -> O,
+) -> (O, Timed) {
+    s.begin_trace().unwrap();
+    let out = ops(s);
+    let id = s.end_trace().unwrap();
+    for _ in 0..2 {
+        s.replay(id).unwrap();
+    }
+    s.sync().unwrap();
+    let mut host = Vec::new();
+    for _ in 0..replays {
+        let t = std::time::Instant::now();
+        s.replay(id).unwrap();
+        s.sync().unwrap();
+        host.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    host.sort_by(f64::total_cmp);
+    #[cfg_attr(not(all(feature = "silicon", feature = "profile")), allow(unused_mut))]
+    let mut timed = Timed {
+        host_us: host[host.len() / 2],
+        spans: Vec::new(),
+        units: Vec::new(),
+        whats: Vec::new(),
+    };
+    #[cfg(all(feature = "silicon", feature = "profile"))]
+    {
+        use tt_kernels::profile_mode::ProfileOptions;
+        s.profile_mode(Some(ProfileOptions::default())).unwrap();
+        for _ in 0..replays {
+            s.replay(id).unwrap();
+        }
+        let report = s.profile_mode(None).unwrap().expect("a report");
+        let t = &report.traces[&id.raw()];
+        let us = |c: u64| c as f64 / report.ticks_per_us;
+        for (k, samples) in t.samples.iter().enumerate() {
+            let mut spans: Vec<u64> = samples.iter().map(|o| o.span).collect();
+            spans.sort_unstable();
+            timed
+                .spans
+                .push(spans.get(spans.len() / 2).map_or(f64::NAN, |&c| us(c)));
+            timed.whats.push(t.ops[k].what.to_string());
+        }
+        for per_op in t.unit_medians() {
+            timed.units.push(
+                per_op
+                    .iter()
+                    .map(|m| (m.unit as usize, us(m.work), us(m.push)))
+                    .collect(),
+            );
+        }
+    }
+    // Leave the trace's outputs to the caller: the trace itself is let go.
+    s.release_trace(id).unwrap();
+    (out, timed)
+}
+
+/// The boundary traced and replayed: bits as the eager composition's after the replays; timed.
+fn traced_boundary(
+    s: &mut Session<Transport<'_>>,
+    i: &Inputs,
+    k: usize,
+    want: &(Vec<u32>, Vec<u32>),
+    replays: usize,
+) -> Option<Timed> {
+    let (r, h) = (i.rows, i.h);
+    let x = s.upload(&floats(&i.x), r, S * h).unwrap();
+    let y = s.upload(&floats(&i.y), r, h).unwrap();
+    let w = s.upload(&floats(&i.w), r, S).unwrap();
+    let scale = s.upload(&floats(&i.scale), 1, S * h).unwrap();
+    let b = Boundary {
+        x: &x,
+        y: &y,
+        w: &w,
+        scale: &scale,
+        eps: EPS,
+    };
+    let (out, timed) = time_trace(s, replays, |s| s.hyper_boundary(&b, k).unwrap());
+    let out = out?;
+    let (fx, fxn) = (
+        bits(s.download(&out.x).unwrap()),
+        bits(s.download(&out.xn).unwrap()),
+    );
+    assert_eq!(first_difference(&fx, &want.0), None, "x' replayed, k {k}");
+    assert_eq!(first_difference(&fxn, &want.1), None, "xn replayed, k {k}");
+    for t in [x, y, w, scale, out.x, out.xn] {
+        s.free(t).unwrap();
+    }
+    Some(timed)
+}
+
+/// The composition's separate ops for the same rows, traced: each stream's `y w_s` and
+/// `x_s + y w_s`, then the grouped norm of `x'` (as uploaded: the composition's `cat` is not
+/// timed here).
+fn traced_composition(
+    s: &mut Session<Transport<'_>>,
+    i: &Inputs,
+    written: &[u32],
+    replays: usize,
+) -> Timed {
+    let (r, h) = (i.rows, i.h);
+    let y = s.upload(&floats(&i.y), r, h).unwrap();
+    let mut held = Vec::new();
+    for st in 0..S {
+        let col: Vec<u32> = (0..r).map(|row| i.w[row * S + st]).collect();
+        let xs: Vec<u32> = (0..r)
+            .flat_map(|row| i.x[row * S * h + st * h..][..h].to_vec())
+            .collect();
+        held.push((
+            s.upload(&floats(&col), r, 1).unwrap(),
+            s.upload(&floats(&xs), r, h).unwrap(),
+        ));
+    }
+    let x = s.upload(&floats(written), r, S * h).unwrap();
+    let scale = s.upload(&floats(&i.scale), 1, S * h).unwrap();
+    let (outs, timed) = time_trace(s, replays, |s| {
+        let mut outs = Vec::new();
+        for (ws, xs) in &held {
+            let inj = s.eltwise(eltwise(kind::MUL), &y, Some(ws)).unwrap();
+            outs.push(s.eltwise(eltwise(kind::ADD), xs, Some(&inj)).unwrap());
+            outs.push(inj);
+        }
+        outs.push(
+            s.rms_norm_grouped_as(&x, Some(&scale), h, EPS, Elem::F32)
+                .unwrap(),
+        );
+        outs
+    });
+    for t in outs.into_iter().chain([y, x, scale]) {
+        s.free(t).unwrap();
+    }
+    for (a, b) in held {
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    }
+    timed
+}
+
+/// Replayed from a trace, the boundary keeps the composition's bits (the credit words it uses
+/// come back to zero each replay), at k 3, 4 and 5.
+#[test]
+fn a_traced_boundary_replays_the_compositions_bits() {
+    with_session(120, |s| {
+        let i = inputs(64, 7);
+        let want = composed(s, &i);
+        for k in [3, 4, 5] {
+            traced_boundary(s, &i, k, &want, 3).expect("a group of k on the full grid");
+        }
+    });
+}
+
+/// M2 (the write and the norm) at the model's width and a 1,024-row chunk, k 3, 4 and 5, against
+/// the composition's separate ops for the same rows: each wave's span and each member's work on
+/// the card (the profile mode, `--profile`), so the SFPU's rate a tile is measured before the
+/// products are built (prediction and stop line: the session's hyper-boundary notes).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "a timing at the model's width: silicon, under --profile"
+)]
+fn timing_the_write_and_the_norm_at_the_models_width() {
+    const ROWS: usize = 1024;
+    const WIDTH: usize = 2048;
+    const REPLAYS: usize = 7;
+    with_session(120, |s| {
+        let i = inputs_of(ROWS, WIDTH, 11);
+        let want = composed(s, &i);
+        let base = traced_composition(s, &i, &want.0, REPLAYS);
+        println!(
+            "MEASURE step394 composition: host {:.1} us a replay; device spans {:.1} us summed",
+            base.host_us,
+            base.spans.iter().sum::<f64>()
+        );
+        for (n, span) in base.spans.iter().enumerate() {
+            let busiest = base.units.get(n).and_then(|u| {
+                u.iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|&(_, w, p)| (w, p))
+            });
+            println!(
+                "MEASURE step394 composition op {n} ({}): span {span:.1} us, busiest unit work / push {busiest:?} us",
+                base.whats[n]
+            );
+        }
+        let tiles: Vec<(u8, u8)> = s.tiles().iter().map(|t| (t.x(), t.y())).collect();
+        let tps = WIDTH / 32;
+        for k in [3, 4, 5] {
+            let p = tt_kernels::hyper_boundary::place(&tiles, k, ROWS / 32).expect("placed");
+            let bl = tt_kernels::hyper_boundary::blocks(tps, k);
+            let t = traced_boundary(s, &i, k, &want, REPLAYS).expect("placed");
+            println!(
+                "MEASURE step394 k {k}: {} groups, {} waves; host {:.1} us a replay; device spans {:.1} us summed",
+                p.groups.len(),
+                p.waves(),
+                t.host_us,
+                t.spans.iter().sum::<f64>()
+            );
+            let member = |u: usize| p.groups.iter().find_map(|g| g.iter().position(|&v| v == u));
+            for (wave, span) in t.spans.iter().enumerate() {
+                println!("MEASURE step394 k {k} wave {wave}: span {span:.1} us");
+                for (c, blk) in bl.iter().enumerate() {
+                    let of: Vec<(f64, f64)> = t.units[wave]
+                        .iter()
+                        .filter(|&&(u, _, _)| member(u) == Some(c))
+                        .map(|&(_, w, p)| (w, p))
+                        .collect();
+                    if of.is_empty() {
+                        continue;
+                    }
+                    let most = of.iter().map(|o| o.0).fold(0.0, f64::max);
+                    let mean = of.iter().map(|o| o.0).sum::<f64>() / of.len() as f64;
+                    let push = of.iter().map(|o| o.1).fold(0.0, f64::max);
+                    let n = S * blk.len();
+                    println!(
+                        "MEASURE step394 k {k} wave {wave} member {c}: {} units, {n} tiles; work max {most:.1} mean {mean:.1} us, push max {push:.1} us; {:.0} ns a tile of work",
+                        of.len(),
+                        most * 1e3 / n as f64
+                    );
+                }
+            }
+            let device: f64 = t.spans.iter().sum();
+            // The stop line (filed before the run): the region's SFPU ~1.7x M2's, plus products
+            // and syncs ~0.12 ms.
+            if k == 3 && !t.spans.is_empty() {
+                let region = 1.7 * device / 1e3 + 0.12;
+                println!(
+                    "VERDICT step394 k 3: M2 {device:.1} us -> region ~{region:.2} ms against the 1.46 ms kill: {}",
+                    if region > 1.46 { "STOP before M3-M4" } else { "go" }
+                );
+            }
+        }
     });
 }
