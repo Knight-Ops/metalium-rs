@@ -110,7 +110,7 @@ fn the_put_back_slows_no_qwen4_plan() {
         ("TT_GEN_PREFIXES", ""),
         ("TT_GEN_STEPS", "64"),
     ]);
-    qwen4_on::<burn_tt::TtBackend>(true);
+    qwen4_on_default(true);
 }
 
 /// [`the_put_back_slows_no_qwen4_plan`] for Inkling 2 Mini's first six layers: decode steps and a
@@ -143,14 +143,20 @@ fn bench_config() -> Config {
 /// `silicon_bench_models::qwen4_traced_generation`'s build: `TT_QWEN4_LAYERS` layers of
 /// Qwen4-35B-A3B under the performance contract, its traces built as the benchmark builds them
 /// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, capture reuse on), on
-/// `TtBackend` or `burn_tt::Tt` (`TT_GEN_FUSION=1`). No generation.
+/// `burn_tt::Tt` or `TtBackend` (`TT_GEN_FUSION=0`). No generation.
 #[test]
 #[ignore = "a plan: cargo xtask plan --filter qwen4_traced_generation"]
 fn qwen4_traced_generation() {
-    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "1") {
-        qwen4_on::<burn_tt::Tt>(false);
+    qwen4_on_default(false);
+}
+
+/// [`qwen4_on`] on Qwen4's default backend, `burn_tt::Tt`, or `TtBackend` with `TT_GEN_FUSION=0`
+/// (as `silicon_bench_models::qwen4_traced_generation` chooses).
+fn qwen4_on_default(held: bool) {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_on::<burn_tt::TtBackend>(held);
     } else {
-        qwen4_on::<burn_tt::TtBackend>(false);
+        qwen4_on::<burn_tt::Tt>(held);
     }
 }
 
@@ -307,8 +313,8 @@ fn step305_four_layers_traced() {
 /// Does a long cache fit? Qwen4's first four layers (`TT_QWEN4_LAYERS` to change) with a cache of
 /// 8,192 positions and prefill chunks of 1,024 rows (`Shapes::new(8192, &[1024])`, its default
 /// prefixes and steps), capture reuse on, as `qwen4_traced_generation` builds them with
-/// `TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=1024`: the build either fits, its plan written, or fails by
-/// name (a refusal for room, GDDR).
+/// `TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=1024` on its default backend, `burn_tt::Tt`: the build
+/// either fits, its plan written, or fails by name (a refusal for room, GDDR).
 #[test]
 #[ignore = "a plan: cargo xtask plan --filter fits_8192_with_chunks_of_1024"]
 fn fits_8192_with_chunks_of_1024() {
@@ -316,7 +322,7 @@ fn fits_8192_with_chunks_of_1024() {
     use tt_models::qwen4::model::Qwen4;
     let layers: usize = std::env::var("TT_QWEN4_LAYERS").map_or(4, |v| v.parse().unwrap());
     with_dummy_device(bench_config(), |d| {
-        let (model, _) = Qwen4::<burn_tt::TtBackend>::qwen4_35b_a3b_for_inference(
+        let (model, _) = Qwen4::<burn_tt::Tt>::qwen4_35b_a3b_for_inference(
             layers,
             burn_tt::Numerics::Performance,
             false,
@@ -326,8 +332,7 @@ fn fits_8192_with_chunks_of_1024() {
         burn_tt::set_capture_reuse(d, true).unwrap();
         burn_tt::set_count_trace_bytes(d, true).unwrap();
         let t0 = Instant::now();
-        let g =
-            TracedGenerator::<_, burn_tt::TtBackend>::new(&model, &Shapes::new(8192, &[1024]), &d);
+        let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, &Shapes::new(8192, &[1024]), &d);
         eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
         eprintln!("{}", burn_tt::startup::report());
         let g = g.unwrap_or_else(|e| panic!("8,192 positions in chunks of 1,024 do not fit: {e}"));

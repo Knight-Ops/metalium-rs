@@ -461,6 +461,12 @@ prediction; Q8 adds `Tt`'s fusers on top (-726 ops). Q7 is the largest single ca
 
 ### Q8. Qwen4 on `Tt`
 
+**Done 2026-12-22: `Tt` is Qwen4's default** (bench, plans, whole-model agreement gates; `TT_GEN_FUSION=0` gives
+`TtBackend`). The 4-layer 1,024-row chunk on the card, A B B A on card 1: 152.88 -> 149.07 / 148.95 ms a replay
+(-2.5%), the same tokens; the composed hyper injection sigmoid made native (`burn_tt::sigmoid`, step425).
+[log](../learnings/performance-log.md#qwen4-35b-a3b-on-tt-burn-fusion-by-default-four-layers-a-1024-row-chunk-kept-2026-12-22-card-1).
+The December text below is history.
+
 - **Span:** the whole step. `Tt` takes out 726 ops (-11%) but measures +0.9%. P3 (section 1.7): its fusers win ~6
   ms, and the DeltaNet's q / k widening entries lose 6.2 ms (122 / 117 us against 28 / 17, a 65 us barrier and a
   40 us writer wait each, nothing written).
