@@ -644,7 +644,7 @@ pub fn rms_norm_heads<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || !crate::views::r1_general_on() {
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
         return None;
     }
     let x: Tensor<crate::TtBackend, 4> = cast(x.clone())?;

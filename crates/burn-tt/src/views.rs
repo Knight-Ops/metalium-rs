@@ -17,15 +17,6 @@
 use crate::tensor::{stored_dims, DramRef};
 use crate::{Block, BlockMove};
 
-/// R1-general (`restores/r1-general-spec.md`): consumers that read a view where it lies instead of
-/// a copy of it. `TT_PROBE_R1G=0` turns every such read off (today's copies), for the card A/B
-/// only; deleted after its verdict. Dev-facing.
-#[doc(hidden)]
-pub fn r1_general_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_PROBE_R1G").map_or(true, |v| v != "0"))
-}
-
 /// [`split_row_on`], kept on (`set_split_row` turns it off for a gate's comparison).
 static SPLIT_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 

@@ -751,6 +751,12 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
   the card work in flight).** Target: **<= 150 k entries a row** (factor 3's budget line; 335 k today), with the glue
   bytes and ops below gone. Why entries a row: the trace stream's read floor and the chunk capacity both go as `e`
   (the two formulas under "The factor table").
+  - **R1-general (2026-12-22): R1 extended to the norms.** The grouped RMSNorm reads heads where they lie (stage 1a):
+    Qwen4 4L chunk replay -2.25% on card 1 ([log](../learnings/performance-log.md#qwen4-35b-a3b-rmsnorms-reading-their-heads-where-they-lie-r1-general-stage-1a-four-layers-kept-2026-12-22-card-1)).
+    Stage 1b (the WY op reading `Kd` transposed) and stage 2 (grouped heads read in place) were killed; stage 3
+    (two-sided and mask broadcasts) was not built; stage 4 had nothing left. The lesson for every remaining Q12 item:
+    a view read in place can break its consumer's fusion or move a repack, and a transposed read serializes; size both
+    on a plan, and check a plan's win on the card early.
   - **Measured** (Qwen4 40 layers, card 0 of 2, 256-row chunk, prefill-q6, `plan40q6` `q6-c256` op_rows): ops made
     only of layout moves (native repacks, row gather lists, block copies, split rows, resident row selects) are 52.9 M
     of 85.8 M entries (62%), 23.2 GB of 135.7 GB GDDR moved a chunk (17%), 2,352 of 7,399 ops and barriers (32%), and

@@ -120,7 +120,7 @@ pub use trace::{
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]
-pub use views::{r1_general_on, set_split_row};
+pub use views::set_split_row;
 
 #[cfg(feature = "fusion")]
 pub type Tt = burn_fusion::Fusion<TtBackend>;

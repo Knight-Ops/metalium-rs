@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: RMSNorms reading their heads where they lie (R1-general, stage 1a), four layers, kept](#qwen4-35b-a3b-rmsnorms-reading-their-heads-where-they-lie-r1-general-stage-1a-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | q / k and DeltaNet-output norms on head views, no reshape copy: chunk replay -2.25% at 4L; the WY op's transposed read killed; stages 2-4 killed or not built |
 | [Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept](#qwen4-35b-a3b-a-row-gather-reads-a-whole-source-tile-at-once-and-a-staged-tile-not-again-expand-once-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | every materialized `expand`'s gather: 8k prefill -4.7% at 4L, tokens identical, decode flat |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
@@ -601,6 +602,56 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: RMSNorms reading their heads where they lie (R1-general, stage 1a), four layers, kept (2026-12-22, card 1)
+
+The grouped RMSNorm (`tensor::row_statistic_apply_from`, `RowSource::Blocks`; `Session::rms_norm_grouped_blocks_as`;
+`burn_tt::rms_norm_heads`) now reads each head as a tile-aligned block of its parent. Before, a view of heads reached
+it as a `float_reshape` copy. Two sites take it:
+- attention's q / k norms, on head slices of the joined projection;
+- the DeltaNet gated norm, on the rule's head-major output.
+
+Movement only: bit for bit the copy's norm, within step370's bound of burn-flex (gate `step422_heads_read_in_place`,
+with negative controls and refusals). R1-general's other stages are in the outcomes below; spec in the 2026-12-18
+session tree, `restores/r1-general-spec.md`.
+
+**Plan** (calibrated model, 4L, c1024, len 9,216, against #208's plan): -3.84 ms a 4L chunk, 601 -> 572 ops,
+busiest-unit entries 129,587 -> 118,867. That figure included step 1b: the delta rule's WY op reading `Kd` transposed
+(`READ_RUN` bit 3) instead of its `Kd^T` copy, priced -1.12 ms.
+
+**First screen** (card 1, default-detail profiles, gate-only knob `TT_PROBE_R1G`, since deleted; off / on / off / on
+`1797947071` / `1797947270` / `1797947466` / `1797947665`):
+- The chunk replay went 144.28 -> 142.89 ms, only -1.39.
+- By op wall, the WY op went **1,748 -> 2,735 us a DeltaNet layer**, against the 376 us copy it replaced.
+- The cause: the mover's transposed read lands everything before it, then transposes each tile's 1,024 words in scalar
+  code (`transpose_from_scratch`), ~7.7 us a tile on the WY op's in-order chain.
+- **Step 1b was killed** (failed-approaches). Plans price a transposed read as a plain one; it needs pricing as a
+  landing barrier plus ~7-8 us a tile in an in-order chain.
+- Measure by op wall (`ops.tsv` span): the busiest-unit work (`waits.tsv`) gives the WY op, timed whole, none.
+
+**Stage 1a screen** (`94b806c5`, card 1, Qwen4 first four layers, cache 9,216, 1,024-row chunks, one-chunk prefills,
+110 a run, pinned blocks, performance contract, default-detail profiles):
+
+| arm | run | chunk replay, card wall median (ms) |
+|---|---|--:|
+| off | `1797948710` | 144.28 |
+| on | `1797948914` | 141.05 |
+| off | `1797949108` | 144.30 |
+| on | `1797949306` | 141.06 |
+
+- The replay goes **144.29 -> 141.05 ms (-3.24 ms, -2.25%)**, against a filed -3.1 (card / filed 1.05).
+- attn.core -2.73 (filed -2.71), attn.index -0.37 (-0.29), deltanet.out -0.19 (-0.20).
+- No other section moves over 0.06 ms.
+- At 40 layers (10 attention layers, 30 DeltaNet): ~-27 -3.7 -1.9 ≈ **-32 ms a 1,024-row chunk (~2.4%)**.
+
+**R1-general's other stages:**
+- **Stage 2** (grouped `q` / `k` read in place, not widened) was built and ttsim-gated, and **killed on the plan**:
+  +0.20 ms modelled. The consumer lost its fusion, and the column repacks moved rather than went (failed-approaches;
+  local branch `probe/r1g-stage2-killed`).
+- **Stage 3** (two-sided and mask broadcasts) was sized at ~0.8-1.0 of a filed 1.8 ms modelled. It needs new SFPU forms
+  with both operands broadcast and would move repacks: not built. Its ops are per-layer constants (masks, position
+  grids), for a capture-time reuse instead.
+- **Stage 4** (2-D products and casts as blocks) has no copies left in the chunk trace: nothing to build.
 
 ## Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept (2026-12-22, card 0)
 
