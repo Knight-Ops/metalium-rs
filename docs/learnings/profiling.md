@@ -589,19 +589,70 @@ The rest is fitted to the same profile by non-negative least squares (`target/se
 
 Qwen4's four layers, at a cache of 9,216 (plan `entry-stamped`, the profile's build):
 
-| trace | card | old prior | today's prior |
-|---|--:|--:|--:|
-| a 1,024-row chunk | 149.0 ms (156.1 metered) | 108.8 ms (-27%) | 143.0 ms (-4.0%) |
-| a decode step | 9.02 ms | 10.38 ms (+15%) | 9.05 ms (+0.3%) |
-| 1B's change to the chunk (held out) | -0.31% | -1.98% | -0.90% |
+| trace | card | old prior | today's prior | B 0.015 us lower an entry, refitted |
+|---|--:|--:|--:|--:|
+| a 1,024-row chunk | 149.0 ms (156.1 metered) | 108.8 ms (-27%) | 143.0 ms (-4.0%) | 141.7 ms (-4.9%) |
+| a decode step | 9.02 ms | 10.38 ms (+15%) | 9.05 ms (+0.3%) | 9.05 ms (+0.3%) |
+| 1B's change to the chunk (held out) | -0.31% | -1.98% | -0.90% | -0.91% |
+
+The B prices come from the profile image, whose list loop costs 17-22 cycles an entry more than the shipped image's,
+traced or not (the mover's measure, 2026-12-22: a GDDR read 216 cycles profiled, 194 with the stamping compiled out).
+The last column takes 0.015 us off each B slot and each record step and refits the rest
+(`DROP=0.015 DROP_STEPS=1 fit4.py`). The fit gives the time back elsewhere: B's part of the chunk falls from 36.1 to
+33.8 ms, an NC write rises to 0.322 us, a record to 0.744 and a credit to 3.38, an op falls to 1.34 us. R^2 stays at
+0.954-0.955, and the held-out change moves by 0.01 points. The prior keeps the profiled prices: the shipped image's are
+lower, but the fit to unprofiled time already absorbs the difference, and no estimate here moves by more than 1.3 ms a
+chunk.
 
 `plan-score` compares with the profile as recorded, meter included (-8.4% on the chunk's 583 ops it joins); take off
 the meter's ~4.6% before reading it against a run without one.
 
-Most of what the chunk misses is in one kind of op. The four `products gather` ops, each layer's router logits
-(`burn_tt::row_products`), take 2.4 ms each, and the model gives them 0.74 ms. Without them the estimate is within 0.5%
-of the card. They are F32 products on the SFPU: the mover waits on the compute cores for 80% of the op, and the model
-prices their FLOPs at the Matrix Unit's peak.
+Most of what the chunk missed was in one kind of op. The four `products gather` ops, each layer's router logits
+(`burn_tt::row_products`), take 2.4 ms each, where the model gave them 0.74 ms: F32 products on the SFPU, on which the
+mover waits for the compute cores for 80% of the op, priced at the Matrix Unit's peak. A plan now counts an op's SFPU
+FLOPs apart (`sfpu_flops`, from `Session::note_flops` without a fidelity) and the prior prices them at the SFPU's own
+rate, 0.465 TFLOP/s card-wide (the routers: 1.07 GFLOP in 2.31 ms, meter off). The chunk's estimate is then 149.3 ms
+against the card's 149.0 (+0.2%); the decode step's routers are a single row and stay entry-bound (9.05 ms).
+
+The plan also priced a tile transposed as it is read as a plain read. R1g stage 1 (Qwen4, `d9acf321`) read each block
+of the delta rule's `Kd^T` from `Kd` with `READ_RUN` bit 3 in place of a copy, and the plan said -1.12 ms on
+`deltanet.rule`; the card gave +1.84 (profiles `1797947466` and `1797947665` against `1797947071` and `1797947270`). The
+mover does such a tile in software: it waits for every read in flight to land, reads the tile into its scratch slot,
+waits for it, then moves its 1,024 values one at a time (`mover.rs`, `transpose_from_scratch`). The delta rule's busiest
+unit does 128 of them, 985 us more an op on the card, where the copy it replaced spent 263 us. Waiting for the reads in
+flight to land added 13 us an op.
+
+The mover has five such kinds of work, which a plan now counts on each unit (`load.soft`, `profile_mode::mover::Soft`)
+and the prior prices beyond the entry's own slot or step. Each price is the mover's own stamped time on the op's slowest
+unit (profile `1797911835`, its `rearrange_us`, `copy_us` and `loops_us`) over the plan's count there:
+
+| work | counted as | us | cycles | in the 1,024-row chunk |
+|---|---|--:|--:|--:|
+| a tile rearranged: transposed (`READ_TRANSPOSED`, `READ_RUN` bit 3, a gather's transposed F32 operand) or a column spread (`READ_BROADCAST_COL`) | tiles | 7.68 | 10,370 | 3.5 ms (`block copy list`s, the routers' `row_products` copy) |
+| a word copied (`COPY_WORDS`, `COPY_HALFWORDS`: repacks) | words | 0.0056, priced at 0 | 7.6 | 5.4 ms (`float_cat`, `float_sum_dim`) |
+| a datum picked by index (`INDEX_PICK`) | rows by columns | 0.0365 | 49 | 0.7 ms (`route_pages`) |
+| a tile laid out between rows and tiles (`TILIZE`, `UNTILIZE`) | tiles | 2.23 | 3,010 | 2.8 ms (the experts' dispatch, `float_select + float_reshape`) |
+| a tile filled (`FILL`) | tiles | 8.7 | 11,750 | 0.2 ms |
+
+The copies are counted and priced at nothing: the writer's credits already wait for them (the repacks' NC credits are
+what the fit's 3.3 us a credit stands for), and pricing both put the chunk 3% over the card. With the other four
+priced, the NC and byte prices were refitted to the same profile (`entrycost/fit5.py`, plan `soft`, the profile's
+build): an NC write 0.218 us, an L1 move 0.056, a record 0.212, a credit 3.26; a KB of the card's GDDR traffic 0.0019 us,
+of the busiest unit's 0.0441, of its L1 bytes 0.0083; an op 0.046. The chunk is 149.3 ms against the card's 149.0
+(+0.2%), the decode step 9.02 against 9.02, and R^2 rises from 0.954 to 0.986 on the chunk's ops and to 0.992 on the
+step's. 1B's held-out change stays at -0.87% (card -0.31%).
+
+R1g stage 1 again, plans of `d9acf321` with and without `TT_PROBE_R1G` (the card's arms):
+
+| section | card | the earlier prior | today's prior |
+|---|--:|--:|--:|
+| `deltanet.rule` | +1.84 ms | -0.95 ms | +1.36 ms |
+| `attn.core` | -2.71 ms | -2.21 ms | -2.10 ms |
+| the 1,024-row chunk | -1.24 ms (-0.86%) | -3.66 ms (-2.6%) | -1.19 ms (-0.86%) |
+
+A form that took the longer of the two movers in place of their sum fitted the chunk as well (R^2 0.986) but gave the
+delta rule's transposes nothing: its writer waits on the compute cores, and the reader's transposes come before those
+start, so the two add.
 
 To score a plan made before this prior with it, use `cargo xtask plan-score --plan <older plan> --profile <dir> --model-of <newer plan>`.
 `--set b.read=0.16,...` changes the prior's prices, including a kind it prices at nothing.

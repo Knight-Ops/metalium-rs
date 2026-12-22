@@ -117,6 +117,11 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
   a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
+- [x] **Expand once** (2026-12-22): a row gather (every materialized `expand`) read 64 face rows an output tile whatever
+  its rows. Now a tile whose rows are one aligned source tile is one read, and a tile its batch already staged is not
+  read (`tensor::gather_rows`; gate `step416_expand_once`). Card 0, Qwen4 four layers, 1,024-row chunks: 8k prefill
+  -4.69%, tokens identical, decode flat ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-row-gather-reads-a-whole-source-tile-at-once-and-a-staged-tile-not-again-expand-once-four-layers-kept-2026-12-22-card-0)).
+  - [ ] Tiles built from a few repeated rows (a row repeated down a tile): the mover's pattern records.
 - [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
   - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
   - [ ] Inkling's six-layer chunk at 512 rows timed with it (Inkling's card work is on hold).

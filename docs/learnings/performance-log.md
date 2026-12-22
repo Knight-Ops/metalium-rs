@@ -15,6 +15,7 @@ The chronology is the [Change log](#change-log).
 | [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
 | [B's requests by layout: channel-banded elementwise reads and gathers from dense rows, probed](#bs-requests-by-layout-channel-banded-elementwise-reads-and-gathers-from-dense-rows-probed-2026-12-22-card-0) | 2026-12-22 | lone tiles at 120 units: BFP8 204, BF16 299, F32 380 GB/s; bands of 4-8 reach 430-459. Worth under 1% of Qwen4's prefill (expert products at their bytes floor), not built; dense-row gathers 3.1x at 1,024 rows x 8 picks, none at 1 pick |
 | [Light ops on the SFPU against ElementwiseMode::Matrix, and their counters](#light-ops-on-the-sfpu-against-elementwisemodematrix-and-their-counters-2026-12-22-card-1) | 2026-12-22 | mul/add at [1024, 4096]: Matrix loses (F32 +9-13%); light ops are feed-bound, exp / silu*y math-bound |
+| [Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept](#qwen4-35b-a3b-a-row-gather-reads-a-whole-source-tile-at-once-and-a-staged-tile-not-again-expand-once-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | every materialized `expand`'s gather: 8k prefill -4.7% at 4L, tokens identical, decode flat |
 | [Qwen4-35B-A3B on `Tt` (burn-fusion) by default: four layers, a 1,024-row chunk, kept](#qwen4-35b-a3b-on-tt-burn-fusion-by-default-four-layers-a-1024-row-chunk-kept-2026-12-22-card-1) | 2026-12-22 | the chunk 152.88 -> 149.07 / 148.95 ms a replay on the card (-2.5%), the same tokens; the hyper injection's stranded sigmoid made native |
 | [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
 | [Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line](#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0) | 2026-12-22 | the conv reads its slice of the joined projection where it lies, the carry one op of moves: 8k prefill -0.79% at 4L, the DeltaNet part 1.02 ms a chunk against the 1.0 ms line, one run an arm, bit for bit |
@@ -752,6 +753,47 @@ sampled, units and replays summed. Runs: `1797937817` / `824` / `844` / `850` / 
 - **The light F32 ops are fed, not computed.** Math, unpacker and packer are each busy under 11%, and T1 is held back
   ~65% waiting for operands. Their time is the mover feeding tiles and the op's fixed cost. Neither a faster engine
   nor (H) is the lever; removing the op is (a join or epilogue: restores/light-ops.md).
+
+## Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept (2026-12-22, card 0)
+
+A row gather (`tensor::gather_rows`, which every materialized `expand` is) read 64 face rows an output tile, one
+mover `READ` each, whatever its rows. A broadcast's tiles repeat. Now:
+- **(a)** an output tile whose 32 rows are one aligned source tile's, in order, is one 4 KiB read;
+- **(c)** an output tile whose rows and column a slot of its batch already holds is not read: NC writes the slot again.
+
+Tile rows that repeat are dealt a column at a time, and a batch takes up to half the staging (32 tiles).
+Movement only: the same bytes, the padding claims unchanged (gate `step416_expand_once`). Case (b), a few rows
+repeated down a tile, is left to the mover's pattern records.
+
+**Where it was found.** The residency census of 2026-12-22 found that two expands carried 4,495 of a chunk's
+busiest-unit self `READ_L1`s; the gathers' GDDR reads were 40,004 more. A paper prediction followed: the calibrated plan
+model put all three cases at -13.7 ms a 4L chunk.
+
+**Plans.** The calibrated model, plan `expand-A` (main's gather) against `expand-B`, four layers, c1024, len 9,216:
+- chunk: 142.69 -> 132.17 ms (-10.52 ms, -7.4%);
+- the busiest unit's B path: 124,355 -> 91,853 entries (GDDR reads 49,745 -> 20,663, L1 reads 11,892 -> 8,706);
+- once a chunk: -5.30 ms (the causal mask -2.80, the PLE -2.72);
+- per layer: -5.17 ms, which is -1.72 a DeltaNet layer;
+- decode: flat.
+
+**Card.** Card 0, one binary (gate-only knob `TT_PROBE_EXPAND_ONCE=0` for A, since deleted), Qwen4 first four layers,
+cache 9,216, 1,024-row chunks, pinned blocks, performance contract, 8,192-token prefill, A B B A:
+
+| arm | run | 8k prefill (ms) | decode step (ms) |
+|---|---|--:|--:|
+| A1 | `1797925028` | 1,250.6 | 8.452 |
+| B2 | `1797925124` | 1,191.1 | 8.519 |
+| B3 | `1797925219` | 1,188.1 | 8.431 |
+| A4 | `1797925313` | 1,245.6 | 8.438 |
+
+- The 8k prefill is **1,248.1 -> 1,189.6 ms (-4.69%)**, -7.31 ms a 4L chunk of 156.0.
+- Tokens are identical in all arms, and step305's traced gates pass on the card.
+- Decode is flat: 8.445 against 8.475 ms mean, with B2's 8.519 the outlier.
+- The card gave 70% of the model's -10.5 ms.
+
+At 40 layers, taking the once-a-chunk part as the plan's share (0.503), that is -1.21 ms a DeltaNet layer and
+**~-40 ms a 1,024-row chunk (~3% of ~1.35 s)**. Both kill lines were cleared: at least -1.5 ms a 4L chunk, and at least
+-0.45 ms a DeltaNet layer.
 
 ## Qwen4-35B-A3B on `Tt` (burn-fusion) by default: four layers, a 1,024-row chunk, kept (2026-12-22, card 1)
 

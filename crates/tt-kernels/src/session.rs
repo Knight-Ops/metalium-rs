@@ -1146,6 +1146,8 @@ pub struct Session<T: Transport> {
     pending_flops: u64,
     /// [`Session::pending_flops`] times each product's phases ([`trace::OpCost::flop_phases`]).
     pending_flop_phases: u64,
+    /// Of [`Session::pending_flops`], those on the SFPU ([`trace::OpCost::sfpu_flops`]).
+    pending_sfpu_flops: u64,
     /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
     /// as unanswered and runs what a failed measurement runs.
     measurement: bool,
@@ -3878,6 +3880,7 @@ impl<T: Transport> Session<T> {
             measurement: true,
             pending_flops: 0,
             pending_flop_phases: 0,
+            pending_sfpu_flops: 0,
             // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
             // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
@@ -6914,6 +6917,7 @@ impl<T: Transport> Session<T> {
                 cost: trace::OpCost {
                     flops: std::mem::take(&mut self.pending_flops),
                     flop_phases: std::mem::take(&mut self.pending_flop_phases),
+                    sfpu_flops: std::mem::take(&mut self.pending_sfpu_flops),
                     ..cost
                 },
                 programs,
@@ -8173,6 +8177,7 @@ impl<T: Transport> Session<T> {
         program_meter_reset();
         self.pending_flops = 0;
         self.pending_flop_phases = 0;
+        self.pending_sfpu_flops = 0;
         tensor::count_products(self.profiler.is_some() || self.count_trace_bytes);
         self.captures_begun += 1;
         self.deal_seed = None;
@@ -16360,6 +16365,9 @@ impl<T: Transport> Session<T> {
     /// SFPU.
     pub(crate) fn note_flops(&mut self, flops: u64, fidelity: Option<Fidelity>) {
         self.pending_flops = self.pending_flops.saturating_add(flops);
+        if fidelity.is_none() {
+            self.pending_sfpu_flops = self.pending_sfpu_flops.saturating_add(flops);
+        }
         let phases = fidelity.map_or(0, |f| u64::from(f.phases()));
         self.pending_flop_phases = self
             .pending_flop_phases
