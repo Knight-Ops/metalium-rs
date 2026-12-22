@@ -59,7 +59,7 @@ Use documentation in `vendor/tt-isa-documentation/`, `cfg_defines.h`, and `ioctl
 | Simulator refusal or numerical mismatch | [ttsim-divergence.md](docs/learnings/ttsim-divergence.md); read refutations as well as original findings                                 |
 | Optimizations below Burn (formats, fusion, multi-core, credits) | [dataflow-compiler.md](docs/learnings/dataflow-compiler.md) (the design reference: principles, ADRs 0003-0006, hypotheses, external research), [dataflow-compiler plan](docs/completed-plans/dataflow-compiler.md) |
 | Planning or executing a performance optimization | Load the `optimization` skill (`.agents/skills/optimization/SKILL.md`), then check [failed-approaches.md](docs/learnings/failed-approaches.md) |
-| Finding where the time goes             | [profiling.md](docs/learnings/profiling.md): what the profile and the plan can answer, how to ask, and what they cannot see             |
+| Finding where the time goes             | [profiling.md](docs/learnings/profiling.md): what the profile and the plan can answer, how to ask, and what they cannot see. Ask with `cargo xtask profile ls\|show\|top\|op\|rows` |
 | Performance changes                     | [performance-scoreboard.md](docs/learnings/performance-scoreboard.md) (current), [performance-log.md](docs/learnings/performance-log.md) (history) |
 | Architecture/specification rationale    | [phases-0-10-roadmap.md](docs/completed-plans/phases-0-10-roadmap.md), [tt-metal concepts review](docs/learnings/tt-metal-concepts-review.md)                |
 
@@ -109,6 +109,9 @@ every eager op's and every traced op's device time by Burn op, with the host's s
 feature (`tt-tests/profile`, `burn-tt/profile`; `--profile` adds it): without it a run pays nothing for it (0.46 ms a
 SmolLM2-135M decode step when compiled in), and profiling is refused by name. Do not write per-benchmark profiling;
 extend the mode. A firmware change is linted with and without `--features profile`.
+Read a profile with `cargo xtask profile` (`ls`, `show`, `top`, `op`, `rows`; `--help` has examples), not with `awk` or
+Python on its files: it says how much of a trace was timed, and refuses a column the profile lacks. If it cannot answer
+a question that comes up again, extend it (`xtask/src/profile/`).
 
 A change to `mover.rs` is run through the mover's read gates: `cargo test -p tt-tests --test
 step172_encoded_reads --test step173_mover_differential`. Only the `#[doc(hidden)] enqueue_raw` sends a list

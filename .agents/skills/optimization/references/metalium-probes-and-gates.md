@@ -34,6 +34,17 @@ TT_PROFILE_DETAIL=pipeline \
   cargo xtask bench --profile --device 0 --filter <bench>
 ```
 
+### Reading a Profile
+```bash
+cargo xtask profile ls                                       # runs here, and what each covers
+cargo xtask profile show latest                              # each trace: time, parts, costliest labels
+cargo xtask profile top latest --trace Step --by op --sort lost_us   # ops furthest from their best time
+cargo xtask profile op latest <index|label> --trace Step     # one op in full
+cargo xtask profile rows latest skew --trace Step --where index=9 --sort work_us   # any file, filtered
+```
+Use these before `awk` or Python: they name the columns, say when a trace was timed only in part, and never read a missing
+column as 0. `--tsv` gives plain rows for a script. More: `docs/learnings/profiling.md`, "Start here".
+
 ### Detail Levels (`TT_PROFILE_DETAIL`)
 - **Default (`ops`):** Produces `summary.md`, `ops.tsv`, and `trace.json`. Splits each op span into barrier, kernels, control, stream/section fetches, waits, and inferred data movement, plus card-wide GDDR read rates in `READ_BINS` bins. Uses rotating stamp windows (`dm::TRACE_WINDOW`) for long traces.
 - **`TT_PROFILE_DETAIL=full`:** Also writes `entries.tsv` (stamps every data entry on unit 0; fewer ops per replay window).

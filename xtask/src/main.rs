@@ -22,6 +22,7 @@ mod pin;
 mod pipeline_report;
 mod plan;
 mod plan_score;
+mod profile;
 mod profile_diff;
 mod ship;
 mod silicon;
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
         Some("plan-fit") => plan::fit(args),
         Some("plan-score") => plan_score::run(args),
         Some("plan-estimate") => plan::estimate(args),
+        Some("profile") => profile::run(args),
         Some("profile-diff") => profile_diff::run(args),
         Some("fw-size") => fw_size::run(args),
         Some("pipeline-report") => pipeline_report::run(args),

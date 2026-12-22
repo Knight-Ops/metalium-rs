@@ -45,6 +45,7 @@ Greedy hill-climbing (**measure → fix top bottleneck → verify → repeat**) 
 Never optimize from intuition, debug builds, or `ttsim` timings. Measure on **release silicon** with output validation enabled.
 
 1. **Capture an attributed profile** using the single built-in profile mode (`TT_PROFILE=<dir>` / `cargo xtask bench|silicon --profile` — ADR 0002). Do **not** build one-off per-benchmark timers; extend `profile_mode` if a diagnostic is missing.
+   Read it with `cargo xtask profile` (`ls`, `show latest`, `top latest --trace <t>`, `op latest <op> --trace <t>`), not with `awk` or Python; which command answers which question is in `docs/learnings/profiling.md` ("Start here"). Heed `WARNING: partial`.
 2. **Decompose wall time into three buckets:**
    - **Bucket A — Hardware Floor:** unavoidable weight/state/KV/activation movement or FPU/SFPU math at sustainable card rate.
    - **Bucket B — Local Kernel/Dataflow Waste:** underutilized bandwidth or math inside individual ops (small read entries, poor K-blocking, suboptimal core distribution, unpack/pack/SFPU stalls, uncoalesced gathers).

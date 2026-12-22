@@ -3,6 +3,51 @@
 This guide is for anyone who has a model that runs slower than it should and wants to know why. Each section starts
 from a question, says what the tools can answer, how to ask, and what they cannot tell you.
 
+## Start here
+
+Record a profile on a card, then ask it questions. Asking needs no card, takes under a second and changes nothing.
+
+```bash
+cargo xtask bench --release --profile --device 0 --filter <benchmark>   # record
+
+cargo xtask profile ls                                    # which profiles are here, and what each covers
+cargo xtask profile show latest                           # where the time went, trace by trace
+cargo xtask profile top latest --trace Step               # which kinds of op took the most
+cargo xtask profile op latest float_matmul --trace Step   # everything about one of them
+```
+
+`latest` can also be a run's number from `ls`, or a path to any folder that holds a profile. `Step` stands for the name of a
+trace, or a part of it that no other trace has. Every command has an example under `--help`.
+
+Each answer begins with how much of the trace was timed. If it says `WARNING: partial`, the shares are of the timed ops only.
+
+For anything else, `profile rows` filters and sorts any of the profile's files by column name, so there is no need for `awk`:
+
+```bash
+cargo xtask profile rows latest ops --columns             # what can be asked of ops.tsv
+cargo xtask profile rows latest ops --trace Step --where 'label~matmul' --cols index,span_us,gbps --sort gbps
+```
+
+These commands answer the questions below. Each section says more about how to read the answer.
+
+| question | ask |
+|---|---|
+| What takes the time? | `profile show latest`, then `profile top latest --trace <t>` |
+| Which part of the model takes it? | `profile top latest --trace <t> --by section` (a run with `TT_SECTIONS=1`) |
+| Which ops are furthest from their best time? | `profile top latest --trace <t> --by op --sort lost_us` |
+| Which ops leave the chip idle? | `profile top latest --trace <t> --by op --sort idle_pct` |
+| Which unit held an op up? | `profile rows latest skew --trace <t> --where index=<op> --sort work_us` |
+| Which ops make the most small reads? | `profile top latest --trace <t> --sort reads_to_64` |
+| What was the data mover doing? | `profile rows latest waits --trace <t> --sort busy_us --cols index,busy_us,room_us,land_us,label` |
+| Does one memory channel do all the work? | `profile rows latest channels --trace <t> --where index=<op> --sort span_mb` |
+| Which ops read the same bytes again? | `profile top latest --trace <t> --sort read_again_bytes` |
+| What happens before each replay? | `profile rows latest replays --trace <t> --cols replay,lead_us,wall_us,host_records_us,reloads` |
+| Where is the time nobody can explain? | `profile top latest --trace <t> --sort part_unexplained_us` |
+| What changed between two runs? | `profile-diff <profile A> <profile B>` |
+
+Put `cargo xtask` before each. `summary.md`, in the profile's folder, has every table this guide mentions, and `trace.json`
+opens in Perfetto or Chrome's trace viewer.
+
 ## The two tools
 
 **A profile** is measured. It runs the model on a card and records how long each operation (op) took and what the card
@@ -12,7 +57,8 @@ was doing meanwhile.
 cargo xtask bench --release --profile --device 0 --filter <benchmark>
 ```
 
-The result is a folder under `target/silicon/profile/`. Start with `summary.md`; `ops.tsv` has every op on one line.
+The result is a folder under `target/silicon/profile/`, which `cargo xtask profile` reads. `summary.md` is the full report and
+`ops.tsv` has every op on one line.
 Recording is compiled in only by `--profile`, so ordinary runs pay nothing for it.
 
 **A plan** is counted, not measured. It builds the same work without a card and lists what each op would read, write and

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::json::{self, Json};
+use crate::profile::tsv::{holding, median, Tsv};
 use crate::util::workspace_root;
 
 pub const USAGE: &str = "\
@@ -1288,74 +1289,43 @@ pub(crate) struct ProfiledOp {
 /// spans over the replays that sampled them. Eager ops are not a trace's.
 pub(crate) fn profile_ops(dir: &Path) -> Result<BTreeMap<String, Vec<ProfiledOp>>, String> {
     type Key = (u64, String, String);
-    let mut spans: BTreeMap<String, BTreeMap<Key, Vec<f64>>> = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    let mut found = 0;
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.filter_map(|e| e.ok()) {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.file_name().is_some_and(|n| n == "ops.tsv") {
-                found += 1;
-                let text =
-                    std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let mut lines = text.lines();
-                let head: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
-                let col = |n: &str| head.iter().position(|h| *h == n);
-                let (Some(s), Some(i), Some(l), Some(w), Some(sp)) = (
-                    col("source"),
-                    col("index"),
-                    col("label"),
-                    col("what"),
-                    col("span_us"),
-                ) else {
-                    return Err(format!("{}: not the profile mode's ops.tsv", p.display()));
-                };
-                for line in lines {
-                    let f: Vec<&str> = line.split('\t').collect();
-                    let (Some(idx), Some(span)) = (
-                        f.get(i).and_then(|v| v.parse::<u64>().ok()),
-                        f.get(sp).and_then(|v| v.parse::<f64>().ok()),
-                    ) else {
-                        continue;
-                    };
-                    if f[s] == "eager" {
-                        continue;
-                    }
-                    spans
-                        .entry(f[s].to_string())
-                        .or_default()
-                        .entry((
-                            idx,
-                            f.get(l).unwrap_or(&"").to_string(),
-                            f.get(w).unwrap_or(&"").to_string(),
-                        ))
-                        .or_default()
-                        .push(span);
-                }
-            }
-        }
-    }
-    if found == 0 {
+    let found = holding(dir, "ops.tsv", u32::MAX);
+    if found.is_empty() {
         return Err(format!("no ops.tsv under {}", dir.display()));
+    }
+    let mut spans: BTreeMap<String, BTreeMap<Key, Vec<f64>>> = BTreeMap::new();
+    for d in found {
+        let ops = Tsv::read(&d.join("ops.tsv"))?;
+        ops.need(&["source", "index", "label", "what", "span_us"])
+            .map_err(|e| format!("{}: {e}", d.display()))?;
+        for r in &ops.rows {
+            let (Ok(index), Some(span)) =
+                (ops.text(r, "index").parse::<u64>(), ops.num(r, "span_us"))
+            else {
+                continue;
+            };
+            let text = |c: &str| ops.text(r, c).to_string();
+            if text("source") == "eager" {
+                continue;
+            }
+            spans
+                .entry(text("source"))
+                .or_default()
+                .entry((index, text("label"), text("what")))
+                .or_default()
+                .push(span);
+        }
     }
     Ok(spans
         .into_iter()
         .map(|(trace, ops)| {
             let ops = ops
                 .into_iter()
-                .map(|((index, label, what), mut s)| {
-                    s.sort_by(f64::total_cmp);
-                    ProfiledOp {
-                        index,
-                        label,
-                        what,
-                        span_us: s[s.len() / 2],
-                    }
+                .map(|((index, label, what), s)| ProfiledOp {
+                    index,
+                    label,
+                    what,
+                    span_us: median(s),
                 })
                 .collect();
             (trace, ops)
@@ -1367,45 +1337,19 @@ pub(crate) fn profile_ops(dir: &Path) -> Result<BTreeMap<String, Vec<ProfiledOp>
 /// that recorded one.
 fn profile_walls(dir: &Path) -> Result<BTreeMap<String, f64>, String> {
     let mut walls: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.filter_map(|e| e.ok()) {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.file_name().is_some_and(|n| n == "replays.tsv") {
-                let text =
-                    std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let mut lines = text.lines();
-                let head: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
-                let col = |n: &str| head.iter().position(|h| *h == n);
-                let (Some(s), Some(w)) = (col("source"), col("wall_us")) else {
-                    return Err(format!(
-                        "{}: not the profile mode's replays.tsv",
-                        p.display()
-                    ));
-                };
-                for line in lines {
-                    let f: Vec<&str> = line.split('\t').collect();
-                    if let (Some(src), Some(wall)) =
-                        (f.get(s), f.get(w).and_then(|v| v.parse::<f64>().ok()))
-                    {
-                        walls.entry(src.to_string()).or_default().push(wall);
-                    }
-                }
+    for d in holding(dir, "replays.tsv", u32::MAX) {
+        let replays = Tsv::read(&d.join("replays.tsv"))?;
+        replays
+            .need(&["source", "wall_us"])
+            .map_err(|e| format!("{}: {e}", d.display()))?;
+        for r in &replays.rows {
+            if let Some(wall) = replays.num(r, "wall_us") {
+                let source = replays.text(r, "source").to_string();
+                walls.entry(source).or_default().push(wall);
             }
         }
     }
-    Ok(walls
-        .into_iter()
-        .map(|(t, mut w)| {
-            w.sort_by(f64::total_cmp);
-            (t, w[w.len() / 2])
-        })
-        .collect())
+    Ok(walls.into_iter().map(|(t, w)| (t, median(w))).collect())
 }
 
 /// The longest common subsequence of `a` and `b` (pairs of indices, in order): how a plan's ops
