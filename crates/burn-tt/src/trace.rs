@@ -1271,6 +1271,16 @@ pub fn set_capture_reuse(device: TtDevice, on: bool) -> Result<bool, TtError> {
     server::run(device, move |e, _| e.set_capture_reuse(on))
 }
 
+/// Pin how `device`'s products stream `K` in 2-D blocks (`Session::set_block_stream`): a gate's
+/// shapes where `Auto` takes none. Dev-facing.
+#[doc(hidden)]
+pub fn set_block_stream(
+    device: TtDevice,
+    mode: tt_kernels::tensor::BlockStream,
+) -> Result<(), TtError> {
+    server::run(device, move |e, _| e.set_block_stream(mode))
+}
+
 /// Evict every unit's unprotected programs on `device`, including those live traces hold
 /// (`Session::clear_unprotected_programs`; replays restore their own): lets the next capture pack
 /// its programs from the cache base and begin a program segment without first hitting

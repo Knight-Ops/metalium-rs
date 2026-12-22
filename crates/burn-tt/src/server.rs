@@ -765,6 +765,22 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A hyper-connection boundary and the next read as one op
+    /// (`tt_kernels::session::Session::hyper_boundary`, groups of `k`): of `x` (`[rows, S H]`),
+    /// `y` (`[rows, H]`), `w` (`[rows, S]`), `scale` (`[1, S H]`), `down`, `up` and `inject`,
+    /// `[x', mixed, weights]`. `Ok(None)` where the session would compose it; with `dry`, only
+    /// whether it takes them (`Some` of nothing), running nothing.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn hyper_boundary(
+        &mut self,
+        _ins: [BufferId; 7],
+        _eps: f32,
+        _k: usize,
+        _fidelity: Option<Fidelity>,
+        _dry: bool,
+    ) -> Result<Option<Vec<(BufferId, [usize; 2])>>, TtError> {
+        Err(unsupported())
+    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -1141,6 +1157,12 @@ pub trait Engine {
     /// (`Session::set_capture_reuse`); the previous setting.
     #[doc(hidden)]
     fn set_capture_reuse(&mut self, _on: bool) -> Result<bool, TtError> {
+        Err(no_traces())
+    }
+    /// Whether products stream `K` in 2-D blocks, and which (`Session::set_block_stream`): a
+    /// gate's pin.
+    #[doc(hidden)]
+    fn set_block_stream(&mut self, _mode: tt_kernels::tensor::BlockStream) -> Result<(), TtError> {
         Err(no_traces())
     }
     /// Keep `bytes` at the top of each unit's L1 arena for a persistent region in every trace
@@ -3070,6 +3092,66 @@ impl DramBuffers {
             .rms_norm_grouped_as(&ta, tg.as_ref(), group, eps, out)
             .map_err(TtError::from)?;
         Ok(self.insert_any(c))
+    }
+
+    /// A hyper-connection boundary and the next read as one op (`Session::hyper_boundary`):
+    /// [`Engine::hyper_boundary`]. A packed weight's product takes the route its edge picks, as
+    /// [`DramBuffers::matmul_as`]'s.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn hyper_boundary<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ins: [BufferId; 7],
+        eps: f32,
+        k: usize,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        dry: bool,
+    ) -> Result<Option<Vec<(BufferId, [usize; 2])>>, TtError> {
+        use tt_kernels::hyper_boundary::{Boundary, MixAsk};
+        let t = ins.map(|id| self.operand(id));
+        let [x, y, w, scale, down, up, inject] = t;
+        let (x, y, w, scale, down, up, inject) = (x?, y?, w?, scale?, down?, up?, inject?);
+        let route = match down.elem {
+            tt_kernels::tensor::Elem::Packed(_) => SrcRoute::Tf32FromFp32,
+            _ => route,
+        };
+        let b = Boundary {
+            x: &x,
+            y: &y,
+            w: &w,
+            scale: &scale,
+            eps,
+        };
+        let ask = MixAsk {
+            down: &down,
+            inject: Some(&inject),
+            up: Some(&up),
+            route,
+            fidelity,
+        };
+        if dry {
+            let takes = s
+                .hyper_boundary_takes(&b, k, Some(&ask))
+                .map_err(TtError::from)?;
+            return Ok(takes.then(Vec::new));
+        }
+        let Some(out) = s.hyper_boundary(&b, k, Some(ask)).map_err(TtError::from)? else {
+            return Ok(None);
+        };
+        let (Some(mixed), Some(weights)) = (out.mixed, out.weights) else {
+            return Err(TtError::Device(
+                "a hyper boundary without its read's results".into(),
+            ));
+        };
+        if let Some(xn) = out.xn {
+            let _ = s.free(xn);
+        }
+        Ok(Some(vec![
+            self.insert(out.x),
+            self.insert(mixed),
+            self.insert(weights),
+        ]))
     }
 
     pub fn argmax_row<T: tt_device::Transport>(
@@ -5347,6 +5429,57 @@ pub(crate) fn rms_norm_grouped(
     )
 }
 
+/// Whether [`hyper_boundary`] takes these buffers in groups of `k` on `device`
+/// (`Engine::hyper_boundary`, dry): asked once a shape by the caller, which waits for the ops
+/// before it. An engine without the op does not.
+pub(crate) fn hyper_boundary_takes(
+    device: TtDevice,
+    ins: [BufferId; 7],
+    eps: f32,
+    k: usize,
+) -> bool {
+    let fidelity = crate::matmul_mode::fidelity_override();
+    timed_run("hyper_boundary_takes", device, move |engine, ids| {
+        let mut got = [0; 7];
+        for (g, &i) in got.iter_mut().zip(&ins) {
+            *g = ids.get(i)?;
+        }
+        engine.hyper_boundary(got, eps, k, fidelity, true)
+    })
+    .is_ok_and(|takes| takes.is_some())
+}
+
+/// A hyper-connection boundary and the next read as one op (`Engine::hyper_boundary`), without
+/// waiting: `[x', mixed, weights]`, `[rows, S H]`, `[rows, H]`, `[rows, S]`. The caller asked
+/// [`hyper_boundary_takes`] first: a refusal here fails the results.
+pub(crate) fn hyper_boundary(
+    device: TtDevice,
+    ins: [BufferId; 7],
+    eps: f32,
+    k: usize,
+) -> [(BufferId, [usize; 2]); 3] {
+    let [rows, width] = dims_of(ins[0]);
+    let [_, h] = dims_of(ins[1]);
+    let [_, streams] = dims_of(ins[2]);
+    let fidelity = crate::matmul_mode::fidelity_override();
+    let made = submit_many(
+        "hyper_boundary",
+        device,
+        vec![[rows, width], [rows, h], [rows, streams]],
+        move || format!("a hyper boundary of {rows} rows, {streams} streams, groups of {k}"),
+        move |engine, ids| {
+            let mut got = [0; 7];
+            for (g, &i) in got.iter_mut().zip(&ins) {
+                *g = ids.get(i)?;
+            }
+            engine
+                .hyper_boundary(got, eps, k, fidelity, false)?
+                .ok_or_else(|| TtError::Device("the hyper boundary refused after it took".into()))
+        },
+    );
+    [made[0], made[1], made[2]]
+}
+
 /// Each row's `sqrt(mean(a a) + eps)`, `[rows, 1]` F32 (`Engine::rms`, `Session::rms`), without
 /// waiting.
 pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [usize; 2]) {
@@ -6629,6 +6762,19 @@ where
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_grouped(&mut *self.session, a, gamma, group, eps, out)
     }
+    #[allow(clippy::type_complexity)]
+    fn hyper_boundary(
+        &mut self,
+        ins: [BufferId; 7],
+        eps: f32,
+        k: usize,
+        fidelity: Option<Fidelity>,
+        dry: bool,
+    ) -> Result<Option<Vec<(BufferId, [usize; 2])>>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let fidelity = fidelity.unwrap_or(self.fidelity);
+        bufs.hyper_boundary(&mut *self.session, ins, eps, k, self.route, fidelity, dry)
+    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.argmax_row(&mut *self.session, a)
@@ -7193,6 +7339,10 @@ where
         let was = self.session.capture_reuse();
         self.session.set_capture_reuse(on);
         Ok(was)
+    }
+    fn set_block_stream(&mut self, mode: tt_kernels::tensor::BlockStream) -> Result<(), TtError> {
+        self.session.set_block_stream(mode);
+        Ok(())
     }
     fn host_stage_times(&mut self) -> Result<Vec<(String, f64, u64, u64)>, TtError> {
         Ok(self

@@ -3042,6 +3042,10 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
     use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
     use tt_models::qwen4::model::Qwen4;
     use tt_models::qwen4::QWEN4_35B_A3B;
+    // `TT_PROBE_HYPER_BOUNDARY=k`: each block's write and the next read as one op in groups of
+    // `k` units (`burn_tt::hyper_boundary`); unset or 0, composed. An A/B's switch.
+    let groups: usize = std::env::var("TT_PROBE_HYPER_BOUNDARY").map_or(0, |v| v.parse().unwrap());
+    burn_tt::set_hyper_boundary(groups);
     let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
     let layers: usize =
         std::env::var("TT_QWEN4_LAYERS").map_or(QWEN4_35B_A3B.mixer.layers, |v| v.parse().unwrap());
@@ -3231,6 +3235,8 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                             prompt.clone()
                         };
                         let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
+                        // An A/B compares its arms' tokens.
+                        eprintln!("prefill {k} tokens: {:?}", run.tokens);
                         after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
                         readback.push(run.readback[0].as_secs_f64() * 1e3);
                         let (w1, wall) = tt_models::generate::rows_waited();

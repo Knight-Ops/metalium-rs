@@ -755,8 +755,11 @@ impl<B: Backend> Qwen4<B> {
                 }
                 _ => unreachable!("a layer's state is of its mixer's kind"),
             };
-            x = write(x, y, w.expect("a block's read"));
-            let (h, w) = layer.mlp_hyper_connection.read(x.clone());
+            let (next, h, w) =
+                layer
+                    .mlp_hyper_connection
+                    .boundary(x, y, w.expect("a block's read"));
+            x = next;
             let y = self.moe(i, h);
             x = write(x, y, w.expect("a block's read"));
         }

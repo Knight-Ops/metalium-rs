@@ -149,6 +149,38 @@ impl<B: Backend> HyperConnection<B> {
     }
 }
 
+impl<B: Backend> HyperConnection<B> {
+    /// A block's write into the streams, then this read of them: `(x', h, w)`, as [`write`] then
+    /// [`HyperConnection::read`]. One op where the backend runs a hyper boundary
+    /// (`burn_tt::hyper_boundary`, bit for bit the two) and this read has injection weights.
+    pub fn boundary(
+        &self,
+        x: Tensor<B, 3>,
+        y: Tensor<B, 3>,
+        w: Tensor<B, 3>,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let [n, t, _] = x.dims();
+        if let (Some(inject), true) = (&self.block_inject_weight, n * t >= SLICED_ROWS) {
+            let scale = self.hc_norm.weight.val().cast(DType::F32).add_scalar(1.0);
+            if let Some([x, mixed, weights]) = burn_tt::hyper_boundary(
+                &x.clone().cast(DType::F32),
+                &y.clone().cast(DType::F32),
+                &w,
+                &scale,
+                &self.input_mix_weight_down.weight.val(),
+                &self.input_mix_weight_up.weight.val(),
+                &inject.weight.val(),
+                self.hc_norm.eps,
+            ) {
+                return (x, mixed, Some(weights));
+            }
+        }
+        let x = write(x, y, w);
+        let (h, w) = self.read(x.clone());
+        (x, h, w)
+    }
+}
+
 /// The streams `x` (`[n, t, streams * hidden]`) after a block's output `y` (`[n, t, hidden]`) is
 /// added to each with its weight `w` (`[n, t, streams]`): `x_s + w_s y`.
 pub fn write<B: Backend>(x: Tensor<B, 3>, y: Tensor<B, 3>, w: Tensor<B, 3>) -> Tensor<B, 3> {

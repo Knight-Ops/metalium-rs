@@ -65,6 +65,9 @@ pub use numerics::{numerics, with_numerics, Numerics};
 pub use ops::delta_rule::{delta_rule, delta_wy};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
+pub use ops::hyper::hyper_boundary;
+#[doc(hidden)]
+pub use ops::hyper::{hyper_boundary_count, set_hyper_boundary};
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
@@ -109,8 +112,8 @@ pub use tensor::{TtQTensor, TtTensor};
 #[doc(hidden)]
 pub use trace::{
     clear_unprotected_programs, gddr_free_bytes, host_stage_times, probe_captures, probe_nc_waits,
-    probe_program_log, probe_restored_bytes, set_capture_reuse, set_count_trace_bytes,
-    set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
+    probe_program_log, probe_restored_bytes, set_block_stream, set_capture_reuse,
+    set_count_trace_bytes, set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
 };
 pub use trace::{
     SetFootprint, SharedStateTraces, StepTiming, Trace, TracedInference, TracedTrainingStep,

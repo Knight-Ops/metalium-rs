@@ -748,6 +748,20 @@ fn sim_chips_factory(
             self.buffers
                 .rms_norm_grouped(&mut self.session, a, gamma, group, eps, out)
         }
+        #[allow(clippy::type_complexity)]
+        fn hyper_boundary(
+            &mut self,
+            ins: [burn_tt::BufferId; 7],
+            eps: f32,
+            k: usize,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+            dry: bool,
+        ) -> Result<Option<Vec<(burn_tt::BufferId, [usize; 2])>>, TtError> {
+            let c = &self.config;
+            let fidelity = fidelity.unwrap_or(c.fidelity);
+            self.buffers
+                .hyper_boundary(&mut self.session, ins, eps, k, c.route, fidelity, dry)
+        }
         fn argmax_row(
             &mut self,
             a: burn_tt::BufferId,
@@ -1249,6 +1263,13 @@ fn sim_chips_factory(
             let was = self.session.capture_reuse();
             self.session.set_capture_reuse(on);
             Ok(was)
+        }
+        fn set_block_stream(
+            &mut self,
+            mode: tt_kernels::tensor::BlockStream,
+        ) -> Result<(), TtError> {
+            self.session.set_block_stream(mode);
+            Ok(())
         }
         fn set_l1_region(&mut self, bytes: u64) -> Result<(), TtError> {
             self.session.set_l1_region(bytes);
