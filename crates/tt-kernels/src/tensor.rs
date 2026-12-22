@@ -13517,7 +13517,11 @@ pub const GATHER_DEAL_ROWS: usize = 4;
 /// GDDR read needs (`tt_isa::dram::ALIGN`), whatever the rows. Output tiles
 /// are built in staging slots (64-aligned) by B, then written out by NC, a few
 /// tiles to a batch ([`Step::Transfer`]). Two read entries a row a tile
-/// column, ~316 cycles each on the mover. Rows past the last in the last tile row are left as the
+/// column, ~316 cycles each on the mover, except where the rows repeat (a broadcast, `expand`):
+/// an output tile whose 32 rows are one aligned source tile's, in order, is one read of the
+/// tile's data, and an output tile whose rows and column a slot of its batch already holds is
+/// read not at all, that slot written again (tile rows that repeat are dealt a column at a time,
+/// so a unit's batches meet their repeats). The same bytes either way. Rows past the last in the last tile row are left as the
 /// slot held them: the output's padding is undefined there. So is a row whose source is
 /// [`GATHER_HOLE`]: nothing is read for it. With fewer output tiles than `units`, rows are dealt
 /// instead (at least [`GATHER_DEAL_ROWS`] a unit), and only the rows gathered are written: the
@@ -13686,79 +13690,176 @@ pub fn gather_rows(
         let desc = gather_desc(sources, rows, zero, &out);
         return Ok(Work { out, jobs, desc });
     }
-    // Output tiles go in batches of `PER_BATCH`: its 64 face-row reads a tile
-    // must fit a packet's side, and two batches alternate halves of the
-    // staging so NC writes one out while B reads the next.
-    const PER_BATCH: usize = (TRANSFER_SIDE_MAX - 2) / 64;
-    const _: () = assert!(2 * PER_BATCH <= GROUP);
+    // Each output tile is built in a staging slot by B and written out by NC, a batch of tiles a
+    // credit, two batches alternating halves of the staging so NC writes one out while B reads the
+    // next. A tile takes the cheapest of three ways to the same bytes:
+    // - a slot of its batch already holds the same rows of the same tile column (a broadcast's
+    //   repeated tile): nothing is read, and NC writes that slot again;
+    // - its 32 rows are one aligned source tile's, in order (a broadcast of whole tiles): one read
+    //   of the tile's data brings all 64 face rows;
+    // - else a read a face row (two a row), and the edge tile's padding zeros.
+    // A batch's sides must each fit a packet's side, and its slots half the staging.
+    const SIDE: usize = TRANSFER_SIDE_MAX - 2;
+    const HALF: usize = GROUP / 2;
+    const _: () = assert!(64 + 3 <= SIDE);
+    // Packed tiles are not laid out as 32-bit face rows: their tiles are never read whole here.
+    let whole_tiles = !matches!(elem, Elem::Packed(_));
+    // Output tile rows whose rows are alike (the same sources, and both or neither the edge tile
+    // row), each named by the first such row: every column's tiles there are the same bytes.
+    let class: Vec<usize> = {
+        // A tile row's rows and whether it is the edge row: its key.
+        type TileRow<'a> = (&'a [(usize, usize)], bool);
+        let mut first: std::collections::HashMap<TileRow, usize> = Default::default();
+        (0..ort)
+            .map(|oi| {
+                let key = (
+                    &rows[oi * 32..(oi * 32 + 32).min(rows.len())],
+                    oi == ort - 1,
+                );
+                *first.entry(key).or_insert(oi)
+            })
+            .collect()
+    };
+    // The source tile output tile row `oi` reads whole, if its rows are one, in order:
+    // `(source, tile row)`.
+    let whole: Vec<Option<(usize, usize)>> = (0..ort)
+        .map(|oi| {
+            let tile = &rows[oi * 32..(oi * 32 + 32).min(rows.len())];
+            let (k, sr) = *tile.first()?;
+            (whole_tiles
+                && tile.len() == 32
+                && k != GATHER_HOLE
+                && sr % 32 == 0
+                && tile
+                    .iter()
+                    .enumerate()
+                    .all(|(r, &(kr, s))| kr == k && s == sr + r))
+            .then_some((k, sr / 32))
+        })
+        .collect();
+    // Where tile rows repeat, a unit takes a column's tiles together, so its batches find them
+    // staged; else row by row, as the output lies.
+    let distinct = class.iter().enumerate().filter(|&(oi, &c)| c == oi).count();
+    let by_column = distinct < ort;
+    let tile_at = |t: usize| {
+        if by_column {
+            (t % ort, t / ort)
+        } else {
+            (t / oct, t % oct)
+        }
+    };
     let mut jobs = Vec::new();
     for run in runs(ort * oct, units, GROUP) {
-        let tiles: Vec<usize> = run.collect();
-        let batches = tiles
-            .chunks(PER_BATCH)
-            .enumerate()
-            .map(|(b, batch)| {
-                let first_slot = stage + (b % 2 * PER_BATCH) as u64 * TILE_SLOT;
-                let mut read = Vec::new();
-                let mut write = Vec::new();
-                let mut n = 0u32;
-                for (k, &t) in batch.iter().enumerate() {
-                    let (oi, oj) = (t / oct, t % oct);
-                    let slot = first_slot + k as u64 * TILE_SLOT;
-                    for r in 0..32.min(rows.len() - oi * 32) {
-                        let (src, sr) = rows[oi * 32 + r];
-                        if src == GATHER_HOLE {
-                            continue;
-                        }
-                        let from = sources[src].tile(sr / 32, oj);
-                        for h in 0..2 {
-                            read.push([
-                                op::READ,
-                                from.channel().index() as u32,
-                                n % tt_isa::dram::PORTS as u32,
-                                (from.offset() + face_row(sr % 32, h)) as u32,
-                                (slot + face_row(r, h)) as u32,
-                                64,
-                                0,
-                                0,
-                            ]);
-                            n += 1;
-                        }
-                    }
-                    if oi == ort - 1 {
-                        if let Some(zero) = zero {
-                            // The edge tile's padding rows, zeros from the kept row.
-                            let from = zero.tile(0, oj);
-                            for &(off, len) in &pad {
+        let mut batches: Vec<TransferBatch> = Vec::new();
+        // The open batch: its two sides, and what its slots hold, `(class, column)` in slot order.
+        let mut read = Vec::new();
+        let mut write = Vec::new();
+        let mut staged: Vec<(usize, usize)> = Vec::new();
+        let mut n = 0u32;
+        for t in run {
+            let (oi, oj) = tile_at(t);
+            let key = (class[oi], oj);
+            let held = staged.contains(&key);
+            let reads = match (held, whole[oi]) {
+                (true, _) => 0,
+                (false, Some(_)) => 1,
+                (false, None) => {
+                    let edge = if oi == ort - 1 && zero.is_some() {
+                        pad.len()
+                    } else {
+                        0
+                    };
+                    2 * 32usize.min(rows.len() - oi * 32) + edge
+                }
+            };
+            if !held && staged.len() == HALF || read.len() + reads > SIDE || write.len() + 1 > SIDE
+            {
+                batches.push(TransferBatch {
+                    read: std::mem::take(&mut read),
+                    write: std::mem::take(&mut write),
+                });
+                staged.clear();
+                n = 0;
+            }
+            let first_slot = stage + (batches.len() % 2 * HALF) as u64 * TILE_SLOT;
+            let at = match staged.iter().position(|&s| s == key) {
+                Some(at) => at,
+                None => {
+                    staged.push(key);
+                    let slot = first_slot + (staged.len() - 1) as u64 * TILE_SLOT;
+                    if let Some((src, ti)) = whole[oi] {
+                        let from = sources[src].tile(ti, oj);
+                        read.push([
+                            op::READ,
+                            from.channel().index() as u32,
+                            n % tt_isa::dram::PORTS as u32,
+                            (from.offset() + TILE_DATA) as u32,
+                            (slot + TILE_DATA) as u32,
+                            4096,
+                            0,
+                            0,
+                        ]);
+                        n += 1;
+                    } else {
+                        for r in 0..32.min(rows.len() - oi * 32) {
+                            let (src, sr) = rows[oi * 32 + r];
+                            if src == GATHER_HOLE {
+                                continue;
+                            }
+                            let from = sources[src].tile(sr / 32, oj);
+                            for h in 0..2 {
                                 read.push([
                                     op::READ,
                                     from.channel().index() as u32,
                                     n % tt_isa::dram::PORTS as u32,
-                                    (from.offset() + TILE_DATA + off) as u32,
-                                    (slot + TILE_DATA + off) as u32,
-                                    len,
+                                    (from.offset() + face_row(sr % 32, h)) as u32,
+                                    (slot + face_row(r, h)) as u32,
+                                    64,
                                     0,
                                     0,
                                 ]);
                                 n += 1;
                             }
                         }
+                        if oi == ort - 1 {
+                            if let Some(zero) = zero {
+                                // The edge tile's padding rows, zeros from the kept row.
+                                let from = zero.tile(0, oj);
+                                for &(off, len) in &pad {
+                                    read.push([
+                                        op::READ,
+                                        from.channel().index() as u32,
+                                        n % tt_isa::dram::PORTS as u32,
+                                        (from.offset() + TILE_DATA + off) as u32,
+                                        (slot + TILE_DATA + off) as u32,
+                                        len,
+                                        0,
+                                        0,
+                                    ]);
+                                    n += 1;
+                                }
+                            }
+                        }
                     }
-                    let to = out.tile(oi, oj);
-                    write.push([
-                        op::WRITE,
-                        to.channel().index() as u32,
-                        k as u32 % tt_isa::dram::PORTS as u32,
-                        (to.offset() + TILE_DATA) as u32,
-                        (slot + TILE_DATA) as u32,
-                        4096,
-                        0,
-                        0,
-                    ]);
+                    staged.len() - 1
                 }
-                TransferBatch { read, write }
-            })
-            .collect();
+            };
+            let slot = first_slot + at as u64 * TILE_SLOT;
+            let to = out.tile(oi, oj);
+            write.push([
+                op::WRITE,
+                to.channel().index() as u32,
+                write.len() as u32 % tt_isa::dram::PORTS as u32,
+                (to.offset() + TILE_DATA) as u32,
+                (slot + TILE_DATA) as u32,
+                4096,
+                0,
+                0,
+            ]);
+        }
+        if !write.is_empty() {
+            batches.push(TransferBatch { read, write });
+        }
         jobs.push(vec![Step::Transfer {
             what: "row gather list",
             depth: 2,

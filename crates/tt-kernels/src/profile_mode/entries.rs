@@ -151,6 +151,8 @@ pub struct Entries {
     /// Slots by kind, over the units and on the unit with the most.
     pub kinds: Kinds,
     pub kinds_busiest: Kinds,
+    /// What core B works through value by value ([`super::mover::Soft::ALL`]), over the units.
+    pub soft: [Share; super::mover::Soft::COUNT],
 }
 
 impl Entries {
@@ -171,6 +173,9 @@ impl Entries {
             ],
             ..Entries::default()
         };
+        for (k, s) in out.soft.iter_mut().enumerate() {
+            *s = share(&|b| u64::from(b.soft[k]));
+        }
         for (_, b) in per_unit {
             add(&mut out.kinds, b);
         }
@@ -400,6 +405,60 @@ mod tests {
         );
         assert_eq!((e.steps[0].max, e.steps[1].max), (5, 2));
         assert_eq!(most(&e.kinds_busiest), "NC write 29%, B read 14%");
+    }
+
+    /// What core B works through value by value is counted apart from its slots: the tiles a
+    /// transposed run's record expands to (one record slot, four tiles rearranged), a plain
+    /// transposed read, the words of a copy, an index pick's rows by columns, a tile laid out and a
+    /// fill. **Control:** the same run read as it lies rearranges nothing, and core NC's copies are
+    /// not core B's.
+    #[test]
+    fn what_core_b_works_through_by_value_is_counted_apart() {
+        use super::super::mover::Soft;
+        use tt_isa::dm::record;
+        let x = record::TensorRef {
+            n: 8,
+            channels: core::array::from_fn(|c| c as u8),
+            base: [0x10_0000; 8],
+            ct: 2,
+            ..Default::default()
+        };
+        let run = |flags: u32| {
+            let [x0, x1] = x.encode();
+            [[record::READ_RUN, 0, 4, 0x2_0000, flags, 2, 0, 0], x0, x1]
+        };
+        let soft = |entries: &[[u32; 8]], core: Core| {
+            let mut b = OpBytes::default();
+            b.count_on(entries, None, core, None);
+            Entries::of(&[(0, b)], 1).soft.map(|s| s.max)
+        };
+        let at = |s: Soft| s as usize;
+        let transposed = soft(&run(8), Core::B);
+        assert_eq!(transposed[at(Soft::Rearranged)], 4);
+        assert_eq!(soft(&run(0), Core::B), [0; Soft::COUNT]);
+        let plain = [
+            [op::READ_TRANSPOSED, 0, 0, 0x1000, 0x2_0000, 4160, 0, 0],
+            [op::COPY_WORDS, 0x2_0000, 0x3_0000, 48, 4, 4, 0, 0],
+            [op::COPY_HALFWORDS, 0x2_0000, 0x3_0000, 16, 2, 2, 0, 0],
+            [
+                op::INDEX_PICK,
+                0x2_0000,
+                0x3_0000,
+                0x4_0000,
+                64,
+                0,
+                32,
+                tt_isa::dm::index_pick_flags(4, 3, 1),
+            ],
+            [op::UNTILIZE, 0x2_0000, 128, 0x3_0000, 0, 0, 0, 0],
+            [op::FILL, 0, 0x0101, 0x3_0000, 0, 0, 0, 0],
+        ];
+        let b = soft(&plain, Core::B);
+        assert_eq!(b, [1, 64, 96, 1, 1]);
+        assert_eq!(soft(&plain, Core::Nc), [0; Soft::COUNT]);
+        for (i, s) in Soft::ALL.into_iter().enumerate() {
+            assert_eq!(s as usize, i);
+        }
     }
 
     /// Both enumerations index arrays by their discriminants.

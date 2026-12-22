@@ -426,22 +426,26 @@ pub(crate) fn matrix_float_op(
     if a.dtype() == DType::F16 || b.is_some_and(|b| b.dtype() == DType::F16) {
         return None;
     }
+    // Shapes the route does not take are declined, not refused: the caller's generic path then
+    // builds one it does (a commuting op's broadcast swapped to the right, a broadcast on the left
+    // expanded, a BF16 operand beside an F32 one widened) and runs that, under the same mode.
+    // Operands of one dtype, F32 or BF16, stored resident on `a`'s device, and a right-hand
+    // broadcast at most (the result `a`'s shape). Operands on two devices are declined too: the
+    // generic path refuses them by name, as it does under the SFPU route.
     let valid = |t: &TtTensor| {
         t.is_storable()
             && matches!(t.dtype(), DType::F32 | DType::BF16)
             && t.device == a.device
             && t.dtype() == a.dtype()
     };
-    assert!(
-        valid(a) && b.is_none_or(valid),
-        "matrix elementwise requires resident-compatible F32/BF16 operands of one dtype"
-    );
-    if let Some(b) = b {
-        assert!(
-            broadcast_shape(&a.shape().to_vec(), &b.shape().to_vec())
-                .is_some_and(|s| s == a.shape().to_vec()),
-            "matrix elementwise supports RHS broadcasts only"
-        );
+    if !valid(a) || b.is_some_and(|b| !valid(b)) {
+        return None;
+    }
+    if b.is_some_and(|b| {
+        broadcast_shape(&a.shape().to_vec(), &b.shape().to_vec())
+            .is_none_or(|s| s != a.shape().to_vec())
+    }) {
+        return None;
     }
     let (da, db) = (plain_dram(a), b.map(plain_dram));
     let (id, dims) = crate::server::eltwise_op(
