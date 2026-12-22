@@ -1021,10 +1021,7 @@ impl<B: Backend> Qwen4<B> {
                     At::Chunk { start, last, mask } => {
                         let fresh = start.clone().equal_elem(0).reshape([1, 1, 1]);
                         state = state.mask_fill(fresh.expand([1, past, width]), 0.0);
-                        mask.then(|| {
-                            cache.hybrid.positions().clone().narrow(0, 0, past)
-                                + last.clone().add_scalar(1).expand([past])
-                        })
+                        mask.then(|| crate::short_conv::carry(cache.hybrid.positions(), last, past))
                     }
                 };
                 (Some(state), ending)

@@ -136,8 +136,43 @@ impl OpPadding for ConvPadding {
     }
 }
 
+/// Columns `first..first + cols` of a tensor, read where they lie: a column slice of a wider
+/// tensor (Gated DeltaNet's convolution inputs are the first `conv_dim` columns of its joined
+/// input projection), which the op reads through the tensor's own reference at a tile column
+/// offset instead of a copy of the slice. `first` starts a tile column, and the window ends at
+/// one or at the tensor's last column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cols {
+    pub first: usize,
+    pub cols: usize,
+}
+
+impl Cols {
+    /// `x`'s window: the first tile column and the width, checked. `None` is all of `x`.
+    pub fn of(window: Option<Cols>, x: &DramTensor) -> Result<(usize, usize)> {
+        let Some(Cols { first, cols }) = window else {
+            return Ok((0, x.cols));
+        };
+        let end = first + cols;
+        if first % 32 != 0 || cols == 0 || end > x.cols || (end % 32 != 0 && end != x.cols) {
+            return Err(TensorError::Shape(format!(
+                "columns {first}..{end} of [{}, {}] are not whole tile columns",
+                x.rows, x.cols
+            )));
+        }
+        if x.placement.layout() != crate::tensor::Layout::Interleaved {
+            return Err(TensorError::Shape(
+                "a column window of a tensor laid by column: its tiles are named by its own grid"
+                    .into(),
+            ));
+        }
+        Ok((first / 32, cols))
+    }
+}
+
 fn geometry(
     x: &DramTensor,
+    cols: usize,
     state: &DramTensor,
     taps: &DramTensor,
     dilation: usize,
@@ -147,7 +182,7 @@ fn geometry(
     }
     let g = Geometry {
         t: x.rows,
-        c: x.cols,
+        c: cols,
         kernel: taps.rows,
         dilation,
     };
@@ -520,19 +555,27 @@ pub fn pieces(rt: usize, ct: usize, units: usize, max_run: usize) -> usize {
         .unwrap_or(1)
 }
 
-/// The op's work for `units` units: `y` (`[t, c]`) from `x` (`[t, c]`) after `state` (`[past,
-/// c]`) with `taps` (`[k, c]`) at `dilation`, then `epilogue`.
+/// The op's work for `units` units: `y` (`[t, c]`) from `x` (`[t, c]`, or the column window
+/// `x_cols` of a wider `x`) after `state` (`[past, c]`) with `taps` (`[k, c]`) at `dilation`, then
+/// `epilogue`.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     alloc: &mut DramAlloc,
     x: &DramTensor,
+    x_cols: Option<Cols>,
     state: &DramTensor,
     taps: &DramTensor,
     dilation: usize,
     epilogue: Epilogue,
     units: usize,
 ) -> Result<Work> {
-    let g = geometry(x, state, taps, dilation)?;
-    let [rt, ct] = x.grid();
+    let (x0, cols) = Cols::of(x_cols, x)?;
+    let g = geometry(x, cols, state, taps, dilation)?;
+    let rt = g.t.div_ceil(32);
+    let ct = g.c.div_ceil(32);
+    // `x`'s own tile columns: its reference names tile `(i, j)` as `first + i xct + j`, so the
+    // window's column `j` is `x`'s `x0 + j`.
+    let xct = x.grid()[1];
     let p = pieces(rt, ct, units, max_run());
     let run = rt.div_ceil(p);
     let layout = plan_layout(run)?;
@@ -566,7 +609,7 @@ pub fn build(
                         count as u32,
                         at as u32,
                         flags,
-                        ct as u32,
+                        if flags & 4 != 0 { xct } else { ct } as u32,
                         if flags & 4 != 0 { rt as u32 } else { 0 },
                         0,
                     ],
@@ -580,9 +623,21 @@ pub fn build(
             gather.extend(read(j, 1, layout.taps_at, 0, rw));
             if carried {
                 gather.extend(read(j, 1, layout.window_at, 0, rs));
-                gather.extend(read(j * rt, len, layout.window_at + TILE_SLOT, 4, rx));
+                gather.extend(read(
+                    (x0 + j) * rt,
+                    len,
+                    layout.window_at + TILE_SLOT,
+                    4,
+                    rx,
+                ));
             } else {
-                gather.extend(read(j * rt + a - 1, len + 1, layout.window_at, 4, rx));
+                gather.extend(read(
+                    (x0 + j) * rt + a - 1,
+                    len + 1,
+                    layout.window_at,
+                    4,
+                    rx,
+                ));
             }
             let mut scatter = Vec::new();
             for n in 0..len {
@@ -619,6 +674,181 @@ pub fn build(
         }
     }
     let desc = crate::graph::OpDesc::new("causal conv", [x, state, taps], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// Most rows a [`build_carry`] state carries: its index tile holds the pick rows and, below them,
+/// the two rows of `SELECT_ROWS` indices.
+pub const MAX_CARRY: usize = 30;
+/// Most tile columns a [`build_carry`] batch stages from each source.
+const CARRY_TILES: usize = 8;
+/// Most batches a [`build_carry`] job runs.
+const CARRY_BATCHES: usize = 64;
+
+/// The index tile of [`build_carry`] for `rows`, the window positions (`[state, x]`'s rows,
+/// ascending) the next state takes: `[past + 2, 32]` I32. Rows `0..past` are the merge's picks,
+/// `c + 32` where row `p` comes from `x` (`rows[p] >= past`) and `c` where it comes from the state;
+/// row `past` holds `x`'s rows, `rows[p] - past` clamped at 0, and row `past + 1` the state's,
+/// `rows[p]` clamped at `past - 1` (each a valid row whichever source the merge keeps). A caller
+/// on the card makes it with its own ops once a chunk; this is the host's, for gates.
+pub fn carry_index(rows: &[i64]) -> Vec<i32> {
+    let past = rows.len();
+    let mut out = vec![0i32; (past + 2) * 32];
+    for (p, &r) in rows.iter().enumerate() {
+        let from_x = r >= past as i64;
+        for c in 0..32 {
+            out[p * 32 + c] = c as i32 + if from_x { 32 } else { 0 };
+        }
+        out[past * 32 + p] = (r - past as i64).max(0) as i32;
+        out[(past + 1) * 32 + p] = r.min(past as i64 - 1) as i32;
+    }
+    out
+}
+
+/// The next state of a padded chunk's short convolution, as one op: the rows of the window
+/// `[state, x]` (never built) that `index` ([`carry_index`]) names, `[past, c]` from `state`
+/// (`[past, c]`) and `x` (`[t, c]`, or the column window `x_cols` of a wider `x`). Bit for bit
+/// `[state, x].select(rows)`, or the composition `x.select(..)`, `state.select(..)` and a
+/// `mask_where` between them: every datum moved, none computed. B alone: a batch a group of tile
+/// columns reads the index tile, selects `x`'s rows into staged tiles by its row `past`
+/// (`SELECT_ROWS`, from `x`'s own reference at the window's tile column) and the state's into
+/// others by its row `past + 1`, then one `INDEX_PICK` a tile column copies the state's datums
+/// over the rows that come from the state (the picks `c` land in the state's tile, the picks
+/// `c + 32` are past it and copy nothing), and NC writes the merged tiles. An index outside its
+/// table stops the mover before any read. The output's padding is undefined.
+pub fn build_carry(
+    alloc: &mut DramAlloc,
+    x: &DramTensor,
+    x_cols: Option<Cols>,
+    state: &DramTensor,
+    index: &DramTensor,
+    units: usize,
+) -> Result<Work> {
+    use tt_isa::dm::{index_pick_flags, op};
+    let (x0, c) = Cols::of(x_cols, x)?;
+    for (what, t) in [("input", x), ("state", state)] {
+        t.expect(&format!("a convolution carry's {what}"), Elem::F32)?;
+    }
+    index.expect("a convolution carry's indices", Elem::I32)?;
+    let past = state.rows;
+    if past == 0
+        || past > MAX_CARRY
+        || state.cols != c
+        || [index.rows, index.cols] != [past + 2, 32]
+        || x.rows == 0
+        || state.placement.layout() != crate::tensor::Layout::Interleaved
+    {
+        return Err(TensorError::Shape(format!(
+            "a convolution carry of [{}, {c}] after a state [{past}, {}] needs 1..={MAX_CARRY} \
+             state rows of the input's width and [{}, 32] indices (got [{}, {}])",
+            x.rows,
+            state.cols,
+            past + 2,
+            index.rows,
+            index.cols
+        )));
+    }
+    let ct = c.div_ceil(32);
+    let width = ct.div_ceil(units.max(1)).clamp(1, CARRY_TILES);
+    let groups = ct.div_ceil(width);
+    let mut req = Requirements::new(1);
+    let align = tt_isa::dram::ALIGN;
+    let idx = req.scratch("carry index tile", TILE_SLOT, align, 0..1);
+    let staged = req.scratch(
+        "carry staged tiles",
+        2 * 2 * CARRY_TILES as u64 * TILE_SLOT,
+        align,
+        0..1,
+    );
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (idx, staged) = (layout.addr(idx), layout.addr(staged));
+    // The mover does not check `SELECT_ROWS`'s slots against the data arena: this does.
+    if !tt_isa::l1::DATA.contains(idx, TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(staged, 4 * CARRY_TILES as u64 * TILE_SLOT)
+    {
+        return Err(TensorError::Shape(
+            "the carry's slots are outside the data arena".into(),
+        ));
+    }
+    let out = DramTensor::alloc_elem(alloc, past, c, Elem::F32)?;
+    out.set_pad(Pad::Undefined);
+    // Row `q` of the index slot, read as a `[1, n]` tile's row 0.
+    let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u64;
+    let (rx, rs) = (x.tensor_ref().encode(), state.tensor_ref().encode());
+    let index_tile = index.tile(0, 0);
+    let batch = |b: usize, g: usize| {
+        let j0 = g * width;
+        let w = width.min(ct - j0);
+        // This batch's `x` tiles, then the state's, the other half of the staging every batch.
+        let xs = staged + (b % 2 * 2 * CARRY_TILES) as u64 * TILE_SLOT;
+        let ss = xs + CARRY_TILES as u64 * TILE_SLOT;
+        let mut read = vec![[
+            op::READ,
+            index_tile.channel().index() as u32,
+            0,
+            index_tile.offset() as u32,
+            idx as u32,
+            index_tile.len() as u32,
+            0,
+            0,
+        ]];
+        for (at, bound, first, to, r) in [
+            (row(past), x.rows, x0 + j0, xs, rx),
+            (row(past + 1), past, j0, ss, rs),
+        ] {
+            read.push([
+                record::SELECT_ROWS,
+                at as u32,
+                past as u32,
+                bound as u32,
+                first as u32,
+                w as u32,
+                to as u32,
+                0,
+            ]);
+            read.extend(r);
+        }
+        let write = (0..w)
+            .map(|k| {
+                let (xk, sk) = (xs + k as u64 * TILE_SLOT, ss + k as u64 * TILE_SLOT);
+                read.push([
+                    op::INDEX_PICK,
+                    idx as u32,
+                    sk as u32,
+                    xk as u32,
+                    64,
+                    0,
+                    past as u32,
+                    index_pick_flags(4, 32, 1),
+                ]);
+                let to = out.tile(0, j0 + k);
+                [
+                    op::WRITE,
+                    to.channel().index() as u32,
+                    k as u32 % tt_isa::dram::PORTS as u32,
+                    (to.offset() + TILE_DATA) as u32,
+                    (xk + TILE_DATA) as u32,
+                    4096,
+                    0,
+                    0,
+                ]
+            })
+            .collect::<Vec<_>>();
+        crate::tensor::TransferBatch { read, write }
+    };
+    let jobs = crate::tensor::runs(groups, units, CARRY_BATCHES)
+        .into_iter()
+        .map(|run| {
+            vec![Step::Transfer {
+                what: "conv carry",
+                depth: 2,
+                batches: run.enumerate().map(|(b, g)| batch(b, g)).collect(),
+            }]
+        })
+        .collect();
+    let desc = crate::graph::OpDesc::new("conv carry", [x, state, index], [&out]);
     Ok(Work { out, jobs, desc })
 }
 
@@ -666,7 +896,7 @@ mod tests {
         let x = DramTensor::alloc_elem(&mut alloc, 1000, 70, Elem::F32).unwrap();
         let state = DramTensor::alloc_elem(&mut alloc, 9, 70, Elem::F32).unwrap();
         let taps = DramTensor::alloc_elem(&mut alloc, 4, 70, Elem::F32).unwrap();
-        let work = build(&mut alloc, &x, &state, &taps, 3, Epilogue::Silu, 8).unwrap();
+        let work = build(&mut alloc, &x, None, &state, &taps, 3, Epilogue::Silu, 8).unwrap();
         let (rt, ct) = (32, 3);
         let mut written = vec![0; rt * ct];
         for job in &work.jobs {
@@ -685,7 +915,65 @@ mod tests {
             }
         }
         assert!(written.iter().all(|&n| n == 1));
-        assert!(build(&mut alloc, &x, &taps, &taps, 3, Epilogue::None, 8).is_err());
+        assert!(build(&mut alloc, &x, None, &taps, &taps, 3, Epilogue::None, 8).is_err());
+    }
+
+    /// The carry's index tile: the picks `c + 32` for a row from `x`, `c` for one from the state,
+    /// then `x`'s rows and the state's, each clamped into its table.
+    #[test]
+    fn the_carry_index_names_each_rows_source() {
+        let i = carry_index(&[1, 2, 3]);
+        assert_eq!(i.len(), 5 * 32);
+        assert_eq!((i[0], i[31], i[64], i[64 + 31]), (0, 31, 32, 63));
+        assert_eq!(&i[96..99], &[0, 0, 0]);
+        assert_eq!(&i[128..131], &[1, 2, 2]);
+    }
+
+    /// A carry's jobs write each output tile once, read `x` from its window's tile column, and
+    /// refuse a window off a tile column and indices of the wrong shape.
+    #[test]
+    fn a_carry_writes_each_tile_once_from_its_window() {
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let x = DramTensor::alloc_elem(&mut alloc, 1024, 12352, Elem::F32).unwrap();
+        let state = DramTensor::alloc_elem(&mut alloc, 3, 8192, Elem::F32).unwrap();
+        let index = DramTensor::alloc_elem(&mut alloc, 5, 32, Elem::I32).unwrap();
+        let cols = Some(Cols {
+            first: 4096,
+            cols: 8192,
+        });
+        let work = build_carry(&mut alloc, &x, cols, &state, &index, 120).unwrap();
+        let mut written = vec![0; 256];
+        let mut first = Vec::new();
+        for job in &work.jobs {
+            let Step::Transfer { batches, .. } = &job[0] else {
+                panic!("a transfer")
+            };
+            for b in batches {
+                assert_eq!(b.read[1][0], record::SELECT_ROWS);
+                first.push(b.read[1][4]);
+                for w in &b.write {
+                    let k = (0..256)
+                        .find(|&k| {
+                            work.out.tile(0, k).offset() as u32 + TILE_DATA as u32 == w[3]
+                                && work.out.tile(0, k).channel().index() as u32 == w[1]
+                        })
+                        .expect("an output tile");
+                    written[k] += 1;
+                }
+            }
+        }
+        assert!(written.iter().all(|&n| n == 1), "{written:?}");
+        assert_eq!(
+            *first.iter().min().unwrap(),
+            4096 / 32,
+            "x's window's first tile column"
+        );
+        let off = Some(Cols {
+            first: 4112,
+            cols: 8192,
+        });
+        assert!(build_carry(&mut alloc, &x, off, &state, &index, 120).is_err());
+        assert!(build_carry(&mut alloc, &x, cols, &state, &state, 120).is_err());
     }
 
     /// The math role's per-tile block fits a loop entry with the longest epilogue.

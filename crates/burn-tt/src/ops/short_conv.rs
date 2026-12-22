@@ -299,14 +299,12 @@ pub fn causal_conv<B: burn_backend::Backend>(
         return None;
     }
     let _op = crate::report::enter("conv/causal", true);
-    let (dx, ds, dw) = (
-        super::plain_dram(&tx),
-        super::plain_dram(&ts),
-        super::plain_dram(&tw),
-    );
+    let (dx, x_cols) = column_window(&tx);
+    let (ds, dw) = (super::plain_dram(&ts), super::plain_dram(&tw));
     let (id, dims) = crate::server::causal_conv(
         device,
         dx.buffer.id,
+        x_cols,
         ds.buffer.id,
         dw.buffer.id,
         dilation,
@@ -321,6 +319,212 @@ pub fn causal_conv<B: burn_backend::Backend>(
         DType::F32,
     );
     cast(Tensor::<crate::TtBackend, 3>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}
+
+/// The buffer a `[1, t, c]` F32 tensor is read from, and the column window of it the tensor is:
+/// a view that is whole rows of a tile-aligned column block of its buffer, in row-major order (a
+/// column slice of a joined projection, `split_columns`' parts), is read where it lies; anything
+/// else as a plain matrix ([`super::plain_dram`], which materialises a view), its window all of it.
+/// The conv and its carry read the window through the buffer's own reference
+/// (`tt_kernels::causal_conv::Cols`), so a slice costs no copy.
+fn column_window(t: &TtTensor) -> (DramRef, Option<tt_kernels::causal_conv::Cols>) {
+    let shape = t.shape().to_vec();
+    let window = super::block_view(t).and_then(|(v, [rows, cols])| {
+        let plain = crate::views::plain_strides(&shape);
+        let row_major = shape
+            .iter()
+            .zip(&v.strides)
+            .zip(&plain)
+            .all(|((&n, s), p)| n == 1 || s == p);
+        let src = &v.src.buffer;
+        (row_major
+            && v.base[0] == 0
+            && v.base[1] % 32 == 0
+            && rows == src.rows
+            && src.parent.is_none())
+        .then(|| {
+            (
+                v.src.current().clone(),
+                tt_kernels::causal_conv::Cols {
+                    first: v.base[1],
+                    cols,
+                },
+            )
+        })
+    });
+    match window {
+        Some((d, cols)) => (d, Some(cols)),
+        None => (super::plain_dram(t), None),
+    }
+}
+
+/// The rows of a short convolution's window `[state, x]` (`state` `[1, past, c]`, `x` `[1, t,
+/// c]`) that a padded chunk's next state takes, `rows` (`[past]`, window positions, ascending:
+/// the `past` before the chunk's padding), and, on the card, the one op's index tile
+/// ([`window_rows`], `tt_kernels::causal_conv::carry_index`'s layout), made once a chunk and
+/// shared by every convolution of it.
+#[derive(Clone, Debug)]
+pub struct WindowRows<B: burn_backend::Backend> {
+    pub rows: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+    index: Option<burn_tensor::Tensor<B, 2, burn_tensor::Int>>,
+}
+
+impl<B: burn_backend::Backend> WindowRows<B> {
+    /// The window rows `rows` (`[past]`). The card's index tile only on `TtBackend` and `Tt`, and
+    /// for a state of at most `tt_kernels::causal_conv::MAX_CARRY` rows: rows `0..past` the
+    /// merge's picks, `c + 32` where a row comes from `x`; then `x`'s rows `rows - past` (clamped
+    /// at 0) and the state's `rows` (clamped at `past - 1`), each valid whichever source the
+    /// merge keeps.
+    pub fn new(rows: burn_tensor::Tensor<B, 1, burn_tensor::Int>) -> Self {
+        use burn_tensor::{Int, Tensor};
+        use std::any::TypeId;
+        let past = rows.dims()[0];
+        let card = TypeId::of::<B>() == TypeId::of::<crate::TtBackend>();
+        #[cfg(feature = "fusion")]
+        let card = card || TypeId::of::<B>() == TypeId::of::<crate::Tt>();
+        let takes = card && (1..=tt_kernels::causal_conv::MAX_CARRY).contains(&past);
+        let index = takes.then(|| {
+            let device = rows.device();
+            let from_x = rows.clone().sub_scalar(past as i64).clamp_min(0);
+            let from_state = rows.clone().clamp_max(past as i64 - 1);
+            let pick = Tensor::<B, 1, Int>::arange(0..32, &device)
+                .reshape([1, 32])
+                .expand([past, 32])
+                + rows
+                    .clone()
+                    .greater_equal_elem(past as i64)
+                    .int()
+                    .mul_scalar(32)
+                    .reshape([past, 1])
+                    .expand([past, 32]);
+            let row = |t: Tensor<B, 1, Int>| {
+                Tensor::cat(vec![t, Tensor::zeros([32 - past], &device)], 0).reshape([1, 32])
+            };
+            Tensor::cat(vec![pick, row(from_x), row(from_state)], 0)
+        });
+        WindowRows { rows, index }
+    }
+}
+
+/// `state`'s next value for a padded chunk: the rows `rows` names of the window `[state, x]`
+/// (`state` `[1, past, c]`, `x` `[1, t, c]`, both F32), as one op on the card
+/// (`Session::conv_carry`): `x` read where it lies, a column slice of a joined projection
+/// included, its indices made once a chunk ([`WindowRows::new`]). Bit for bit the window's row
+/// select and the composition of `select`s and `mask_where`: the same datums, moved. `None` on
+/// another backend, with the one-op convolution turned off ([`set_causal_conv`]), or for a shape
+/// or dtype it does not take: the caller composes it.
+pub fn window_rows<B: burn_backend::Backend>(
+    state: &burn_tensor::Tensor<B, 3>,
+    x: &burn_tensor::Tensor<B, 3>,
+    rows: &WindowRows<B>,
+) -> Option<burn_tensor::Tensor<B, 3>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [n, t, c] = x.dims();
+    let [sn, past, sc] = state.dims();
+    let index = rows.index.as_ref()?;
+    let fits = causal_conv_on()
+        && n == 1
+        && sn == 1
+        && sc == c
+        && t > 0
+        && c > 0
+        && rows.rows.dims() == [past]
+        && index.dims() == [past + 2, 32]
+        && [x.dtype(), state.dtype()] == [DType::F32; 2];
+    if !fits {
+        return None;
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let f = |t: &Tensor<B, 3>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
+            let t: Tensor<crate::Tt, 3> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let i: Tensor<crate::Tt, 2, Int> = cast(index.clone())?;
+        let out = crate::fusion::custom::register(
+            "burn-tt:conv_carry",
+            vec![f(x)?, f(state)?, i.into_primitive()],
+            &[(burn_backend::Shape::new([1, past, c]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x, s, i], [out]) = desc.as_fixed::<3, 1>();
+                let mut g = |id| {
+                    Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(id),
+                    ))
+                };
+                let (x, s) = (g(x), g(s));
+                let i = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(i),
+                );
+                let y = carry_tt(&x, &s, &i).expect("a convolution carry the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float state")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 3>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let (x, s, i): (Tensor<crate::TtBackend, 3>, Tensor<crate::TtBackend, 3>, _) =
+        (cast(x.clone())?, cast(state.clone())?, cast(index.clone())?);
+    cast(carry_tt(&x, &s, &i)?)
+}
+
+/// [`window_rows`] on `TtBackend`'s tensors, checked as it runs.
+fn carry_tt(
+    x: &burn_tensor::Tensor<crate::TtBackend, 3>,
+    state: &burn_tensor::Tensor<crate::TtBackend, 3>,
+    index: &burn_tensor::Tensor<crate::TtBackend, 2, burn_tensor::Int>,
+) -> Option<burn_tensor::Tensor<crate::TtBackend, 3>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    let (TensorPrimitive::Float(tx), TensorPrimitive::Float(ts)) =
+        (x.clone().into_primitive(), state.clone().into_primitive())
+    else {
+        return None;
+    };
+    let ti = index.clone().into_primitive();
+    let device = tx.device;
+    if ts.device != device
+        || ti.device != device
+        || ![&tx, &ts].iter().all(|t| t.is_stored_f32())
+        || ti.dtype() != DType::I32
+        || !crate::server::supports_dram(device)
+    {
+        return None;
+    }
+    let past = ts.shape().to_vec()[1];
+    let c = tx.shape().to_vec()[2];
+    let _op = crate::report::enter("conv/carry", true);
+    let (dx, x_cols) = column_window(&tx);
+    let (ds, di) = (super::plain_dram(&ts), super::plain_dram(&ti));
+    let (id, dims) =
+        crate::server::conv_carry(device, dx.buffer.id, x_cols, ds.buffer.id, di.buffer.id);
+    crate::report::made(true);
+    let y = super::device_result_shaped(
+        device,
+        id,
+        dims,
+        burn_backend::Shape::new([1, past, c]),
+        DType::F32,
+    );
+    Some(Tensor::<crate::TtBackend, 3>::from_primitive(
         TensorPrimitive::Float(y),
     ))
 }
