@@ -375,6 +375,13 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
   - **What segments cost the host (2026-12-20, card 0):** walking a chunk's program records before its `CALL`, 15.2 ms at a cache of 8,448 and 22.5 at 8,704, the card idle. Gone from a
     prompt's third chunk on: four layers' 8k prefill -10.3% and -14.3%
     ([log](../learnings/performance-log.md#a-segmented-trace-replayed-in-a-row-keeps-its-program-records-2026-12-20-card-0)).
+  - **First replay read an unwritten store (fixed 2026-12-22):** a segmented trace's first replay queued each unit's
+    B-mover program copies before its barrier catch-up, while the "store trace" op that writes the program store ran on
+    a few other units. A unit could copy before the store landed, and its roles ran stale words. ttsim stops on
+    `opcode=0x0`. On card 0, Qwen4's 4-layer 1,024-row chunk gave different tokens from process to process. The fix:
+    until a trace's first replay is queued, each unit that runs it catches up before copying (`Trace::store_landed`).
+    Later replays still overlap the ops before them. Gate: `step354_program_segments`, which is 120 units with the store
+    held back behind a one-unit chain; the negative control is `probe_unfenced_store`.
   - **With program segments (2026-12-18, dummy, four layers, trace worktree, plan `qwen4-big-l4`):** 128, 256 and 512
     rows all capture (one scattered retake each; 6,595 stream restores at 512 rows).
     | Chunk | Entries | Estimate | Tokens/s, 4 layers |

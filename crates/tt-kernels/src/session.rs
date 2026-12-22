@@ -505,6 +505,16 @@ pub fn probe_corrupt_program_store(on: bool) {
 static PROBE_SKIP_STREAM_RESTORE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static PROBE_UNFENCED_STORE: AtomicBool = AtomicBool::new(false);
+
+/// A gate's negative control (`step354_program_segments`, the simulator only): from here on a trace's
+/// first replay queues its units' program copies without first ordering them after the op that
+/// stored the trace (`Session::queue_replay`), as before 2026-12-22.
+#[doc(hidden)]
+pub fn probe_unfenced_store(on: bool) {
+    PROBE_UNFENCED_STORE.store(on, Ordering::Relaxed);
+}
+
 /// A gate's negative control (`step354_program_segments`, the simulator only): captures from here
 /// on that begin program segments ([`Session::set_program_segments`]) put no program copy in their
 /// streams, so a replay runs whatever an earlier segment's programs left at the addresses.
@@ -9133,6 +9143,7 @@ impl<T: Transport> Session<T> {
                     ops,
                     unit_barriers,
                     unstored: Some(held),
+                    store_landed: true,
                 },
             );
             return Ok(TraceId(id));
@@ -9234,6 +9245,7 @@ impl<T: Transport> Session<T> {
                 ops,
                 unit_barriers,
                 unstored: None,
+                store_landed: false,
             },
         );
         Ok(TraceId(id))
@@ -9907,10 +9919,20 @@ impl<T: Transport> Session<T> {
         check: (std::time::Instant, tt_device::Traffic),
         (profiled, queued, lead): (bool, u64, &mut Option<(std::time::Instant, HostTimes)>),
     ) -> Result<bool, TensorError> {
+        // Its first replay: every unit that runs it waits for the ops before it first, the trace's
+        // store among them. Its B mover's program copies (`Session::restore_programs`) are queued
+        // before the catch-ups below, so that they overlap the ops before; the first time, they
+        // read a program store that the "store trace" op, queued on other units, may not have
+        // written yet (on the simulator a role then runs words of zeros; on the card a Qwen4
+        // 1,024-row chunk's tokens changed from process to process: `step354_program_segments`).
+        let store_landed = self.traces[&id.0].store_landed;
         // Its programs where it names them: another trace's may have taken the room since
         // (`ProgramCache::restore`).
         for (u, call) in calls.iter().enumerate() {
             if call.is_some() {
+                if !store_landed && !PROBE_UNFENCED_STORE.load(Ordering::Relaxed) {
+                    self.catch_up(u)?;
+                }
                 self.restore_programs(u, id, &mut records[u])?;
             }
             if u == 0 && profiled && self.units[0].lists != queued {
@@ -9929,6 +9951,9 @@ impl<T: Transport> Session<T> {
             }
         }
         self.stage(HostStage::ReplayCatchUp, catch_up);
+        if let Some(t) = self.traces.get_mut(&id.0) {
+            t.store_landed = true;
+        }
         let start_calls = self.mark();
         // The profile mode stamps a window of the trace's ops on every unit.
         let window = match self.profiler.is_some() {
