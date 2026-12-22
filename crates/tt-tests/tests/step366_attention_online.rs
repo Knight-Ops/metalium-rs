@@ -338,8 +338,12 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
 /// non-positive arguments with their lower range check alone. Bit for bit the untrimmed op, in
 /// every case (the split chains' too, and with the scale folded and not).
 ///
-/// **Negative control:** the `O` rescale, whose every column is read, computed in column 0 alone
-/// (the knob's `wrong` mode) changes the bits.
+/// `a` and `c` are made whole tiles once a head, so the `O` rescale and `L`'s update hold each head's
+/// tile instead of copying its column out tile by tile.
+///
+/// **Negative controls:** the `O` rescale, whose every column is read, computed in column 0 alone
+/// (the knob's `wrong` mode), and by the first head's `c` for every head (`wrong-head`), change
+/// the bits.
 #[test]
 fn the_trimmed_steps_are_the_untrimmed_bits() {
     use tt_kernels::attention::probe_attn_trim;
@@ -362,18 +366,19 @@ fn the_trimmed_steps_are_the_untrimmed_bits() {
             for c in &cases {
                 let untrimmed = bits(c, 0);
                 assert_eq!(bits(c, 1), untrimmed, "{}: trimmed", c.what);
-                let wrong = bits(c, 2);
-                let changed = wrong.iter().zip(&untrimmed).filter(|(a, b)| a != b).count();
-                println!(
-                    "MEASURE {}: the wrong trim changed {changed} of {}",
-                    c.what,
-                    wrong.len()
-                );
-                assert!(
-                    changed > 0,
-                    "{}: the O rescale in column 0 alone left the bits",
-                    c.what
-                );
+                for (mode, what) in [
+                    (2, "the O rescale in column 0 alone"),
+                    (3, "the O rescale by the first head's c for every head"),
+                ] {
+                    let wrong = bits(c, mode);
+                    let changed = wrong.iter().zip(&untrimmed).filter(|(a, b)| a != b).count();
+                    println!(
+                        "MEASURE {}: {what} changed {changed} of {}",
+                        c.what,
+                        wrong.len()
+                    );
+                    assert!(changed > 0, "{}: {what} left the bits", c.what);
+                }
             }
         })
     })

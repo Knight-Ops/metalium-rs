@@ -727,6 +727,72 @@ fn build_kernels(
             half: None,
         })
     };
+    // An element-wise kernel of `operands` running `code` over `tiles` tiles: `b` held once (each
+    // item's, over runs of `per`, where `per` is given) or a tile each.
+    let kernel_of = |operands: sk::Operands,
+                     code: crate::code::Code,
+                     tiles: usize,
+                     [a, b, c]: [Option<u64>; 3],
+                     b_once: bool,
+                     b_per: Option<usize>,
+                     out: u64| {
+        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
+        let layout = sk::Layout {
+            tiles,
+            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
+            b_at: b,
+            b_once,
+            b_per,
+            c_at: c,
+            out_at: out,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code(&layout, operands, &code);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init,
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
+    let program = |kind: u32, bcast: Broadcast| {
+        crate::sfpu::ops::code_for_rows(kind, [0.0, 0.0], bcast, rows as u32)
+            .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))
+    };
+    // A column step whose result is then copied from column 0 into every column
+    // ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not
+    // broadcast again, tile by tile ([`OnlineTrim::bcast_once`]).
+    let col_whole = |kind: u32, abc: [Option<u64>; 3], out: u64| {
+        let (operands, code) = program(kind, Broadcast::None)?;
+        let mut p = crate::sfpu::Program::new();
+        p.broadcast_col0(sk::OUT_ROW);
+        kernel_of(
+            operands,
+            code.then(p.finish_code()),
+            g,
+            abc,
+            false,
+            None,
+            out,
+        )
+    };
+    // `kind` of `a`, `tiles` of them a head, by its head's whole-tile `b` (from [`col_whole`]),
+    // held over the head's run; `per_item: false` (the trim's negative control) holds the first
+    // head's for every head.
+    let held = |kind: u32, a: u64, b: u64, tiles: usize, per_item: bool, out: u64| {
+        let (operands, code) = program(kind, Broadcast::None)?;
+        kernel_of(
+            operands,
+            code,
+            g * tiles,
+            [Some(a), Some(b), None],
+            true,
+            per_item.then_some(tiles),
+            out,
+        )
+    };
     // A head's `nt` scores into its own output slot.
     let reduce_step = |op: ReduceOp, clamp: Option<f32>, input: u64, out: u64| {
         let planned = reduce::plan_layout(g, nt).map_err(shape_error)?;
@@ -876,7 +942,7 @@ fn build_kernels(
                 out,
             )
         };
-        let c0 = trim.col0;
+        let (c0, once) = (trim.col0, trim.bcast_once);
         for p in 0..2 {
             let (m_in, m_out) = (at.mm[p], at.mm[1 - p]);
             steps.extend([
@@ -892,16 +958,34 @@ fn build_kernels(
                         m_out,
                     )
                 })?,
+                // `a` and `c`: with the trim's broadcast once a head, made whole tiles here.
                 col0(c0, &|| {
-                    nonpos(&|| col(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top))
+                    nonpos(&|| match once {
+                        true => {
+                            col_whole(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top)
+                        }
+                        false => col(kind_sfpu::SUB_EXP, [Some(m_in), Some(m_out), none], at.top),
+                    })
                 })?,
                 col0(c0, &|| {
-                    nonpos(&|| col(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se))
+                    nonpos(&|| match once {
+                        true => {
+                            col_whole(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se)
+                        }
+                        false => col(kind_sfpu::SUB_EXP, [Some(at.max), Some(m_out), none], at.se),
+                    })
                 })?,
                 // `O' = O a + o_b c` (the scores' runs free by now: `x` in `s`, `y` in `t`). Every
-                // column is read: column 0 alone here is the gate's negative control.
-                col0(trim.wrong, &|| by(at.o, at.se, dvt, at.s))?,
-                by(at.os[p], at.top, dvt, at.t)?,
+                // column is read: column 0 alone here is a negative control (`wrong`), as is the
+                // first head's `c` for every head (`wrong_head`).
+                col0(trim.wrong, &|| match once {
+                    true => held(crate::kind::MUL, at.o, at.se, dvt, !trim.wrong_head, at.s),
+                    false => by(at.o, at.se, dvt, at.s),
+                })?,
+                match once {
+                    true => held(crate::kind::MUL, at.os[p], at.top, dvt, true, at.t)?,
+                    false => by(at.os[p], at.top, dvt, at.t)?,
+                },
                 sfpu_on(
                     crate::kind::ADD,
                     [0.0, 0.0],
@@ -911,8 +995,14 @@ fn build_kernels(
                     at.os[1 - p],
                 )?,
                 // `L' = L a + l_b c`: column steps.
-                col0(c0, &|| by(at.sum, at.se, 1, at.x1))?,
-                col0(c0, &|| by(at.ls[p], at.top, 1, at.y1))?,
+                col0(c0, &|| match once {
+                    true => held(crate::kind::MUL, at.sum, at.se, 1, true, at.x1),
+                    false => by(at.sum, at.se, 1, at.x1),
+                })?,
+                col0(c0, &|| match once {
+                    true => held(crate::kind::MUL, at.ls[p], at.top, 1, true, at.y1),
+                    false => by(at.ls[p], at.top, 1, at.y1),
+                })?,
                 col0(c0, &|| {
                     col(
                         crate::kind::ADD,
@@ -2175,19 +2265,26 @@ struct OnlineTrim {
     fold_scale: bool,
     col0: bool,
     nonpositive_exp: bool,
-    /// The gate's negative control (**results wrong**): the `O` rescale, whose every column is
-    /// read, computed in column 0 alone.
+    /// The combine's `a` and `c` made whole tiles where they are computed (column 0 copied into
+    /// every column, once a head), so the `O` rescale and `L`'s update hold each head's tile over
+    /// its run instead of copying the column out again tile by tile.
+    bcast_once: bool,
+    /// The gate's negative controls (**results wrong**): the `O` rescale, whose every column is
+    /// read, computed in column 0 alone (`wrong`); the `O` rescale by the first head's `c` for
+    /// every head (`wrong_head`).
     wrong: bool,
+    wrong_head: bool,
 }
 
 /// The gate-only knob of [`OnlineTrim`] (`TT_PROBE_ATTN_TRIM`: `0` off, `1` on (the default),
-/// `wrong` the negative control; read once, [`probe_attn_trim`] replaces it).
+/// `wrong` and `wrong-head` the negative controls; read once, [`probe_attn_trim`] replaces it).
 static ATTN_TRIM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
-/// Sets the trim's knob for a gate: 0 off, 1 on, 2 the negative control.
+/// Sets the trim's knob for a gate: 0 off, 1 on, 2 and 3 the negative controls (`wrong`,
+/// `wrong-head`).
 #[doc(hidden)]
 pub fn probe_attn_trim(mode: u8) {
-    ATTN_TRIM.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
+    ATTN_TRIM.store(mode.min(3), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn attn_trim_mode() -> u8 {
@@ -2197,7 +2294,8 @@ fn attn_trim_mode() -> u8 {
             Err(_) | Ok("1") | Ok("on") => 1,
             Ok("0") | Ok("off") => 0,
             Ok("wrong") => 2,
-            Ok(other) => panic!("TT_PROBE_ATTN_TRIM={other:?}: 0, 1 or wrong"),
+            Ok("wrong-head") => 3,
+            Ok(other) => panic!("TT_PROBE_ATTN_TRIM={other:?}: 0, 1, wrong or wrong-head"),
         };
         let _ = ATTN_TRIM.compare_exchange(u8::MAX, mode, Relaxed, Relaxed);
     }
@@ -2212,7 +2310,9 @@ fn online_trim(scale: f32) -> OnlineTrim {
         fold_scale: on && scale.is_normal() && scale.to_bits() & 0x007f_ffff == 0,
         col0: on,
         nonpositive_exp: on,
+        bcast_once: on,
         wrong: mode == 2,
+        wrong_head: mode == 3,
     }
 }
 

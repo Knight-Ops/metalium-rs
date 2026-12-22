@@ -6678,9 +6678,19 @@ mod attention_trim_counts {
         for (what, tiles, kind, bcast, col0, nonpos) in steps {
             let scalars = [0.0625, f32::NEG_INFINITY];
             let full = count(kind, scalars, bcast, false, false) * tiles;
+            let whole = {
+                let mut p = Program::new();
+                p.broadcast_col0(OUT_ROW);
+                executed(&p.finish())
+            };
             let trimmed = match what {
                 // (E): the step leaves the block (the queries' scaling, once a chain, is not counted).
                 "scale" => 0,
+                // Made whole tiles once a head where computed ...
+                "a, c: exp" => (count(kind, scalars, Broadcast::None, true, true) + whole) * tiles,
+                // ... so their readers hold each head's tile, no column copied out a tile.
+                "O: x col" => count(kind, scalars, Broadcast::None, false, false) * tiles,
+                "L: x col" => count(kind, scalars, Broadcast::None, true, false) * tiles,
                 _ => count(kind, scalars, bcast, col0, nonpos) * tiles,
             };
             assert!(trimmed <= full, "{what}: {full} -> {trimmed}");
