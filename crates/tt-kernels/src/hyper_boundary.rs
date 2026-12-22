@@ -137,10 +137,51 @@ pub struct Boundary<'a> {
     pub eps: f32,
 }
 
-/// What a boundary writes: the streams after the write (`x' = x + cat_s(y w_s)`) and their norm.
+/// What a boundary writes: the streams after the write (`x' = x + cat_s(y w_s)`) and their norm;
+/// with a [`Mix`], `xn @ down` (`[rows, R]`) and `xn @ inject` (`[rows, S]`).
 pub struct Written {
     pub x: DramTensor,
     pub xn: DramTensor,
+    pub low: Option<DramTensor>,
+    pub injected: Option<DramTensor>,
+}
+
+/// The read's products over `xn`, each member's `A` read from its group's L1 (`op::READ_L1`):
+/// `down` (`[S H, R]`) and `inject` (`[S H, S]`), stored weights in any edge format, with the
+/// route and fidelity the session's product resolves for them and the `K` chunk its block takes
+/// (`Session::product_block`): each output tile's `K` chain is then the product's, in chunks of
+/// `k_chunk` tiles reloaded from FP32 partials, so its bits are the product's.
+pub struct Mix<'a> {
+    pub down: &'a DramTensor,
+    pub inject: Option<&'a DramTensor>,
+    pub route: crate::matmul::SrcRoute,
+    pub fidelity: crate::matmul::Fidelity,
+    pub k_chunk: usize,
+}
+
+/// What a caller asks of a boundary's products: the session resolves the rest ([`Mix`]).
+pub struct MixAsk<'a> {
+    pub down: &'a DramTensor,
+    pub inject: Option<&'a DramTensor>,
+    pub route: crate::matmul::SrcRoute,
+    pub fidelity: crate::matmul::Fidelity,
+}
+
+impl Mix<'_> {
+    fn check(&self, width: usize) -> Result<()> {
+        for t in std::iter::once(self.down).chain(self.inject) {
+            if t.rows != width {
+                return Err(TensorError::Shape(format!(
+                    "a hyper boundary's product of [{}, {}] over {width} columns",
+                    t.rows, t.cols
+                )));
+            }
+        }
+        if self.k_chunk == 0 {
+            return Err(TensorError::Shape("a hyper boundary's K chunk of 0".into()));
+        }
+        Ok(())
+    }
 }
 
 impl Boundary<'_> {
@@ -206,6 +247,8 @@ fn carry_in() -> Vec<tt_isa::isa::Instruction> {
 /// a unit holds `S nb + 2 nb + 4 S + 1` tiles: at the model's width (64 tiles a stream) 149 at
 /// `k = 3`, 113 at 4 and 95 at 5, against the arena's ~220 FP32 slots.
 struct Slots {
+    /// The lowest address the boundary holds: what runs beside it plans below.
+    base: u64,
     /// `x`, then `x'`, then `xn` in place: stream `s`'s block at `x + s nb`.
     x: u64,
     /// The write's `y`; in the norm, the stream's block of the scale.
@@ -260,11 +303,26 @@ fn slots(streams: usize, nb: usize) -> Result<Slots> {
         req.scratch(name, n(t), align, 0..1);
     }
     let req = Arc::new(req);
-    let plan = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(format!("a hyper boundary's L1: {e}")))?;
+    // At the arena's top: a product lowered below it (`crate::l1::set_arena_end`) plans its
+    // staging under what the boundary holds.
+    let arena = crate::l1::arena();
+    let size = unit_tiles(streams, nb) as u64 * TILE_SLOT;
+    let refuse = |why: String| TensorError::Shape(format!("a hyper boundary's L1: {why}"));
+    if size > arena.len() {
+        return Err(refuse(format!(
+            "{size} bytes in an arena of {}",
+            arena.len()
+        )));
+    }
+    let top = tt_isa::l1::Region {
+        name: "a hyper boundary's blocks",
+        base: arena.end - size,
+        end: arena.end,
+    };
+    let plan = req.plan(top).map_err(|e| refuse(e.to_string()))?;
     let l1 = crate::l1::Placed::new(req, plan, 0);
     Ok(Slots {
+        base: top.base,
         x: l1.addr("hyper x"),
         y: l1.addr("hyper y or scale"),
         w: l1.addr("hyper w"),
@@ -378,6 +436,29 @@ pub fn wave_jobs(
     wave: usize,
 ) -> Result<Vec<Job>> {
     let (streams, tps) = b.shape()?;
+    let base = slots(streams, blocks(tps, p.k)[0].len().max(1))?.base;
+    let at = slots(streams, blocks(tps, p.k)[0].len().max(1))?;
+    below(base, || write_and_norm(b, out, p, tiles, wave, &at))
+}
+
+/// `f` with the arena ending at `base` on this thread: what it plans (a kernel's slots and
+/// semaphores, a product's staging) stays under the boundary's blocks.
+fn below<T>(base: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let was = crate::l1::set_arena_end(base);
+    let r = f();
+    crate::l1::set_arena_end(was);
+    r
+}
+
+fn write_and_norm(
+    b: &Boundary,
+    out: &Written,
+    p: &Placement,
+    tiles: &[(u8, u8)],
+    wave: usize,
+    at: &Slots,
+) -> Result<Vec<Job>> {
+    let (streams, tps) = b.shape()?;
     let bl = blocks(tps, p.k);
     let nb = bl[0].len();
     if nb == 0 {
@@ -386,7 +467,6 @@ pub fn wave_jobs(
             p.k
         )));
     }
-    let at = slots(streams, nb)?;
     let rows = b.x.rows;
     let rt = rows.div_ceil(32);
     let (xct, yct, wct) = (b.x.grid()[1], b.y.grid()[1], b.w.grid()[1]);
@@ -653,7 +733,271 @@ pub fn outputs(alloc: &mut DramAlloc, b: &Boundary) -> Result<Written> {
             return Err(e);
         }
     };
-    Ok(Written { x, xn })
+    Ok(Written {
+        x,
+        xn,
+        low: None,
+        injected: None,
+    })
+}
+
+/// Allocate the products' outputs into `out`.
+pub fn mix_outputs(
+    alloc: &mut DramAlloc,
+    b: &Boundary,
+    mix: &Mix,
+    out: &mut Written,
+) -> Result<()> {
+    out.low = Some(DramTensor::alloc_elem(
+        alloc,
+        b.x.rows,
+        mix.down.cols,
+        Elem::F32,
+    )?);
+    if let Some(inject) = mix.inject {
+        out.injected = Some(DramTensor::alloc_elem(
+            alloc,
+            b.x.rows,
+            inject.cols,
+            Elem::F32,
+        )?);
+    }
+    Ok(())
+}
+
+static WRONG_CHUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A gate's negative control: the members' products take `K` in chunks of `chunk` tiles, not the
+/// session's product's (`0`: theirs). Read as a wave's products are built.
+#[doc(hidden)]
+pub fn probe_k_chunk(chunk: usize) {
+    WRONG_CHUNK.store(chunk, std::sync::atomic::Ordering::Relaxed);
+}
+
+static SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A gate's negative control: each member's copies of `A` read the next member's block where it
+/// should read a member's (the right slots, another holder), so the products must differ.
+#[doc(hidden)]
+pub fn probe_swap_holders(on: bool) {
+    SWAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wave `wave`'s products, one job a session unit, after its write and norm ([`wave_jobs`]): in
+/// each group, the members split `down`'s output columns, and the last member computes `inject`.
+/// A member's product is the session's own product of its tile row (`tile_op::matmul`, `K`
+/// streamed in [`Mix::k_chunk`] chunks), lowered below the boundary's blocks, with each gather's
+/// `A` copied from the group's L1 where the norm left `xn` (`op::READ_L1`, at most 16 KiB a read,
+/// each member starting at its own holder) and not read from GDDR (`GATHER_A_RESIDENT`).
+pub fn product_jobs(
+    b: &Boundary,
+    mix: &Mix,
+    out: &Written,
+    p: &Placement,
+    tiles: &[(u8, u8)],
+    wave: usize,
+) -> Result<Vec<Job>> {
+    let (streams, tps) = b.shape()?;
+    mix.check(b.x.cols)?;
+    let bl = blocks(tps, p.k);
+    let at = slots(streams, bl[0].len().max(1))?;
+    below(at.base, || {
+        member_products(b, mix, out, p, tiles, wave, &bl, &at)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn member_products(
+    b: &Boundary,
+    mix: &Mix,
+    out: &Written,
+    p: &Placement,
+    tiles: &[(u8, u8)],
+    wave: usize,
+    bl: &[std::ops::Range<usize>],
+    at: &Slots,
+) -> Result<Vec<Job>> {
+    use crate::tile_op::{self, matmul::Schedule};
+    let low = out
+        .low
+        .as_ref()
+        .ok_or_else(|| TensorError::Shape("a hyper boundary's products: no output".into()))?;
+    let (rows, tps, nb) = (b.x.rows, b.y.cols / 32, bl[0].len());
+    let rt = rows.div_ceil(32);
+    let kq = match WRONG_CHUNK.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => mix.k_chunk,
+        c => c,
+    };
+    let mut jobs: Vec<Job> = vec![Vec::new(); tiles.len()];
+    for (g, group) in p.groups.iter().enumerate() {
+        let r = wave * p.groups.len() + g;
+        if r >= p.rows.min(rt) {
+            continue;
+        }
+        let here = (rows - r * 32).min(32);
+        let xn = out.xn.rows_view(r * 32, here)?;
+        let x0 = xn.tensor_ref().first;
+        let holders: Vec<(u8, u8)> = group.iter().map(|&u| tiles[u]).collect();
+        // One product of the tile row: its jobs a member each; `inject` the last member's.
+        let product = |w: &DramTensor, into: &DramTensor, units: usize, nc: usize| {
+            let side = |t: &DramTensor| tile_op::matmul::Side {
+                at: t.tensor_ref(),
+                transposed: false,
+                elem: t.elem,
+                live_rows: false,
+            };
+            let mut op = tile_op::matmul(
+                side(&xn),
+                side(w),
+                [here, xn.cols, w.cols],
+                mix.route,
+                mix.fidelity,
+                false,
+                None,
+                Schedule::BlockStream { tiles: [1, kq, nc] },
+                crate::matmul::Out::Fp32,
+            )?;
+            if let Some(first) = op.results.first_mut() {
+                first.layout = tile_op::Layout::Tiles(into.tensor_ref());
+            }
+            op.jobs_described(units, crate::tensor::Overlap::Off, 0)
+                .map(|(jobs, _)| jobs)
+        };
+        let nt = mix.down.cols.div_ceil(32);
+        let down = product(
+            mix.down,
+            &low.rows_view(r * 32, here)?,
+            p.k,
+            nt.div_ceil(p.k),
+        )?;
+        if down.len() > p.k {
+            return Err(TensorError::Shape(format!(
+                "a hyper boundary's down: {} jobs for {} members",
+                down.len(),
+                p.k
+            )));
+        }
+        for (c, mut job) in down.into_iter().enumerate() {
+            peer_a(&mut job, x0, &holders, c, bl, tps, nb, at.x)?;
+            jobs[group[c]].extend(job);
+        }
+        if let (Some(inject), Some(into)) = (mix.inject, out.injected.as_ref()) {
+            let c = p.k - 1;
+            let w = inject.cols.div_ceil(32);
+            for mut job in product(inject, &into.rows_view(r * 32, here)?, 1, w)? {
+                peer_a(&mut job, x0, &holders, c, bl, tps, nb, at.x)?;
+                jobs[group[c]].extend(job);
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+/// Each gather of `A` in `job` (one tile row of `xn`, whose first tile is `x0`) made a copy from
+/// the group's L1: `K` tile `kk` is stream `kk / tps`'s column tile `kk % tps`, held by the member
+/// whose block holds it at `x + (s nb + j - block start)` tiles. Runs of consecutive tiles of one
+/// holder are one read of at most 16 KiB; member `c` reads a chunk's runs from its next holder on.
+#[allow(clippy::too_many_arguments)]
+fn peer_a(
+    job: &mut Job,
+    x0: u32,
+    holders: &[(u8, u8)],
+    c: usize,
+    bl: &[std::ops::Range<usize>],
+    tps: usize,
+    nb: usize,
+    x: u64,
+) -> Result<()> {
+    let refuse = |why: String| TensorError::Shape(format!("a hyper boundary's products: {why}"));
+    let per_read = (PEER_READ / TILE_SLOT as u32).max(1) as usize;
+    for step in job.iter_mut() {
+        let Step::List { entries, .. } = step else {
+            continue;
+        };
+        let mut at = 0;
+        while at < entries.len() {
+            let head = entries[at];
+            let len = record::len(head[0]).max(1);
+            if head[0] != record::GATHER || head[1] & record::GATHER_A_RESIDENT != 0 {
+                at += len;
+                continue;
+            }
+            let flags = head[1];
+            if flags & 1 != 0
+                || record::gather_a_tile_format(flags) != Ok(tt_isa::format::TileFormat::FP32)
+            {
+                return Err(refuse(
+                    "an `A` gather not of untransposed FP32 tiles".into(),
+                ));
+            }
+            if head[4] != 0 || head[5] != 1 {
+                return Err(refuse(format!(
+                    "an `A` strip of rows {}+{}",
+                    head[4], head[5]
+                )));
+            }
+            let a = record::TensorRef::decode([entries[at + 1], entries[at + 2]])
+                .map_err(|e| refuse(format!("an `A` reference ({e})")))?;
+            let kk0 = a
+                .first
+                .checked_sub(x0)
+                .ok_or_else(|| refuse("an `A` before its row".into()))?
+                as usize;
+            let kt = record::gather_kt(flags) as usize;
+            let a_at = head[2] as u64;
+            // Runs: (holder, from, to, tiles).
+            let mut runs: Vec<(usize, u64, u64, usize)> = Vec::new();
+            for kk in 0..kt {
+                let g = kk0 + kk;
+                let (s, j) = (g / tps, g % tps);
+                let h = bl
+                    .iter()
+                    .position(|b| b.contains(&j))
+                    .ok_or_else(|| refuse(format!("no member holds column tile {j}")))?;
+                let from = x + (s * nb + j - bl[h].start) as u64 * TILE_SLOT;
+                let to = a_at + kk as u64 * TILE_SLOT;
+                match runs.last_mut() {
+                    Some(run)
+                        if run.0 == h
+                            && run.3 < per_read
+                            && run.1 + run.3 as u64 * TILE_SLOT == from
+                            && run.2 + run.3 as u64 * TILE_SLOT == to =>
+                    {
+                        run.3 += 1
+                    }
+                    _ => runs.push((h, from, to, 1)),
+                }
+            }
+            // From the member's next holder on (the probes: 3-11% over one order for all).
+            let first = runs
+                .iter()
+                .position(|run| run.0 == (c + 1) % holders.len())
+                .unwrap_or(0);
+            runs.rotate_left(first);
+            let swapped = SWAPPED.load(std::sync::atomic::Ordering::Relaxed);
+            let reads: Vec<[u32; 8]> = runs
+                .iter()
+                .map(|&(h, from, to, n)| {
+                    let (hx, hy) = holders[if swapped { (h + 1) % holders.len() } else { h }];
+                    [
+                        op::READ_L1,
+                        hx as u32,
+                        hy as u32,
+                        from as u32,
+                        to as u32,
+                        (n as u64 * TILE_SLOT) as u32,
+                        0,
+                        0,
+                    ]
+                })
+                .collect();
+            entries[at][1] |= record::GATHER_A_RESIDENT;
+            let n = reads.len();
+            entries.splice(at..at, reads);
+            at += n + len;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

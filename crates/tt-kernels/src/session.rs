@@ -11667,13 +11667,96 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
-    /// A hyper-connection boundary as one launch a unit, in groups of `k` units down the grid's
-    /// columns (`crate::hyper_boundary`): `None` where the session's units hold no such group
-    /// (the caller composes the boundary). One op a wave of tile rows.
+    /// The 2-D block with `K` streamed that [`Session::matmul_dram`] would run `a @ b` in now
+    /// (`a` `[m, k]` and `b` `[k, n]`, both untransposed), as `[rows, K, columns]` tiles: the
+    /// same question, mode and measurement the product asks (`tensor::block_choice`). `None`
+    /// where the product would not stream `K` in 2-D blocks (a `K` limit, one tile row, a mode
+    /// that is off, a plan that models slower): another op that must keep the product's bits
+    /// then has no chunk to take. Its `K` chunk (`[1]`) sets the product's bits
+    /// (`tile_op::matmul::Combine::L1Halves`), whatever its rows and columns. With the route and
+    /// fidelity the product resolves for these operands.
+    pub fn product_block(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<Option<([usize; 3], SrcRoute, Fidelity)>, TensorError> {
+        let route = match route {
+            SrcRoute::Tf32FromFp32 | SrcRoute::Edges { .. } => {
+                match SrcRoute::edges(a.format(), b.format()) {
+                    Some(r) => r,
+                    None => return Ok(None),
+                }
+            }
+            r => r,
+        };
+        let fidelity = match fidelity {
+            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
+            other => other,
+        };
+        let ([mt, kt], [_, nt]) = (a.grid(), b.grid());
+        if b.rows != a.cols || self.matmul_k_block_limit.is_some() {
+            return Ok(None);
+        }
+        let units = self.spread_for_product(mt * nt * kt);
+        let [m, k, n] = [a.rows, a.cols, b.cols];
+        let measuring =
+            self.block_stream == tensor::BlockStream::Measured && self.capture.is_some();
+        if measuring {
+            self.measure_product(
+                (a, false),
+                (b, false),
+                route,
+                fidelity,
+                budget,
+                [m, k, n],
+                units,
+            );
+            self.measure_thin(
+                (a, false),
+                (b, false),
+                route,
+                fidelity,
+                budget,
+                [m, k, n],
+                units,
+            );
+        }
+        let block_stream = match self.block_stream {
+            tensor::BlockStream::Measured if !measuring => tensor::BlockStream::Auto,
+            mode => mode,
+        };
+        let (_, _, chunks) =
+            tensor::chunk_plan([m, k, n], route, fidelity, units, self.pipeline, None)?;
+        let choice = tensor::block_choice(
+            [m, k, n],
+            chunks,
+            [false, false],
+            units,
+            route,
+            fidelity,
+            block_stream,
+            self.reuse,
+        );
+        Ok(choice
+            .plan
+            .map(|(_, layout)| (layout.tiles, route, fidelity)))
+    }
+
+    /// A hyper-connection boundary in groups of `k` units down the grid's columns
+    /// (`crate::hyper_boundary`): a wave of tile rows a few ops, the write and the norm as one
+    /// launch a unit, then with `mix` (`down`, `inject`, the route and fidelity asked of their
+    /// products) the read's products over `xn`, each member's `A` copied from its group's L1, its
+    /// `K` chunk the session's product's own ([`Session::product_block`]). `None` where the
+    /// session's units hold no such group, or the product would not stream `K` in 2-D blocks
+    /// (the caller composes the boundary).
     pub fn hyper_boundary(
         &mut self,
         b: &crate::hyper_boundary::Boundary,
         k: usize,
+        mix: Option<crate::hyper_boundary::MixAsk>,
     ) -> Result<Option<crate::hyper_boundary::Written>, TensorError> {
         use crate::hyper_boundary as hb;
         b.shape()?;
@@ -11691,7 +11774,55 @@ impl<T: Transport> Session<T> {
         let Some(p) = hb::place(&tiles, k, b.x.rows.div_ceil(32)) else {
             return Ok(None);
         };
-        let out = hb::outputs(&mut self.dram_state()?.alloc, b)?;
+        let mut out = hb::outputs(&mut self.dram_state()?.alloc, b)?;
+        let free = |s: &mut Self, out: &hb::Written| {
+            if let Ok(dram) = s.dram_state() {
+                for t in [
+                    Some(&out.x),
+                    Some(&out.xn),
+                    out.low.as_ref(),
+                    out.injected.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    dram.alloc.free(&t.placement);
+                }
+            }
+        };
+        let mix = match mix {
+            None => None,
+            Some(ask) => {
+                let (block, route, fidelity) = match self.product_block(
+                    &out.xn,
+                    ask.down,
+                    ask.route,
+                    ask.fidelity,
+                    RESET_BUDGET,
+                ) {
+                    Ok(Some(chosen)) => chosen,
+                    other => {
+                        free(self, &out);
+                        return other.map(|_| None);
+                    }
+                };
+                let mix = hb::Mix {
+                    down: ask.down,
+                    inject: ask.inject,
+                    route,
+                    fidelity,
+                    k_chunk: block[1],
+                };
+                if let Err(e) = self
+                    .dram_state()
+                    .and_then(|d| hb::mix_outputs(&mut d.alloc, b, &mix, &mut out))
+                {
+                    free(self, &out);
+                    return Err(e);
+                }
+                Some(mix)
+            }
+        };
         let run = |s: &mut Self| -> Result<(), TensorError> {
             for wave in 0..p.waves() {
                 let jobs = hb::wave_jobs(b, &out, &p, &tiles, wave)?;
@@ -11701,18 +11832,37 @@ impl<T: Transport> Session<T> {
                     [&out.x, &out.xn],
                 );
                 s.submit_jobs_on(jobs, desc, tiles.len(), RESET_BUDGET)?;
+                if let Some(mix) = &mix {
+                    let jobs = hb::product_jobs(b, mix, &out, &p, &tiles, wave)?;
+                    let reads: Vec<&DramTensor> = [Some(&out.xn), Some(mix.down), mix.inject]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let writes: Vec<&DramTensor> = [out.low.as_ref(), out.injected.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let desc = crate::graph::OpDesc::new("hyper boundary products", reads, writes);
+                    s.submit_jobs_on(jobs, desc, tiles.len(), RESET_BUDGET)?;
+                }
             }
             Ok(())
         };
         if let Err(e) = run(self) {
-            if let Ok(dram) = self.dram_state() {
-                dram.alloc.free(&out.x.placement);
-                dram.alloc.free(&out.xn.placement);
-            }
+            free(self, &out);
             return Err(e);
         }
-        out.x.set_pad(tensor::Pad::Undefined);
-        out.xn.set_pad(tensor::Pad::Undefined);
+        for t in [
+            Some(&out.x),
+            Some(&out.xn),
+            out.low.as_ref(),
+            out.injected.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            t.set_pad(tensor::Pad::Undefined);
+        }
         Ok(Some(out))
     }
 

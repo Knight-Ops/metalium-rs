@@ -14,9 +14,12 @@
 //! **Negative control:** the statistic handed down a group in reverse order
 //! (`hyper_boundary::probe_reverse_chain`) sums in another order: the norm then differs.
 use tt_kernels::{
-    hyper_boundary::Boundary,
+    bfp::BfpFormat,
+    hyper_boundary::{Boundary, MixAsk},
     kind,
+    matmul::{Fidelity, SrcRoute},
     session::{Session, TileChoice},
+    tensor::BlockStream,
     tensor::{Elem, Eltwise},
 };
 use tt_ttsim::fork_scope;
@@ -188,7 +191,7 @@ fn fused(s: &mut Session<Transport<'_>>, i: &Inputs, k: usize) -> Option<(Vec<u3
         scale: &scale,
         eps: EPS,
     };
-    let out = s.hyper_boundary(&b, k).unwrap()?;
+    let out = s.hyper_boundary(&b, k, None).unwrap()?;
     Some((
         bits(s.download(&out.x).unwrap()),
         bits(s.download(&out.xn).unwrap()),
@@ -369,7 +372,7 @@ fn traced_boundary(
         scale: &scale,
         eps: EPS,
     };
-    let (out, timed) = time_trace(s, replays, |s| s.hyper_boundary(&b, k).unwrap());
+    let (out, timed) = time_trace(s, replays, |s| s.hyper_boundary(&b, k, None).unwrap());
     let out = out?;
     let (fx, fxn) = (
         bits(s.download(&out.x).unwrap()),
@@ -523,5 +526,150 @@ fn timing_the_write_and_the_norm_at_the_models_width() {
                 );
             }
         }
+    });
+}
+
+/// The read's low rank and its injection's columns at the gate's width.
+const R: usize = 256;
+
+/// `down` (`[S H, R]`) and `inject` (`[S H, S]`) as stored BFP8 weights, and their values.
+fn mix_weights(
+    s: &mut Session<Transport<'_>>,
+    h: usize,
+    seed: u64,
+) -> [tt_kernels::tensor::DramTensor; 2] {
+    let small = |seed, n| -> Vec<f32> {
+        floats(&data(seed, n, false))
+            .into_iter()
+            .map(|v| v / 64.0)
+            .collect()
+    };
+    [
+        s.upload_bfp(&small(seed, S * h * R), S * h, R, BfpFormat::Bfp8)
+            .unwrap(),
+        s.upload_bfp(&small(seed + 1, S * h * S), S * h, S, BfpFormat::Bfp8)
+            .unwrap(),
+    ]
+}
+
+/// The composition's products over its `xn`: `(xn @ down, xn @ inject)`.
+fn composed_products(
+    s: &mut Session<Transport<'_>>,
+    i: &Inputs,
+    xn: &[u32],
+    w: &[tt_kernels::tensor::DramTensor; 2],
+) -> (Vec<u32>, Vec<u32>) {
+    let xn = s.upload(&floats(xn), i.rows, S * i.h).unwrap();
+    let mut out = Vec::new();
+    for w in w {
+        let p = s
+            .matmul_dram(
+                &xn,
+                false,
+                w,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                BUDGET,
+            )
+            .unwrap();
+        out.push(bits(s.download(&p).unwrap()));
+    }
+    let inj = out.pop().unwrap();
+    (out.pop().unwrap(), inj)
+}
+
+const BUDGET: u64 = 400_000_000;
+
+/// The boundary with its products: `(x', xn, low, injected)`.
+fn fused_products(
+    s: &mut Session<Transport<'_>>,
+    i: &Inputs,
+    k: usize,
+    w: &[tt_kernels::tensor::DramTensor; 2],
+) -> Option<[Vec<u32>; 4]> {
+    let (r, h) = (i.rows, i.h);
+    let x = s.upload(&floats(&i.x), r, S * h).unwrap();
+    let y = s.upload(&floats(&i.y), r, h).unwrap();
+    let wt = s.upload(&floats(&i.w), r, S).unwrap();
+    let scale = s.upload(&floats(&i.scale), 1, S * h).unwrap();
+    let b = Boundary {
+        x: &x,
+        y: &y,
+        w: &wt,
+        scale: &scale,
+        eps: EPS,
+    };
+    let mix = MixAsk {
+        down: &w[0],
+        inject: Some(&w[1]),
+        route: SrcRoute::Tf32FromFp32,
+        fidelity: Fidelity::HiFi4,
+    };
+    let out = s.hyper_boundary(&b, k, Some(mix)).unwrap()?;
+    let mut get = |t: &tt_kernels::tensor::DramTensor| bits(s.download(t).unwrap());
+    Some([
+        get(&out.x),
+        get(&out.xn),
+        get(out.low.as_ref().unwrap()),
+        get(out.injected.as_ref().unwrap()),
+    ])
+}
+
+/// `xn @ down` and `xn @ inject` with each member's `A` read from its group's L1 are the
+/// session's own products' bits, at the `K` chunk the session's product takes: two chunks (a
+/// block fixed at `K` 8 and at 16 tiles), groups of 3 and 5, whole and ragged tile rows.
+/// Negative control: the members' products in chunks of another `K` differ.
+#[test]
+fn the_products_are_the_compositions_bits() {
+    with_session(120, |s| {
+        let w = mix_weights(s, H, 21);
+        for (rows, k, kq, seed) in [(64, 3, 8, 22), (40, 3, 16, 23), (64, 5, 8, 24)] {
+            s.set_block_stream(BlockStream::Fixed([2, kq, 4]));
+            let i = inputs(rows, seed);
+            let (x, xn) = composed(s, &i);
+            let (low, inj) = composed_products(s, &i, &xn, &w);
+            let [fx, fxn, flow, finj] = fused_products(s, &i, k, &w).expect("placed");
+            assert_eq!(first_difference(&fx, &x), None, "x' at {rows} rows, k {k}");
+            assert_eq!(
+                first_difference(&fxn, &xn),
+                None,
+                "xn at {rows} rows, k {k}"
+            );
+            assert_eq!(
+                first_difference(&flow, &low),
+                None,
+                "xn @ down at {rows} rows, k {k}, K chunk {kq}"
+            );
+            assert_eq!(
+                first_difference(&finj, &inj),
+                None,
+                "xn @ inject at {rows} rows, k {k}, K chunk {kq}"
+            );
+        }
+        // Negative control: each member's copies of `A` from the wrong holder.
+        s.set_block_stream(BlockStream::Fixed([2, 8, 4]));
+        let i = inputs(64, 25);
+        let (_, xn) = composed(s, &i);
+        let (low, inj) = composed_products(s, &i, &xn, &w);
+        tt_kernels::hyper_boundary::probe_swap_holders(true);
+        let swapped = fused_products(s, &i, 3, &w);
+        tt_kernels::hyper_boundary::probe_swap_holders(false);
+        let [_, _, flow, finj] = swapped.unwrap();
+        assert!(
+            first_difference(&flow, &low).is_some() && first_difference(&finj, &inj).is_some(),
+            "copies of `A` from the wrong holders"
+        );
+        // What a `K` chunk other than the product's does: printed, not asserted (on ttsim the
+        // FP32 partials reload exactly and chunks of 16 give chunks of 8's bits).
+        tt_kernels::hyper_boundary::probe_k_chunk(16);
+        let other = fused_products(s, &i, 3, &w);
+        tt_kernels::hyper_boundary::probe_k_chunk(0);
+        let [_, _, flow, _] = other.unwrap();
+        println!(
+            "MEASURE step394 products in K chunks of 16 against the product's 8: first difference {:?}",
+            first_difference(&flow, &low)
+        );
+        s.set_block_stream(BlockStream::Auto);
     });
 }

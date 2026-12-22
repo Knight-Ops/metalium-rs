@@ -3684,57 +3684,19 @@ pub(crate) fn matmul_dram_prefetching_into(
         None => BlockSource::Planner,
     };
     if reads.packed_a.is_none() && max_k_tiles.is_none() {
-        let question = block_question(
-            [mt, kt, nt],
+        let choice = block_choice(
+            [m, k, n],
             [mc, kc, nc],
             [a_transposed, b_transposed],
             units,
             route,
             fidelity,
+            reads.block_stream,
+            reads.reuse,
         );
-        // A one-tile-row product measured to stream `K` in blocks (review D1), `A` unshared.
-        let thin = match reads.block_stream {
-            BlockStream::Measured => ThinQuestion::of(
-                [m, k, n],
-                [a_transposed, b_transposed],
-                route,
-                fidelity,
-                units,
-            ),
-            _ => None,
-        };
-        let thin_choice = thin.and_then(|q| thin_measured_choice(&q));
-        let thin_block = thin_choice.flatten().and_then(|c| match c {
-            ThinChoice::Block(block) => Some(block),
-            ThinChoice::Pull(_) => None,
-        });
-        // A measured product runs its winner where it fits; one not measured yet, `Auto`'s.
-        let (mode, reuse) = match (thin_block, reads.block_stream, measured_choice(&question)) {
-            (Some(block), _, _) => (BlockStream::Fixed(block), Reuse::Off),
-            (None, BlockStream::Measured, Some(Some(c))) if measured_fits(&question, c.block) => {
-                (BlockStream::Fixed(c.block), c.reuse)
-            }
-            (None, BlockStream::Measured, Some(None)) => (BlockStream::Off, reads.reuse),
-            (None, mode, _) => (mode, reads.reuse),
-        };
-        by = match (reads.block_stream, thin.filter(|_| thin_choice.is_some())) {
-            (BlockStream::Fixed(_), _) => BlockSource::Forced,
-            (BlockStream::Off | BlockStream::Auto, _) => BlockSource::Planner,
-            (BlockStream::Measured, Some(q)) => thin_source(&q),
-            // A measured block that does not fit here leaves the mode as asked.
-            (BlockStream::Measured, None) if mode == BlockStream::Measured => {
-                BlockSource::Unmeasured
-            }
-            (BlockStream::Measured, None) => block_source(&question),
-        };
-        if let Some((shape, layout)) = block_stream_plan(
-            mode,
-            [mt, kt, nt],
-            units,
-            question.other_us(),
-            route,
-            fidelity,
-        ) {
+        by = choice.by;
+        let reuse = choice.reuse;
+        if let Some((shape, layout)) = choice.plan {
             let side = |t: &DramTensor, transposed| crate::tile_op::matmul::Side {
                 at: t.tensor_ref(),
                 transposed,
@@ -5560,7 +5522,7 @@ pub fn blocked_paths_model(
 /// A GDDR product's chunk plan before a packed `A`'s `K` blocks, as
 /// [`matmul_dram_prefetching`] makes it: its staging, the arena's floor for it
 /// ([`matmul::plan_floor`]) and its `[mc, kc, nc]` tiles.
-fn chunk_plan(
+pub(crate) fn chunk_plan(
     [m, k, n]: [usize; 3],
     route: SrcRoute,
     fidelity: Fidelity,
@@ -6315,6 +6277,81 @@ fn block_stream_programs_fit(
             })
         })
     })
+}
+
+/// What [`matmul_dram_prefetching_into`] decides for a product of several tile rows with no
+/// packed `A` and no `K` limit: its 2-D block with `K` streamed (`None`: none, the product is
+/// planned otherwise), the reuse it runs it with, and who chose the block. One function for the
+/// product and for a caller that runs the same arithmetic in another op and must take the
+/// product's own `K` chunk (`crate::hyper_boundary`): the chunk sets a product's bits.
+pub(crate) struct ProductBlock {
+    pub plan: Option<(BlockStreamShape, matmul::BlockStreamLayout)>,
+    pub reuse: Reuse,
+    pub by: BlockSource,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_choice(
+    [m, k, n]: [usize; 3],
+    [mc, kc, nc]: [usize; 3],
+    [a_transposed, b_transposed]: [bool; 2],
+    units: usize,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    block_stream: BlockStream,
+    reuse_asked: Reuse,
+) -> ProductBlock {
+    let [mt, kt, nt] = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
+    let question = block_question(
+        [mt, kt, nt],
+        [mc, kc, nc],
+        [a_transposed, b_transposed],
+        units,
+        route,
+        fidelity,
+    );
+    // A one-tile-row product measured to stream `K` in blocks (review D1), `A` unshared.
+    let thin = match block_stream {
+        BlockStream::Measured => ThinQuestion::of(
+            [m, k, n],
+            [a_transposed, b_transposed],
+            route,
+            fidelity,
+            units,
+        ),
+        _ => None,
+    };
+    let thin_choice = thin.and_then(|q| thin_measured_choice(&q));
+    let thin_block = thin_choice.flatten().and_then(|c| match c {
+        ThinChoice::Block(block) => Some(block),
+        ThinChoice::Pull(_) => None,
+    });
+    // A measured product runs its winner where it fits; one not measured yet, `Auto`'s.
+    let (mode, reuse) = match (thin_block, block_stream, measured_choice(&question)) {
+        (Some(block), _, _) => (BlockStream::Fixed(block), Reuse::Off),
+        (None, BlockStream::Measured, Some(Some(c))) if measured_fits(&question, c.block) => {
+            (BlockStream::Fixed(c.block), c.reuse)
+        }
+        (None, BlockStream::Measured, Some(None)) => (BlockStream::Off, reuse_asked),
+        (None, mode, _) => (mode, reuse_asked),
+    };
+    let by = match (block_stream, thin.filter(|_| thin_choice.is_some())) {
+        (BlockStream::Fixed(_), _) => BlockSource::Forced,
+        (BlockStream::Off | BlockStream::Auto, _) => BlockSource::Planner,
+        (BlockStream::Measured, Some(q)) => thin_source(&q),
+        // A measured block that does not fit here leaves the mode as asked.
+        (BlockStream::Measured, None) if mode == BlockStream::Measured => BlockSource::Unmeasured,
+        (BlockStream::Measured, None) => block_source(&question),
+    };
+    let plan = block_stream_plan(
+        mode,
+        [mt, kt, nt],
+        units,
+        question.other_us(),
+        route,
+        fidelity,
+    );
+    ProductBlock { plan, reuse, by }
 }
 
 /// The shape and layout a `[mt, kt, nt]`-tile product runs in under `mode` ([`BlockStream`]) on
