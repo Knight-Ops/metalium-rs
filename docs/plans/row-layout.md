@@ -275,6 +275,15 @@ Phases 3-5 ask for numbers when they start.
   Phase 1 uses mover `TILIZE` (path 3) and its predicted gain drops by half. If path 3's cost on the dispatch shape
   exceeds the face-row gather's, row layout stops at Phase 0 and goes to failed-approaches.
 
+- **Result (2026-12-22, card 0, runs 1797901562 and 1797901747).** Path 2's load holds, path 1 does not:
+  - tileize into `Dst` is bit for bit for FP32 and BF16 (BF16 silicon-only: ttsim refuses it), and costs 1.00x a plain
+    unpack for FP32 and 1.38x for BF16 (57.0 and 56.1 cycles a tile), under the 2x kill line;
+  - into `SrcA` the block lands row-major, and a one-row `MOVA2D` reorder to face order failed past row 8 (not
+    diagnosed), so there is no `SrcA` face-order path;
+  - no packer untilize: Blackhole documents no packer output row stride.
+  - So the combine (Phase 2) loads rows into `Dst` by tileize; rows out of a product go through mover `UNTILIZE` or a
+    product's writer; numbers in `silicon-operating-notes.md`.
+
 ### Phase 1: MoE dispatch by row index ((a)+(b), the biggest slice in both models)
 
 - **Build.**
