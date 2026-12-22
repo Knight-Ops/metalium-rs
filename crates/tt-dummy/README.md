@@ -58,10 +58,14 @@ its `BENCH` records' `block_cache`) and pins the copy, so nothing reaches the ca
 
 `est_us`: without a fit, `op_us + max(entries, bytes, flops / peak)`. `entries` prices each entry slot on
 the op's busiest unit by its core and kind (`load.kinds_busiest`), plus each step a core runs beyond its slots,
-a record's expansion (`load.b_run`/`nc_run`). B's prices are the mover's measured cycles (a GDDR read 0.309 us
-with its wait for room, an L1 move 0.293, a copy 0.183, a credit 0.179, a record's step 0.20); NC's are fitted
-(a write 0.310, a record 0.709, a credit 3.31, which stands for waiting on a producer). `bytes` is 0.0024 us a
-KB of the card's GDDR traffic and 0.0468 a KB of the busiest unit's L1 bytes; `op_us` is 1.41. Arithmetic is the
+a record's expansion (`load.b_run`/`nc_run`), plus what core B works through value by value in its own code
+on the unit with the most of each (`load.soft`: tiles `rearranged` as they are read, transposed or one column
+spread, 7.68 us each; datums `picked` by index 0.0365; tiles `laid` out 2.23 and `filled` 8.7; words `copied`
+counted but priced at nothing, since the writer's credits already wait for them). B's prices are the mover's
+measured cycles (a GDDR read 0.309 us with its wait for room, an L1 move 0.293, a copy 0.183, a credit 0.179, a
+record's step 0.20); NC's are fitted (a write 0.218, an L1 move 0.056, a record 0.212, a credit 3.26, which
+stands for waiting on a producer). `bytes` is 0.0019 us a KB of the card's GDDR traffic, 0.0441 a KB of the
+busiest unit's and 0.0083 a KB of its L1 bytes; `op_us` is 0.046. Arithmetic is the
 Matrix Unit's FLOPs at 663 TFLOP/s plus the SFPU's (`sfpu_flops`, F32 products summed on the vector unit) at 0.465. Calibrated on 2026-12-22 against profile `1797911835`
 ([profiling.md](../../docs/learnings/profiling.md#why-did-the-plan-predict-a-gain-the-card-did-not-give)).
 Earlier priors priced every entry alike and are not comparable: until 2026-12-19 `op_us` and `move_us` were

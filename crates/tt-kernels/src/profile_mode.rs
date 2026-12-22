@@ -498,6 +498,9 @@ pub struct OpBytes {
     pub products: u64,
     /// The moves core B makes, by what each costs it ([`mover::Move`]).
     pub moves: mover::Moves,
+    /// What core B works through value by value in its own code ([`mover::Soft`]): tiles
+    /// rearranged, words copied, datums picked, tiles laid out or filled.
+    pub soft: mover::Softs,
     /// Of `sizes`, the reads that are entries of their own, not a record's.
     pub plain_sizes: [u64; READ_SIZES.len()],
 }
@@ -663,6 +666,9 @@ impl OpBytes {
         self.batches += o.batches;
         self.products += o.products;
         for (s, o) in self.moves.iter_mut().zip(o.moves) {
+            *s += o;
+        }
+        for (s, o) in self.soft.iter_mut().zip(o.soft) {
             *s += o;
         }
         self.program_bytes += o.program_bytes;
@@ -857,8 +863,12 @@ impl OpBytes {
     }
 
     /// Count `e` among core B's moves; a read is a `read`, unless its tile is rearranged on the way.
+    /// And what it gives core B to work through value by value ([`mover::Soft`]).
     fn moved(&mut self, e: &[u32; 8], core: entries::Core, read: mover::Move) {
         use mover::Move;
+        if let (entries::Core::B, Some((soft, n))) = (core, mover::Soft::of(e)) {
+            self.soft[soft as usize] += n;
+        }
         let what = match e[0] {
             op::READ => read,
             op::READ_TRANSPOSED | op::READ_BROADCAST_COL => Move::Rearrange,

@@ -8,6 +8,7 @@
 
 use burn_tt::TtDevice;
 use tt_kernels::profile_mode::entries::{Core, Kind};
+use tt_kernels::profile_mode::mover::Soft;
 
 use crate::burn_device::Config;
 
@@ -80,8 +81,10 @@ pub fn with_dummy_device(config: Config, f: impl FnOnce(TtDevice)) {
 /// without a pooled class), the prior: a run's own cost, then the longest of three, on the op's
 /// busiest unit or card-wide:
 /// - its **entries**: each entry slot on its busiest unit priced by its core and kind
-///   ([`Core`], [`Kind`]: a read, an L1 move, a copy, a record's slot, a credit, ...), and each
-///   step a core takes beyond its slots (what its records expand to);
+///   ([`Core`], [`Kind`]: a read, an L1 move, a copy, a record's slot, a credit, ...), each
+///   step a core takes beyond its slots (what its records expand to), and what core B works
+///   through value by value in its own code ([`Soft`]: a tile transposed as it is read, a copy's
+///   words, ...), on the unit with the most of each;
 /// - its **bytes**: its GDDR traffic card-wide, its busiest unit's GDDR bytes and its busiest
 ///   unit's L1-to-L1 bytes;
 /// - its **arithmetic** at the card's peak.
@@ -102,6 +105,10 @@ pub struct CostModel {
     pub slot_us: [[f64; Kind::COUNT]; 2],
     /// us a step a core takes beyond its slots on its busiest unit (a record's expansion), by core.
     pub step_us: [f64; 2],
+    /// us of core B's work value by value, by [`Soft::ALL`] (a tile rearranged, a word copied, a
+    /// datum picked, a tile laid out, a tile filled), on the unit with the most: beyond the entry's
+    /// own slot or step, which is priced as its kind's.
+    pub soft_us: [f64; Soft::COUNT],
     /// us a KB: of the op's GDDR traffic card-wide, of its busiest unit's GDDR bytes and of its
     /// busiest unit's L1-to-L1 bytes.
     pub card_kb_us: f64,
@@ -175,6 +182,18 @@ pub fn op_class(what: &str) -> &str {
     what.split(" + ").next().unwrap_or(what)
 }
 
+/// The prior's price of core B's work value by value ([`CostModel::soft_us`], in [`Soft::ALL`]'s
+/// order), us on the unit with the most, measured by the mover's own stamps (profile `1797911835`,
+/// each op's slowest unit; `docs/learnings/profiling.md`):
+/// - a tile rearranged, 7.68 us (10,370 cycles): its read into the scratch slot, waited for, then
+///   1,024 values moved one at a time;
+/// - a word copied, 0.0056 us, but priced at nothing: the writer's credits already wait for the
+///   copies (a repack's), and pricing both overshoots the chunk by 3%;
+/// - a datum picked by index, 0.0365 us (checked, then copied);
+/// - a tile laid out between rows and tile order, 2.23 us;
+/// - a tile filled, 8.7 us (every one of its 1,024 values visited).
+const SOFT_US: [f64; Soft::COUNT] = [7.68, 0.0, 0.0365, 2.23, 8.7];
+
 impl CostModel {
     pub fn prior() -> CostModel {
         let mut slot_us = [[0.0; Kind::COUNT]; 2];
@@ -183,22 +202,24 @@ impl CostModel {
         // main `35ddf977`, the meter's own cost removed, on each op's slowest unit): a GDDR read
         // 0.160 us and 0.149 waiting for room, an L1 move 0.293, a copy's check 0.183, a credit
         // 0.179, a record's step 0.168 (a face row) to 0.285 (a fill), 0.20 here (a fit gives
-        // 0.197). The rest fitted to that profile's chunk, less the meter (149 of 156 ms), and its
-        // decode step: `docs/learnings/profiling.md`.
+        // 0.197); and its work value by value (`SOFT_US`). The rest fitted to that profile's
+        // chunk, less the meter (149 of 156 ms), and its decode step: `docs/learnings/profiling.md`.
         set(Core::B, Kind::Read, 0.309);
         set(Core::B, Kind::L1, 0.293);
         set(Core::B, Kind::Copy, 0.183);
         set(Core::B, Kind::Credit, 0.179);
-        set(Core::Nc, Kind::Write, 0.310);
-        set(Core::Nc, Kind::Record, 0.709);
-        set(Core::Nc, Kind::Credit, 3.31);
+        set(Core::Nc, Kind::Write, 0.218);
+        set(Core::Nc, Kind::L1, 0.056);
+        set(Core::Nc, Kind::Record, 0.212);
+        set(Core::Nc, Kind::Credit, 3.26);
         CostModel {
-            op_us: 1.41,
+            op_us: 0.046,
             slot_us,
             step_us: [0.20, 0.0],
-            card_kb_us: 0.0024,
-            unit_kb_us: 0.0,
-            l1_kb_us: 0.0468,
+            soft_us: SOFT_US,
+            card_kb_us: 0.0019,
+            unit_kb_us: 0.0441,
+            l1_kb_us: 0.0083,
             peak_tflops: 663.0,
             // The routers' F32 products (`burn_tt::row_products`): 1.07 GFLOP in 2.31 ms a
             // layer, a 1,024-row chunk (profile `1797911835`, its meter taken off).
@@ -262,6 +283,14 @@ impl CostModel {
             else {
                 return Err(format!("{source}: `{line}` is not `name value`"));
             };
+            if let Some(name) = k.strip_prefix("soft.") {
+                let i = Soft::ALL
+                    .iter()
+                    .position(|s| s.name() == name)
+                    .ok_or_else(|| format!("{source}: no coefficient `{k}`"))?;
+                m.soft_us[i] = v;
+                continue;
+            }
             // `<core>.<kind>` an entry slot, `<core>.steps` a step beyond them.
             let slot = k.split_once('.').and_then(|(c, kind)| {
                 let c = Core::ALL.iter().position(|x| x.name() == c)?;
@@ -298,6 +327,9 @@ impl CostModel {
                     }
                 }
                 slots += &format!(", {}.steps {}", core.name(), self.step_us[c]);
+            }
+            for (s, us) in Soft::ALL.iter().zip(self.soft_us) {
+                slots += &format!(", soft.{} {us}", s.name());
             }
             format!(
                 "{}: op_us {}{slots}, card_kb_us {}, unit_kb_us {}, l1_kb_us {}, peak_tflops {}, \
@@ -336,7 +368,13 @@ impl CostModel {
                     .sum::<f64>()
                     + beyond as f64 * self.step_us[c]
             })
-            .sum();
+            .sum::<f64>()
+            + op.load
+                .soft
+                .iter()
+                .zip(self.soft_us)
+                .map(|(s, us)| s.max as f64 * us)
+                .sum::<f64>();
         let bytes = self.card_kb_us * (op.gddr_read + op.gddr_write) as f64 / 1e3
             + self.unit_kb_us * op.unit_bytes_busiest as f64 / 1e3
             + self.l1_kb_us * op.l1_bytes_busiest as f64 / 1e3;
@@ -774,6 +812,11 @@ fn load_json(e: &tt_kernels::profile_mode::entries::Entries) -> serde_json::Valu
         "nc_run": share(&e.steps[1]),
         "kinds": kinds_json(&e.kinds),
         "kinds_busiest": kinds_json(&e.kinds_busiest),
+        "soft": Soft::ALL
+            .iter()
+            .zip(&e.soft)
+            .map(|(s, n)| (s.name().to_string(), share(n)))
+            .collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -1114,6 +1157,22 @@ mod tests {
         let set = CostModel::parse("op_us 1\nb.read 0.5\nb.steps 0\nb.credit 0", "a file").unwrap();
         close(set.op_us(&entry_bound), 1.0 + 500.0);
         assert!(CostModel::parse("b.nothing 1", "a file").is_err());
+        assert!(CostModel::parse("soft.nothing 1", "a file").is_err());
+        // The same entries with 40 of their tiles transposed as they are read: each costs the
+        // mover's walk through the tile beyond its step, on the unit with the most of them.
+        let rearranged = Soft::Rearranged as usize;
+        let mut transposed = entry_bound.clone();
+        transposed.load.soft[rearranged] = Share {
+            total: 80,
+            max: 40,
+            median: 20,
+        };
+        close(
+            m.op_us(&transposed),
+            m.op_us + entries + 40.0 * m.soft_us[rearranged],
+        );
+        let set = CostModel::parse("soft.rearranged 2\nsoft.copied 1", "a file").unwrap();
+        close(set.op_us(&transposed) - set.op_us(&entry_bound), 80.0);
         // Products on the SFPU at its own rate: a GFLOP there is milliseconds, not microseconds.
         let router = OpRow {
             flops: 1_000_000_000,
