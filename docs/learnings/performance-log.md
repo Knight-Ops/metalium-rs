@@ -630,11 +630,12 @@ same tokens in all four arms (`234cd87cc571cb2b`). Per layer-chunk (profiles `17
 | `combine`'s ops | 18 | 1 | |
 | `combine`'s busiest unit, B / NC entries (summed over its ops) | 636 / 414 | 293 / 87 | |
 
-**Kept**, inside the filed range. The op itself (0.48 ms) is over its own estimate (0.22-0.35) but under the kill
-line: the profile puts its floor at 0.32 ms, bound by bytes (it counts 156 MB read against 68 MB of picked rows; not
-yet explained), and its busiest unit carries 380 entries against a median of 114 (`part_imbalance_us` 64 us; 64 of
-120 units effective): the blocks (32 tokens by `w` 12 at most, cut at slots) do not divide evenly over 120 units.
-Next: `down`'s rows as whole 4 KB slot rows (its +0.33 ms from stages 1-2), then the deal and the read bytes here.
+**Kept**, inside the filed range. The trace fuses the combine with the shared expert's two products into one op
+(`combine_dense + float_matmul + float_matmul`, 0.48 ms; in A those products ran with the last add in a 0.272 ms op of
+the same section). By that difference the combine itself is about 0.23-0.25 ms, inside its own estimate (0.22-0.35):
+the op's 156 MB of reads are the combine's 68 MB of picked rows plus the products' 87 MB of `A` and `B`, and its
+profiled floor (0.32 ms, bytes) and busiest unit (380 entries against a median of 114) are the fused op's, not the
+combine's. Next: `down`'s rows as whole 4 KB slot rows (its +0.33 ms from stages 1-2).
 
 ## Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept (2026-12-22, card 1)
 

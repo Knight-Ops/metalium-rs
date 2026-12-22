@@ -396,9 +396,10 @@ Phases 3-5 ask for numbers when they start.
   - **Card (2026-12-22).** `step413_combine_dense` on card 0, the isolated probe and all eight arms (runs
     `1797935051`-`1797935062`). Qwen4, four layers, 1,024-row chunks, profiled A B B A on card 0 against stages 1-2,
     the same tokens: the chunk replay 148.5 -> 144.6 ms (**-2.60%**, filed -2.3 to -2.7, kill under -1.0: kept); the
-    combine 1.47 -> 0.48 ms a layer-chunk, one op where there were 18. The op is over its own estimate (0.22-0.35 ms):
-    its floor in the profile is 0.32 ms (156 MB read against 68 MB of picked rows, not yet explained), and its busiest
-    unit has 380 entries against a median of 114 (the blocks do not divide evenly over 120 units)
+    combine 1.47 -> 0.48 ms a layer-chunk, one op where there were 18. That op is the combine fused by the trace with
+    the shared expert's two products (A ran those with the last add in a 0.272 ms op of the same section), so the
+    combine itself is about 0.23-0.25 ms, inside its estimate (0.22-0.35 ms); the op's 156 MB of reads are 68 MB of
+    picked rows and the products' 87 MB
     ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0)).
   - **Next.** `down`'s rows as whole slot rows: a slot's runs untilized into one L1 block, each 4 KB row written once.
     Then this op's deal and its read bytes.
