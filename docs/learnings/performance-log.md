@@ -12,8 +12,9 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
-| [Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line](#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0) | 2026-12-22 | the conv reads its slice of the joined projection where it lies, the carry one op of moves: 8k prefill -0.79% at 4L, the DeltaNet part 1.02 ms a chunk against the 1.0 ms line, one run an arm, bit for bit |
+| [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
 | [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
+| [Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line](#qwen4-35b-a3b-the-convs-slice-read-where-it-lies-and-a-padded-chunks-carry-as-one-op-four-layers-kept-at-the-line-2026-12-22-card-0) | 2026-12-22 | the conv reads its slice of the joined projection where it lies, the carry one op of moves: 8k prefill -0.79% at 4L, the DeltaNet part 1.02 ms a chunk against the 1.0 ms line, one run an arm, bit for bit |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept](#qwen4-35b-a3b-the-routers-logits-as-one-matmul-under-the-performance-contract-four-layers-kept-2026-12-22-cards-0-and-1) | 2026-12-22 | the SFPU's F32 row products replaced by one TF32 HiFi4 matmul a chunk: first 8k prefill -6.3% at 4L, 0.29% of expert sets changed |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
@@ -604,49 +605,47 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
-## Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line (2026-12-22, card 0)
+## Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept (2026-12-22, card 0)
 
-#190's DeltaNet convolution still had two wrappers a 1,024-row layer-chunk (profile `1797904876`): a 167 us copy of its
-slice of the joined input projection (op 43, bytes-bound, 67 MB moved), and a padded chunk's next state as three small
-ops at 258 us (ops 45-47: `x.select`, `state.select`, the mask's expand of 195 L1 moves a unit and a `mask_where`;
-their entries price ~5-6 us each for 45/46, so most of their time is dependent int-op -> select chains, a launch a
-link). Both are gone:
+The online attention (`attention/online`, `tt_kernels::attention::attention_online`) deals its chains over the units
+in turn. A chain is one key/value head's tile row of queries for two query heads, against every key block in order.
+At 1,024-row chunks Qwen4 has 256 chains on 120 units, so 16 units run three chains while the rest run two.
 
-- **The slice read where it lies.** `tt_kernels::causal_conv::Cols`: the conv reads a column window of the wider
-  tensor through that tensor's own reference (`READ_RUN` down tile column `first / 32 + j`, which its tile address
-  `first + i ct + j` already allowed), `Session::causal_conv_cols`; burn-tt passes a row-major, tile-aligned column
-  block view where it lies (`ops::short_conv::column_window`). Same bytes, same order.
-- **The carry as one op.** `tt_kernels::causal_conv::build_carry` (`Session::conv_carry`, `burn_tt::window_rows`), B
-  alone: a batch a group of tile columns reads one I32 index tile, `SELECT_ROWS` the x rows (its window too) and the
-  state's rows into staged tiles, one `INDEX_PICK` a tile copies the state's datums over the rows that come from the
-  state (the picks `c + 32`, past its one tile, copy nothing), and NC writes the tile. The index tile is made once a
-  chunk (`burn_tt::WindowRows`, shared by every DeltaNet layer and the PLE), so the op's inputs are ready with the
-  conv's and it joins the conv's run.
+Profile `1797900339` put the op at 16.56 ms a four-layer chunk (op 514). Its busiest unit's mover waited 11.60 ms of
+that on the compute cores, so the op is as long as its busiest unit's compute.
 
-Movement only: bit for bit under both contracts (step393: a window against a copy of it, the carry against the
-window's rows from x, the state and both, through the models against the composition with no copy of the slice;
-negative controls a window a tile column left, the rows one on, every row from x).
+**What changed.** `Session::attention_online` now cuts each chain past the last whole round into `units / extra`
+pieces of its blocks: 7 pieces of 5-6 of the 36 blocks here.
+- The pieces are dealt one a unit after the whole chains.
+- A piece's last block writes its running state (`O`, `L`, `M`) to a scratch tensor.
+- A second op, `attention_online_merge`, folds each chain's pieces with the op's own combine steps and writes
+  `O / L` in place.
 
-Prediction (filed before the build, `conv-wrappers-prediction.md`): -1.4 ms a 4L chunk (-0.9%, range -1.1 to -1.7),
-the PLE ~0.22 ms of it; -12.2 ms a whole-model chunk. Kill rule (amended before the run): judged at 40 layers, kept if
-the 4L saving less the PLE's share is >= 1.0 ms a chunk, i.e. >= 1% of a ~1 s whole-model chunk.
+Performance contract: the same combine in another association, held by step366 to the whole chain's derived bound.
+The online attention is refused under the reference contract, so the reference contract is not affected.
 
-Four layers, cache 9,216, an 8,192-token prompt in 1,024-row chunks, blocks pinned, unprofiled, **one run an arm**, A B
-B A on one build; A is main's path through a gate-only knob (since deleted), B the change:
+**Prediction (filed before the run, attn-kv-reuse.md §6):** at most -4.8 ms a chunk, from the busiest unit's
+108 block jobs to ~78, less the merge op and a barrier. Kill under 1.7 ms (1% of the chunk).
 
-| | A (main's path) | B | change |
+**Conditions:**
+- Four layers, one card (card 0).
+- Cache 9,216, an 8,192-token prompt in 1,024-row chunks, two prefills and 93 decode steps an arm.
+- Matmul blocks pinned: one `TT_BLOCK_CHOICES` file, a fresh copy for each run.
+- Unprofiled. A B B A on one build (bae93058). A ran without the split, B with it, through a gate-only knob that
+  has since been deleted.
+
+| | A (dealt in turn) | B (split) | change |
 |---|---|---|---|
-| steady prefill of 8,192 tokens, ms | 1,249.9 / 1,246.0 | 1,241.2 / 1,234.9 | **-0.79%** (-9.9 ms, -1.24 ms a chunk) |
-| decode step, ms | 8.48 / 8.49 | 8.49 / 8.44 | flat |
+| prefill of 8,192 tokens, ms | 1,247.6 / 1,251.0 | 1,217.4 / 1,219.9 | **-30.7 ms (-2.45%)**, ~-3.8 ms a chunk |
+| decode step, ms | 8.505 / 8.499 | 8.416 / 8.494 | flat |
 
-**Kept, at the line:** the DeltaNet part (the 1.24 ms a chunk less the PLE's 0.22, which is the prediction's figure,
-not measured apart) is **1.02 ms a 4L chunk against the 1.0 ms line**; scaled to 30 DeltaNet layers plus the PLE, ~10.4
-ms a whole-model chunk, **~1.04%** of ~1 s. Measured -1.24 ms against the predicted -1.4 (inside its range). One run an
-arm, so the margin over the line is within run-to-run noise; every B prefill is under every A one. The tokens are the
-same in all four arms. Runs `1797926611` (A), `1797926709` (B), `1797926807` (B), `1797926904` (A), blocks from
-`1797926398`; gates on card 0 first: step393 7/7 (`1797926200`), step305's two traced four-layer gates (`1797926207`,
-`1797926319`). Performance contract. Burn conformance on the change: 2,975 passed, 50 failed as expected, none
-unexpected.
+- Within the prediction: -3.8 ms a chunk, against a bound of -4.8 ms and a kill line of 1.7 ms.
+- The tokens are the same in all four arms.
+- Runs: `1797915934` (A), `1797916030` (B), `1797916127` (B), `1797916224` (A); the block file was made by
+  `1797915720`.
+- Gates before the arms, with the split on, on card 0: step305's two traced four-layer gates.
+- At 40 layers (10 attention layers): ~-38 ms a 1,024-row chunk, ~0.3 s of an 8k prefill.
+- Pending: the 512-row TP agreement gate (`silicon_tp_qwen4`, both cards).
 
 ## The mover: B's peer L1 read issued as a GDDR read is, kept (2026-12-22, card 0)
 
@@ -694,6 +693,50 @@ most 0.6% of the chunk, since B waits on the compute cores in some of those ops.
 - **Gates:** `step172_encoded_reads`, `step173_mover_differential`, `step218_l1_write_records` (peer reads of 64 B to 16 KiB
   from two peers, and their refusals) 18 of 18 on card 0 for B and C, and on ttsim with `step244_operand_reuse`; `step403`
   5 of 5. Both cards reset after B's run, all four link ends at 0. No contract applies (data movement only).
+
+## Qwen4-35B-A3B: the conv's slice read where it lies and a padded chunk's carry as one op, four layers, kept at the line (2026-12-22, card 0)
+
+#190's DeltaNet convolution still had two wrappers a 1,024-row layer-chunk (profile `1797904876`): a 167 us copy of its
+slice of the joined input projection (op 43, bytes-bound, 67 MB moved), and a padded chunk's next state as three small
+ops at 258 us (ops 45-47: `x.select`, `state.select`, the mask's expand of 195 L1 moves a unit and a `mask_where`;
+their entries price ~5-6 us each for 45/46, so most of their time is dependent int-op -> select chains, a launch a
+link). Both are gone:
+
+- **The slice read where it lies.** `tt_kernels::causal_conv::Cols`: the conv reads a column window of the wider
+  tensor through that tensor's own reference (`READ_RUN` down tile column `first / 32 + j`, which its tile address
+  `first + i ct + j` already allowed), `Session::causal_conv_cols`; burn-tt passes a row-major, tile-aligned column
+  block view where it lies (`ops::short_conv::column_window`). Same bytes, same order.
+- **The carry as one op.** `tt_kernels::causal_conv::build_carry` (`Session::conv_carry`, `burn_tt::window_rows`), B
+  alone: a batch a group of tile columns reads one I32 index tile, `SELECT_ROWS` the x rows (its window too) and the
+  state's rows into staged tiles, one `INDEX_PICK` a tile copies the state's datums over the rows that come from the
+  state (the picks `c + 32`, past its one tile, copy nothing), and NC writes the tile. The index tile is made once a
+  chunk (`burn_tt::WindowRows`, shared by every DeltaNet layer and the PLE), so the op's inputs are ready with the
+  conv's and it joins the conv's run.
+
+Movement only: bit for bit under both contracts (step393: a window against a copy of it, the carry against the
+window's rows from x, the state and both, through the models against the composition with no copy of the slice;
+negative controls a window a tile column left, the rows one on, every row from x).
+
+Prediction (filed before the build, `conv-wrappers-prediction.md`): -1.4 ms a 4L chunk (-0.9%, range -1.1 to -1.7),
+the PLE ~0.22 ms of it; -12.2 ms a whole-model chunk. Kill rule (amended before the run): judged at 40 layers, kept if
+the 4L saving less the PLE's share is >= 1.0 ms a chunk, i.e. >= 1% of a ~1 s whole-model chunk.
+
+Four layers, cache 9,216, an 8,192-token prompt in 1,024-row chunks, blocks pinned, unprofiled, **one run an arm**, A B
+B A on one build; A is main's path through a gate-only knob (since deleted), B the change:
+
+| | A (main's path) | B | change |
+|---|---|---|---|
+| steady prefill of 8,192 tokens, ms | 1,249.9 / 1,246.0 | 1,241.2 / 1,234.9 | **-0.79%** (-9.9 ms, -1.24 ms a chunk) |
+| decode step, ms | 8.48 / 8.49 | 8.49 / 8.44 | flat |
+
+**Kept, at the line:** the DeltaNet part (the 1.24 ms a chunk less the PLE's 0.22, which is the prediction's figure,
+not measured apart) is **1.02 ms a 4L chunk against the 1.0 ms line**; scaled to 30 DeltaNet layers plus the PLE, ~10.4
+ms a whole-model chunk, **~1.04%** of ~1 s. Measured -1.24 ms against the predicted -1.4 (inside its range). One run an
+arm, so the margin over the line is within run-to-run noise; every B prefill is under every A one. The tokens are the
+same in all four arms. Runs `1797926611` (A), `1797926709` (B), `1797926807` (B), `1797926904` (A), blocks from
+`1797926398`; gates on card 0 first: step393 7/7 (`1797926200`), step305's two traced four-layer gates (`1797926207`,
+`1797926319`). Performance contract. Burn conformance on the change: 2,975 passed, 50 failed as expected, none
+unexpected.
 
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 
