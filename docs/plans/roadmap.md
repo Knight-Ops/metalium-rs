@@ -125,8 +125,10 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   - [x] Stage 3: the combine as one op (tileize into `Dst`, SFPU sum in pick order, face-order pack; 2026-12-22,
     `Session::combine_dense`, `step413_combine_dense` on card 0; Qwen4 4L chunk replay -2.60% on the card clock, the
     combine 1.47 -> 0.48 ms a layer-chunk, bit for bit).
-  - [ ] `down`'s rows written as whole 4 KB slot rows; then the fused combine's deal (busiest unit 380 entries against
-    a median of 114) and its read bytes.
+  - [-] `down`'s rows written as whole 4 KB slot rows: killed 2026-12-22 (-0.50% of the chunk, under the 1% line;
+    failed-approaches).
+  - [ ] The MoE dispatch without its `x` select (Phase 1's full form): the grouped product reads each page's `A` rows
+    by index and tileizes them on the core (Qwen4 4L: the select is 3.81 ms of a 144.6 ms chunk).
 - [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
   - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
   - [ ] Inkling's six-layer chunk at 512 rows timed with it (Inkling's card work is on hold).
@@ -528,6 +530,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   Open: n > 1, BF16 inputs, the op reading its input as a strided slice (167 us of copy a DeltaNet layer-chunk) and a
   padded chunk's state carry as one row select (258 us); Inkling's convolutions without an extra term (`short_conv::residual`) and
   Qwen3.5's (`short_conv::silu`) take it too, bit for bit and not timed.
+  **A hyper-connection boundary as one launch a unit (L1 dataflow Phase 4.0), probed (2026-12-22):** peer L1 reads
+  hold at 16 KiB in a column of four (34 us for 768 KiB a unit), a hand-off ~1.5 us; concurrent multicasts serialise,
+  so each unit reads its own weights ([log](../learnings/performance-log.md#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0)).
+  Open: the op (`burn_tt::hyper_boundary`), filed at 0.8-1.2 ms a boundary against 2.92, kill above 1.46.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width

@@ -108,6 +108,10 @@ pub struct ProfileOptions {
     /// Have B add up what it did between its barriers (`tt_isa::dm::b_totals`, [`waits`]), in
     /// [`Detail::Ops`] and [`Detail::Release`]. No stamps.
     pub totals: bool,
+    /// With [`ProfileOptions::totals`]: B also times every list entry by what it is, not only its
+    /// records (`tt_isa::dm::trace_mode::ENTRIES`): what one request costs it, by kind. It costs
+    /// ~94 cycles an entry, so ops bound by their entries run slower: off by default.
+    pub entries: bool,
     /// [`Detail::Pipeline`]: the tile counters RISCV NC samples at each pair it is logged for
     /// ([`CounterTable`], [`NcCounts`]). None by default.
     pub counters: Option<CounterTable>,
@@ -275,6 +279,7 @@ impl Default for ProfileOptions {
             window: true,
             push: true,
             totals: true,
+            entries: false,
             counters: None,
         }
     }
@@ -291,7 +296,12 @@ impl ProfileOptions {
             Detail::Full => m::FULL,
             Detail::Release => m::OPS | m::RELEASE,
         };
-        detail | if self.counts_totals() { m::TOTALS } else { 0 }
+        let totals = match (self.counts_totals(), self.entries) {
+            (false, _) => 0,
+            (true, false) => m::TOTALS,
+            (true, true) => m::TOTALS | m::ENTRIES,
+        };
+        detail | totals
     }
 
     /// Whether B keeps its sums: the other details stamp what the sums count, or use the log the
@@ -500,7 +510,16 @@ pub struct OpBytes {
     pub moves: mover::Moves,
     /// Of `sizes`, the reads that are entries of their own, not a record's.
     pub plain_sizes: [u64; READ_SIZES.len()],
+    /// Core B's entries by the sum it adds their own time to (`tt_isa::dm::b_totals::of_entry`,
+    /// from `ENTRIES`), a record once ([`OpBytes::timed`]), and what they expand to: an entry of
+    /// its own one, a record its moves.
+    pub timed: [u32; TIMED],
+    pub timed_steps: [u32; TIMED],
 }
+
+/// The sums of core B's rows that hold its entries' own time (`tt_isa::dm::b_totals::ENTRIES` to
+/// `CYCLES`).
+pub const TIMED: usize = tt_isa::dm::b_totals::CYCLES - tt_isa::dm::b_totals::ENTRIES;
 
 /// What [`OpBytes`] knows the size of and not the place ([`OpBytes::hidden`]). An upper bound: an
 /// index that repeats writes its row once, and a page marked empty is not read.
@@ -677,6 +696,12 @@ impl OpBytes {
         for (s, o) in self.steps.iter_mut().zip(o.steps) {
             *s += o;
         }
+        for (s, o) in self.timed.iter_mut().zip(o.timed) {
+            *s += o;
+        }
+        for (s, o) in self.timed_steps.iter_mut().zip(o.timed_steps) {
+            *s += o;
+        }
         self.peer_reads += o.peer_reads;
         self.peer_bytes += o.peer_bytes;
         self.hidden.reads += o.hidden.reads;
@@ -777,6 +802,13 @@ impl OpBytes {
             let n = record::len(head[0]).max(1);
             let slots = n.min(entries.len() - i) as u32;
             self.slots[core as usize][entries::Kind::of(&head) as usize] += slots;
+            let timed = tt_isa::dm::b_totals::of_entry(head[0])
+                .filter(|_| core == entries::Core::B)
+                .map(|w| w as usize - tt_isa::dm::b_totals::ENTRIES);
+            let steps_before = self.steps[core as usize];
+            if let Some(k) = timed {
+                self.timed[k] += 1;
+            }
             if record::is_record(head[0]) {
                 let Some(rec) = entries.get(i..i + n) else {
                     return;
@@ -851,6 +883,9 @@ impl OpBytes {
                 if let Some(t) = touched.as_deref_mut() {
                     t.see(&head, false);
                 }
+            }
+            if let Some(k) = timed {
+                self.timed_steps[k] += self.steps[core as usize] - steps_before;
             }
             i += n;
         }
@@ -3208,8 +3243,13 @@ struct Window {
     bare: bool,
 }
 
+/// The most ops a window times: B writes a row at each of their barriers and at the one before
+/// them (`tt_isa::dm::b_totals`), and more rows than its table holds are lost.
+const WINDOW_OPS: usize = tt_isa::dm::b_totals::ROWS as usize - 1;
+
 /// The window that starts timing at op `first` of a trace whose ops stamp `stamps` events on their
-/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer. The op
+/// busiest units: the most ops whose stamps, with the op before the first, fit the buffer, and
+/// whose rows fit B's table ([`WINDOW_OPS`]). The op
 /// before is stamped bare where it and the first would not fit together, and an op that does not
 /// fit even so is timed whole in a window of its own.
 fn window_at(stamps: &[u32], first: usize) -> Window {
@@ -3225,7 +3265,7 @@ fn window_at(stamps: &[u32], first: usize) -> Window {
         };
     }
     let mut end = first;
-    while end < stamps.len() && events + stamps[end] <= room {
+    while end < stamps.len() && end - first < WINDOW_OPS && events + stamps[end] <= room {
         events += stamps[end];
         end += 1;
     }
@@ -5568,6 +5608,40 @@ impl ProfileReport {
         out
     }
 
+    /// The ops timed whole by their barriers ([`TraceSamples::whole_medians`]): their stamps outran a
+    /// window by themselves, so no table built from an op's stamps holds them. Said beside such a
+    /// table (`what`), so a short table or a blank column is not read as an op that took nothing.
+    fn left_out_line(&self, out: &mut String, t: &TraceSamples, what: &str) {
+        let whole = t.whole_medians();
+        let ops: Vec<String> = whole
+            .iter()
+            .enumerate()
+            .filter_map(|(k, w)| {
+                let w = (*w)?;
+                Some(format!(
+                    "op {k} `{}`, {:.1} us ({} stamps on its busiest unit, {} a window)",
+                    t.ops[k].label,
+                    self.us(w),
+                    t.stamps.get(k).copied().unwrap_or(0),
+                    window_events()
+                ))
+            })
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        let us: u64 = whole.iter().flatten().sum();
+        let _ = writeln!(
+            out,
+            "\n**Not in {what}: the ops whose stamps outran a window by themselves ({}, {:.1} us \
+             a replay), whose kernels, pushing and drains were not seen** (only their whole time, \
+             and the mover's own sums in `waits.tsv`): {}.\n",
+            ops.len(),
+            self.us(us),
+            ops.join("; ")
+        );
+    }
+
     /// What of a trace the profile covers, first: its ops and its time on the card, against a
     /// replay's (`covered`, cycles, the covered ops' spans), and the ops too big for any window,
     /// timed whole by their barriers, on how many units.
@@ -5908,6 +5982,11 @@ impl ProfileReport {
                     .zip(&t.samples)
                     .filter_map(|((o, b), s)| Some((o.label, (*b)?, s.len()))),
             );
+            self.left_out_line(
+                &mut out,
+                t,
+                "the table above and the parts and kernel tables below",
+            );
             self.pieces_table(&mut out, t);
             self.plans_table(&mut out, t);
             self.units_table(&mut out, t, self.replay_wall_us(id));
@@ -5934,6 +6013,11 @@ impl ProfileReport {
             self.skew_table(&mut out, t);
             self.products_table(&mut out, t, &medians);
             self.push_table(&mut out, t);
+            self.left_out_line(
+                &mut out,
+                t,
+                "the math role's table above (push, push-bound, drain)",
+            );
             self.pipeline_table(&mut out, t);
             self.counter_table(&mut out, t);
             let mut top: Vec<(usize, &OpTime)> = medians
@@ -8015,6 +8099,11 @@ mod tests {
                 9 * (hi - lo) as u32 <= WINDOW_EVENTS,
                 "window {lo}..{hi} overflows"
             );
+            // Each op's barrier and the one before the first each write B a row.
+            assert!(
+                hi - lo <= tt_isa::dm::b_totals::ROWS as usize,
+                "window {lo}..{hi} outruns B's rows"
+            );
             for s in &mut seen[first..hi] {
                 *s = true;
             }
@@ -8499,6 +8588,14 @@ mod tests {
         );
         assert!(
             s.contains("op 1 `x` (2 units, 928 stamps on the busiest): 85.0 us"),
+            "{s}"
+        );
+        // Named beside the tables its stamps would have filled, not left as a blank there.
+        assert!(
+            s.contains(
+                "**Not in the table above and the parts and kernel tables below: the ops whose \
+                 stamps outran a window by themselves (1, 85.0 us a replay)"
+            ) && s.contains("op 1 `x`, 85.0 us (928 stamps on its busiest unit,"),
             "{s}"
         );
         let tsv = report.tsv(&|_| "T".into());

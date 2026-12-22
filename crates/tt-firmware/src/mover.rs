@@ -791,6 +791,40 @@ fn issue_request(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
     }
 }
 
+/// A list's `READ_L1` entry `w` on RISCV B, first thing in [`exec`]: decoded by its own arm of
+/// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
+#[link_section = ".text.hot"]
+#[inline(never)]
+fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
+    match Entry::decode_l1(*w)? {
+        Entry::L1Read {
+            x,
+            y,
+            from,
+            to,
+            len,
+        } => read_l1_at(me, (x, y), from, to, len),
+        _ => Err(dm::error::OP),
+    }
+}
+
+/// A decoded `READ_L1`'s one request: `len` bytes of tile `at`'s L1 at `from` to this tile's at
+/// `to`, encoded with `Command::Read`'s registers and checks (`DramRequest::l1_read`) and issued
+/// from arguments as a GDDR read is ([`noc::issue_l1_read`]), not through a register array.
+#[inline(always)]
+fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Result<(), u32> {
+    use tt_isa::noc::niu::{DramRequest, Endpoint};
+    let txn = read_txn();
+    let from = Endpoint {
+        x: at.0,
+        y: at.1,
+        addr: from,
+    };
+    let r = DramRequest::l1_read(from, to, len, me, txn).map_err(|_| dm::error::ALIGNMENT)?;
+    noc::issue_l1_read(r, txn);
+    Ok(())
+}
+
 /// A list's plain READ entry `w` on RISCV B: checked and encoded once by
 /// [`dm::ReadPlan::read_from`], the endpoint looked up, as a record's tile reads are. A read of no
 /// bytes or of more than one request, and every read on the fast read path, go to
@@ -1698,12 +1732,17 @@ struct Totals {
     /// `noc::room(TXN)` at the last barrier.
     room: u32,
     released: u32,
+    /// The cycles of `sums` added since the last barrier, by [`spent`], [`spent_at`] and
+    /// [`entry_spent`]: with the room and register waits, what an entry's own time leaves out
+    /// ([`inside`]).
+    counted: u32,
 }
 #[link_section = ".local"]
 static mut TOTALS: Totals = Totals {
     sums: [0; dm::b_totals::COUNT],
     room: 0,
     released: 0,
+    counted: 0,
 };
 
 const TOTALS_BUILT: bool = STAMPS && !IS_NC && !GATHER_PROBE;
@@ -1728,8 +1767,9 @@ fn since_now() -> u32 {
 fn spent(what: dm::b_totals::What, since: u32) {
     if TOTALS_BUILT {
         let t = totals();
-        t.sums[what as usize] =
-            t.sums[what as usize].wrapping_add(wall_clock().wrapping_sub(since));
+        let cycles = wall_clock().wrapping_sub(since);
+        t.sums[what as usize] = t.sums[what as usize].wrapping_add(cycles);
+        t.counted = t.counted.wrapping_add(cycles);
     }
 }
 
@@ -1739,7 +1779,9 @@ fn spent(what: dm::b_totals::What, since: u32) {
 fn spent_at(what: usize, since: u32) {
     if TOTALS_BUILT {
         let t = totals();
-        t.sums[what] = t.sums[what].wrapping_add(wall_clock().wrapping_sub(since));
+        let cycles = wall_clock().wrapping_sub(since);
+        t.sums[what] = t.sums[what].wrapping_add(cycles);
+        t.counted = t.counted.wrapping_add(cycles);
     }
 }
 
@@ -1782,31 +1824,38 @@ fn register() -> u32 {
     0
 }
 
-/// [`run_record`], its time less what the other sums count inside it added to
-/// `dm::b_totals::What::Records`. A `POKE_RUN` is stamped, so it is in none.
+/// Every cycle the sums hold since the last barrier, the waits for room and for the command register
+/// included: what an entry's own time leaves out ([`entry_spent`]).
 #[inline(always)]
-fn run_counted(me: (u8, u8), usable: u32, at: u64, n: usize, op: u32) -> Result<(), u32> {
-    if TOTALS_BUILT && op != record::POKE_RUN {
-        record_counted(me, usable, at, n)
-    } else {
-        run_record(me, usable, at, n)
-    }
+fn inside() -> u32 {
+    totals()
+        .counted
+        .wrapping_add(room())
+        .wrapping_add(register())
 }
 
+/// An entry's clock and [`inside`] as it begins, for [`entry_spent`]. Out of line, as that is: the
+/// list loop carries a call, not the meter.
 #[cold]
 #[inline(never)]
-fn record_counted(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
-    let inside = || {
-        let sums = totals().sums;
-        sums[..dm::b_totals::CYCLES]
-            .iter()
-            .fold(room().wrapping_add(register()), |a, &b| a.wrapping_add(b))
-    };
-    let (since, before) = (wall_clock(), inside());
-    let result = run_record(me, usable, at, n);
-    let counted = inside().wrapping_sub(before);
-    spent(dm::b_totals::What::Records, since.wrapping_add(counted));
-    result
+fn entry_begin() -> (u32, u32) {
+    (wall_clock(), inside())
+}
+
+/// The entry headed by `op` that began at `begun` ([`entry_begin`]) is done: its own time, less
+/// what the sums count inside it, added to its sum (`dm::b_totals::of_entry`), or to none.
+#[cold]
+#[inline(never)]
+fn entry_spent(op: u32, begun: (u32, u32)) {
+    let now = wall_clock();
+    if let Some(what) = dm::b_totals::of_entry(op) {
+        let own = now
+            .wrapping_sub(begun.0)
+            .wrapping_sub(inside().wrapping_sub(begun.1));
+        let t = totals();
+        t.sums[what as usize] = t.sums[what as usize].wrapping_add(own);
+        t.counted = t.counted.wrapping_add(own);
+    }
 }
 
 /// The sums start again: a replay begins, or a barrier released B.
@@ -1817,6 +1866,7 @@ fn totals_begin() {
         sums: [0; dm::b_totals::COUNT],
         room: room(),
         released: wall_clock(),
+        counted: 0,
     };
     #[cfg(feature = "profile")]
     {
@@ -1868,6 +1918,10 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     // NC's image carries none of a copy's checks.
     if IS_NC && matches!(w[0], dm::op::COPY_WORDS | dm::op::COPY_HALFWORDS) {
         return Err(dm::error::DIRECTION);
+    }
+    // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
+    if !IS_NC && w[0] == op::READ_L1 {
+        return read_l1(me, &w);
     }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
@@ -2034,12 +2088,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             len,
         } => {
             reader_only()?;
-            let cmd = Command::Read {
-                from: tt_isa::noc::niu::Endpoint { x, y, addr: from },
-                to_local: to,
-                len,
-            };
-            noc::issue(Niu::Noc0, &cmd, me, read_txn()).map_err(|_| dm::error::ALIGNMENT)?;
+            read_l1_at(me, (x, y), from, to, len)?;
         }
         Entry::L1Multicast {
             start,
@@ -2582,6 +2631,10 @@ fn run_entries_based(
     let mode = word & dm::trace_mode::MODE;
     let credits = word & dm::trace_mode::CREDITS != 0;
     let traced = mode != 0;
+    // Records' own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for; every
+    // entry's with `ENTRIES` too, from before it is read out of the list.
+    let metered = TOTALS_BUILT && word & dm::trace_mode::TOTALS != 0;
+    let every = metered && word & dm::trace_mode::ENTRIES != 0;
     let logged = nc_log_armed();
     if logged {
         nc_log_begin();
@@ -2604,6 +2657,7 @@ fn run_entries_based(
         let at = |i: u64| entry_at(base + i * dm::ENTRY_BYTES);
         let mut i = 0u64;
         while i < count as u64 {
+            let mut begun = if every { entry_begin() } else { (0, 0) };
             let mut head = at(i);
             match head[0] {
                 op::KERNEL | op::LAUNCH | op::KERNEL_WAIT => {
@@ -2622,6 +2676,10 @@ fn run_entries_based(
                 if let Err(code) = before_entry(me, &head) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
+                }
+                // Its wait for the barrier is the barrier's, stamped as such: not the entry's.
+                if every {
+                    begun = entry_begin();
                 }
             }
             let entry_traced = traced
@@ -2653,14 +2711,18 @@ fn run_entries_based(
                 if i + n > count as u64 {
                     return Err(dm::error::LENGTH);
                 }
-                if let Err(code) =
-                    run_counted(me, usable, base + i * dm::ENTRY_BYTES, n as usize, head[0])
-                {
+                if metered && !every {
+                    begun = entry_begin();
+                }
+                if let Err(code) = run_record(me, usable, base + i * dm::ENTRY_BYTES, n as usize) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
             }
             trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
+            if metered && !entry_traced && (every || n > 1) {
+                entry_spent(head[0], begun);
+            }
             if traced && head[0] == op::BARRIER {
                 // An arrival is one of the trace's barriers; a wait stands for those the unit
                 // sat out (`dm::BARRIER_STANDS_FOR`), so the window counts ops on every unit.

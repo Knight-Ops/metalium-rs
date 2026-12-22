@@ -419,8 +419,14 @@ Phases 3-5 ask for numbers when they start.
     combine itself is about 0.23-0.25 ms, inside its estimate (0.22-0.35 ms); the op's 156 MB of reads are 68 MB of
     picked rows and the products' 87 MB
     ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0)).
-  - **Next.** `down`'s rows as whole slot rows: a slot's runs untilized into one L1 block, each 4 KB row written once.
-    Then this op's deal and its read bytes.
+  - **Next.** Not this op's deal: the busiest-unit figures belong to the fused op, and the combine itself is about
+    0.23-0.25 ms of it, so balancing it is under 0.2% a layer-chunk. Next is Phase 1's full form (the dispatch without
+    its `x` select, 3.81 ms of the 4L chunk).
+- **`down` as whole 4 KB slot rows: killed (2026-12-22, card 0).** The pack role untilized each tile into its slot's
+  L1 block at a 4 KB pitch and NC wrote each slot row once. Bit for bit (step361's silicon arms, a shifted column as
+  negative control); `down` 1.870 -> 1.649 ms a layer-chunk, writes 114,688 -> 32,768, the chunk replay -0.50%: under
+  the 1% line, for +212 KB of L1 a unit and six kernel variants a product. Code removed; row in
+  [failed-approaches.md](../learnings/failed-approaches.md), the encoding in the silicon notes.
 
 ### Phase 3: band bias from a Rows table ((b)+(a))
 

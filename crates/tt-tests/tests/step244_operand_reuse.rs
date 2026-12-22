@@ -536,6 +536,66 @@ fn a_stalled_shared_product_leaves_the_session_usable() {
     });
 }
 
+/// A stalled shared product, then an upload and its download as the first work since, bit for bit:
+/// the session recovered (one that did not would say so by name, `Session::broken`, rather than wait
+/// out a deadline). The first work after a stalled hyper boundary once waited out its deadline
+/// instead (run `1797922223`, unexplained; it did not recur in 11 later tries, nor here in 5).
+/// Silicon only, as its sibling above.
+#[cfg(feature = "silicon")]
+#[test]
+fn a_stalled_shared_product_then_an_upload() {
+    with_session(4, |s| {
+        s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
+        let a = s.upload(&values(96 * 256, 9), 96, 256).unwrap();
+        let b = s.upload(&values(256 * 320, 10), 256, 320).unwrap();
+        let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        let both = Reuse::Pull {
+            holders: 1,
+            b_holders: Some(1),
+        };
+        s.set_operand_reuse(both).unwrap();
+        reuse::probe_overwait(true);
+        let stalled = s
+            .matmul_dram(
+                &a,
+                false,
+                &b,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                BUDGET * 40,
+            )
+            .and_then(|out| s.sync().map(|_| out));
+        reuse::probe_overwait(false);
+        assert!(stalled.is_err(), "a reader waiting past its credits stalls");
+        let t = std::time::Instant::now();
+        let probe = values(64 * 64, 11);
+        let round = s.upload(&probe, 64, 64).and_then(|x| s.download(&x));
+        // Bit for bit: the probe holds NaN, which `==` never matches (run `1797928907` read a
+        // right round trip as wrong data that way).
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        println!(
+            "VERDICT step244 an upload after a stalled shared product: {} ({:.1} s)",
+            match &round {
+                Ok(got) if bits(got) == bits(&probe) => "recovered".to_string(),
+                Ok(_) => "recovered, wrong data".to_string(),
+                Err(e) => format!(
+                    "failed: {}",
+                    e.to_string().chars().take(300).collect::<String>()
+                ),
+            },
+            t.elapsed().as_secs_f64()
+        );
+        same(&round.unwrap(), &probe, "the round trip after a stall");
+        let (shared, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
+        same(
+            &plain,
+            &shared,
+            "after a stalled shared product and an upload",
+        );
+    });
+}
+
 /// H1's product on every tile, shared, against unshared: the scale the bench runs at.
 #[cfg(feature = "silicon")]
 #[test]

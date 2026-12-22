@@ -781,6 +781,13 @@ is resident. It adds to the plan the fit alone chooses: nothing that plan holds 
 - What is left out after this is bound by the region's size: one limit for the whole trace, set by
   its neediest op ([roadmap](../plans/roadmap.md)).
 
+### Below the region: what it leaves out, in the ops' own room (L1 dataflow 1B, 2026-12-22, killed and deleted)
+
+`Plan::place_below` kept what the region left out for room under it, each owner-local tensor clear of the `l1_top` of every
+op it lived across. On card 0 (Qwen4's four layers, 8,192 tokens in 1,024-row chunks) it gained 0.31% against a predicted
+2.0%: outside products, time follows entries, not bytes, and residency swaps GDDR moves for L1 moves with the same entries.
+The row, its numbers and its retry condition: [failed-approaches.md](../learnings/failed-approaches.md).
+
 ### Later phases
 
 5. **Sub-traces on the plan** (`layer-sub-traces.md`, 5b): one stored layer whose only arguments are GDDR references.
