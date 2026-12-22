@@ -456,6 +456,44 @@ fn a_pick_outside_the_table_is_domain() {
     }
 }
 
+/// [`a_pick_outside_the_table_is_domain`] over eight units: the units whose blocks read the bad
+/// pick refuse, every other unit finishes or waits at the op's barrier for them, and the sync
+/// reports `DOMAIN` (code 11), where it reported the first waiting unit's time-out, after ttsim's
+/// whole budget (`DataMover::drain_watching`). On silicon the session then computes again. The
+/// refusal comes inside the launched pair, and the refusing tiles' unpack thread stays in its wait,
+/// which ttsim's reset does not clear (divergence row 115, as on one unit): there it stops.
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
+              --include-ignored --filter step413_combine_dense::a_pick_outside_the_table_over_units_is_domain"
+)]
+fn a_pick_outside_the_table_over_units_is_domain() {
+    with_units(8, |s| {
+        let (k, n, t, rows) = (8, 2048, 64, 40);
+        let table = s
+            .upload_bits(&table_bits(2, rows, n), rows, n, Elem::F32)
+            .unwrap();
+        let dense = s.dense_rows(&table).unwrap();
+        let mut p = picks(2, rows, t, k);
+        let good = p[50][5];
+        p[50][5] = rows as u32;
+        let dp = upload_picks(s, &p);
+        let _pending = s.combine_dense(&dense, &dp).unwrap();
+        let err = s.sync().unwrap_err().to_string();
+        assert!(err.contains("code 11"), "{err}");
+        if s.device().transport().is_simulated() {
+            return;
+        }
+        p[50][5] = good;
+        same(
+            &fused(s, &dense, &p),
+            &host_combine(&table_bits(2, rows, n), n, &p),
+            "after the refusal",
+        );
+    });
+}
+
 /// What the op refuses by name, before any work: F32 picks, and more than 32 picks a token (one
 /// row of an index tile).
 #[test]

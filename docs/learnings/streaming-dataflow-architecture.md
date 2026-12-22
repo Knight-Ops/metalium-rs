@@ -256,7 +256,10 @@ ttsim divergence.
   deadline, so that the reset after the failed sync does not catch a unit's roles mid-kernel.
 - **Reporting the refusal.** The sync then reports the refusing unit's own error.
 
-The gate is that 8-unit arm, which then computes again and is checked against the host bit for bit.
+The gates are that 8-unit arm, which then computes again and is checked against the host bit for bit, and
+`step413 a_pick_outside_the_table_over_units_is_domain` (`combine_dense`, `DOMAIN` on 8 units), which computes again
+on silicon only: its refusal comes inside the launched pair, which ttsim's recovery cannot clear (ttsim divergence
+row 115).
 
 ## Prefill chunks: what barriers and data movement cost (measured 2026-12-19)
 
