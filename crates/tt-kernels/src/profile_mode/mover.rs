@@ -96,6 +96,64 @@ impl Move {
 /// How many of each [`Move::ALL`] core B makes.
 pub type Moves = [u32; Move::COUNT];
 
+/// What core B works through one value at a time in its own code, not on the NoC: each such entry
+/// first waits for every read it has in flight to land, then walks its tile or its words. A plan
+/// prices them apart (`tt_tests::plan::CostModel::soft_us`), since their time follows these counts,
+/// not the entry's slot or its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Soft {
+    /// Tiles read into the scratch slot, then rearranged value by value into theirs
+    /// (`READ_TRANSPOSED`, `READ_BROADCAST_COL`, and what records expand to them: a `READ_RUN`
+    /// with bit 3, a gather's transposed F32 operand).
+    Rearranged,
+    /// Words or halfwords copied one at a time (`COPY_WORDS`, `COPY_HALFWORDS`: their counts).
+    Copied,
+    /// Datums picked by index (`INDEX_PICK`: rows by index columns, each checked, then copied).
+    Picked,
+    /// Tiles laid out between rows and tile order (`TILIZE`, `UNTILIZE`).
+    Laid,
+    /// Tiles filled outside a region (`FILL`, `FILL_HALFWORDS`: every datum visited).
+    Filled,
+}
+
+impl Soft {
+    pub const COUNT: usize = 5;
+    pub const ALL: [Soft; Self::COUNT] = [
+        Soft::Rearranged,
+        Soft::Copied,
+        Soft::Picked,
+        Soft::Laid,
+        Soft::Filled,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Soft::Rearranged => "rearranged",
+            Soft::Copied => "copied",
+            Soft::Picked => "picked",
+            Soft::Laid => "laid",
+            Soft::Filled => "filled",
+        }
+    }
+
+    /// How much of it entry `e` gives core B, if `e` is of its kind.
+    pub fn of(e: &[u32; 8]) -> Option<(Soft, u32)> {
+        use tt_isa::dm::op;
+        Some(match e[0] {
+            op::READ_TRANSPOSED | op::READ_BROADCAST_COL => (Soft::Rearranged, 1),
+            op::COPY_WORDS | op::COPY_HALFWORDS => (Soft::Copied, e[3]),
+            // Rows by index columns (`tt_isa::dm::index_pick_flags`, 0 columns meaning 1).
+            op::INDEX_PICK => (Soft::Picked, e[6] * ((e[7] >> 8) & 0xff).max(1)),
+            op::TILIZE | op::UNTILIZE => (Soft::Laid, 1),
+            op::FILL | op::FILL_HALFWORDS => (Soft::Filled, 1),
+            _ => return None,
+        })
+    }
+}
+
+/// How much of each [`Soft::ALL`] core B works through.
+pub type Softs = [u32; Soft::COUNT];
+
 /// The cycles they cost.
 pub fn cycles(moves: &Moves) -> u64 {
     Move::ALL

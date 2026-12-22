@@ -23,7 +23,9 @@ usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
   [model]: the one the plan was made with, or --model-of <plan> (the one another plan was made
   with: a plan of an older build scored by today's prior), or --cost <file> (a plan-fit file); then
   --set <name>=<value>,... (the prior with coefficients changed: op_us, <core>.<kind> and
-  <core>.steps (b.read, nc.write, b.steps, ...), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops; a
+  <core>.steps (b.read, nc.write, b.steps, ...), soft.<kind> (rearranged, copied, picked, laid,
+  filled), card_kb_us, unit_kb_us, l1_kb_us, peak_tflops,
+  sfpu_tflops; a
   plan made before 2026-12-22 priced entries alike: op_us, move_us, entry_us, barrier_us,
   unit_gbps, card_read_gbps, card_write_gbps, peak_tflops).";
 
@@ -31,6 +33,10 @@ usage: cargo xtask plan-score --plan <dir> --profile <dir> [model] [--record]
 const SLOT_KINDS: [&str; 11] = [
     "read", "write", "l1", "copy", "record", "credit", "kernel", "wait", "pair", "program", "other",
 ];
+
+/// What core B works through value by value, which a plan counts apart
+/// (`tt_kernels::profile_mode::mover::Soft`'s names), priced `soft.<name>`.
+const SOFT_KINDS: [&str; 5] = ["rearranged", "copied", "picked", "laid", "filled"];
 
 /// Where the prior's checks, and the changes estimates missed, are kept.
 const CHECKS: &str = "xtask/plan-checks.tsv";
@@ -114,8 +120,9 @@ impl Model {
                 // A slot the prior prices at nothing is not written in its line.
                 let slot_kind = !c.contains_key("entry_us")
                     && name.split_once('.').is_some_and(|(core, kind)| {
-                        ["b", "nc"].contains(&core)
-                            && (kind == "steps" || SLOT_KINDS.contains(&kind))
+                        (["b", "nc"].contains(&core)
+                            && (kind == "steps" || SLOT_KINDS.contains(&kind)))
+                            || (core == "soft" && SOFT_KINDS.contains(&kind))
                     });
                 if slot_kind {
                     c.entry(name.to_string()).or_insert(0.0);
@@ -176,10 +183,24 @@ impl Model {
                     let beyond = (run.get(1).map_or(0.0, Json::num) - slots).max(0.0);
                     entries += beyond * c.get(&format!("{core}.steps")).unwrap_or(&0.0);
                 }
+                // Core B's work value by value, on the unit with the most of each (a plan before
+                // 2026-12-22 counted none).
+                for kind in SOFT_KINDS {
+                    let most = load
+                        .get("soft")
+                        .get(kind)
+                        .arr()
+                        .get(1)
+                        .map_or(0.0, Json::num);
+                    entries += most * c.get(&format!("soft.{kind}")).unwrap_or(&0.0);
+                }
                 let bytes = c["card_kb_us"] * (n("gddr_read") + n("gddr_write")) / 1e3
                     + c["unit_kb_us"] * n("unit_bytes_busiest") / 1e3
                     + c["l1_kb_us"] * n("l1_bytes_busiest") / 1e3;
-                let compute = n("flops") / (c["peak_tflops"] * 1e6);
+                // A plan before 2026-12-22 counted no SFPU FLOPs apart: all at the peak.
+                let sfpu = n("sfpu_flops").min(n("flops"));
+                let compute = (n("flops") - sfpu) / (c["peak_tflops"] * 1e6)
+                    + c.get("sfpu_tflops").map_or(0.0, |r| sfpu / (r * 1e6));
                 c["op_us"] + entries.max(bytes).max(compute)
             }
             Model::Prior(c) => {
@@ -614,6 +635,17 @@ mod tests {
         assert!((bytes.op_us(&o) - (1.0 + 2.0)).abs() < 1e-9);
         assert!(Model::of(&args("b.record=1"), Some(&doc)).is_ok());
         assert!(Model::of(&args("b.nothing=1"), Some(&doc)).is_err());
+        // 40 tiles transposed as they are read on the unit with the most, at 7.5 us each.
+        let mut transposed = o.clone();
+        if let Json::Obj(top) = &mut transposed {
+            if let Some(Json::Obj(load)) = top.get_mut("load") {
+                let soft = crate::json::parse("{\"rearranged\": [80, 40, 20]}").unwrap();
+                load.insert("soft".into(), soft);
+            }
+        }
+        let soft = Model::of(&args("soft.rearranged=7.5"), Some(&doc)).unwrap();
+        assert!((soft.op_us(&transposed) - m.op_us(&o) - 300.0).abs() < 1e-9);
+        assert!(Model::of(&args("soft.nothing=1"), Some(&doc)).is_err());
         assert!(Model::prior("prior: op_us 1, b.read 0.2").is_err());
     }
 
