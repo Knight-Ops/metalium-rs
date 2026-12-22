@@ -786,6 +786,37 @@ pub mod niu {
         }
     }
 
+    impl DramRequest {
+        /// One read of `len` bytes from another tile's L1 at `from` to this tile's at `to_local`: the
+        /// registers [`Command::Read`]'s [`Command::registers`] lays out, refused as it refuses, as
+        /// values the issuing core writes from its registers (the mover's `READ_L1`), with no
+        /// register array built and read back.
+        #[inline(always)]
+        pub fn l1_read(
+            from: Endpoint,
+            to_local: u32,
+            len: u32,
+            me: (u8, u8),
+            txn: TxnId,
+        ) -> Result<Self, RequestError> {
+            check_copy(from.addr, to_local, len)?;
+            Ok(DramRequest {
+                targ: from.addr,
+                targ_hi: from.hi(),
+                ret: to_local,
+                ret_hi: Endpoint {
+                    x: me.0,
+                    y: me.1,
+                    addr: 0,
+                }
+                .hi(),
+                tag: (txn.0 as u32) << 10,
+                ctrl: CMD_RD | RESP_MARKED | STATIC_VC_1,
+                len,
+            })
+        }
+    }
+
     impl DramMove {
         /// All of `range` to (`write == false`) or from this tile's L1 at
         /// `l1`, through endpoint `port`, issued by the tile at `me` through
@@ -1240,6 +1271,49 @@ pub mod niu {
         }
         fn reg(r: &[(u64, u32); 10], off: u64) -> u32 {
             r.iter().find(|(o, _)| *o == off).unwrap().1
+        }
+
+        /// An L1 read's values are [`Command::Read`]'s registers, and it is refused where they are.
+        #[test]
+        fn an_l1_read_request_is_the_read_command_word_for_word() {
+            for (x, y) in [(1, 2), (16, 11), (63, 63)] {
+                for (from, to, len) in [
+                    (0x4_0000, 0x6_0000, 64),
+                    (0x4_0010, 0x2_0010, 4160),
+                    (0x1_0000, 0x7_0000, MAX_REQUEST_BYTES),
+                    (0x4_0004, 0x6_0004, 12),
+                ] {
+                    let cmd = Command::Read {
+                        from: at(x, y, from),
+                        to_local: to,
+                        len,
+                    };
+                    let want = cmd.registers((3, 1), T, Niu::Noc0).unwrap();
+                    let got = DramRequest::l1_read(at(x, y, from), to, len, (3, 1), T).unwrap();
+                    assert_eq!(
+                        got.registers(),
+                        want,
+                        "({x}, {y}) {from:#x} -> {to:#x}, {len}"
+                    );
+                }
+            }
+            for (from, to, len) in [
+                (0x4_0000, 0x6_0000, 0),
+                (0x4_0000, 0x6_0000, MAX_REQUEST_BYTES + 16),
+                (0x4_0000, 0x6_0010, 64),
+                (MMIO_START, 0x6_0000, 64),
+                (0x4_0000, MMIO_START, 64),
+            ] {
+                let cmd = Command::Read {
+                    from: at(1, 2, from),
+                    to_local: to,
+                    len,
+                };
+                assert_eq!(
+                    DramRequest::l1_read(at(1, 2, from), to, len, (3, 1), T).err(),
+                    cmd.registers((3, 1), T, Niu::Noc0).err()
+                );
+            }
         }
 
         #[test]

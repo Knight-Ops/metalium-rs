@@ -1362,6 +1362,12 @@ pub struct Session<T: Transport> {
     /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
     /// moves it failed on the card.
     recoveries: u64,
+    /// Why the session refuses all further work: a tile a recovery restarted failed its first
+    /// work since, so the recovery did not take and only a card reset will
+    /// (silicon run `1797922223`, a stalled hyper boundary on perf/hyper-boundary-m3: the upload
+    /// after it waited out its deadline on the recovered tile, once in 12 tries;
+    /// `step244_operand_reuse::a_stalled_shared_product_then_an_upload` is the general case).
+    broken: Option<String>,
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
@@ -1395,6 +1401,9 @@ struct Unit {
     /// catch-up ([`Session::catch_up`]): behind [`Session::barriers`] while it
     /// sits ops out.
     barrier_seen: u32,
+    /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
+    /// first work since fails as well, the tile did not recover ([`Session::broken`]).
+    recovered: bool,
 }
 
 /// A list on a mover's queue: its number, whether it reserved kernels (to
@@ -3999,6 +4008,7 @@ impl<T: Transport> Session<T> {
             captures_begun: 0,
             epoch: 0,
             recoveries: 0,
+            broken: None,
             _cleanup: Vec::new(),
         };
         let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
@@ -4016,6 +4026,7 @@ impl<T: Transport> Session<T> {
                 queued: Default::default(),
                 nc: None,
                 barrier_seen: 0,
+                recovered: false,
             });
             match session.prepare_unit(session.units.len() - 1) {
                 Ok(()) => Ok(true),
@@ -6293,12 +6304,23 @@ impl<T: Transport> Session<T> {
     /// whose list failed -- after recovering every unit (a unit waiting at a
     /// barrier for the one that failed is stopped too).
     pub fn sync(&mut self) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         let mut first: Option<TensorError> = None;
         for u in 0..self.units.len() {
             if let Err(e) = self.drain_unit(u) {
                 // The others wait behind it, or are reset below all the same: waiting out each
                 // one's deadline in turn reported a withheld mesh gather after 84 s on 120 units
                 // (run `1795983709`).
+                if self.units[u].recovered {
+                    let t = self.units[u].tile;
+                    self.broken = Some(format!(
+                        "tile ({}, {}) did not recover from an earlier failed op: its first work \
+                         since failed too ({e}). The session refuses further work; reset the card \
+                         (`cargo xtask card-reset`) and open a new one",
+                        t.x(),
+                        t.y()
+                    ));
+                }
                 first.get_or_insert(e);
                 break;
             }
@@ -6306,6 +6328,10 @@ impl<T: Transport> Session<T> {
         if let Some(e) = first {
             for u in 0..self.units.len() {
                 let had_kernels = self.units[u].queued.iter().any(|q| q.roles);
+                // A unit with work queued was stopped mid-op: it must show it recovered.
+                if !self.units[u].queued.is_empty() {
+                    self.units[u].recovered = true;
+                }
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
@@ -6314,6 +6340,9 @@ impl<T: Transport> Session<T> {
             self.apply_pending_frees();
             self.staging_at = 0;
             self.staging_busy = false;
+            if let Some(why) = &self.broken {
+                return Err(TensorError::Shape(why.clone()));
+            }
             return Err(e);
         }
         self.apply_pending_frees();
@@ -6615,6 +6644,7 @@ impl<T: Transport> Session<T> {
             }
         }
         if ok {
+            unit.recovered = false;
             unit.programs.unpin_all();
             self.drain(u)?;
             return Ok(());
@@ -6637,6 +6667,7 @@ impl<T: Transport> Session<T> {
 
     /// Start unit `u`'s roles and mover if they are not running.
     fn ensure_unit(&mut self, u: usize) -> Result<(), TensorError> {
+        self.refuse_if_broken()?;
         if self.units[u].resident.is_none() {
             self.prepare_unit(u)?;
         }
@@ -15310,22 +15341,99 @@ impl<T: Transport> Session<T> {
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
         let units = self.spread_for(work).min(chains.len()).max(1);
-        let work = self.dram_state().and_then(|s| {
-            crate::attention::attention_online(
-                &mut s.alloc,
-                q,
-                k,
-                v,
-                mask,
-                chains,
-                dims,
-                rows,
-                scale,
-                fidelity,
-                units,
-            )
-        });
-        let out = self.execute_on(work?, units, budget)?;
+        // The balance: the chains past the units' last whole round would give some units one
+        // chain more than the rest, and the op is as long as its busiest unit. Each is cut into as
+        // many pieces of its blocks as the units leave for it, the pieces dealt after the whole
+        // chains (one a unit), and a second op merges each chain's pieces (card 0, Qwen4 four
+        // layers, 1,024-row chunks: -30.7 ms an 8k prefill, attn-ab 2026-12-22). Performance
+        // contract only: the online attention is refused under the reference contract.
+        let (chains, merges) = match chains.len() % units {
+            extra if extra > 0 && chains.len() > units => {
+                let whole = chains.len() - extra;
+                let mut cut: Vec<crate::attention::OnlineChain> = chains[..whole].to_vec();
+                let mut merges = Vec::new();
+                let mut piece = 0;
+                for c in &chains[whole..] {
+                    let n = (units / extra).min(c.blocks.len());
+                    if n < 2 {
+                        cut.push(c.clone());
+                        continue;
+                    }
+                    let mut pieces = Vec::with_capacity(n);
+                    let (each, more) = (c.blocks.len() / n, c.blocks.len() % n);
+                    let mut at = 0;
+                    for p in 0..n {
+                        let len = each + usize::from(p < more);
+                        cut.push(crate::attention::OnlineChain {
+                            blocks: c.blocks[at..at + len].to_vec(),
+                            partial: Some(piece),
+                            ..c.clone()
+                        });
+                        pieces.push(piece);
+                        (at, piece) = (at + len, piece + 1);
+                    }
+                    merges.push(crate::attention::OnlineMerge {
+                        pieces,
+                        o: c.o.clone(),
+                    });
+                }
+                (std::borrow::Cow::Owned(cut), merges)
+            }
+            _ => (std::borrow::Cow::Borrowed(chains), Vec::new()),
+        };
+        let g = chains.first().map_or(0, |c| c.q.len());
+        let pieces = merges.iter().map(|m| m.pieces.len()).sum::<usize>();
+        let partials = match pieces {
+            0 => None,
+            n => Some(tensor::DramTensor::alloc(
+                &mut self.dram_state()?.alloc,
+                n * g * 32,
+                crate::attention::online_partial_cols(dv),
+            )?),
+        };
+        let result = (|| {
+            let work = self.dram_state().and_then(|s| {
+                crate::attention::attention_online(
+                    &mut s.alloc,
+                    q,
+                    k,
+                    v,
+                    mask,
+                    &chains,
+                    partials.as_ref(),
+                    dims,
+                    rows,
+                    scale,
+                    fidelity,
+                    units,
+                )
+            });
+            let out = self.execute_on(work?, units, budget)?;
+            if let Some(p) = &partials {
+                let merge_units = merges.len().min(units).max(1);
+                let merged = crate::attention::attention_online_merge(
+                    p,
+                    &out,
+                    &merges,
+                    g,
+                    k.elem,
+                    dims,
+                    scale,
+                    fidelity,
+                    merge_units,
+                )
+                .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));
+                if let Err(e) = merged {
+                    self.free(out)?;
+                    return Err(e);
+                }
+            }
+            Ok(out)
+        })();
+        if let Some(p) = partials {
+            self.free(p)?;
+        }
+        let out = result?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -15871,6 +15979,21 @@ impl<T: Transport> Session<T> {
             }
         };
         queued.and(synced)
+    }
+
+    /// Refuse by name once a recovery did not take ([`Session::broken`]): further work would wait
+    /// out its deadline on the tile that did not recover, or worse.
+    fn refuse_if_broken(&self) -> Result<(), TensorError> {
+        match &self.broken {
+            Some(why) => Err(TensorError::Shape(why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the session refuses all work, if a recovery did not take: a tile a recovery
+    /// restarted failed its first work since. Only a card reset clears it.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
     }
 
     /// After a failed queue: restart the mover of a unit whose list failed, and
