@@ -58,6 +58,13 @@ pub enum DmError {
         ring: u32,
         held: u32,
     },
+    /// List `seq` made no progress (last finished: `done`) while another unit's queue had
+    /// stopped on a refusal ([`DataMover::drain_watching`]): this unit waits, at a barrier, for a
+    /// unit that will never arrive. The refusal is the other unit's to report.
+    PeerRefused {
+        seq: u32,
+        done: u32,
+    },
     /// The mover's own words (`[SEQ, DONE, ERROR, QUEUE_HEAD, QUEUE_DONE, QUEUE_ERROR,
     /// QUEUE_ERROR_AT]`) were not all zero once its image ran, though the host zeroed them with
     /// the core held ([`DataMover::start_on`]): something else wrote them.
@@ -117,6 +124,11 @@ impl std::fmt::Display for DmError {
                 "the data mover's words [seq done error queue_head queue_done queue_error \
                  queue_error_at] were {words:x?} once it started, after the host zeroed them"
             ),
+            DmError::PeerRefused { seq, done } => write!(
+                f,
+                "descriptor {seq} waits (last finished: {done}) behind another unit's queue, \
+                 stopped on a refusal"
+            ),
             DmError::RingFull { need, ring, held } => write!(
                 f,
                 "the mover's {ring}-entry list ring has no room for {need} more entries until \
@@ -131,6 +143,11 @@ impl std::error::Error for DmError {}
 
 pub type Result<T> = std::result::Result<T, DmError>;
 
+/// How long a queue may make no progress before [`DataMover::drain_watching`] asks whether
+/// another unit's queue has stopped on a refusal, and again every as long: short against the
+/// deadline (a second), long against a list's run.
+pub const PEER_WATCH: Duration = Duration::from_millis(20);
+
 /// The mover's words [`DataMover::start_on`] reads before it zeroes them
 /// ([`DataMover::found_at_start`]): its single descriptor's sequence, completion and error, and its
 /// queue's head, completion, error and failed list.
@@ -143,6 +160,12 @@ pub const FOUND_WORDS: [u64; 7] = [
     dm::QUEUE_ERROR,
     dm::QUEUE_ERROR_AT,
 ];
+
+/// [`DataMover::drain_watching`]'s question: has another unit's queue stopped on a refusal?
+pub type PeerQuestion<'a, T> = dyn FnMut(&mut Device<T>) -> bool + 'a;
+
+/// [`PEER_WATCH`] on ttsim, in simulated cycles (against its 50M-cycle budget).
+pub const PEER_WATCH_CYCLES: u64 = 1_000_000;
 
 /// Where a list of `n` entries fits in the queue's ring (`tt_isa::dm::LIST`,
 /// `LIST_MAX` entries) beside the lists in flight, oldest first, the next
@@ -1101,6 +1124,31 @@ impl<N: NocId> DataMover<N> {
         w: &Window,
         number: u32,
     ) -> Result<()> {
+        self.wait_for_watching(d, w, number, None)
+    }
+
+    /// [`DataMover::drain`], and while the queue makes no progress, every [`PEER_WATCH`] (on
+    /// ttsim, [`PEER_WATCH_CYCLES`] simulated cycles) `peer_refused` asked whether another unit's
+    /// queue has stopped on a refusal: if so, [`DmError::PeerRefused`] at once. A unit whose op
+    /// ends at a barrier waits there for every unit of the op; one that refused never arrives, so
+    /// without the question the wait ran to the deadline and reported this unit's time-out, not the
+    /// refusal. A queue that moves is never asked about.
+    pub fn drain_watching<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        peer_refused: &mut PeerQuestion<'_, T>,
+    ) -> Result<()> {
+        self.wait_for_watching(d, w, self.head, Some(peer_refused))
+    }
+
+    fn wait_for_watching<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        number: u32,
+        mut peer_refused: Option<&mut PeerQuestion<'_, T>>,
+    ) -> Result<()> {
         let simulated = d.transport().is_simulated();
         let first = self.refresh(d, w)?;
         // Done already, as a sync finds most queues: no more reads.
@@ -1108,6 +1156,7 @@ impl<N: NocId> DataMover<N> {
             return Ok(());
         }
         let (mut last, mut since, mut ticks) = (first, Instant::now(), 0u64);
+        let (mut watched, mut watched_ticks) = (Instant::now(), 0u64);
         let mut trace_progress = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
         loop {
             let done = self.refresh(d, w)?;
@@ -1116,6 +1165,17 @@ impl<N: NocId> DataMover<N> {
             }
             if done != last {
                 (last, since, ticks) = (done, Instant::now(), 0);
+                (watched, watched_ticks) = (Instant::now(), 0);
+            }
+            let due = match simulated {
+                true => ticks >= watched_ticks + PEER_WATCH_CYCLES,
+                false => watched.elapsed() >= PEER_WATCH,
+            };
+            if let Some(refused) = peer_refused.as_mut().filter(|_| due) {
+                (watched, watched_ticks) = (Instant::now(), ticks);
+                if refused(d) {
+                    return Err(DmError::PeerRefused { seq: number, done });
+                }
             }
             let stuck = if simulated {
                 ticks > 50_000_000
@@ -1299,6 +1359,28 @@ impl<N: NocId> DataMover<N> {
                  roles [gen ack status panic]x3 {roles:?}; barrier [counter poll ret release] {barrier:?}",
                 self.tile
             );
+    }
+
+    /// Where the queue stands: `None` once every list enqueued has finished, else the lists
+    /// finished and the replay's chunks (`tt_isa::dm::TRACE_PROGRESS`), which move while it does;
+    /// [`DmError::Queued`] if it stopped on a refusal. No wait.
+    pub fn progress<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+    ) -> Result<Option<(u32, u32)>> {
+        let done = self.refresh(d, w)?;
+        if (done.wrapping_sub(self.head) as i32) >= 0 {
+            return Ok(None);
+        }
+        let chunks = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
+        Ok(Some((done, chunks)))
+    }
+
+    /// Where this mover's queue error word is (`tt_isa::dm::QUEUE_ERROR`): another unit's wait
+    /// reads it ([`DataMover::drain_watching`]).
+    pub fn queue_error_at(&self) -> u64 {
+        self.mover.at(dm::QUEUE_ERROR)
     }
 
     /// Wait for every list enqueued so far.
