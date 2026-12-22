@@ -316,6 +316,24 @@ Phases 3-5 ask for numbers when they start.
   (`op::TILIZE`). Unused page slots name the tokens in turn, not token 0, so no two channels carry the empty slots'
   reads. Gate `step368_dense_select`. Qwen4, four layers, 256-row chunks: 8k prefill -5.0% (log, "the MoE dispatch reads
   each pick's row in one piece"). Phase 1's full form (no dispatch op at all) stays open.
+- **The dense copy built on the core (2026-12-22, kept; card 0).** The copy behind every dense
+  select (`Session::dense_rows`) wrote 64-byte face rows and read each source tile about 8 times: at Qwen4's 1,024-row
+  chunk 131,072 writes, 74 MB read for 8 MB of `x`, 0.55 ms a layer-chunk against a 0.16 ms bytes floor (NC-bound).
+  Now (`index::dense_rows_jobs`, the table's layout unchanged) each unit's run of the table's tiles is cut into blocks
+  of up to 16 tile columns within one slot; B reads a block's tiles once each, they are laid out as 32 row-major rows
+  of `128 w` bytes on the unit, and NC writes each row's piece of its slot in one write (up to 2 KB). On the card a copy
+  kernel lays them out (`index::DenseBuild::Packer`: T0 unpacks each tile into `Dst`, T2 packs it untilized,
+  `datapath::pack_rows_untilized`); on ttsim, which refuses the packer untilize, B's `UNTILIZE` does
+  (`DenseBuild::Mover`), with the same lists entry for entry otherwise. Two halves of 16 columns take 264,320 B of a
+  unit's arena, under the face-row copy's 64 staged slots (266,240 B). Gates: `step368_dense_select`
+  (the table against the host's layout on each build, a shifted-column control, Inkling's dispatch shapes), the host
+  test `dense_rows_lists_put_every_datum_once_in_today_s_place`, census `dense_rows_census`.
+  - **Card (2026-12-22).** `step368_dense_select` on card 0, the isolated probe and every arm, step413's dense-table
+    arms included (runs `1797947860`-`1797947938`). Qwen4, four layers, 1,024-row chunks, profiled A B B A on card 0 against stage 3, the
+    same tokens: the chunk replay 144.6 -> 142.2 ms (**-1.66%**, filed -1.2 to -1.4, kill under -1.0: kept); the
+    dispatch's copy 0.548 -> 0.081 ms a layer-chunk (writes 131,072 -> 7,680; busiest NC 1,195 -> 98), attention's
+    index select, which takes the same copy, 0.145 -> 0.052
+    ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-dense-copy-built-on-the-core-four-layers-kept-2026-12-22-card-0)).
 
 ### Phase 2: MoE combine as row writes ((a)+(b))
 

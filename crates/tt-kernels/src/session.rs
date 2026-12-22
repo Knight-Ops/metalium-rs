@@ -1252,6 +1252,8 @@ pub struct Session<T: Transport> {
     derived_fidelity: bool,
     /// [`Session::set_rows_write`]: `None`, the transport's own.
     rows_write: Option<tensor::RowsWrite>,
+    /// [`Session::set_dense_build`]: `None`, the transport's own.
+    dense_build: Option<crate::index::DenseBuild>,
     /// [`Session::set_thin_stream_units`].
     thin_stream_units: bool,
     /// [`Session::set_thin_stream_count`].
@@ -3958,6 +3960,7 @@ impl<T: Transport> Session<T> {
             unpack_transposed_b: true,
             derived_fidelity: std::env::var("TT_DERIVED_FIDELITY").is_ok_and(|v| v == "1"),
             rows_write: None,
+            dense_build: None,
             thin_stream_units: true,
             // `TT_THIN_STREAM_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             thin_stream_count: units_from_env("TT_THIN_STREAM_UNITS", THIN_STREAM_UNITS),
@@ -12076,7 +12079,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// A copy of the F32 `table` with its rows laid dense ([`crate::index::dense_rows_jobs`]):
-    /// what [`Session::select_dense`] picks rows from.
+    /// what [`Session::select_dense`] picks rows from. Each source tile read once, laid out as
+    /// rows on the unit as [`Session::dense_build`] says, and each row's piece of a slot written
+    /// in one write.
     pub fn dense_rows(
         &mut self,
         table: &DramTensor,
@@ -12092,7 +12097,8 @@ impl<T: Transport> Session<T> {
         dense.set_pad(tensor::Pad::Undefined);
         let units = self.spread_for(table.rows * ct);
         let desc = crate::graph::OpDesc::new("dense_rows", [table], [&dense]);
-        let copied = crate::index::dense_rows_jobs(table, &dense, units)
+        let how = self.dense_build();
+        let copied = crate::index::dense_rows_jobs(table, &dense, units, how)
             .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
         if let Err(e) = copied {
             self.free(dense)?;
@@ -18059,6 +18065,24 @@ impl<T: Transport> Session<T> {
             Some(how) => how,
             None if simulated => tensor::RowsWrite::FaceRows,
             None => tensor::RowsWrite::Untilize,
+        }
+    }
+
+    /// How [`Session::dense_rows`] lays its blocks out as rows (`index::DenseBuild`): `None`, the
+    /// transport's own -- the packer untilize in a copy kernel on silicon, B's `UNTILIZE` on the
+    /// simulator, which refuses the packer untilize (divergence rows 111, 112). The two are the
+    /// same bytes; a gate sets one to check it against the other on the card.
+    pub fn set_dense_build(&mut self, how: Option<crate::index::DenseBuild>) {
+        self.dense_build = how;
+    }
+
+    /// [`Session::set_dense_build`]'s choice, or the transport's own.
+    pub fn dense_build(&mut self) -> crate::index::DenseBuild {
+        let simulated = self.is_simulated();
+        match self.dense_build {
+            Some(how) => how,
+            None if simulated => crate::index::DenseBuild::Mover,
+            None => crate::index::DenseBuild::Packer,
         }
     }
 
