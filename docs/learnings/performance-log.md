@@ -16,6 +16,7 @@ The chronology is the [Change log](#change-log).
 | [Qwen4-35B-A3B: `down` as whole 4 KB slot rows, four layers, killed](#qwen4-35b-a3b-down-as-whole-4-kb-slot-rows-four-layers-killed-2026-12-22-card-0) | 2026-12-22 | `down` 1.87 -> 1.65 ms a layer-chunk with 4 KB row writes; the chunk replay -0.50%, under the 1% line |
 | [Qwen4-35B-A3B: the MoE combine as one op, four layers, kept](#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | row layout stage 3: the combine 1.47 -> 0.48 ms a layer-chunk (eight selects and seven adds become one op); the chunk replay -2.60% on the card clock, bit for bit |
 | [Qwen4-35B-A3B: the MoE combine from a `down` written as dense rows, four layers, kept](#qwen4-35b-a3b-the-moe-combine-from-a-down-written-as-dense-rows-four-layers-kept-2026-12-22-card-1) | 2026-12-22 | row layout stages 1-2: the combine 2.51 -> 1.47 ms a layer-chunk, `down` +0.33 ms for its row writes; the chunk replay -1.99% on the card clock, bit for bit |
+| [Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept](#qwen4-35b-a3b-the-online-attentions-chains-past-the-units-last-round-split-over-them-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | 256 chains on 120 units: the 16 extra each cut into 7 pieces and merged; 8k prefill -2.45% (-3.8 ms a 1,024-row chunk), the same tokens |
 | [The mover: B's peer L1 read issued as a GDDR read is, kept](#the-mover-bs-peer-l1-read-issued-as-a-gddr-read-is-kept-2026-12-22-card-0) | 2026-12-22 | a `READ_L1` cost B 371 cycles against 216 for a GDDR read (meter off); now 268, -0.89 ms on a four-layer chunk's path |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: the router's logits as one matmul under the performance contract, four layers, kept](#qwen4-35b-a3b-the-routers-logits-as-one-matmul-under-the-performance-contract-four-layers-kept-2026-12-22-cards-0-and-1) | 2026-12-22 | the SFPU's F32 row products replaced by one TF32 HiFi4 matmul a chunk: first 8k prefill -6.3% at 4L, 0.29% of expert sets changed |
@@ -736,6 +737,48 @@ knob since deleted. The same tokens in all four arms. Per layer-chunk (profiles 
 - A dense select is ~114 us against a bytes floor of 16 us. Its slowest unit works 114 us against a best of 4.7 us:
   B's software tilize (32 copies a unit) and a 43% uneven deal. Next: stage 3, one op that tileizes each pick's rows
   into `Dst` on the unpacker (step367), sums them on the SFPU in pick order and packs face order (step369).
+
+## Qwen4-35B-A3B: the online attention's chains past the units' last round split over them, four layers, kept (2026-12-22, card 0)
+
+The online attention (`attention/online`, `tt_kernels::attention::attention_online`) deals its chains over the units
+in turn. A chain is one key/value head's tile row of queries for two query heads, against every key block in order.
+At 1,024-row chunks Qwen4 has 256 chains on 120 units, so 16 units run three chains while the rest run two.
+
+Profile `1797900339` put the op at 16.56 ms a four-layer chunk (op 514). Its busiest unit's mover waited 11.60 ms of
+that on the compute cores, so the op is as long as its busiest unit's compute.
+
+**What changed.** `Session::attention_online` now cuts each chain past the last whole round into `units / extra`
+pieces of its blocks: 7 pieces of 5-6 of the 36 blocks here.
+- The pieces are dealt one a unit after the whole chains.
+- A piece's last block writes its running state (`O`, `L`, `M`) to a scratch tensor.
+- A second op, `attention_online_merge`, folds each chain's pieces with the op's own combine steps and writes
+  `O / L` in place.
+
+Performance contract: the same combine in another association, held by step366 to the whole chain's derived bound.
+The online attention is refused under the reference contract, so the reference contract is not affected.
+
+**Prediction (filed before the run, attn-kv-reuse.md §6):** at most -4.8 ms a chunk, from the busiest unit's
+108 block jobs to ~78, less the merge op and a barrier. Kill under 1.7 ms (1% of the chunk).
+
+**Conditions:**
+- Four layers, one card (card 0).
+- Cache 9,216, an 8,192-token prompt in 1,024-row chunks, two prefills and 93 decode steps an arm.
+- Matmul blocks pinned: one `TT_BLOCK_CHOICES` file, a fresh copy for each run.
+- Unprofiled. A B B A on one build (bae93058). A ran without the split, B with it, through a gate-only knob that
+  has since been deleted.
+
+| | A (dealt in turn) | B (split) | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 1,247.6 / 1,251.0 | 1,217.4 / 1,219.9 | **-30.7 ms (-2.45%)**, ~-3.8 ms a chunk |
+| decode step, ms | 8.505 / 8.499 | 8.416 / 8.494 | flat |
+
+- Within the prediction: -3.8 ms a chunk, against a bound of -4.8 ms and a kill line of 1.7 ms.
+- The tokens are the same in all four arms.
+- Runs: `1797915934` (A), `1797916030` (B), `1797916127` (B), `1797916224` (A); the block file was made by
+  `1797915720`.
+- Gates before the arms, with the split on, on card 0: step305's two traced four-layer gates.
+- At 40 layers (10 attention layers): ~-38 ms a 1,024-row chunk, ~0.3 s of an 8k prefill.
+- Pending: the 512-row TP agreement gate (`silicon_tp_qwen4`, both cards).
 
 ## The mover: B's peer L1 read issued as a GDDR read is, kept (2026-12-22, card 0)
 
