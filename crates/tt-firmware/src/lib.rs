@@ -791,6 +791,32 @@ pub mod noc {
         );
     }
 
+    /// RISCV B's read of another tile's L1 on NoC #0 (`DramRequest::l1_read`, the mover's
+    /// `READ_L1`), issued as [`issue_dram_read`] issues a GDDR read: room made under `txn`'s cap,
+    /// then the initiator written from arguments, no register array. Not counted as GDDR bytes.
+    #[inline(always)]
+    pub fn issue_l1_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
+        room_for_read(txn);
+        write_l1_read(
+            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_l1_read(
+        targ: u32,
+        targ_hi: u32,
+        ret: u32,
+        ret_hi: u32,
+        tag: u32,
+        ctrl: u32,
+        len: u32,
+        txn: TxnId,
+    ) {
+        write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn write_read(

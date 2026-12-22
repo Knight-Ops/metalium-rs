@@ -326,7 +326,7 @@ reductions stage through L1 on chip 0 and are limited by L1/program capacity.
   against ~350 in October. With the meter on (`TT_PROFILE_ENTRIES=1`, run `1797911830`): 219 of its own plus 69
   between entries, so the meter costs ~94 cycles an entry, ~25 of them inside what it measures. In a Qwen4 four-layer
   1,024-row chunk on 120 units (profile `1797911835`, meter on, ~25 cycles backed out): own GDDR reads ~216 cycles,
-  L1 moves ~395, copies' checks ~247, row-select reads ~226 a 64-byte read (memory-bound on 120 units), gather records
+  L1 moves ~395 (since 2026-12-22 268 alone with the meter off, against 371 and a GDDR read's 216: run `1797916503`), copies' checks ~247, row-select reads ~226 a 64-byte read (memory-bound on 120 units), gather records
   ~320 a tile with each record's start spread over its tiles, other records ~385 a move; waiting for room ~201 cycles
   a GDDR read beside them. The detailed observations below
   are from the 2026-10-02 profile, before streaming consolidation and the
