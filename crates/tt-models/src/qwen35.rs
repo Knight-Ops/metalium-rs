@@ -962,7 +962,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         // they lie, so each head stays a run of whole tile columns of its token's row (the rule's
         // head-major blocks are then whole tiles), else [`Self::unit`] over each head's `k_dim`.
         type Scale<B> = Option<Param<Tensor<B, 1>>>;
-        let normed = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
+        let normed_flat = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
             let x = mixed
                 .clone()
                 .slice([0..n, 0..t, from..from + key_dim])
@@ -971,24 +971,66 @@ impl<B: Backend> GatedDeltaNet<B> {
                 .as_ref()
                 .and_then(|w| burn_tt::rms_norm_grouped(&x, &w.val(), kd, 1e-6 / kd as f64))
             {
-                return y.reshape([n, t, kh, kd]);
+                return y;
             }
-            Self::unit(x.reshape([n, t, kh, kd]), gamma, scale)
+            Self::unit(x.reshape([n, t, kh, kd]), gamma, scale).reshape([n, t, key_dim])
         };
-        let q = normed(
+        let q_flat = normed_flat(
             0,
             &self.q_scale,
             &self.q_scale_heads,
             (kd as f64).powf(-0.5),
         );
-        let k = normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
-        let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
+        let k_flat = normed_flat(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
+        let v_flat = mixed
+            .clone()
+            .slice([0..n, 0..t, 2 * key_dim..2 * key_dim + value_dim])
+            .cast(DType::F32);
         drop(prep);
         let rule = section("deltanet.rule");
-        // The rule as one op on the card, each head's state through L1 once for every token (a
-        // chunk's padding rows decay 1 and write 0, as here) and the key heads read for their
-        // value heads, not widened (`burn_tt::delta_rule`); bit for bit the composition, which
-        // runs wherever it does not apply.
+        // Prefer the fused L1-resident raw WY block stage when `chunkwise` (zero `wy_wide`
+        // intermediates, token-major output fed straight into grouped norm); otherwise fall back
+        // to `delta_rule_blocks` (or the token-at-a-time op for decode).
+        let raw_out = if chunkwise && n == 1 {
+            let tp = t.div_ceil(DELTA_BLOCK_ROWS) * DELTA_BLOCK_ROWS;
+            let pad3 = |x: Tensor<B, 3>| {
+                if tp == t {
+                    return x;
+                }
+                let cols = x.dims()[2];
+                let dev = x.device();
+                Tensor::cat(
+                    vec![x, Tensor::zeros([1, tp - t, cols], (&dev, DType::F32))],
+                    1,
+                )
+            };
+            let (q_in, k_in, v_in, g_in, b_in) = (
+                pad3(q_flat.clone()),
+                pad3(k_flat.clone()),
+                pad3(v_flat.clone()),
+                pad3(rate.clone()),
+                pad3(beta.clone()),
+            );
+            burn_tt::delta_wy_raw(s, &q_in, &k_in, &v_in, &g_in, &b_in).map(|(out_tok, next_s)| {
+                *s = next_s;
+                if tp == t {
+                    out_tok
+                } else {
+                    out_tok.slice([0..1, 0..t, 0..value_dim])
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(out_tok) = raw_out {
+            drop(rule);
+            let _out = section("deltanet.out");
+            let out = self.norm.forward_grouped(out_tok.cast(stream), z, vh);
+            return project(out, &self.out_proj);
+        }
+        let q = q_flat.reshape([n, t, kh, kd]);
+        let k = k_flat.reshape([n, t, kh, kd]);
+        let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
         let out = if chunkwise {
             delta_rule_blocks(s, q, k, v, rate, beta)
         } else {

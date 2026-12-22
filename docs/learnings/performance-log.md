@@ -12,6 +12,8 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
+| [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
 | [Qwen4-35B-A3B: the dense copy built on the core, four layers, kept](#qwen4-35b-a3b-the-dense-copy-built-on-the-core-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the copy behind every dense select reads each tile once and writes rows of up to 2 KB: 0.548 -> 0.081 ms a layer-chunk at the MoE dispatch; the chunk replay -1.66% on the card clock, the same bits |
 | [Qwen4-35B-A3B: `down` as whole 4 KB slot rows, four layers, killed](#qwen4-35b-a3b-down-as-whole-4-kb-slot-rows-four-layers-killed-2026-12-22-card-0) | 2026-12-22 | `down` 1.87 -> 1.65 ms a layer-chunk with 4 KB row writes; the chunk replay -0.50%, under the 1% line |
 | [Qwen4-35B-A3B: the MoE combine as one op, four layers, kept](#qwen4-35b-a3b-the-moe-combine-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | row layout stage 3: the combine 1.47 -> 0.48 ms a layer-chunk (eight selects and seven adds become one op); the chunk replay -2.60% on the card clock, bit for bit |
@@ -614,6 +616,97 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill (2026-12-22, cards 0 and 1)
+
+Measured post-Slice 3 with **zero code or firmware edits**, `Numerics::Performance`, release builds (`TT_GEN_PREFIXES="" TT_GEN_STEPS="" TT_GEN_PREFILL_LEN=8192 TT_GEN_SAMPLES=1`). Note: `max_len` must be a multiple of the largest chunk (`9,216` for `C = 1,024`, `10,240` for `C = 2,048`, `12,288` for `C = 4,096`); `1797972131` was refused at `max_len=9216, C=2048`.
+
+**4-layer chunk-size sweep (card 0, `qwen4_traced_generation`):**
+
+| Chunk `C` (`max_len`) | Run ID | Steady 8k prefill (ms) | First prefill (ms) | First-chunk host rows wait (ms) | Decode wall (ms) | GDDR free total / ch (GB) | Chunk trace entries / GDDR / programs | Segs / copy-back a replay |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| 1,024 (`9,216`) | `1797971140` | **757.343** (p10 756.0, p90 759.4, n=19) | 1,039.479 | 6.290 | 8.281 | 27.82 / 3.48 | 6.47 M / 209.8 MB / 95.5 MB | 8 / 60.59 MB |
+| 2,048 (`10,240`) | `1797972155` | **662.132** (p10 656.3, p90 665.1, n=9) | 1,017.730 | 16.887 | 8.404 | 27.26 / 3.41 | 11.86 M / 383.5 MB / 122.3 MB | 8 / 85.85 MB |
+| 4,096 (`12,288`) | `1797972359` | **653.044** (p10 649.5, p90 656.5, n=5) | 957.423 | 35.869 | 8.380 | 25.84 / 3.23 | 24.18 M / 779.9 MB / 181.4 MB | 9 / 142.71 MB |
+
+Note: all three 4L runs logged `burn-tt: attention as one op refused: online attention: the reference contract, which composes bit for bit, ...` despite `Numerics::Performance`.
+
+**Full 40-layer 2-card `LayerPipeline` (`qwen4_pipeline_generation_on_cards`, 20 layers/card, `TT_GEN_PREFILLS=3`):**
+
+| Chunk `C` (`max_len`) | Run ID | Steady 8k prefill (ms) | First prefill / p90 (ms) | Card 0 / Card 1 chunk (ms) | Overlap / diff / hops / host (ms) | Decode (ms) | GDDR free ch (tt:0 / tt:1) | 20L chunk trace segs / copy-back (c0 / c1) |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| 1,024 (`9,216`, `TtBackend`) | `1797972642` | **3,542.819** (p10 3,538.4, n=3) | 5,452.390 | 384–389 / 381.5–386.4 | 2,655.5 / 12.2 / 33.5 / 6.4 | 59.812 | 1.46 / 1.51 GB | 38 / 304.4 MB, 39 / 314.5 MB |
+| 2,048 (`10,240`, `TtBackend`) | `1797973107` | **3,466.367** (p10 3,461.6, n=3) | 6,504.086 | 678–683 / 671.1–674.4 | 1,997.0 / 18.4 / 30.8 / 19.9 | 60.059 | 1.31 / 1.36 GB | 41 / 475.0 MB, 41 / 487.0 MB |
+| 1,024 (`9,216`, `burn_tt::Tt`) | `1797981630` | **3,623.053** (p10 3,619.1, n=3) | 5,292.579 | — | 2,732.7 / 12.8 / 33.0 / 9.8 | **56.954** | 1.45 / 1.50 GB | 38 / 301.5 MB, 39 / 309.7 MB |
+| 2,048 (`10,240`, `burn_tt::Tt`) | `1797982105` | **3,556.905** (p10 3,555.5, n=3) | 6,572.187 | — | 2,064.3 / 15.2 / 33.7 / 19.8 | **57.881** | 1.27 / 1.33 GB | 40 / 474.3 MB, 39 / 488.0 MB |
+
+Key findings:
+- `C = 2,048` cuts per-token chunk time by **~12%** on both 4L (`757.3 -> 662.1 ms`) and 20L (`2 × 385 = 770 -> 679 ms`, zero-bubble 8k `4 × 679 = 2,716 ms`), but the 2-stage pipeline bubble doubles (`385 -> 679 ms`), so end-to-end 40L 2-card PP drops only **76.5 ms (−2.2%)**. `C = 4,096` was not run on 40L PP (3-slot bubble `~1.3 s` would be slower, and `~1.24 GB/ch` trace growth risks OOM against `1.46 GB/ch` free).
+- On `burn_tt::Tt` (`1797981630`, `1797982105`, Slice 5B; `caller_numerics` fix applied for `moe_grouped_fused`), ops dropped `2,373/2,435 -> 2,295/2,363` and decode improved **59.81 -> 56.95 ms (−4.8%)** at `C = 1,024` and **60.06 -> 57.88 ms (−3.6%)** at `C = 2,048`, *but* prefill was `+80.2 ms` (`C=1k`) / `+90.5 ms` (`C=2k`) slower and chunk trace entries/GDDR grew (`25.95/26.14 M = 841/847 MB -> 30.14/30.33 M = 976/982 MB` at `C=1k`; `46.88/47.28 M = 1,515/1,528 MB -> 56.22/56.62 M = 1,815/1,828 MB` at `C=2k`) because `DSU-0-0` did not inherit thread-local `with_numerics(Numerics::Performance)` and refused `attention_online` (`"online attention: the reference contract, which composes bit for bit"` → fell back to `attention/partials composed`; `derived` also fell `24 -> 0`, and generated tokens diverged at token 27).
+- Inside each 20L chunk replay, segmented program restoration (`copied back MB a replay`) hits **304–315 MB** (`C = 1,024`, ~38–39 segments, `402k–422k` restores) and **475–488 MB** (`C = 2,048`, 39–41 segments, `645k–679k` restores).
+
+## Qwen4-35B-A3B: PLE 3-D slicing + pre-PLE `hyper_write_norm` + fused L1-resident DeltaNet raw WY block stage (Slice 3), four layers, kept (2026-12-22, card 0)
+
+Two zero-firmware-edit dataflow fusions eliminated the remaining large movement and DeltaNet wide-prep overhead:
+- **Slice 3A (`ple.rs`, `hyper.rs`, `model.rs`):** replaced `PleLayer::forward`'s 4-D reshape/broadcast (`n * t >= 32`) with whole-tile column slices (`forward_with_query`) and fused Layer 1's pre-PLE residual write with `ple.norm_query` (`write_and_forward` via `hyper_write_norm`), eliminating the 524,288 tiny reads of `op 134`.
+- **Slice 3B (`delta_blocks.rs`, `ops/delta_rule.rs`, `qwen35.rs`):** `delta_blocks_raw` (`burn_tt::delta_wy_raw`) starts directly from token-major `[s, q, k, v, g, beta]`, computes `beta_col`, `g_scan`, `grow`, `gamma`, `tail`, full FP32 `strict`/`lower` decay masks (`REPLAY`-looped `exp_program`), scaled inputs, transposed `A_raw/P_raw` matmul, and hardware `Kd^T` transpose (`unpack_src_transposed_config` + `MOVA2D`) wholly in L1 (zero `COPY_WORDS`, all roles admitted to `PROGRAM_CACHE`), runs the exact 7 recurrence kernels, and writes token-major `out` directly into the grouped norm. Zero `tt-isa` or `tt-firmware` changes.
+
+Gates: `tt-kernels --lib` 574/574, `qwen4::ple` 10/10, `qwen4::model` 8/8, `step428_delta_wy_raw` 3/3 ttsim (rel `1.7e-4` to `3.1e-4` vs unfused TF32, vs `0.385` `skip_decay` control) and **4/4 card 0** (`1797970589`, Qwen4 shape `T=1024, kh=16, vh=32, kd=128, vd=128, 120 units`: `out rel=4.26e-4, state rel=8.30e-5`), `step305_qwen4` + `step12_mnist::the_mlp_trains_on_a_reduced_dataset` **9/9 card 0** (`1797970605`, perf-contract traced `max |flex - device| 1.1771e-2` vs largest logit `4.7563`), Burn conformance `1797971649` (2,975 passed, 50 expected, 0 unexpected).
+
+Four layers, cache 9,216, 8,192-token prompt in 1,024-row chunks, `Numerics::Performance`, card 0 (`1797971378` profiled with `TT_GEN_PREFILLS=5`, `TT_GEN_SAMPLES=1`, `TT_SPACE_REPORT=1`; `1797971140` release non-profiled with `TT_GEN_PREFILLS=20`, `TT_GEN_SAMPLES=1`):
+
+| | Slice 2 (`1797969114` / `1797969001`) | After Slice 3 (`1797971378` / `1797971140`) | change |
+|---|---|---|---|
+| chunk replay, card clock, 4 layers, ms | 100.34 | **89.10** | **-11.24 ms (-11.2%)** (−53.1 ms / −37.3% vs 142.2 ms baseline) |
+| ops per 4L chunk | 401 | **301** | **-100 (-24.9%)** (−289 / −49.0% vs ~590 baseline) |
+| GDDR traffic per 4L chunk, GB | 24.83 | **22.81** (12.56 weights/in, 7.11 read-back, 3.06 written, 0.07 state/prog) | **-2.02 GB (-8.1%)** (−9.79 GB / −30.0% vs 32.6 GB baseline) |
+| reads per 4L chunk (≤ 64 B share) | 6.50 M (17%) | **5.47 M (6%)** | **-1.03 M reads**, tiny reads **-78.6%** |
+| trace entries / GDDR MB | 8.87 M / 287.2 MB | **6.44 M / 208.8 MB** | **-27.3% entries / -78.3 MB** |
+| single-layer `delta rule WY raw`, ms | — | **2.77** (104–108 MB read, 18.9 MB written, **0.0 MB read-back**, 0 tiny reads) | replaced ~33 ops (~4.0–4.2 ms) |
+| release 8,192-token 4L steady prefill, ms | 847.1 | **757.3** (p10 756.0, p90 759.4, n=19; first 1,039.5) | **-89.7 ms (-10.6%)** |
+| card-clock `Step(9216)` decode replay, us | 8,433.2 (265 ops) | **8,433.7** (p10 8,420.4, p90 8,453.4, n=31) | **+0.5 us (flat)** |
+| release 4L decode host wall, ms (n=31) | 8.487 | **8.281** (p10 8.232, p90 8.345) | flat vs Slice 1 `8.261 ms` |
+
+Program restore on `Chunk { c: 1024, len: 9216 }` is 24.53 MB/replay (`lead_us ≈ 6.48 ms`, outside `wall_us`). **Kept.**
+
+## Qwen4-35B-A3B: fused L1-resident hyper-connection residual boundaries (Slice 2), four layers, kept (2026-12-22, card 0)
+
+Each hyper-connection boundary previously ran `write` (`y * w_s` + `cat` + `+`), `rms_norm_grouped`, `m = sigmoid(m_low @ W_up)`, and `mean_s(m * xn)` as separate ops, round-tripping `x_next` and `gated` through GDDR (~2.75 ms and ~660 MB per boundary × 8 boundaries = ~22 ms and ~5.3 GB per 4L chunk). `tt_kernels::hyper_fused::hyper_write_norm` and `hyper_read_mix` (`burn_tt::hyper_write_norm`, `burn_tt::hyper_read_mix`, `HyperConnection::write_and_read`) keep `x_next` wholly in L1 across Phase 0->1 (writing `x_next` once, reading it back 0 times) and keep all `S` streams of `W_up`'s block resident in L1 while accumulating `mean_s(sigmoid(m_low @ W_up_s) * xn_s)` in place. Zero `tt-isa` or `tt-firmware` changes. The `down_inject` weight join (`[W_down | W_inj]`, `[8192, 260]`, 9 tile columns) was **killed and removed** after it triggered `Layout::for_weight`'s fallback from `ByColumn` to `Interleaved` (10x more reads/channel, decode `8.261 -> 8.502 ms`; [failed-approaches.md](failed-approaches.md)).
+
+Gates: `tt-models hyper` 3/3, `step427_hyper_fused` 4/4 ttsim and **5/5 card 0** (`1797966554`, incl. `T=1024, S=4, H=2048, R=256`, BFP8 `ByColumn`, 120 units, bit-exact), `step305_qwen4` **8/8 card 0** (`1797968535`, perf-contract traced max |flex - device| `1.1771e-2` vs largest logit `4.7563`), `step12_mnist::the_mlp_trains_on_a_reduced_dataset` (`1797966578`), Burn conformance `1797967739` (2,975 passed, 50 expected, 0 unexpected).
+
+Four layers, cache 9,216, 8,192-token prompt in 1,024-row chunks, `Numerics::Performance`, card 0 (`1797969114` profiled with `TT_GEN_PREFILLS=5`, `TT_GEN_SAMPLES=1`, `TT_SPACE_REPORT=1`; `1797969001` release non-profiled with `TT_GEN_PREFILLS=20`, `TT_GEN_SAMPLES=1`):
+
+| | Slice 1 (`1797964289` / `1797964647`) | After Slice 2 (`1797969114` / `1797969001`) | change |
+|---|---|---|---|
+| chunk replay, card clock, 4 layers, ms | 107.4 | **100.34** | **-7.1 ms (-6.6%)** (−41.9 ms / −29.4% vs 142.2 ms baseline) |
+| ops per 4L chunk | 487 | **401** | **-86 (-17.7%)** (−189 / −32.0% vs ~590 baseline) |
+| GDDR traffic per 4L chunk, GB | 27.30 | **24.83** (12.55 weights/in, 8.36 read-back, 3.84 written, 0.08 state/prog) | **-2.47 GB (-9.0%)** (−7.77 GB / −23.8% vs 32.6 GB baseline) |
+| release 8,192-token 4L steady prefill, ms | 897.4 | **847.1** (p10 845.2, p90 848.1, n=19; first 1,139.4) | **-50.3 ms (-5.6%)** |
+| card-clock `Step(9216)` decode replay, us | 8,435.0 (265 ops) | **8,433.2** (265 ops, p10 8,411.2, p90 8,442.6, n=31) | **-1.8 us (-0.02%)** |
+| release 4L decode host wall, ms (n=31) | 8.261 (p10 8.195, p90 8.332) | 8.487 (p10 8.269, p90 8.560) | +0.226 ms (host jitter; card clock flat) |
+
+Program restore on `Chunk { c: 1024, len: 9216 }` is 24.15 MB/replay (`lead_us ≈ 7.06 ms`, outside `wall_us`). **Kept.**
+
+## Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept (2026-12-22, card 0)
+
+Single-card grouped MoE SwiGLU layers previously ran `x.select(0, pages.rows)`, `gate`, `up`, `silu(g)*u*wp`, and `down` as separate ops, round-tripping `xp`, `g`, `u`, and `h` through GDDR. `tt_kernels::moe_fused::moe_grouped_fused` (`burn_tt::moe_grouped_fused`, `tt_models::moe::routed_experts_swiglu`) keeps each 32-row expert page wholly in L1 across Phase 0 (`SELECT_ROWS_DENSE` + `op::TILIZE` directly into `a_page`), Phase 1 (`gate` -> `g_page`), Phase 2 (`up` -> `u_page`), Phase 3 (`swiglu_mul_col` -> `h_page`, F32 under `Numerics::Reference`, native BF16 under `Numerics::Performance`), and Phase 4 (`down` -> `dense_out` consumed unchanged by `combine_dense`). Zero `tt-isa` or `tt-firmware` changes.
+
+Gates: `tt-kernels --lib` 569/569, `step426_moe_fused` 5/5 ttsim and **6/6 card 0** (`1797963693`, incl. `H=2048, ff=512, T=1024, E=16, k=8`, BFP8 `ByColumn`, 120 units, both F32 and native BF16 `h_page`, bit-exact against the unfused oracle), `step350_grouped_matmul` 6/6, `step352_grouped_experts` 6/6, `step413_combine_dense` 8/8, `step305_qwen4` + `step12_mnist::the_mlp_trains_on_a_reduced_dataset` **9/9 card 0** (`1797963723`), Burn conformance `1797965052` (2,975 passed, 50 expected, 0 unexpected).
+
+Four layers, cache 9,216, 8,192-token prompt in 1,024-row chunks, `Numerics::Performance`, card 0 (`1797964289` profiled with `TT_GEN_PREFILLS=5`, `TT_GEN_SAMPLES=1`, `TT_SPACE_REPORT=1`; `1797964647` release non-profiled with `TT_GEN_PREFILLS=20`, `TT_GEN_SAMPLES=1`):
+
+| | Before (dense copy, `1797948261`) | After Slice 1 (`1797964289` / `1797964647`) | change |
+|---|---|---|---|
+| chunk replay, card clock, 4 layers, ms | 142.2 | **107.4** | **-34.8 ms (-24.5%)** |
+| ops per 4L chunk | ~590 | **487** | ~-103 (-17.5%) |
+| GDDR traffic per 4L chunk, GB | 32.6 | **27.30** (12.58 weights/in, 9.68 read-back, 4.97 written) | **-5.30 GB (-16.3%)** |
+| single-layer `moe_grouped_fused`, ms | — | **5.15** (1,948.6 MB read, 134.2 MB written, **0.0 MB read-back**, 404 GB/s) | 79% of 512 GB/s peak |
+| MoE ops / layer | 10 | **3** (`float_select+moe_grouped_fused`, `moe_grouped_fused`, `combine_dense+float_matmul`) | -7 |
+| release 8,192-token 4L steady prefill, ms | — | **897.4** (p10 897.0, p90 899.4; 112.2 ms/chunk host wall; first 1,109.8) | |
+| release 4L decode step, cache 9,216, ms | — | **8.261** (p10 8.195, p90 8.332, n=31) | |
+
+Program restore on `Chunk { c: 1024, len: 9216 }` is 23.06 MB/replay (`lead_us ≈ 6.46 ms`, outside `wall_us`). **Kept.** Remaining top categories (243/487 covered ops = 44.88 ms): movement (`expand`/`cat`/`reshape`/`select`) 11.73 ms (26.1%, 834,673 reads ≤ 64 B), elementwise/other 8.41 ms (18.7%), matmul 7.13 ms (15.9%), DeltaNet/conv 5.60 ms (12.5%), MoE fused 5.59 ms (12.5%), RMSNorm 4.41 ms (9.8%).
 
 ## Qwen4-35B-A3B: the dense copy built on the core, four layers, kept (2026-12-22, card 0)
 

@@ -2856,6 +2856,14 @@ fn inkling_traced_generation() {
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_pipeline_generation_on_cards"]
 fn qwen4_pipeline_generation_on_cards() {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_pipeline_generation_on_cards_on::<TtBackend>(", on TtBackend");
+    } else {
+        qwen4_pipeline_generation_on_cards_on::<burn_tt::Tt>("");
+    }
+}
+
+fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(backend: &str) {
     use tt_models::generate::Shapes;
     use tt_models::pipeline::TracedPipeline;
     use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
@@ -2876,7 +2884,7 @@ fn qwen4_pipeline_generation_on_cards() {
         conditions(card());
         let layers = number("TT_QWEN4_LAYERS", QWEN4_35B_A3B.mixer.layers);
         let config = QWEN4_35B_A3B.with_layers(layers);
-        let name = format!("qwen4-35b-a3b, {layers} layers, pipeline");
+        let name = format!("qwen4-35b-a3b, {layers} layers, pipeline{backend}");
         let one = |what: &str, took: std::time::Duration| {
             let stats = Stats::of(vec![ms(took)]);
             report(&format!("{name}, {what}"), "ms", "host", stats);
@@ -2884,7 +2892,7 @@ fn qwen4_pipeline_generation_on_cards() {
         let t0 = Instant::now();
         let stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
             burn_tt::set_capture_reuse(d, true).unwrap();
-            let stage = Qwen4::<TtBackend>::stage_for_inference(
+            let stage = Qwen4::<B>::stage_for_inference(
                 &config,
                 span,
                 QWEN4_35B_A3B_MODEL,
@@ -2906,7 +2914,7 @@ fn qwen4_pipeline_generation_on_cards() {
             shapes = shapes.with_steps(&v);
         }
         let t0 = Instant::now();
-        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        let g = TracedPipeline::<_, B>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
         one("build", t0.elapsed());
         eprintln!("{}", burn_tt::startup::report());
         eprint!("{}", g.fit_report().unwrap());

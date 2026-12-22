@@ -1,0 +1,597 @@
+//! Fused L1-resident hyper-connection residual boundary ops (Slice 2 of the prefill co-design
+//! plan: `Session::hyper_write_norm`, `Session::hyper_read_mix`, `burn_tt::hyper_write_norm`,
+//! `burn_tt::hyper_read_mix`, `HyperConnection::write_and_read`).
+//!
+//! Claims:
+//! - `hyper_write_norm` matches unfused `write + rms_norm_grouped` bit for bit across ragged
+//!   rows (`T=37, S=4, H=256` and `T=65, S=3, H=128`), signed zeros and negative values.
+//! - `hyper_read_mix` matches unfused `mean_s(sigmoid(m_low @ W_up_s) * xn_s)` bit for bit across
+//!   BFP8 `ByColumn`, BFP8 `Interleaved`, and F32 `Interleaved` weights on both shapes.
+//! - `HyperConnection::write_and_read` on `Tt` (Fusion) eager and traced replay with two distinct
+//!   inputs matches unfused `write` + `read` bit for bit.
+//! - Negative controls: `probe_hyper_write_norm(true, false)`, `(false, true)`,
+//!   `probe_hyper_read_mix(true, false)`, `(false, true)`, and L1-overflow refusal.
+//! - Silicon Qwen4 shape (`T=1024, S=4, H=2048, R=256`, BFP8 `ByColumn`, 120 units).
+
+use burn::module::{Module, ModuleMapper, Param};
+use burn::tensor::{Tensor, TensorData};
+use tt_isa::format::TileFormat;
+use tt_kernels::bfp::BfpFormat;
+use tt_kernels::hyper_fused::{
+    probe_hyper_read_mix, probe_hyper_write_norm, read_mix_fits, write_norm_fits,
+};
+use tt_kernels::matmul::Fidelity;
+use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, TensorError};
+use tt_models::qwen4::hyper::{write, HyperConnection};
+use tt_ttsim::fork_scope;
+
+#[cfg(not(feature = "silicon"))]
+fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
+    if let Err(e) = fork_scope(|| {
+        let mut sim = tt_ttsim::Simulator::open().unwrap();
+        let dev = tt_device::Device::open(sim.transport()).unwrap();
+        let mut s = Session::open(
+            dev,
+            tt_firmware_images::ROLES,
+            TileChoice::Count(units),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        s.set_batching(true).unwrap();
+        f(&mut s);
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[cfg(feature = "silicon")]
+fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
+    if let Err(e) = fork_scope(|| {
+        let mut s = Session::open_card(
+            tt_tests::backend::device_index(),
+            tt_firmware_images::ROLES,
+            TileChoice::Count(units),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        s.set_batching(true).unwrap();
+        f(&mut s);
+    }) {
+        panic!("{e}");
+    }
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|i| {
+            if i == 0 {
+                return -0.0;
+            }
+            if i == 1 {
+                return 0.0;
+            }
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn store_weight<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    data: &[f32],
+    [rows, cols]: [usize; 2],
+    format: TileFormat,
+    layout: Layout,
+) -> DramTensor {
+    let f = s.upload(data, rows, cols).unwrap();
+    if format == TileFormat::FP32 {
+        assert_eq!(layout, Layout::Interleaved);
+        return f;
+    }
+    s.set_column_weights(layout == Layout::ByColumn).unwrap();
+    let b = s
+        .store_bfp(&f, BfpFormat::of(format).expect("BFP format"))
+        .unwrap();
+    s.free(f).unwrap();
+    b
+}
+
+/// Unfused oracle for `hyper_write_norm` matching `hyper::write` + `rms_norm_grouped`.
+fn write_norm_oracle<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    x: &DramTensor,
+    y: &DramTensor,
+    w: &DramTensor,
+    scale: &DramTensor,
+    streams: usize,
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let t = x.rows;
+    let h = x.cols / streams;
+    let x_host = s.download(x).unwrap();
+    let y_host = s.download(y).unwrap();
+    let w_host = s.download(w).unwrap();
+    let mut parts = Vec::with_capacity(streams);
+    for st in 0..streams {
+        let xs: Vec<f32> = (0..t)
+            .flat_map(|r| x_host[r * x.cols + st * h..][..h].iter().copied())
+            .collect();
+        let ws: Vec<f32> = (0..t).map(|r| w_host[r * streams + st]).collect();
+        let xt = s.upload(&xs, t, h).unwrap();
+        let wt = s.upload(&ws, t, 1).unwrap();
+        let prod = s
+            .eltwise(
+                Eltwise {
+                    kind: tt_kernels::kind::MUL,
+                    scalar: 0.0,
+                    scalar2: 0.0,
+                },
+                y,
+                Some(&wt),
+            )
+            .unwrap();
+        let sum = s
+            .eltwise(
+                Eltwise {
+                    kind: tt_kernels::kind::ADD,
+                    scalar: 0.0,
+                    scalar2: 0.0,
+                },
+                &xt,
+                Some(&prod),
+            )
+            .unwrap();
+        parts.push(s.download(&sum).unwrap());
+        let _ = s.free(xt);
+        let _ = s.free(wt);
+        let _ = s.free(prod);
+        let _ = s.free(sum);
+    }
+    let _ = y_host;
+    let mut x_next = vec![0.0f32; t * x.cols];
+    for r in 0..t {
+        for st in 0..streams {
+            x_next[r * x.cols + st * h..][..h].copy_from_slice(&parts[st][r * h..][..h]);
+        }
+    }
+    let xnt = s.upload(&x_next, t, x.cols).unwrap();
+    let xn = s
+        .rms_norm_grouped_as(&xnt, Some(scale), h, eps, Elem::F32)
+        .unwrap();
+    let xn_host = s.download(&xn).unwrap();
+    let _ = s.free(xnt);
+    let _ = s.free(xn);
+    (x_next, xn_host)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_write_norm(
+    tokens: usize,
+    streams: usize,
+    h: usize,
+    seed: u64,
+    units: usize,
+    probe: (bool, bool),
+    expect_equal: bool,
+    label: &str,
+) {
+    with_session(units, |s| {
+        let width = streams * h;
+        let eps = 1e-6f32;
+        let x = s
+            .upload(&values(seed + 1, tokens * width), tokens, width)
+            .unwrap();
+        let y = s.upload(&values(seed + 2, tokens * h), tokens, h).unwrap();
+        let w = s
+            .upload(
+                &values(seed + 3, tokens * streams)
+                    .into_iter()
+                    .map(|v| v * 1.5 + 0.25)
+                    .collect::<Vec<_>>(),
+                tokens,
+                streams,
+            )
+            .unwrap();
+        let scale = s
+            .upload(
+                &values(seed + 4, width)
+                    .into_iter()
+                    .map(|v| v * 0.5 + 1.0)
+                    .collect::<Vec<_>>(),
+                1,
+                width,
+            )
+            .unwrap();
+
+        probe_hyper_write_norm(probe.0, probe.1);
+        let (x_next_d, xn_d) = s
+            .hyper_write_norm(&x, &y, &w, &scale, streams, eps)
+            .unwrap();
+        probe_hyper_write_norm(false, false);
+        let got_next = s.download(&x_next_d).unwrap();
+        let got_xn = s.download(&xn_d).unwrap();
+        let (want_next, want_xn) = write_norm_oracle(s, &x, &y, &w, &scale, streams, eps);
+
+        if expect_equal {
+            assert_eq!(
+                bits(&got_next),
+                bits(&want_next),
+                "{label}: x_next mismatch"
+            );
+            assert_eq!(bits(&got_xn), bits(&want_xn), "{label}: xn mismatch");
+        } else {
+            assert!(
+                bits(&got_next) != bits(&want_next) || bits(&got_xn) != bits(&want_xn),
+                "{label}: negative control must differ"
+            );
+        }
+        for t in [x, y, w, scale, x_next_d, xn_d] {
+            let _ = s.free(t);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_read_mix(
+    tokens: usize,
+    streams: usize,
+    h: usize,
+    r: usize,
+    fmt: TileFormat,
+    layout: Layout,
+    seed: u64,
+    units: usize,
+    probe: (bool, bool),
+    expect_equal: bool,
+    label: &str,
+) {
+    with_session(units, |s| {
+        let width = streams * h;
+        let m_low = s.upload(&values(seed + 1, tokens * r), tokens, r).unwrap();
+        let w_up = store_weight(s, &values(seed + 2, r * width), [r, width], fmt, layout);
+        let xn = s
+            .upload(&values(seed + 3, tokens * width), tokens, width)
+            .unwrap();
+
+        probe_hyper_read_mix(probe.0, probe.1);
+        let out = s
+            .hyper_read_mix(&m_low, &w_up, &xn, streams, Fidelity::HiFi4)
+            .unwrap();
+        probe_hyper_read_mix(false, false);
+        let got = s.download(&out).unwrap();
+
+        // Unfused oracle: matmul(m_low, w_up) -> sigmoid -> mul(xn) -> sum_s -> mul(1/S).
+        let route = tt_kernels::matmul::SrcRoute::edges(TileFormat::FP32, fmt).unwrap();
+        let logits = s
+            .matmul_dram(&m_low, false, &w_up, false, route, Fidelity::HiFi4, 1 << 30)
+            .unwrap();
+        let gate = s
+            .eltwise(
+                Eltwise {
+                    kind: kind_sfpu::SIGMOID,
+                    scalar: 0.0,
+                    scalar2: 0.0,
+                },
+                &logits,
+                None,
+            )
+            .unwrap();
+        let gated = s
+            .eltwise(
+                Eltwise {
+                    kind: tt_kernels::kind::MUL,
+                    scalar: 0.0,
+                    scalar2: 0.0,
+                },
+                &gate,
+                Some(&xn),
+            )
+            .unwrap();
+        let gated_host = s.download(&gated).unwrap();
+        let mut acc = {
+            let s0: Vec<f32> = (0..tokens)
+                .flat_map(|row| gated_host[row * width..][..h].iter().copied())
+                .collect();
+            s.upload(&s0, tokens, h).unwrap()
+        };
+        for st in 1..streams {
+            let ss: Vec<f32> = (0..tokens)
+                .flat_map(|row| gated_host[row * width + st * h..][..h].iter().copied())
+                .collect();
+            let sst = s.upload(&ss, tokens, h).unwrap();
+            let next = s
+                .eltwise(
+                    Eltwise {
+                        kind: tt_kernels::kind::ADD,
+                        scalar: 0.0,
+                        scalar2: 0.0,
+                    },
+                    &acc,
+                    Some(&sst),
+                )
+                .unwrap();
+            let _ = s.free(acc);
+            let _ = s.free(sst);
+            acc = next;
+        }
+        let inv = 1.0f32 / streams as f32;
+        let scaled = s
+            .eltwise(
+                Eltwise {
+                    kind: tt_kernels::kind::MUL_SCALAR,
+                    scalar: inv,
+                    scalar2: 0.0,
+                },
+                &acc,
+                None,
+            )
+            .unwrap();
+        let want = s.download(&scaled).unwrap();
+
+        if expect_equal {
+            assert_eq!(bits(&got), bits(&want), "{label}: mixed mismatch");
+        } else {
+            assert_ne!(
+                bits(&got),
+                bits(&want),
+                "{label}: negative control must differ"
+            );
+        }
+        for t in [m_low, w_up, xn, out, logits, gate, gated, acc, scaled] {
+            let _ = s.free(t);
+        }
+    });
+}
+
+#[test]
+fn hyper_write_norm_matches_unfused_bits() {
+    check_write_norm(37, 4, 256, 101, 8, (false, false), true, "T=37 S=4 H=256");
+    check_write_norm(65, 3, 128, 202, 8, (false, false), true, "T=65 S=3 H=128");
+}
+
+#[test]
+fn hyper_read_mix_matches_unfused_bits() {
+    check_read_mix(
+        37,
+        4,
+        256,
+        64,
+        TileFormat::BFP8,
+        Layout::ByColumn,
+        303,
+        8,
+        (false, false),
+        true,
+        "BFP8 ByColumn T=37 S=4 H=256 R=64",
+    );
+    check_read_mix(
+        37,
+        4,
+        256,
+        64,
+        TileFormat::BFP8,
+        Layout::Interleaved,
+        404,
+        8,
+        (false, false),
+        true,
+        "BFP8 Interleaved T=37 S=4 H=256 R=64",
+    );
+    check_read_mix(
+        65,
+        3,
+        128,
+        32,
+        TileFormat::FP32,
+        Layout::Interleaved,
+        505,
+        8,
+        (false, false),
+        true,
+        "FP32 Interleaved T=65 S=3 H=128 R=32",
+    );
+}
+
+#[test]
+fn hyper_fused_negative_controls_and_overflow() {
+    check_write_norm(37, 4, 256, 606, 8, (true, false), false, "skip_w");
+    check_write_norm(37, 4, 256, 607, 8, (false, true), false, "skip_scale");
+    check_read_mix(
+        37,
+        4,
+        256,
+        64,
+        TileFormat::BFP8,
+        Layout::ByColumn,
+        608,
+        8,
+        (true, false),
+        false,
+        "skip_sigmoid",
+    );
+    check_read_mix(
+        37,
+        4,
+        256,
+        64,
+        TileFormat::BFP8,
+        Layout::ByColumn,
+        609,
+        8,
+        (false, true),
+        false,
+        "drop_last_stream",
+    );
+    assert!(!write_norm_fits(16384, 4));
+    assert!(!read_mix_fits(2048, 2048, 4, TileFormat::FP32));
+    with_session(4, |s| {
+        let x = s.upload(&vec![0.0f32; 32 * 4 * 128], 32, 4 * 128).unwrap();
+        let bad_y = s.upload(&vec![0.0f32; 32 * 64], 32, 64).unwrap();
+        let w = s.upload(&vec![0.0f32; 32 * 4], 32, 4).unwrap();
+        let sc = s.upload(&vec![1.0f32; 4 * 128], 1, 4 * 128).unwrap();
+        let err = s
+            .hyper_write_norm(&x, &bad_y, &w, &sc, 4, 1e-6)
+            .expect_err("bad shape must refuse");
+        assert!(matches!(err, TensorError::Shape(_)));
+        for t in [x, bad_y, w, sc] {
+            let _ = s.free(t);
+        }
+    });
+}
+
+#[test]
+fn hyper_write_and_read_on_tt_eager_and_traced() {
+    type B = burn_tt::Tt;
+    let cfg = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(8)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_device(cfg, |dev| {
+        const T: usize = 37;
+        const S: usize = 4;
+        const H: usize = 128;
+        const R: usize = 64;
+        struct Seed<'a, B: burn::tensor::backend::Backend> {
+            dev: &'a B::Device,
+            step: usize,
+        }
+        impl<B: burn::tensor::backend::Backend> ModuleMapper<B> for Seed<'_, B> {
+            fn map_float<const D: usize>(
+                &mut self,
+                param: Param<Tensor<B, D>>,
+            ) -> Param<Tensor<B, D>> {
+                let shape = param.val().shape();
+                let n: usize = shape.dims::<D>().iter().product();
+                let seed = 701 + self.step as u64;
+                self.step += 1;
+                Param::from_tensor(Tensor::from_data(
+                    TensorData::new(values(seed, n), shape),
+                    self.dev,
+                ))
+            }
+        }
+        let hc = HyperConnection::<B>::new(S, H, R, 1e-6, true, &dev)
+            .map(&mut Seed { dev: &dev, step: 0 });
+
+        let x1_d = values(711, T * S * H);
+        let y1_d = values(712, T * H);
+        let w1_d = values(713, T * S);
+        let x2_d = values(721, T * S * H);
+        let y2_d = values(722, T * H);
+        let w2_d = values(723, T * S);
+
+        let mk = |xv: Vec<f32>, yv: Vec<f32>, wv: Vec<f32>| {
+            (
+                Tensor::<B, 3>::from_data(TensorData::new(xv, [1, T, S * H]), &dev),
+                Tensor::<B, 3>::from_data(TensorData::new(yv, [1, T, H]), &dev),
+                Tensor::<B, 3>::from_data(TensorData::new(wv, [1, T, S]), &dev),
+            )
+        };
+        let (x1, y1, w1) = mk(x1_d.clone(), y1_d.clone(), w1_d.clone());
+        let (x2, y2, w2) = mk(x2_d.clone(), y2_d.clone(), w2_d.clone());
+
+        // Compare `write_and_read` eager against separate `write` + `read`.
+        let (ux1, um1, uw1) = {
+            let xn = write(x1.clone(), y1.clone(), w1.clone());
+            let (m, w) = hc.read(xn.clone());
+            (
+                xn.into_data().to_vec::<f32>().unwrap(),
+                m.into_data().to_vec::<f32>().unwrap(),
+                w.unwrap().into_data().to_vec::<f32>().unwrap(),
+            )
+        };
+        let (fx1, fm1, fw1) = hc.write_and_read(x1.clone(), y1.clone(), w1.clone());
+        assert_eq!(
+            bits(&fx1.into_data().to_vec::<f32>().unwrap()),
+            bits(&ux1),
+            "x_next eager"
+        );
+        assert_eq!(
+            bits(&fm1.into_data().to_vec::<f32>().unwrap()),
+            bits(&um1),
+            "mixed eager"
+        );
+        assert_eq!(
+            bits(&fw1.unwrap().into_data().to_vec::<f32>().unwrap()),
+            bits(&uw1),
+            "w eager"
+        );
+
+        let (fx2, fm2, fw2) = hc.write_and_read(x2, y2, w2);
+        let (ex2, em2, ew2) = (
+            fx2.into_data().to_vec::<f32>().unwrap(),
+            fm2.into_data().to_vec::<f32>().unwrap(),
+            fw2.unwrap().into_data().to_vec::<f32>().unwrap(),
+        );
+        assert_ne!(bits(&ux1), bits(&ex2), "distinct replay inputs");
+
+        // Trace capture + 2 replays.
+        let ix = burn_tt::resolve_float_tensor(&x1.clone().into_primitive().tensor());
+        let iy = burn_tt::resolve_float_tensor(&y1.clone().into_primitive().tensor());
+        let iw = burn_tt::resolve_float_tensor(&w1.clone().into_primitive().tensor());
+        let (trace, cap) = burn_tt::TracedInference::capture(&[&ix, &iy, &iw], || {
+            let (xo, mo, wo) = hc.write_and_read(x1.clone(), y1.clone(), w1.clone());
+            vec![
+                burn_tt::resolve_float_tensor(&xo.into_primitive().tensor()),
+                burn_tt::resolve_float_tensor(&mo.into_primitive().tensor()),
+                burn_tt::resolve_float_tensor(&wo.unwrap().into_primitive().tensor()),
+            ]
+        })
+        .expect("capture hyper trace");
+        assert_eq!(bits(cap[0].as_f32().unwrap()), bits(&ux1));
+        assert_eq!(bits(cap[1].as_f32().unwrap()), bits(&um1));
+        assert_eq!(bits(cap[2].as_f32().unwrap()), bits(&uw1));
+
+        let r2 = trace
+            .run(vec![
+                burn_tt::InputPayload::F32(x2_d),
+                burn_tt::InputPayload::F32(y2_d),
+                burn_tt::InputPayload::F32(w2_d),
+            ])
+            .unwrap();
+        assert_eq!(bits(r2[0].as_f32().unwrap()), bits(&ex2));
+        assert_eq!(bits(r2[1].as_f32().unwrap()), bits(&em2));
+        assert_eq!(bits(r2[2].as_f32().unwrap()), bits(&ew2));
+    });
+}
+
+#[cfg(feature = "silicon")]
+#[test]
+fn hyper_fused_qwen4_shape_bit_exact() {
+    check_write_norm(
+        1024,
+        4,
+        2048,
+        901,
+        120,
+        (false, false),
+        true,
+        "Qwen4 write_norm",
+    );
+    check_read_mix(
+        1024,
+        4,
+        2048,
+        256,
+        TileFormat::BFP8,
+        Layout::ByColumn,
+        902,
+        120,
+        (false, false),
+        true,
+        "Qwen4 read_mix BFP8 ByColumn",
+    );
+}

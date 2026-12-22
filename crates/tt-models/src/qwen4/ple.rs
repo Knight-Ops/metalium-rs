@@ -889,6 +889,10 @@ impl NgramRows for SyntheticTable {
     }
 }
 
+/// The rows from which per-stream gating uses column slices instead of a 4-D reshape
+/// (matching `hyper::SLICED_ROWS`).
+const SLICED_ROWS: usize = 32;
+
 /// The PLE layer (`Qwen4MoeTextPLELayer`). It turns a token's looked-up rows `e` (`[n, t,
 /// ple_dim]`, from [`NgramTable::lookup`]) into an addition to the streams `x` (`[n, t,
 /// streams * hidden]`):
@@ -956,20 +960,77 @@ impl<B: Backend> PleLayer<B> {
         state: &mut Tensor<B, 3>,
         ending: Option<crate::short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
-        let [n, t, width] = x.dims();
+        let query = self.norm_query.forward(x);
+        self.forward_with_query(query, rows, state, ending)
+    }
+
+    /// [`Self::forward`] starting from already-normalised streams `query = norm_query(x)`.
+    /// From [`SLICED_ROWS`] rows, per-stream dot products and gating stay on whole-tile column
+    /// slices (avoiding the 4-D reshape and broadcast that produced 524,288 tiny reads).
+    pub(crate) fn forward_with_query(
+        &self,
+        query: Tensor<B, 3>,
+        rows: Tensor<B, 3>,
+        state: &mut Tensor<B, 3>,
+        ending: Option<crate::short_conv::Carry<B>>,
+    ) -> Tensor<B, 3> {
+        let [n, t, width] = query.dims();
         let (s, h) = (self.streams, self.hidden);
         let rows = rows.cast(DType::F32);
-        let key = self
-            .norm_key
-            .forward(self.key_proj.forward(rows.clone()))
-            .reshape([n, t, s, h]);
+        let key = self.norm_key.forward(self.key_proj.forward(rows.clone()));
         let value = self.value_proj.forward(rows);
-        let query = self.norm_query.forward(x).reshape([n, t, s, h]);
-        let g = (key * query).sum_dim(3).div_scalar((h as f64).sqrt());
-        let g = g.clone().abs().clamp_min(1e-6).sqrt() * g.sign();
-        let gated = (sigmoid(g) * value.unsqueeze_dim::<4>(2)).reshape([n, t, width]);
+        let gated = if n * t < SLICED_ROWS {
+            let key = key.reshape([n, t, s, h]);
+            let query = query.reshape([n, t, s, h]);
+            let g = (key * query).sum_dim(3).div_scalar((h as f64).sqrt());
+            let g = g.clone().abs().clamp_min(1e-6).sqrt() * g.sign();
+            (sigmoid(g) * value.unsqueeze_dim::<4>(2)).reshape([n, t, width])
+        } else {
+            let kq = key * query;
+            let inv_sqrt_h = (h as f64).sqrt();
+            let g_parts: Vec<Tensor<B, 3>> = (0..s)
+                .map(|i| kq.clone().narrow(2, i * h, h).sum_dim(2))
+                .collect();
+            let g = Tensor::cat(g_parts, 2).div_scalar(inv_sqrt_h);
+            let g = g.clone().abs().clamp_min(1e-6).sqrt() * g.sign();
+            let sig = burn_tt::sigmoid(g);
+            let parts: Vec<Tensor<B, 3>> = (0..s)
+                .map(|i| value.clone() * sig.clone().narrow(2, i, 1))
+                .collect();
+            Tensor::cat(parts, 2)
+        };
         let normed = self.norm_conv.forward(gated.clone());
         gated + self.convolve(normed, state, ending)
+    }
+
+    /// Fuse the previous block's residual [`super::hyper::write`] with `self.norm_query` and
+    /// run [`Self::forward_with_query`]: returns `(x_next, delta)`.
+    pub(crate) fn write_and_forward(
+        &self,
+        x: Tensor<B, 3>,
+        y: Tensor<B, 3>,
+        w_prev: Tensor<B, 3>,
+        rows: Tensor<B, 3>,
+        state: &mut Tensor<B, 3>,
+        ending: Option<crate::short_conv::Carry<B>>,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let [n, t, _] = x.dims();
+        if n * t >= SLICED_ROWS {
+            if let Some((x_next, query)) = burn_tt::hyper_write_norm(
+                &x,
+                &y,
+                &w_prev,
+                &self.norm_query.scale(),
+                self.streams,
+                self.norm_query.eps(),
+            ) {
+                let delta = self.forward_with_query(query, rows, state, ending);
+                return (x_next, delta);
+            }
+        }
+        let x_next = super::hyper::write(x, y, w_prev);
+        let delta = self.forward(x_next.clone(), rows, state, ending);
+        (x_next, delta)
     }
 
     /// `silu` of the causal dilated depthwise convolution of `x` after `state`'s inputs:
@@ -1304,6 +1365,53 @@ mod tests {
                     "{tok} {c}: {got} vs {want}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_ple_forward_of_many_rows_is_each_rows_forward() {
+        use burn_flex::{Flex, FlexDevice};
+        let dev = FlexDevice;
+        let mut cfg = QWEN4_35B_A3B;
+        cfg.mixer.hidden = 4;
+        cfg.hc_count = 3;
+        cfg.ple_dim = 6;
+        let mut layer = PleLayer::<Flex>::new(&cfg, &dev);
+        let rand = |shape: [usize; 2], sd| {
+            Tensor::<Flex, 2>::random(shape, Distribution::Normal(0.0, sd), &dev)
+        };
+        layer.key_proj.weight = Param::from_tensor(rand([6, 12], 0.5));
+        layer.value_proj.weight = Param::from_tensor(rand([6, 4], 0.5));
+        for norm in [
+            &mut layer.norm_key,
+            &mut layer.norm_query,
+            &mut layer.norm_conv,
+        ] {
+            norm.weight =
+                Param::from_tensor(Tensor::random([12], Distribution::Normal(0.0, 0.2), &dev));
+        }
+        let t = 40; // >= SLICED_ROWS (32)
+        let x = Tensor::<Flex, 3>::random([1, t, 12], Distribution::Normal(0.0, 1.0), &dev);
+        let e = Tensor::<Flex, 3>::random([1, t, 6], Distribution::Normal(0.0, 1.0), &dev);
+        let mut s_whole = layer.state(1, &dev);
+        let whole = layer.forward(x.clone(), e.clone(), &mut s_whole, None);
+        let mut s_tok = layer.state(1, &dev);
+        let mut parts = Vec::with_capacity(t);
+        for i in 0..t {
+            parts.push(layer.forward(
+                x.clone().slice([0..1, i..i + 1, 0..12]),
+                e.clone().slice([0..1, i..i + 1, 0..6]),
+                &mut s_tok,
+                None,
+            ));
+        }
+        let flat = |v: Tensor<Flex, 3>| v.into_data().to_vec::<f32>().unwrap();
+        let (wv, tv) = (flat(whole), flat(Tensor::cat(parts, 1)));
+        for (i, (a, b)) in wv.iter().zip(&tv).enumerate() {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + a.abs()), "{i}: {a} vs {b}");
+        }
+        for (a, b) in flat(s_whole).iter().zip(flat(s_tok)) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + a.abs()), "{a} vs {b}");
         }
     }
 

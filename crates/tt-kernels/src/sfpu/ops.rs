@@ -2503,7 +2503,16 @@ pub fn operands(kind: u32) -> Option<Operands> {
 /// ulp plus `~1e-13` relative, at most one ulp from the correct rounding.
 /// `r`, `t` are scratch; `inf` holds `+inf`.
 #[allow(clippy::too_many_arguments)]
-fn divide(p: &mut Program, a: LReg, b: LReg, y: LReg, q: LReg, r: LReg, t: LReg, inf: LReg) {
+pub(crate) fn divide(
+    p: &mut Program,
+    a: LReg,
+    b: LReg,
+    y: LReg,
+    q: LReg,
+    r: LReg,
+    t: LReg,
+    inf: LReg,
+) {
     p.mul(a, y, q);
     p.abs(q, t);
     p.if_(Cond::Less(LReg::ZERO, t), |p| {
@@ -2518,7 +2527,7 @@ fn divide(p: &mut Program, a: LReg, b: LReg, y: LReg, q: LReg, r: LReg, t: LReg,
 /// unchanged): the reciprocal and the correction then stay in range. An `a`
 /// that flushes doing so had a quotient under `2^-162`, which flushes anyway.
 /// `t`, `c` scratch.
-fn scale_large_divisor(p: &mut Program, a: LReg, b: LReg, t: LReg, c: LReg) {
+pub(crate) fn scale_large_divisor(p: &mut Program, a: LReg, b: LReg, t: LReg, c: LReg) {
     p.abs(b, t);
     p.loadi_bits(c, 0x7180_0000); // 2^100
     p.if_(Cond::Less(c, t), |p| {
@@ -2812,7 +2821,7 @@ pub(crate) fn staged_at(
 }
 
 /// The constants [`binary_body`] needs for `kind`, loaded once.
-fn binary_constants(p: &mut Program, kind: u32, scalars: [f32; 2]) {
+pub(crate) fn binary_constants(p: &mut Program, kind: u32, scalars: [f32; 2]) {
     if kind == kind_sfpu::ADD_RELU {
         p.loadi_bits(LReg::L5, FIRST_NAN);
     }

@@ -39,6 +39,14 @@ impl<B: Backend> GroupedNorm<B> {
         }
     }
 
+    pub(crate) fn scale(&self) -> Tensor<B, 1> {
+        self.weight.val().cast(DType::F32).add_scalar(1.0)
+    }
+
+    pub(crate) fn eps(&self) -> f64 {
+        self.eps
+    }
+
     /// `x` (`[n, t, width]`) normalised per group and scaled, in F32.
     ///
     /// From [`SLICED_ROWS`] rows each group is a column slice of `x`, not a reshape to
@@ -115,32 +123,47 @@ impl<B: Backend> HyperConnection<B> {
     /// The block input `[n, t, hidden]` read from the streams `x` (`[n, t, streams * hidden]`),
     /// and, for a block's read, its injection weights `[n, t, streams]`.
     pub fn read(&self, x: Tensor<B, 3>) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
-        let [n, t, width] = x.dims();
-        let s = self.streams;
         let xn = self.hc_norm.forward(x);
-        let m = silu(
+        self.read_from_normed(xn)
+    }
+
+    /// [`Self::read`] starting from already-normalised streams `xn`.
+    pub(crate) fn read_from_normed(
+        &self,
+        xn: Tensor<B, 3>,
+    ) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let [n, t, width] = xn.dims();
+        let s = self.streams;
+        let m_low = silu(
             self.input_mix_weight_down
                 .forward(xn.clone())
                 .div_scalar(s as f64),
         );
-        let m = sigmoid(self.input_mix_weight_up.forward(m));
-        // From `SLICED_ROWS` rows, the mean over the streams as a sum of their column slices:
-        // `mean_dim` over the stream axis of `[n, t, s, hidden]` moves that axis into the
-        // columns first, a copy padded from `s` to a tile's 32 columns.
-        let gated = m * xn.clone();
         let hidden = width / s;
-        let mixed = if n * t < SLICED_ROWS {
-            gated
-                .reshape([n, t, s, hidden])
-                .mean_dim(2)
-                .reshape([n, t, hidden])
+        let mixed = if n * t >= SLICED_ROWS {
+            burn_tt::hyper_read_mix(&m_low, &self.input_mix_weight_up.weight.val(), &xn, s)
         } else {
-            (1..s)
-                .fold(gated.clone().narrow(2, 0, hidden), |sum, i| {
-                    sum + gated.clone().narrow(2, i * hidden, hidden)
-                })
-                .div_scalar(s as f64)
-        };
+            None
+        }
+        .unwrap_or_else(|| {
+            let m = sigmoid(self.input_mix_weight_up.forward(m_low));
+            // From `SLICED_ROWS` rows, the mean over the streams as a sum of their column slices:
+            // `mean_dim` over the stream axis of `[n, t, s, hidden]` moves that axis into the
+            // columns first, a copy padded from `s` to a tile's 32 columns.
+            let gated = m * xn.clone();
+            if n * t < SLICED_ROWS {
+                gated
+                    .reshape([n, t, s, hidden])
+                    .mean_dim(2)
+                    .reshape([n, t, hidden])
+            } else {
+                (1..s)
+                    .fold(gated.clone().narrow(2, 0, hidden), |sum, i| {
+                        sum + gated.clone().narrow(2, i * hidden, hidden)
+                    })
+                    .div_scalar(s as f64)
+            }
+        });
         // The backend's own sigmoid wherever the stream puts it (`burn_tt::sigmoid`): on `Tt` this
         // product reads `xn` while the mean's graph is still open, so Burn's composed sigmoid
         // after it would run as its eight ops, with other bits (`step425_tt_native_sigmoid`).
@@ -148,6 +171,30 @@ impl<B: Backend> HyperConnection<B> {
             burn_tt::sigmoid(inject.forward(xn).div_scalar(s as f64)).mul_scalar(2.0)
         });
         (mixed, w)
+    }
+
+    /// Fuse the previous block's residual [`write`] with this block's [`Self::read`]: returns
+    /// `(x_next, mixed, w_next)`, keeping `x_next` wholly in L1 between write and norm when
+    /// `burn_tt::hyper_write_norm` takes it.
+    pub fn write_and_read(
+        &self,
+        x: Tensor<B, 3>,
+        y: Tensor<B, 3>,
+        w_prev: Tensor<B, 3>,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let [n, t, _] = x.dims();
+        if n * t >= SLICED_ROWS {
+            let scale = self.hc_norm.weight.val().cast(DType::F32).add_scalar(1.0);
+            if let Some((x_next, xn)) =
+                burn_tt::hyper_write_norm(&x, &y, &w_prev, &scale, self.streams, self.hc_norm.eps)
+            {
+                let (mixed, w_next) = self.read_from_normed(xn);
+                return (x_next, mixed, w_next);
+            }
+        }
+        let x_next = write(x, y, w_prev);
+        let (mixed, w_next) = self.read(x_next.clone());
+        (x_next, mixed, w_next)
     }
 }
 

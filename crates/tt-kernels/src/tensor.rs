@@ -901,7 +901,7 @@ pub struct DramTensor {
     /// What the padding holds. Behind a cell because filling it changes no
     /// element of the tensor: the session refreshes it through a shared
     /// reference ([`DramTensor::set_pad`]).
-    pad: std::cell::Cell<Pad>,
+    pub(crate) pad: std::cell::Cell<Pad>,
 }
 
 impl DramTensor {
@@ -4677,7 +4677,7 @@ pub(crate) fn matmul_grouped(
 /// ([`RowsWrite::FaceRows`]) packs: its 64 writes a tile and its reads fit one packet with the
 /// block's credits ([`tt_isa::dm::LIST_MAX`] entries). `K` is whole in `Dst`, so a narrower run
 /// gives the same datums.
-const FACE_ROWS_RUN: usize = 4;
+pub(crate) const FACE_ROWS_RUN: usize = 4;
 
 /// [`matmul_grouped`] with its runs at most `narrow` tile columns wide.
 #[allow(clippy::too_many_arguments)]
@@ -4875,7 +4875,7 @@ fn grouped_runs(
 /// units with the fewest pages, the one whose latest page is furthest on: the first idle unit, or
 /// the last unit once every unit has one. No unit gets more pages than in turn, and no more of
 /// them used, however many are (`the_last_page_goes_where_no_used_one_is`).
-fn page_unit(p: usize, pages: usize, units: usize) -> usize {
+pub(crate) fn page_unit(p: usize, pages: usize, units: usize) -> usize {
     match p + 1 == pages {
         true => p.min(units - 1),
         false => p % units,
@@ -4902,7 +4902,7 @@ pub enum RowsWrite {
 /// `r` of the result is slot row `32 page + r`, its tile column `j` at slot `j / 32`, datums
 /// `32 (j % 32)..`), as `how` says, from the same slots on the same writer. Refused by name where
 /// a record names `rc` in any other way, or a scatter is not one tile row.
-fn dense_row_writes(
+pub(crate) fn dense_row_writes(
     jobs: &mut [Job],
     rc: record::TensorRef,
     page: usize,
@@ -5060,7 +5060,7 @@ pub fn probe_joined_parts_aliased(on: bool) {
 
 /// Whether any of `job`'s gathers holds its `A` resident ([`record::GATHER_A_RESIDENT`]): read
 /// into its slot once, before the blocks that use it.
-fn holds_a(job: &Job) -> bool {
+pub(crate) fn holds_a(job: &Job) -> bool {
     job.iter().any(|step| match step {
         Step::List { entries, .. } => {
             let mut i = 0;
@@ -5333,7 +5333,7 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
 /// its first, or with `ids_once` the first job alone (the jobs run on one unit, in order, and the
 /// slot is outside the arena): see [`matmul_routed`]. With `skip`, an index at or past it reads
 /// nothing ([`matmul_grouped`]).
-fn route_gathers(
+pub(crate) fn route_gathers(
     mut jobs: Vec<Job>,
     ids: &DramTensor,
     [row, block, bound]: [usize; 3],
