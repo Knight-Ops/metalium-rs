@@ -959,6 +959,7 @@ fn sim_chips_factory(
         fn attention_online(
             &mut self,
             buffers: [burn_tt::BufferId; 4],
+            dead: Option<burn_tt::BufferId>,
             chains: &[tt_kernels::attention::OnlineChain],
             dims: [usize; 3],
             rows: usize,
@@ -968,6 +969,7 @@ fn sim_chips_factory(
             self.buffers.attention_online(
                 &mut self.session,
                 buffers,
+                dead,
                 chains,
                 dims,
                 rows,

@@ -4496,6 +4496,7 @@ where
     fn attention_online(
         &mut self,
         buffers: [BufferId; 4],
+        dead: Option<BufferId>,
         chains: &[tt_kernels::attention::OnlineChain],
         dims: [usize; 3],
         rows: usize,
@@ -4508,7 +4509,8 @@ where
             for (x, &id) in b.iter_mut().zip(&buffers) {
                 *x = m.id(id)?;
             }
-            bf.attention_online(s, b, chains, dims, rows, scale, fidelity, budget)
+            let dead = dead.map(|d| m.id(d)).transpose()?;
+            bf.attention_online(s, b, dead, chains, dims, rows, scale, fidelity, budget)
         })
     }
     fn attention_partials(

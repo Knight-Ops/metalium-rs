@@ -382,3 +382,127 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
         })
     })
 }
+
+/// Dead blocks skipped (`burn_tt::attention_online_dead`, `tt_isa::dm::op::SKIP_IF`): two tile rows
+/// at positions 120..184 of 256 keys in blocks of 64, so block 3 (keys 192..256) is past every row
+/// and each chain's tile row counts one dead block (`burn_tt::online_dead_counts` from the rows'
+/// positions); its blocks in descending order, its state started in both parities. Within the op's
+/// bound of the exact combine, with NaN values in block 3 too, and with no block dead. Every
+/// block job but a chain's last is gated. Negative controls: a count one too high skips a live
+/// block and leaves the bound (the gates do skip); a key masked at row 31, column 0 of a live block (not causal) leaves that block
+/// live (the gate reads positions, never the mask).
+#[test]
+fn dead_blocks_past_every_rows_position_are_skipped_within_the_bound() {
+    use burn::tensor::Int;
+    with_device(config(), |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let at = 120;
+            let c = case(&d, 2, 4, 64, 256, 64, at, false, 3);
+            let positions = Tensor::<TtBackend, 2, Int>::from_data(
+                TensorData::new(
+                    (0..c.t).map(|r| (at + r) as i32).collect::<Vec<_>>(),
+                    [c.t, 1],
+                ),
+                &d,
+            );
+            let dead = burn_tt::online_dead_counts(positions, c.len, c.lb);
+            let counts = dead.clone().into_data().to_vec::<i32>().unwrap();
+            let want_counts: Vec<i32> = (0..c.t)
+                .map(|r| (c.nb() as i32 - 1 - ((at + r) / c.lb) as i32).max(0))
+                .collect();
+            assert_eq!(counts, want_counts, "the dead counts");
+            assert_eq!(
+                [counts[31], counts[63]],
+                [1, 1],
+                "each tile row's last row counts block 3"
+            );
+            let run = |v: &Tensor<TtBackend, 4>,
+                       mask: &Tensor<TtBackend, 4, Bool>,
+                       dead: Option<&Tensor<TtBackend, 2, Int>>| {
+                let y = match dead {
+                    Some(dead) => burn_tt::attention_online_dead(
+                        &c.q,
+                        &c.k,
+                        v,
+                        mask,
+                        dead,
+                        c.scale(),
+                        c.lb,
+                        c.t,
+                    ),
+                    None => burn_tt::attention_online(&c.q, &c.k, v, mask, c.scale(), c.lb, c.t),
+                };
+                host(y.expect("attention as one op"))
+            };
+            let (want, bound) = exact(&c, &partials(&c, &d), None);
+            let got = run(&c.v, &c.mask, Some(&dead));
+            let (n, worst) = outside(&got, &want, &bound);
+            assert_eq!(n, 0, "skipping: {n} outside the bound (worst {worst:.3})");
+            // NaN values in the dead block: skipped, they are never read.
+            let nan = Tensor::<TtBackend, 4>::full([1, c.kv, 64, c.dim], f32::NAN, &d);
+            let v_nan =
+                c.v.clone()
+                    .slice_assign([0..1, 0..c.kv, 192..256, 0..c.dim], nan);
+            let got = run(&v_nan, &c.mask, Some(&dead));
+            let (n, _) = outside(&got, &want, &bound);
+            assert_eq!(n, 0, "NaN values in a skipped block reached the result");
+            // Nothing dead (counts of 0, the same descending order): within the bound too.
+            let none = dead.clone().mul_scalar(0);
+            let got = run(&c.v, &c.mask, Some(&none));
+            assert_eq!(outside(&got, &want, &bound).0, 0, "no block dead");
+            // Every block but each chain's last (it writes) was gated: chains x (nb - 1).
+            let gated = tt_kernels::attention::online_gated_jobs();
+            let chains = c.kv * (c.t / 32) * (c.groups / 4);
+            println!(
+                "MEASURE gated block jobs {gated} (chains {chains}, {} blocks each)",
+                c.nb()
+            );
+            assert!(
+                gated >= (chains * (c.nb() - 1)) as u64,
+                "{gated} gated block jobs"
+            );
+            // A count one too high skips block 2, which is live.
+            let over = dead.clone().add_scalar(1);
+            let got = run(&c.v, &c.mask, Some(&over));
+            let (n, _) = outside(&got, &want, &bound);
+            assert!(
+                n > 0,
+                "a live block skipped left the result within the bound"
+            );
+            // Row 31's key 128 (block 2's first) masked though causal would see it: block 2 stays
+            // live, held to the partials of that mask.
+            let data: Vec<bool> = (0..c.t * c.len)
+                .map(|i| {
+                    let (r, p) = (i / c.len, i % c.len);
+                    p > at + r || (r, p) == (31, 128)
+                })
+                .collect();
+            let mask = Tensor::<TtBackend, 4, Bool>::from_data(
+                TensorData::new(data, [1, 1, c.t, c.len]),
+                &d,
+            );
+            let m = c.groups * c.t;
+            let bias = Tensor::<TtBackend, 4>::zeros([1, c.kv, m, c.len], &d);
+            let parts = burn_tt::attention_partials(
+                &c.q,
+                &c.k,
+                &c.v,
+                &mask,
+                &bias,
+                None,
+                c.scale(),
+                c.lb,
+                c.t,
+            )
+            .expect("the partials as one op")
+            .map(host);
+            let (want, bound) = exact(&c, &parts, None);
+            let got = run(&c.v, &mask, Some(&dead));
+            let (n, worst) = outside(&got, &want, &bound);
+            assert_eq!(
+                n, 0,
+                "a non-causal mask at (31, 0) of a live block: {n} outside (worst {worst:.3})"
+            );
+        })
+    })
+}

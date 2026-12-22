@@ -611,7 +611,18 @@ impl<B: Backend> GatedAttention<B> {
             .then(|| {
                 let block = crate::attention_sinks::flash_block(len);
                 let scale = (d as f64).powf(-0.5);
-                burn_tt::attention_online(&q, &keys, &values, mask, scale, block, t)
+                // Gate-only: each chain skips the key blocks past its rows' positions (exact under the
+                // causal mask this mask holds; `burn_tt::attention_online_dead`).
+                match (online_skip(), write) {
+                    (true, FixedWrite::Masked { rows, .. }) => {
+                        let positions = rows.clone().narrow(0, 0, t);
+                        let dead = burn_tt::online_dead_counts(positions, len, block);
+                        burn_tt::attention_online_dead(
+                            &q, &keys, &values, mask, &dead, scale, block, t,
+                        )
+                    }
+                    _ => burn_tt::attention_online(&q, &keys, &values, mask, scale, block, t),
+                }
             })
             .flatten();
         let out = fast.unwrap_or_else(|| {
@@ -654,6 +665,21 @@ impl<B: Backend> GatedAttention<B> {
 /// grid's units. Fewer leave units idle while each chain walks every block (the screen measured
 /// 1,024 rows, 256 chains: 16.66 ms against composed 19.72, `1797882482`); a shorter chunk composes.
 pub(crate) const ONLINE_ROWS: usize = 512;
+
+/// **Gate-only knob** (`TT_PROBE_ONLINE_SKIP=1`, off by default, read once; the A/B and its gates):
+/// the online attention skips each chain's key blocks past its rows' positions
+/// (`burn_tt::attention_online_dead`, `tt_isa::dm::op::SKIP_IF`), in descending block order (the
+/// performance contract's other association). The model asserts its mask holds the causal one.
+#[doc(hidden)]
+pub fn online_skip() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static SET: AtomicU8 = AtomicU8::new(u8::MAX);
+    if SET.load(Relaxed) == u8::MAX {
+        let on = std::env::var("TT_PROBE_ONLINE_SKIP").is_ok_and(|v| v == "1");
+        let _ = SET.compare_exchange(u8::MAX, on as u8, Relaxed, Relaxed);
+    }
+    SET.load(Relaxed) == 1
+}
 
 /// `softplus(x) = log(1 + exp(x))`, and `x` itself above 20, as `torch.nn.functional.softplus`
 /// computes it (its default threshold).

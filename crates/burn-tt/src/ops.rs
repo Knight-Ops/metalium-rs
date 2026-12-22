@@ -6013,6 +6013,53 @@ pub fn attention_online<B: burn_backend::Backend>(
     lb: usize,
     t: usize,
 ) -> Option<burn_tensor::Tensor<B, 4>> {
+    attention_online_with(q, k, v, mask, None, scale, lb, t)
+}
+
+/// [`attention_online`], each chain skipping the key blocks past every row of its tile row
+/// (`tt_kernels::attention::attention_online`'s `dead`, `tt_isa::dm::op::SKIP_IF`): `dead`
+/// `[t, 1]` I32, row `r`'s count of the blocks past its position, `l / lb - 1 - pos / lb` at least
+/// 0 ([`online_dead_counts`]). Exact for any mask that holds the causal one; another association
+/// of the combine (blocks in descending order). Row masks only (`[1, 1, t, l]`).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_online_dead<B: burn_backend::Backend>(
+    q: &burn_tensor::Tensor<B, 4>,
+    k: &burn_tensor::Tensor<B, 4>,
+    v: &burn_tensor::Tensor<B, 4>,
+    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    dead: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    scale: f64,
+    lb: usize,
+    t: usize,
+) -> Option<burn_tensor::Tensor<B, 4>> {
+    attention_online_with(q, k, v, mask, Some(dead), scale, lb, t)
+}
+
+/// Each row's count of the key blocks of `lb` past its position, of `len` keys: `len / lb - 1 -
+/// position / lb`, at least 0 ([`attention_online_dead`]'s `dead`), `positions` `[t, 1]`.
+pub fn online_dead_counts<B: burn_backend::Backend>(
+    positions: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    len: usize,
+    lb: usize,
+) -> burn_tensor::Tensor<B, 2, burn_tensor::Int> {
+    positions
+        .div_scalar(lb as i64)
+        .neg()
+        .add_scalar((len / lb) as i64 - 1)
+        .clamp_min(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_online_with<B: burn_backend::Backend>(
+    q: &burn_tensor::Tensor<B, 4>,
+    k: &burn_tensor::Tensor<B, 4>,
+    v: &burn_tensor::Tensor<B, 4>,
+    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    dead: Option<&burn_tensor::Tensor<B, 2, burn_tensor::Int>>,
+    scale: f64,
+    lb: usize,
+    t: usize,
+) -> Option<burn_tensor::Tensor<B, 4>> {
     use burn_tensor::{Bool, Tensor, TensorPrimitive};
     use std::any::{Any, TypeId};
     fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
@@ -6046,9 +6093,19 @@ pub fn attention_online<B: burn_backend::Backend>(
         };
         let (fq, fk, fv) = (f(q)?, f(k)?, f(v)?);
         let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
+        let mut inputs = vec![fq, fk, fv, fm.into_primitive()];
+        if let Some(dead) = dead {
+            let fd: Tensor<crate::Tt, 2, burn_tensor::Int> = cast(dead.clone())?;
+            inputs.push(fd.into_primitive());
+        }
+        let skips = dead.is_some();
         let outs = crate::fusion::custom::register(
-            "burn-tt:attention_online",
-            vec![fq, fk, fv, fm.into_primitive()],
+            if skips {
+                "burn-tt:attention_online_dead"
+            } else {
+                "burn-tt:attention_online"
+            },
+            inputs,
             &[(burn_backend::Shape::new([b, kv, m, dv]), DType::F32)],
             std::sync::Arc::new(move |desc, h| {
                 let (ins, outs) = (&desc.inputs, &desc.outputs);
@@ -6062,10 +6119,16 @@ pub fn attention_online<B: burn_backend::Backend>(
                 let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
                     h.get_bool_tensor::<crate::TtBackend>(&ins[3]),
                 );
-                let y = attention_online(&q, &k, &v, &mask, scale, lb, t).unwrap_or_else(|| {
-                    let _charged = crate::report::charge(ATTENTION_COMPOSED);
-                    attention_online_folded(q, k, v, mask, scale, t)
+                let dead = skips.then(|| {
+                    Tensor::<crate::TtBackend, 2, burn_tensor::Int>::from_primitive(
+                        h.get_int_tensor::<crate::TtBackend>(&ins[4]),
+                    )
                 });
+                let y = attention_online_with(&q, &k, &v, &mask, dead.as_ref(), scale, lb, t)
+                    .unwrap_or_else(|| {
+                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
+                        attention_online_folded(q, k, v, mask, scale, t)
+                    });
                 let TensorPrimitive::Float(y) = y.into_primitive() else {
                     unreachable!("a float attention")
                 };
@@ -6088,11 +6151,27 @@ pub fn attention_online<B: burn_backend::Backend>(
     };
     let (tq, tk, tv) = (f(q)?, f(k)?, f(v)?);
     let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
+    let td = match dead {
+        Some(dead) => {
+            let d: Tensor<crate::TtBackend, 2, burn_tensor::Int> = cast(dead.clone())?;
+            Some(d.into_primitive())
+        }
+        None => None,
+    };
     if !crate::server::supports_dram(tq.device) {
         return None;
     }
     let _op = crate::report::enter("attention/online", true);
-    let y = module::attention_online_rows(&tq, &tk, &tv, &tm.into_primitive(), scale, lb, t)?;
+    let y = module::attention_online_rows(
+        &tq,
+        &tk,
+        &tv,
+        &tm.into_primitive(),
+        td.as_ref(),
+        scale,
+        lb,
+        t,
+    )?;
     crate::report::made(true);
     cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
         TensorPrimitive::Float(y),
@@ -7089,15 +7168,16 @@ pub mod module {
     /// `[1, 1, 1, l]`, `[1, 1, t, l]` or `[1, 1, m, l]` (as [`crate::attention_partials`]'), `bias`
     /// `[b, kv, m, l]`; blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each `[b kv groups, l / lb, t, _]` (`dv`, 1, 1 columns): views of one buffer. `None` where it
     /// does not apply.
-    #[allow(clippy::too_many_arguments)]
     /// [`super::attention_online`] on the card: the chains of `g` query heads (the most of 4, 2 and
     /// 1 that divide the groups and fit L1), each a key/value head's tile row of positions against
     /// every block in order.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_online_rows(
         query: &TtTensor,
         key: &TtTensor,
         value: &TtTensor,
         mask: &TtTensor,
+        dead: Option<&TtTensor>,
         scale: f64,
         lb: usize,
         t: usize,
@@ -7171,6 +7251,21 @@ pub mod module {
         {
             return refuse("the queries or the mask not laid as plain F32 rows");
         }
+        // The dead-block counts: `[t, 1]` I32, a row each, beside a row mask.
+        let dead_id = match dead {
+            Some(x) => {
+                let dd = plain_dram(x);
+                if x.dtype() != DType::I32
+                    || ms[2] != t
+                    || dd.transposed
+                    || [dd.buffer.rows, dd.buffer.cols] != [t, 1]
+                {
+                    return refuse("dead-block counts not `[t, 1]` I32 beside a row mask");
+                }
+                Some(dd.buffer.id)
+            }
+            None => None,
+        };
         let Some((kb, key_blocks)) = float::operand_blocks(key, &[b, kv]) else {
             return refuse("keys not in blocks it reads");
         };
@@ -7202,6 +7297,7 @@ pub mod module {
         let (id, out_dims) = crate::server::attention_online(
             device,
             [dq.buffer.id, kb, vb, dm.buffer.id],
+            dead_id,
             chains,
             [d, lb, dv],
             rows,

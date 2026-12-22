@@ -240,6 +240,8 @@ struct Slots {
     mm: [u64; 2],
     x1: u64,
     y1: u64,
+    /// [`Softmax::Online`] only (else 0): a tile of the chains' dead-block counts, a row each.
+    dead: u64,
 }
 
 /// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
@@ -251,7 +253,8 @@ fn bytes_needed([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64, softmax: Soft
         // A head's queries, two score runs, maximum and sum, `o_b`, the state's two parities of
         // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
         // block of keys and values for every head.
-        return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
+        // And one tile of the chains' dead-block counts (`attention_online`'s `dead`).
+        return (g * (kt + 2 * nt + 3 * dvt + 11) + nt + 1) as u64 * TILE_SLOT
             + (kt * nt + nt * dvt) as u64 * kv_slot;
     }
     let extra = match softmax {
@@ -302,6 +305,7 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Op
         let mm = [take(g, TILE_SLOT), take(g, TILE_SLOT)];
         let (lt, top, se) = (take(g, TILE_SLOT), take(g, TILE_SLOT), take(g, TILE_SLOT));
         let (x1, y1) = (take(g, TILE_SLOT), take(g, TILE_SLOT));
+        let dead = take(1, TILE_SLOT);
         return Some(Slots {
             q,
             k,
@@ -322,6 +326,7 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Op
             mm,
             x1,
             y1,
+            dead,
         });
     }
     let mut at = arena.base;
@@ -360,6 +365,7 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Op
         mm: [0; 2],
         x1: 0,
         y1: 0,
+        dead: 0,
     })
 }
 
@@ -1021,7 +1027,14 @@ fn build_kernels(
                 )?,
             ]);
         }
-        debug_assert_eq!(steps.len(), ONLINE_STEPS.result[1] + 2);
+        // The state's start in parity 1 too, for a chain whose first blocks are skipped dead
+        // (`attention_online`'s dead counts): its first live block may read either parity.
+        steps.extend([
+            fill(-f32::MAX, g, at.mm[1])?,
+            fill(0.0, g * dvt, at.os[1])?,
+            fill(0.0, g, at.ls[1])?,
+        ]);
+        debug_assert_eq!(steps.len(), ONLINE_STEPS.init1 + 3);
         return Ok(steps);
     }
     if let Softmax::BiasPartials { row_mask, .. } = softmax {
@@ -2224,6 +2237,8 @@ struct OnlineSteps {
     combine: usize,
     init: usize,
     result: [usize; 2],
+    /// The state's start in parity 1 (3 long), for a chain whose first blocks may be skipped.
+    init1: usize,
 }
 
 /// The online steps' SFPU trim, bit for bit (`docs/learnings/performance-log.md`, the online
@@ -2272,6 +2287,7 @@ const ONLINE_STEPS: OnlineSteps = OnlineSteps {
     combine: 10,
     init: 27,
     result: [30, 32],
+    init1: 34,
 };
 
 /// One chain of [`attention_online`]: `g` query heads of one key/value head, one tile row of
@@ -2323,6 +2339,14 @@ pub(crate) fn merge_drop_last() -> bool {
     MERGE_DROP_LAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Block jobs [`attention_online`] has gated on dead-block counts in this process (a gate's proof).
+static ONLINE_GATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn online_gated_jobs() -> u64 {
+    ONLINE_GATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Merges [`attention_online_merge`] has built in this process: a gate's proof the split ran.
 static ONLINE_MERGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2350,6 +2374,16 @@ pub fn online_fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
 /// and output kept in L1; the last writes `O / L`, each head's 32 rows of `dv` (F32) at its `o`.
 /// The queries are read by a chain's first job and stay. `mask` is Bool, one row (every row's) or
 /// a row a position from the chains' `row`; `k` and `v` F32 or BF16 (read as they lie).
+///
+/// With `dead` (`[rows, 1]` I32, a row a position, its value the count of the key blocks past the
+/// row's position: `nb - 1 - floor(pos / lb)`, at least 0, `nb` the mask's blocks), each chain takes
+/// its blocks in descending order with its state started in both parities, reads its tile row's
+/// count (its last row's, the fewest) in its first job, and gates every later batch of a block
+/// `c` (`tensor::gate_triples`, `tt_isa::dm::op::SKIP_IF`) on it with bound `nb - c`: a block past
+/// every row's position is skipped whole (its reads and its kernels' bodies), which is exact for any
+/// mask that holds the causal one (a block so skipped is fully masked for every row), whatever
+/// else it masks. Its jobs that write (a chain's or a piece's last) run. Another association of
+/// the combine (the performance contract's). Row masks only.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_online(
     alloc: &mut DramAlloc,
@@ -2359,6 +2393,7 @@ pub fn attention_online(
     mask: &DramTensor,
     chains: &[OnlineChain],
     partials: Option<&DramTensor>,
+    dead: Option<&DramTensor>,
     [d, lb, dv]: [usize; 3],
     rows: usize,
     scale: f32,
@@ -2384,6 +2419,15 @@ pub fn attention_online(
             "{} chains of {g} heads of {d} over blocks of {lb} keys, values of {dv}",
             chains.len()
         )));
+    }
+    if let Some(dead) = dead {
+        dead.expect("an online attention's dead-block counts", Elem::I32)?;
+        if !row_mask || dead.cols != 1 || dead.rows != mask.rows || l % lb != 0 {
+            return Err(shape_error(format!(
+                "dead-block counts [{}, {}] for a mask of [{}, {l}] in blocks of {lb}: a row each, a row mask",
+                dead.rows, dead.cols, mask.rows
+            )));
+        }
     }
     let tile_row = |x: usize, n: usize| x % 32 == 0 && x + 32 <= n;
     for c in chains {
@@ -2443,6 +2487,7 @@ pub fn attention_online(
             combine,
             init,
             result,
+            init1,
         } = ONLINE_STEPS;
         // Each chain's jobs in order on one unit (job `j` runs on unit `j % units`), the chains
         // dealt over the units in turn; a unit with fewer, empty jobs.
@@ -2450,8 +2495,16 @@ pub fn attention_online(
         let mut per_unit: Vec<Vec<crate::tensor::Job>> = vec![Vec::new(); units];
         for (n, chain) in chains.iter().enumerate() {
             let nb = chain.blocks.len();
-            for (b, &c0) in chain.blocks.iter().enumerate() {
-                let mut gather = Vec::with_capacity(16 + 3 * g);
+            // With dead-block counts, a chain's blocks in descending order: those it skips are
+            // its first, and every later one live.
+            let order: Vec<usize> = match dead {
+                Some(_) => chain.blocks.iter().rev().copied().collect(),
+                None => chain.blocks.clone(),
+            };
+            for (b, &c0) in order.iter().enumerate() {
+                // The job's first batch reads a chain's queries (and its tile row's dead count); the
+                // batch of its first product reads the block (`data`).
+                let mut gather = Vec::with_capacity(4 * g);
                 if b == 0 {
                     for (i, &r) in chain.q.iter().enumerate() {
                         gather.extend(run(
@@ -2462,8 +2515,27 @@ pub fn attention_online(
                             "a head's tile row of queries",
                         )?);
                     }
+                    if let Some(dead) = dead {
+                        // Tile `row / 32` of the `[rows, 1]` counts: one column of tiles.
+                        let r = dead.tensor_ref().encode();
+                        gather.extend([
+                            [
+                                record::READ_RUN,
+                                (chain.row / 32) as u32,
+                                1,
+                                at.dead as u32,
+                                0,
+                                1,
+                                0,
+                                0,
+                            ],
+                            r[0],
+                            r[1],
+                        ]);
+                    }
                 }
-                gather.extend(if row_mask {
+                let mut data = Vec::with_capacity(16);
+                data.extend(if row_mask {
                     run(mask, [chain.row, c0], [32, lb], at.mask, "a block's mask")?
                 } else {
                     run(mask, [0, c0], [1, lb], at.mask, "a block's mask row")?
@@ -2475,7 +2547,7 @@ pub fn attention_online(
                     [lb, dv],
                     "a block's values",
                 )?;
-                gather.extend([
+                data.extend([
                     [
                         record::GATHER,
                         1 << 1
@@ -2557,11 +2629,17 @@ pub fn attention_online(
                 let mut chosen: Vec<&Step> = Vec::new();
                 if b == 0 {
                     chosen.extend(&steps[init..init + 3]);
+                    if dead.is_some() {
+                        // The state in parity 1 too: a first live block may read either.
+                        chosen.extend(&steps[init1..init1 + 3]);
+                    }
                     if folded {
                         // The queries scaled once, before the chain's first products.
                         chosen.push(&steps[1]);
                     }
                 }
+                // The block's first product: from here the job reads and computes the block.
+                let first_product = chosen.len();
                 // Folded, the part has no scale step.
                 chosen.extend(
                     steps[..part]
@@ -2576,15 +2654,20 @@ pub fn attention_online(
                     chosen.extend(&steps[r..r + 2]);
                 }
                 let last = chosen.len() - 1;
+                let batches = chosen.len();
+                let writes_any = !writes.is_empty();
                 let mut job = Vec::with_capacity(3 * chosen.len());
                 for (s, kernel) in chosen.into_iter().enumerate() {
+                    let mut entries = Vec::new();
+                    if s == 0 {
+                        entries.append(&mut gather);
+                    }
+                    if s == first_product {
+                        entries.append(&mut data);
+                    }
                     job.push(Step::List {
                         what: "online attention gather",
-                        entries: if s == 0 {
-                            std::mem::take(&mut gather)
-                        } else {
-                            Vec::new()
-                        },
+                        entries,
                     });
                     job.push(kernel.clone());
                     job.push(Step::List {
@@ -2597,6 +2680,17 @@ pub fn attention_online(
                     });
                 }
                 crate::tensor::share_semaphore_init(&mut job);
+                // A block past every row's position (its tile row's count at least `nb - c`) skips
+                // its reads and kernels from its first product on; a job that writes runs.
+                if let (Some(_), false) = (dead, writes_any) {
+                    let blocks = (l / lb) as u32;
+                    let gate = crate::tensor::Gate {
+                        at: at.dead + TILE_DATA + 4 * tt_isa::dm::face_index(31, 0) as u64,
+                        bound: blocks - (c0 / lb) as u32,
+                    };
+                    crate::tensor::gate_triples(&mut job, first_product..batches, gate)?;
+                    ONLINE_GATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 per_unit[n % units].push(job);
             }
         }

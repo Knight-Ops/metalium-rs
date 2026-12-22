@@ -388,6 +388,7 @@ pub trait Engine {
     fn attention_online(
         &mut self,
         _buffers: [BufferId; 4],
+        _dead: Option<BufferId>,
         _chains: &[tt_kernels::attention::OnlineChain],
         _dims: [usize; 3],
         _rows: usize,
@@ -2264,6 +2265,7 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         [q, k, v, mask]: [BufferId; 4],
+        dead: Option<BufferId>,
         chains: &[tt_kernels::attention::OnlineChain],
         dims: [usize; 3],
         rows: usize,
@@ -2272,11 +2274,22 @@ impl DramBuffers {
         budget: u64,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tq, tm) = (self.get(q)?.clone(), self.get(mask)?.clone());
+        let dead = dead.map(|d| self.get(d).cloned()).transpose()?;
         // BF16 keys and values (a BF16 KV cache) are read as they lie.
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
         let c = s
             .attention_online(
-                &tq, &tk, &tv, &tm, chains, dims, rows, scale, fidelity, budget,
+                &tq,
+                &tk,
+                &tv,
+                &tm,
+                dead.as_ref(),
+                chains,
+                dims,
+                rows,
+                scale,
+                fidelity,
+                budget,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -5779,6 +5792,7 @@ pub(crate) fn delta_blocks_in_place(
 pub(crate) fn attention_online(
     device: TtDevice,
     buffers: [BufferId; 4],
+    dead: Option<BufferId>,
     chains: Vec<tt_kernels::attention::OnlineChain>,
     dims: [usize; 3],
     rows: usize,
@@ -5794,7 +5808,8 @@ pub(crate) fn attention_online(
             for (x, &id) in b.iter_mut().zip(&buffers) {
                 *x = ids.get(id)?;
             }
-            engine.attention_online(b, &chains, dims, rows, scale)
+            let dead = dead.map(|d| ids.get(d)).transpose()?;
+            engine.attention_online(b, dead, &chains, dims, rows, scale)
         },
     )
 }
@@ -6829,6 +6844,7 @@ where
     fn attention_online(
         &mut self,
         buffers: [BufferId; 4],
+        dead: Option<BufferId>,
         chains: &[tt_kernels::attention::OnlineChain],
         dims: [usize; 3],
         rows: usize,
@@ -6838,6 +6854,7 @@ where
         bufs.attention_online(
             &mut *self.session,
             buffers,
+            dead,
             chains,
             dims,
             rows,
