@@ -243,6 +243,10 @@ pub struct Requests {
     pub copies: u64,
     /// Credits and dataflow entries.
     pub credits: u64,
+    /// Its entries by the sum their own time goes to (`tt_isa::dm::b_totals::of_entry`, from
+    /// `ENTRIES`), a record once, and what they expand to ([`OpBytes::timed`]).
+    pub timed: [u64; super::TIMED],
+    pub timed_steps: [u64; super::TIMED],
 }
 
 impl Requests {
@@ -268,6 +272,8 @@ impl Requests {
             l1: slots(Kind::L1),
             copies: slots(Kind::Copy),
             credits: slots(Kind::Credit),
+            timed: b.timed.map(u64::from),
+            timed_steps: b.timed_steps.map(u64::from),
         }
     }
 
@@ -293,8 +299,27 @@ impl Requests {
         self.l1 += o.l1;
         self.copies += o.copies;
         self.credits += o.credits;
+        for (a, b) in self.timed.iter_mut().zip(o.timed) {
+            *a += b;
+        }
+        for (a, b) in self.timed_steps.iter_mut().zip(o.timed_steps) {
+            *a += b;
+        }
     }
 }
+
+/// What the rows' entry sums are called in the table of what an entry costs, by
+/// [`super::waits::ENTRY_SUMS`]: four kinds of record, then four of entries of their own.
+const ENTRY_NAMES: [&str; super::TIMED] = [
+    "gather records",
+    "row-select records",
+    "indexed gather records",
+    "other records",
+    "GDDR reads of their own",
+    "L1 moves of their own",
+    "copies, fills, picks, tilizing",
+    "other entries of their own",
+];
 
 impl ProfileReport {
     /// Which requests each op's mover time went to: on the unit whose row says it worked longest
@@ -302,14 +327,25 @@ impl ProfileReport {
     /// from the trace, beside the sums B kept there. Counts, not rates: what a request of each kind
     /// costs is for the sums to say, not this table.
     pub(super) fn requests_table(&self, out: &mut String, t: &TraceSamples) {
+        use super::waits::ENTRY_SUMS;
         use tt_isa::dm::b_totals::What;
         #[derive(Default)]
         struct Sum {
             ops: u64,
             req: Requests,
-            records: i64,
+            /// The rows' entry sums ([`ENTRY_SUMS`]), in cycles.
+            entries: [i64; super::TIMED],
             rest: i64,
             room: i64,
+        }
+        impl Sum {
+            /// The records' sums, then the other entries' ([`ENTRY_NAMES`]).
+            fn records(&self) -> i64 {
+                self.entries[..4].iter().sum()
+            }
+            fn singles(&self) -> i64 {
+                self.entries[4..].iter().sum()
+            }
         }
         let mut labels: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
         let mut all = Sum::default();
@@ -322,7 +358,9 @@ impl ProfileReport {
             for s in [labels.entry((o.label, o.what)).or_default(), &mut all] {
                 s.ops += 1;
                 s.req.add(&req);
-                s.records += m.sums[What::Records as usize] as i64;
+                for (e, w) in s.entries.iter_mut().zip(ENTRY_SUMS) {
+                    *e += m.sums[w as usize] as i64;
+                }
                 s.room += m.sums[What::Room as usize] as i64;
                 s.rest += rest;
             }
@@ -336,14 +374,16 @@ impl ProfileReport {
             out,
             "\nWhich requests the mover's time went to: on each op's unit that worked longest (as \
              above), its requests counted from the trace ({} ops). B's cost is per request more than \
-             per byte. Its sums there: expanding records and issuing them {:.2} ms, single entries and \
-             stepping through the list {:.2} ms, waiting for room for more reads {:.2} ms.\n\n\
+             per byte. Its sums there: records, read from the list, expanded and issued {:.2} ms; entries \
+             of their own {:.2} ms; waiting for room for more reads {:.2} ms; in no sum and no stamp \
+             {:.2} ms.\n\n\
              | request | how many | share | entries of their own | in records |\n\
              |---|--:|--:|--:|--:|",
             all.ops,
-            ms(all.records),
-            ms(all.rest),
+            ms(all.records()),
+            ms(all.singles()),
             ms(all.room),
+            ms(all.rest),
         );
         for (k, name) in Requests::SIZES.iter().enumerate() {
             let n = all.req.sizes[k];
@@ -366,24 +406,33 @@ impl ProfileReport {
             all.req.credits,
             all.req.credits
         );
+        self.entry_costs(
+            out,
+            &all.req.timed,
+            &all.req.timed_steps,
+            &all.entries,
+            all.room,
+            reads,
+        );
         let mut v: Vec<_> = labels.into_iter().collect();
-        v.sort_by_key(|(_, s)| std::cmp::Reverse(s.records + s.rest));
+        v.sort_by_key(|(_, s)| std::cmp::Reverse(s.records() + s.singles() + s.rest));
         out.push_str(
-            "\nThe classes of ops whose records and single entries took B longest, on that unit:\n\n\
-             | ops | how many | records ms | single entries ms | room ms | reads to 64 B | to 1 KB | \
-             to a tile | larger | plain reads | L1 moves | copies | credits |\n\
-             |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
+            "\nThe classes of ops whose records and entries took B longest, on that unit:\n\n\
+             | ops | how many | records ms | entries of their own ms | room ms | in no sum ms | reads \
+             to 64 B | to 1 KB | to a tile | larger | plain reads | L1 moves | copies | credits |\n\
+             |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
         );
         for ((label, what), s) in v.into_iter().take(12) {
             let r = &s.req;
             let _ = writeln!(
                 out,
-                "| {} ({what}) | {} | {:.2} | {:.2} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} ({what}) | {} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 named(label),
                 s.ops,
-                ms(s.records),
-                ms(s.rest),
+                ms(s.records()),
+                ms(s.singles()),
                 ms(s.room),
+                ms(s.rest),
                 r.sizes[0],
                 r.sizes[1],
                 r.sizes[2],
@@ -396,6 +445,78 @@ impl ProfileReport {
         }
     }
 }
+
+impl ProfileReport {
+    /// What an entry of each kind costs core B, measured: the rows' entry sums over the entries the
+    /// trace gives the same units (`entries`, `steps`: [`Requests::timed`], [`Requests::timed_steps`]),
+    /// and the wait for room over the GDDR reads (`reads`). Answers "is B slow per request, or is the
+    /// memory behind?" without a rate measured elsewhere.
+    fn entry_costs(
+        &self,
+        out: &mut String,
+        entries: &[u64; super::TIMED],
+        steps: &[u64; super::TIMED],
+        cycles: &[i64; super::TIMED],
+        room: i64,
+        reads: u64,
+    ) {
+        if cycles.iter().all(|&c| c == 0) {
+            return;
+        }
+        let ms = |v: i64| v as f64 * self.us(1) / 1e3;
+        let _ = writeln!(
+            out,
+            "\nWhat an entry costs B, measured: on the same units, each entry's own time (from reading \
+             it out of the list to its end, less what the other sums count inside it) over the entries \
+             the trace gives them. A record's is its start and all its moves; `a move` is its time over \
+             the moves it expands to. Waiting for room is apart: {:.2} ms, {:.0} cycles a GDDR read.\n\n\
+             | entries | how many | moves | ms | cycles an entry | cycles a move | us a move |\n\
+             |---|--:|--:|--:|--:|--:|--:|",
+            ms(room),
+            room as f64 / reads.max(1) as f64,
+        );
+        // Records are timed in every profile with the sums; entries of their own only with the
+        // per-entry meter (`trace_mode::ENTRIES`), which then costs every entry.
+        let metered = cycles[4..].iter().any(|&c| c != 0);
+        for (k, name) in ENTRY_NAMES.iter().enumerate() {
+            let (n, m, c) = (entries[k], steps[k], cycles[k]);
+            if n == 0 && c == 0 || k >= 4 && !metered {
+                continue;
+            }
+            let each = |d: u64| c as f64 / d.max(1) as f64;
+            let _ = writeln!(
+                out,
+                "| {name} | {n} | {m} | {:.2} | {:.0} | {:.0} | {:.3} |",
+                ms(c),
+                each(n),
+                each(m),
+                each(m) * self.us(1),
+            );
+        }
+        let timed: u64 = entries.iter().sum();
+        if metered {
+            let _ = writeln!(
+                out,
+                "\n**Measured with the per-entry meter on** (`TT_PROFILE_ENTRIES=1`): it costs B ~{METER_CYCLES} \
+                 cycles an entry, ~{METER_INSIDE} of them inside each entry's own time above, so these \
+                 {timed} entries ran ~{:.2} ms longer on this path, and ops bound by their entries ran up \
+                 to ~50% slower than without it. Take op times from a run without it.",
+                ms((METER_CYCLES * timed) as i64)
+            );
+        } else {
+            out.push_str(
+                "\nEntries of their own are not timed in this run (`TT_PROFILE_ENTRIES=1` times them, at a \
+                 cost to every entry); their time is in no sum.\n",
+            );
+        }
+    }
+}
+
+/// What the per-entry meter (`tt_isa::dm::trace_mode::ENTRIES`) costs B an entry, and how much of it
+/// falls inside the entry's own time: a plain read alone, 194 cycles without it (run `1797805396`),
+/// 219 of its own and 69 between entries with it (`step403_mover_totals`, card 0, run `1797911830`).
+const METER_CYCLES: u64 = 94;
+const METER_INSIDE: u64 = 25;
 
 #[cfg(test)]
 mod tests {
