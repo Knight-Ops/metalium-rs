@@ -88,8 +88,13 @@ pub enum Detail {
     Release = 3,
 }
 
-/// The profile details, in [`Detail`]'s order: what a trace op's stamp counts are indexed by.
-pub const DETAILS: usize = 4;
+/// The profile details, in [`Detail`]'s order, then [`Detail::Ops`] with NC's entry log (tile
+/// counters at the default detail, [`ProfileOptions::stamp_column`]): what a trace op's stamp counts
+/// are indexed by.
+pub const DETAILS: usize = 5;
+
+/// [`ProfileOptions::stamp_column`] of [`Detail::Ops`] with tile counters: its stamps, and NC's log.
+pub const OPS_WITH_COUNTERS: usize = 4;
 
 /// The profile mode's settings ([`crate::session::Session::profile_mode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,8 +117,10 @@ pub struct ProfileOptions {
     /// records (`tt_isa::dm::trace_mode::ENTRIES`): what one request costs it, by kind. It costs
     /// ~94 cycles an entry, so ops bound by their entries run slower: off by default.
     pub entries: bool,
-    /// [`Detail::Pipeline`]: the tile counters RISCV NC samples at each pair it is logged for
-    /// ([`CounterTable`], [`NcCounts`]). None by default.
+    /// The tile counters RISCV NC samples at each pair it is logged for ([`CounterTable`],
+    /// [`NcCounts`]), in [`Detail::Ops`] or [`Detail::Pipeline`]. None by default. At the default
+    /// detail they add NC's entry log and nothing to B's stamps, so an op too big for a window in
+    /// the pipeline detail (its batches' stamps) can still be counted.
     pub counters: Option<CounterTable>,
 }
 
@@ -287,10 +294,12 @@ impl Default for ProfileOptions {
 
 impl ProfileOptions {
     /// The mover's `tt_isa::dm::TRACE` word for this detail. [`Detail::Pipeline`] adds B's credit
-    /// stamps (`trace_mode::CREDITS`) and NC's entry log (`trace_mode::NC_LOG`).
+    /// stamps (`trace_mode::CREDITS`) and NC's entry log (`trace_mode::NC_LOG`); tile counters at
+    /// [`Detail::Ops`] add the log alone.
     pub fn trace_mode(&self) -> u32 {
         use tt_isa::dm::trace_mode as m;
         let detail = match self.detail {
+            Detail::Ops if self.counters.is_some() => m::OPS | m::NC_LOG,
             Detail::Ops => m::OPS,
             Detail::Pipeline => m::OPS | m::CREDITS | m::NC_LOG,
             Detail::Full => m::FULL,
@@ -302,6 +311,24 @@ impl ProfileOptions {
             (true, true) => m::TOTALS | m::ENTRIES,
         };
         detail | totals
+    }
+
+    /// Whether RISCV NC keeps its entry log (`tt_isa::dm::nc_log`), and the tile counters with it:
+    /// the pipeline detail, or counters at the default detail.
+    pub fn logs_nc(&self) -> bool {
+        match self.detail {
+            Detail::Pipeline => true,
+            Detail::Ops => self.counters.is_some(),
+            Detail::Full | Detail::Release => false,
+        }
+    }
+
+    /// The column of a trace op's stamp counts ([`DETAILS`]) a replay's window is sized by.
+    pub fn stamp_column(&self) -> usize {
+        match self.detail {
+            Detail::Ops if self.counters.is_some() => OPS_WITH_COUNTERS,
+            d => d as usize,
+        }
     }
 
     /// Whether B keeps its sums: the other details stamp what the sums count, or use the log the
@@ -3664,7 +3691,7 @@ impl Profiler {
                             }
                         }
                     }
-                    if detail == Detail::Pipeline {
+                    if self.options.logs_nc() {
                         t.pipelines(units, lo, hi);
                     }
                     // This replay's units by op, for what its barriers cost with nobody late.
@@ -7375,6 +7402,38 @@ mod tests {
     }
 
     /// The two batches' role times: T0's wait, ready and pop, then T2's wait, reserved and push.
+    /// Tile counters at the default detail arm NC's log and nothing else of the pipeline detail's,
+    /// and size a replay's window by their own column; without counters the detail is as it was.
+    #[test]
+    fn counters_at_the_default_detail_add_nc_log_alone() {
+        use tt_isa::dm::trace_mode as m;
+        let counted = |detail, counters| ProfileOptions {
+            detail,
+            counters,
+            ..ProfileOptions::default()
+        };
+        let table = CounterTable::named("compute").ok();
+        let ops = counted(Detail::Ops, table);
+        assert_eq!(ops.trace_mode() & !m::TOTALS, m::OPS | m::NC_LOG);
+        assert!(ops.logs_nc());
+        assert_eq!(ops.stamp_column(), OPS_WITH_COUNTERS);
+        let plain = counted(Detail::Ops, None);
+        assert_eq!(plain.trace_mode() & !m::TOTALS, m::OPS);
+        assert!(!plain.logs_nc());
+        assert_eq!(plain.stamp_column(), Detail::Ops as usize);
+        let pipe = counted(Detail::Pipeline, table);
+        assert_eq!(
+            pipe.trace_mode() & !m::TOTALS,
+            m::OPS | m::CREDITS | m::NC_LOG
+        );
+        assert!(pipe.logs_nc() && counted(Detail::Pipeline, None).logs_nc());
+        assert_eq!(pipe.stamp_column(), Detail::Pipeline as usize);
+        for d in [Detail::Full, Detail::Release] {
+            assert!(!counted(d, None).logs_nc());
+            assert_eq!(counted(d, None).stamp_column(), d as usize);
+        }
+    }
+
     const ROLE_TIMES: [u64; 12] = [128, 192, 224, 128, 160, 256, 256, 320, 352, 256, 288, 384];
 
     /// A pair's credits (reserve, then push, per batch) join the roles' tables in order, each

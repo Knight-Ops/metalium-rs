@@ -336,12 +336,12 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// (`ProfileOptions::totals`), `TT_PROFILE_ENTRIES=1` to have it time every list entry by kind
 /// (`ProfileOptions::entries`; ~94 cycles an entry, so ops bound by entries run slower),
 /// `TT_PROFILE_COUNTERS=<set>` for the tile counters RISCV NC reads at
-/// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`; pipeline detail, which it
-/// implies).
+/// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`), at the default detail
+/// (B's stamps as without them, NC's entry log added) or the pipeline one.
 ///
 /// # Panics
 ///
-/// On a counter set that does not exist, or one asked for beside a detail other than `pipeline`.
+/// On a counter set that does not exist, or one asked for beside `full` or `release`.
 pub fn options_from_env() -> ProfileOptions {
     let counters = std::env::var("TT_PROFILE_COUNTERS").ok().map(|set| {
         tt_kernels::profile_mode::CounterTable::named(&set)
@@ -353,14 +353,12 @@ pub fn options_from_env() -> ProfileOptions {
         Ok("release") => Detail::Release,
         _ => Detail::Ops,
     };
-    let detail = match (counters.is_some(), detail) {
-        (false, d) => d,
-        (true, Detail::Ops | Detail::Pipeline) => Detail::Pipeline,
-        (true, _) => panic!(
-            "TT_PROFILE_COUNTERS reads its counters at the pipeline detail's pairs: \
-             unset TT_PROFILE_DETAIL or make it pipeline"
-        ),
-    };
+    if counters.is_some() && !matches!(detail, Detail::Ops | Detail::Pipeline) {
+        panic!(
+            "TT_PROFILE_COUNTERS reads its counters at NC's logged pairs, in the default detail or \
+             the pipeline one: unset TT_PROFILE_DETAIL or make it pipeline"
+        );
+    }
     ProfileOptions {
         detail,
         push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),

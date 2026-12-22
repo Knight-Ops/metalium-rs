@@ -3546,6 +3546,7 @@ fn op_stamps(
         options(Detail::Release),
     ];
     let mut count = [0u32; DETAILS];
+    debug_assert_eq!(details.len() + 1, DETAILS);
     let mut log_words = 0u32;
     let mut nc_words = 0u32;
     let mut add = |entries: &[[u32; 8]]| {
@@ -3607,6 +3608,10 @@ fn op_stamps(
     }
     count[2] += crate::profile_mode::batch_log_cost(log_words);
     count[2] += crate::profile_mode::nc_log_cost(nc_words);
+    // Tile counters at the default detail: its stamps, and NC's log.
+    let ops = count[Detail::Ops as usize];
+    count[crate::profile_mode::OPS_WITH_COUNTERS] =
+        ops + crate::profile_mode::nc_log_cost(nc_words);
     count.map(|c| c + fetches + waits)
 }
 
@@ -4175,7 +4180,7 @@ impl<T: Transport> Session<T> {
         let counters = self
             .profiler
             .as_ref()
-            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .filter(|p| p.options.logs_nc())
             .and_then(|p| p.options.counters);
         let profile_generation = (self.units[0]
             .resident
@@ -4421,26 +4426,28 @@ impl<T: Transport> Session<T> {
             (events, _) => events?,
         };
         // The pipeline detail's batch log (`dm::BATCH_LOG`), read with the stamps that name its
-        // records and emptied for the next.
+        // records and emptied for the next; and NC's entry log, in that detail or with tile
+        // counters at the default one (whose `BATCH_LOG` holds B's sums instead).
         let events = match profiler.as_ref() {
-            Some(pr)
-                if pr.options.detail == crate::profile_mode::Detail::Pipeline
-                    && units[u].mover.is_some() =>
-            {
-                let used = dev
-                    .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
-                    .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
-                let mut bytes = vec![0u8; used as usize * 4];
-                if used > 0 {
-                    dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
-                    dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
-                }
-                let log: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                    .collect();
-                let events = crate::profile_mode::splice_batch_log(events, &log);
-                // And NC's entry log, placed on the counter as it reads now.
+            Some(pr) if pr.options.logs_nc() && units[u].mover.is_some() => {
+                let events = if pr.options.detail == crate::profile_mode::Detail::Pipeline {
+                    let used = dev
+                        .read32(r.window(), tile, tt_isa::dm::BATCH_LOG)?
+                        .min(tt_isa::dm::BATCH_LOG_WORDS - 1);
+                    let mut bytes = vec![0u8; used as usize * 4];
+                    if used > 0 {
+                        dev.read(r.window(), tile, tt_isa::dm::BATCH_LOG + 4, &mut bytes)?;
+                        dev.write32(r.window(), tile, tt_isa::dm::BATCH_LOG, 0)?;
+                    }
+                    let log: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    crate::profile_mode::splice_batch_log(events, &log)
+                } else {
+                    events
+                };
+                // NC's entry log, placed on the counter as it reads now.
                 let (log, lost) = take_nc_log(dev, r.window(), tile)?;
                 if log.is_empty() && lost == 0 {
                     events
@@ -6646,7 +6653,7 @@ impl<T: Transport> Session<T> {
         let counters = self
             .profiler
             .as_ref()
-            .filter(|p| p.options.detail == crate::profile_mode::Detail::Pipeline)
+            .filter(|p| p.options.logs_nc())
             .and_then(|p| Some((p.options.counters?, p.counter_generation)));
         let Session {
             dev,
@@ -10723,7 +10730,7 @@ impl<T: Transport> Session<T> {
         let detail = self
             .profiler
             .as_ref()
-            .map_or(0, |p| p.options.detail as usize);
+            .map_or(0, |p| p.options.stamp_column());
         let (ops, unit_barriers) = self
             .traces
             .get(&id.0)

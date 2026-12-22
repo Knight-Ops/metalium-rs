@@ -564,8 +564,10 @@ The profile knows when each step began and ended, and what the mover did meanwhi
 whether the math engine was computing or stalled.
 
 The chip's hardware counters answer part of this, for traced ops. `TT_PROFILE_COUNTERS=<set>` has each tile's writer core read
-a few counters as it takes an op's writer section and again once that op's writes have landed. It implies the pipeline detail.
-summary.md then gives a table by label, each counter as a share of the cycles between the two reads, and counters.tsv gives the
+a few counters as it takes an op's writer section and again once that op's writes have landed. It works at the default detail,
+which adds only the writer core's log to what B stamps, so an op whose batches would outrun the pipeline detail's window (a
+long attention op: each batch is stamped) is still counted; with `TT_PROFILE_DETAIL=pipeline` the same counts come beside the
+batches. summary.md then gives a table by label, each counter as a share of the cycles between the two reads, and counters.tsv gives the
 same by unit. A bank shows one counter at a time, so a set holds one counter a bank and a question may need two runs:
 
 - `compute`: whether the math unit was busy, whether it had its operands, and how often the math thread's next instruction
