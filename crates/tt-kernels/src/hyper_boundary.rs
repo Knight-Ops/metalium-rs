@@ -1189,7 +1189,6 @@ fn group_up(
     bl: &[std::ops::Range<usize>],
     at: &Slots,
 ) -> Result<Vec<Job>> {
-    use crate::tile_op::{self, matmul::Schedule};
     let refuse = |what: &str| TensorError::Shape(format!("a hyper boundary's read: no {what}"));
     let (up, up_chunk) = mix.up.ok_or_else(|| refuse("up"))?;
     let low = out.low.as_ref().ok_or_else(|| refuse("low"))?;
@@ -1203,7 +1202,13 @@ fn group_up(
         )));
     }
     let read = Read::new(streams, rows, mix.math)?;
+    let rf = MixRoute {
+        route: mix.route,
+        fidelity: mix.fidelity,
+    };
     let mut jobs: Vec<Job> = vec![Vec::new(); tiles.len()];
+    // The widest up product that fits ([`widest`]): found once, at the first member's block.
+    let fitted = std::cell::Cell::new(None);
     for (g, group) in p.groups.iter().enumerate() {
         let r = wave * p.groups.len() + g;
         if r >= p.rows.min(rt) {
@@ -1224,48 +1229,169 @@ fn group_up(
             let own = [tiles[u]];
             let locate =
                 |g: usize| -> Result<(usize, u64)> { Ok((0, at.y + g as u64 * TILE_SLOT)) };
-            for s in 0..streams {
-                let col = s * tps + blk.start;
-                let mut w = up.tensor_ref();
-                // `up`'s columns `col..col + n`: its tile `(kk, j)` is `first + kk ct + j` in either
-                // layout (interleaved or by column), so the product over `n` columns from there.
-                w.first += col as u32;
-                let mut op = tile_op::matmul(
-                    tile_op::matmul::Side {
-                        at: a.tensor_ref(),
-                        transposed: false,
-                        elem: Elem::F32,
-                        live_rows: false,
-                    },
-                    tile_op::matmul::Side {
-                        at: w,
-                        transposed: false,
-                        elem: up.elem,
-                        live_rows: false,
-                    },
-                    [here, up.rows, n * 32],
-                    mix.route,
-                    mix.fidelity,
-                    false,
-                    None,
-                    Schedule::BlockStream {
-                        tiles: [1, up_chunk, n],
-                    },
-                    crate::matmul::Out::Fp32,
-                )?;
-                let dest = into.cols_view(col * 32, n * 32)?;
-                if let Some(first) = op.results.first_mut() {
-                    first.layout = tile_op::Layout::Tiles(dest.tensor_ref());
+            let product = |col: usize, n: usize| {
+                let dest = into.cols_view(col * 32, n * 32)?.tensor_ref();
+                up_product(a.tensor_ref(), here, up, up_chunk, &rf, col, n, dest)
+            };
+            // At the model's width the block's 22 columns did not fit (run `1797950419`):
+            // [`up_width`], found once.
+            let width = match fitted.get() {
+                Some(w) => w,
+                None => {
+                    let dest = into.tensor_ref();
+                    let w = up_width(a.tensor_ref(), here, up, up_chunk, &rf, n, dest)?
+                        .ok_or_else(|| {
+                            TensorError::Shape(format!(
+                                "a hyper boundary's up: not one of {n} columns fits L1 below \
+                                 the boundary's blocks"
+                            ))
+                        })?;
+                    fitted.set(Some(w));
+                    w
                 }
-                let (parts, _) = op.jobs_described(1, crate::tensor::Overlap::Off, 0)?;
-                for mut part in parts {
-                    copy_a(&mut part, x0, &own, 0, &locate)?;
-                    job.extend(part);
+            };
+            for s in 0..streams {
+                let mut done = 0;
+                while done < n {
+                    let w = width.min(n - done);
+                    for mut part in product(s * tps + blk.start + done, w)? {
+                        copy_a(&mut part, x0, &own, 0, &locate)?;
+                        job.extend(part);
+                    }
+                    done += w;
                 }
             }
         }
     }
     Ok(jobs)
+}
+
+/// `up`'s product over `n` of its columns from `col` for one tile row `a` (`here` rows of
+/// `low`), into `dest`.
+#[allow(clippy::too_many_arguments)]
+fn up_product(
+    a: record::TensorRef,
+    here: usize,
+    up: &DramTensor,
+    up_chunk: usize,
+    mix: &MixRoute,
+    col: usize,
+    n: usize,
+    dest: record::TensorRef,
+) -> Result<Vec<Job>> {
+    use crate::tile_op::{self, matmul::Schedule};
+    let mut w = up.tensor_ref();
+    // `up`'s columns `col..col + n`: its tile `(kk, j)` is `first + kk ct + j` in either layout
+    // (interleaved or by column), so the product over `n` columns from there.
+    w.first += col as u32;
+    let mut op = tile_op::matmul(
+        tile_op::matmul::Side {
+            at: a,
+            transposed: false,
+            elem: Elem::F32,
+            live_rows: false,
+        },
+        tile_op::matmul::Side {
+            at: w,
+            transposed: false,
+            elem: up.elem,
+            live_rows: false,
+        },
+        [here, up.rows, n * 32],
+        mix.route,
+        mix.fidelity,
+        false,
+        None,
+        Schedule::BlockStream {
+            tiles: [1, up_chunk, n],
+        },
+        crate::matmul::Out::Fp32,
+    )?;
+    if let Some(first) = op.results.first_mut() {
+        first.layout = tile_op::Layout::Tiles(dest);
+    }
+    op.jobs_described(1, crate::tensor::Overlap::Off, 0)
+        .map(|(parts, _)| parts)
+}
+
+/// A product's route and fidelity.
+pub(crate) struct MixRoute {
+    pub route: crate::matmul::SrcRoute,
+    pub fidelity: crate::matmul::Fidelity,
+}
+
+/// The widest of a member's `n` columns up's product lowers in the arena as it stands (below the
+/// boundary's blocks, [`below`]): `n`, else `n` in 2, 3, ... even pieces, the first whose width
+/// fits; `None` where not one column fits. Its output sets are two of `width` FP32 tiles, so the
+/// width is what L1 bounds; each output tile's `K` chain is the same at any width, so the bits
+/// are too. A refusal other than L1's room is returned as it is.
+fn up_width(
+    a: record::TensorRef,
+    here: usize,
+    up: &DramTensor,
+    up_chunk: usize,
+    mix: &MixRoute,
+    n: usize,
+    dest: record::TensorRef,
+) -> Result<Option<usize>> {
+    let cap = match UP_WIDTH.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => n,
+        c => c,
+    };
+    let mut last = None;
+    for pieces in 1..=n {
+        let w = n.div_ceil(pieces);
+        if Some(w) == last || w > cap {
+            continue;
+        }
+        last = Some(w);
+        match up_product(a, here, up, up_chunk, mix, 0, w, dest) {
+            Ok(_) => return Ok(Some(w)),
+            Err(TensorError::Shape(e)) if e.contains("does not fit the") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+static UP_WIDTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A gate's: up's products at most `cap` columns wide (`0`: as wide as fit, [`up_width`]), so
+/// that a small shape splits its members' blocks as the model's does. Read as a wave's up is
+/// built.
+#[doc(hidden)]
+pub fn probe_up_width(cap: usize) {
+    UP_WIDTH.store(cap, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`up_width`] for a boundary in groups of `k` (its first member's block, the widest) over
+/// `low` (`[rows, R]`): what the session checks before it takes the boundary
+/// (`Session::hyper_boundary_refusal`).
+pub fn up_fits(
+    b: &Boundary,
+    k: usize,
+    low: &DramTensor,
+    up: &DramTensor,
+    up_chunk: usize,
+    route: crate::matmul::SrcRoute,
+    fidelity: crate::matmul::Fidelity,
+) -> Result<Option<usize>> {
+    let (streams, tps) = b.shape()?;
+    let n = blocks(tps, k)[0].len();
+    let at = slots(streams, n.max(1))?;
+    let a = low.rows_view(0, low.rows.min(32))?;
+    let mix = MixRoute { route, fidelity };
+    below(at.base, || {
+        up_width(
+            a.tensor_ref(),
+            a.rows,
+            up,
+            up_chunk,
+            &mix,
+            n,
+            low.tensor_ref(),
+        )
+    })
 }
 
 static REVERSED_FOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

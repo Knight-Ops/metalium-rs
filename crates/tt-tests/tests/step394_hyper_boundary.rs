@@ -843,6 +843,22 @@ fn the_read_is_the_compositions_bits() {
                 "weights at {rows} rows, k {k}"
             );
         }
+        // A member's block in up's products of at most 2 columns (blocks of 3, 3 and 2 at
+        // groups of 3), as the model's 22 are split where L1 holds no more: the same bits.
+        let i = inputs(64, 36);
+        let (x, xn) = composed(s, &i);
+        let (mixed, weights) = composed_read(s, &i, &xn, &w);
+        tt_kernels::hyper_boundary::probe_up_width(2);
+        let split = fused_read(s, &i, 3, &w);
+        tt_kernels::hyper_boundary::probe_up_width(0);
+        let ([fx, fmixed, fweights], _) = split.expect("placed");
+        assert_eq!(first_difference(&fx, &x), None, "x', up split");
+        assert_eq!(first_difference(&fmixed, &mixed), None, "mixed, up split");
+        assert_eq!(
+            first_difference(&fweights, &weights),
+            None,
+            "weights, up split"
+        );
         let i = inputs(64, 35);
         let (_, xn) = composed(s, &i);
         let (mixed, _) = composed_read(s, &i, &xn, &w);
@@ -854,6 +870,65 @@ fn the_read_is_the_compositions_bits() {
             first_difference(&fmixed, &mixed).is_some(),
             "the streams summed in another order"
         );
+        s.set_block_stream(BlockStream::Auto);
+    });
+}
+
+/// Qwen4-35B-A3B's boundary at a 1,024-row prefill chunk (4 streams of 2,048, a rank of 256,
+/// BFP8 weights) with the `K` chunks the card chose for its products (run `1797950419`'s pinned
+/// blocks: down's 16 tiles, up's 2), every wave lowered and none run: the op the card refused
+/// ("matmul out, set 1 (91520 bytes) does not fit the 297664-byte L1 arena") lowers, groups of 3
+/// and 5, and the session takes it. The claim behind it: at groups of 3 a member's whole block
+/// of 22 columns does not fit up's output sets below the boundary's blocks, so up runs narrower
+/// products (`hyper_boundary::up_width`).
+#[test]
+fn the_models_footprint_lowers() {
+    const ROWS: usize = 1024;
+    const H_MODEL: usize = 2048;
+    const R_MODEL: usize = 256;
+    with_session(120, |s| {
+        let bfp8 = Elem::Packed(tt_isa::format::TileFormat::BFP8);
+        let w = S * H_MODEL;
+        let x = s.empty(ROWS, w, Elem::F32).unwrap();
+        let y = s.empty(ROWS, H_MODEL, Elem::F32).unwrap();
+        let wt = s.empty(ROWS, S, Elem::F32).unwrap();
+        let scale = s.empty(1, w, Elem::F32).unwrap();
+        let down = s.empty(w, R_MODEL, bfp8).unwrap();
+        let inject = s.empty(w, S, bfp8).unwrap();
+        let up = s.empty(R_MODEL, w, bfp8).unwrap();
+        let low = s.empty(ROWS, R_MODEL, Elem::F32).unwrap();
+        let b = Boundary {
+            x: &x,
+            y: &y,
+            w: &wt,
+            scale: &scale,
+            eps: EPS,
+        };
+        let mix = || MixAsk {
+            down: &down,
+            inject: Some(&inject),
+            up: Some(&up),
+            route: SrcRoute::Tf32FromFp32,
+            fidelity: Fidelity::HiFi4,
+        };
+        // Down's `K` chunk 16 (up's clamped to its 8 tiles), then up's 2: the card's two.
+        for block in [[2, 16, 5], [9, 2, 9]] {
+            s.set_block_stream(BlockStream::Fixed(block));
+            for k in [3, 5] {
+                let refused = s.hyper_boundary_refusal(&b, k, Some(&mix())).unwrap();
+                assert_eq!(refused, None, "taken, groups of {k}, block {block:?}");
+                let lowered = s.hyper_boundary_lowers(&b, k, Some(mix())).unwrap();
+                assert_eq!(lowered, None, "lowered, groups of {k}, block {block:?}");
+            }
+        }
+        // The card's refusal, on the host: a member's 22 columns at groups of 3 do not fit.
+        let route = SrcRoute::edges(low.format(), up.format()).expect("a route");
+        let width =
+            tt_kernels::hyper_boundary::up_fits(&b, 3, &low, &up, 2, route, Fidelity::HiFi4)
+                .unwrap()
+                .expect("a width");
+        eprintln!("up's products at groups of 3, K chunk 2: {width} of 22 columns");
+        assert!(width < 22, "the whole block of 22 fits after all");
         s.set_block_stream(BlockStream::Auto);
     });
 }

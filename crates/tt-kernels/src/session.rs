@@ -11870,10 +11870,26 @@ impl<T: Transport> Session<T> {
                     tensor::Elem::F32,
                 )?;
                 let block = self.product_block(&low, up, ask.route, ask.fidelity, RESET_BUDGET);
+                // Its output sets a member's columns wide, below the boundary's blocks: the
+                // widest that fits (`hb::up_fits`), as the op lowers it (down's route and
+                // fidelity: `hb::Mix`).
+                let width = match &block {
+                    Ok(Some((block, ..))) => {
+                        hb::up_fits(b, k, &low, up, block[1], route, fidelity).map(Some)
+                    }
+                    _ => Ok(None),
+                };
                 self.dram_state()?.alloc.free(&low.placement);
-                match block? {
-                    Some((block, ..)) => Some(block[1]),
-                    None => {
+                match (block?, width?) {
+                    (Some((block, ..)), Some(Some(_))) => Some(block[1]),
+                    (Some((block, ..)), _) => {
+                        return Ok(Err(format!(
+                            "up's product (K chunk {}, {:?}) fits not one column of a member's \
+                             block in L1 below the boundary's blocks",
+                            block[1], up.elem
+                        )))
+                    }
+                    (None, _) => {
                         return Ok(Err(format!(
                             "up's product ([{}, {}] @ [{}, {}], {:?}) takes no 2-D block",
                             b.x.rows, ask.down.cols, up.rows, up.cols, up.elem
@@ -11899,9 +11915,43 @@ impl<T: Transport> Session<T> {
         k: usize,
         mix: Option<crate::hyper_boundary::MixAsk>,
     ) -> Result<Option<crate::hyper_boundary::Written>, TensorError> {
+        Ok(self.hyper_boundary_as(b, k, mix, false)?.ok())
+    }
+
+    /// Lower every wave of [`Session::hyper_boundary`]'s ops here and run none: `Ok(None)` where
+    /// all of them lower, else why it would compose (`hyper_plan`'s refusal) or the op's error
+    /// (an L1 set that does not fit, say). A gate at a model's footprint asks this, so that what
+    /// would refuse on the card refuses on the host first.
+    pub fn hyper_boundary_lowers(
+        &mut self,
+        b: &crate::hyper_boundary::Boundary,
+        k: usize,
+        mix: Option<crate::hyper_boundary::MixAsk>,
+    ) -> Result<Option<String>, TensorError> {
+        match self.hyper_boundary_as(b, k, mix, true) {
+            Ok(Ok(out)) => {
+                for t in out.tensors() {
+                    self.dram_state()?.alloc.free(&t.placement);
+                }
+                Ok(None)
+            }
+            Ok(Err(why)) => Ok(Some(why)),
+            Err(TensorError::Shape(e)) => Ok(Some(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn hyper_boundary_as(
+        &mut self,
+        b: &crate::hyper_boundary::Boundary,
+        k: usize,
+        mix: Option<crate::hyper_boundary::MixAsk>,
+        dry: bool,
+    ) -> Result<Result<crate::hyper_boundary::Written, String>, TensorError> {
         use crate::hyper_boundary as hb;
-        let Ok((p, chosen)) = self.hyper_plan(b, k, mix.as_ref())? else {
-            return Ok(None);
+        let (p, chosen) = match self.hyper_plan(b, k, mix.as_ref())? {
+            Ok(plan) => plan,
+            Err(why) => return Ok(Err(why)),
         };
         let tiles: Vec<(u8, u8)> = self
             .units
@@ -11945,6 +11995,9 @@ impl<T: Transport> Session<T> {
         let run = |s: &mut Self| -> Result<(), TensorError> {
             // Job `j` on unit `j`: each op reads what the one before left in its unit's L1.
             let submit = |s: &mut Self, jobs, desc| {
+                if dry {
+                    return Ok(());
+                }
                 s.pin_first = true;
                 let queued = s.submit_jobs_on(jobs, desc, tiles.len(), RESET_BUDGET);
                 s.pin_first = false;
@@ -11992,6 +12045,9 @@ impl<T: Transport> Session<T> {
             free(self, &out);
             return Err(e);
         }
+        if dry {
+            return Ok(Ok(out));
+        }
         if whole {
             // The read's intermediates: given back once their readers ran.
             for t in [out.low.take(), out.injected.take(), out.gated.take()]
@@ -12004,7 +12060,7 @@ impl<T: Transport> Session<T> {
         for t in out.tensors() {
             t.set_pad(tensor::Pad::Undefined);
         }
-        Ok(Some(out))
+        Ok(Ok(out))
     }
 
     /// Copy complete F32 Y/X planes from a W/Z rectangle, preserving raw bits.
