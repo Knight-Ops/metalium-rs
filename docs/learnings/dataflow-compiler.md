@@ -39,6 +39,9 @@ Every principle also says what would **overturn** it. To change a principle, rec
 - Within a core, reads, compute and writes overlap through credits and double-buffered L1 halves (`Session::enable_dram`, [streaming-dataflow-architecture.md](streaming-dataflow-architecture.md)).
 - Traces remove host dispatch.
 - The residency planner keeps graph-internal tensors in L1 and writes producers' outputs into their readers' L1 ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md)).
+  Outside products, time follows entries, not bytes: residency swaps GDDR moves for L1 moves with the same entries
+  (+0.74% on the card for L1 dataflow 1B), so it pays ~0.5 ms/GB, not ~2.3. A residency scheme pays only where it also
+  cuts entries ([failed-approaches.md](failed-approaches.md)).
 - Weight prefetch reads the next product's operand while earlier ops run.
 
 **What it does not do** (survey of 2026-10-27):
