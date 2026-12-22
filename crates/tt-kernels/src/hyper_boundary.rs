@@ -266,6 +266,16 @@ impl Boundary<'_> {
     }
 }
 
+static WITHHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A gate's negative control: each group's first member never credits the next with stream 0's
+/// statistic, so the next waits on a credit that never comes and the op must fail by its deadline,
+/// by name, not hang. Read as a wave is built.
+#[doc(hidden)]
+pub fn probe_withhold_credit(on: bool) {
+    WITHHELD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static REVERSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A gate's negative control: the statistic visits a group's blocks in reverse order, so its
@@ -681,7 +691,10 @@ fn write_and_norm(
                         0,
                     ]
                 };
+                let withheld =
+                    WITHHELD.load(std::sync::atomic::Ordering::Relaxed) && pos == 0 && s == 0;
                 let hand: Vec<[u32; 8]> = match next {
+                    Some(_) if withheld => Vec::new(),
                     Some(n) => vec![credit(n, CARRIED)],
                     None => order[..pos]
                         .iter()

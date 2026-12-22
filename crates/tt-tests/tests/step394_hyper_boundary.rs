@@ -998,3 +998,72 @@ fn through_burn_the_boundary_is_the_models_composition() {
         }
     });
 }
+
+/// A group whose first member withholds a credit (`probe_withhold_credit`: the next member waits
+/// for stream 0's statistic, which never comes) fails by its deadline, by name, instead of hanging.
+/// On silicon the session then runs the boundary again: the composition's bits, every credit
+/// word back at zero (ttsim does not model recovering a stalled tile: divergence row 16).
+#[test]
+fn a_withheld_credit_fails_by_name() {
+    with_session(120, |s| {
+        let i = inputs(64, 51);
+        let (r, h) = (i.rows, i.h);
+        let x = s.upload(&floats(&i.x), r, S * h).unwrap();
+        let y = s.upload(&floats(&i.y), r, h).unwrap();
+        let w = s.upload(&floats(&i.w), r, S).unwrap();
+        let scale = s.upload(&floats(&i.scale), 1, S * h).unwrap();
+        let b = Boundary {
+            x: &x,
+            y: &y,
+            w: &w,
+            scale: &scale,
+            eps: EPS,
+        };
+        let t0 = std::time::Instant::now();
+        tt_kernels::hyper_boundary::probe_withhold_credit(true);
+        let stalled = s
+            .hyper_boundary(&b, 3, None)
+            .and_then(|out| s.sync().map(|_| out));
+        tt_kernels::hyper_boundary::probe_withhold_credit(false);
+        let e = match stalled {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a member waiting on a withheld credit ran to the end"),
+        };
+        println!(
+            "MEASURE step394 a withheld credit failed in {:.1} s: {}",
+            t0.elapsed().as_secs_f64(),
+            e.chars().take(300).collect::<String>()
+        );
+        assert!(e.contains("hyper"), "the stall names the op: {e}");
+        #[cfg(feature = "silicon")]
+        {
+            let (want_x, want_xn) = composed(s, &i);
+            let (fx, fxn) = fused(s, &i, 3).expect("placed");
+            assert_eq!(first_difference(&fx, &want_x), None, "x' after a stall");
+            assert_eq!(first_difference(&fxn, &want_xn), None, "xn after a stall");
+            assert!(
+                credit_words(s).iter().all(|w| w.iter().all(|&c| c == 0)),
+                "a credit word left counted after recovery"
+            );
+        }
+    });
+}
+
+#[cfg(feature = "silicon")]
+fn credit_words(s: &mut Session<Transport<'_>>) -> Vec<[u32; tt_isa::dm::CREDIT_WORDS as usize]> {
+    s.sync().unwrap();
+    let tiles = s.tiles();
+    let d = s.device();
+    let w = d.alloc_window(tt_device::tlb::WindowKind::TwoMib).unwrap();
+    let words = tiles
+        .iter()
+        .map(|&t| {
+            std::array::from_fn(|i| {
+                d.read32(&w, t, tt_isa::dm::credit_word(i as u32) as u64)
+                    .unwrap()
+            })
+        })
+        .collect();
+    d.free_window(w);
+    words
+}

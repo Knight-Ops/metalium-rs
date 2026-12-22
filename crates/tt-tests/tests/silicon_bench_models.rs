@@ -3152,6 +3152,27 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 ),
                 Err(e) => eprintln!("{name}, built: GDDR free unknown ({e})"),
             }
+            // What the traces hold (an A/B's "no program-cache growth"): the program cache on the
+            // fullest unit, and each trace's program bytes a unit and stream bytes.
+            for set in g.footprint().unwrap() {
+                let (held, size) = set.cache_held_bytes();
+                eprintln!(
+                    "FOOTPRINT {name}: program cache {held} of {size} bytes on the fullest unit"
+                );
+                for (key, units) in &set.traces {
+                    let most = units
+                        .iter()
+                        .flatten()
+                        .map(|u| u.program_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    let gddr: u64 = units.iter().flatten().map(|u| u.gddr_bytes).sum();
+                    eprintln!(
+                        "FOOTPRINT {name}: {key}: at most {most} program bytes a unit, {gddr} trace \
+                         stream bytes in all"
+                    );
+                }
+            }
             // Program bytes written back since `before`, by the host and by the B movers.
             let restored = |before: (u64, u64), what: &str| {
                 let now = burn_tt::probe_restored_bytes(d).unwrap();
