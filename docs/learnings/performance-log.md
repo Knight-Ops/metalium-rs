@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept](#qwen4-35b-a3b-a-row-gather-reads-a-whole-source-tile-at-once-and-a-staged-tile-not-again-expand-once-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | every materialized `expand`'s gather: 8k prefill -4.7% at 4L, tokens identical, decode flat |
 | [Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed](#units-sharing-a-hyper-connection-boundary-through-l1-peer-reads-big-multicasts-and-a-rows-hand-offs-probed-2026-12-22-card-0) | 2026-12-22 | before one launch a unit for a boundary: peer reads hold at 16 KiB in a column of 4 (34 us for 768 KiB each), concurrent multicasts serialise (multicast weights killed), a hop 1.5 us |
 | [Qwen4-35B-A3B: a short causal convolution as one op, four layers, kept](#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the DeltaNet and PLE convolutions one op each, the window never built: 8k prefill -9.9% at 4L, bit for bit |
 | [Qwen4-35B-A3B: an enqueue's segments built on one thread again, the pipeline's decode step, kept](#qwen4-35b-a3b-an-enqueues-segments-built-on-one-thread-again-the-pipelines-decode-step-kept-2026-12-21-cards-0-and-1) | 2026-12-21 | #178's segment threads removed: 4L pipeline decode 11.13 -> 10.30 ms (-7.4%), stage-0 input write 0.73 -> 0.33 ms, replay 4.31 -> 3.79; builds -6.7 to -8.1%; one card flat; same tokens |
@@ -600,6 +601,47 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a row gather reads a whole source tile at once and a staged tile not again (expand once), four layers, kept (2026-12-22, card 0)
+
+A row gather (`tensor::gather_rows`, which every materialized `expand` is) read 64 face rows an output tile, one
+mover `READ` each, whatever its rows. A broadcast's tiles repeat. Now:
+- **(a)** an output tile whose 32 rows are one aligned source tile's, in order, is one 4 KiB read;
+- **(c)** an output tile whose rows and column a slot of its batch already holds is not read: NC writes the slot again.
+
+Tile rows that repeat are dealt a column at a time, and a batch takes up to half the staging (32 tiles).
+Movement only: the same bytes, the padding claims unchanged (gate `step416_expand_once`). Case (b), a few rows
+repeated down a tile, is left to the mover's pattern records.
+
+**Where it was found.** The residency census of 2026-12-22 found that two expands carried 4,495 of a chunk's
+busiest-unit self `READ_L1`s; the gathers' GDDR reads were 40,004 more. A paper prediction followed: the calibrated plan
+model put all three cases at -13.7 ms a 4L chunk.
+
+**Plans.** The calibrated model, plan `expand-A` (main's gather) against `expand-B`, four layers, c1024, len 9,216:
+- chunk: 142.69 -> 132.17 ms (-10.52 ms, -7.4%);
+- the busiest unit's B path: 124,355 -> 91,853 entries (GDDR reads 49,745 -> 20,663, L1 reads 11,892 -> 8,706);
+- once a chunk: -5.30 ms (the causal mask -2.80, the PLE -2.72);
+- per layer: -5.17 ms, which is -1.72 a DeltaNet layer;
+- decode: flat.
+
+**Card.** Card 0, one binary (gate-only knob `TT_PROBE_EXPAND_ONCE=0` for A, since deleted), Qwen4 first four layers,
+cache 9,216, 1,024-row chunks, pinned blocks, performance contract, 8,192-token prefill, A B B A:
+
+| arm | run | 8k prefill (ms) | decode step (ms) |
+|---|---|--:|--:|
+| A1 | `1797925028` | 1,250.6 | 8.452 |
+| B2 | `1797925124` | 1,191.1 | 8.519 |
+| B3 | `1797925219` | 1,188.1 | 8.431 |
+| A4 | `1797925313` | 1,245.6 | 8.438 |
+
+- The 8k prefill is **1,248.1 -> 1,189.6 ms (-4.69%)**, -7.31 ms a 4L chunk of 156.0.
+- Tokens are identical in all arms, and step305's traced gates pass on the card.
+- Decode is flat: 8.445 against 8.475 ms mean, with B2's 8.519 the outlier.
+- The card gave 70% of the model's -10.5 ms.
+
+At 40 layers, taking the once-a-chunk part as the plan's share (0.503), that is -1.21 ms a DeltaNet layer and
+**~-40 ms a 1,024-row chunk (~3% of ~1.35 s)**. Both kill lines were cleared: at least -1.5 ms a 4L chunk, and at least
+-0.45 ms a DeltaNet layer.
 
 ## Units sharing a hyper-connection boundary through L1: peer reads, big multicasts and a row's hand-offs, probed (2026-12-22, card 0)
 

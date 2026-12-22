@@ -325,7 +325,7 @@ fn the_three_paths_move_the_same_rows_bit_for_bit() {
                 );
                 match path {
                     // At least one entry a face row; whole tile rows in order are read a tile at
-                    // a time (the gather's whole-tile read, `step411_expand_once`).
+                    // a time (the gather's whole-tile read, `step416_expand_once`).
                     Path::Gather if pick == Pick::TileRows => {
                         assert!(8 * entries <= c.face_rows(), "{entries} entries")
                     }

@@ -13013,12 +13013,8 @@ pub fn gather_rows(
     const SIDE: usize = TRANSFER_SIDE_MAX - 2;
     const HALF: usize = GROUP / 2;
     const _: () = assert!(64 + 3 <= SIDE);
-    // `TT_PROBE_EXPAND_ONCE=0` (the A/B's only, deleted after it): main's gather, every tile read
-    // a face row at a time, three tiles a batch.
-    let once = std::env::var("TT_PROBE_EXPAND_ONCE").map_or(true, |v| v != "0");
-    let half = if once { HALF } else { 3 };
     // Packed tiles are not laid out as 32-bit face rows: their tiles are never read whole here.
-    let whole_tiles = once && !matches!(elem, Elem::Packed(_));
+    let whole_tiles = !matches!(elem, Elem::Packed(_));
     // Output tile rows whose rows are alike (the same sources, and both or neither the edge tile
     // row), each named by the first such row: every column's tiles there are the same bytes.
     let class: Vec<usize> = {
@@ -13055,7 +13051,7 @@ pub fn gather_rows(
     // Where tile rows repeat, a unit takes a column's tiles together, so its batches find them
     // staged; else row by row, as the output lies.
     let distinct = class.iter().enumerate().filter(|&(oi, &c)| c == oi).count();
-    let by_column = once && distinct < ort;
+    let by_column = distinct < ort;
     let tile_at = |t: usize| {
         if by_column {
             (t % ort, t / ort)
@@ -13074,7 +13070,7 @@ pub fn gather_rows(
         for t in run {
             let (oi, oj) = tile_at(t);
             let key = (class[oi], oj);
-            let held = once && staged.contains(&key);
+            let held = staged.contains(&key);
             let reads = match (held, whole[oi]) {
                 (true, _) => 0,
                 (false, Some(_)) => 1,
@@ -13087,7 +13083,7 @@ pub fn gather_rows(
                     2 * 32usize.min(rows.len() - oi * 32) + edge
                 }
             };
-            if !held && staged.len() == half || read.len() + reads > SIDE || write.len() + 1 > SIDE
+            if !held && staged.len() == HALF || read.len() + reads > SIDE || write.len() + 1 > SIDE
             {
                 batches.push(TransferBatch {
                     read: std::mem::take(&mut read),
@@ -13096,8 +13092,8 @@ pub fn gather_rows(
                 staged.clear();
                 n = 0;
             }
-            let first_slot = stage + (batches.len() % 2 * half) as u64 * TILE_SLOT;
-            let at = match staged.iter().position(|&s| once && s == key) {
+            let first_slot = stage + (batches.len() % 2 * HALF) as u64 * TILE_SLOT;
+            let at = match staged.iter().position(|&s| s == key) {
                 Some(at) => at,
                 None => {
                     staged.push(key);
