@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1) | 2026-12-23 | `rms_norm_heads` ran on `TtBackend` only, so on `Tt` q / k were copied and `rope` composed: the chunk replay 88.90 -> 86.69 ms (-2.5%), `TtBackend`'s 87.26; decode flat |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
 | [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
@@ -619,6 +620,39 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept (2026-12-23, card 1)
+
+`Tt` (burn-fusion, Qwen4's default) was slower than `TtBackend` at prefill and faster at decode. One commit, one card, matmul
+blocks pinned (`TT_BLOCK_CHOICES`, no block measured in any arm), `Numerics::Performance`, release, cache 9,216, 1,024-row
+chunks, every op of the chunk timed (`--profile`), the same tokens in every arm:
+
+| arm | run | chunk replay, card clock (ms) | ops timed | decode step, card clock (ms) |
+|---|---|--:|--:|--:|
+| `Tt` before | `1798053300` | 88.90 | 304 | 8.55 |
+| `Tt` with the fix | `1798053429` | **86.69** | 295 | 8.57 |
+| `TtBackend` | `1798053568` | 87.26 | 289 | 8.82 |
+
+Unprofiled A B B A (`1798053745` / `1798053814` / `1798053881` / `1798053946`; other builds were running on the host): steady
+8,192-token prefill 840.9 / 850.9 -> 814.2 / 783.4 ms, decode 8.360 / 8.375 -> 8.322 / 8.352 ms. The prefill's gain on the host
+clock is larger than eight chunks of the card's, so the card clock is the figure to quote.
+
+**Cause.** `burn_tt::rms_norm_heads` returned `None` on every backend but `TtBackend`. On `Tt` the q / k heads were copied out as
+rows and normed; rows are not column blocks, so the `rope` after them ran as its composition, `float_cat` copies included. In the
+one full-attention layer of the four that cost 2,071 us for q and k and 132 us for the QSA indexer's q. The fusers won 1.1 ms
+elsewhere, which hid half of it. Both changes landed on 2026-12-22, each measured without the other.
+
+**Fix.** On `Tt` the norm is one operation of the fusion stream wherever the shapes allow it. How a view lies is known only when
+the stream runs, so an operation whose heads turn out not to be blocks norms them as its caller would have. Gate:
+`step422_heads_read_in_place`, which on `Tt` counts the native norms and ropes and compares bits with `TtBackend`.
+
+**Two things that misled.**
+- "kept 0 derived" in the build table was a symptom. The count is of copies made, and `TtBackend` makes them in the capture, so
+  its replays run them: they are the native `rope`'s tables. With the fix `Tt` makes the same 12.
+- The 10 ms a 20-layer chunk first quoted compared two binaries with different matmul blocks.
+
+**Left.** `Tt` spends 157 us more on the QSA mask: burn-fusion 0.22 does not forward `not_equal_elem`, so it runs as
+`equal_elem` then `bool_not`. The 40-layer model was not run.
 
 ## Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass (2026-12-23, cards 0 and 1)
 
