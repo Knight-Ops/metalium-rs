@@ -480,6 +480,10 @@ pub const SMOKE: &[&str] = &[
     // Fused L1-resident hyper-connection residual boundaries (Slice 2 of prefill co-design).
     "step427_hyper_fused::",
     "step428_delta_wy_raw::",
+    // Slice 4 firmware primitives: 2-D repeated copies, chunk-local LOOP, role runtime args.
+    "step429_repeated_copies::",
+    "step430_loop_record::",
+    "step431_role_runtime_args::",
     // RMSNorm up to its scale as one kernel on `Tt` (decode-small-ops.md S3).
     "step195_fused_rms_norm::",
     // RMSNorm's statistic over only the row groups a tile row's rows occupy (decode-small-ops.md S3).

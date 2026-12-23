@@ -130,15 +130,15 @@ fn the_tile_refuses_a_malformed_copy_by_itself() {
         let past = end - 15 * 64;
         let bad = [
             (
-                "word 6 set",
-                [op::COPY_WORDS, SRC, DST, 8, 4, 4, 2, 0],
+                "word 6 set to 1",
+                [op::COPY_WORDS, SRC, DST, 8, 4, 4, 1, 0],
                 dm::error::LENGTH,
                 Mover::B,
             ),
             (
-                "word 7 set",
+                "word 7 set without repetitions",
                 [op::COPY_WORDS, SRC, DST, 8, 4, 4, 0, 64],
-                dm::error::LENGTH,
+                dm::error::OP,
                 Mover::B,
             ),
             (

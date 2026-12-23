@@ -143,8 +143,16 @@ pub const MOP_CFG_VALID: u64 = MAILBOX_BASE + 0x48;
 /// written to the thread's `TENSIX_MOP_CFG_BASE` once its expander is idle.
 pub const MOP_CFG: u64 = MAILBOX_BASE + 0x4C;
 
+/// Four runtime `u32` argument words poked per run (`mailbox::params::PARAMED`, or passed in
+/// `a0..a3` to `FUSED` `.ttinsn` code on T1). Placed in the `0x70..0x80` gap right before
+/// [`PUSH_CYCLES`]. Not part of static `Descriptor::writes` so existing `POKE_RUN` descriptors
+/// stay [`DESCRIPTOR_WORDS`] (19) words.
+pub const ARG_COUNT: u32 = 4;
+pub const ARG: u64 = MAILBOX_BASE + 0x70;
+
 /// Total size the firmware may assume is its own.
-pub const MAILBOX_SIZE: u64 = 0x70;
+pub const MAILBOX_SIZE: u64 = 0x80;
+const _: () = assert!(ARG + 4 * ARG_COUNT as u64 == MAILBOX_BASE + MAILBOX_SIZE);
 
 /// Wall-clock cycles the last run spent pushing instruction words, written by a
 /// `profile` image's runner before it acknowledges, 0 unless its [`TRACE`] has
@@ -242,6 +250,66 @@ pub mod loops {
             (e >> START_BITS) & ((1 << LEN_BITS) - 1),
             (e >> (START_BITS + LEN_BITS)) + 1,
         )
+    }
+}
+
+/// Runtime parameter descriptor table for a cached role program: with [`params::PARAMED`] set in
+/// its length (`PROGRAM_LEN`, a `KERNEL`/`LAUNCH` entry's), the program starts with
+/// `[count, entry_0, ..., entry_{count-1}]` (`1 <= count <= params::MAX`), ahead of any
+/// [`loops`] header and the code. The runner reads [`ARG`]`[0..4]` from its mailbox and applies
+/// each entry on the fly (never writing to `PROGRAM_CACHE`):
+/// - [`params::Kind::ReplaceWord`]: replaces `code[target]` with `ARG[arg_idx]`;
+/// - [`params::Kind::ReplaceLo16`]: replaces low 16 bits of `code[target]` with
+///   `ARG[arg_idx] & 0xffff` (or `>> 16` when `shift16` is true — e.g. `SFPLOADI` hi/lo);
+/// - [`params::Kind::LoopCount`]: overrides `loops[target].count` with `ARG[arg_idx]`
+///   (`1..=LOOP_COUNT_MAX`).
+pub mod params {
+    /// Set in a program length: a parameter header leads the program.
+    pub const PARAMED: u32 = 1 << 28;
+    /// Most parameter entries a program header may hold.
+    pub const MAX: usize = 8;
+    /// Largest runtime loop count accepted for [`Kind::LoopCount`].
+    pub const LOOP_COUNT_MAX: u32 = 4096;
+
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    pub enum Kind {
+        ReplaceWord = 0,
+        ReplaceLo16 = 1,
+        LoopCount = 2,
+    }
+
+    /// Encode one parameter header word: `target` in bits `0..16`, reserved bits `16..25` zero,
+    /// `shift16` in bit `25` (only for [`Kind::ReplaceLo16`]), `arg_idx` (`0..4`) in bits `26..28`,
+    /// `kind` (`0..=2`) in bits `28..31`, bit `31` zero.
+    pub const fn entry(kind: Kind, arg_idx: u32, shift16: bool, target: u32) -> Option<u32> {
+        if arg_idx >= super::ARG_COUNT || target >= (1 << 16) {
+            return None;
+        }
+        if shift16 && !matches!(kind, Kind::ReplaceLo16) {
+            return None;
+        }
+        Some(target | ((shift16 as u32) << 25) | (arg_idx << 26) | ((kind as u32) << 28))
+    }
+
+    /// Decode a parameter header word into `(kind, arg_idx, shift16, target)`.
+    pub const fn decode(e: u32) -> Option<(Kind, u32, bool, u32)> {
+        if (e & (1 << 31)) != 0 || ((e >> 16) & 0x1ff) != 0 {
+            return None;
+        }
+        let target = e & 0xffff;
+        let shift16 = ((e >> 25) & 1) != 0;
+        let arg_idx = (e >> 26) & 3;
+        let kind = match (e >> 28) & 7 {
+            0 => Kind::ReplaceWord,
+            1 => Kind::ReplaceLo16,
+            2 => Kind::LoopCount,
+            _ => return None,
+        };
+        if shift16 && !matches!(kind, Kind::ReplaceLo16) {
+            return None;
+        }
+        Some((kind, arg_idx, shift16, target))
     }
 }
 
@@ -600,6 +668,11 @@ pub mod role {
         }
         pub const fn program_addr(self) -> u64 {
             self.base + (super::PROGRAM_ADDR - super::MAILBOX_BASE)
+        }
+        /// Runtime argument word `k` (`0..ARG_COUNT`) in [`super::ARG`].
+        pub const fn arg(self, k: u32) -> u64 {
+            assert!(k < super::ARG_COUNT, "four runtime argument words");
+            self.base + (super::ARG - super::MAILBOX_BASE) + 4 * k as u64
         }
         pub const fn push_cycles(self) -> u64 {
             self.base + (super::PUSH_CYCLES - super::MAILBOX_BASE)

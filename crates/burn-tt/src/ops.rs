@@ -6805,6 +6805,11 @@ pub fn attention_online<B: burn_backend::Backend>(
     }
     #[cfg(feature = "fusion")]
     if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let dev: &dyn Any = &q.device();
+        let caller_numerics = dev
+            .downcast_ref::<crate::TtDevice>()
+            .and_then(|&d| crate::numerics::numerics(d).ok())
+            .unwrap_or(crate::Numerics::Reference);
         let f = |x: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
             let x: Tensor<crate::Tt, 4> = cast(x.clone())?;
             match x.into_primitive() {
@@ -6830,9 +6835,11 @@ pub fn attention_online<B: burn_backend::Backend>(
                 let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
                     h.get_bool_tensor::<crate::TtBackend>(&ins[3]),
                 );
-                let y = attention_online(&q, &k, &v, &mask, scale, lb, t).unwrap_or_else(|| {
-                    let _charged = crate::report::charge(ATTENTION_COMPOSED);
-                    attention_online_folded(q, k, v, mask, scale, t)
+                let y = crate::numerics::with_numerics(caller_numerics, || {
+                    attention_online(&q, &k, &v, &mask, scale, lb, t).unwrap_or_else(|| {
+                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
+                        attention_online_folded(q, k, v, mask, scale, t)
+                    })
                 });
                 let TensorPrimitive::Float(y) = y.into_primitive() else {
                     unreachable!("a float attention")

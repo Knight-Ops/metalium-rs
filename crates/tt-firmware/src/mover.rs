@@ -206,7 +206,17 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
     while i < n {
         let a = at + i as u64 * dm::ENTRY_BYTES;
         let head = rd(a);
-        i += record::len(head) as u32;
+        let step = if head == op::LOOP {
+            let body = rd(a + 8);
+            let deltas = rd(a + 12);
+            if body > dm::TRACE_CHUNK_ENTRIES || deltas > dm::LOOP_DELTA_ENTRIES_MAX {
+                break;
+            }
+            1u32 + body + deltas
+        } else {
+            record::len(head) as u32
+        };
+        i = i.wrapping_add(step);
         if head == op::PAIR_CALL {
             let (channel, offset, count) = (rd(a + 4), rd(a + 8), rd(a + 12));
             if after.is_none_or(|after| offset > after) {
@@ -1912,11 +1922,118 @@ const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 /// Run one list entry: plain entries are issued without waiting; a transposed
 /// read waits for its own tile before rearranging it; a kernel or a wait entry
 /// first waits for everything before it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_words(
+    mut src: u32,
+    mut dst: u32,
+    count: u32,
+    src_stride: u32,
+    dst_stride: u32,
+    reps: u32,
+    src_rep: u32,
+    dst_rep: u32,
+    halfwords: bool,
+) {
+    // SAFETY: decode checks every datum of every repetition lies inside the listed arena.
+    unsafe {
+        if halfwords {
+            for _ in 0..reps {
+                let (mut s, mut d) = (src, dst);
+                for _ in 0..count {
+                    let v = core::ptr::read_volatile(s as *const u16);
+                    core::ptr::write_volatile(d as *mut u16, v);
+                    s = s.wrapping_add(src_stride);
+                    d = d.wrapping_add(dst_stride);
+                }
+                src = src.wrapping_add(src_rep);
+                dst = dst.wrapping_add(dst_rep);
+            }
+        } else if src_stride == 4 && dst_stride == 4 && (dst <= src || dst - src >= 16) {
+            for _ in 0..reps {
+                let (mut s, mut d) = (src, dst);
+                let mut n = 0u32;
+                while n + 4 <= count {
+                    let v0 = core::ptr::read_volatile(s as *const u32);
+                    let v1 = core::ptr::read_volatile(s.wrapping_add(4) as *const u32);
+                    let v2 = core::ptr::read_volatile(s.wrapping_add(8) as *const u32);
+                    let v3 = core::ptr::read_volatile(s.wrapping_add(12) as *const u32);
+                    core::ptr::write_volatile(d as *mut u32, v0);
+                    core::ptr::write_volatile(d.wrapping_add(4) as *mut u32, v1);
+                    core::ptr::write_volatile(d.wrapping_add(8) as *mut u32, v2);
+                    core::ptr::write_volatile(d.wrapping_add(12) as *mut u32, v3);
+                    s = s.wrapping_add(16);
+                    d = d.wrapping_add(16);
+                    n += 4;
+                }
+                while n < count {
+                    let v = core::ptr::read_volatile(s as *const u32);
+                    core::ptr::write_volatile(d as *mut u32, v);
+                    s = s.wrapping_add(4);
+                    d = d.wrapping_add(4);
+                    n += 1;
+                }
+                src = src.wrapping_add(src_rep);
+                dst = dst.wrapping_add(dst_rep);
+            }
+        } else {
+            for _ in 0..reps {
+                let (mut s, mut d) = (src, dst);
+                for _ in 0..count {
+                    let v = core::ptr::read_volatile(s as *const u32);
+                    core::ptr::write_volatile(d as *mut u32, v);
+                    s = s.wrapping_add(src_stride);
+                    d = d.wrapping_add(dst_stride);
+                }
+                src = src.wrapping_add(src_rep);
+                dst = dst.wrapping_add(dst_rep);
+            }
+        }
+    }
+}
+
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
-    // NC runs no copy (B's, `reader_only`): refused before decode, which is inlined here, so
-    // NC's image carries none of a copy's checks.
-    if IS_NC && matches!(w[0], dm::op::COPY_WORDS | dm::op::COPY_HALFWORDS) {
+    // Reject the other mover's ops with explicit `const IS_NC` opcode lists before `Entry::decode`
+    // (which is inlined here) so LLVM dead-code-eliminates every decode branch this mover never
+    // runs. Unknown/retired ops fall through to `Entry::decode` and report `error::OP`.
+    if IS_NC
+        && matches!(
+            w[0],
+            op::READ
+                | op::READ_TRANSPOSED
+                | op::READ_BROADCAST_COL
+                | op::READ_L1
+                | op::COPY_WORDS
+                | op::COPY_HALFWORDS
+                | op::INDEX_PICK
+                | op::RELEASED
+                | op::PAIR_CALL
+                | op::LIST
+                | op::KERNEL_WAIT
+                | op::KERNEL
+                | op::LAUNCH
+                | op::BARRIER
+                | op::CALL
+                | op::POKE
+                | op::SKIP_IF
+                | op::HOST_READ
+                | op::HOST_WRITE
+                | op::TILIZE
+                | op::UNTILIZE
+                | op::FILL
+                | op::FILL_HALFWORDS
+                | op::LOOP
+        )
+    {
+        return Err(dm::error::DIRECTION);
+    }
+    if !IS_NC
+        && matches!(
+            w[0],
+            op::WRITE | op::WRITE_L1 | op::WRITE_L1_MCAST | op::CHECK_FLAGS
+        )
+    {
         return Err(dm::error::DIRECTION);
     }
     // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
@@ -1963,27 +2080,28 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             spent_at(dm::b_totals::What::Loops as usize, since);
         }
-        Entry::CopyWords { src, dst, count, src_stride, dst_stride, halfwords } => {
+        Entry::CopyWords {
+            src,
+            dst,
+            count,
+            src_stride,
+            dst_stride,
+            reps,
+            src_rep,
+            dst_rep,
+            halfwords,
+        } => {
             reader_only()?;
             land();
             publish();
             let since = since_now();
-            for n in 0..count {
-                // SAFETY: decode checks every word lies inside the data arena.
-                unsafe {
-                    if halfwords {
-                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u16);
-                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u16, value);
-                    } else {
-                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u32);
-                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u32, value);
-                    }
-                }
-            }
+            copy_words(
+                src, dst, count, src_stride, dst_stride, reps, src_rep, dst_rep, halfwords,
+            );
             publish();
             spent(dm::b_totals::What::Copy, since);
             if TOTALS_BUILT {
-                totals().sums[dm::b_totals::What::Words as usize] += count;
+                totals().sums[dm::b_totals::What::Words as usize] += reps * count;
             }
         }
         Entry::Buffer {
@@ -2176,6 +2294,13 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             // generation.
             wr(address as u64, value);
             publish();
+        }
+        Entry::SkipIf { at, bound } => {
+            reader_only()?;
+            // The word landed before its batch's `CB` push, an earlier batch's: nothing to wait for.
+            let dead = tt_isa::dataflow::dead(rd(at as u64), bound);
+            // SAFETY: one core, no interrupts.
+            unsafe { DEAD = dead };
         }
         Entry::CheckFlags { slot, rows, cols } => {
             if !IS_NC { return Err(dm::error::DIRECTION); }
@@ -2371,6 +2496,8 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
         return Err(dm::error::LENGTH);
     }
+    // SAFETY: one core, no interrupts.
+    unsafe { DEAD = false };
     let base = M.list + first as u64 * dm::ENTRY_BYTES;
     // A `CALL` is a list of its own (a replay's), run here rather than from
     // the list loop: there it makes the loop recursive. `exec` checks it, as
@@ -2413,6 +2540,10 @@ const IS_CALL: u32 = u32::MAX;
 
 static mut CALL_BASE: u32 = 0;
 static mut PAIR_ACTIVE: bool = false;
+/// B: an `op::SKIP_IF` read dead, and the batch's data entries are stepped over until its `CB`
+/// ([`run_entries_based`]). Cleared at a pair's and a list's start.
+#[link_section = ".local"]
+static mut DEAD: bool = false;
 #[link_section = ".local"]
 static mut TRACE_DEPTH: u32 = 0;
 // These four are in local data RAM: not in L1, where the profile image has few bytes left, and
@@ -2467,6 +2598,7 @@ fn begin_pair() -> Result<u32, u32> {
     }
     unsafe {
         PAIR_ACTIVE = true;
+        DEAD = false;
     }
     if STAMPS {
         arm_nc_log();
@@ -2660,9 +2792,11 @@ fn run_entries_based(
         read_mark(true);
     }
     let result = (|| {
-        let at = |i: u64| entry_at(base + i * dm::ENTRY_BYTES);
-        let mut i = 0u64;
-        while i < count as u64 {
+        let base32 = base as u32;
+        let at = |i: u32| entry_at((base32 + i * dm::ENTRY_BYTES as u32) as u64);
+        let mut dead = !IS_NC && unsafe { DEAD };
+        let mut i = 0u32;
+        while i < count {
             let mut begun = if every { entry_begin() } else { (0, 0) };
             let mut head = at(i);
             match head[0] {
@@ -2672,7 +2806,35 @@ fn run_entries_based(
                 op::BARRIER => head[1] = head[1].wrapping_add(bases[1]),
                 _ => {}
             }
-            let n = record::len(head[0]) as u64;
+            let n = record::len(head[0]) as u32;
+            // Under an `op::SKIP_IF` read dead (B's only): data entries stepped over (a record
+            // whole, undecoded), the `CB` that ends the batch runs and ends the skip, anything
+            // else refused. Cached in a register and refreshed only on `SKIP_IF` or `CB`.
+            if !IS_NC && dead {
+                if under_skip(head[0], i + n > count)? {
+                    i += n;
+                    continue;
+                }
+                dead = false;
+            }
+            if head[0] == op::LOOP {
+                if IS_NC {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(dm::error::DIRECTION);
+                }
+                match run_loop(
+                    me, usable, base32, i, count, bases, mode, credits, traced, metered, every,
+                ) {
+                    Ok(consumed) => {
+                        i += consumed;
+                        continue;
+                    }
+                    Err(code) => {
+                        wr(M.mailbox + offset::RESULT, head[0]);
+                        return Err(code);
+                    }
+                }
+            }
             // `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths;
             // `trace_mode::OPS` stamps only what bounds an op's phases; a window
             // (`dm::TRACE_WINDOW`) only the ops within it.
@@ -2713,14 +2875,22 @@ fn run_entries_based(
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
+                if !IS_NC && head[0] == op::SKIP_IF {
+                    dead = unsafe { DEAD };
+                }
             } else {
-                if i + n > count as u64 {
+                if i + n > count {
                     return Err(dm::error::LENGTH);
                 }
                 if metered && !every {
                     begun = entry_begin();
                 }
-                if let Err(code) = run_record(me, usable, base + i * dm::ENTRY_BYTES, n as usize) {
+                if let Err(code) = run_record(
+                    me,
+                    usable,
+                    (base32 + i * dm::ENTRY_BYTES as u32) as u64,
+                    n as usize,
+                ) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
@@ -3523,4 +3693,172 @@ fn empty_pump_slot() {
     if STAMPS && IS_NC {
         unsafe { COUNTERS = (0, 0, [0; dm::nc_counters::MAX_READS as usize], false) };
     }
+}
+
+/// An entry under an `op::SKIP_IF` read dead ([`run_entries_based`], B's only): `Ok(true)` steps
+/// over a data entry or record (`dm::skippable`; one past the list is `LENGTH`), `Ok(false)` runs
+/// the `CB` that ends the batch and ends the skip, anything else is refused (`OP`). Out of the
+/// loop: the hot path pays one load and a branch for it.
+#[cold]
+#[inline(never)]
+fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
+    if op == op::CB {
+        // SAFETY: one core, no interrupts.
+        unsafe { DEAD = false };
+        return Ok(false);
+    }
+    if !dm::skippable(op) {
+        wr(M.mailbox + offset::RESULT, op);
+        return Err(dm::error::OP);
+    }
+    if past_end {
+        return Err(dm::error::LENGTH);
+    }
+    Ok(true)
+}
+
+/// [`dm::op::LOOP`] (B's only, out of `.text.hot`): validate header, delta table, and body
+/// bounds/ops once, precompute active `(addr, step)` pairs into an uninitialized stack buffer (no
+/// `memset`), then execute the body `reps` times directly in place inside the current chunk (no
+/// per-iteration `publish()` fence, no repeated `trace_word()` or `LIST_BEGIN`, no `run_slice`
+/// call).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    me: (u8, u8),
+    usable: u32,
+    base: u32,
+    i: u32,
+    count: u32,
+    bases: [u32; 2],
+    mode: u32,
+    credits: bool,
+    traced: bool,
+    metered: bool,
+    every: bool,
+) -> Result<u32, u32> {
+    use tt_isa::mailbox::trace as ev;
+    const E: u32 = dm::ENTRY_BYTES as u32;
+    let header = entry_at((base + i * E) as u64);
+    if header[5..].iter().any(|&v| v != 0) {
+        return Err(dm::error::OP);
+    }
+    let reps = header[1];
+    let body_len = header[2];
+    let delta_entries = header[3];
+    let gen_step = header[4];
+    if !(2..=record::MAX_EXTENT).contains(&reps) {
+        return Err(dm::error::RANGE);
+    }
+    if delta_entries > dm::LOOP_DELTA_ENTRIES_MAX || body_len == 0 {
+        return Err(dm::error::LENGTH);
+    }
+    let total = 1 + delta_entries + body_len;
+    if total > dm::TRACE_CHUNK_ENTRIES || i + total > count {
+        return Err(dm::error::LENGTH);
+    }
+    let delta_base = base + (i + 1) * E;
+    let body_base = delta_base + delta_entries * E;
+    // Validate delta slots once and precompute active `(l1_addr, step)` pairs on the stack.
+    let mut active = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
+        dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY];
+    let mut n_active = 0usize;
+    for d in 0..delta_entries {
+        let de = entry_at((delta_base + d * E) as u64);
+        for p in 0..dm::LOOP_DELTAS_PER_ENTRY {
+            let (pos, step) = (de[2 * p], de[2 * p + 1]);
+            if pos == 0 && step == 0 {
+                continue;
+            }
+            let (entry_idx, word_idx) = dm::loop_delta_unpack(pos);
+            let (entry_idx, word_idx) = (entry_idx as u32, word_idx as u32);
+            if word_idx == 0 || entry_idx >= body_len {
+                return Err(dm::error::RANGE);
+            }
+            if step != 0 {
+                active[n_active].write((body_base + entry_idx * E + word_idx * 4, step));
+                n_active += 1;
+            }
+        }
+    }
+    // Validate body opcodes and record alignment.
+    let mut k = 0u32;
+    while k < body_len {
+        let op = rd((body_base + k * E) as u64);
+        if dm::loop_forbidden_in_body(op) {
+            return Err(dm::error::OP);
+        }
+        if !dm::Mover::B.permits(op) {
+            return Err(dm::error::DIRECTION);
+        }
+        let n = record::len(op).max(1) as u32;
+        if k + n > body_len {
+            return Err(dm::error::LENGTH);
+        }
+        k += n;
+    }
+    // Execute validated body entries directly; only B writes/reads `body_base`, so no fence is
+    // needed between iterations on the same RISC-V hart.
+    let mut gen_base = bases[0];
+    for iter in 0..reps {
+        if iter > 0 {
+            for slot in &active[..n_active] {
+                // SAFETY: `active[..n_active]` was initialized during delta validation above.
+                let (addr, step) = unsafe { slot.assume_init() };
+                wr(addr as u64, rd(addr as u64).wrapping_add(step));
+            }
+            gen_base = gen_base.wrapping_add(gen_step);
+        }
+        let mut k = 0u32;
+        while k < body_len {
+            let mut begun = if every { entry_begin() } else { (0, 0) };
+            let entry_addr = (body_base + k * E) as u64;
+            let mut head = entry_at(entry_addr);
+            if matches!(head[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
+                head[1] = head[1].wrapping_add(gen_base);
+            }
+            let n = record::len(head[0]) as u32;
+            if is_pending() {
+                if let Err(code) = before_entry(me, &head) {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+                if every {
+                    begun = entry_begin();
+                }
+            }
+            let entry_traced = traced
+                && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
+                && (mode != dm::trace_mode::OPS
+                    || dm::trace_mode::ops_stamped_with(head[0], credits))
+                && in_window();
+            trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
+            if n == 1 {
+                let ran = if head[0] == op::READ {
+                    read_one(me, usable, &head)
+                } else {
+                    exec(me, usable, head)
+                };
+                if let Err(code) = ran {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+            } else {
+                if metered && !every {
+                    begun = entry_begin();
+                }
+                if let Err(code) = run_record(me, usable, entry_addr, n as usize) {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+            }
+            trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
+            if metered && !entry_traced && (every || n > 1) {
+                entry_spent(head[0], begun);
+            }
+            k += n;
+        }
+    }
+    Ok(total)
 }

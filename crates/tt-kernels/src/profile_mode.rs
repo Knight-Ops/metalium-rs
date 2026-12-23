@@ -860,7 +860,7 @@ impl OpBytes {
                 }
                 _ => {}
             }
-            let n = record::len(head[0]).max(1);
+            let n = tt_isa::dm::entry_span(head);
             let slots = n.min(entries.len() - i) as u32;
             self.slots[core as usize][entries::Kind::of(&head) as usize] += slots;
             let timed = tt_isa::dm::b_totals::of_entry(head[0])

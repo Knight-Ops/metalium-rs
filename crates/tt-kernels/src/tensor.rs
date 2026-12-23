@@ -13239,7 +13239,8 @@ pub fn fold_row(
 
 /// One `COPY_WORDS` (`width` 4) or `COPY_HALFWORDS` (2) of a repack, its addresses in bytes
 /// from the source slot's and the output slot's data: `count` datums `src_stride` /
-/// `dst_stride` apart (`tt_isa::dm::op::COPY_WORDS`).
+/// `dst_stride` apart, repeated `reps` times, each `src_rep` / `dst_rep` past the one before
+/// (`tt_isa::dm::op::COPY_WORDS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WordCopy {
     width: u32,
@@ -13248,18 +13249,30 @@ pub(crate) struct WordCopy {
     count: u32,
     src_stride: u32,
     dst_stride: u32,
+    reps: u32,
+    src_rep: u32,
+    dst_rep: u32,
 }
 
 impl WordCopy {
     /// The source bytes it reads, as a range from the slot's data.
     pub(crate) fn src_span(&self) -> [u64; 2] {
-        let last = (self.count - 1) as u64 * self.src_stride as u64;
+        let last = (self.reps - 1) as u64 * self.src_rep as u64
+            + (self.count - 1) as u64 * self.src_stride as u64;
         [self.src as u64, self.src as u64 + last + self.width as u64]
     }
 
     /// Its entry, from the source slot's data at `src` to the output slot's at `dst`.
     pub(crate) fn entry(&self, src: u32, dst: u32) -> [u32; 8] {
         use tt_isa::dm::op;
+        let (reps, steps) = if self.reps == 1 {
+            (0, 0)
+        } else {
+            (
+                self.reps,
+                op::copy_rep_strides(self.src_rep as u16, self.dst_rep as u16),
+            )
+        };
         [
             if self.width == 2 {
                 op::COPY_HALFWORDS
@@ -13271,29 +13284,32 @@ impl WordCopy {
             self.count,
             self.src_stride,
             self.dst_stride,
-            0,
-            0,
+            reps,
+            steps,
         ]
     }
 
     /// The `(source datum, destination datum)` pairs it copies, in order.
     #[cfg(test)]
     fn words(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        (0..self.count).map(move |n| {
-            (
-                (self.src + n * self.src_stride) / self.width,
-                (self.dst + n * self.dst_stride) / self.width,
-            )
+        (0..self.reps).flat_map(move |r| {
+            (0..self.count).map(move |n| {
+                (
+                    (self.src + r * self.src_rep + n * self.src_stride) / self.width,
+                    (self.dst + r * self.dst_rep + n * self.dst_stride) / self.width,
+                )
+            })
         })
     }
 }
 
 /// A repack's runs of consecutive datums of `width` bytes, `(source datum, destination datum,
 /// count)` in the order they are copied, as the fewest copies a greedy pass finds, the datums and
-/// their order kept: single words a constant step apart on both sides become one strided copy.
-/// (Repeating such copies by a further step in the mover was measured and killed: under 0.5%
-/// beyond this, `docs/learnings/failed-approaches.md`.)
+/// their order kept: single words a constant step apart on both sides become one strided copy,
+/// and copies of one shape a constant step apart become one repeated copy (steps under 64 KiB,
+/// the destination's moving forward).
 pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32) -> Vec<WordCopy> {
+    use tt_isa::dm::op::COPY_REPS_MAX;
     let plain = |(src, dst, count): (usize, usize, usize)| WordCopy {
         width,
         src: width * src as u32,
@@ -13301,6 +13317,9 @@ pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32) -> Vec<Wor
         count: count as u32,
         src_stride: width,
         dst_stride: width,
+        reps: 1,
+        src_rep: 0,
+        dst_rep: 0,
     };
     // Whether the last copy is single words gathered by step (so a next word may extend it).
     let mut strided: Vec<WordCopy> = Vec::with_capacity(runs.len());
@@ -13335,7 +13354,31 @@ pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32) -> Vec<Wor
         open = false;
         strided.push(c);
     }
-    strided
+    let mut out: Vec<WordCopy> = Vec::with_capacity(strided.len());
+    for c in strided {
+        if let Some(last) = out.last_mut() {
+            let shape = |w: &WordCopy| (w.count, w.src_stride, w.dst_stride);
+            if shape(last) == shape(&c) && last.reps < COPY_REPS_MAX {
+                let at = (
+                    last.src + (last.reps - 1) * last.src_rep,
+                    last.dst + (last.reps - 1) * last.dst_rep,
+                );
+                let (ds, dd) = (c.src.wrapping_sub(at.0), c.dst.wrapping_sub(at.1));
+                let fits = c.src >= at.0 && c.dst > at.1 && ds <= 0xffff && dd <= 0xffff;
+                if fits && (last.reps == 1 || (ds, dd) == (last.src_rep, last.dst_rep)) {
+                    *last = WordCopy {
+                        reps: last.reps + 1,
+                        src_rep: ds,
+                        dst_rep: dd,
+                        ..*last
+                    };
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Assemble raw datums from multiple resident tensors using static geometry.
@@ -14400,7 +14443,7 @@ mod tests {
                         .map(|r| (face_index(r, 5), face_index(r, 0)))
                         .collect(),
                 ),
-                2,
+                1,
             ),
             (
                 "rows 0..16, columns 0..8 to rows 16..32",
@@ -14411,7 +14454,7 @@ mod tests {
                         })
                         .collect(),
                 ),
-                16,
+                1,
             ),
             (
                 "a whole row's 32 columns, row 3 to row 0",
@@ -14420,7 +14463,7 @@ mod tests {
                         .map(|c| (face_index(3, c), face_index(0, c)))
                         .collect(),
                 ),
-                2,
+                1,
             ),
             (
                 "a transpose",
@@ -14429,7 +14472,7 @@ mod tests {
                         .flat_map(|r| (0..32).map(move |c| (face_index(r, c), face_index(c, r))))
                         .collect(),
                 ),
-                64,
+                4,
             ),
             ("a lone word", vec![(7, 9)], 1),
             (

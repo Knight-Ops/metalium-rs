@@ -239,6 +239,34 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
     let mut i = 0;
     while i < entries.len() {
         let head = entries[i];
+        if head[0] == op::LOOP {
+            let Ok((reps, delta_entries, body_len, _)) = tt_isa::dm::validate_loop(&entries[i..])
+            else {
+                out.push(Access::Unknown);
+                return;
+            };
+            let total = 1 + delta_entries + body_len;
+            let mut body = [[0u32; 8]; tt_isa::dm::TRACE_CHUNK_ENTRIES as usize];
+            body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
+            let deltas = &entries[i + 1..i + 1 + delta_entries];
+            for iter in 0..reps {
+                if iter > 0 {
+                    for d in deltas {
+                        for pair in d.chunks_exact(2) {
+                            let (pos, step) = (pair[0], pair[1]);
+                            if pos == 0 && step == 0 {
+                                continue;
+                            }
+                            let (ei, wi) = tt_isa::dm::loop_delta_unpack(pos);
+                            body[ei][wi] = body[ei][wi].wrapping_add(step);
+                        }
+                    }
+                }
+                accesses(&body[..body_len], units, out);
+            }
+            i += total;
+            continue;
+        }
         let n = record::len(head[0]).max(1);
         if record::is_record(head[0]) {
             let Some(rec) = entries.get(i..i + n) else {
@@ -977,7 +1005,7 @@ fn range_accesses_indexed(
             i += 1;
             continue;
         }
-        let n = record::len(stream[i][0]).max(1);
+        let n = tt_isa::dm::entry_span(stream[i]);
         accesses(&stream[i..(i + n).min(stream.len())], coords, out);
         i += n;
     }
@@ -987,29 +1015,58 @@ fn range_accesses_indexed(
 /// the lowest byte to the highest, or `None` for an entry that does anything else or cannot be
 /// expanded.
 pub(crate) fn landing(entries: &[[u32; 8]]) -> Option<std::ops::Range<u64>> {
+    fn see(w: [u32; 8], lo: &mut u64, hi: &mut u64, ok: &mut bool) {
+        match w[0] {
+            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::READ_L1 => {
+                *lo = (*lo).min(u64::from(w[4]));
+                *hi = (*hi).max(u64::from(w[4]) + u64::from(w[5]));
+            }
+            h if local(h) => {}
+            _ => *ok = false,
+        }
+    }
     let (mut lo, mut hi) = (u64::MAX, 0u64);
     let mut ok = true;
-    let mut see = |w: [u32; 8]| match w[0] {
-        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::READ_L1 => {
-            lo = lo.min(u64::from(w[4]));
-            hi = hi.max(u64::from(w[4]) + u64::from(w[5]));
-        }
-        h if local(h) => {}
-        _ => ok = false,
-    };
     let mut i = 0;
     while i < entries.len() {
         let head = entries[i];
+        if head[0] == op::LOOP {
+            let (reps, delta_entries, body_len, _) =
+                tt_isa::dm::validate_loop(&entries[i..]).ok()?;
+            let total = 1 + delta_entries + body_len;
+            let mut body = [[0u32; 8]; tt_isa::dm::TRACE_CHUNK_ENTRIES as usize];
+            body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
+            let deltas = &entries[i + 1..i + 1 + delta_entries];
+            for iter in 0..reps {
+                if iter > 0 {
+                    for d in deltas {
+                        for pair in d.chunks_exact(2) {
+                            let (pos, step) = (pair[0], pair[1]);
+                            if pos == 0 && step == 0 {
+                                continue;
+                            }
+                            let (ei, wi) = tt_isa::dm::loop_delta_unpack(pos);
+                            body[ei][wi] = body[ei][wi].wrapping_add(step);
+                        }
+                    }
+                }
+                let r = landing(&body[..body_len])?;
+                lo = lo.min(r.start);
+                hi = hi.max(r.end);
+            }
+            i += total;
+            continue;
+        }
         let n = record::len(head[0]).max(1);
         if record::is_record(head[0]) {
             let rec = entries.get(i..i + n)?;
             record::expand(rec, |w| {
-                see(w);
+                see(w, &mut lo, &mut hi, &mut ok);
                 Ok(())
             })
             .ok()?;
         } else {
-            see(head);
+            see(head, &mut lo, &mut hi, &mut ok);
         }
         i += n;
     }
@@ -2194,7 +2251,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         let mut i = 0;
         while i < uc.stream.len() {
             let e = uc.stream[i];
-            let len = record::len(e[0]).max(1);
+            let len = tt_isa::dm::entry_span(e);
             map.push(out.len());
             if is_barrier(&e) {
                 if e[4] == 0 {
@@ -2393,7 +2450,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
 pub(crate) mod reference {
     use super::{accesses, Access, Capture, Class, Space};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use tt_isa::dm::{op, record};
+    use tt_isa::dm::op;
 
     /// What the reference found: [`super::Analysis`]'s fields, every op's dependencies whole.
     #[derive(Debug)]
@@ -2506,7 +2563,7 @@ pub(crate) mod reference {
                 i += 1;
                 continue;
             }
-            let n = record::len(stream[i][0]).max(1);
+            let n = tt_isa::dm::entry_span(stream[i]);
             accesses(&stream[i..(i + n).min(stream.len())], coords, out);
             i += n;
         }

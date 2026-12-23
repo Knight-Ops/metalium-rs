@@ -114,6 +114,32 @@ impl Code {
         Ok((words, n | loops::LOOPED))
     }
 
+    /// Prepend a `mailbox::params` header to an encoded `(words, len_word)` program, returning
+    /// `(words, len_word | PARAMED)`. Validates `1 <= entries.len() <= params::MAX`.
+    pub fn pack_params(
+        params: &[(tt_isa::mailbox::params::Kind, u32, bool, u32)],
+        (body, len_word): (Vec<u32>, u32),
+    ) -> Result<(Vec<u32>, u32), &'static str> {
+        use tt_isa::mailbox::params;
+        if params.is_empty() || params.len() > params::MAX {
+            return Err("param count must be in 1..=mailbox::params::MAX");
+        }
+        if len_word & (tt_isa::ttinsn::FUSED | tt_isa::dataflow::STREAMED) != 0 {
+            return Err("PARAMED cannot combine with FUSED or STREAMED");
+        }
+        let mut out = Vec::with_capacity(1 + params.len() + body.len());
+        out.push(params.len() as u32);
+        for &(kind, arg_idx, shift16, target) in params {
+            out.push(params::entry(kind, arg_idx, shift16, target).ok_or("invalid param entry")?);
+        }
+        out.extend_from_slice(&body);
+        let total_len = out.len() as u32;
+        Ok((
+            out,
+            total_len | (len_word & loops::LOOPED) | params::PARAMED,
+        ))
+    }
+
     /// The program as fused `.ttinsn` code (`tt_isa::ttinsn`): RISC-V code that pushes
     /// [`Code::expand`]'s stream by executing it, its loops counted loops. Checked three ways
     /// before it is returned: the loops as the runner checks them, the code by
