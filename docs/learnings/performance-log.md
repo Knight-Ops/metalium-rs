@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept](#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the WY rule's wide part an op over 120 units, its recurrence a second on 64: 2.81 -> 1.17 ms a layer; streamed norms, extra jobs' ends dealt over all units; the chunk replay 88.9 -> 81.6 ms (-8.2%) on the card clock, decode flat, bit for bit |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
 | [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
@@ -619,6 +620,51 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept (2026-12-23, card 0)
+
+Levers 3A and 3C of the M2 prefill plan. Both keep every bit; only the deal and the buffering change.
+
+- **3A (`delta_blocks::delta_blocks_split`).** `delta_blocks_raw` is one job a (value head, column slice): 64 of 120
+  units for Qwen4, 32 blocks in a row on each. Only the recurrence reads the state, so the scan, decay masks, products
+  and solve are now an op of their own, an item a (value head, block) over every unit, and the recurrence a second op.
+  The tensor between them (18 tiles a block and head) is written and read once. Taken from two blocks where units would
+  stand idle; the one-stage op stays for one block and as the gate's oracle.
+- **3C (`hyper_fused::stream_norm`, `NormTail`).** `hyper_write_norm` and the grouped RMSNorm (groups of 16 tiles or
+  more) double-buffer their strips. A row's sum of squares is a left fold in tile order, so it stays on one unit; the
+  units with one job more than the others leave their last divide-and-scale strips to a second op over all units.
+
+Four layers, cache 9,216, 8,192-token prompt in 1,024-row chunks, performance contract, card 0, `--profile`, matmul
+blocks pinned and the same in every arm; base is 60f83930, order base, new, new, base:
+
+| | base (`1798058102`, `1798058434`) | new (`1798058213`, `1798058326`) | change |
+|---|---|---|---|
+| chunk replay, card clock, ms | 88.95, 88.84 | **81.65, 81.62** | **-7.26 (-8.2%)** |
+| of it, the norms alone (3C only, one run, `1798060879`) | | 86.60 | -2.30 (-2.6%) |
+| of it, the split (3A, by difference) | | | -4.97 (-5.6%) |
+| `Step(9216)` replay, card clock, ms | 8.56, 8.56 | 8.54, 8.55 | flat |
+| ops a chunk | 304 | 319 | +15 |
+| trace entries, GDDR | 4.59 M, 149.4 MB | 4.73 M, 153.9 MB | +3.1% |
+| programs copied back a replay, MB | 58.9 | 63.7 | +8.0% |
+| `delta rule WY raw`, a layer, us | 2,807 | 621 + 553 | -58% |
+| `rms_norm_grouped`, 128 jobs, us | 537 | 280 + tail | |
+
+The same 32 tokens in all five arms. The host's 8k prefill under `--profile` took 2,028 and 1,912 ms for
+base and 1,993 and 1,963 for new, one sample an arm: it spreads by more than the change, so it settles nothing. No unprofiled prefill was run.
+
+One op at a time (host clock over replayed traces, performance contract, card 0): the rule at T = 32 / 64 / 256 / 1,024 /
+2,048, one stage 134.4 / 208.3 / 699.9 / 2,674.0 / 5,291.0 us, two 138.8 / 159.9 / 434.5 / 1,242.8 / 2,375.8
+(`1798053482`). The grouped norm at [1024, 8192] in groups of 2,048: 539.9 us whole, 427.3 streamed, 353.1 with its tail
+(`1798054928`). A tail loses where no unit has a whole job (T = 512 with the write: 248.9 us
+without, 309.7 at best with), so it is not taken there.
+
+The first A/B (`1798055056`, `1798055138`) was refused at capture: an op's L1 note is taken when it is submitted, so the
+second of two ops built together had none. Both now note it after the first is submitted; the two new
+`..._below_a_region` gates failed before that and pass now.
+
+Gates: ttsim `step427_hyper_fused` 7/7, `step428_delta_wy_raw` 6/6, `step370_grouped_rms_norm` 7/7; card 0 the same three
+23/23 (`1798058059`, Qwen4's shapes included) and `step305_qwen4` 8/8 (`1798058541`). Negative controls: the tail with a
+wrong statistic, the split without its decay masks. **Kept.**
 
 ## Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass (2026-12-23, cards 0 and 1)
 
