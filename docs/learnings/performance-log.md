@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
 | [Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept](#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the WY rule's wide part an op over 120 units, its recurrence a second on 64: 2.81 -> 1.17 ms a layer; streamed norms, extra jobs' ends dealt over all units; the chunk replay 88.9 -> 81.6 ms (-8.2%) on the card clock, decode flat, bit for bit |
 | [Qwen4-35B-A3B: the fused MoE's pages dealt from the last unit, four layers, kept](#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the round's left-over pages go to the bottom rows, which GDDR serves fastest, not the top ones: the 1,024-row chunk replay 88.92 -> 87.02 ms (-2.1%), real text -1.5%, 2,048 rows -1.3%, decode unmoved |
 | [Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1) | 2026-12-23 | `rms_norm_heads` ran on `TtBackend` only, so on `Tt` q / k were copied and `rope` composed: the chunk replay 88.90 -> 86.69 ms (-2.5%), `TtBackend`'s 87.26; decode flat |
@@ -625,6 +626,33 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept (2026-12-23, cards 0 and 1)
+
+The two sections below in one branch, against main (`259fc34a`, with lever 2). Performance contract, `burn_tt::Tt`, release, matmul blocks the
+same in both arms, one run an arm.
+
+**The whole model, 40 layers over two cards**, 8,192 tokens (`silicon_bench_models::qwen4_pipeline_generation_on_cards`, host clock,
+no profile, median of 5):
+
+| Chunks, cache | Main | Branch | |
+|---|--:|--:|--:|
+| 1,024 rows, 9,216 | 3,551.0 ms (`1798065047`) | **3,195.8 ms** (`1798065436`) | -10.0% |
+| 2,048 rows, 10,240 | 3,473.5 ms (`1798065785`) | **3,170.7 ms** (`1798066413`) | -8.7% |
+| a chunk of 1,024 rows, a card's 20 layers | 387-392 ms | 347-351 ms | |
+| a chunk of 2,048 rows, a card's 20 layers | 673-682 ms | 614-623 ms | |
+| a decode step (first pair / second pair) | 56.70 / 56.58 ms | 56.70 / 56.57 ms | level |
+
+The four runs wrote the same tokens. The first of each run's five prefills is slower (5.1 to 6.8 s) and is in the median's five.
+
+**Four layers on card 0**, 1,024-row chunks, card clock (`--profile`): the chunk's replay 86.31 -> **77.05 ms** (-10.7%), a decode step 8.57 ms in
+both (`1798063846`, `1798064019`).
+
+**Left to 3,000 ms:** 171 ms with 2,048-row chunks, 196 with 1,024. With 2,048 the pipeline runs five slots of ~620 ms for four chunks' work, with 1,024 nine
+of ~350 for eight, so the smaller chunk loses less to the ends and more to its own time.
+
+Gates on the joined branch: host 583 (`tt-kernels`) and 68 (`burn-tt`) unit tests; ttsim `step370`, `422`, `426`, `427`, `428`; conformance 2,975 passed, 50 expected failures, none
+unexpected; card 0, 43 of 43 (`step426`, `427`, `428`, `370`, `step305_qwen4`, the single-card `step12_mnist` tests).
 
 ## Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept (2026-12-23, card 0)
 
