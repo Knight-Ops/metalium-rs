@@ -224,6 +224,10 @@ Two other choices of chunks were refused while the traces were built, the server
 
 No length between 24,576 and 131,072 was run on the whole model, nor any longer.
 
+**Stopping the server** (`SIGINT`): it ends the replies under way, then waits for the engine's thread to close the cards
+(`tt_serve::api::serve`). Until 2026-12-23 it exited without waiting. The first job on card 0 after one such exit, and the
+six after it, timed out reading host memory until both cards were reset; that the exit caused it is not proven.
+
 ### Inkling 2 Mini's context on two cards (2026-12-04)
 
 `silicon_tp_inkling::probe_context_capacity_on_two_cards`, BFP8 experts over cards 0 and 1, performance

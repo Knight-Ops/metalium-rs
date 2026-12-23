@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tt_models::quant::Format;
-use tt_serve::api::{router, AppState};
+use tt_serve::api::{router, serve, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::text::Text;
@@ -205,22 +205,11 @@ fn run(args: Args) -> Result<(), String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     });
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("starting the runtime: {e}"))?;
-    rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(args.bind)
-            .await
-            .map_err(|e| format!("binding {}: {e}", args.bind))?;
-        eprintln!("tt-serve: listening on http://{}/v1", args.bind);
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .map_err(|e| format!("serving: {e}"))
-    })
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("tt-serve: stopping: ending the replies under way, then closing the cards");
+    };
+    serve(args.bind, router(state), engine.thread, stop)
 }
 
 #[cfg(test)]
