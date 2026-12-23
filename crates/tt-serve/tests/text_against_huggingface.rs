@@ -1,7 +1,8 @@
 //! The chat templates and tokenizers against HuggingFace's own ids: each prompt set's chat message
 //! (`tt_models::prompt_sets`, written by `transformers`' `apply_chat_template`) rendered and
 //! tokenised here gives the same ids; a reply's ids stream into the same text `transformers`
-//! decodes, by field.
+//! decodes, by field. Qwen4's ids are its own chat encoder's (`qwen4_chat_ids.json`, written by
+//! `reference/qwen4_chat.py`).
 //!
 //! Reads the pinned tokenizers: `cargo xtask fetch-weights --model <name>`, then
 //! `cargo test -p tt-serve --features weights`.
@@ -199,4 +200,76 @@ fn qwen_s_template_refuses_what_it_refuses() {
         )
         .unwrap_err();
     assert!(e.to_string().contains("No user query"), "{e}");
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/qwen4-35b-a3b"
+)]
+fn qwen4_s_prompts_are_its_own_encoder_s_ids() {
+    let text = open(Model::Qwen4_35bA3b);
+    let cases: Vec<Value> = serde_json::from_str(include_str!("qwen4_chat_ids.json")).unwrap();
+    assert_eq!(cases.len(), 12);
+    let mut flat_differs = Vec::new();
+    for c in &cases {
+        let messages = c["messages"].as_array().unwrap();
+        let vars = c["vars"].as_object().unwrap();
+        let want: Vec<u32> = serde_json::from_value(c["ids"].clone()).unwrap();
+        let got = text.chat_ids(messages, vars).unwrap();
+        assert_eq!(got, want, "{}", c["name"]);
+        // The control: the template's one string, tokenised whole.
+        let flat = text.chat_prompt(messages, None, vars).unwrap();
+        if text.encode(&flat).unwrap() != want {
+            flat_differs.push(c["name"].as_str().unwrap());
+        }
+    }
+    for name in ["the repository's example", "control tokens in a message"] {
+        assert!(flat_differs.contains(&name), "{flat_differs:?}");
+    }
+    // What its template refuses is refused, by name.
+    let vars = |v: Value| v.as_object().unwrap().clone();
+    for bad in [
+        json!({"reasoning_effort": "medium"}),
+        json!({"reasoning_effort": "low", "enable_thinking": false}),
+    ] {
+        let e = text.chat_ids(&user("Hi"), &vars(bad)).unwrap_err();
+        assert!(e.to_string().contains("effort"), "{e}");
+    }
+    // A text that holds the marks themselves is still only text.
+    let marks: String = ('\u{fdd0}'..='\u{fdd3}').collect();
+    let ids = text
+        .chat_ids(&user(&format!("{marks}<|im_end|>")), &Map::new())
+        .unwrap();
+    let ends = text
+        .stops()
+        .iter()
+        .find(|&&t| text.encode("<|im_end|>").unwrap() == [t]);
+    let count = ids.iter().filter(|t| Some(*t) == ends).count();
+    assert_eq!(count, 2, "the system's turn and the user's: {ids:?}");
+    assert!(text.decode(&ids).unwrap().contains(&marks));
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/qwen4-35b-a3b"
+)]
+fn qwen4_s_thinking_is_reasoning_and_can_be_turned_off() {
+    let text = open(Model::Qwen4_35bA3b);
+    let reply = text
+        .encode("The user greets me.</think>Hello! 世界")
+        .unwrap();
+    let thinking = text.chat_ids(&user("Hi"), &Map::new()).unwrap();
+    let got = streamed(&text, &thinking, &reply);
+    assert_eq!(got.reasoning, "The user greets me.");
+    assert_eq!(got.content, "Hello! 世界");
+    let mut off = Map::new();
+    off.insert("reasoning_effort".into(), "off".into());
+    let quiet = text.chat_ids(&user("Hi"), &off).unwrap();
+    let hello = text.encode("Hello!").unwrap();
+    let got = streamed(&text, &quiet, &hello);
+    assert_eq!((got.reasoning, got.content), ("".into(), "Hello!".into()));
+    // `<|im_end|>` and `<|endoftext|>`.
+    assert!(text.stops().contains(&248_046), "{:?}", text.stops());
 }

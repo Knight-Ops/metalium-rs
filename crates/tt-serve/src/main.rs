@@ -1,17 +1,17 @@
-//! `tt-serve`: serve one model on one card, or two computing as one, behind OpenAI's API.
+//! `tt-serve`: serve one model on one card, or on two, behind OpenAI's API.
 //!
 //! ```text
 //! cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct
 //! cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1
+//! cargo run -p tt-serve --release -- --model qwen4-35b-a3b
 //! ```
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use burn_tt::Topology;
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
-use tt_serve::models::{self, EngineConfig, Model};
+use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::text::Text;
 
 const USAGE: &str = "\
@@ -21,13 +21,17 @@ USAGE:
   tt-serve --model <name> [options]
 
 OPTIONS:
-  --model <name>       smollm2-1.7b-instruct, qwen3.5-4b or inkling-2-mini (its checkpoint and
-                       tokenizer from `cargo xtask fetch-weights --model <name>`)
-  --topology <cards>   a card (`0`, the default) or two computing as one (`tp:0,1`)
-  --max-len <n>        the cache's positions: a prompt and its reply fit in them (default: the
-                       model's, smollm2/qwen 4096, inkling 2048)
+  --model <name>       smollm2-1.7b-instruct, qwen3.5-4b, inkling-2-mini or qwen4-35b-a3b (its
+                       checkpoint and tokenizer from `cargo xtask fetch-weights --model <name>`)
+  --topology <cards>   a card (`0`, the default), two computing as one (`tp:0,1`), or half the
+                       layers on each of two (`pipeline:0,1`: qwen4's default, and only qwen4's)
+  --context <n>        the context in tokens, which a prompt and its reply share: `9216`, `32k`,
+                       `1m` (k is 1024); rounded up to whole prompt chunks. The default is
+                       smollm2/qwen3.5 4096, inkling 2048, qwen4 9216. A longer one takes more
+                       card memory and makes every token slower. Also `--max-len`
   --chunks <a,b,..>    prompt chunk sizes (default: the cache's, Shapes::for_cache; 32 on two
-                       cards; inkling 8)
+                       cards; inkling 8; qwen4 64,256,1024, and 1024 alone past a
+                       context of 24k, where the others may not fit)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --help               this text
@@ -38,9 +42,22 @@ struct Args {
     bind: SocketAddr,
 }
 
+/// A count of tokens: `9216`, `32k` or `1m`, in units of 1,024 and 1,048,576.
+fn tokens(s: &str) -> Option<usize> {
+    let s = s.trim().to_ascii_lowercase();
+    let (n, unit) = if let Some(n) = s.strip_suffix('k') {
+        (n, 1 << 10)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 1 << 20)
+    } else {
+        (s.as_str(), 1)
+    };
+    n.parse::<usize>().ok()?.checked_mul(unit)
+}
+
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut model = None;
-    let mut topology = Topology::single(0);
+    let mut cards = None;
     let mut max_len = None;
     let mut chunks = None;
     let mut experts = Format::Bfp8;
@@ -65,11 +82,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 })?);
             }
             "--topology" => {
-                topology = Topology::parse(&value()?).map_err(|e| e.to_string())?;
+                cards = Some(Cards::parse(&value()?)?);
             }
-            "--max-len" => {
+            "--context" | "--max-len" => {
                 let v = value()?;
-                max_len = Some(v.parse().map_err(|_| format!("--max-len {v}: a number"))?);
+                max_len = Some(tokens(&v).ok_or_else(|| format!("{a} {v}: e.g. 9216 or 32k"))?);
             }
             "--chunks" => chunks = Some(list(&value()?)?),
             "--experts" => {
@@ -90,17 +107,25 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     let model = model.ok_or("--model is required")?;
-    let chunks = chunks.or_else(|| model.default_chunks(&topology));
-    Ok(Args {
-        config: EngineConfig {
-            model,
-            topology,
-            max_len: max_len.unwrap_or(model.default_max_len()),
-            chunks,
-            experts,
-        },
-        bind,
-    })
+    let cards = cards.unwrap_or_else(|| model.default_cards());
+    let asked = max_len.unwrap_or(model.default_max_len());
+    let chunks = chunks.or_else(|| model.default_chunks(&cards, asked));
+    let config = EngineConfig {
+        model,
+        cards,
+        max_len: asked,
+        chunks,
+        experts,
+    }
+    .with_whole_chunks();
+    config.check()?;
+    if config.max_len != asked {
+        eprintln!(
+            "tt-serve: a context of {asked} rounded up to {} tokens, whole prompt chunks",
+            config.max_len
+        );
+    }
+    Ok(Args { config, bind })
 }
 
 fn main() {
@@ -132,7 +157,7 @@ fn run(args: Args) -> Result<(), String> {
     eprintln!(
         "tt-serve: loading {} on {:?}, {} positions",
         model.name(),
-        args.config.topology,
+        args.config.cards,
         args.config.max_len
     );
     let engine = models::start(args.config)?;
@@ -170,4 +195,43 @@ fn run(args: Args) -> Result<(), String> {
             .await
             .map_err(|e| format!("serving: {e}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_context_is_read_in_tokens_k_or_m() {
+        assert_eq!(tokens("9216"), Some(9216));
+        assert_eq!(tokens("32k"), Some(32_768));
+        assert_eq!(tokens("1M"), Some(1_048_576));
+        for bad in ["", "k", "1.5k", "-1", "32kb", "18446744073709551615k"] {
+            assert_eq!(tokens(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_context_becomes_whole_chunks_and_is_refused_past_the_model_s() {
+        let read = |a: &str| parse(a.split(' ').map(String::from));
+        let of = |a: &str| read(a).ok().map(|a| a.config.max_len);
+        assert_eq!(of("--model qwen4-35b-a3b"), Some(9216));
+        assert_eq!(of("--model qwen4-35b-a3b --context 10000"), Some(10_240));
+        assert_eq!(of("--model qwen4-35b-a3b --max-len 32k"), Some(32_768));
+        let chunks = |a: &str| read(a).ok().and_then(|a| a.config.chunks);
+        let all = Some(vec![64, 256, 1024]);
+        assert_eq!(chunks("--model qwen4-35b-a3b"), all);
+        assert_eq!(chunks("--model qwen4-35b-a3b --context 24k"), all);
+        // The order of the arguments does not matter, and a given `--chunks` is kept.
+        assert_eq!(
+            chunks("--context 128k --model qwen4-35b-a3b"),
+            Some(vec![1024])
+        );
+        assert_eq!(
+            chunks("--model qwen4-35b-a3b --chunks 64 --context 128k"),
+            Some(vec![64])
+        );
+        assert!(read("--model qwen4-35b-a3b --context 2m").is_err());
+        assert!(read("--model smollm2-1.7b-instruct --context 16k").is_err());
+    }
 }

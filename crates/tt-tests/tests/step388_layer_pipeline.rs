@@ -7,13 +7,20 @@
 //! through two stages on two cards, overlapped, leave every output and both stages' states bit for
 //! bit as the stages run one after the other on one card.
 //!
+//! A request's sampler on a pipeline (`TracedPipeline::prefill_token_with`, `decode_token_with`) chooses,
+//! on the last stage's card, burn-flex's token from the same logits and the same noise, the choices
+//! captured after each trace and run eagerly alike.
+//!
 //! Negative controls: a hop into the buffers in another order, a hop left out, and two chunks'
-//! slots exchanged each give other bits.
+//! slots exchanged each give other bits; other noise gives other tokens.
 
 use burn::tensor::{Tensor, TensorData};
 use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
-use tt_models::pipeline::Schedule;
+use tt_models::generate::{
+    choose, gumbel_tensor, Draws, FixedShapeCache, FixedShapeDecoder, Sampler, Shapes,
+};
+use tt_models::pipeline::{Enter, Schedule, StagedDecoder, TracedPipeline};
 use tt_tests::burn_device::{with_mesh_pair, Config};
 
 type T2 = Tensor<TtBackend, 2>;
@@ -213,6 +220,175 @@ fn overlapped_stages_are_the_stages_in_turn_bit_for_bit() {
     });
 }
 
+/// A decoder of two stages whose logits follow from its last token alone, so that a pass can be asked
+/// for its logits and for its token: an embedding, then a head. Its cache is carried and never read.
+struct Toy {
+    s: usize,
+    /// `[VOCAB, WIDTH]` or `[WIDTH, VOCAB]`.
+    w: T2,
+}
+
+const VOCAB: usize = 64;
+const WIDTH: usize = 32;
+
+type Ids<const D: usize> = Tensor<TtBackend, D, burn::tensor::Int>;
+type Out = (T2, Vec<Tensor<TtBackend, 4>>);
+
+struct ToyCache(usize, Vec<Tensor<TtBackend, 4>>);
+
+impl FixedShapeCache<TtBackend> for ToyCache {
+    fn max_len(&self) -> usize {
+        self.0
+    }
+    fn state(&self) -> Vec<Tensor<TtBackend, 4>> {
+        self.1.clone()
+    }
+    fn set_state(&mut self, state: Vec<Tensor<TtBackend, 4>>) {
+        self.1 = state;
+    }
+}
+
+impl Toy {
+    fn pass(&self, enter: Enter<TtBackend>, last: Option<Ids<1>>, cache: &ToyCache) -> Out {
+        let y = match enter {
+            Enter::Tokens(t) => {
+                let n = t.dims()[1];
+                self.w.clone().select(0, t.reshape([n]))
+            }
+            Enter::Streams(x) => {
+                let x = match last {
+                    Some(last) => x.select(0, last),
+                    None => x,
+                };
+                x.matmul(self.w.clone())
+            }
+        };
+        let state = cache.1.iter().map(|t| t.clone().mul_scalar(1.0));
+        (y, state.collect())
+    }
+}
+
+impl FixedShapeDecoder<TtBackend> for Toy {
+    type Cache = ToyCache;
+
+    fn new_cache(&self, max_len: usize, d: &TtDevice) -> ToyCache {
+        let t = Tensor::<TtBackend, 4>::zeros([1, 1, 32, 32], d).to_device(d);
+        ToyCache(max_len, vec![t.mul_scalar(1.0)])
+    }
+    fn chunk(&self, _: Ids<2>, _: Ids<1>, _: Ids<1>, _: usize, _: &ToyCache) -> Out {
+        unreachable!("a stage")
+    }
+    fn step(&self, _: Ids<2>, _: Ids<1>, _: usize, _: &ToyCache) -> Out {
+        unreachable!("a stage")
+    }
+}
+
+impl StagedDecoder<TtBackend> for Toy {
+    fn ends(&self) -> [bool; 2] {
+        [self.s == 0, self.s == 1]
+    }
+    fn width(&self) -> usize {
+        WIDTH
+    }
+    fn chunk_from(
+        &self,
+        enter: Enter<TtBackend>,
+        _: Ids<1>,
+        last: Ids<1>,
+        _: Option<Tensor<TtBackend, 3>>,
+        _: usize,
+        cache: &ToyCache,
+    ) -> Out {
+        self.pass(enter, Some(last), cache)
+    }
+    fn step_from(
+        &self,
+        enter: Enter<TtBackend>,
+        _: Ids<1>,
+        _: Option<Tensor<TtBackend, 3>>,
+        _: usize,
+        cache: &ToyCache,
+    ) -> Out {
+        self.pass(enter, None, cache)
+    }
+}
+
+#[test]
+fn a_pipeline_samples_burn_flex_s_tokens_on_its_last_card() {
+    use burn_flex::{Flex, FlexDevice};
+    with_mesh_pair(Config::default(), |d| {
+        let shapes = [[VOCAB, WIDTH], [WIDTH, VOCAB]];
+        let stages = [0, 1].map(|s| Toy {
+            s,
+            w: on(&values(VOCAB * WIDTH, 90 + s as u64), shapes[s], &d[s]),
+        });
+        let shapes = Shapes::new(16, &[4, 8]).with_prefixes(&[]).with_steps(&[]);
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+
+        let flex = |logits: Vec<f32>, sampler: &Sampler, draws: &mut Draws| {
+            let at = FlexDevice;
+            let noise = gumbel_tensor::<Flex>(draws, VOCAB, sampler, &at);
+            let x = Tensor::<Flex, 2>::from_data(TensorData::new(logits, [1, VOCAB]), &at);
+            let t = choose(x, sampler, Some(noise)).into_data().convert::<i32>();
+            t.to_vec::<i32>().unwrap()[0]
+        };
+        // A padded chunk, a whole one, and two chunks of two sizes.
+        let prompts: [Vec<i32>; 3] = [vec![5, 9, 61], (20..28).collect(), (3..14).collect()];
+        let run = |sampler: &Sampler, seed: u64, check: bool| -> Vec<i32> {
+            let mut all = Vec::new();
+            for p in &prompts {
+                let (mut draws, mut same) = (Draws::new(seed), Draws::new(seed));
+                let mut next = g.prefill_token_with(p, sampler, &mut draws).unwrap();
+                if check {
+                    let want = flex(g.prefill(p).unwrap(), sampler, &mut same);
+                    assert_eq!(next, want, "{sampler:?}, after {} tokens", p.len());
+                }
+                all.push(next);
+                for at in p.len()..p.len() + 2 {
+                    let fed = next;
+                    next = g.decode_token_with(fed, at, sampler, &mut draws).unwrap();
+                    if check {
+                        let want = flex(g.decode(fed, at).unwrap(), sampler, &mut same);
+                        assert_eq!(next, want, "{sampler:?}, position {at}");
+                    }
+                    all.push(next);
+                }
+            }
+            all
+        };
+        for (top_k, top_p) in [(None, None), (Some(20), Some(0.95)), (Some(1), None)] {
+            let sampler = Sampler::Sample {
+                temperature: 1.5,
+                top_k,
+                top_p,
+                seed: 0,
+            };
+            let captured = run(&sampler, 11, true);
+            g.set_sampler_capture(false);
+            let eager = run(&sampler, 11, false);
+            g.set_sampler_capture(true);
+            assert_eq!(captured, eager, "{sampler:?}: captured against eager");
+            if top_k == Some(1) {
+                let greedy = run(&Sampler::Greedy, 0, false);
+                assert_eq!(captured, greedy, "the one most likely token");
+            } else {
+                let other = run(&sampler, 12, false);
+                assert_ne!(captured, other, "{sampler:?}: other noise, the same tokens");
+            }
+        }
+        // Three pairs of cut-offs after each of three traces, none refused.
+        assert_eq!(g.sampler_traces(), (9, 0));
+        let nothing = Sampler::Sample {
+            temperature: 1.0,
+            top_k: Some(0),
+            top_p: None,
+            seed: 0,
+        };
+        let refused = g.prefill_token_with(&prompts[0], &nothing, &mut Draws::new(1));
+        assert!(refused.is_err(), "a sampler that chooses nothing");
+    });
+}
+
 /// What a slot costs the host, on dummy cards of 120 units, which run nothing: the job's whole wall
 /// time is the host's. Both cards in one slot against each alone, and the hop. A dummy's writes go to
 /// memory, so PCIe's own time is not in it.
@@ -304,8 +480,7 @@ fn what_a_slot_costs_the_host() {
 #[test]
 #[ignore = "a model's build on dummy cards, ~10 GB: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo test -p tt-tests --release --test step388_layer_pipeline -- --ignored --nocapture qwen4"]
 fn qwen4_four_layers_build_as_two_stages_on_dummy_cards() {
-    use tt_models::generate::{schedule, Shapes};
-    use tt_models::pipeline::TracedPipeline;
+    use tt_models::generate::schedule;
     use tt_models::qwen4::model::Qwen4;
     use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
     let d = [TtDevice::new(0), TtDevice::new(1)];

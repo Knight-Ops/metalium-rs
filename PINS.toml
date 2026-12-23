@@ -416,7 +416,8 @@ on_request = true
 # 256 experts top 8 plus a shared expert, 4-stream hyper-connections, and a 20.5B-parameter n-gram table
 # that stays on the host SSD (ADR 0007). Weights are E4M3 with [128,128] `weight_scale_inv` blocks where
 # quantized, BF16 elsewhere; dequantised exactly on load. The vision tower and the MTP head share the
-# shards and are not read. Fetched only by `--model qwen4-35b-a3b` (`on_request`): 60.2 GB in 33 files.
+# shards and are not read. Fetched only by `--model qwen4-35b-a3b` (`on_request`): 60.2 GB in 33 files,
+# and its tokenizer.
 # docs/plans/qwen4-35b-a3b.md.
 [[weights.files]]
 model      = "qwen4-35b-a3b"
@@ -713,6 +714,35 @@ revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
 file       = "model-00033-of-00033.safetensors"
 bytes      = 1775814456
 sha256     = "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c"
+on_request = true
+
+# Its tokenizer and chat template as files (the checkpoint's own are Python code; `tokenizer-compat/`
+# holds the conventional ones), for serving (`crates/tt-serve`).
+[[weights.files]]
+model      = "qwen4-35b-a3b"
+repo       = "Qwen/Qwen4-35B-A3B-FP8"
+revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
+file       = "tokenizer-compat/tokenizer.json"
+bytes      = 13305274
+sha256     = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+on_request = true
+
+[[weights.files]]
+model      = "qwen4-35b-a3b"
+repo       = "Qwen/Qwen4-35B-A3B-FP8"
+revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
+file       = "tokenizer-compat/tokenizer_config.json"
+bytes      = 8645
+sha256     = "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+on_request = true
+
+[[weights.files]]
+model      = "qwen4-35b-a3b"
+repo       = "Qwen/Qwen4-35B-A3B-FP8"
+revision   = "4d35041fcd017a5608bd83bb65388757919d029c"
+file       = "tokenizer-compat/chat_template.jinja"
+bytes      = 11897
+sha256     = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
 on_request = true
 
 # Muse Glimmer 1.5 (30B), Meta's BF16 release: a dense decoder of 52 layers, three sliding-window

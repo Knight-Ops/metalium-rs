@@ -10,7 +10,10 @@
 //! * on two cards (tensor parallelism), the sampled choices are the one-card oracle's
 //!   (`burn_tt::tp::set_row_parallel_halves`) for the same draws, bit for bit;
 //! * the sampled choices captured after each trace (`TracedGenerator`'s sampler traces) are the
-//!   same tokens run eagerly, on one card, on two, and on Inkling 2 Mini over two.
+//!   same tokens run eagerly, on one card, on two, on Inkling 2 Mini over two, and on Qwen4-35B-A3B as a
+//!   layer pipeline over two;
+//! * Qwen4's one most likely token, sampled (`top_k` 1), is its greedy one, and other noise gives other
+//!   tokens.
 //!
 //! How each agrees with HuggingFace's own continuation is printed (`MEASURE`), not asserted: a
 //! free-running greedy reply under the performance contract may part from it.
@@ -26,32 +29,27 @@ use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use tt_models::generate::Sampler;
-use tt_models::prompt_sets::{inkling_2_mini, smollm2_1_7b, Case};
+use tt_models::prompt_sets::{inkling_2_mini, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
-use tt_serve::models::{with_decoder, EngineConfig, Model};
+use tt_serve::models::{with_decoder, Cards, EngineConfig, Model};
 use tt_serve::text::{Delta, Text};
 
 const STEPS: usize = 32;
 
-fn one_card() -> burn_tt::Topology {
-    burn_tt::Topology::single(0)
+fn one_card() -> Cards {
+    burn_tt::Topology::single(0).into()
 }
 
-fn two_cards() -> burn_tt::Topology {
-    burn_tt::Topology::TensorParallel { cards: [0, 1] }
+fn two_cards() -> Cards {
+    burn_tt::Topology::TensorParallel { cards: [0, 1] }.into()
 }
 
-fn config(
-    model: Model,
-    topology: burn_tt::Topology,
-    max_len: usize,
-    chunks: &[usize],
-) -> EngineConfig {
+fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> EngineConfig {
     EngineConfig {
         model,
-        topology,
+        cards,
         max_len,
         chunks: Some(chunks.to_vec()),
         experts: Format::Bfp8,
@@ -147,6 +145,15 @@ fn expected(text: &Text, g: &dyn Decoder, prompt: &[i32]) -> (Served, Vec<i32>) 
     )
 }
 
+/// The ids the server makes of `c`'s message: HuggingFace's of the prompt set, but for Qwen4, whose
+/// prompt set was written with Qwen3.5's template (`text_against_huggingface` holds the server's to
+/// Qwen4's own encoder).
+fn prompt_ids(text: &Text, c: &Case, vars: &Map<String, Value>) -> Vec<i32> {
+    let user = json!({"role": "user", "content": c.chat});
+    let ids = text.chat_ids(&[user], vars).unwrap();
+    ids.into_iter().map(|t| t as i32).collect()
+}
+
 /// How many of `got`'s first tokens are HuggingFace's greedy continuation's.
 fn agreeing(got: &[i32], want: &[i32]) -> usize {
     got.iter().zip(want).take_while(|(a, b)| a == b).count()
@@ -219,7 +226,7 @@ fn serve_cases(
 
     let text = text(model);
     for (c, (got, secs)) in cases.iter().zip(&served) {
-        let (want, ids) = expected(&text, g, c.prompt);
+        let (want, ids) = expected(&text, g, &prompt_ids(&text, c, vars));
         println!(
             "MEASURE serve {label}: {:?}: {} tokens in {secs:.2} s; the generator's first {} of \
              {} tokens are HuggingFace's greedy continuation's",
@@ -374,7 +381,7 @@ fn inkling_serves_on_two_cards() {
         let m = Model::Inkling2Mini;
         let max_len = m.default_max_len();
         let chunks = m
-            .default_chunks(&two_cards())
+            .default_chunks(&two_cards(), max_len)
             .expect("inkling's chunks are measured");
         with_decoder(&config(m, two_cards(), max_len, &chunks), |g, ready| {
             println!(
@@ -406,6 +413,82 @@ fn inkling_serves_on_two_cards() {
                 "MEASURE serve inkling two cards: {} sampled tokens captured as eager",
                 ids.iter().map(Vec::len).sum::<usize>()
             );
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter \
+              silicon_serve::qwen4_serves_on_two_cards"
+)]
+fn qwen4_serves_on_two_cards() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = Model::Qwen4_35bA3b;
+        let cards = m.default_cards();
+        let chunks = m
+            .default_chunks(&cards, m.default_max_len())
+            .expect("qwen4's chunks are measured");
+        let config = config(m, cards, m.default_max_len(), &chunks);
+        with_decoder(&config, |g, ready| {
+            println!(
+                "MEASURE serve qwen4 pipeline: loaded in {:.1} s, traces built in {:.1} s, {} \
+                 positions",
+                ready.load_secs, ready.build_secs, ready.max_len
+            );
+            let mut vars = Map::new();
+            vars.insert("reasoning_effort".into(), "off".into());
+            // The prompt set's messages, and one whose prompt takes chunks of several sizes.
+            let long = "The quick brown fox jumps over the lazy dog. ".repeat(130)
+                + "How many animals does that sentence name?";
+            let long = Case {
+                chat: long.leak(),
+                continuation: &[],
+                ..qwen4_35b_a3b::CASES[0]
+            };
+            let text = text(m);
+            let n = prompt_ids(&text, &long, &vars).len();
+            let largest = *chunks.last().unwrap();
+            assert!(n > largest && n < 2 * largest, "a prompt of {n} tokens");
+            serve_cases(
+                m,
+                "qwen4 pipeline",
+                g,
+                ready.max_len,
+                &[&qwen4_35b_a3b::CASES[..], &[long]].concat(),
+                &vars,
+            );
+            // Against HuggingFace's continuation, over the prompt set's own ids.
+            let (mut same, mut of) = (0, 0);
+            for c in &qwen4_35b_a3b::CASES {
+                let steps = c.continuation.len().min(STEPS);
+                let got = g.reference_greedy(c.prompt, steps).unwrap().unwrap();
+                same += agreeing(&got, c.continuation);
+                of += steps;
+            }
+            println!(
+                "MEASURE serve qwen4 pipeline: {same} of {of} free-running greedy tokens \
+                 HuggingFace's before the replies part"
+            );
+            let cases = &qwen4_35b_a3b::CASES[..2];
+            let sampler = |temperature, top_k, top_p, seed| Sampler::Sample {
+                temperature,
+                top_k,
+                top_p,
+                seed,
+            };
+            // What the checkpoint recommends for a reply without thinking, but its presence penalty.
+            let label = "qwen4 pipeline";
+            captured_as_eager(g, cases, sampler(0.7, Some(20), Some(0.8), 5), label);
+            let hot = |seed| sampled_ids(g, cases, sampler(1.5, Some(100), None, seed));
+            assert_ne!(hot(5), hot(6), "other noise, the same tokens");
+            let one = sampled_ids(g, cases, sampler(1.0, Some(1), None, 5));
+            assert_eq!(one, sampled_ids(g, cases, Sampler::Greedy), "top-k of one");
         })
         .unwrap();
     }) {

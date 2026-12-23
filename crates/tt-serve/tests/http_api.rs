@@ -304,6 +304,21 @@ async fn what_is_not_served_is_refused_by_name() {
             "unsupported_parameter",
         ),
         (
+            chat(json!({"presence_penalty": 1.5})),
+            StatusCode::BAD_REQUEST,
+            "unsupported_parameter",
+        ),
+        (
+            chat(json!({"frequency_penalty": 0, "min_p": 0.05})),
+            StatusCode::BAD_REQUEST,
+            "unsupported_parameter",
+        ),
+        (
+            chat(json!({"repetition_penalty": 1.1})),
+            StatusCode::BAD_REQUEST,
+            "unsupported_parameter",
+        ),
+        (
             chat(json!({"logprobs": true})),
             StatusCode::BAD_REQUEST,
             "unsupported_parameter",

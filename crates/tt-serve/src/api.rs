@@ -2,7 +2,7 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, tool calls, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
+//! log probabilities, penalties and `min_p` other than their neutral values, tool calls, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
 //! strings.
 
 use std::convert::Infallible;
@@ -167,6 +167,11 @@ struct Common {
     n: Option<usize>,
     logprobs: Option<Value>,
     top_logprobs: Option<Value>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    /// Not OpenAI's, as `min_p`.
+    repetition_penalty: Option<f32>,
+    min_p: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -176,7 +181,7 @@ struct ChatRequest {
     messages: Vec<Value>,
     tools: Option<Value>,
     response_format: Option<Value>,
-    /// OpenAI's reasoning control; passed to the chat template (Inkling 2 reads it).
+    /// OpenAI's reasoning control; passed to the chat template (Inkling 2 and Qwen4 read it).
     reasoning_effort: Option<Value>,
     /// Not OpenAI's (vLLM's): variables for the chat template, e.g. Qwen3.5's `enable_thinking`.
     chat_template_kwargs: Option<Map<String, Value>>,
@@ -232,6 +237,20 @@ impl Common {
                 "logprobs",
                 "log probabilities are not served yet",
             ));
+        }
+        // Clients send these at the value that changes nothing.
+        for (name, value, neutral) in [
+            ("presence_penalty", self.presence_penalty, 0.0),
+            ("frequency_penalty", self.frequency_penalty, 0.0),
+            ("repetition_penalty", self.repetition_penalty, 1.0),
+            ("min_p", self.min_p, 0.0),
+        ] {
+            if let Some(v) = value.filter(|&v| v != neutral) {
+                return Err(ApiError::unsupported(
+                    name,
+                    format!("{name} of {v} is not served: only {neutral}, which changes nothing"),
+                ));
+            }
         }
         let temperature = self.temperature.unwrap_or(1.0);
         let sampler = if temperature == 0.0 {
@@ -634,14 +653,10 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
             vars.insert("reasoning_effort".into(), e);
         }
         let messages = normalized(&r.messages)?;
-        let text = state
-            .text
-            .chat_prompt(&messages, None, &vars)
-            .map_err(|e| ApiError::invalid(e.to_string()))?;
         let prompt = state
             .text
-            .encode(&text)
-            .map_err(|e| ApiError::server(e.to_string()))?;
+            .chat_ids(&messages, &vars)
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
         if settings.stream {
             streamed(state, Shape::Chat, prompt, false, settings)
         } else {

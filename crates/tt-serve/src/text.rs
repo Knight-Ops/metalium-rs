@@ -36,6 +36,10 @@ pub enum Family {
     /// Reasoning between `<think>` and `</think>`, the reply after (Qwen3.5); the template may open
     /// the reasoning in the prompt.
     Think,
+    /// As [`Family::Think`], and a message's text is never a control token, however it reads
+    /// (Qwen4: its own encoder tokenises data apart from the protocol's markup, and says that a
+    /// template's flat string does not give the ids it was trained on).
+    ThinkLiteral,
     /// Messages of the model's own (`<|message_model|>`), each a part opened by a content token:
     /// `<|content_thinking|>` reasoning, `<|content_text|>` the reply, a tool call otherwise
     /// (Inkling 2).
@@ -51,7 +55,7 @@ enum Channel {
     Hidden,
 }
 
-/// The ids that switch a reply's channel (`Family::Think` and `Family::Channels`).
+/// The ids that switch a reply's channel (every family's but `Family::Plain`).
 #[derive(Clone, Debug, Default)]
 struct Controls {
     think_open: Option<u32>,
@@ -64,6 +68,8 @@ struct Controls {
 /// A model's chat template, tokenizer and stop ids.
 pub struct Text {
     tokenizer: Tokenizer,
+    /// `tokenizer` with no control tokens, for the text of messages (`Family::ThinkLiteral`).
+    literal: Option<Tokenizer>,
     env: Environment<'static>,
     bos_token: Option<String>,
     eos_token: Option<String>,
@@ -228,24 +234,76 @@ fn tojson(v: Value, kwargs: Kwargs) -> Result<Value, minijinja::Error> {
     Ok(Value::from_safe_string(out))
 }
 
+/// The tokenizer in `path` with none of its added tokens: what it makes of text that must not become
+/// one.
+fn without_added_tokens(path: &Path) -> Result<Tokenizer, TextError> {
+    let mut json = read_json(path)?;
+    json["added_tokens"] = Json::Array(Vec::new());
+    Tokenizer::from_bytes(json.to_string())
+        .map_err(|e| err(format!("{} without added tokens: {e}", path.display())))
+}
+
+/// What Python's `str.strip` removes, which Qwen4's encoder calls: Unicode's whitespace, and the four
+/// ASCII separators Rust does not count.
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
+/// Each message's text between two marks, for a template to carry through to [`Text::chat_ids`]:
+/// its `content`, and an assistant's reasoning. An assistant's are stripped first, as the template
+/// would have stripped them.
+fn marked(messages: &[Json], [open, close]: [char; 2]) -> Result<Vec<Json>, TextError> {
+    let mark = |s: &str, strip: bool| {
+        let s = if strip { py_strip(s) } else { s };
+        match s {
+            "" => String::new(),
+            _ => format!("{open}{s}{close}"),
+        }
+    };
+    let mut out = messages.to_vec();
+    for m in &mut out {
+        let Some(m) = m.as_object_mut() else {
+            return Err(err("a message is an object"));
+        };
+        if m.get("tool_calls")
+            .is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()))
+        {
+            return Err(err("a message's tool_calls: tool calls are not served yet"));
+        }
+        let assistant = m.get("role").and_then(Json::as_str) == Some("assistant");
+        for key in ["content", "reasoning_content", "reasoning"] {
+            match m.get_mut(key) {
+                None | Some(Json::Null) => {}
+                Some(Json::String(s)) => *s = mark(s, assistant),
+                Some(_) => return Err(err(format!("a message's {key} is a string"))),
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn raise_exception(msg: String) -> Result<Value, minijinja::Error> {
     Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
 }
 
 impl Text {
-    /// The text files of the checkpoint in `dir` (`vendor/weights/<model>/`): `tokenizer.json`,
+    /// The text files of the checkpoint in `dir` (`vendor/weights/<model>/`), or in its
+    /// `tokenizer-compat/` where it has one (Qwen4, whose own tokenizer is code): `tokenizer.json`,
     /// `tokenizer_config.json` (its special tokens, and its `chat_template` unless the directory
     /// has a `chat_template.jinja`, which `transformers` prefers), and `generation_config.json`
     /// where there is one (its `eos_token_id`, with the tokenizer's `eos_token`, ends a reply).
     pub fn open(dir: &Path, family: Family) -> Result<Text, TextError> {
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| {
-            err(format!(
-                "reading {}: {e}",
-                dir.join("tokenizer.json").display()
-            ))
-        })?;
-        let config = read_json(&dir.join("tokenizer_config.json"))?;
-        let template = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        let compat = dir.join("tokenizer-compat");
+        let files = if compat.is_dir() { &compat } else { dir };
+        let path = files.join("tokenizer.json");
+        let tokenizer = Tokenizer::from_file(&path)
+            .map_err(|e| err(format!("reading {}: {e}", path.display())))?;
+        let literal = match family {
+            Family::ThinkLiteral => Some(without_added_tokens(&path)?),
+            _ => None,
+        };
+        let config = read_json(&files.join("tokenizer_config.json"))?;
+        let template = match std::fs::read_to_string(files.join("chat_template.jinja")) {
             Ok(t) => t,
             Err(_) => match config.get("chat_template") {
                 Some(Json::String(t)) => t.clone(),
@@ -306,7 +364,7 @@ impl Text {
         };
         let controls = match family {
             Family::Plain => Controls::default(),
-            Family::Think => Controls {
+            Family::Think | Family::ThinkLiteral => Controls {
                 think_open: Some(need("<think>")?),
                 think_close: Some(need("</think>")?),
                 ..Controls::default()
@@ -333,6 +391,7 @@ impl Text {
         };
         Ok(Text {
             tokenizer,
+            literal,
             env,
             bos_token,
             eos_token,
@@ -376,6 +435,34 @@ impl Text {
             .map_err(|e| err(format!("the chat template refused the request: {e:#}")))
     }
 
+    /// The ids of the prompt the chat template makes of `messages` ([`Self::chat_prompt`]). For a
+    /// [`Family::ThinkLiteral`] model a message's text is tokenised on its own and never as a control
+    /// token, as the model's encoder does it; its `content` is then a string or null.
+    pub fn chat_ids(
+        &self,
+        messages: &[Json],
+        vars: &Map<String, Json>,
+    ) -> Result<Vec<u32>, TextError> {
+        let Some(literal) = &self.literal else {
+            return self.encode(&self.chat_prompt(messages, None, vars)?);
+        };
+        // Two of Unicode's noncharacters that the request does not hold.
+        let held = format!("{}{}", Json::from(messages), Json::from(vars.clone()));
+        let mut free = ('\u{fdd0}'..='\u{fdef}').filter(|&c| !held.contains(c));
+        let (Some(open), Some(close)) = (free.next(), free.next()) else {
+            return Err(err("a request that holds every one of U+FDD0 to U+FDEF"));
+        };
+        let prompt = self.chat_prompt(&marked(messages, [open, close])?, None, vars)?;
+        let mut ids = Vec::new();
+        for (i, part) in prompt.split([open, close]).enumerate() {
+            // The marks come in pairs: every other part is a message's text.
+            let tokenizer = if i % 2 == 1 { literal } else { &self.tokenizer };
+            let part = tokenizer.encode(part, false);
+            ids.extend_from_slice(part.map_err(|e| err(format!("tokenizing: {e}")))?.get_ids());
+        }
+        Ok(ids)
+    }
+
     /// `text`'s ids, special tokens written in it recognised, none added (the chat template writes
     /// them: `apply_chat_template`'s `add_special_tokens=False`).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, TextError> {
@@ -397,7 +484,7 @@ impl Text {
     pub fn reply(&self, prompt: &[u32]) -> Reply<'_> {
         let channel = match self.family {
             Family::Plain => Channel::Content,
-            Family::Think => {
+            Family::Think | Family::ThinkLiteral => {
                 let (open, close) = (self.controls.think_open, self.controls.think_close);
                 match prompt
                     .iter()
@@ -627,6 +714,26 @@ mod tests {
             "{%- if x -%}{{- r -}}{%- endif -%}a"
         );
         assert_eq!(strip_generation_tags("{{ a }} {% b"), "{{ a }} {% b");
+    }
+
+    #[test]
+    fn a_message_s_text_is_marked_and_nothing_else() {
+        let m = |v: Json| marked(&[v], ['<', '>']).map(|m| m[0].clone());
+        assert_eq!(
+            m(serde_json::json!({"role": "user", "content": " a\n"})).unwrap(),
+            serde_json::json!({"role": "user", "content": "< a\n>"})
+        );
+        assert_eq!(
+            m(
+                serde_json::json!({"role": "assistant", "content": "\u{1f} a\n",
+                "reasoning_content": " \n", "tool_calls": []})
+            )
+            .unwrap(),
+            serde_json::json!({"role": "assistant", "content": "<a>", "reasoning_content": "",
+                "tool_calls": []})
+        );
+        assert!(m(serde_json::json!({"role": "user", "content": ["a"]})).is_err());
+        assert!(m(serde_json::json!({"role": "assistant", "tool_calls": [{}]})).is_err());
     }
 
     fn render(template: &str, ctx: Json) -> String {

@@ -675,6 +675,35 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c",
         on_request: true,
     },
+    // qwen4-35b-a3b's tokenizer and chat template as files (the checkpoint's own are Python code),
+    // for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/tokenizer.json",
+        bytes: 13_305_274,
+        sha256: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/tokenizer_config.json",
+        bytes: 8_645,
+        sha256: "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/chat_template.jinja",
+        bytes: 11_897,
+        sha256: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+        on_request: true,
+    },
     // Muse Glimmer 1.5 (30B), Meta's BF16 release: a dense decoder of local and global attention with
     // an output gate (`tt_models::glimmer`, docs/plans/muse-glimmer.md). The vision tower shares the
     // last shard and is not read.

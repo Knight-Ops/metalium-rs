@@ -754,7 +754,7 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **Silicon gates on a self-hosted nightly runner** (CI runs the simulator only).
 - [ ] **Public API and docs review;** firmware embedding for a crates.io build.
 - [ ] **Upstream PR to `burn-dispatch`;** a `burn-router`/`burn-remote` gate for `BackendIr` (B12 is implemented, its gate never run).
-- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); a sampled token ~1-5 ms above a greedy one; Tier 2 (scheduler, continuous batching) waits on batched-decode P2/P4.
+- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); Qwen4-35B-A3B as a two-card layer pipeline 2026-12-23; a sampled token ~1-5 ms above a greedy one; Tier 2 (scheduler, continuous batching) waits on batched-decode P2/P4.
   - [x] **Sampling on Inkling 2 Mini took 66.5 s a token on two cards**: profiled (host-staged gathers), `gather`
     made linear and the sampler rebuilt without sorts: 336.7 ms (2026-12-04, [serving.md](serving.md)).
   - [x] **Sampling's `[1, vocab]` row:** folded into dense rows by a native op (`burn_tt::fold_row`, gate

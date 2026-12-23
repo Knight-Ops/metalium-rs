@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::TracedGenerator;
 use tt_models::generate::{Draws, FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
+use tt_models::pipeline::{StagedDecoder, TracedPipeline};
 
 /// What the engine drives: a traced generator, or a test's stand-in.
 pub trait Decoder {
@@ -85,6 +86,44 @@ impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, 
         steps: usize,
     ) -> Option<Result<Vec<i32>, GenerateError>> {
         // The server's generators are built by `TracedGenerator::new`: their own sampler is greedy.
+        Some(self.generate_tokens(prompt, steps).map(|t| t.tokens))
+    }
+}
+
+/// A model's layers in two stages, one on each of two cards (Qwen4).
+impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_, M, B> {
+    fn set_sampler_capture(&self, on: bool) {
+        TracedPipeline::set_sampler_capture(self, on);
+    }
+
+    fn max_len(&self) -> usize {
+        TracedPipeline::max_len(self)
+    }
+
+    fn first(
+        &self,
+        prompt: &[i32],
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        self.prefill_token_with(prompt, sampler, draws)
+    }
+
+    fn next(
+        &self,
+        token: i32,
+        position: usize,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        self.decode_token_with(token, position, sampler, draws)
+    }
+
+    fn reference_greedy(
+        &self,
+        prompt: &[i32],
+        steps: usize,
+    ) -> Option<Result<Vec<i32>, GenerateError>> {
         Some(self.generate_tokens(prompt, steps).map(|t| t.tokens))
     }
 }
