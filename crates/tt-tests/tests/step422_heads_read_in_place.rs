@@ -17,9 +17,17 @@
 //!   whole tiles (`d = 48`): `None`, and the caller's copy path (the composition) runs as before.
 //! - **Negative control:** a mis-addressed view (each head's other half, `d..2d`) differs from the
 //!   expected norm.
+//!
+//! And on `Tt` (burn-fusion over `TtBackend`), where a stream runs before anyone can ask how a view
+//! lies ([`on_tt_the_heads_are_normed_in_place_and_then_rotated_as_one_op`]): the same two views are
+//! normed where they lie, the same bits, and the q heads' `rope` after it is its native op, which it
+//! is not on a norm that lays every head's row by itself. Heads whose shapes qualify and which are
+//! not blocks (a slice that starts inside a tile) are normed by the operation itself, bit for bit
+//! as `TtBackend`'s caller norms them.
 
 #![cfg(not(feature = "silicon"))]
 
+use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::TtBackend;
 use tt_tests::burn_device::{with_device, Config};
@@ -222,5 +230,102 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
             burn_tt::rms_norm_heads(&narrow, &g48, EPS as f64).is_none(),
             "heads of 48 columns"
         );
+    });
+}
+
+/// `t` positions' rotary tables for heads of `d` (any values do: `cos` and `sin` differ).
+fn tables<B: Backend>(t: usize, d: usize, device: &B::Device) -> [Tensor<B, 4>; 2] {
+    [8, 9].map(|seed| {
+        Tensor::<B, 4>::from_data(TensorData::new(values(seed, t * d), [1, 1, t, d]), device)
+    })
+}
+
+/// What a backend made of the heads, its bits by case, with how many norms and ropes ran as their
+/// native ops: q heads normed then rotated, the same with each head's other half (the negative
+/// control), head-major heads normed token-major with a scale a column, and heads that start 16
+/// columns into a tile, with one scale a head and with a scale a column.
+fn on_heads<B: Backend>(device: &B::Device) -> Vec<(&'static str, Vec<u32>, [u64; 2])> {
+    let (t, heads, d) = (64, 3, 64);
+    let make = |seed: usize, shape: [usize; 4]| {
+        let x = Tensor::<B, 4>::from_data(
+            TensorData::new(values(seed, shape.iter().product()), shape),
+            device,
+        );
+        // On the card before it is viewed, as a projection's output is.
+        x.mul_scalar(1.0)
+    };
+    let row = |seed: usize, n: usize| {
+        Tensor::<B, 1>::from_data(TensorData::new(values(seed, n), [n]), device)
+    };
+    let (one, all) = (row(2, d), row(4, heads * d));
+    // The caller's norm: in place, else as `CenteredNorm::forward` and `GatedNorm::forward_grouped`
+    // go on.
+    let norm = |x: Tensor<B, 4>, gamma: &Tensor<B, 1>| {
+        burn_tt::rms_norm_heads(&x, gamma, EPS as f64).unwrap_or_else(|| {
+            if gamma.dims()[0] == d {
+                return burn_tt::rms_norm(&x, gamma, EPS as f64).expect("a norm of rows");
+            }
+            let rows = x.reshape([1, t, heads * d]);
+            burn_tt::rms_norm_grouped(&rows, gamma, d, EPS as f64)
+                .expect("a grouped norm")
+                .reshape([1, t, heads, d])
+        })
+    };
+    let qg = make(1, [1, t, 1, heads * 2 * d]).reshape([1, t, heads, 2 * d]);
+    let part = |at: usize| qg.clone().slice([0..1, 0..t, 0..heads, at..at + d]);
+    let [cos, sin] = tables::<B>(t, d, device);
+    let rotated = |x: Tensor<B, 4>| {
+        burn_tt::rope(&norm(x, &one).swap_dims(1, 2), &cos, &sin).expect("rope on the card")
+    };
+    let major = make(3, [1, heads, t, d]).swap_dims(1, 2);
+    type Case<'a, B> = (&'static str, Box<dyn Fn() -> Tensor<B, 4> + 'a>);
+    let cases: Vec<Case<'_, B>> = vec![
+        ("q heads", Box::new(|| rotated(part(0)))),
+        ("the other half", Box::new(|| rotated(part(d)))),
+        ("head-major", Box::new(|| norm(major.clone(), &all))),
+        ("inside a tile", Box::new(|| norm(part(16), &one))),
+        ("inside a tile, grouped", Box::new(|| norm(part(16), &all))),
+    ];
+    let counts = || [burn_tt::rms_norm_heads_count(), burn_tt::rope_count()];
+    cases
+        .into_iter()
+        .map(|(what, run)| {
+            let before = counts();
+            let bits = run()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let after = counts();
+            (what, bits, [after[0] - before[0], after[1] - before[1]])
+        })
+        .collect()
+}
+
+#[test]
+fn on_tt_the_heads_are_normed_in_place_and_then_rotated_as_one_op() {
+    with_device(Config::default(), |d| {
+        let want = on_heads::<TtBackend>(&d);
+        let got = on_heads::<burn_tt::Tt>(&d);
+        let native = [[1, 1], [1, 1], [1, 0], [0, 0], [0, 0]];
+        for (((what, want, a), (_, got, b)), native) in want.iter().zip(&got).zip(native) {
+            assert_eq!(*a, native, "{what}: native [norms, ropes] on TtBackend");
+            assert_eq!(*b, native, "{what}: native [norms, ropes] on Tt");
+            assert!(got == want, "{what}: Tt's bits are not TtBackend's");
+        }
+        assert!(got[0].1 != got[1].1, "a mis-addressed view gave the same");
+
+        // Shapes that cannot be blocks stay the caller's on `Tt` too: a decode step's one row of
+        // tokens, and heads of 48 columns.
+        for (t, w) in [(1, 64), (64, 48)] {
+            let x = Tensor::<burn_tt::Tt, 4>::ones([1, t, 3, w], &d);
+            let g = Tensor::<burn_tt::Tt, 1>::ones([w], &d);
+            assert!(
+                burn_tt::rms_norm_heads(&x, &g, EPS as f64).is_none(),
+                "{t} rows of {w} columns a head"
+            );
+        }
     });
 }
