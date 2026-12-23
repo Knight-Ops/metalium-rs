@@ -268,6 +268,10 @@ const LONG: &[(&str, u64)] = &[
         "silicon_pipeline_qwen4::the_pipeline_scores_a_text_as_the_tensor_parallel_model_does",
         7200,
     ),
+    (
+        "silicon_pipeline_qwen4::a_prompt_read_by_chosen_blocks_predicts_a_text_as_one_read_under_a_mask_does",
+        7200,
+    ),
     ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",

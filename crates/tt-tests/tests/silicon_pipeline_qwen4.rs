@@ -175,13 +175,14 @@ fn long_shapes() -> Shapes {
 /// Each scored position's negative log-likelihood of the text's next token, in nats, and whether
 /// that token is the greedy one.
 fn scores(
+    after: usize,
     prefill: impl Fn(&[i32]) -> Vec<f32>,
     decode: impl Fn(i32, usize) -> Vec<f32>,
 ) -> Vec<(f64, bool)> {
     let text = text();
-    let mut logits = prefill(&text[..SCORED_AFTER]);
+    let mut logits = prefill(&text[..after]);
     let mut out = Vec::with_capacity(SCORED);
-    for (at, &fed) in text.iter().enumerate().skip(SCORED_AFTER).take(SCORED) {
+    for (at, &fed) in text.iter().enumerate().skip(after).take(SCORED) {
         let next = fed as usize;
         let top = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
         assert!(top.is_finite(), "position {at}'s logits");
@@ -266,6 +267,7 @@ fn the_whole_models_overlapped_chunks_are_the_chunks_one_at_a_time_bit_for_bit()
             }
         }
         let scored = scores(
+            SCORED_AFTER,
             |p| g.prefill(p).unwrap(),
             |token, at| g.decode(token, at).unwrap(),
         );
@@ -280,6 +282,80 @@ fn summary(s: &[(f64, bool)]) -> String {
     let top1 = s.iter().filter(|s| s.1).count();
     let n = s.len();
     format!("{n} positions, mean negative log-likelihood {mean:.5} nats, top-1 {top1}")
+}
+
+/// Hold `new`'s scores to `old`'s of the same positions: at most [`LINE_NATS`] worse a position, two
+/// standard errors included.
+fn within_the_line(what: &str, new: &[(f64, bool)], old: &[(f64, bool)]) {
+    assert_eq!((new.len(), old.len()), (SCORED, SCORED));
+    let more: Vec<f64> = new.iter().zip(old).map(|(a, b)| a.0 - b.0).collect();
+    let error = |x: &[f64]| {
+        let n = x.len() as f64;
+        let mean = x.iter().sum::<f64>() / n;
+        let spread = x.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        (mean, (spread / n).sqrt())
+    };
+    // Neighbouring positions are not independent: the error the verdict takes is the blocks'.
+    let blocks: Vec<f64> = more.chunks(SCORE_BLOCK).map(|b| error(b).0).collect();
+    let ((mean, plain), (_, se)) = (error(&more), error(&blocks));
+    let lost = new.iter().zip(old).filter(|(a, b)| !a.1 && b.1);
+    let won = new.iter().zip(old).filter(|(a, b)| a.1 && !b.1);
+    let (lost, won) = (lost.count(), won.count());
+    let verdict = if mean + 2.0 * se <= LINE_NATS {
+        "PASS"
+    } else if mean - 2.0 * se > LINE_NATS {
+        "FAIL"
+    } else {
+        "OPEN"
+    };
+    println!(
+        "MEASURE {what}: {mean:+.5} nats a position, standard error \
+         {se:.5} over {} blocks of {SCORE_BLOCK} ({plain:.5} were every position its own): \
+         {verdict} at {LINE_NATS} nats; top-1 lost at {lost} positions, won at {won}",
+        blocks.len()
+    );
+    assert!(lost <= won + SCORED / 64, "top-1: {lost} lost, {won} won");
+    assert_eq!(
+        verdict, "PASS",
+        "OPEN asks for more positions, not for another try"
+    );
+}
+
+/// A prompt read by its chosen blocks (`burn_tt::attention_chosen`: what a cache of
+/// `qwen4::BLOCKS_FROM` positions or more does) leaves the model predicting a text as well as the
+/// same prompt read under a mask of the whole cache: 6,144 tokens in chunks of 1,024, then the
+/// scored positions, a step each. Both ways over the same weights and the same length of cache.
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --include-ignored --filter silicon_pipeline_qwen4::a_prompt_read_by_chosen_blocks"]
+fn a_prompt_read_by_chosen_blocks_predicts_a_text_as_one_read_under_a_mask_does() {
+    const PROMPT: usize = 6144;
+    let shapes = Shapes::new(PROMPT + SCORED, &[1024]).with_prefixes(&[]);
+    with_mesh_pair(config(), |d| {
+        let mut models = stages(QWEN4_35B_A3B.mixer.layers, d);
+        let [blocks, mask] = [("by block", 0), ("under a mask", usize::MAX)].map(|(way, from)| {
+            for model in &mut models {
+                model.set_blocks_from(from);
+            }
+            let g = TracedPipeline::<_, TtBackend>::new([&models[0], &models[1]], &shapes, d);
+            let g = g.unwrap();
+            let t0 = std::time::Instant::now();
+            g.prefill(&text()[..PROMPT]).unwrap();
+            let prompt = t0.elapsed().as_secs_f64();
+            let scored = scores(
+                PROMPT,
+                |p| g.prefill(p).unwrap(),
+                |token, at| g.decode(token, at).unwrap(),
+            );
+            println!(
+                "MEASURE read {way}: {}; the prompt in {prompt:.2} s",
+                summary(&scored)
+            );
+            scored
+        });
+        assert_ne!(blocks, mask, "the two ways are one");
+        within_the_line("by block less under a mask", &blocks, &mask);
+    });
 }
 
 /// Run after the overlap's gate, in the same build: it left the pipeline's scores.
@@ -310,46 +386,13 @@ fn the_pipeline_scores_a_text_as_the_tensor_parallel_model_does() {
         burn_tt::set_capture_reuse(d, true).unwrap();
         let g = TracedGenerator::<_, TtBackend>::new(&model, &long_shapes(), &d).unwrap();
         let split = scores(
+            SCORED_AFTER,
             |p| g.prefill(p).unwrap(),
             |token, at| g.decode(token, at).unwrap(),
         );
         println!("MEASURE the pipeline's scores: {}", summary(&pipeline));
         println!("MEASURE the tensor-parallel model's: {}", summary(&split));
-        let more: Vec<f64> = pipeline
-            .iter()
-            .zip(&split)
-            .map(|(a, b)| a.0 - b.0)
-            .collect();
-        let error = |x: &[f64]| {
-            let n = x.len() as f64;
-            let mean = x.iter().sum::<f64>() / n;
-            let spread = x.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-            (mean, (spread / n).sqrt())
-        };
-        // Neighbouring positions are not independent: the error the verdict takes is the blocks'.
-        let blocks: Vec<f64> = more.chunks(SCORE_BLOCK).map(|b| error(b).0).collect();
-        let ((mean, plain), (_, se)) = (error(&more), error(&blocks));
-        let lost = pipeline.iter().zip(&split).filter(|(a, b)| !a.1 && b.1);
-        let won = pipeline.iter().zip(&split).filter(|(a, b)| a.1 && !b.1);
-        let (lost, won) = (lost.count(), won.count());
-        let verdict = if mean + 2.0 * se <= LINE_NATS {
-            "PASS"
-        } else if mean - 2.0 * se > LINE_NATS {
-            "FAIL"
-        } else {
-            "OPEN"
-        };
-        println!(
-            "MEASURE pipeline less tensor-parallel: {mean:+.5} nats a position, standard error \
-             {se:.5} over {} blocks of {SCORE_BLOCK} ({plain:.5} were every position its own): \
-             {verdict} at {LINE_NATS} nats; top-1 lost at {lost} positions, won at {won}",
-            blocks.len()
-        );
-        assert!(lost <= won + SCORED / 64, "top-1: {lost} lost, {won} won");
-        assert_eq!(
-            verdict, "PASS",
-            "OPEN asks for more positions, not for another try"
-        );
+        within_the_line("pipeline less tensor-parallel", &pipeline, &split);
     }) {
         panic!("{e}");
     }

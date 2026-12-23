@@ -115,7 +115,16 @@ pub struct Qwen4<B: Backend> {
     /// Q3; set with it, on the card's model and on flex's emulation of it), else a token at a time.
     #[module(skip)]
     delta_blocks: bool,
+    /// The shortest cache laid by the blocks its attention chooses ([`BLOCKS_FROM`]).
+    #[module(skip)]
+    blocks_from: usize,
 }
+
+/// The shortest cache whose prompt chunks read each query's chosen blocks alone
+/// (`burn_tt::attention_chosen`); a shorter one's read the whole cache under a mask. The first costs
+/// a chunk nearly the same at any length, the second grows with the cache. Measured on four layers
+/// (docs/learnings/sparse-attention.md).
+pub const BLOCKS_FROM: usize = 16_384;
 
 /// The experts' layout of a whole model: two halves, each closed by a zero block, or plain.
 fn halves_or_none(halves: bool) -> Zeros {
@@ -302,6 +311,7 @@ impl<B: Backend> Qwen4<B> {
             zeros: Zeros::None,
             numerics: None,
             delta_blocks: false,
+            blocks_from: BLOCKS_FROM,
         }
     }
 
@@ -411,6 +421,7 @@ impl<B: Backend> Qwen4<B> {
         target.zeros = self.zeros;
         target.numerics = self.numerics;
         target.delta_blocks = self.delta_blocks;
+        target.blocks_from = self.blocks_from;
         let mut fill = Fill(collect.0.into_iter());
         let target = target.map(&mut fill);
         assert!(fill.0.next().is_none(), "as many parameters");
@@ -537,6 +548,12 @@ impl<B: Backend> Qwen4<B> {
         self.numerics = Some(numerics);
         self.delta_blocks = delta_blocks(numerics);
         self
+    }
+
+    /// Lay caches of `positions` or more by the blocks the attention chooses, in place of
+    /// [`BLOCKS_FROM`]: for a gate, whose caches are short.
+    pub fn set_blocks_from(&mut self, positions: usize) {
+        self.blocks_from = positions;
     }
 
     /// The host reference of [`Qwen4::pretrained_for_inference`]: the same values in F32, every
@@ -963,7 +980,7 @@ impl<B: Backend> Qwen4<B> {
             max_len,
             DType::F32,
             (kv, true),
-            selects.then_some(self.config.indexer_compress),
+            (selects && max_len >= self.blocks_from).then_some(self.config.indexer_compress),
             device,
         );
         let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).map(|ple| {
@@ -1974,10 +1991,17 @@ mod tests {
 
     fn fixed_selects_as_eager(cfg: &Qwen4Config, by_block: bool) {
         use crate::generate::{generate_fixed, Shapes};
-        let model = Qwen4::<Flex>::random(cfg, &FlexDevice);
-        let cache = model.fixed_cache(64, DType::F32, &FlexDevice);
-        let layout = cache.hybrid.kv().unwrap().layout();
-        assert_eq!(matches!(layout, CacheLayout::Blocks { .. }), by_block);
+        let mut model = Qwen4::<Flex>::random(cfg, &FlexDevice);
+        model.set_blocks_from(64);
+        let laid_by_block = |len| {
+            let cache = model.fixed_cache(len, DType::F32, &FlexDevice);
+            matches!(
+                cache.hybrid.kv().unwrap().layout(),
+                CacheLayout::Blocks { .. }
+            )
+        };
+        assert_eq!(laid_by_block(64), by_block);
+        assert!(!laid_by_block(60), "a cache shorter than the switch");
         let shapes = Shapes::new(64, &[8]);
         for len in [9usize, 21, 38] {
             let prompt: Vec<i32> = prompt(len).into_iter().map(|x| x as i32).collect();
