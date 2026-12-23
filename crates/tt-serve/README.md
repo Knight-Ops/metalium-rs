@@ -17,9 +17,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 **The context** is set at start: `--context 32k` (also `--max-len`; `k` is 1,024, `m` 1,048,576), shared by a
 prompt and its reply. It is rounded up to whole prompt chunks, and refused past what the model was
 trained for (8,192 tokens for SmolLM2, 262,144 for Qwen3.5-4B, 1,048,576 for Qwen4 and Inkling 2 Mini).
-The cards hold less than that: the server says so when its traces do not fit. Every token pays for the
-whole context, used or not, so set what you need. Qwen4 on two cards: 58 ms a token at 9,216, 65 at 24,576 and 320 at
-131,072, the longest it has been run at ([measurements](../../docs/plans/serving.md)).
+The cards hold less than that: the server says so when its traces do not fit. On most models every
+token pays for the whole context, used or not, so set what you need. Qwen4 reads only the keys it chooses: on two cards, 61 ms
+a token at 131,072, the longest it has been run at. Its prompts still pay for the context: 175 s to the first text after
+100,048 tokens ([measurements](../../docs/plans/serving.md)).
 
 `--help` lists the options (`--context`, `--chunks`, `--experts`, `--bind`). The server builds its
 traces before it listens: about 2 minutes for SmolLM2-1.7B, about 15 for Inkling 2 Mini on two cards,

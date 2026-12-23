@@ -145,10 +145,14 @@ median of two past the first):
 | 32,768 | 13.40 ms | 1,219 ms | 213 s | `1798001294` |
 | 131,072 | 34.80 ms | 2,945 ms | 305 s | `1798001532` |
 
+**The step's column is superseded** (same day, [ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md)): a step now
+reads its chosen keys alone, and four layers take 8.42 ms at 9,216 positions, 8.46 at 24,576 and 8.55 at 131,072 (card 1;
+[log](../learnings/performance-log.md)). The prefill's column stands: a chunk still attends through a mask.
+
 The cost is the configured context's, not the conversation's: these prompts were 8,192 tokens or fewer. The step's
-jump past 24,576 is where `burn_tt::leave_out` stops taking the row (`sfpu::choose::MAX_TILES`, 6 tiles of 1,024
-groups of 4 positions) and the sparse attention's choice falls back to a tournament of sorts; that this is the
-cause is read from the code, not profiled.
+jump past 24,576 was where `burn_tt::leave_out` stops taking the row (`sfpu::choose::MAX_TILES`, 6 tiles of 1,024
+groups of 4 positions) and the sparse attention's choice falls back to a tournament of sorts, as a chunk's still does;
+that this is the cause is read from the code, not profiled.
 
 ### The real server on Qwen4 (2026-12-23)
 
@@ -166,16 +170,17 @@ and `content`, the same seed the same reply, `<|im_end|>` in a message left as t
 an unknown effort, a `presence_penalty` and a prompt past the context.
 
 **At 131,072 positions it runs, with prompt chunks of 1,024 alone** (`--context 128k --chunks 1024`, since the default
-there; same conditions). Loaded in 142.1 s, traces built in 1,563.6 s:
+there; same conditions). With the chosen keys gathered, loaded in 148.7 s, traces built in 1,597.2 s:
 
 | Prompt | First text | Then, a token |
 |---|---|---|
-| 1,048 tokens | 6.14 s | 320.8 ms |
-| 20,448 | 36.84 s | 319.9 ms |
-| 100,048 | 172.23 s | 319.7 ms |
+| 1,048 tokens | 5.82 s | 61.3 ms |
+| 20,448 | 37.30 s | 61.0 ms |
+| 100,048 | 174.52 s | 61.1 ms |
 
-Each reply found the word placed in its prompt. The token's cost is that of the four layers above: 26 ms more for
-their one attention layer, and the whole model has ten.
+Each reply found the word placed in its prompt. Before, a token took 320 ms at every length (6.14, 36.84
+and 172.23 s to the first text): each of the ten attention layers sorted and masked the whole cache. The 24,576-position
+table above was measured before the change too.
 
 Two other choices of chunks were refused while the traces were built, the server exiting with the error:
 - 64, 256 and 1,024: the chunk of 256 found no room on card 0 (`581919104 bytes free, the largest run 252204544`).
