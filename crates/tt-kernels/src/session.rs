@@ -13717,6 +13717,24 @@ impl<T: Transport> Session<T> {
         let per_group = (self.spread_for(tiles_of(a)) / jobs)
             .min(tpg.div_ceil(RMS_DIVIDE_TILES))
             .max(1);
+        // Whole wide groups a job: streamed, and where they do not divide evenly over the units,
+        // their ends dealt over all.
+        if let (Some(g), tensor::Elem::F32, 1, RowStatProbe::Off) =
+            (gamma, out, per_group, probing_row_stat())
+        {
+            let units = self.spread_for(jobs).max(1);
+            if g.elem == tensor::Elem::F32
+                && [g.rows, g.cols] == [1, a.cols]
+                && crate::hyper_fused::grouped_norm_takes(tpg)
+            {
+                let work = self.dram_state().and_then(|d| {
+                    crate::hyper_fused::grouped_norm(&mut d.alloc, a, g, groups, eps, units)
+                })?;
+                let (_, xn) = self.submit_norm(work)?;
+                self.last_runs = None;
+                return Ok(xn);
+            }
+        }
         let work = tensor::row_statistic_apply_grouped(
             &mut self.dram_state()?.alloc,
             a,
@@ -15546,24 +15564,46 @@ impl<T: Transport> Session<T> {
         eps: f32,
     ) -> Result<(DramTensor, DramTensor), TensorError> {
         let units = self.units.len().max(1);
-        let crate::hyper_fused::WriteNormWork {
+        let work = self.dram_state().and_then(|d| {
+            crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, y, w, scale, streams, eps, units)
+        })?;
+        let (x_next, xn) = self.submit_norm(work)?;
+        Ok((x_next.expect("a write's streams"), xn))
+    }
+
+    /// Queue a streamed norm ([`crate::hyper_fused::NormWork`]) and its tail, if any.
+    fn submit_norm(
+        &mut self,
+        work: crate::hyper_fused::NormWork,
+    ) -> Result<(Option<DramTensor>, DramTensor), TensorError> {
+        let crate::hyper_fused::NormWork {
             x_next,
             xn,
             jobs,
             desc,
-        } = self.dram_state().and_then(|d| {
-            crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, y, w, scale, streams, eps, units)
-        })?;
+            tail,
+        } = work;
         let active = jobs.len();
-        if let Err(e) = self.submit_jobs_on(jobs, desc, active, RESET_BUDGET) {
+        let mut queued = self.submit_jobs_on(jobs, desc, active, RESET_BUDGET);
+        if let Some(tail) = tail {
+            if queued.is_ok() {
+                let active = tail.jobs.len();
+                crate::l1::note_planned(tail.planned);
+                queued = self.submit_jobs_on(tail.jobs, tail.desc, active, RESET_BUDGET);
+            }
+            queued = queued.and(self.free(tail.stats));
+        }
+        if let Err(e) = queued {
             if let Ok(d) = self.dram_state() {
-                d.alloc.free(&x_next.placement);
-                d.alloc.free(&xn.placement);
+                for t in x_next.iter().chain([&xn]) {
+                    d.alloc.free(&t.placement);
+                }
             }
             return Err(e);
         }
-        x_next.set_pad(tensor::Pad::Undefined);
-        xn.set_pad(tensor::Pad::Undefined);
+        for t in x_next.iter().chain([&xn]) {
+            t.set_pad(tensor::Pad::Undefined);
+        }
         Ok((x_next, xn))
     }
 
@@ -16132,6 +16172,14 @@ impl<T: Transport> Session<T> {
         let _ = kh;
         let work_est = vh * 3 * (kd / 32) * (vd / 32);
         let spread = self.spread_for(work_est).max(1);
+        let nb = operands[1].rows / crate::delta_blocks::BLOCK;
+        let split = crate::delta_blocks::slices(vh, [kd, vd], spread);
+        let job_vd = vd / split;
+        if crate::delta_blocks::split_pays(nb, vh * split, spread)
+            && crate::delta_blocks::fits_split([kd, vd], job_vd)
+        {
+            return self.delta_blocks_split(operands, s_out, dims, route, fidelity, spread, budget);
+        }
         let (work, fresh) = self.dram_state().and_then(|s| {
             crate::delta_blocks::delta_blocks_raw(
                 &mut s.alloc,
@@ -16144,8 +16192,6 @@ impl<T: Transport> Session<T> {
             )
         })?;
         let units = spread.min(work.jobs.len()).max(1);
-        let split = crate::delta_blocks::slices(vh, [kd, vd], spread);
-        let nb = operands[1].rows / crate::delta_blocks::BLOCK;
         let b = crate::delta_blocks::BLOCK as u64;
         let (kd_u, jvd) = (kd as u64, (vd / split) as u64);
         let jobs = (vh * split) as u64;
@@ -16158,6 +16204,76 @@ impl<T: Transport> Session<T> {
             Ok(out) => {
                 out.set_pad(tensor::Pad::Undefined);
                 if let Some(t) = &fresh {
+                    t.set_pad(tensor::Pad::Undefined);
+                }
+                Ok((out, fresh))
+            }
+            Err(e) => {
+                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
+                    s.alloc.free(&t.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Session::delta_blocks_raw_with`] as two ops, bit for bit
+    /// ([`crate::delta_blocks::delta_blocks_split`]).
+    #[allow(clippy::too_many_arguments)]
+    fn delta_blocks_split(
+        &mut self,
+        operands: [&DramTensor; 6],
+        s_out: Option<&DramTensor>,
+        dims: [usize; 4],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        spread: usize,
+        budget: u64,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        let crate::delta_blocks::SplitWork {
+            wide,
+            wide_desc,
+            recurrence,
+            recurrence_planned,
+            fresh,
+            between,
+        } = self.dram_state().and_then(|s| {
+            crate::delta_blocks::delta_blocks_split(
+                &mut s.alloc,
+                operands,
+                s_out,
+                dims,
+                route,
+                fidelity,
+                spread,
+            )
+        })?;
+        let [_, vh, kd, vd] = dims.map(|d| d as u64);
+        let b = crate::delta_blocks::BLOCK as u64;
+        let blocks = vh * operands[1].rows as u64 / b;
+        // `A` and `P`; then `W S`, the outputs and `Kd^T V'`.
+        self.note_flops(blocks * 2 * b * (2 * b * kd), Some(fidelity));
+        self.note_flops(blocks * b * (b - 1) * (kd + vd), None);
+        let units = wide.len();
+        let first = self.submit_jobs_on(wide, wide_desc, units, budget);
+        self.note_flops(blocks * 2 * b * vd * (3 * kd + b), Some(fidelity));
+        let units = spread.min(recurrence.jobs.len()).max(1);
+        let done = match first {
+            Ok(()) => {
+                crate::l1::note_planned(recurrence_planned);
+                self.execute_on(recurrence, units, budget)
+            }
+            Err(e) => {
+                if let Ok(s) = self.dram_state() {
+                    s.alloc.free(&recurrence.out.placement);
+                }
+                Err(e)
+            }
+        };
+        let freed = self.free(between);
+        match done.and_then(|out| freed.map(|()| out)) {
+            Ok(out) => {
+                for t in [Some(&out), fresh.as_ref()].into_iter().flatten() {
                     t.set_pad(tensor::Pad::Undefined);
                 }
                 Ok((out, fresh))
