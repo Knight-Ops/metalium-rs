@@ -26,7 +26,8 @@ use burn::module::{Module, Param};
 use burn::nn::loss::CrossEntropyLossConfig;
 use burn::nn::Linear;
 use burn::optim::{GradientsParams, Optimizer, SgdConfig};
-use burn::tensor::backend::Backend;
+use burn::tensor::backend::{Backend, TensorMetadata};
+use burn::tensor::DType;
 use burn::tensor::{ElementConversion, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::distributed::{all_reduce, all_reduce_many_with, all_reduce_with, ReduceOp};
 use burn_tt::mesh_pair::{exchange, exchange_many, Ethernet};
@@ -107,6 +108,44 @@ fn the_exchange_copies_each_cards_tensor_to_the_other() {
                 bits(&a),
                 "card 1 received card 0's {shape:?}"
             );
+        }
+    });
+}
+
+/// BF16 tensors cross as they lie, beside an F32 one in the same exchange: the same bits, still
+/// BF16. A model's activations cross at half F32's bytes.
+#[test]
+fn bf16_tensors_cross_as_they_lie() {
+    with_mesh_pair(Config::default(), |d| {
+        let rounded = |n: usize, seed: u64| -> Vec<f32> {
+            let v = normals(n, seed).into_iter();
+            v.map(|x| f32::from_bits(x.to_bits() & 0xffff_0000))
+                .collect()
+        };
+        for (k, &shape) in SHAPES.iter().enumerate() {
+            let n = shape[0] * shape[1];
+            let half = [0, 1].map(|c| rounded(n, 200 + 2 * k as u64 + c));
+            let wide = [0, 1].map(|c| normals(n, 300 + 2 * k as u64 + c));
+            let on = |c: usize| {
+                let data = TensorData::new(half[c].clone(), shape).convert_dtype(DType::BF16);
+                let t = Tensor::<TtBackend, 2>::from_data(data, (&d[c], DType::BF16));
+                [t.into_primitive().tensor(), part(&wide[c], shape, &d[c])]
+            };
+            let got = exchange_many([&on(0), &on(1)]).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
+            for (c, got) in got.into_iter().enumerate() {
+                let [h, w]: [TtTensor; 2] = got.try_into().expect("two tensors");
+                assert_eq!((h.dtype(), w.dtype()), (DType::BF16, DType::F32));
+                assert!(h.computed_on_device());
+                let h = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(h));
+                let h = h.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                assert_eq!(bits(&h), bits(&half[1 - c]), "card {c}, BF16 {shape:?}");
+                assert_eq!(
+                    bits(&read(w)),
+                    bits(&wide[1 - c]),
+                    "card {c}, F32 {shape:?}"
+                );
+                assert_ne!(bits(&h), bits(&half[c]), "its own came back");
+            }
         }
     });
 }

@@ -524,7 +524,8 @@ fn channel_runs(
 /// A held first operand ([`Microkernel::holds`]) is not read again by a unit's run that needs
 /// the same tiles in the same slots: a packed one reads none, a tiled one is marked resident
 /// (`GATHER_A_RESIDENT`). A unit's first run, staged in place, reads its `STREAM`ed operand
-/// ahead where [`TileOp::ahead`] allows (a `BUSY_PREFETCH` list, the gather waiting for it).
+/// ahead where [`TileOp::ahead`] allows (a `BUSY_PREFETCH` list, the gather waiting for it); a unit's
+/// first block of one tile row reads its first two chunks' `B`, which fill both halves.
 fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<Job>> {
     let units = units.max(1);
     let (pair, [p, k, q]) = contraction(op)?;
@@ -801,6 +802,51 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                     what: tensor::BUSY_PREFETCH,
                     entries: early,
                 });
+            }
+            // A decode step's block: `B`'s halves of the unit's first two chunks, each chunk's own
+            // record split in two, `B`'s reads ahead and `A`'s in place. Both or neither, by where
+            // the first chunk's half, the lower one, lies: only its list waits for the reads.
+            let led = matches!(steps.first(),
+                Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH);
+            let block_ahead = matches!(combine, Combine::L1Halves { .. })
+                && (c == 0 || led)
+                && row.is_none()
+                && rows.len() == 1
+                && c < 2
+                && j < units
+                && !skip_b
+                && (!tb || unpack_b)
+                && (b_by_column || rb.col_tiles == 0)
+                && op
+                    .ahead
+                    .get(unit)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|top| b_at >= top);
+            let record = gather.iter().position(|e| e[0] == record::GATHER);
+            if let (true, Some(at)) = (block_ahead, record) {
+                let mut early = gather[at..at + super::ahead::GATHER_ENTRIES].to_vec();
+                early[0][1] |= record::GATHER_A_RESIDENT | record::GATHER_PREFETCH;
+                gather[at][1] |= record::GATHER_B_RESIDENT;
+                if c == 0 {
+                    // It drains both chunks' reads: they share the prefetch's transaction ID.
+                    gather.push([
+                        tt_isa::dm::op::WAIT,
+                        tt_isa::dm::WAIT_PREFETCH,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    steps.push(Step::List {
+                        what: tensor::BUSY_PREFETCH,
+                        entries: early,
+                    });
+                } else if let Some(Step::List { entries, .. }) = steps.first_mut() {
+                    entries.extend(early);
+                }
             }
             steps.extend([
                 Step::List {

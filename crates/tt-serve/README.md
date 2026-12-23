@@ -10,21 +10,23 @@ cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct            # ca
 cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct --topology tp:0,1
 cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1  # BFP8 experts
 cargo run -p tt-serve --release -- --model qwen4-35b-a3b                     # cards 0 and 1
+cargo run -p tt-serve --release -- --model muse-glimmer-1.5                 # cards 0 and 1, four users, 256k
 curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
 
 **The context** is set at start: `--context 32k` (also `--max-len`; `k` is 1,024, `m` 1,048,576), shared by a
 prompt and its reply. It is rounded up to whole prompt chunks, and refused past what the model was
-trained for (8,192 tokens for SmolLM2, 262,144 for Qwen3.5-4B, 1,048,576 for Qwen4 and Inkling 2 Mini).
+trained for (8,192 tokens for SmolLM2, 262,144 for Qwen3.5-4B, 1,048,576 for Qwen4, Inkling 2 Mini and Muse Glimmer 1.5).
 The cards hold less than that: the server says so when its traces do not fit. On most models every
 token pays for the whole context, used or not, so set what you need. Qwen4 reads only the keys it chooses: on two cards, 61 ms
 a token at 131,072, the longest it has been run at. Its prompts still pay for the context: 175 s to the first text after
 100,048 tokens ([measurements](../../docs/plans/serving.md)).
 
-`--help` lists the options (`--context`, `--chunks`, `--experts`, `--bind`). The server builds its
+`--help` lists the options (`--context`, `--chunks`, `--slots`, `--experts`, `--bind`). The server builds its
 traces before it listens: about 2 minutes for SmolLM2-1.7B, about 15 for Inkling 2 Mini on two cards,
-about 12 for Qwen4-35B-A3B (28 with `--context 128k`).
+about 12 for Qwen4-35B-A3B (28 with `--context 128k`), about 25 for Muse Glimmer 1.5 at its default 256k (it is much
+less at a shorter `--context`).
 
 ## What it serves
 
@@ -34,6 +36,7 @@ about 12 for Qwen4-35B-A3B (28 with `--context 128k`).
 | `qwen3.5-4b` | one | 4,096 |
 | `inkling-2-mini` | two (`tp:0,1`, BFP8 experts, 8-token chunks); one only with `--experts bfp4` | 2,048 |
 | `qwen4-35b-a3b` | two, half the layers on each (`pipeline:0,1`, its default and only topology; prompt chunks of 64, 256 and 1,024 tokens, past a context of 24,576 of 1,024 alone) | 9,216 |
+| `muse-glimmer-1.5` | two (`tp:0,1`, BFP8, four slots, prompt chunks of 128 and 960 tokens) | 262,144 |
 
 **Qwen4's thinking** is on by default at its template's `high` effort. `"reasoning_effort"` takes
 `xhigh`, `high`, `low` or `off`; any other value is a 400, as its template refuses it. Its model card
@@ -41,14 +44,24 @@ recommends `temperature` 1.0, `top_p` 0.95, `top_k` 20 when thinking, and 0.7, 0
 server does not apply these by itself, nor the `presence_penalty` of 1.5 the card adds to the latter. A message's text is never read as a control token: a user who
 writes `<|im_end|>` sends those characters.
 
+**Muse Glimmer's thinking**: `"reasoning_effort"` takes `low`, `medium`, `high` or `xhigh` (its template's default).
+Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the server does not apply these by itself.
+
 - **Routes:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`;
   `stream: true` sends server-sent events ending in `data: [DONE]`; `usage` and `finish_reason`
   (`stop`, `length`) as OpenAI's.
-- **One request at a time**, queued, each prefilled from position 0. A client that leaves a stream
-  cancels its request at the next token.
+- **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
+  A prompt that begins with the last one it read (a conversation's next turn, with nobody else's prompt in between) is read
+  from the last whole chunk they share.
+  A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
+  the replies beside it and does not stop them. **Every other model takes one request at a time**, queued. Each prompt
+  is prefilled from position 0. A client that leaves a stream cancels its request at the next token.
 - **Sampling:** `temperature`, `top_p`, `top_k` (an extension), `seed`; `temperature: 0` is greedy.
   The choice runs on the card and is captured as a trace after each step trace's first sampled
-  pick: a sampled token costs ~1-5 ms more than a greedy one.
+  pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,
+  from every slot's logits read back once any of them samples.
+- **A reply without `max_tokens`** may run to the end of the context, as OpenAI's: hours, at 262,144 positions. Set it
+  where a client may not read to the end; a client that leaves frees its slot.
 - **Reasoning** goes to `reasoning_content` (Qwen3.5's and Qwen4's `<think>`, Inkling's thinking parts);
   `chat_template_kwargs` and `reasoning_effort` reach the template.
 - **Refused by name** (400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
@@ -63,6 +76,7 @@ writes `<|im_end|>` sends those characters.
 |---|---|
 | `text` | The checkpoint's tokenizer (`tokenizers`) and chat template (`minijinja`, rendered as `transformers` renders it), end ids and stop strings, a reply routed into content and reasoning by token id, an incremental detokenizer that never splits a character. |
 | `engine` | `Decoder` (what the loop needs of a generator; `TracedGenerator` and the two-card `TracedPipeline` implement it), `Job` / `Event`, and the loop: prefill, decode a token a step, stop on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
+| `slots` | `SlotDecoder` and the scheduler of several requests at once: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. |
 
@@ -73,6 +87,7 @@ writes `<|im_end|>` sends those characters.
   Qwen4's ids are its own chat encoder's, in `tests/qwen4_chat_ids.json`, written by
   `uv run crates/tt-serve/reference/qwen4_chat.py`.
 - `tests/http_api.rs`: the API and the engine loop over a canned decoder (no card).
+- `slots`' own tests: the scheduler over a scripted decoder and clock (no card).
 - Silicon, in `tt-tests` (`tests/silicon_serve.rs`): SmolLM2-1.7B on card 0 (`SMOKE`), the 1.7B on two
   cards (sampled choices bit for bit the one-card oracle's), Inkling 2 Mini on two cards, Qwen4-35B-A3B as a
   pipeline over two; each also checks the captured sampled choices against the same choices run eagerly.
@@ -84,4 +99,5 @@ cargo xtask silicon --release --device 0 --filter silicon_serve::smollm2_serves_
 cargo xtask silicon --release --device 0 --filter silicon_serve::smollm2_serves_on_two_cards
 cargo xtask silicon --release --device 0 --timeout-secs 9000 --filter silicon_serve::inkling_serves_on_two_cards
 cargo xtask silicon --release --device 0 --filter silicon_serve::qwen4_serves_on_two_cards
+cargo xtask silicon --release --device 0 --timeout-secs 7200 --filter silicon_serve::glimmer_serves_four_users_on_two_cards
 ```

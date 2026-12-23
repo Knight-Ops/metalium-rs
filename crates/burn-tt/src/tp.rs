@@ -4119,6 +4119,41 @@ where
             )
         })
     }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let local = self.any_local(&ids.iter().map(|&i| Some(i)).collect::<Vec<_>>());
+        let r = self.each_with("sum_norm_add", None, local, |bf, s, m| {
+            let ids: Vec<_> = ids.iter().map(|&i| m.id(i)).collect::<Result<_, _>>()?;
+            bf.sum_norm_add(s, &ids, eps, then)
+        })?;
+        if r[0].len() != r[1].len() || r[0].iter().zip(&r[1]).any(|(a, b)| a.1 != b.1) {
+            for (c, list) in r.into_iter().enumerate() {
+                for (i, _) in list {
+                    self.bufs[c].free(self.mesh.card(c), i);
+                }
+            }
+            return Err(TtError::Device(
+                "tensor parallelism: the cards made mismatched sum_norm_add outputs".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(r[0].len());
+        for (a, b) in r[0].iter().zip(&r[1]) {
+            let id = if local {
+                self.name(Placed::Local(Local {
+                    ids: [a.0, b.0],
+                    made: intern("sum_norm_add of each card's own".to_string()),
+                }))
+            } else {
+                self.rep([*a, *b])?.0
+            };
+            out.push((id, a.1));
+        }
+        Ok(out)
+    }
     fn hyper_write_norm(
         &mut self,
         x: BufferId,
@@ -4734,6 +4769,31 @@ where
                 None => None,
             };
             bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
+        })
+    }
+    fn attention_bounded(
+        &mut self,
+        q: BufferId,
+        segments: &[crate::server::BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the attention it is (each card holds the whole cache).
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.rep_op("bounded attention", |bf, s, m| {
+            let q = m.id(q)?;
+            let segments = segments
+                .iter()
+                .map(|&(k, v, bias)| {
+                    let bias = bias
+                        .map(|(b, by)| Ok::<_, TtError>((m.id(b)?, by)))
+                        .transpose()?;
+                    Ok((m.id(k)?, m.id(v)?, bias))
+                })
+                .collect::<Result<Vec<_>, TtError>>()?;
+            bf.attention_bounded(s, q, &segments, chains, dims, out, scale, fidelity, budget)
         })
     }
     fn attention_online(

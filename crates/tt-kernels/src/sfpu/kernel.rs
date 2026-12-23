@@ -653,6 +653,59 @@ fn roles_looped(
     fits.then_some((code, loops))
 }
 
+/// [`roles_code_as`] with a program of its own for each stretch of the run: `math` is each stretch's
+/// program and its tiles, in order, `layout.tiles` of them together. What one stretch leaves in the
+/// `Dst` rows no operand is unpacked to ([`SPILL_ROW`] on) the next finds there: a first tile kept
+/// for the run, a sum over its tiles packed as a last one. `None` as [`roles_looped`].
+pub(crate) fn roles_staged(
+    layout: &Layout,
+    operands: Operands,
+    math: &[(crate::code::Code, usize)],
+    formats: Formats,
+) -> Option<crate::code::LoopedRoles> {
+    use crate::code::{Code, Loop};
+    assert_eq!(
+        math.iter().map(|m| m.1).sum::<usize>(),
+        layout.tiles,
+        "a program for every tile"
+    );
+    let any = Code::plain(vec![tt_isa::sfpu::nop()]);
+    let ([unpack, _, pack], [unpack_loops, _, pack_loops]) =
+        roles_looped(layout, operands, &any, false, formats)?;
+    let bf16 = formats.bf16_in;
+    let mut m = math_prelude(bf16);
+    let mut loops = Vec::new();
+    for (code, tiles) in math.iter().filter(|m| m.1 > 0) {
+        let block = m.len() as u32;
+        if bf16 {
+            m.extend(widen_math(operands, layout.sems));
+        } else {
+            m.extend(sync::take(layout.sems.unpacked, Before::SFPU));
+        }
+        let at = m.len() as u32;
+        m.extend_from_slice(&code.ins);
+        m.extend(sync::post_after(Unit::Sfpu, layout.sems.computed));
+        if *tiles > 1 {
+            loops.push(Loop {
+                start: block,
+                len: m.len() as u32 - block,
+                count: *tiles as u32,
+            });
+        }
+        loops.extend(code.loops.iter().map(|l| Loop {
+            start: l.start + at,
+            ..*l
+        }));
+    }
+    let code = [unpack, m, pack];
+    let loops = [unpack_loops, loops, pack_loops];
+    let fits = (0..3).all(|t| {
+        crate::code::check(&loops[t], code[t].len() as u32).is_ok()
+            && code[t].len() <= tt_isa::mailbox::PROGRAM_MAX as usize
+    });
+    fits.then_some((code, loops))
+}
+
 /// The roles with every tile's unpack and pack written out, its addresses
 /// immediates: only the math role repeats.
 fn roles_unrolled(

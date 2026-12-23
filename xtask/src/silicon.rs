@@ -199,6 +199,7 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_serve::inkling_serves_on_two_cards", 9000),
     // Qwen4-35B-A3B as a layer pipeline over cards 0 and 1 (not in `SMOKE`), at the served context.
     ("silicon_serve::qwen4_serves_on_two_cards", 3600),
+    ("silicon_serve::glimmer_serves_four_users_on_two_cards", 7200),
     // Inkling 2 Mini's decode bench (docs/plans/inkling-loop.md): on two cards under `--profile`,
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.
@@ -206,6 +207,29 @@ const LONG: &[(&str, u64)] = &[
     // Qwen4-35B-A3B's decode bench (docs/plans/qwen4-loop.md): a load of ~110 s and a build of
     // ~215 s on two cards, more under `--profile`.
     ("silicon_bench_models::qwen4_traced_generation", 3600),
+    // Half of Muse Glimmer's layers on one card (docs/plans/muse-glimmer.md).
+    ("silicon_bench_glimmer::glimmer_half_layers", 3600),
+    // The whole of it on both (59.6 GB of weights read and narrowed, two traces a card).
+    ("silicon_bench_glimmer::glimmer_on_cards", 7200),
+    // Its first layers against burn-flex's, on one card (125 s) and on both (210 s), and the whole of
+    // it against its reference's four sequences (810 s), 2026-12-23.
+    (
+        "step398_glimmer::the_first_layers_on_one_card_are_burn_flex_s",
+        240,
+    ),
+    (
+        "step398_glimmer::four_layers_on_two_cards_are_burn_flex_s",
+        360,
+    ),
+    // Three passes of burn-flex over 4,803 tokens: not yet timed.
+    (
+        "step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s",
+        1800,
+    ),
+    (
+        "step398_glimmer::four_sequences_on_two_cards_agree_with_transformers",
+        1400,
+    ),
     ("silicon_bench_models::qwen4_pipeline_generation_on_cards", 3600),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
@@ -709,6 +733,12 @@ pub const SMOKE: &[&str] = &[
     // A grouped RMSNorm with a scale a column as one op (Qwen4's hyper-connection stream norms):
     // the composition group by group, bit for bit, and its derived bound of a host oracle.
     "step370_grouped_rms_norm::",
+    "step390_split_row_statistic::",
+    // Attention over bounded scores, a kernel a block of keys: bit for bit its model, and on `Tt`.
+    "step397_attention_bounded::",
+    // Muse Glimmer 1.5: its first layers against burn-flex, both halves on one card.
+    "step398_glimmer::the_first_layers_on_one_card",
+    "step399_sum_norm_add::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

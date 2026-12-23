@@ -405,6 +405,20 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Attention whose scores are bounded (`Session::attention_bounded`): the queries, then each
+    /// segment's `[k, v, bias]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_bounded(
+        &mut self,
+        _q: BufferId,
+        _segments: &[BoundedSegment],
+        _chains: &[tt_kernels::attention_bounded::Chain],
+        _dims: [usize; 3],
+        _out: [usize; 2],
+        _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A flash-style attention's block part (`Session::attention_partials`): `[q, k, v, mask, bias]`,
     /// each key/value head's blocks in `items` (those with a `block` read where `index`, an I32
     /// buffer, and its bound name), the result's rows laid out by `layout`.
@@ -952,6 +966,17 @@ pub trait Engine {
         _scale: BufferId,
         _streams: usize,
         _eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// What lies between two products of a stream with sandwich norms (`Session::sum_norm_add`):
+    /// `ids` its two parts, the stream, the scale and, with `then`, the next norm's scale; `[y]` or
+    /// `[y, normed]`.
+    fn sum_norm_add(
+        &mut self,
+        _ids: &[BufferId],
+        _eps: [f32; 2],
+        _then: Option<Elem>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
@@ -2455,6 +2480,44 @@ impl DramBuffers {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn attention_bounded<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        q: BufferId,
+        segments: &[BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tq = self.get(q)?.clone();
+        // Keys, values and bias are read as they lie, BF16 as BF16.
+        let operands = segments
+            .iter()
+            .map(|&(k, v, bias)| {
+                let bias = bias
+                    .map(|(b, by)| Ok::<_, TtError>((self.operand(b)?, by)))
+                    .transpose()?;
+                Ok((self.operand(k)?, self.operand(v)?, bias))
+            })
+            .collect::<Result<Vec<_>, TtError>>()?;
+        let segments: Vec<_> = operands
+            .iter()
+            .map(|(k, v, bias)| tt_kernels::attention_bounded::Segment {
+                k,
+                v,
+                bias: bias.as_ref().map(|(b, by)| (b, *by)),
+            })
+            .collect();
+        let c = s
+            .attention_bounded(&tq, &segments, chains, dims, out, scale, fidelity, budget)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn attention_partials<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3557,6 +3620,31 @@ impl DramBuffers {
             .hyper_write_norm(&tx, &ty, &tw, &ts, streams, eps)
             .map_err(TtError::from)?;
         Ok(vec![self.insert(x_next), self.insert(xn)])
+    }
+
+    pub fn sum_norm_add<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t: Vec<_> = ids
+            .iter()
+            .map(|&id| self.operand(id))
+            .collect::<Result<_, _>>()?;
+        if t.len() != 4 + usize::from(then.is_some()) {
+            return Err(TtError::Device(format!(
+                "a stream's sum and norm of {} buffers",
+                t.len()
+            )));
+        }
+        let then = then.map(|elem| (&t[4], eps[1], elem));
+        let (y, normed) = s
+            .sum_norm_add([&t[0], &t[1]], (&t[3], eps[0]), &t[2], then)
+            .map_err(TtError::from)?;
+        let made = std::iter::once(y).chain(normed);
+        Ok(made.map(|t| self.insert_any(t)).collect())
     }
 
     pub fn hyper_read_mix<T: tt_device::Transport>(
@@ -5714,6 +5802,27 @@ pub(crate) fn hyper_write_norm(
     )
 }
 
+/// What lies between two products of a stream with sandwich norms (`Engine::sum_norm_add`), without
+/// waiting: the stream `dims`, and with `then` its norm.
+pub(crate) fn sum_norm_add(
+    device: TtDevice,
+    ids: Vec<BufferId>,
+    eps: [f32; 2],
+    then: Option<Elem>,
+    dims: [usize; 2],
+) -> Vec<(BufferId, [usize; 2])> {
+    submit_many(
+        "sum_norm_add",
+        device,
+        vec![dims; 1 + usize::from(then.is_some())],
+        || "a stream's sum and norms".into(),
+        move |engine, map| {
+            let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
+            engine.sum_norm_add(&ids, eps, then)
+        },
+    )
+}
+
 /// Fused L1-resident hyper-connection read mix (`Engine::hyper_read_mix`).
 pub(crate) fn hyper_read_mix(
     device: TtDevice,
@@ -6465,6 +6574,43 @@ pub(crate) fn attention_online(
                 *x = ids.get(id)?;
             }
             engine.attention_online(b, &chains, dims, rows, scale)
+        },
+    )
+}
+
+/// A bounded attention's keys, values and bias (`tt_kernels::attention_bounded::Segment`).
+pub type BoundedSegment = (
+    BufferId,
+    BufferId,
+    Option<(BufferId, tt_kernels::attention_bounded::Bias)>,
+);
+
+/// Attention whose scores are bounded on the device, without waiting.
+pub(crate) fn attention_bounded(
+    device: TtDevice,
+    q: BufferId,
+    segments: Vec<BoundedSegment>,
+    chains: Vec<tt_kernels::attention_bounded::Chain>,
+    dims: [usize; 3],
+    out: [usize; 2],
+    scale: f32,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "attention_bounded",
+        device,
+        out,
+        || "bounded attention".into(),
+        move |engine, ids| {
+            let segments = segments
+                .iter()
+                .map(|&(k, v, bias)| {
+                    let bias = bias
+                        .map(|(b, by)| Ok::<_, TtError>((ids.get(b)?, by)))
+                        .transpose()?;
+                    Ok((ids.get(k)?, ids.get(v)?, bias))
+                })
+                .collect::<Result<Vec<_>, TtError>>()?;
+            engine.attention_bounded(ids.get(q)?, &segments, &chains, dims, out, scale)
         },
     )
 }
@@ -7474,6 +7620,15 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.hyper_write_norm(&mut *self.session, x, y, w, scale, streams, eps)
     }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.sum_norm_add(&mut *self.session, ids, eps, then)
+    }
     fn hyper_read_mix(
         &mut self,
         m_low: BufferId,
@@ -7639,6 +7794,28 @@ where
             self.fidelity,
             self.budget,
             sinks,
+        )
+    }
+    fn attention_bounded(
+        &mut self,
+        q: BufferId,
+        segments: &[BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_bounded(
+            &mut *self.session,
+            q,
+            segments,
+            chains,
+            dims,
+            out,
+            scale,
+            self.fidelity,
+            self.budget,
         )
     }
     fn attention_online(
@@ -9189,6 +9366,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         self.buffers
             .hyper_write_norm(self.fabric.chips[0].session(), x, y, w, scale, streams, eps)
+    }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        self.buffers
+            .sum_norm_add(self.fabric.chips[0].session(), ids, eps, then)
     }
     fn hyper_read_mix(
         &mut self,

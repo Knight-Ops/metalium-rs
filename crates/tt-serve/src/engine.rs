@@ -165,27 +165,32 @@ pub fn room(prompt: usize, max_len: usize) -> usize {
     (max_len + 1).saturating_sub(prompt)
 }
 
+/// How many tokens `job`'s reply may take in a cache of `max_len` positions, or why it is refused.
+pub(crate) fn budget(job: &Job, max_len: usize) -> Result<usize, String> {
+    let n = job.prompt.len();
+    if n == 0 {
+        return Err("an empty prompt".into());
+    }
+    match job.max_tokens.min(room(n, max_len)) {
+        0 if job.max_tokens == 0 => Err("max_tokens is 0".into()),
+        0 => Err(format!(
+            "a prompt of {n} tokens: the model's context holds {max_len} positions"
+        )),
+        budget => Ok(budget),
+    }
+}
+
 /// Run `job` on `decoder`.
 pub fn run_job<D: Decoder + ?Sized>(decoder: &D, job: Job) {
     let send = |e: Event| job.events.send(e).is_ok();
     let n = job.prompt.len();
-    if n == 0 {
-        send(Event::Failed("an empty prompt".into()));
-        return;
-    }
-    let budget = job.max_tokens.min(room(n, decoder.max_len()));
-    if budget == 0 {
-        let reason = if job.max_tokens == 0 {
-            "max_tokens is 0".to_string()
-        } else {
-            format!(
-                "a prompt of {n} tokens: the model's context holds {} positions",
-                decoder.max_len()
-            )
-        };
-        send(Event::Failed(reason));
-        return;
-    }
+    let budget = match budget(&job, decoder.max_len()) {
+        Ok(b) => b,
+        Err(why) => {
+            send(Event::Failed(why));
+            return;
+        }
+    };
     let mut draws = match job.sampler {
         Sampler::Sample { seed, .. } => Draws::new(seed),
         Sampler::Greedy => Draws::new(0),
