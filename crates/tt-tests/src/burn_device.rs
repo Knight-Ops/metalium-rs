@@ -897,6 +897,14 @@ fn sim_chips_factory(
             self.buffers
                 .hyper_write_norm(&mut self.session, x, y, w, scale, streams, eps)
         }
+        fn sum_norm_add(
+            &mut self,
+            ids: &[burn_tt::BufferId],
+            eps: [f32; 2],
+            then: Option<tt_kernels::tensor::Elem>,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers.sum_norm_add(&mut self.session, ids, eps, then)
+        }
         fn hyper_read_mix(
             &mut self,
             m_low: burn_tt::BufferId,
@@ -1087,6 +1095,28 @@ fn sim_chips_factory(
                 c.fidelity,
                 c.budget,
                 sinks,
+            )
+        }
+        fn attention_bounded(
+            &mut self,
+            q: burn_tt::BufferId,
+            segments: &[burn_tt::BoundedSegment],
+            chains: &[tt_kernels::attention_bounded::Chain],
+            dims: [usize; 3],
+            out: [usize; 2],
+            scale: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let c = &self.config;
+            self.buffers.attention_bounded(
+                &mut self.session,
+                q,
+                segments,
+                chains,
+                dims,
+                out,
+                scale,
+                c.fidelity,
+                c.budget,
             )
         }
         fn attention_online(

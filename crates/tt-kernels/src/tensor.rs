@@ -131,12 +131,18 @@ pub enum Layout {
     ByColumn,
 }
 
+/// A weight laid by column may take one part in this many more than interleaved
+/// ([`Layout::for_weight`]).
+const COLUMN_SLACK: usize = 256;
+
 impl Layout {
     /// How a weight of `[rows, cols]` tiles over `n` channels is laid when `wanted`: by column
-    /// only where that takes no more slots a channel than interleaved. Every channel's region is
-    /// `cols.div_ceil(n)` columns, so a column count that is not a multiple of `n` leaves up to a
-    /// column a channel empty (a weight's bytes held once, plus that, which grows with the
-    /// model: the 135M's 18-column weights took 38 MB more); such a weight stays interleaved.
+    /// only where that takes no more slots a channel than interleaved, or [`COLUMN_SLACK`] more.
+    /// Every channel's region is `cols.div_ceil(n)` columns, so a column count that is not a multiple
+    /// of `n` leaves up to a column a channel empty (a weight's bytes held once, plus that, which
+    /// grows with the model: the 135M's 18-column weights took 38 MB more); such a weight stays
+    /// interleaved, but for one of so many columns that the empty ones are nothing beside it (half a
+    /// vocabulary of 202,048: 3,157 columns, 0.1% more).
     ///
     /// A weight of fewer columns than channels is laid by column too: on one channel a column
     /// ([`DramAlloc::alloc_laid`]), `rows` slots on each of `cols` channels, its bytes once. A
@@ -146,7 +152,8 @@ impl Layout {
         let fits = || {
             let by_column = cols.div_ceil(n).checked_mul(rows)?;
             let tiles = rows.checked_mul(cols)?;
-            Some(tiles > 0 && by_column <= tiles.div_ceil(n))
+            let flat = tiles.div_ceil(n);
+            Some(tiles > 0 && by_column <= flat + flat / COLUMN_SLACK)
         };
         let narrow = rows > 0 && cols > 0 && cols < n;
         match wanted {
@@ -406,6 +413,36 @@ struct Pool {
     /// Set while an upload allocates: it never takes the pool's slots, since the host writes it
     /// at once, ahead of the queued ops that may still read them.
     bypass: bool,
+    exchanges: Exchanges,
+}
+
+/// What a capture's pool keeps of its card's exchanges with another card
+/// (`crate::mesh::Mesh::exchange_many`). The other card's E1 writes a landing tensor from when
+/// **that** card rings, and this card's E1 reads a sent one until the other card has it: neither
+/// is ordered against this card's ops by its own barriers, only by the exchanges both cards make in
+/// one order. Exchange `e` cannot be rung by the other card before it has this card's part of
+/// `e - 1`, rung when every op before it here was over; so
+///
+/// - a landing tensor of `e` takes slots nothing here has touched since before `e - 1`, or fresh
+///   ones: only another landing tensor's, freed before the last exchange. Those of a trace's first
+///   exchange are no later one's: the next replay's first is written while this card may still
+///   read what the last one brought;
+/// - a tensor sent at `e` is another's to write once `e + 1` is over: the other card rang that with
+///   `e` in hand.
+#[derive(Debug, Default)]
+struct Exchanges {
+    /// How many both cards took part in.
+    made: u64,
+    /// Set while a landing tensor is allocated.
+    landing: bool,
+    /// Each landing tensor's exchange, by its serial.
+    landings: std::collections::HashMap<u64, u64>,
+    /// Landing tensors given back: at which count, where, and how long on a channel.
+    landed: Vec<(u64, Vec<u64>, u64)>,
+    /// The count when each tensor was last sent, by its serial.
+    sent: std::collections::HashMap<u64, u64>,
+    /// Sent tensors given back too early to reuse: from which count, and as `landed`.
+    held: Vec<(u64, Vec<u64>, u64)>,
 }
 
 impl DramAlloc {
@@ -435,6 +472,7 @@ impl DramAlloc {
             free: vec![BTreeMap::new(); self.channels.len()],
             uploads: Default::default(),
             bypass: false,
+            exchanges: Exchanges::default(),
         });
     }
 
@@ -451,6 +489,46 @@ impl DramAlloc {
         pool.bypass = false;
         pool.uploads.extend(first..self.serial);
         out
+    }
+
+    /// `f`'s allocations are landing tensors: the other card writes them ([`Exchanges`]).
+    pub(crate) fn landing<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if let Some(pool) = self.pool.as_mut() {
+            pool.exchanges.landing = true;
+        }
+        let out = f(self);
+        if let Some(pool) = self.pool.as_mut() {
+            pool.exchanges.landing = false;
+        }
+        out
+    }
+
+    /// The card's ops so far end in an exchange that sends `sent`, `both` where each card sends the
+    /// other something: only then does its end say the other card has reached it.
+    pub(crate) fn note_exchange<'a>(
+        &mut self,
+        sent: impl Iterator<Item = &'a Placement>,
+        both: bool,
+    ) {
+        let Some(pool) = self.pool.as_mut() else {
+            return;
+        };
+        let x = &mut pool.exchanges;
+        x.sent.extend(sent.map(|p| (p.serial, x.made)));
+        if !both {
+            return;
+        }
+        x.made += 1;
+        let made = x.made;
+        let (due, held) = std::mem::take(&mut x.held)
+            .into_iter()
+            .partition::<Vec<_>, _>(|h| h.0 <= made);
+        x.held = held;
+        for (_, base, bytes) in due {
+            for (f, at) in pool.free.iter_mut().zip(base) {
+                release(f, at, bytes);
+            }
+        }
     }
 
     /// `f`'s allocations kept out of the capture's log ([`DramAlloc::logged`]): not the capture's
@@ -478,13 +556,30 @@ impl DramAlloc {
         if !p.owned || p.serial < pool.from || pool.uploads.contains(&p.serial) {
             return false;
         }
+        let x = &mut pool.exchanges;
+        let bytes = p.slots * p.slot_bytes;
+        let every = p.channels == self.channels;
+        if let Some(&e) = x.landings.get(&p.serial) {
+            let from = if e == 0 { u64::MAX } else { x.made };
+            x.landed.push((from, p.base.clone(), bytes));
+            return true;
+        }
+        if let Some(&at) = x.sent.get(&p.serial) {
+            if !every {
+                return false;
+            }
+            if x.made < at + 2 {
+                x.held.push((at + 2, p.base.clone(), bytes));
+                return true;
+            }
+        }
         for (c, &b) in p.channels.iter().zip(&p.base) {
             let i = self
                 .channels
                 .iter()
                 .position(|k| k == c)
                 .expect("a placement's channel is the allocator's");
-            release(&mut pool.free[i], b, p.slots * p.slot_bytes);
+            release(&mut pool.free[i], b, bytes);
         }
         true
     }
@@ -495,10 +590,17 @@ impl DramAlloc {
         let Some(pool) = self.pool.take() else {
             return Vec::new();
         };
+        let x = pool.exchanges;
+        let kept = x.landed.into_iter().chain(x.held);
+        let kept = kept.flat_map(|(_, base, bytes)| {
+            let base = base.into_iter().enumerate();
+            base.map(move |(i, at)| (i, at, bytes))
+        });
         pool.free
             .into_iter()
             .enumerate()
             .flat_map(|(i, f)| f.into_iter().map(move |(at, len)| (i, at, len)))
+            .chain(kept)
             .collect()
     }
 
@@ -708,7 +810,16 @@ impl DramAlloc {
         let bytes = slots * slot_bytes;
         // A capture's freed slots first, where every channel has the room (no placement takes
         // some channels from the pool and some from the free lists).
-        if let Some(pool) = self.pool.as_mut().filter(|p| !p.bypass) {
+        if let Some(pool) = self.pool.as_mut().filter(|p| p.exchanges.landing) {
+            let x = &mut pool.exchanges;
+            let made = x.made;
+            x.landings.insert(self.serial, made);
+            let whole = x.landed.iter().position(|l| l.0 < made && l.2 == bytes);
+            if let Some(i) = whole {
+                let base = x.landed.swap_remove(i).1;
+                return Ok(self.placed(base, slots, slot_bytes, tiles));
+            }
+        } else if let Some(pool) = self.pool.as_mut().filter(|p| !p.bypass) {
             let found: Vec<Option<u64>> = pool
                 .free
                 .iter()
@@ -3628,11 +3739,11 @@ pub(crate) fn matmul_dram_prefetching_into(
                 .into(),
         ));
     }
-    // A packed `A` is read untransposed and as whole tiles, or -- BF16 only -- as a packed row
-    // ([`pack_row`]).
+    // A packed `A` is read untransposed and as whole tiles, or -- BF16 only -- as its last tile
+    // row's live rows or as a packed row ([`pack_row`]).
     let packed_row_ok = route.packed_a() == Some(TileFormat::BF16);
     if route.packed_a().is_some()
-        && (a_transposed || reads.thin || (reads.packed_a.is_some() && !packed_row_ok))
+        && (a_transposed || ((reads.thin || reads.packed_a.is_some()) && !packed_row_ok))
     {
         return Err(TensorError::Shape(format!(
             "a packed `A` ({:?}) is read untransposed and as whole tiles{}",
@@ -3640,7 +3751,7 @@ pub(crate) fn matmul_dram_prefetching_into(
             if packed_row_ok {
                 ""
             } else {
-                ", or as a packed row in BF16 only"
+                ", or as its live rows or a packed row in BF16 only"
             }
         )));
     }
@@ -3705,12 +3816,19 @@ pub(crate) fn matmul_dram_prefetching_into(
         };
         let thin_choice = thin.and_then(|q| thin_measured_choice(&q));
         let thin_block = thin_choice.flatten().and_then(|c| match c {
-            ThinChoice::Block(block) => Some(block),
+            ThinChoice::Block(block) => Some((block, Reuse::Off)),
+            ThinChoice::PulledBlock(block, holders) => Some((
+                block,
+                Reuse::Pull {
+                    holders,
+                    b_holders: None,
+                },
+            )),
             ThinChoice::Pull(_) => None,
         });
         // A measured product runs its winner where it fits; one not measured yet, `Auto`'s.
         let (mode, reuse) = match (thin_block, reads.block_stream, measured_choice(&question)) {
-            (Some(block), _, _) => (BlockStream::Fixed(block), Reuse::Off),
+            (Some((block, reuse)), _, _) => (BlockStream::Fixed(block), reuse),
             (None, BlockStream::Measured, Some(Some(c))) if measured_fits(&question, c.block) => {
                 (BlockStream::Fixed(c.block), c.reuse)
             }
@@ -3756,6 +3874,14 @@ pub(crate) fn matmul_dram_prefetching_into(
                 crate::matmul::PackLayout::Tiles,
             )?;
             op.share = crate::tile_op::reuse::share(reuse, tiles);
+            if let (1, Some(share)) = (mt, &mut op.share) {
+                // As a whole-`K` one-row product's ([`thin_share`]).
+                share.early = share.b_holders.is_none() && share.multicast.is_none();
+            }
+            // `B` read ahead under the ops since the last weights (`tile_op::lower`).
+            if op.share.as_ref().is_none_or(|s| s.early) {
+                op.ahead = busy.to_vec();
+            }
             op.reads = vec![
                 crate::graph::Declared::of_tensor(a),
                 crate::graph::Declared::of_tensor(b),
@@ -3962,6 +4088,44 @@ pub const THIN_BLOCKS: [[usize; 3]; 6] = [
     [1, 64, 4],
 ];
 
+/// The blocks a measured one-tile-row product of `nt` output columns on `units` units also times:
+/// [`THIN_BLOCKS`], and where a unit's even share is wider than they are, blocks that wide, so that
+/// every unit runs one job and reads `A` once: `A` is every job's, and a wide product's jobs read it
+/// more often than they need (the 624 + 624 columns of Muse Glimmer's `gate|up` in jobs of 4 on 96
+/// units: 312 times). And two columns of half of `K` a chunk, the whole of which is read ahead
+/// ([`thin_ahead_us`]).
+pub fn thin_blocks([kt, nt]: [usize; 2], units: usize) -> Vec<[usize; 3]> {
+    let share = nt.div_ceil(units.max(1));
+    let widest = THIN_BLOCKS.iter().map(|b| b[2]).max().unwrap_or(0);
+    let wide = [8, 16, 32]
+        .into_iter()
+        .filter(|_| share > widest)
+        .flat_map(|kq| [[1, kq, share.div_ceil(2)], [1, kq, share]]);
+    let half = kt.div_ceil(2);
+    let whole = (half > 64 && half <= 128).then_some([1, half, 2]);
+    THIN_BLOCKS.into_iter().chain(wide).chain(whole).collect()
+}
+
+/// The time block `[1, kq, nb]` of `q` saves in a step by what its units read of `B` before it, under
+/// the ops since the last product: each unit's first two chunks (`tile_op::lower`), at the card's rate
+/// of [`THIN_AHEAD_BYTES_A_US`], and no more than those ops last. Its measured time, copies of the
+/// product with nothing between them, has none of it.
+pub fn thin_ahead_us(q: &ThinQuestion, [_, kq, nb]: [usize; 3]) -> f64 {
+    let [_, kt, nt] = q.tiles;
+    let Some(kq) = even_chunks(kt, kq) else {
+        return 0.0;
+    };
+    let columns = nt.min(nb * q.units);
+    let bytes = (2 * kq).min(kt) * columns * q.route.b_slot() as usize;
+    (bytes as f64 / THIN_AHEAD_BYTES_A_US).min(THIN_AHEAD_MOST_US)
+}
+
+/// What the card's GDDR gives a one-tile-row product's reads (446-485 GB/s, card 0, 2026-12-23).
+const THIN_AHEAD_BYTES_A_US: f64 = 450e3;
+/// The ops between two products of a decode step, about: the norms and sums of a residual, or an
+/// attention (88 and 130 us in Muse Glimmer's step, card 0, `1798028058`).
+const THIN_AHEAD_MOST_US: f64 = 80.0;
+
 /// How a measured one-tile-row product of several rows runs, other than unshared: `A` pulled
 /// from holders, or `K` streamed in one-tile-row blocks (`A` unshared). Bit for bit either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3970,7 +4134,14 @@ pub enum ThinChoice {
     Pull(usize),
     /// [`BlockStream::Fixed`] with this `[1, kq, nb]` ([`THIN_BLOCKS`]).
     Block([usize; 3]),
+    /// Such a block with `A` pulled from this many holders: a unit's mover takes ~0.33 us to issue
+    /// a read however short, and `A` read alone is one a tile of `K`, twice a chunk's reads of a `B`
+    /// laid by column (Muse Glimmer's `o`, 64 `K` tiles: 31 of its 60 us, `1798030631`).
+    PulledBlock([usize; 3], usize),
 }
+
+/// The holders a [`ThinChoice::PulledBlock`] candidate pulls from.
+pub const THIN_BLOCK_HOLDERS: [usize; 2] = [8, 16];
 
 /// Each candidate a [`ThinQuestion`]'s measurement timed (`None` unshared) and its time in us.
 pub type ThinTrials = Vec<(Option<ThinChoice>, f64)>;
@@ -4041,7 +4212,7 @@ pub(crate) fn thin_share(
         Reuse::Pull { holders, .. } => holders,
         Reuse::Auto => match thin_measured_choice(&q).flatten()? {
             ThinChoice::Pull(holders) => holders,
-            ThinChoice::Block(_) => return None,
+            ThinChoice::Block(_) | ThinChoice::PulledBlock(..) => return None,
         },
         Reuse::Off | Reuse::Multicast { .. } => return None,
     };
@@ -6186,6 +6357,7 @@ fn encode_thin(c: Option<ThinChoice>) -> String {
         None => "none".into(),
         Some(ThinChoice::Pull(h)) => format!("pull:{h}"),
         Some(ThinChoice::Block([a, b, c])) => format!("block:{a},{b},{c}"),
+        Some(ThinChoice::PulledBlock([a, b, c], h)) => format!("pulled-block:{h}:{a},{b},{c}"),
     }
 }
 
@@ -6195,6 +6367,11 @@ fn decode_thin(s: &str) -> Option<Option<ThinChoice>> {
     }
     if let Some(h) = s.strip_prefix("pull:") {
         return Some(Some(ThinChoice::Pull(h.parse().ok()?)));
+    }
+    if let Some(s) = s.strip_prefix("pulled-block:") {
+        let (h, block) = s.split_once(':')?;
+        let block = decode_triple(block)?;
+        return Some(Some(ThinChoice::PulledBlock(block, h.parse().ok()?)));
     }
     Some(Some(ThinChoice::Block(decode_triple(
         s.strip_prefix("block:")?,
@@ -8213,6 +8390,143 @@ pub fn sfpu_row_statistic(
         .collect();
     let desc = crate::graph::OpDesc::new("rms", [a], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// The first op of a split row statistic (`sfpu::norm::splits`): the squares of each
+/// `sfpu::norm::PART_TILES` tiles of a tile row summed by a job of its own, `[rows, 32 parts]`, a
+/// part's 32 column sums a tile. [`row_statistic_of_parts`] is the second.
+pub fn row_statistic_parts(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
+    use crate::sfpu::norm;
+    a.expect("a split row statistic", Elem::F32)?;
+    if !norm::splits(a.cols) {
+        return Err(TensorError::Shape(format!(
+            "a row of {} columns does not split into parts of {} tiles",
+            a.cols,
+            norm::PART_TILES
+        )));
+    }
+    let [rt, per] = a.grid();
+    let parts = per.div_ceil(norm::PART_TILES);
+    let out = DramTensor::alloc_elem(alloc, a.rows, 32 * parts, Elem::F32)?;
+    let runs: Vec<[usize; 3]> = (0..rt * parts)
+        .map(|j| {
+            let (row, first) = (j / parts, j % parts * norm::PART_TILES);
+            [row, row * per + first, norm::PART_TILES.min(per - first)]
+        })
+        .collect();
+    let jobs = statistic_jobs(a, &out, &runs, |tiles, rows| {
+        (norm::math_part(tiles, rows), Vec::new())
+    })?;
+    let desc = crate::graph::OpDesc::new("rms_parts", [a], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// The second op of a split row statistic: each row's statistic, `[rows, 1]`, over `cols` columns
+/// from [`row_statistic_parts`]' sums of them.
+pub fn row_statistic_of_parts(
+    alloc: &mut DramAlloc,
+    parts: &DramTensor,
+    cols: usize,
+    stat: crate::sfpu::norm::Statistic,
+) -> Result<Work> {
+    use crate::sfpu::norm;
+    parts.expect("a split row statistic's parts", Elem::F32)?;
+    let [rt, per] = parts.grid();
+    if !norm::splits(cols) || per != (cols / 32).div_ceil(norm::PART_TILES) {
+        return Err(TensorError::Shape(format!(
+            "{per} parts of a row of {cols} columns"
+        )));
+    }
+    let out = DramTensor::alloc_elem(alloc, parts.rows, 1, Elem::F32)?;
+    let runs: Vec<[usize; 3]> = (0..rt).map(|row| [row, row * per, per]).collect();
+    let jobs = statistic_jobs(parts, &out, &runs, |tiles, rows| {
+        norm::math_of_parts(tiles, cols, stat, rows)
+    })?;
+    let desc = crate::graph::OpDesc::new("rms", [parts], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// A job for each of `runs` (`[tile row, first tile, tiles]` of `a`), in the order of `out`'s
+/// tiles: the run read, `math(tiles, rows)`'s programs (one an input tile, then the finishing one)
+/// run over it, and one tile written. The tile rows but the last hold 32 rows.
+#[allow(clippy::type_complexity)]
+pub(crate) fn statistic_jobs(
+    a: &DramTensor,
+    out: &DramTensor,
+    runs: &[[usize; 3]],
+    math: impl Fn(usize, u32) -> (Vec<Vec<Instruction>>, Vec<Instruction>),
+) -> Result<Vec<Vec<Step>>> {
+    use crate::sfpu::reduce;
+    let [rt, per] = a.grid();
+    let (ra, ro) = (a.tensor_ref().encode(), out.tensor_ref().encode());
+    // A program a run length and rows held: four at most.
+    let mut made: std::collections::BTreeMap<(usize, usize), (StatRoles, reduce::Layout)> =
+        Default::default();
+    let mut jobs = Vec::with_capacity(runs.len());
+    for (k, &[row, first, tiles]) in runs.iter().enumerate() {
+        let rows = if row + 1 < rt {
+            32
+        } else {
+            a.rows - 32 * (rt - 1)
+        };
+        if let std::collections::btree_map::Entry::Vacant(e) = made.entry((tiles, rows)) {
+            let layout =
+                reduce::plan_layout(1, tiles).map_err(|e| TensorError::Shape(e.to_string()))?;
+            let roles_for = |rows: usize| -> StatRoles {
+                let (sums, fin) = math(tiles, rows as u32);
+                let (roles, loops) = reduce::roles_code(&layout, &sums, &fin);
+                (Arc::new(roles), Arc::new(loops))
+            };
+            let fits = |r: &StatRoles| {
+                let max = tt_isa::mailbox::PROGRAM_MAX as usize;
+                r.0.iter().all(|p| p.len() <= max)
+            };
+            // Unrolled over a few rows' groups the programs can outgrow a slot: the whole tile
+            // row's then, which compute each row the same way ([`row_statistic_roles`]).
+            let limited = roles_for(rows);
+            let roles = if fits(&limited) {
+                limited
+            } else {
+                roles_for(32)
+            };
+            e.insert((roles, layout));
+        }
+        let ((roles, loops), layout) = &made[&(tiles, rows)];
+        let run = |op: u32, first: usize, tiles: usize, at: u64, ct: usize| {
+            [
+                op,
+                first as u32,
+                tiles as u32,
+                at as u32,
+                0,
+                ct as u32,
+                0,
+                0,
+            ]
+        };
+        jobs.push(vec![
+            Step::List {
+                what: "rms part gather",
+                entries: vec![
+                    run(record::READ_RUN, first, tiles, layout.in_at, per),
+                    ra[0],
+                    ra[1],
+                ],
+            },
+            Step::Kernel {
+                roles: roles.clone(),
+                init: layout.init.clone(),
+                mop: Box::new([None; 3]),
+                loops: loops.clone(),
+                half: None,
+            },
+            Step::List {
+                what: "rms part scatter",
+                entries: vec![run(record::WRITE_RUN, k, 1, layout.out_at, 0), ro[0], ro[1]],
+            },
+        ]);
+    }
+    Ok(jobs)
 }
 
 /// A row statistic's role programs, as a kernel step holds them, and their block repeats
@@ -15314,6 +15628,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_product_also_times_one_job_a_unit() {
+        use super::{thin_blocks, THIN_BLOCKS};
+        // Four columns a unit or fewer: the listed blocks alone.
+        assert_eq!(thin_blocks([64, 384], 96), THIN_BLOCKS);
+        let halves = thin_blocks([208, 136], 96);
+        assert_eq!(
+            halves.last(),
+            Some(&[1, 104, 2]),
+            "all of `K` in two chunks"
+        );
+        let wide = thin_blocks([512, 1248], 96);
+        assert_eq!(wide[..THIN_BLOCKS.len()], THIN_BLOCKS);
+        for kq in [8, 16, 32] {
+            assert!(wide.contains(&[1, kq, 13]) && wide.contains(&[1, kq, 7]));
+        }
+    }
+
+    #[test]
     fn thin_runs_give_no_unit_more_than_its_share() {
         use super::thin_runs;
         use crate::matmul::Staging;
@@ -16649,6 +16981,111 @@ mod tests {
         }
     }
 
+    /// A product of four rows streamed in blocks of one tile row: each unit's first job, and only it,
+    /// has its first two chunks' `B` read ahead, each chunk's record split in two (`B`'s ahead, `A`'s in
+    /// place) with the first waiting for both; between them the records read what they read whole.
+    #[test]
+    fn a_units_first_block_reads_two_chunks_of_its_b_ahead() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use tt_isa::dm::{op, WAIT_PREFETCH};
+        let (units, k, n) = (4, 1024, 512);
+        let mut alloc = DramAlloc::new(&Dram::FULL);
+        let a = DramTensor::alloc(&mut alloc, 4, k).unwrap();
+        let b = DramTensor::alloc(&mut alloc, k, n).unwrap();
+        let into = DramTensor::alloc(&mut alloc, 4, n).unwrap();
+        let mut jobs = |busy: &[Option<u64>]| {
+            super::matmul_dram_prefetching_into(
+                &mut alloc,
+                &a,
+                false,
+                &b,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi2,
+                units,
+                false,
+                false,
+                None,
+                super::Reads {
+                    thin: true,
+                    resident_a: true,
+                    unpack_b: false,
+                    packed_a: None,
+                    stream_k: false,
+                    stream_prefetch: false,
+                    prefetch_units: [usize::MAX; 2],
+                    block_stream: super::BlockStream::Fixed([1, 8, 2]),
+                    reuse: super::Reuse::Off,
+                    out: crate::matmul::Out::Fp32,
+                },
+                &[],
+                units,
+                busy,
+                &[],
+                None,
+                Some(&into),
+            )
+            .unwrap()
+            .0
+            .jobs
+        };
+        let data = tt_isa::l1::DATA;
+        let records = |job: &Job| -> Vec<Vec<[u32; 8]>> {
+            job.iter()
+                .filter_map(|s| match s {
+                    Step::List { entries, .. } => Some(entries.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let plain = jobs(&[]);
+        let ahead = jobs(&vec![Some(data.base); units]);
+        assert_eq!((plain.len(), ahead.len()), (8, 8), "two blocks a unit");
+        for (j, (p, q)) in plain.iter().zip(&ahead).enumerate() {
+            let (p, q) = (records(p), records(q));
+            if j >= units {
+                assert_eq!(p[0], q[0], "job {j} is not a unit's first");
+                assert_eq!(p.len(), q.len());
+                continue;
+            }
+            assert_eq!(q.len(), p.len() + 1, "one list more");
+            let early = &q[0];
+            assert_eq!(early.len(), 10, "two records");
+            for c in 0..2 {
+                // The chunks' gathers are every other list, a chunk's scatter between them.
+                let (whole, kept) = (&p[2 * c], &q[1 + 2 * c]);
+                let g = whole.iter().position(|e| e[0] == record::GATHER).unwrap();
+                let (mut b_only, mut a_only) = (whole[g], whole[g]);
+                b_only[1] |= record::GATHER_A_RESIDENT | record::GATHER_PREFETCH;
+                a_only[1] |= record::GATHER_B_RESIDENT;
+                assert_eq!(early[5 * c], b_only, "job {j}, chunk {c}");
+                assert_eq!(kept[g], a_only, "job {j}, chunk {c}");
+                assert_eq!(early[5 * c + 1..5 * c + 5], whole[g + 1..g + 5]);
+                let waits = kept.last().unwrap()[..2] == [op::WAIT, WAIT_PREFETCH];
+                assert_eq!(waits, c == 0, "job {j}, chunk {c}");
+            }
+            assert_eq!(p[4..], q[5..], "the later chunks");
+            // Both halves end at the arena's end.
+            let half = u64::from(early[5][3] - early[0][3]);
+            assert_eq!(u64::from(early[5][3]) + half, data.end);
+        }
+        // An op before that planned into the ring, into its lower half alone, or one not known: neither
+        // chunk is read ahead, the records what they were.
+        let lower = u64::from(records(&plain[0])[0][0][3]);
+        let mut some = vec![Some(data.end); units];
+        some[1] = Some(lower + 64);
+        some[2] = Some(lower);
+        some[3] = None;
+        for (j, (p, q)) in plain.iter().zip(&jobs(&some)).enumerate() {
+            let (p, q) = (records(p), records(q));
+            if j == 2 {
+                assert_eq!(q.len(), p.len() + 1, "job {j}");
+            } else {
+                assert_eq!(p, q, "job {j}");
+            }
+        }
+    }
+
     /// A streamed one-row product: a job a column, each its `K` in an even number of chunks
     /// (at least [`super::MIN_STREAM_CHUNKS`]) in alternating halves, every chunk's gather reading
     /// only `B` (its `K` range: each `B` tile once) but a unit's first, which reads the packed
@@ -17673,28 +18110,30 @@ mod by_column_tests {
     /// at most one column a channel. A row view names the same slots; its reference carries the
     /// layout; a grid laid by column is refused a reference under another width.
     /// A weight is laid by column only where that takes no more slots a channel than
-    /// interleaved: the 1.7B's and Qwen3.5-4B's weights (columns a multiple of 8), not the 135M's
+    /// interleaved, or a part in 256 more: the 1.7B's and Qwen3.5-4B's weights (columns a multiple of 8), not the 135M's
     /// 18 columns, nor any column count on a 7-channel chip that leaves a channel's region short.
     #[test]
-    fn a_weight_is_laid_by_column_only_where_it_takes_no_more_gddr() {
+    fn a_weight_is_laid_by_column_only_where_it_takes_hardly_more_gddr() {
         let (by, flat) = (Layout::ByColumn, Layout::Interleaved);
         for (grid, n, want) in [
-            ([64, 192], 8, by),  // the 1.7B's `qkv`
-            ([256, 64], 8, by),  // its `down`
-            ([80, 288], 8, by),  // Qwen3.5-4B's
-            ([18, 18], 8, flat), // the 135M's `q`: 3 columns a channel, 2 on six of them
-            ([18, 48], 8, by),   // its `gate`
-            ([64, 64], 7, flat), // 10 columns a channel against 586 slots
-            ([64, 70], 7, by),   // whole columns on every channel
-            ([1, 5], 8, by),     // one row: as many slots as interleaved
-            ([144, 2], 8, by),   // Inkling's message gates' `D`: a channel a column
-            ([72, 4], 8, by),    // its router
-            ([96, 5], 8, by),    // fewer columns than channels
-            ([96, 9], 8, flat),  // more: 2 columns a channel on one, 1 on seven
-            ([64, 6], 7, by),    // a 7-channel chip's narrow weight
-            ([0, 8], 8, flat),   // nothing to hold (`alloc_laid` refuses it by column)
-            ([0, 2], 8, flat),   // nothing to hold, narrow
-            ([4, 8], 0, flat),   // no channels
+            ([64, 192], 8, by),     // the 1.7B's `qkv`
+            ([256, 64], 8, by),     // its `down`
+            ([80, 288], 8, by),     // Qwen3.5-4B's
+            ([18, 18], 8, flat),    // the 135M's `q`: 3 columns a channel, 2 on six of them
+            ([18, 48], 8, by),      // its `gate`
+            ([64, 64], 7, flat),    // 10 columns a channel against 586 slots
+            ([64, 70], 7, by),      // whole columns on every channel
+            ([1, 5], 8, by),        // one row: as many slots as interleaved
+            ([144, 2], 8, by),      // Inkling's message gates' `D`: a channel a column
+            ([72, 4], 8, by),       // its router
+            ([96, 5], 8, by),       // fewer columns than channels
+            ([96, 9], 8, flat),     // more: 2 columns a channel on one, 1 on seven
+            ([208, 3157], 8, by),   // half a head of 202,048 columns: 395 a channel for 394.6
+            ([208, 1020], 8, flat), // 128 for 127.5: over a part in 256
+            ([64, 6], 7, by),       // a 7-channel chip's narrow weight
+            ([0, 8], 8, flat),      // nothing to hold (`alloc_laid` refuses it by column)
+            ([0, 2], 8, flat),      // nothing to hold, narrow
+            ([4, 8], 0, flat),      // no channels
             ([usize::MAX, 9], 8, flat),
         ] {
             assert_eq!(Layout::for_weight(by, grid, n), want, "{grid:?} over {n}");
@@ -17705,16 +18144,15 @@ mod by_column_tests {
             );
             if want == by && n > 0 {
                 // Each channel's region: whole columns, `cols.div_ceil(n)` of them, or a narrow
-                // weight's one on each of `cols` channels: never more slots than interleaved's.
+                // weight's one on each of `cols` channels: a part in 256 more slots than
+                // interleaved's at most.
                 let [rows, cols] = grid;
                 let (k, per) = match cols < n {
                     true => (cols, rows),
                     false => (n, cols.div_ceil(n) * rows),
                 };
-                assert!(
-                    k * per <= (rows * cols).div_ceil(n) * n,
-                    "{grid:?} over {n}"
-                );
+                let flat = (rows * cols).div_ceil(n) * n;
+                assert!(k * per <= flat + flat / 256, "{grid:?} over {n}");
             }
         }
     }
@@ -18039,6 +18477,7 @@ mod measured_choices_on_disk {
             None,
             Some(ThinChoice::Pull(3)),
             Some(ThinChoice::Block([1, 4, 2])),
+            Some(ThinChoice::PulledBlock([1, 52, 7], 16)),
         ] {
             assert_eq!(decode_thin(&encode_thin(c)), Some(c));
         }

@@ -224,6 +224,12 @@ impl<B: Backend> CenteredNorm<B> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn weight(&self) -> Tensor<B, 1> {
+        assert!(!self.shifted, "the weight as loaded");
+        self.weight.val()
+    }
+
     /// `1 + weight`, in F32.
     fn scale(&self) -> Tensor<B, 1> {
         let w = self.weight.val().cast(DType::F32);

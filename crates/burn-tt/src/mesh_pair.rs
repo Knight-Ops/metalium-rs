@@ -45,12 +45,23 @@ pub struct PairRun {
     pub wait: std::time::Duration,
 }
 
+/// How a capture on both cards opens (`Mesh::begin_trace` and its planned forms): plainly, as a
+/// residency plan pass, or applying each card's last plan (kept under the key) or the one kept
+/// under a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    Plain,
+    Planning,
+    Planned(u64),
+    Cached(u64),
+}
+
 /// What a job on either card of a pair can ask of the pair. Buffers are the engines' numbers.
 pub trait PairOps {
     /// Which card of the mesh this engine is: 0 or 1.
     fn card(&self) -> usize;
     /// Card 0's buffer `e[0]` and card 1's `e[1]` exchanged: card 0's new buffer (card 1's
-    /// data) and card 1's (card 0's), F32. Outside a capture the senders are settled before it
+    /// data) and card 1's (card 0's), in their own dtypes. Outside a capture the senders are settled before it
     /// returns, so the sent buffers may be freed.
     fn exchange(&mut self, e: [BufferId; 2]) -> Result<[BufferId; 2], TtError>;
     /// Card 0's buffers `e[0]` and card 1's `e[1]` exchanged in **one** exchange
@@ -71,8 +82,15 @@ pub trait PairOps {
         &mut self,
         jobs: [Option<SlotJob>; 2],
     ) -> Result<[Option<GenericTraceRun>; 2], TtError>;
-    /// Open a capture on both cards (`Mesh::begin_trace`).
-    fn begin_trace(&mut self) -> Result<(), TtError>;
+    /// Open a capture on both cards as `begin` says; `false`, opening nothing, where it applies a
+    /// residency plan and neither card has one.
+    fn begin_trace(&mut self, begin: Begin) -> Result<bool, TtError>;
+    /// Whether either card's last plan pass made a plan (`Mesh::has_pending_plan`).
+    fn has_pending_plan(&mut self) -> bool;
+    /// Both cards' program caches cleared of what no trace holds, and their next captures' small
+    /// ops spread over the units or not (`Session::set_spread_capture`).
+    fn repack_programs(&mut self, spread: bool) -> Result<(), TtError>;
+    fn set_spread_capture(&mut self, on: bool);
     /// Close it: the pair's trace number.
     fn end_trace(&mut self) -> Result<u64, TtError>;
     /// Write each card's inputs, replay both cards' traces with their exchanges, wait for
@@ -172,6 +190,14 @@ impl<T: Bus> Pair<T> {
     }
 }
 
+/// `t`, received from the other card, among `b`'s buffers: its BF16 ones where the sender's was.
+fn received(b: &mut DramBuffers, t: tt_kernels::tensor::DramTensor, bf16: bool) -> BufferId {
+    match t.as_bf16().filter(|_| bf16) {
+        Some(half) => b.insert_bf16(half).0,
+        None => b.insert(t).0,
+    }
+}
+
 impl<T: Bus + Send> PairOps for MeshCard<T> {
     fn card(&self) -> usize {
         self.card
@@ -180,33 +206,40 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     fn exchange(&mut self, e: [BufferId; 2]) -> Result<[BufferId; 2], TtError> {
         let pair = self.pair();
         let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
-        let (t0, t1) = (b0.get(e[0])?, b1.get(e[1])?);
-        let [r0, r1] = pair.mesh.exchange([t0, t1]).map_err(mesh_err)?;
+        let half = [b0.is_bf16(e[0]), b1.is_bf16(e[1])];
+        let (t0, t1) = (b0.operand(e[0])?, b1.operand(e[1])?);
+        let [r0, r1] = pair.mesh.exchange([&t0, &t1]).map_err(mesh_err)?;
         // Outside a capture the sources may be freed right after; inside one the trace holds
         // them. Settled either way: the capture runs the exchange now.
         pair.mesh.settle().map_err(mesh_err)?;
-        Ok([b0.insert(r0).0, b1.insert(r1).0])
+        Ok([received(b0, r0, half[1]), received(b1, r1, half[0])])
     }
 
     fn exchange_many(&mut self, e: [Vec<BufferId>; 2]) -> Result<[Vec<BufferId>; 2], TtError> {
         let pair = self.pair();
         let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
-        let t0 = e[0]
-            .iter()
-            .map(|&i| b0.get(i))
-            .collect::<Result<Vec<_>, _>>()?;
-        let t1 = e[1]
-            .iter()
-            .map(|&i| b1.get(i))
-            .collect::<Result<Vec<_>, _>>()?;
-        let [r0, r1] = pair
-            .mesh
-            .exchange_many([&t0[..], &t1[..]])
-            .map_err(mesh_err)?;
+        let halves = [
+            e[0].iter().map(|&i| b0.is_bf16(i)).collect::<Vec<_>>(),
+            e[1].iter().map(|&i| b1.is_bf16(i)).collect::<Vec<_>>(),
+        ];
+        let held = |b: &DramBuffers, ids: &[BufferId]| {
+            ids.iter()
+                .map(|&i| b.operand(i))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (t0, t1) = (held(b0, &e[0])?, held(b1, &e[1])?);
+        let (t0, t1): (Vec<_>, Vec<_>) = (t0.iter().collect(), t1.iter().collect());
+        let [r0, r1] = pair.mesh.exchange_many([&t0, &t1]).map_err(mesh_err)?;
         pair.mesh.settle().map_err(mesh_err)?;
         Ok([
-            r0.into_iter().map(|t| b0.insert(t).0).collect(),
-            r1.into_iter().map(|t| b1.insert(t).0).collect(),
+            r0.into_iter()
+                .zip(&halves[1])
+                .map(|(t, &half)| received(b0, t, half))
+                .collect(),
+            r1.into_iter()
+                .zip(&halves[0])
+                .map(|(t, &half)| received(b1, t, half))
+                .collect(),
         ])
     }
 
@@ -254,8 +287,36 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         Ok([a?, b?])
     }
 
-    fn begin_trace(&mut self) -> Result<(), TtError> {
-        self.pair().mesh.begin_trace().map_err(mesh_err)
+    fn begin_trace(&mut self, begin: Begin) -> Result<bool, TtError> {
+        let mesh = &mut self.pair().mesh;
+        match begin {
+            Begin::Plain => mesh.begin_trace().map(|()| true),
+            Begin::Planning => mesh.begin_trace_planning().map(|()| true),
+            Begin::Planned(key) => mesh.begin_trace_planned(key),
+            Begin::Cached(key) => mesh.begin_trace_cached(key),
+        }
+        .map_err(mesh_err)
+    }
+
+    fn has_pending_plan(&mut self) -> bool {
+        self.pair().mesh.has_pending_plan()
+    }
+
+    fn repack_programs(&mut self, spread: bool) -> Result<(), TtError> {
+        let mesh = &mut self.pair().mesh;
+        for c in 0..2 {
+            mesh.card(c).set_spread_capture(spread);
+            mesh.card(c)
+                .clear_unprotected_programs()
+                .map_err(TtError::from)?;
+        }
+        Ok(())
+    }
+
+    fn set_spread_capture(&mut self, on: bool) {
+        for c in 0..2 {
+            self.pair().mesh.card(c).set_spread_capture(on);
+        }
     }
 
     fn end_trace(&mut self) -> Result<u64, TtError> {
@@ -498,7 +559,7 @@ fn adopt(id: BufferId, like: &TtTensor, device: TtDevice) -> TtTensor {
                 rows,
                 cols,
                 parent: None,
-                storage: crate::storage::StorageFormat::F32,
+                storage: d.buffer.storage,
                 plain: Default::default(),
             }),
             transposed: false,
@@ -511,7 +572,7 @@ fn adopt(id: BufferId, like: &TtTensor, device: TtDevice) -> TtTensor {
 }
 
 /// Card 0's `parts[0]` and card 1's `parts[1]` exchanged over the pair's Ethernet:
-/// `[on card 0 (card 1's), on card 1 (card 0's)]`, bit for bit.
+/// `[on card 0 (card 1's), on card 1 (card 0's)]`, bit for bit, F32 or BF16.
 pub fn exchange(parts: [&TtTensor; 2]) -> Result<[TtTensor; 2], TtError> {
     let [mut a, mut b] = exchange_many([
         std::slice::from_ref(parts[0]),
@@ -545,9 +606,9 @@ pub fn exchange_many(parts: [&[TtTensor]; 2]) -> Result<[Vec<TtTensor>; 2], TtEr
                     p.device
                 )));
             }
-            if p.dtype() != DType::F32 || !p.is_storable() {
+            if !matches!(p.dtype(), DType::F32 | DType::BF16) || !p.is_storable() {
                 return Err(TtError::unsupported(format!(
-                    "an Ethernet exchange of {:?}: F32 tensors only for now",
+                    "an Ethernet exchange of {:?}: F32 and BF16 tensors only",
                     p.dtype()
                 )));
             }
@@ -805,6 +866,7 @@ pub struct PairTrace {
     id: u64,
     inputs: [Vec<BufferId>; 2],
     outputs: [Vec<(BufferId, OutputKind)>; 2],
+    out_tensors: [Vec<TtTensor>; 2],
     _held: Vec<TtTensor>,
 }
 
@@ -831,6 +893,22 @@ impl PairTrace {
         inputs: [&[TtTensor]; 2],
         f: impl FnOnce() -> ([Vec<TtTensor>; 2], Vec<(TtTensor, TtTensor)>),
     ) -> Result<(Self, [Vec<OutputPayload>; 2]), TtError> {
+        let taken = Self::capture_as(devices, inputs, &[], Begin::Plain, true, f)?;
+        Ok(taken.expect("a plain capture always opens"))
+    }
+
+    /// One capture opened as `begin` says, of a `training` step or of an inference step that owns
+    /// `donated`, the state it writes in place while it runs ([`PairStateTraces`]). `None` where
+    /// `begin` has no plan to apply.
+    #[allow(clippy::type_complexity)]
+    fn capture_as(
+        devices: [TtDevice; 2],
+        inputs: [&[TtTensor]; 2],
+        donated: &[TtTensor],
+        begin: Begin,
+        training: bool,
+        f: impl FnOnce() -> ([Vec<TtTensor>; 2], Vec<(TtTensor, TtTensor)>),
+    ) -> Result<Option<(Self, [Vec<OutputPayload>; 2])>, TtError> {
         if card_of(devices[0])? != Some(0) || card_of(devices[1])? != Some(1) {
             return Err(TtError::Device(format!(
                 "a pair trace needs card 0 then card 1 of one mesh pair: {} and {}",
@@ -857,16 +935,27 @@ impl PairTrace {
             engine_ids(devices[0], inputs[0])?,
             engine_ids(devices[1], inputs[1])?,
         ];
+        // One contract for the whole graph, on both cards (ADR 0006).
+        let numerics = [crate::numerics(devices[0])?, crate::numerics(devices[1])?];
+        if numerics[0] != numerics[1] {
+            return Err(TtError::Device(format!(
+                "a pair trace under one numeric contract, not {numerics:?}"
+            )));
+        }
+        let donation = crate::trace::Donation::of(donated);
         // Card 1's queue drained onto the thread, then the capture opened on both cards.
         server::try_run(devices[1], |_, _| ())?;
-        server::try_run(devices[0], |e, _| {
+        let opened = server::try_run(devices[0], move |e, _| {
             e.mesh_pair()
                 .ok_or_else(|| TtError::Device("not a mesh card".into()))?
-                .begin_trace()
+                .begin_trace(begin)
         })??;
+        if !opened {
+            return Ok(None);
+        }
         // A training step's capture (as `TracedTrainingStep`'s): nothing derived from a
         // parameter is kept, since the replays write the parameters.
-        let mut guards = devices.map(|d| crate::trace::Capturing::new(d, true));
+        let mut guards = devices.map(|d| crate::trace::Capturing::new(d, training));
         for g in &mut guards {
             g.open = false;
         }
@@ -898,8 +987,14 @@ impl PairTrace {
             }
         }
         let unwind = Unwind(devices);
+        // Dropped in the reverse order: each restores the thread's contract the one before it left.
+        let contract0 = crate::numerics::Capture::open(devices[0], numerics[0]);
+        let contract1 = crate::numerics::Capture::open(devices[1], numerics[1]);
         let (outs, updates) = f();
+        drop(contract1);
+        drop(contract0);
         drop(unwind);
+        drop(donation);
         let mut held = Vec::new();
         for (new, state) in updates {
             if new.device != state.device {
@@ -966,22 +1061,53 @@ impl PairTrace {
             })??;
         }
         held.extend(inputs.iter().flat_map(|i| i.iter().cloned()));
+        let out_tensors = outs.clone();
         held.extend(outs.into_iter().flatten());
-        Ok((
+        Ok(Some((
             PairTrace {
                 devices,
                 id,
                 inputs: in_ids,
                 outputs: out_ids,
+                out_tensors,
                 _held: held,
             },
             first,
+        )))
+    }
+
+    /// Output `i` of card `c` as the buffer the trace writes, holding what the last replay left
+    /// there (`crate::TracedInference::output_tensor`): read-only.
+    pub fn output_tensor(&self, c: usize, i: usize) -> Result<TtTensor, TtError> {
+        let held = &self.out_tensors[c];
+        let t = held
+            .get(i)
+            .ok_or_else(|| TtError::Device(format!("output {i} of {}", held.len())))?;
+        let dram = t
+            .dram()
+            .ok_or_else(|| TtError::Device("a trace output must be on the device".into()))?
+            .clone();
+        Ok(TtTensor::on_device(
+            dram,
+            t.shape().clone(),
+            t.dtype(),
+            t.device,
         ))
     }
 
     /// Replay with card `c`'s inputs written from `inputs[c]` (one payload a trace input, in
     /// order): each card's outputs, and where its time went.
     pub fn run(&self, inputs: [Vec<InputPayload>; 2]) -> Result<PairRun, TtError> {
+        let all = [0, 1].map(|c| (0..self.outputs[c].len()).collect::<Vec<_>>());
+        self.run_outputs(inputs, [&all[0], &all[1]])
+    }
+
+    /// [`Self::run`] reading back only the outputs `which[c]` names of card `c`'s, in that order.
+    pub fn run_outputs(
+        &self,
+        inputs: [Vec<InputPayload>; 2],
+        which: [&[usize]; 2],
+    ) -> Result<PairRun, TtError> {
         for (c, (given, wanted)) in inputs.iter().zip(&self.inputs).enumerate() {
             if given.len() != wanted.len() {
                 return Err(TtError::Device(format!(
@@ -996,7 +1122,15 @@ impl PairTrace {
             self.inputs[0].iter().copied().zip(i0).collect(),
             self.inputs[1].iter().copied().zip(i1).collect(),
         ];
-        let outs = self.outputs.clone();
+        let mut outs: [Vec<(BufferId, OutputKind)>; 2] = Default::default();
+        for (c, (out, which)) in outs.iter_mut().zip(which).enumerate() {
+            for &i in which {
+                let known = self.outputs[c].get(i).ok_or_else(|| {
+                    TtError::Device(format!("output {i} of {}", self.outputs[c].len()))
+                })?;
+                out.push(*known);
+            }
+        }
         let id = self.id;
         server::try_run(self.devices[1], |_, _| ())?;
         server::try_run(self.devices[0], move |e, _| {
@@ -1015,5 +1149,197 @@ impl Drop for PairTrace {
                 p.release(id);
             }
         });
+    }
+}
+
+/// Traces over both cards that share one state on each, written back in place by every replay:
+/// [`crate::SharedStateTraces`] of a pair. A step that exchanges between its cards is one trace of
+/// both ([`PairTrace`]), and the state its replays read is each card's own.
+pub struct PairStateTraces<K: Ord + Copy + std::fmt::Debug> {
+    devices: [TtDevice; 2],
+    state: [Vec<TtTensor>; 2],
+    traces: std::collections::BTreeMap<K, PairTrace>,
+}
+
+/// Each card's outputs, and each card's new state in the order of its state.
+pub type PairStep = ([Vec<TtTensor>; 2], [Vec<TtTensor>; 2]);
+
+impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
+    /// A set over card 0's state and card 1's, each tensor resident and owning its buffer.
+    pub fn new(devices: [TtDevice; 2], state: [Vec<TtTensor>; 2]) -> Result<Self, TtError> {
+        for (c, state) in state.iter().enumerate() {
+            // The checks of a card's own set, which this one's state must pass as well.
+            let own = crate::SharedStateTraces::<K>::new(state.clone())?;
+            if own.device() != devices[c] {
+                return Err(TtError::Device(format!(
+                    "card {c}'s state on {}, not {}",
+                    own.device(),
+                    devices[c]
+                )));
+            }
+        }
+        Ok(Self {
+            devices,
+            state,
+            traces: Default::default(),
+        })
+    }
+
+    pub fn state(&self) -> &[Vec<TtTensor>; 2] {
+        &self.state
+    }
+
+    pub fn get(&self, key: K) -> Option<&PairTrace> {
+        self.traces.get(&key)
+    }
+
+    /// Block `index` of each card's state overwritten with that card's `values`
+    /// (`crate::SharedStateTraces::write_state_block`).
+    pub fn write_state_block(
+        &self,
+        index: usize,
+        values: &[Vec<TtTensor>; 2],
+    ) -> Result<(), TtError> {
+        for (state, values) in self.state.iter().zip(values) {
+            crate::SharedStateTraces::<K>::new(state.clone())?.write_state_block(index, values)?;
+        }
+        Ok(())
+    }
+
+    /// Capture the step keyed `key`: `f` reads the state and returns each card's outputs and new
+    /// state. As a card's own set captures ([`crate::SharedStateTraces::capture`]): `f` runs once to
+    /// plan which tensors live in L1 and again under the plan where residency is on, and a capture
+    /// refused for room in a unit's program cache is taken again repacked, then spread.
+    pub fn capture(
+        &mut self,
+        key: K,
+        inputs: [&[TtTensor]; 2],
+        mut f: impl FnMut() -> PairStep,
+    ) -> Result<[Vec<OutputPayload>; 2], TtError> {
+        if self.traces.contains_key(&key) {
+            return Err(TtError::Device(format!(
+                "a trace keyed {key:?} is already in the set"
+            )));
+        }
+        let plan = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let numerics = crate::numerics(self.devices[0])?;
+            (format!("{key:?}"), numerics).hash(&mut h);
+            for t in inputs
+                .into_iter()
+                .chain(self.state.each_ref().map(|s| &s[..]))
+            {
+                for t in t {
+                    (t.shape(), format!("{:?}", t.dtype())).hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        let taken = self.capture_passes(plan, inputs, &mut f);
+        let unspread = self.on_pair(|p| {
+            p.set_spread_capture(false);
+            Ok(())
+        });
+        let (trace, first) = taken.map_err(|cause| TtError::Op {
+            what: format!("the capture of {key:?} on both cards"),
+            device: self.devices[0],
+            cause: Arc::new(cause),
+        })?;
+        unspread?;
+        self.traces.insert(key, trace);
+        Ok(first)
+    }
+
+    fn on_pair<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut dyn PairOps) -> Result<R, TtError> + Send + 'static,
+    ) -> Result<R, TtError> {
+        server::try_run(self.devices[1], |_, _| ())?;
+        server::try_run(self.devices[0], move |e, _| {
+            f(e.mesh_pair()
+                .ok_or_else(|| TtError::Device("not a mesh card".into()))?)
+        })?
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn capture_passes(
+        &self,
+        plan: u64,
+        inputs: [&[TtTensor]; 2],
+        f: &mut impl FnMut() -> PairStep,
+    ) -> Result<(PairTrace, [Vec<OutputPayload>; 2]), TtError> {
+        match self.capture_packed(inputs, Begin::Cached(plan), f) {
+            Ok(Some(taken)) => return Ok(taken),
+            Ok(None) => {}
+            Err(e) => eprintln!("burn-tt: the pair's kept residency plan was refused: {e}"),
+        }
+        let planned = self.capture_packed(inputs, Begin::Planning, f)?;
+        let planned = planned.expect("a plan pass always opens");
+        if !self.on_pair(|p| Ok(p.has_pending_plan()))? {
+            return Ok(planned);
+        }
+        // Released first: its programs and the planned capture's would both hold the cache.
+        drop(planned);
+        match self.capture_packed(inputs, Begin::Planned(plan), f) {
+            Ok(Some(taken)) => return Ok(taken),
+            Ok(None) => {}
+            Err(e) => eprintln!("burn-tt: the pair's planned capture was refused: {e}"),
+        }
+        let plain = self.capture_packed(inputs, Begin::Plain, f)?;
+        Ok(plain.expect("a plain capture always opens"))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn capture_packed(
+        &self,
+        inputs: [&[TtTensor]; 2],
+        begin: Begin,
+        f: &mut impl FnMut() -> PairStep,
+    ) -> Result<Option<(PairTrace, [Vec<OutputPayload>; 2])>, TtError> {
+        let donated: Vec<TtTensor> = self.state.iter().flatten().cloned().collect();
+        let (mut packed, mut spread) = (false, false);
+        loop {
+            let before = self
+                .devices
+                .map(|d| server::try_run(d, |_, ids| ids.first_failure()));
+            let [b0, b1] = before;
+            let before = [b0?, b1?];
+            let mut wrong = None;
+            let got = PairTrace::capture_as(self.devices, inputs, &donated, begin, false, || {
+                let (outs, new) = f();
+                let mut updates = Vec::new();
+                for (new, state) in new.into_iter().zip(&self.state) {
+                    let same = new.len() == state.len()
+                        && new
+                            .iter()
+                            .zip(state)
+                            .all(|(n, s)| n.shape() == s.shape() && n.dtype() == s.dtype());
+                    if !same {
+                        wrong = Some("a step's new state is not of its state's shapes");
+                    }
+                    updates.extend(new.into_iter().zip(state.iter().cloned()));
+                }
+                if wrong.is_some() {
+                    updates.clear();
+                }
+                (outs, updates)
+            });
+            if let Some(why) = wrong {
+                return Err(TtError::Device(why.into()));
+            }
+            let Err(e) = got else { return got };
+            // A refused capture kept nothing: what failed in it is forgotten with it.
+            for (d, before) in self.devices.into_iter().zip(before) {
+                server::try_run(d, move |_, ids| ids.forget_failures_since(before))?;
+            }
+            match e.root() {
+                TtError::ProgramsScattered { .. } if !packed => packed = true,
+                TtError::ProgramsCrowded { .. } if !spread => spread = true,
+                _ => return Err(e),
+            }
+            eprintln!("burn-tt: {e}; the pair's program caches cleared, capturing again");
+            self.on_pair(move |p| p.repack_programs(spread))?;
+        }
     }
 }

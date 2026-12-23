@@ -760,3 +760,40 @@ fn on_tt_a_refused_grouped_norm_says_so() {
         assert!(said[0].contains("whole tiles"), "the reason: {}", said[0]);
     });
 }
+
+/// Rows that are some of a wider buffer's columns (a joined projection's queries and keys, beside
+/// its values and gate) are normed where they lie: bit for bit the norm of the same columns in a
+/// buffer of their own, and no copy of them made. Control: the columns beside them give another
+/// result.
+#[test]
+fn on_tt_columns_of_a_wider_product_are_normed_where_they_lie() {
+    let (t, group, groups, before, after) = (64usize, 64usize, 3usize, 32usize, 96usize);
+    let (cols, wide) = (group * groups, before + group * groups + after);
+    let value = |r: usize, c: usize| (((r * wide + c) * 7919) % 1013) as f32 / 101.3 - 5.0;
+    let columns = |from: usize, n: usize| -> Vec<f32> {
+        (0..t)
+            .flat_map(|r| (from..from + n).map(move |c| value(r, c)))
+            .collect()
+    };
+    let gv: Vec<f32> = (0..cols).map(|i| 1.0 + (i % 17) as f32 / 16.0).collect();
+    with_device(tt_config(), |d| {
+        let whole = Tensor::<Tt, 3>::from_data(TensorData::new(columns(0, wide), [1, t, wide]), &d);
+        let own =
+            Tensor::<Tt, 3>::from_data(TensorData::new(columns(before, cols), [1, t, cols]), &d);
+        let g = Tensor::<Tt, 1>::from_data(TensorData::new(gv.clone(), [cols]), &d);
+        native(whole.clone()).ensure_resident();
+        native(own.clone()).ensure_resident();
+        native(g.clone()).ensure_resident();
+        let norm = |x: Tensor<Tt, 3>| -> Vec<u32> {
+            let y = burn_tt::rms_norm_grouped(&x, &g, group, EPS as f64).expect("Tt runs it");
+            let y = y.into_data().to_vec::<f32>().unwrap();
+            y.into_iter().map(f32::to_bits).collect()
+        };
+        let want = norm(own);
+        let heads = burn_tt::rms_norm_heads_count();
+        let got = norm(whole.clone().narrow(2, before, cols));
+        assert_eq!(burn_tt::rms_norm_heads_count() - heads, 1, "read in place");
+        assert_eq!(got, want);
+        assert_ne!(norm(whole.narrow(2, 0, cols)), want, "other columns");
+    });
+}

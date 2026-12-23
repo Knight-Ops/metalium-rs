@@ -6,7 +6,11 @@ use std::time::Instant;
 
 use burn_tt::mesh_pair::{self, PairConfig};
 use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, Zeros};
-use tt_models::generate::{FixedShapeDecoder, Shapes, TracedGenerator};
+use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenerator};
+use tt_models::glimmer::checkpoint::Checkpoint;
+use tt_models::glimmer::sharded::ShardedGlimmer;
+use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
+use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
 use tt_models::pipeline::TracedPipeline;
@@ -16,6 +20,7 @@ use tt_models::qwen4::model::Qwen4;
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
 use crate::engine::{self, Decoder, Job};
+use crate::slots::{self, Pick, Policy, SlotDecoder};
 use crate::text::Family;
 
 /// A model this server can serve.
@@ -25,6 +30,7 @@ pub enum Model {
     Qwen3_5_4b,
     Inkling2Mini,
     Qwen4_35bA3b,
+    MuseGlimmer1_5,
 }
 
 /// The cards a model is served on, and how it lies on them.
@@ -62,11 +68,12 @@ impl From<Topology> for Cards {
 }
 
 impl Model {
-    pub const ALL: [Model; 4] = [
+    pub const ALL: [Model; 5] = [
         Model::Smollm2_1_7bInstruct,
         Model::Qwen3_5_4b,
         Model::Inkling2Mini,
         Model::Qwen4_35bA3b,
+        Model::MuseGlimmer1_5,
     ];
 
     /// The name a request gives in `model`, and the checkpoint's directory under
@@ -77,6 +84,7 @@ impl Model {
             Model::Qwen3_5_4b => "qwen3.5-4b",
             Model::Inkling2Mini => "inkling-2-mini",
             Model::Qwen4_35bA3b => QWEN4_35B_A3B_MODEL,
+            Model::MuseGlimmer1_5 => "muse-glimmer-1.5",
         }
     }
 
@@ -91,6 +99,7 @@ impl Model {
             Model::Qwen3_5_4b => Family::Think,
             Model::Inkling2Mini => Family::Channels,
             Model::Qwen4_35bA3b => Family::ThinkLiteral,
+            Model::MuseGlimmer1_5 => Family::Recipients,
         }
     }
 
@@ -98,6 +107,7 @@ impl Model {
     pub fn default_cards(self) -> Cards {
         match self {
             Model::Qwen4_35bA3b => Cards::Pipeline([0, 1]),
+            Model::MuseGlimmer1_5 => Cards::Device(Topology::TensorParallel { cards: [0, 1] }),
             _ => Cards::Device(Topology::single(0)),
         }
     }
@@ -113,6 +123,7 @@ impl Model {
             Model::Inkling2Mini => 2048,
             // The whole model's measured cache (docs/learnings/performance-scoreboard.md).
             Model::Qwen4_35bA3b => 9216,
+            Model::MuseGlimmer1_5 => 262_144,
         }
     }
 
@@ -123,7 +134,7 @@ impl Model {
         match self {
             Model::Smollm2_1_7bInstruct => 8_192,
             Model::Qwen3_5_4b => 262_144,
-            Model::Inkling2Mini | Model::Qwen4_35bA3b => 1_048_576,
+            Model::Inkling2Mini | Model::Qwen4_35bA3b | Model::MuseGlimmer1_5 => 1_048_576,
         }
     }
 
@@ -146,6 +157,17 @@ impl Model {
             // At 131,072 the traces of 1,024 fit alone, and beside those of 64 or 256 do not.
             // Between the two lengths nothing was measured, so what fits the longer is used.
             Model::Qwen4_35bA3b => Some(vec![1024]),
+            // 960 rows fill a card's 120 units evenly in a chunk's attention
+            // (`tt_models::glimmer`); a chat's short prompt goes in the small one.
+            Model::MuseGlimmer1_5 => Some(vec![128, 960]),
+        }
+    }
+
+    /// The requests served at once when `--slots` is not given.
+    pub fn default_slots(self) -> usize {
+        match self {
+            Model::MuseGlimmer1_5 => 4,
+            _ => 1,
         }
     }
 
@@ -170,6 +192,10 @@ pub struct EngineConfig {
     pub chunks: Option<Vec<usize>>,
     /// Inkling's experts' format.
     pub experts: Format,
+    /// Requests decoded at once, each with a cache of `max_len` positions.
+    pub slots: usize,
+    /// How prompts and replies share the cards where there are several slots.
+    pub policy: Policy,
 }
 
 impl EngineConfig {
@@ -186,14 +212,21 @@ impl EngineConfig {
             Model::Qwen3_5_4b | Model::Inkling2Mini => shapes.with_prefixes(&[]),
             // As its pipeline's bench traces it: every step attending to the whole cache too.
             Model::Qwen4_35bA3b => shapes.with_prefixes(&[]).with_steps(&[]),
+            Model::MuseGlimmer1_5 => unreachable!("a `Plan` of its own"),
         }
     }
 
-    /// `max_len` rounded up to what the chunks can fill: a multiple of the largest, where they are
-    /// given ([`Shapes::for_cache`] chooses its own to divide the cache).
+    /// `max_len` rounded to what the chunks can fill: up to a multiple of the largest, where they are
+    /// given ([`Shapes::for_cache`] chooses its own to divide the cache), or down to one where up
+    /// passes what the model was trained on.
     pub fn with_whole_chunks(mut self) -> Self {
         if let Some(&largest) = self.chunks.iter().flatten().max().filter(|&&c| c > 0) {
-            self.max_len = self.max_len.next_multiple_of(largest);
+            let trained = self.model.trained_len();
+            let up = self.max_len.next_multiple_of(largest);
+            self.max_len = match self.max_len <= trained && up > trained && largest <= trained {
+                true => trained / largest * largest,
+                false => up,
+            };
         }
         self
     }
@@ -208,7 +241,25 @@ impl EngineConfig {
                 self.model.name()
             ));
         }
+        if self.slots == 0 || (self.slots > 1 && self.model != Model::MuseGlimmer1_5) {
+            return Err(format!(
+                "{} slots: {} serves {}",
+                self.slots,
+                self.model.name(),
+                match self.model {
+                    Model::MuseGlimmer1_5 => "one or more",
+                    _ => "one request at a time",
+                }
+            ));
+        }
         match (self.model, &self.cards) {
+            (Model::MuseGlimmer1_5, Cards::Device(Topology::TensorParallel { .. })) => {}
+            (Model::MuseGlimmer1_5, _) => {
+                return Err(format!(
+                    "{} is served on two cards computing as one: --topology tp:0,1",
+                    self.model.name()
+                ))
+            }
             (Model::Qwen4_35bA3b, Cards::Pipeline(_)) => {}
             (Model::Qwen4_35bA3b, Cards::Device(_)) => {
                 return Err(format!(
@@ -328,6 +379,9 @@ pub fn with_decoder<R>(
     f: impl FnOnce(&dyn Decoder, Ready) -> R,
 ) -> Result<R, String> {
     config.check()?;
+    if config.model == Model::MuseGlimmer1_5 {
+        return Err(format!("{} is served by `with_slots`", config.model.name()));
+    }
     let topology = match &config.cards {
         Cards::Device(t) => t.clone(),
         Cards::Pipeline(cards) => return qwen4_pipeline(config, *cards, f),
@@ -375,7 +429,112 @@ pub fn with_decoder<R>(
             traced(&m, config, &d, t0.elapsed().as_secs_f64(), f)
         }
         Model::Qwen4_35bA3b => unreachable!("EngineConfig::check: a pipeline"),
+        Model::MuseGlimmer1_5 => unreachable!("refused above: `with_slots` serves it"),
     }
+}
+
+/// Muse Glimmer's traces as the scheduler drives them: one staging cache, and a cache a slot.
+struct Glimmer<'m>(Traced<'m, burn_tt::Tt>);
+
+impl SlotDecoder for Glimmer<'_> {
+    fn slots(&self) -> usize {
+        self.0.plan().slots
+    }
+
+    fn max_len(&self) -> usize {
+        self.0.plan().max_len
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.0.plan().chunks.iter().copied().max().unwrap_or(1)
+    }
+
+    fn resumes(&self, held: usize, common: usize) -> usize {
+        // One slot's own cache is the staging cache, and its replies are written round the rings.
+        match self.slots() {
+            1 => 0,
+            _ => self.0.plan().resumes(&MUSE_GLIMMER_1_5, held, common),
+        }
+    }
+
+    fn chunk(
+        &self,
+        _staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.0
+            .chunk(tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn commit(&self, _staging: usize, slot: usize, _len: usize) -> Result<(), GenerateError> {
+        self.0.commit(slot)
+    }
+
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<i32>, GenerateError> {
+        let mut picks: Vec<_> = picks
+            .iter_mut()
+            .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
+            .collect();
+        self.0.step(tokens, positions, &mut picks)
+    }
+}
+
+/// [`with_decoder`] for a model that serves several requests at once: `f` on its slots.
+pub fn with_slots<R>(
+    config: &EngineConfig,
+    f: impl FnOnce(&dyn SlotDecoder, Ready) -> R,
+) -> Result<R, String> {
+    config.check()?;
+    let (Model::MuseGlimmer1_5, Cards::Device(Topology::TensorParallel { cards })) =
+        (config.model, &config.cards)
+    else {
+        return Err(format!(
+            "{} is served by `with_decoder`",
+            config.model.name()
+        ));
+    };
+    let devices = cards.map(TtDevice::new);
+    let _attached = mesh_pair::attach_kmd(
+        devices,
+        TileChoice::All,
+        PairConfig {
+            fidelity: tt_models::glimmer::traced::FIDELITY,
+            ..PairConfig::default()
+        },
+    )
+    .map_err(|e| format!("attaching cards {cards:?} as a pair: {e}"))?;
+    for d in devices {
+        burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
+    }
+    let t0 = Instant::now();
+    let weights = Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers)
+        .map_err(|e| format!("loading {}: {e}", config.model.name()))?;
+    let model = ShardedGlimmer::<burn_tt::Tt>::new(
+        &MUSE_GLIMMER_1_5,
+        MUSE_GLIMMER_1_5.layers,
+        &weights,
+        &card_storage(),
+        &devices,
+        std::sync::Arc::new(Ethernet),
+    );
+    let load_secs = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let chunks = config.chunks.as_deref().unwrap_or(&[960]);
+    let plan = Plan::for_context(config.max_len, config.slots, chunks);
+    let g = Traced::new(&model, &plan).map_err(|e| format!("building the traces: {e}"))?;
+    let ready = Ready {
+        max_len: plan.max_len,
+        load_secs,
+        build_secs: t0.elapsed().as_secs_f64(),
+    };
+    Ok(f(&Glimmer(g), ready))
 }
 
 /// Start the engine on its own thread, and wait until its traces are built.
@@ -386,11 +545,17 @@ pub fn start(config: EngineConfig) -> Result<Engine, String> {
     let thread = std::thread::Builder::new()
         .name("tt-serve engine".into())
         .spawn(move || {
-            let served = with_decoder(&config, |g, ready| {
-                // The receiver waits for this; if it is gone, so is the server.
-                let _ = ready_tx.send(Ok(ready));
-                engine::run(g, rx);
-            });
+            // The receiver waits for `ready`; if it is gone, so is the server.
+            let served = match config.model {
+                Model::MuseGlimmer1_5 => with_slots(&config, |g, ready| {
+                    let _ = ready_tx.send(Ok(ready));
+                    slots::run(g, rx, config.policy);
+                }),
+                _ => with_decoder(&config, |g, ready| {
+                    let _ = ready_tx.send(Ok(ready));
+                    engine::run(g, rx);
+                }),
+            };
             if let Err(e) = served {
                 let _ = ready_tx.send(Err(e));
             }
@@ -426,6 +591,8 @@ mod tests {
             max_len: 512,
             chunks: None,
             experts: Format::Bfp8,
+            slots: 1,
+            policy: Policy::default(),
         };
         assert!(config.check().unwrap_err().contains("two cards"));
         let two = EngineConfig {
@@ -445,6 +612,8 @@ mod tests {
                 max_len,
                 chunks,
                 experts: Format::Bfp4,
+                slots: model.default_slots(),
+                policy: Policy::default(),
             }
             .with_whole_chunks()
         };
@@ -457,6 +626,12 @@ mod tests {
             .unwrap_err()
             .contains("1048576"));
         assert!(qwen4(0).check().is_err());
+        // Up from the longest passes it: down.
+        let glimmer = |n| config(Model::MuseGlimmer1_5, n, Some(vec![128, 960]));
+        assert_eq!(glimmer(1 << 20).max_len, 1_048_320);
+        assert!(glimmer(1 << 20).check().is_ok());
+        assert_eq!(glimmer(262_144).max_len, 263_040);
+        assert!(glimmer((1 << 20) + 1).check().is_err());
         let small = config(Model::Smollm2_1_7bInstruct, 5000, None);
         assert_eq!(small.max_len, 5000);
         assert!(small.check().is_ok());
@@ -492,6 +667,8 @@ mod tests {
                 cards,
                 max_len: model.default_max_len(),
                 experts: Format::Bfp8,
+                slots: model.default_slots(),
+                policy: Policy::default(),
             };
             let staged = model == Model::Qwen4_35bA3b;
             assert_eq!(config(pipeline.clone()).check().is_ok(), staged);

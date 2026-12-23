@@ -1,9 +1,9 @@
 # Muse Glimmer 1.5 (text decoder)
 
-Status: **phase 1 (host) done** 2026-12-19 (results at the end). A host-first lane, started the
-same day beside the Qwen4 and Inkling prefill sessions, which hold the cards. Phase 1 uses no card:
-pins, the model on burn-flex, the `transformers` reference, host gates. Phase 2 (the cards) waits for
-the owner and for the backend gaps below.
+Status: **served on two cards at BFP8, four users, 262,144 positions** (2026-12-23,
+[results](#phase-2-results-2026-12-23-cards-0-and-1)). Phase 1 (2026-12-19, host only) is the pins, the model on
+burn-flex, the `transformers` reference and the host gates; its text below is as written then, except where a gap is
+marked closed. Next: the [speed items](#next-speed) at the end.
 
 Meta's Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`, Apache 2.0, not gated; card dated
 December 2026, the repository created 2026-12-10 and last changed 2026-12-18): a dense 30B decoder
@@ -196,7 +196,7 @@ Not gaps: head_dim padding (128), NoPE (skip the rotation), the sigmoid gate (Qw
 zero-centred norms (Qwen3.5), the logit soft cap (Gemma 4, Inkling), the 202k head split and pick
 (Qwen4, Inkling), a 2,048 window (Inkling's 1,024 already runs flash-style).
 
-## Phase 2: the cards (planned, not run)
+## Phase 2: the cards (the plan as written 2026-12-19; run 2026-12-23, results at the end)
 
 Scope (owner, 2026-12-19): two cards, BFP8, contexts to 128k. The remaining host prerequisite (no
 card): a `--prompt-set` mode in the reference script for the agreement record (decision 4: the four
@@ -218,7 +218,7 @@ two-card time**, then ~20 min a run. `step12_mnist` is not needed unless backend
 1. **Two cards with BFP8 weights is the default** (~15.4-16.8 GB a card). A one-card BFP4 variant
    (17.6 GB) comes later, with its own quality record.
 2. **Phase 2 is scoped to 128k context.** 1M waits for G2 (the ring KV cache) and G3 (long chunked
-   traces).
+   traces). *Superseded 2026-12-23: the owner asked for at least 256k, several users, `tt-serve`.*
 3. **The DFlash-2 drafter** (`meta-models/Muse-Glimmer-1.5-30B-assistant`, a 5-layer
    Qwen3-architecture model, BF16 5.5 GB) **is a later, separate lane**, as Inkling's DSpark. It is
    noted here only.
@@ -251,3 +251,83 @@ two-card time**, then ~20 min a run. `step12_mnist` is not needed unless backend
 The guard (1e-3) catches a wrong layer or constant, not an error bound (as Gemma 4's and Inkling's host
 gates). A streamed pass is ~6 min, mostly one core loading and widening each layer, which matters only
 to the host gate.
+
+## Phase 2 results (2026-12-23, cards 0 and 1)
+
+**Contract:** performance (ADR 0006/0008): BF16 activations, BFP8 weights, BF16 keys and values, HiFi2, the residual
+stream and every sum in F32. Deterministic; held to the base model by agreement, not to bits.
+
+**How it runs.** Tensor parallel over both cards (`tt_models::glimmer::ShardedGlimmer`, `burn_tt::mesh_pair`): 16 query
+heads and one key/value head a card, half of every MLP, half the vocabulary. The parts after `o` and `down` cross as
+BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimmer` holds the traces: chunks of 128 and
+960 rows, one step for all slots.
+
+- **Slots.** Prompts go through a staging cache a chunk at a time and are committed to a slot; a step takes one token
+  a slot at each slot's own position. `tt_serve::slots` schedules them ([serving.md](serving.md)).
+- **A prompt that goes on from the last one read** starts at the last boundary of 960 tokens the two share
+  (`Plan::resumes`), where the sliding layers' rings still hold the window before it: a prompt that extends the last one
+  always does, one cut back by more than about a chunk starts over. There is one staging cache, so conversations that
+  take turns each start over.
+- **Caches (G2, closed).** Sliding layers keep a ring of the window and a chunk; global layers keep every position.
+  At 262,144 positions and four slots: 0.47 GB of GDDR a card is left (`Served`, below).
+- **Global attention (G1, closed)** is `burn_tt::attention_bounded` (`tt_kernels::attention_bounded`). Unit-RMS
+  queries and keys bound the scores (`3.87 sqrt(128) = 43.8`), so the softmax needs no running maximum: blocks of keys
+  sum `e^s V` and `e^s` by addition alone, on as many units as there are.
+- **The sandwich norms (G5, closed)** are one op with the sum and the next norm: `burn_tt::sum_norm_add`,
+  `y = x + rms_norm(a + b) g` and the next product's normed BF16 input, in five passes (`tt_kernels::sandwich`).
+- **G6, G7, G8, closed:** q and k normed where they lie (`rms_norm_grouped`), a placement of its own, and `q|k|v|gate`
+  one product.
+
+**Agreement with the base model** (`step398_glimmer::four_sequences...`, the four prompts of
+`prompt_sets/muse_glimmer_1_5.rs` in four slots at once, teacher-forced, 116 positions). Thresholds: top-1 0.98, top-5
+0.98, PCC 0.995.
+
+| build | top-1 | top-5 | PCC mean (least) | run |
+|---|--:|--:|--:|---|
+| HiFi4 | 99.14% | 100% | 0.999827 (0.998637) | `1798013771` |
+| HiFi2 | 99.14% | 100% | 0.999781 (0.997760) | `1798022992` |
+| HiFi2, fused sandwich, `q\|k\|v\|gate` | 99.14% | 100% | 0.999806 (0.998226) | `1798025677` |
+| the same, attention in longer blocks, weights read ahead | 100% | 100% | 0.999807 (0.998339) | `1798035252` |
+
+These are 116 short positions. Past the sliding window (2,048), four layers of both cards read a prompt of 4,797 tokens
+and match burn-flex: correlation 0.999894 the least of seven rows, below it with earlier tokens altered
+(`step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s`, `1798038561`). No whole-model run has been
+checked against the base model at long context yet.
+
+**Time**, 52 layers, two cards, four slots, 8,192 positions (`silicon_bench_glimmer::glimmer_on_cards`):
+
+| build | chunk of 960 | decode step (4 rows) | run |
+|---|--:|--:|---|
+| HiFi4, FP32 short reads | 733.2 ms | 82.70 ms | `1798014955` |
+| HiFi2, BF16 short reads | 709.7 ms | 76.14 ms | `1798024120` |
+| fused sandwich, `q\|k\|v\|gate`, blocks timed for one-row products | 582.4 ms | 66.73 ms | `1798026454` |
+| attention in longer blocks, the head by column, weights read ahead | **553.6 ms** | **63.29 ms** | `1798036530` |
+
+Floors: 28.9 ms a step (weights at 487 GB/s), ~73 ms a chunk of 960 (products at 332 TFLOPS).
+
+**Served at 262,144 positions, four slots** (`cargo run -p tt-serve --release -- --model muse-glimmer-1.5`, the HiFi2
+build above): loaded in 74.7 s, traces built in 1,504 s, 0.47 GB of GDDR a card left.
+
+| load | first token | tokens a second |
+|---|--:|--:|
+| one user, 159-token prompt | 1.12 s | 13.4 |
+| four users at once | 2.1-5.8 s | 12.0-13.4 each, 38.8 together |
+| a 27,353-token prompt beside three users | 51.5 s | 12.5; the others 6.6 each while it is read |
+
+## Next: speed
+
+Where a step goes, half the model, 4 layers (profile `1798030631`, card 0; a layer's mean, us): products ~740 (584 at 485
+GB/s), the two sandwich norms ~180, the global or sliding attention and the ops round it ~215, plus two exchanges on two
+cards. The small ops are now nearly half of a step.
+
+- [ ] **The small ops of a step**: 30-odd a layer of 10-25 us each, most of it launch, barrier and the slowest unit. The
+  sandwich norm's five passes (~91 us) could be one op whose units hand each other the row sums by credits.
+- [ ] **Exchanges**: ~4 ms a step and ~70 ms a chunk of 960 over 104 exchanges. BFP8 parts would halve the bytes; it needs
+  the agreement run again.
+- [ ] **`silu_mul`** on a chunk: 429 us a layer.
+- [ ] **Global attention at 262,144 positions**: `attention_bounded` costs 2,227 cycles a score tile, 1,510 of them
+  neither products, exponentials nor reloads. At full length it is about half of a chunk's time.
+- [ ] **GDDR margin** at 262,144 positions and four slots: 0.47 GB a card.
+- [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions, and a fact asked for from
+  the middle of a prompt near 262,144.
+- [ ] **Conversations taking turns**: a slot's own cache is not gone on from; only the staging cache's last prompt is.

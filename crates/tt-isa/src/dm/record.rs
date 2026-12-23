@@ -28,10 +28,10 @@ use super::{op, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
 /// Bit 2 [`GATHER_B_RESIDENT`] (once packed BF16, retired). A packed operand's tiles
 /// are slots of its format in GDDR and L1 alike: `B`'s ([`gather_b_format`]) at
 /// `b_at + (kk * cols + j) * slot`, `A`'s ([`gather_a_format`]) at `a_at + (i * kt + kk) * slot`.
-/// Bits 3-7 ([`gather_rows`], F32, `A` untransposed): `r`, 1..=16, the rows of
+/// Bits 3-7 ([`gather_rows`], F32 or BF16, `A` untransposed): `r`, 1..=16, the rows of
 /// `A`'s last tile row of the block that the product uses, which is then read
-/// as its datums up to row `r` of face 1 (one `1024 + 64 r`-byte read a tile:
-/// face 0 whole, face 1's first `r` rows) instead of whole tiles. Its other
+/// as its datums up to row `r` of face 1 (one read a tile, `1024 + 64 r` bytes of F32 and
+/// half that of BF16: face 0 whole, face 1's first `r` rows) instead of whole tiles. Its other
 /// rows in L1 keep whatever they held, and face 0's rows past `r` hold `A`'s
 /// padding; either reaches only the same rows of the output -- its padding,
 /// then undefined. 0: whole tiles.
@@ -83,8 +83,8 @@ pub const GATHER_B_FORMAT_MASK: u32 = 0b111 << GATHER_B_FORMAT_SHIFT;
 /// [`crate::format::TileFormat::slot_bytes`], each read whole into an L1 slot of the same size
 /// (`a_at + (i * kt + kk) * slot`), where the kernel unpacks it in its own format
 /// (`docs/learnings/dataflow-compiler.md` §4: one product for every edge format). A packed `A` is
-/// untransposed only (not bit 0), read as whole tiles (not [`gather_rows`]), and not with packed
-/// BF16 (bit 2). Its tensor's padding is the writer's: nothing is filled.
+/// untransposed only (not bit 0), read as whole tiles (but BF16: [`gather_rows`]), and not with
+/// packed BF16 (bit 2). Its tensor's padding is the writer's: nothing is filled.
 pub const GATHER_A_FORMAT_SHIFT: u32 = 22;
 /// [`GATHER`]'s bits that hold `A`'s format code.
 pub const GATHER_A_FORMAT_MASK: u32 = 0b111 << GATHER_A_FORMAT_SHIFT;
@@ -183,14 +183,30 @@ const fn gather_b_slot(flags: u32) -> Result<u64, u32> {
 }
 
 /// `A`'s slot under `flags`, as [`gather_b_slot`] is `B`'s; and a refusal for a packed `A` with
-/// what only an FP32 `A` takes: a transposed read (bit 0), thin rows ([`gather_rows`]).
+/// what only an FP32 `A` takes, a transposed read (bit 0), or only an FP32 or a BF16 one, thin
+/// rows ([`gather_rows`]).
 const fn gather_a_slot(flags: u32) -> Result<u64, u32> {
-    if gather_a_packed(flags) && (flags & 1 != 0 || (flags >> GATHER_ROWS_SHIFT) & 0x1f != 0) {
-        return Err(super::error::RANGE);
-    }
+    let thin = (flags >> GATHER_ROWS_SHIFT) & 0x1f != 0;
     match gather_a_tile_format(flags) {
-        Ok(format) => Ok(format.slot_bytes()),
+        Ok(format) => {
+            let slot = format.slot_bytes();
+            if gather_a_packed(flags) && (flags & 1 != 0 || (thin && slot != BF16_TILE_SLOT)) {
+                return Err(super::error::RANGE);
+            }
+            Ok(slot)
+        }
         Err(e) => Err(e),
+    }
+}
+
+/// The bytes of a tile's datums through row `r - 1` of face 1, in slots of `slot` bytes (FP32's
+/// or BF16's: [`gather_a_slot`]).
+const fn thin_bytes(slot: u32, r: u32) -> u32 {
+    let bytes = 1024 + 64 * r;
+    if slot == TILE_SLOT as u32 {
+        bytes
+    } else {
+        bytes / 2
     }
 }
 
@@ -1097,7 +1113,7 @@ fn gather_span(
 /// rows of `inner` tiles, tile `(o, k)` op(X)'s `(r0 + o, c0 + k)` (`A`: `r0` is `i0`; `B`: `c0`
 /// is `j0`), into `at + (o * inner + k) * slot` on port `(r0 + c0 + o + k) % PORTS`. Transposed,
 /// it is `(c0 + k, r0 + o)` as it lies, moved by `transposed`'s op, whole; untransposed, the last
-/// row's first `thin` rows alone where asked (an `A` of whole tiles). A walk stays in its row
+/// row's first `thin` rows alone where asked (an FP32 or BF16 `A`). A walk stays in its row
 /// (or, transposed, its column).
 struct ColumnWalk {
     r0: u32,
@@ -1175,7 +1191,7 @@ fn walk_by_column(
     w: &ColumnWalk,
     emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
-    let (size, n, by_column) = (TILE_SLOT as u32, x.n as u32, x.col_tiles != 0);
+    let (n, by_column) = (x.n as u32, x.col_tiles != 0);
     if n == 0 {
         return Err(super::error::RANGE);
     }
@@ -1212,17 +1228,13 @@ fn walk_by_column(
         } else {
             (0, t % n, t / n)
         };
-        // Each read: whole tiles, or (the last row of an `A` of whole tiles, where asked) face
-        // 0 whole and face 1's first `thin` rows, as the interleaved walk reads.
-        let thin = if o + 1 == w.outer && !down && w.slot == size {
-            w.thin
-        } else {
-            0
-        };
+        // Each read: whole tiles, or (the last row of an `A`, where asked) face 0 whole and face
+        // 1's first `thin` rows, as the interleaved walk reads.
+        let thin = if o + 1 == w.outer && !down { w.thin } else { 0 };
         let (op, data, bytes) = match (w.transposed, thin) {
             (Some(op), _) => (op, 0, w.slot),
             (None, 0) => (op::READ, 0, w.slot),
-            (None, thin) => (op::READ, TILE_DATA as u32, 1024 + 64 * thin),
+            (None, thin) => (op::READ, TILE_DATA as u32, thin_bytes(w.slot, thin)),
         };
         for k in 0..w.inner {
             // `c < n <= 8` (`TensorRef::decode`), so the mask only spares a bounds check.
@@ -1534,8 +1546,8 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     Some(a.cursor(i0 + i, 0)?)
                 };
                 let r = if i + 1 == rows { thin } else { 0 };
-                // A whole row of whole tiles (a packed `A`'s, or an FP32 one not thin): one call.
-                if let Some(c) = row.as_mut().filter(|_| a_slot != TILE_SLOT || r == 0) {
+                // A whole row of whole tiles: one call.
+                if let Some(c) = row.as_mut().filter(|_| r == 0) {
                     let to = a_at + i * kt * a_slot as u32;
                     sink.row(c, kt, (i0 + i) % PORTS, to, a_slot as u32)?;
                     continue;
@@ -1543,12 +1555,6 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 for kk in 0..kt {
                     let to = a_at + (i * kt + kk) * a_slot as u32;
                     match row.as_mut() {
-                        // A whole tile in its slot: a packed `A`'s (untransposed, whole tiles)
-                        // its own, an FP32 one's `TILE_SLOT` (unless thin, below).
-                        Some(c) if a_slot != TILE_SLOT || r == 0 => {
-                            let (ch, off) = c.next_with_slot(a_slot)?;
-                            sink.read(ch, (i0 + i + kk) % PORTS, off, to, a_slot as u32)?;
-                        }
                         // One read of the datums through row `r - 1` of face 1:
                         // face 0 whole (its rows past `r` reach only the
                         // output's padding), then face 1's first `r` rows. One
@@ -1556,7 +1562,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                         // per entry as much as per byte (two face-row reads a
                         // tile measured slower on small products).
                         Some(c) => {
-                            let (ch, off) = c.next()?;
+                            let (ch, off) = c.next_with_slot(a_slot)?;
                             const DATA: u32 = TILE_DATA as u32;
                             let port = (i0 + i + kk) % PORTS;
                             sink.entry([
@@ -1565,7 +1571,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                                 port,
                                 off + DATA,
                                 to + DATA,
-                                1024 + 64 * r,
+                                thin_bytes(a_slot as u32, r),
                                 0,
                                 0,
                             ])?;
@@ -2528,7 +2534,8 @@ mod tests {
         }
         // Bits 22-24 name `A`'s, alike: each format reads `A` whole in slots of its own size, one
         // after another from `a_at`, and `B` as before; codes past the last are refused, and so is
-        // a packed `A` with what only an FP32 one takes (a transposed read, thin rows, packed BF16).
+        // a packed `A` with what only an FP32 one takes (a transposed read), or only an FP32 or a
+        // BF16 one (thin rows).
         let fp32 = gather(0, a0, b0).unwrap();
         let a_entries = (rows * kt) as usize;
         for code in GATHER_FORMATS.len() as u32..8 {
@@ -2553,11 +2560,23 @@ mod tests {
                 "{format:?}: resident"
             );
             if format != crate::tile::L1Format::Fp32 {
-                for bad in [1, gather_rows(3)] {
+                let refused = Err(super::super::error::RANGE);
+                assert_eq!(gather(flags | 1, a0, b0), refused, "{format:?}: transposed");
+                let thin = gather(flags | gather_rows(3), a0, b0);
+                if format != crate::tile::L1Format::Bf16 {
+                    assert_eq!(thin, refused, "{format:?}: thin");
+                    continue;
+                }
+                // The last row's tiles: face 0 and three rows of 32 bytes of face 1.
+                let thin = thin.unwrap();
+                let last = ((rows - 1) * kt) as usize;
+                assert_eq!(thin[..last], reads[..last], "rows above the last");
+                assert_eq!(thin[a_entries..], reads[a_entries..], "B");
+                for (t, w) in thin[last..a_entries].iter().zip(&reads[last..]) {
+                    let d = TILE_DATA as u32;
                     assert_eq!(
-                        gather(flags | bad, a0, b0),
-                        Err(super::super::error::RANGE),
-                        "{format:?}, {bad:#x}"
+                        *t,
+                        [op::READ, w[1], w[2], w[3] + d, w[4] + d, 512 + 96, 0, 0]
                     );
                 }
             }
@@ -3928,6 +3947,7 @@ mod tests {
             (0, false, 0),
             (bf16, false, 0),
             (gather_rows(5), false, 5),
+            (bf16 | gather_rows(5), false, 5),
             (1, true, 0),
         ] {
             let slot = gather_a_slot(flags).unwrap() as u32;
@@ -3970,7 +3990,13 @@ mod tests {
                         ]
                     } else if thin != 0 && i + 1 == rows {
                         let d = TILE_DATA as u32;
-                        [op::READ, ch, port, off + d, to + d, 1024 + 64 * thin, 0, 0]
+                        let row = if flags & GATHER_A_FORMAT_MASK == 0 {
+                            64
+                        } else {
+                            32
+                        };
+                        let bytes = (16 + thin) * row;
+                        [op::READ, ch, port, off + d, to + d, bytes, 0, 0]
                     } else {
                         [op::READ, ch, port, off, to, slot, 0, 0]
                     });

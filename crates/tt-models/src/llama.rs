@@ -269,7 +269,11 @@ pub type ActFn<B> = std::sync::Arc<dyn Fn(&str, Tensor<B, 3>) -> Tensor<B, 3> + 
 /// stream, [`Llama::operand`]): `x`'s values multiplied in the weight's dtype and the result cast
 /// to `stream`, bit for bit; on the card one product reading `x` as it lies
 /// (`burn_tt::matmul_as`).
-fn project_into<B: Backend>(x: Tensor<B, 3>, linear: &Linear<B>, stream: DType) -> Tensor<B, 3> {
+pub(crate) fn project_into<B: Backend>(
+    x: Tensor<B, 3>,
+    linear: &Linear<B>,
+    stream: DType,
+) -> Tensor<B, 3> {
     if x.dtype() == stream {
         return project(x, linear);
     }

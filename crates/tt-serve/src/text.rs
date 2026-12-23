@@ -44,6 +44,12 @@ pub enum Family {
     /// `<|content_thinking|>` reasoning, `<|content_text|>` the reply, a tool call otherwise
     /// (Inkling 2).
     Channels,
+    /// Messages each with a recipient in its header, `<|start|>assistant to=self<|message|>`: `self`
+    /// is reasoning, any other recipient or none the reply. `<|eom|>` ends a message and another
+    /// may follow; `<|eot|>` ends the turn (Muse Glimmer 1.5). Its template breaks up every `<|` in a
+    /// message's text itself, so that the text holds no control token, and its flat string gives the
+    /// ids the model was trained on.
+    Recipients,
 }
 
 /// Which field of OpenAI's reply a token's text goes to.
@@ -63,6 +69,8 @@ struct Controls {
     content: Vec<u32>,
     reasoning: Vec<u32>,
     hidden: Vec<u32>,
+    /// `Family::Recipients`' `<|start|>`, `<|message|>` and `<|eom|>`.
+    header: Option<[u32; 3]>,
 }
 
 /// A model's chat template, tokenizer and stop ids.
@@ -265,9 +273,7 @@ fn marked(messages: &[Json], [open, close]: [char; 2]) -> Result<Vec<Json>, Text
         let Some(m) = m.as_object_mut() else {
             return Err(err("a message is an object"));
         };
-        if m.get("tool_calls")
-            .is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()))
-        {
+        if has_tool_calls(m) {
             return Err(err("a message's tool_calls: tool calls are not served yet"));
         }
         let assistant = m.get("role").and_then(Json::as_str) == Some("assistant");
@@ -280,6 +286,86 @@ fn marked(messages: &[Json], [open, close]: [char; 2]) -> Result<Vec<Json>, Text
         }
     }
     Ok(out)
+}
+
+fn has_tool_calls(message: &Map<String, Json>) -> bool {
+    message
+        .get("tool_calls")
+        .is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()))
+}
+
+/// The variables of a request that a [`Family::Recipients`] template is given.
+const RECIPIENTS_VARS: [&str; 3] = ["reasoning_effort", "current_date", "cutoff_date"];
+
+/// What a [`Family::Recipients`] template would take wrongly, refused by name: it drops a message
+/// of a role it does not know, writes its variables as they come (a date could hold a control token),
+/// and breaks up control tokens within a content part but not across two.
+fn check_recipients(messages: &[Json], vars: &Map<String, Json>) -> Result<(), TextError> {
+    for m in messages {
+        let Some(m) = m.as_object() else {
+            return Err(err("a message is an object"));
+        };
+        match m.get("role").and_then(Json::as_str) {
+            Some("system" | "developer" | "user" | "assistant" | "tool") => {}
+            role => {
+                return Err(err(format!(
+                    "a message's role is system, developer, user, assistant or tool, not {}",
+                    role.unwrap_or("(none)")
+                )))
+            }
+        }
+        if has_tool_calls(m) {
+            return Err(err("a message's tool_calls: tool calls are not served yet"));
+        }
+        for key in ["content", "reasoning_content", "reasoning"] {
+            if !matches!(m.get(key), None | Some(Json::Null | Json::String(_))) {
+                return Err(err(format!("a message's {key} is a string")));
+            }
+        }
+    }
+    for (name, v) in vars {
+        if !RECIPIENTS_VARS.contains(&name.as_str()) {
+            return Err(err(format!(
+                "the template variable {name}: this model takes {}",
+                RECIPIENTS_VARS.join(", ")
+            )));
+        }
+        if !v.is_null() && v.as_str().is_none_or(|v| v.contains("<|")) {
+            return Err(err(format!("{name} is a string with no `<|` in it")));
+        }
+    }
+    Ok(())
+}
+
+/// `transformers`' `strftime_now(format)` for templates, of the directives a date takes (others are
+/// refused). UTC, where `transformers` writes the host's local date.
+fn strftime_now(format: String) -> Result<String, minijinja::Error> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let (y, m, d) = civil(now.map_or(0, |d| d.as_secs() / 86_400));
+    let out = format
+        .replace("%Y", &format!("{y:04}"))
+        .replace("%m", &format!("{m:02}"))
+        .replace("%d", &format!("{d:02}"));
+    if out.contains('%') {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("strftime_now({format:?}): only %Y, %m and %d"),
+        ));
+    }
+    Ok(out)
+}
+
+/// The Gregorian year, month and day that many days after 1970-01-01.
+fn civil(days: u64) -> (u64, u64, u64) {
+    // In years that begin on 1 March, counted in 400-year eras from 0000-03-01.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    (year, month, doy - (153 * mp + 2) / 5 + 1)
 }
 
 fn raise_exception(msg: String) -> Result<Value, minijinja::Error> {
@@ -332,6 +418,7 @@ impl Text {
         env.set_lstrip_blocks(true);
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
+        env.add_function("strftime_now", strftime_now);
         env.add_template_owned("chat", strip_generation_tags(&template))
             .map_err(|e| err(format!("{}: the chat template: {e:#}", dir.display())))?;
 
@@ -386,6 +473,10 @@ impl Text {
                 .iter()
                 .map(|t| need(t))
                 .collect::<Result<_, _>>()?,
+                ..Controls::default()
+            },
+            Family::Recipients => Controls {
+                header: Some([need("<|start|>")?, need("<|message|>")?, need("<|eom|>")?]),
                 ..Controls::default()
             },
         };
@@ -443,6 +534,9 @@ impl Text {
         messages: &[Json],
         vars: &Map<String, Json>,
     ) -> Result<Vec<u32>, TextError> {
+        if self.family == Family::Recipients {
+            check_recipients(messages, vars)?;
+        }
         let Some(literal) = &self.literal else {
             return self.encode(&self.chat_prompt(messages, None, vars)?);
         };
@@ -472,6 +566,15 @@ impl Text {
             .map_err(|e| err(format!("tokenizing: {e}")))
     }
 
+    /// The ids of a raw prompt (`/v1/completions`): `text`'s, after what the model's tokenizer puts
+    /// before any text (Muse Glimmer's beginning-of-text token; nothing for the others).
+    pub fn raw_ids(&self, text: &str) -> Result<Vec<u32>, TextError> {
+        self.tokenizer
+            .encode(text, true)
+            .map(|e| e.get_ids().to_vec())
+            .map_err(|e| err(format!("tokenizing: {e}")))
+    }
+
     /// `ids`' text, special tokens left out.
     pub fn decode(&self, ids: &[u32]) -> Result<String, TextError> {
         self.tokenizer
@@ -495,11 +598,18 @@ impl Text {
                     _ => Channel::Content,
                 }
             }
-            Family::Channels => Channel::Hidden,
+            Family::Channels | Family::Recipients => Channel::Hidden,
         };
         Reply {
             text: self,
             channel,
+            // The prompt ends inside a message's header: `<|start|>assistant`.
+            header: (self.family == Family::Recipients).then(|| Header {
+                ids: Vec::new(),
+                role_given: true,
+            }),
+            written: [false; 2],
+            joint: false,
             stream: Incremental::default(),
             after_reasoning: false,
             raw: false,
@@ -512,6 +622,9 @@ impl Text {
         Reply {
             text: self,
             channel: Channel::Content,
+            header: None,
+            written: [false; 2],
+            joint: false,
             stream: Incremental::default(),
             after_reasoning: false,
             raw: true,
@@ -576,10 +689,40 @@ impl Incremental {
     }
 }
 
+/// A message's header being read (`Family::Recipients`): the ids after `<|start|>`.
+struct Header {
+    ids: Vec<u32>,
+    /// The prompt wrote its role: the assistant.
+    role_given: bool,
+}
+
+impl Header {
+    /// Where the message goes: `assistant to=self` is reasoning, another recipient or none the
+    /// reply, and a role that is not the assistant's nothing the model has to say.
+    fn channel(&self, text: &Text) -> Result<Channel, TextError> {
+        let header = text.decode(&self.ids)?;
+        let mut words = header.split_whitespace();
+        if !self.role_given && words.next() != Some("assistant") {
+            return Ok(Channel::Hidden);
+        }
+        Ok(match words.find_map(|w| w.strip_prefix("to=")) {
+            Some("self") => Channel::Reasoning,
+            _ => Channel::Content,
+        })
+    }
+}
+
 /// A reply being parsed, a token at a time.
 pub struct Reply<'t> {
     text: &'t Text,
     channel: Channel,
+    /// The header the reply is in, if it is in one (`Family::Recipients`).
+    header: Option<Header>,
+    /// Whether the content and the reasoning have had text (`Family::Recipients`).
+    written: [bool; 2],
+    /// A message has begun and written nothing yet: where its field has text of an earlier message,
+    /// a blank line goes between them (`Family::Recipients`).
+    joint: bool,
     stream: Incremental,
     /// The reply moved from reasoning to content: its first newlines are the template's
     /// separator, not the reply's (Qwen3.5's `</think>\n\n`).
@@ -589,7 +732,14 @@ pub struct Reply<'t> {
 }
 
 impl Reply<'_> {
-    fn emit(&mut self, s: String, d: &mut Delta) {
+    fn emit(&mut self, mut s: String, d: &mut Delta) {
+        if self.joint && !s.is_empty() && self.channel != Channel::Hidden {
+            self.joint = false;
+            let field = usize::from(self.channel == Channel::Reasoning);
+            if std::mem::replace(&mut self.written[field], true) {
+                s.insert_str(0, "\n\n");
+            }
+        }
         match self.channel {
             Channel::Content => {
                 let s = if self.after_reasoning {
@@ -618,10 +768,42 @@ impl Reply<'_> {
         Ok(())
     }
 
+    /// [`Self::push`] for messages with recipients.
+    fn push_message(
+        &mut self,
+        id: u32,
+        [start, message, end]: [u32; 3],
+    ) -> Result<Delta, TextError> {
+        let mut d = Delta::default();
+        if id == start || id == end {
+            self.switch(Channel::Hidden, &mut d)?;
+            self.header = (id == start).then(|| Header {
+                ids: Vec::new(),
+                role_given: false,
+            });
+        } else if let Some(mut h) = self.header.take() {
+            if id == message {
+                let to = h.channel(self.text)?;
+                self.switch(to, &mut d)?;
+                self.joint = true;
+            } else {
+                h.ids.push(id);
+                self.header = Some(h);
+            }
+        } else {
+            let s = self.stream.push(self.text, id)?;
+            self.emit(s, &mut d);
+        }
+        Ok(d)
+    }
+
     /// The text `id` adds, by field.
     pub fn push(&mut self, id: u32) -> Result<Delta, TextError> {
         let mut d = Delta::default();
         let c = &self.text.controls;
+        if let Some(tokens) = c.header.filter(|_| !self.raw) {
+            return self.push_message(id, tokens);
+        }
         let to = if self.raw {
             None
         } else if Some(id) == c.think_open {
@@ -714,6 +896,25 @@ mod tests {
             "{%- if x -%}{{- r -}}{%- endif -%}a"
         );
         assert_eq!(strip_generation_tags("{{ a }} {% b"), "{{ a }} {% b");
+    }
+
+    #[test]
+    fn days_are_dates() {
+        // `date -u -d @$((days * 86400)) +%F`.
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (59, (1970, 3, 1)),
+            (11_016, (2000, 2, 29)),
+            (11_017, (2000, 3, 1)),
+            (20_806, (2026, 12, 19)),
+            (20_819, (2027, 1, 1)),
+            (47_541, (2100, 3, 1)),
+        ] {
+            assert_eq!(civil(days), date, "{days}");
+        }
+        let now = strftime_now("%Y-%m-%d".into()).unwrap();
+        assert!(now.len() == 10 && now.as_str() > "2026-12-22", "{now}");
+        assert!(strftime_now("%d %b %Y".into()).is_err());
     }
 
     #[test]

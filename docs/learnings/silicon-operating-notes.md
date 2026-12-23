@@ -2276,6 +2276,29 @@ pieces, fences with a readback, advances `LIMIT`). Gates `silicon_mesh_stream`, 
 - **`LIMIT` is never written 0** while a slot ahead is unwritten (held one back at the u32 wrap): E1 reads `LIMIT` 0 as
   "nothing loaded".
 
+## A card's own barriers do not order what crosses the link (2026-12-23, cards 0 and 1)
+
+A capture that reuses its GDDR (`Session::set_capture_reuse`) gives a freed tensor's slots to a later one: every later
+op of **that card** runs after the last reader's barrier. An exchange's landing tensor is written by the **other**
+card's E1 from when the other card rings, which can be while this card is still running the ops before its own half of
+the exchange, reading what those slots held. Likewise a sent tensor's slots are read by this card's E1 until the other
+card has it, which this card's own exchange op does not say (it waits for what arrives, not for what leaves).
+
+Seen in Muse Glimmer's chunk on two cards at four layers and more: the first row's logits had a correlation of -0.016
+with the same pass run eagerly, right with the reuse off and 0.9998 with the barriers kept (`TT_BARRIER_PRUNE=0`), and
+right at one and two layers. Not an analysis fault: the timing between the cards moved.
+
+What does order the two cards is the exchanges, made in one order on both: exchange `e` is rung by the other card only
+after it has this card's part of `e - 1`. So (`tensor::Exchanges`, `Session::landing`, `DramAlloc::note_exchange`; unit
+test `a_capture_reuses_what_crosses_only_once_the_other_card_is_past_it`):
+
+- a landing tensor takes fresh slots, or another landing's freed before exchange `e - 1` was queued;
+- a sent tensor's slots are free once two exchanges have been queued since it was sent (its own and the next);
+- the first exchange's landing slots are no later landing's: the next replay's first exchange may arrive while this card
+  still reads the last one's.
+
+`burn_tt::tp` keeps its own reserve by the same rule ("two exchanges on").
+
 ## A Tensix writes an Ethernet tile's L1 on NoC #1 (2026-11-29, card 0)
 
 Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `1795971933`, `-934`, `-936`, 6 of 6).

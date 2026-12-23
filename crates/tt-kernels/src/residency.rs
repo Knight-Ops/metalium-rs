@@ -2485,8 +2485,60 @@ impl Applied {
         if same {
             Ok(())
         } else {
-            Err(format!("op {k} moves other tensors than the plan pass's"))
+            Err(format!(
+                "op {k} moves other tensors than the plan pass's: {}",
+                self.difference(k, want, &uses, unread)
+            ))
         }
+    }
+
+    /// How op `k`'s `uses` differ from the plan pass's, of its tensors `want`, for a person.
+    fn difference(
+        &self,
+        k: usize,
+        want: &[usize],
+        uses: &BTreeMap<usize, Use>,
+        unread: u64,
+    ) -> String {
+        let name = self.graph.ops.get(k).map_or("past the plan's", |o| {
+            if o.what.is_empty() {
+                o.label
+            } else {
+                o.what
+            }
+        });
+        let mut said = vec![format!("the plan's is `{name}`")];
+        if unread > 0 {
+            said.push(format!("{unread} moves of a kind it does not read"));
+        }
+        let count = |m: &BTreeMap<usize, BTreeSet<u32>>| {
+            let tiles: BTreeSet<u32> = m.values().flatten().copied().collect();
+            format!("{} tiles on {} units", tiles.len(), m.len())
+        };
+        let of = |u: Option<&Use>| {
+            u.map_or("not at all".into(), |u| {
+                format!(
+                    "reads {}, writes {}, {:?} bytes, kinds {:#b}",
+                    count(&u.reads),
+                    count(&u.writes),
+                    u.bytes,
+                    u.kinds
+                )
+            })
+        };
+        let all: BTreeSet<usize> = want.iter().copied().chain(uses.keys().copied()).collect();
+        for t in all {
+            let planned = self.graph.tensors[t].uses.iter().find(|u| u.op == k);
+            let got = uses.get(&t);
+            if planned != got {
+                let tiles = self.graph.tensors[t].tiles;
+                let (planned, got) = (of(planned), of(got));
+                said.push(format!(
+                    "tensor {t} of {tiles} tiles: {got}; planned {planned}"
+                ));
+            }
+        }
+        said.join("; ")
     }
 
     /// Whether capture `c`, ending, with `allocs` its tensors, is the plan applied: the plan pass's
@@ -5318,6 +5370,46 @@ mod tests {
             uses: vec![u(vec![one(0, &[0]), one(1, &[1])]), u(vec![one(0, &[1])])],
         };
         assert_eq!(t.bytes_a_unit(), (2 * SLOT).div_ceil(ALIGN) * ALIGN);
+    }
+
+    /// The other card writes a landing tensor, and this card's E1 reads a sent one, unordered with
+    /// this card's ops but by the exchanges: no op's tensor takes a landing's slots, no landing an
+    /// op's or one freed since the last exchange, nothing a sent one's until two exchanges on, and
+    /// no landing the first exchange's.
+    #[test]
+    fn a_capture_reuses_what_crosses_only_once_the_other_card_is_past_it() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_pool();
+        let n = alloc.channel_count();
+        let base = |p: &Placement| p.extents().next().unwrap().1;
+        // One exchange: a part made and sent, the other's landed, both read and freed.
+        let exchange = |alloc: &mut crate::tensor::DramAlloc| {
+            let part = alloc.alloc(n).unwrap();
+            let land = alloc.landing(|a| a.alloc(n)).unwrap();
+            alloc.note_exchange([&part].into_iter(), true);
+            assert!(alloc.give_to_pool(&part) && alloc.give_to_pool(&land));
+            (base(&part), base(&land))
+        };
+        let turns: Vec<(u64, u64)> = (0..9).map(|_| exchange(&mut alloc)).collect();
+        let (parts, lands): (Vec<_>, Vec<_>) = turns.into_iter().unzip();
+        assert!(
+            parts.iter().all(|p| !lands.contains(p)),
+            "{parts:?} {lands:?}"
+        );
+        for w in [&parts, &lands].iter().flat_map(|x| x.windows(2)) {
+            assert_ne!(w[0], w[1], "{parts:?} {lands:?}");
+        }
+        assert!(!lands[1..].contains(&lands[0]), "the next replay's first");
+        // Reused at all: two landings in turn beside the first's, and two parts.
+        let count = |x: &[u64]| x.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(
+            (count(&lands), count(&parts)),
+            (3, 2),
+            "{parts:?} {lands:?}"
+        );
+        // The trace keeps every slot it took.
+        let kept: u64 = alloc.take_pool().iter().map(|&(_, _, len)| len).sum();
+        assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
     }
 
     /// A capture that reuses its GDDR (`DramAlloc::start_pool`): `a` freed into the pool beside

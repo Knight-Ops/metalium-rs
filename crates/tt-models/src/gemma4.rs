@@ -184,6 +184,11 @@ impl<B: Backend> Norm<B> {
         Self { weight: None, eps }
     }
 
+    #[cfg(test)]
+    pub(crate) fn weight(&self) -> Option<Tensor<B, 1>> {
+        self.weight.as_ref().map(Param::val)
+    }
+
     pub(crate) fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
         let dtype = x.dtype();
         let normed = rms(x, self.eps);

@@ -317,6 +317,91 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
     });
 }
 
+/// Claims one and two for a BF16 `A` (its tiles' first `512 + 32 r` bytes) beside a BFP8 weight, a
+/// batched decode step's products.
+#[test]
+fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
+    use tt_isa::format::TileFormat;
+    with_session(|s| {
+        let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
+        let operand = |s: &mut Session<_>, seed: u64, m: usize, k: usize| -> DramTensor {
+            let bits: Vec<u16> = floats(seed, m * k)
+                .iter()
+                .map(|x| (x.to_bits() >> 16) as u16)
+                .collect();
+            DramTensor::from_bf16(s.upload_bf16(&bits, m, k).unwrap(), Pad::Zero)
+        };
+        // `A` with NaN in rows 16 to 31 of its last tile row, which only a whole tile read brings.
+        let poisoned = |s: &mut Session<_>, seed: u64, m: usize, k: usize| -> DramTensor {
+            let a = operand(s, seed, m, k);
+            s.sync().unwrap();
+            let [rt, ct] = a.grid();
+            for j in 0..ct {
+                let slot = a.tile(rt - 1, j);
+                let mut image = vec![0u8; tt_isa::dm::BF16_TILE_SLOT as usize];
+                s.device().dram_read(&w, slot, &mut image).unwrap();
+                for r in 16..32 {
+                    for c in 0..32 {
+                        let at = TILE_DATA as usize + 2 * face_index(r, c);
+                        image[at..at + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+                    }
+                }
+                s.device().dram_write(&w, slot, &image).unwrap();
+            }
+            a.set_pad(Pad::Undefined);
+            a
+        };
+        let route = SrcRoute::edges(TileFormat::BF16, TileFormat::BFP8).unwrap();
+        for (m, k, n) in [
+            (2, 96, 64),
+            (4, 256, 128),
+            (8, 64, 64),
+            (15, 64, 32),
+            (16, 128, 32),
+        ] {
+            let label = format!("BF16 [{m}, {k}] @ BFP8 [{k}, {n}]");
+            let a = poisoned(s, 1, m, k);
+            let other = poisoned(s, 2, m, k);
+            let clean = operand(s, 4, m, k);
+            let b = s
+                .upload_bfp(&floats(3, k * n), k, n, tt_kernels::bfp::BfpFormat::Bfp8)
+                .unwrap();
+            // Every row computed, so that what a read leaves in L1 reaches the output's padding.
+            let product = |s: &mut Session<_>, x: &DramTensor, thin: bool, trim: bool| {
+                s.set_thin_matmul_reads(thin);
+                tt_kernels::matmul::set_trim_rows(trim);
+                let out = s.matmul_dram(x, false, &b, false, route, Fidelity::HiFi2, BUDGET);
+                tt_kernels::matmul::set_trim_rows(true);
+                s.set_thin_matmul_reads(true);
+                out.unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
+            let finite = |s: &mut Session<_>, t: &DramTensor| {
+                rows_from(s, &w, t, 16).iter().all(|x| x.is_finite())
+            };
+            let whole = product(s, &a, false, false);
+            let want = s.download(&whole).unwrap();
+            assert!(!finite(s, &whole), "{label}: control: whole tiles");
+            // L1 as another matrix's whole tiles left it, then the thin read.
+            let primed = product(s, &other, false, true);
+            let got = product(s, &a, true, true);
+            assert_bits(&s.download(&got).unwrap(), &want, &label);
+            assert_eq!(got.pad(), Pad::Undefined, "{label}: claim");
+            // L1 as a clean operand's whole tiles left it, then the thin read again.
+            let zeroed = product(s, &clean, false, true);
+            let again = product(s, &a, true, false);
+            assert!(
+                finite(s, &again),
+                "{label}: the thin read reached rows 16 on"
+            );
+            assert_bits(&s.download(&again).unwrap(), &want, &label);
+            for t in [a, other, b, whole, primed, got, clean, zeroed, again] {
+                s.free(t).unwrap();
+            }
+            println!("{label}: bit for bit");
+        }
+    });
+}
+
 /// Claim three: what follows a thin product with stale, non-finite padding
 /// rows sees nothing of them, and claiming them zero is what would let them in.
 #[test]
