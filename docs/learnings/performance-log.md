@@ -15,6 +15,7 @@ The chronology is the [Change log](#change-log).
 | [Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1) | 2026-12-23 | `rms_norm_heads` ran on `TtBackend` only, so on `Tt` q / k were copied and `rope` composed: the chunk replay 88.90 -> 86.69 ms (-2.5%), `TtBackend`'s 87.26; decode flat |
 | [Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept](#qwen4-35b-a3b-a-decode-step-reads-its-chosen-keys-alone-at-any-context-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | four layers' step at 131,072 positions 34.79 -> 8.55 ms, level at 9,216; the whole model's likelihood unchanged within its error |
 | [Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots](#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | 2026-12-23 | 52 layers: a chunk of 960 733 -> 582 ms, a step 82.7 -> 66.7 ms; the global attention's block shape |
+| [Qwen4-35B-A3B: `PARAMED` programs for T0/T2 bounded out, four layers, not built](#qwen4-35b-a3b-paramed-programs-for-t0t2-bounded-out-four-layers-not-built-2026-12-23-card-1) | 2026-12-23 | what programs copied back inside a replay cost: 0.2-0.3 ms of an 88.9 ms chunk (0.3%); every kernel is streamed, so one `ARG` set a launch saves 5% of the bytes, four a batch 40%: under 0.2% of the chunk |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
 | [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
@@ -732,6 +733,48 @@ end and a unit's first two chunks fill it early. Read ahead a product (half mode
 no ops before it, 90 for the others). What L1 holds bounds it, not the time under the small ops. The blocks' own timing
 (`Session::measure_thin`) runs a product alone, where nothing is read ahead, so its score credits what a block could
 read. `A` pulled from holders wins for `gate|up` alone (364 us against 372, `1798031583`).
+
+## Qwen4-35B-A3B: `PARAMED` programs for T0/T2 bounded out, four layers, not built (2026-12-23, card 1)
+
+The plan was to give role programs their L1 addresses and loop counts as runtime arguments (`mailbox::params`), so that near-identical
+T0/T2 programs become one and a long trace pages fewer programs. Bounded before any plumbing; no code kept.
+
+**What the programs are.** The four-layer build and a 20-layer one planned on dummy cards (`cargo xtask plan`, blocks pinned), every
+captured segment's kernels and programs dumped, and each unit's cache simulated. The simulation as captured gives 7 segments, 58.5 MB
+and 1,125 KB on the busiest unit, against the card's 7, 58.948 MB and 1,131.5 KB (`1797993618`, `1798052776`); at 20 layers 308.3 MB
+against 309.4 (`1797994644`, card 0's stage).
+- All 438,577 kernels of the 1,024-row chunk run in streamed regions (11,475 launches). `ARG` holds one set a launch and a streamed run
+  reads it at every batch, so two batches on alternate slot halves cannot have different arguments; `run_stream` refuses a script step's
+  spare words.
+- Of 51.5 MB of distinct programs summed over the units, T1 holds 19.5, T0 14.6, T2 11.5 and the list scripts 5.8. 20 layers have the
+  same 446 T0/T2 programs as four: layers already share them.
+- An address is loaded by `SETDMAREG`, whose immediate is at bits 8-24: `ReplaceLo16` does not reach it, so each half takes a
+  `ReplaceWord` and one of the four arguments.
+
+| T0/T2 programs that differ only in `SETDMAREG` immediates and loop counts, merged | 4 layers: segments, MB copied back | 20 layers |
+|---|--:|--:|
+| as captured | 7, 58.5 | 35, 308.3 |
+| one `ARG` set a launch (the firmware as it is) | 7, 55.4 | 33, 298.4 |
+| four arguments a batch (a firmware change) | 6, 35.2 | 27, 221.8 |
+| any number of arguments a batch | 5, 24.0 | 25, 146.9 |
+
+**What a copy costs.** `silicon_bench_models::qwen4_traced_generation --profile`, four layers, cache 9,216, 1,024-row chunks, card 1,
+performance contract, blocks pinned alike in every arm, one run an arm, nine chunk replays each, the same tokens. The difference is the
+median over replays paired by their profile window.
+
+| arm | run | chunk replay, card clock, ms | copied back, MB | difference | a MB |
+|---|---|--:|--:|--:|--:|
+| base | `1798052776` | 88.91 | 58.9 | | |
+| each copy in the stream five times | `1798052892` | 90.10 | 294.7 | +1.21 ms | 5.1 us |
+| a 160 KB program cache (13 segments) | `1798053003` | 89.12 | 106.1 | +0.16 ms | 3.4 us |
+
+So all of the chunk's copies cost 0.2-0.3 ms, 0.3% of it. Arguments would save about 0.02 ms with the firmware as it is and 0.12 ms with
+four a batch, before their `POKE`s; both are under the 1% line. At 5.1 us a MB the 20-layer chunk's 309 MB are 1.6 ms of ~395
+and a 2,048-row chunk's 448 MB 2.3 ms of ~700, so an 8,192-token prefill spends ~11-14 ms on them, not the 200-300 ms the plan
+expected to save.
+
+**Outside the card clock:** before each replay that follows itself the card waits 6.7-9.5 ms (`lead_us`, base, its last six replays, in profile mode) while the host queues
+the first segment's 24.8 MB back, unit by unit. A trace of more than one segment always needs that, so no row of the table removes it.
 
 ## Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass (2026-12-23, cards 0 and 1)
 
