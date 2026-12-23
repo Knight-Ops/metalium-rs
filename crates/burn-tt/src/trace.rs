@@ -1002,31 +1002,80 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             )));
         }
         for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
-            if value.device != self.device
-                || value.shape() != state.shape()
-                || value.dtype() != state.dtype()
-                || !value.is_storable()
-                || value.storage_format() != state.storage_format()
-            {
-                return Err(TtError::Device(format!(
-                    "state value {i}: {:?} {:?} on {:?} for a state of {:?} {:?}",
-                    value.shape(),
-                    value.dtype(),
-                    value.device,
-                    state.shape(),
-                    state.dtype()
-                )));
-            }
-            value.ensure_resident();
-            let d = value.to_dram();
-            if d.transposed || d.buffer.parent.is_some() {
-                return Err(TtError::Device(format!(
-                    "state value {i} must own its buffer: not a transposed or row view"
-                )));
-            }
-            server::copy_into(self.device, d.buffer.id, state.to_dram().buffer.id)?;
+            let [from, to] = self.owned_alike(i, value, state)?;
+            server::copy_into(self.device, from, to)?;
         }
         Ok(())
+    }
+
+    /// Copy the state tensors `which` (indices in the state's order) into `copies`, one of each one's
+    /// shape and dtype, on the card: what [`Self::restore_state`] puts back.
+    pub fn save_state(&self, which: &[usize], copies: &[TtTensor]) -> Result<(), TtError> {
+        for (i, copy, state) in self.chosen(which, copies)? {
+            let [copy, state] = self.owned_alike(i, copy, state)?;
+            server::copy_into(self.device, state, copy)?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite the state tensors `which` with the `copies` [`Self::save_state`] made of them, in
+    /// place: every later replay reads them.
+    pub fn restore_state(&self, which: &[usize], copies: &[TtTensor]) -> Result<(), TtError> {
+        for (i, copy, state) in self.chosen(which, copies)? {
+            let [copy, state] = self.owned_alike(i, copy, state)?;
+            server::copy_into(self.device, copy, state)?;
+        }
+        Ok(())
+    }
+
+    /// Each of the state tensors `which`, with its index and its copy.
+    fn chosen<'a>(
+        &'a self,
+        which: &'a [usize],
+        copies: &'a [TtTensor],
+    ) -> Result<impl Iterator<Item = (usize, &'a TtTensor, &'a TtTensor)>, TtError> {
+        if which.len() != copies.len() || which.iter().any(|&i| i >= self.state.len()) {
+            return Err(TtError::Device(format!(
+                "{} copies for the state tensors {which:?} of {}",
+                copies.len(),
+                self.state.len()
+            )));
+        }
+        let each = which.iter().zip(copies);
+        Ok(each.map(|(&i, copy)| (i, copy, &self.state[i])))
+    }
+
+    /// The buffers of `value` and of `state`, state tensor `i`: alike, on this set's device, and
+    /// `value` owning its own.
+    fn owned_alike(
+        &self,
+        i: usize,
+        value: &TtTensor,
+        state: &TtTensor,
+    ) -> Result<[server::BufferId; 2], TtError> {
+        if value.device != self.device
+            || value.shape() != state.shape()
+            || value.dtype() != state.dtype()
+            || !value.is_storable()
+            || value.storage_format() != state.storage_format()
+        {
+            return Err(TtError::Device(format!(
+                "state value {i}: {:?} {:?} on {:?} for a state of {:?} {:?}",
+                value.shape(),
+                value.dtype(),
+                value.device,
+                state.shape(),
+                state.dtype()
+            )));
+        }
+        value.ensure_resident();
+        let d = value.to_dram();
+        if d.transposed || d.buffer.parent.is_some() {
+            return Err(TtError::Device(format!(
+                "state value {i} must own its buffer: not a transposed or row view"
+            )));
+        }
+        Ok([d.buffer.id, state.to_dram().buffer.id])
     }
 
     /// Overwrite block `index` of each state tensor along its first dimension with `values`, one

@@ -6,6 +6,8 @@
 //!   model gates hold to HuggingFace): each prompt set message sent as a streamed
 //!   `/v1/chat/completions` request comes back as the text, by field, and the token count of the
 //!   generator's greedy tokens after HuggingFace's prompt ids, up to the end id;
+//! * a conversation's second turn, read on from the last chunk boundary of its first, gets the reply
+//!   the whole prompt read from 0 gets;
 //! * a sampled reply with a `seed` is the same reply twice;
 //! * on two cards (tensor parallelism), the sampled choices are the one-card oracle's
 //!   (`burn_tt::tp::set_row_parallel_halves`) for the same draws, bit for bit;
@@ -31,13 +33,13 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
-use tt_models::generate::Sampler;
+use tt_models::generate::{Draws, Sampler};
 use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
 use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
-use tt_serve::slots;
+use tt_serve::slots::{self, Pick};
 use tt_serve::text::{Delta, Text};
 
 const STEPS: usize = 32;
@@ -252,22 +254,72 @@ fn serve_cases(
     );
 }
 
+/// A conversation's second turn as the server reads it: its prompt is the first's, the reply and a new
+/// message, and only what comes after the last chunk boundary of the first's is read. Its greedy reply
+/// is the one the whole prompt, read from 0, gets. `prompt` is longer than the largest chunk.
+fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
+    let reply = |prompt: &[i32], start: usize| {
+        let mut draws = Draws::new(0);
+        fn greedy(draws: &mut Draws) -> Pick<'_> {
+            Pick {
+                sampler: &Sampler::Greedy,
+                draws,
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let first = g
+            .read(&prompt[start..], start, Some(greedy(&mut draws)))
+            .unwrap();
+        let read = t0.elapsed().as_secs_f64();
+        let mut ids = vec![first.expect("a prompt's first token")];
+        for i in 0..STEPS - 1 {
+            ids.push(
+                g.next(ids[i], prompt.len() + i, greedy(&mut draws))
+                    .unwrap(),
+            );
+        }
+        (ids, read)
+    };
+    let (first, _) = reply(prompt, 0);
+    let second = [prompt, &first, message].concat();
+    let start = g.resumes(prompt.len());
+    assert!(
+        start > 0,
+        "{label}: nothing kept of {} tokens",
+        prompt.len()
+    );
+    let (got, on) = reply(&second, start);
+    let (want, whole) = reply(&second, 0);
+    println!(
+        "MEASURE serve {label}: a second turn of {} tokens, its first token after {on:.2} s read \
+         from position {start}, {whole:.2} s from 0",
+        second.len()
+    );
+    assert_eq!(got, want, "{label}: the second turn");
+    assert_eq!(
+        want,
+        g.reference_greedy(&second, STEPS).unwrap().unwrap(),
+        "{label}: the generator's own"
+    );
+}
+
 /// `steps` tokens of each case chosen by `sampler` through the engine on `g`, as ids.
 fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32>> {
     cases
         .iter()
         .map(|c| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            engine::run_job(
-                g,
-                Job {
-                    prompt: c.prompt.iter().map(|&t| t as u32).collect(),
-                    max_tokens: STEPS,
-                    sampler,
-                    stops: Vec::new(),
-                    events: tx,
-                },
-            );
+            let (jobs, queue) = mpsc::channel();
+            let job = Job {
+                prompt: c.prompt.iter().map(|&t| t as u32).collect(),
+                max_tokens: STEPS,
+                sampler,
+                stops: Vec::new(),
+                events: tx,
+            };
+            jobs.send(job).unwrap();
+            drop(jobs);
+            engine::run(g, queue);
             let mut ids = Vec::new();
             while let Ok(e) = rx.try_recv() {
                 match e {
@@ -322,6 +374,14 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
                 ready.max_len,
                 &smollm2_1_7b::CASES[..4],
                 &Map::new(),
+            );
+            let cases = &smollm2_1_7b::CASES;
+            let prompt = cases[..4].iter().flat_map(|c| c.prompt).copied();
+            second_turn(
+                g,
+                "smollm2 one card",
+                &prompt.collect::<Vec<_>>(),
+                cases[1].prompt,
             );
         })
         .unwrap();
@@ -468,6 +528,13 @@ fn qwen4_serves_on_two_cards() {
                 ready.max_len,
                 &[&qwen4_35b_a3b::CASES[..], &[long]].concat(),
                 &vars,
+            );
+            let message = prompt_ids(&text, &qwen4_35b_a3b::CASES[1], &vars);
+            second_turn(
+                g,
+                "qwen4 pipeline",
+                &prompt_ids(&text, &long, &vars),
+                &message,
             );
             // Against HuggingFace's continuation, over the prompt set's own ids.
             let (mut same, mut of) = (0, 0);

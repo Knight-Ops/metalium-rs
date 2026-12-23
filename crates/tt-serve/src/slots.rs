@@ -10,7 +10,8 @@
 //! # Who gets the card ([`Policy`])
 //!
 //! One card call runs at a time, so while a prompt is prefilled the others wait. A **prefill turn**
-//! is one chunk, and with a prompt's last chunk its commit too.
+//! is one chunk ([`SlotDecoder::turn_rows`]: more, for a decoder of one slot that asks for it), and
+//! with a prompt's last chunk its commit too.
 //! - **A stall is bounded:** while anyone is decoding, two prefill turns never run without a step
 //!   between them. The longest gap between two of a reply's tokens is one prefill turn and one step.
 //! - **Decoding gets its share:** a prefill turn that took `t` while someone was decoding is
@@ -86,6 +87,13 @@ pub trait SlotDecoder {
     /// staging cache, its padding included (so `max_len` is a multiple of this, or a smaller chunk
     /// fits the rest).
     fn chunk_rows(&self) -> usize;
+    /// The most prompt tokens [`Self::chunk`] is given in one call, a multiple of
+    /// [`Self::chunk_rows`]: one chunk, the default, lets the other requests and a client that left be
+    /// seen between any two. A decoder of one slot whose chunks gain by being given together takes
+    /// more; `usize::MAX` is the whole prompt.
+    fn turn_rows(&self) -> usize {
+        self.chunk_rows()
+    }
     /// Prompts that can be part-way through prefill at once; at least 1. One is enough. A second,
     /// which may be much shorter ([`Self::staging_len`]), lets a short prompt through while a long
     /// one is prefilled.
@@ -394,7 +402,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
 
     fn prefill_chunk(&mut self, staging: usize, mut p: Prefill) {
         let n = p.request.prompt.len();
-        let end = n.min(p.at + self.decoder.chunk_rows());
+        let end = n.min(p.at.saturating_add(self.decoder.turn_rows()));
         let tokens = p.request.prompt[p.at..end].to_vec();
         let last = (end == n).then(|| p.request.pick());
         let is_last = last.is_some();

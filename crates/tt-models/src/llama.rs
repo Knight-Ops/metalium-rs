@@ -538,6 +538,9 @@ impl<B: Backend> FixedShapeCache<B> for LlamaCache<B> {
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>) {
         self.kv.set_state(state)
     }
+    fn running(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 /// The keys and values of every position a model has seen.

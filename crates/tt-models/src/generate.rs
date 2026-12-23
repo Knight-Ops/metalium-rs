@@ -614,6 +614,11 @@ pub trait FixedShapeCache<B: Backend> {
     fn state(&self) -> Vec<Tensor<B, 4>>;
     /// Take a step's new state (an eager step's write-back).
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>);
+    /// Which of [`Self::state`]'s tensors every pass replaces, so that they say what the tokens so
+    /// far left and nothing of any earlier position: a recurrence's state, a convolution's last
+    /// inputs. The others hold a row a position (keys and values), and a pass writes only its own. To
+    /// go on from an earlier position a sequence needs these as they were there ([`Kept`]).
+    fn running(&self) -> Vec<usize>;
 }
 
 /// A language model run eagerly, a prompt then a token a step, with a cache it grows: what a gate
@@ -1113,6 +1118,11 @@ pub struct Shapes {
 }
 
 impl Shapes {
+    /// The largest chunk: every chunk of a prompt but its last is one.
+    pub fn largest_chunk(&self) -> usize {
+        *self.chunks.last().expect("a chunk size")
+    }
+
     /// Chunks of `chunks` over a cache of `max_len` positions, decode steps and chunks attending
     /// to 64, 128, 256, ... positions below `max_len`, then all of them.
     pub fn new(max_len: usize, chunks: &[usize]) -> Self {
@@ -1451,6 +1461,150 @@ impl CatchUp {
     }
 }
 
+/// How many of a prompt's chunk boundaries a cache can be gone on from ([`Kept`]). Two: a
+/// conversation's next prompt often parts from the one before a few tokens before its end (where the
+/// reply was to begin), which can be just short of the last boundary.
+const KEPT: usize = 2;
+
+/// What lets a cache go on from the middle of the sequence it holds: copies, on the card, of its
+/// running state ([`FixedShapeCache::running`]) at the last [`KEPT`] boundaries of the prompt read
+/// into it. Every other state tensor holds a row a position, which later tokens leave in place. A
+/// boundary is a multiple of the largest chunk, so a sequence read on from one is cut into the chunks
+/// the whole of it would be, and gives the same bits.
+pub(crate) struct Kept {
+    which: Vec<usize>,
+    copies: [Vec<TtTensor>; KEPT],
+    /// The position each of `copies` is of.
+    at: [Option<usize>; KEPT],
+    /// The position the running state itself is at, if it is known.
+    now: Option<usize>,
+}
+
+impl Kept {
+    /// The copies' buffers for `cache`, made before its traces are captured.
+    pub(crate) fn new<B: TracedBackend, C: FixedShapeCache<B>>(
+        cache: &C,
+        device: &TtDevice,
+    ) -> Self {
+        let (which, state) = (cache.running(), cache.state());
+        let copies = [(); KEPT].map(|()| {
+            let of = which.iter().map(|&i| &state[i]);
+            of.map(|t| float_input(&Tensor::<B, 4>::zeros(t.dims(), (device, t.dtype()))))
+                .collect()
+        });
+        Self {
+            which,
+            copies,
+            at: [None; KEPT],
+            now: None,
+        }
+    }
+
+    /// The furthest position, at most `common` and a multiple of `chunk`, that the sequence can be
+    /// gone on from: the caller's rows below `common` are in the cache.
+    pub(crate) fn resumes(&self, common: usize, chunk: usize) -> usize {
+        match self.which.is_empty() {
+            true => common / chunk * chunk,
+            false => self
+                .at
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&at| at <= common)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    /// Put `set`'s running state where it was at `start`, before tokens are fed from there on. At 0
+    /// the first chunk or [`FixedShapeDecoder::fresh_state`] resets it.
+    pub(crate) fn go_to(
+        &mut self,
+        set: &SharedStateTraces<Key>,
+        start: usize,
+    ) -> Result<(), GenerateError> {
+        // What was kept of tokens past `start` is another sequence's from here on.
+        for at in &mut self.at {
+            at.take_if(|at| *at > start);
+        }
+        if start == 0 || self.which.is_empty() || self.now == Some(start) {
+            return Ok(());
+        }
+        let Some(i) = self.at.iter().position(|&at| at == Some(start)) else {
+            return Err(GenerateError::Refused(format!(
+                "tokens from position {start} on: the state there is not kept ({:?} are)",
+                self.at
+            )));
+        };
+        self.now = None;
+        set.restore_state(&self.which, &self.copies[i])?;
+        self.now = Some(start);
+        Ok(())
+    }
+
+    /// The running state is on its way elsewhere: [`Self::arrived`] says where, if it gets there.
+    pub(crate) fn leave(&mut self) {
+        self.now = None;
+    }
+
+    /// The tokens before `position` have been fed; `keep` the state there, in place of the
+    /// earliest kept.
+    pub(crate) fn arrived(
+        &mut self,
+        set: &SharedStateTraces<Key>,
+        position: usize,
+        keep: bool,
+    ) -> Result<(), GenerateError> {
+        self.now = Some(position);
+        if !keep || self.which.is_empty() || self.at.contains(&Some(position)) {
+            return Ok(());
+        }
+        let i = (0..KEPT).min_by_key(|&i| self.at[i]).expect("two places");
+        self.at[i] = None;
+        set.save_state(&self.which, &self.copies[i])?;
+        self.at[i] = Some(position);
+        Ok(())
+    }
+}
+
+/// `tokens` from position `start` on as `buckets` cut them ([`schedule`]).
+pub(crate) fn schedule_from(start: usize, tokens: usize, buckets: &[usize]) -> Vec<Chunk> {
+    let mut chunks = schedule(tokens, buckets);
+    chunks.iter_mut().for_each(|c| c.start += start);
+    chunks
+}
+
+/// Whether the state after chunk `i` of `chunks` is one to keep ([`Kept`]): at a boundary, with
+/// fewer than [`KEPT`] boundaries after it.
+pub(crate) fn keeps(chunks: &[Chunk], i: usize, largest: usize) -> bool {
+    let end = |c: &Chunk| c.start + c.n;
+    let boundary = |c: &&Chunk| end(c) % largest == 0;
+    boundary(&&chunks[i]) && chunks[i + 1..].iter().filter(boundary).count() < KEPT
+}
+
+/// The sequence of `history`'s tokens before `start`, then `tokens`; refused where `history` is
+/// shorter, or `start` is not a multiple of the largest chunk.
+pub(crate) fn sequence(
+    history: &[i32],
+    tokens: &[i32],
+    start: usize,
+    shapes: &Shapes,
+) -> Result<Vec<i32>, GenerateError> {
+    let largest = shapes.largest_chunk();
+    if start > history.len() || start % largest != 0 {
+        return Err(GenerateError::Refused(format!(
+            "a prompt gone on with from position {start}, after {} tokens in chunks of {largest}",
+            history.len()
+        )));
+    }
+    let whole = [&history[..start], tokens].concat();
+    check_request(&whole, 1, shapes.max_len)?;
+    if tokens.is_empty() {
+        return Err(GenerateError::Refused("no tokens to read".into()));
+    }
+    Ok(whole)
+}
+
 /// Which trace of a [`TracedGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
@@ -1617,6 +1771,8 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// Whether each of `sets`' caches is caught up for a longer pass
     /// ([`FixedShapeDecoder::catch_up_past`]), whose trace is [`Key::CatchUp`].
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
+    /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
+    kept: std::cell::RefCell<Kept>,
 }
 
 /// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
@@ -1887,6 +2043,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             sets.push(set);
         }
 
+        let kept = Kept::new::<B, _>(&caches[caches.len() - 1], device);
+
         // Each trace's outputs: its logits, then its greedy next token chosen on the card. A
         // sampler draws on the card from the logits where the trace left them
         // ([`Self::decode_token`]): its sort's programs, all held by a capture, would not fit the
@@ -1949,6 +2107,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             choices: SampledChoices::new(),
             history: std::sync::Mutex::new(Vec::new()),
             catch_up,
+            kept: std::cell::RefCell::new(kept),
         })
     }
 
@@ -2119,18 +2278,92 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Feed `prompt` from position 0 (as [`schedule`] says) and return the logits after its last
     /// token. Whatever the cache held is overwritten as it is reached.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
-        check_request(prompt, 1, self.shapes.max_len)?;
-        self.model.prefetch_host_rows(prompt);
         let mut out = None;
-        self.start_prompt()?;
-        let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        with_rows_ahead(self.model, prompt, &chunks, |chunk, rows| {
-            let trace = self.chunk_trace(chunk)?;
-            out = Some(trace.run_outputs(chunk_payloads(prompt, chunk, rows), &[0])?);
+        self.feed(prompt, 0, |trace, inputs, last| {
+            out = match last {
+                true => Some(trace.run_outputs(inputs, &[0])?.outputs),
+                false => {
+                    trace.run_outputs(inputs, &[])?;
+                    None
+                }
+            };
             Ok(())
         })?;
-        *self.history.lock().unwrap() = prompt.to_vec();
-        logits(out.expect("a chunk").outputs)
+        logits(out.expect("a chunk"))
+    }
+
+    /// The furthest position [`Self::prefill_on`] can go on from, for a prompt whose first `common`
+    /// tokens are the last prompt's: a multiple of the largest chunk, at most `common`.
+    pub fn resumes(&self, common: usize) -> usize {
+        // Steps over a cache of their own leave the chunks' as it was.
+        self.kept
+            .borrow()
+            .resumes(common, self.shapes.largest_chunk())
+    }
+
+    /// Feed `tokens` from position `start` on, the tokens before it the last prompt's
+    /// ([`Self::resumes`] says from where) or fed just before: with `pick`, the token its sampler
+    /// chooses after them, as [`Self::prefill_token_with`] of the whole prompt chooses it.
+    pub fn prefill_on(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        pick: Option<(&Sampler, &mut Draws)>,
+    ) -> Result<Option<i32>, GenerateError> {
+        if let Some((sampler, _)) = &pick {
+            check_sampler(sampler)?;
+        }
+        let (mut pick, mut picked) = (pick, None);
+        self.feed(tokens, start, |trace, inputs, last| {
+            match pick.take_if(|_| last) {
+                Some((sampler, draws)) => picked = Some(self.pick(trace, inputs, sampler, draws)?),
+                None => drop(trace.run_outputs(inputs, &[])?),
+            }
+            Ok(())
+        })?;
+        Ok(picked)
+    }
+
+    /// Each chunk of `tokens`, from position `start` on, to `run`: its trace, its inputs, and
+    /// whether it is the last. The state is left as [`Kept`] can go on from.
+    fn feed(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        mut run: impl FnMut(
+            &burn_tt::TracedInference,
+            Vec<InputPayload>,
+            bool,
+        ) -> Result<(), GenerateError>,
+    ) -> Result<(), GenerateError> {
+        // Until every token is fed, the sequence is the one before `start`.
+        let whole = {
+            let mut history = self.history.lock().unwrap();
+            let whole = sequence(&history, tokens, start, &self.shapes)?;
+            history.truncate(start);
+            whole
+        };
+        let largest = self.shapes.largest_chunk();
+        self.model.prefetch_host_rows(&whole);
+        let mut kept = self.kept.borrow_mut();
+        let set = &self.sets[self.prefill];
+        kept.go_to(set, start)?;
+        kept.leave();
+        if start == 0 {
+            self.start_prompt()?;
+        }
+        let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
+        let mut i = 0;
+        with_rows_ahead(self.model, &whole, &chunks, |chunk, rows| {
+            let trace = self.chunk_trace(chunk)?;
+            let last = i + 1 == chunks.len();
+            run(trace, chunk_payloads(&whole, chunk, rows), last)?;
+            kept.arrived(set, chunk.start + chunk.n, keeps(&chunks, i, largest))?;
+            i += 1;
+            Ok(())
+        })?;
+        *self.history.lock().unwrap() = whole;
+        Ok(())
     }
 
     /// A step's inputs: its token and position, and the host's row of the token where the model
@@ -2140,6 +2373,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         token: i32,
         position: usize,
     ) -> Result<Vec<InputPayload>, GenerateError> {
+        if self.prefill == 0 {
+            self.kept.borrow_mut().leave();
+        }
         let mut inputs = vec![
             InputPayload::Bits(vec![token as u32]),
             InputPayload::Bits(vec![position as u32]),
@@ -2242,24 +2478,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        check_sampler(sampler)?;
-        check_request(prompt, 1, self.shapes.max_len)?;
-        self.model.prefetch_host_rows(prompt);
-        let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        let last = chunks.last().map(|chunk| chunk.start);
-        *self.history.lock().unwrap() = prompt.to_vec();
-        self.start_prompt()?;
-        let mut picked = None;
-        with_rows_ahead(self.model, prompt, &chunks, |chunk, rows| {
-            let trace = self.chunk_trace(chunk)?;
-            let inputs = chunk_payloads(prompt, chunk, rows);
-            if Some(chunk.start) == last {
-                picked = Some(self.pick(trace, inputs, sampler, draws)?);
-            } else {
-                trace.run_outputs(inputs, &[])?;
-            }
-            Ok(())
-        })?;
+        let picked = self.prefill_on(prompt, 0, Some((sampler, draws)))?;
         Ok(picked.expect("a prompt has a chunk"))
     }
 

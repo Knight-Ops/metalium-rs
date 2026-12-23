@@ -3154,6 +3154,12 @@ impl<B: Backend> FixedShapeCache<B> for InklingCache<B> {
         self.convs = convs;
         self.kv.set_state(state);
     }
+
+    /// The convolutions'.
+    fn running(&self) -> Vec<usize> {
+        let at = 2 * self.kv.layers();
+        (at..at + self.convs.len()).collect()
+    }
 }
 
 /// A slot's keys and values in a [`FixedCache`]: the step's written where it writes, every attended

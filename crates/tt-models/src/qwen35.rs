@@ -2432,6 +2432,12 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
             kv.set_state(state);
         }
     }
+
+    /// The DeltaNets'.
+    fn running(&self) -> Vec<usize> {
+        let at = self.kv_tensors();
+        (at..at + self.recurrent.len()).collect()
+    }
 }
 
 /// Where a fixed-shape pass's tokens are.
