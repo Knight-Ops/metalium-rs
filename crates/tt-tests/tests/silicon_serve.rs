@@ -381,7 +381,7 @@ fn inkling_serves_on_two_cards() {
         let m = Model::Inkling2Mini;
         let max_len = m.default_max_len();
         let chunks = m
-            .default_chunks(&two_cards())
+            .default_chunks(&two_cards(), max_len)
             .expect("inkling's chunks are measured");
         with_decoder(&config(m, two_cards(), max_len, &chunks), |g, ready| {
             println!(
@@ -432,7 +432,7 @@ fn qwen4_serves_on_two_cards() {
         let m = Model::Qwen4_35bA3b;
         let cards = m.default_cards();
         let chunks = m
-            .default_chunks(&cards)
+            .default_chunks(&cards, m.default_max_len())
             .expect("qwen4's chunks are measured");
         let config = config(m, cards, m.default_max_len(), &chunks);
         with_decoder(&config, |g, ready| {

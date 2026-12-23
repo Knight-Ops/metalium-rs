@@ -127,9 +127,9 @@ impl Model {
         }
     }
 
-    /// The prompt chunk sizes on `cards` when `--chunks` is not given: `None` for
-    /// `Shapes::for_cache`'s.
-    pub fn default_chunks(self, cards: &Cards) -> Option<Vec<usize>> {
+    /// The prompt chunk sizes on `cards`, for a cache of `max_len`, when `--chunks` is not given:
+    /// `None` for `Shapes::for_cache`'s.
+    pub fn default_chunks(self, cards: &Cards, max_len: usize) -> Option<Vec<usize>> {
         let two_cards = matches!(cards, Cards::Device(Topology::TensorParallel { .. }));
         match self {
             // On two cards a row-parallel weight (`o`, `down`) is read by at most 32 rows of `A`
@@ -140,10 +140,12 @@ impl Model {
             // Measured as `default_max_len`: chunks of 16, 32 and 64 make a trace whose cross-card
             // exchanges outgrow one loaded list; 8 builds (the gates' size).
             Model::Inkling2Mini => Some(vec![8]),
-            // Measured with the default cache (run `1797998787`, docs/plans/serving.md): a chat's
-            // short prompt in a chunk near its size, a long one in the largest; 1.29 GB free on
-            // the fullest GDDR channel.
-            Model::Qwen4_35bA3b => Some(vec![64, 256, 1024]),
+            // Measured to 24,576 positions (docs/plans/serving.md): a chat's short prompt in a
+            // chunk near its size, a long one in the largest.
+            Model::Qwen4_35bA3b if max_len <= QWEN4_SMALL_CHUNKS_LEN => Some(vec![64, 256, 1024]),
+            // At 131,072 the traces of 1,024 fit alone, and beside those of 64 or 256 do not.
+            // Between the two lengths nothing was measured, so what fits the longer is used.
+            Model::Qwen4_35bA3b => Some(vec![1024]),
         }
     }
 
@@ -153,6 +155,10 @@ impl Model {
         file.parent().map_or(file.clone(), |d| d.to_path_buf())
     }
 }
+
+/// The longest cache at which Qwen4's small prompt chunks were measured to fit beside its largest
+/// (docs/plans/serving.md).
+const QWEN4_SMALL_CHUNKS_LEN: usize = 24_576;
 
 /// How the engine is built.
 #[derive(Clone, Debug)]
@@ -482,7 +488,7 @@ mod tests {
         for model in Model::ALL {
             let config = |cards: Cards| EngineConfig {
                 model,
-                chunks: model.default_chunks(&cards),
+                chunks: model.default_chunks(&cards, model.default_max_len()),
                 cards,
                 max_len: model.default_max_len(),
                 experts: Format::Bfp8,

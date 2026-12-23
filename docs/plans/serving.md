@@ -42,7 +42,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - **Qwen4-35B-A3B is served as a layer pipeline** ([layer-pipeline.md](layer-pipeline.md); `--topology
   pipeline:0,1`, its default): 20 layers a card, `TracedPipeline` behind the same `Decoder` trait and the same
   sampler, whose choice runs on the last stage's card. It is refused on one card and as tensor parallelism;
-  every other model is refused on a pipeline. 9,216 positions, prompt chunks of 64, 256 and 1,024.
+  every other model is refused on a pipeline. 9,216 positions, prompt chunks of 64, 256 and 1,024; past 24,576
+  positions of 1,024 alone, the one choice of the three tried at 131,072 that fits (results below).
 - **Qwen4's prompt is tokenised as its own encoder does it** (`Text::chat_ids`, `Family::ThinkLiteral`): the
   template's markup with control tokens, each message's text apart and without them, so a user cannot write a
   turn boundary. The template's one flat string does not give those ids. Gate: 12 conversations against the ids of
@@ -163,6 +164,27 @@ row, times seen by the client. Loaded in 108.8 s, traces built in 419.6 s.
 Each answered its question about the prompt correctly. Also checked: a thinking reply split into `reasoning_content`
 and `content`, the same seed the same reply, `<|im_end|>` in a message left as text, a raw completion, and 400s for
 an unknown effort, a `presence_penalty` and a prompt past the context.
+
+**At 131,072 positions it runs, with prompt chunks of 1,024 alone** (`--context 128k --chunks 1024`, since the default
+there; same conditions). Loaded in 142.1 s, traces built in 1,563.6 s:
+
+| Prompt | First text | Then, a token |
+|---|---|---|
+| 1,048 tokens | 6.14 s | 320.8 ms |
+| 20,448 | 36.84 s | 319.9 ms |
+| 100,048 | 172.23 s | 319.7 ms |
+
+Each reply found the word placed in its prompt. The token's cost is that of the four layers above: 26 ms more for
+their one attention layer, and the whole model has ten.
+
+Two other choices of chunks were refused while the traces were built, the server exiting with the error:
+- 64, 256 and 1,024: the chunk of 256 found no room on card 0 (`581919104 bytes free, the largest run 252204544`).
+  A chunk under 512 rows composes its attention and holds a score for every row and position, ~2 GB at 256 rows
+  (computed, not measured); from 512 rows `attention_online` holds none.
+- 64 and 1,024: the chunk of 1,024 found no 39 MB run beside the traces of the step and of 64; ~3 MB were free on
+  each channel.
+
+No length between 24,576 and 131,072 was run on the whole model, nor any longer.
 
 ### Inkling 2 Mini's context on two cards (2026-12-04)
 

@@ -30,7 +30,8 @@ OPTIONS:
                        smollm2/qwen3.5 4096, inkling 2048, qwen4 9216. A longer one takes more
                        card memory and makes every token slower. Also `--max-len`
   --chunks <a,b,..>    prompt chunk sizes (default: the cache's, Shapes::for_cache; 32 on two
-                       cards; inkling 8; qwen4 64,256,1024)
+                       cards; inkling 8; qwen4 64,256,1024, and 1024 alone past a
+                       context of 24k, where the others may not fit)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --help               this text
@@ -107,8 +108,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     let model = model.ok_or("--model is required")?;
     let cards = cards.unwrap_or_else(|| model.default_cards());
-    let chunks = chunks.or_else(|| model.default_chunks(&cards));
     let asked = max_len.unwrap_or(model.default_max_len());
+    let chunks = chunks.or_else(|| model.default_chunks(&cards, asked));
     let config = EngineConfig {
         model,
         cards,
@@ -217,6 +218,19 @@ mod tests {
         assert_eq!(of("--model qwen4-35b-a3b"), Some(9216));
         assert_eq!(of("--model qwen4-35b-a3b --context 10000"), Some(10_240));
         assert_eq!(of("--model qwen4-35b-a3b --max-len 32k"), Some(32_768));
+        let chunks = |a: &str| read(a).ok().and_then(|a| a.config.chunks);
+        let all = Some(vec![64, 256, 1024]);
+        assert_eq!(chunks("--model qwen4-35b-a3b"), all);
+        assert_eq!(chunks("--model qwen4-35b-a3b --context 24k"), all);
+        // The order of the arguments does not matter, and a given `--chunks` is kept.
+        assert_eq!(
+            chunks("--context 128k --model qwen4-35b-a3b"),
+            Some(vec![1024])
+        );
+        assert_eq!(
+            chunks("--model qwen4-35b-a3b --chunks 64 --context 128k"),
+            Some(vec![64])
+        );
         assert!(read("--model qwen4-35b-a3b --context 2m").is_err());
         assert!(read("--model smollm2-1.7b-instruct --context 16k").is_err());
     }

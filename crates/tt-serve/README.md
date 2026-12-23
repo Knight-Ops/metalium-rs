@@ -17,11 +17,13 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 **The context** is set at start: `--context 32k` (also `--max-len`; `k` is 1,024, `m` 1,048,576), shared by a
 prompt and its reply. It is rounded up to whole prompt chunks, and refused past what the model was
 trained for (8,192 tokens for SmolLM2, 262,144 for Qwen3.5-4B, 1,048,576 for Qwen4 and Inkling 2 Mini).
-The cards hold less than that: the server says so when its traces do not fit.
+The cards hold less than that: the server says so when its traces do not fit. Every token pays for the
+whole context, used or not, so set what you need. Qwen4 on two cards: 58 ms a token at 9,216, 65 at 24,576 and 320 at
+131,072, the longest it has been run at ([measurements](../../docs/plans/serving.md)).
 
 `--help` lists the options (`--context`, `--chunks`, `--experts`, `--bind`). The server builds its
 traces before it listens: about 2 minutes for SmolLM2-1.7B, about 15 for Inkling 2 Mini on two cards,
-about 12 for Qwen4-35B-A3B.
+about 12 for Qwen4-35B-A3B (28 with `--context 128k`).
 
 ## What it serves
 
@@ -30,7 +32,7 @@ about 12 for Qwen4-35B-A3B.
 | `smollm2-1.7b-instruct` | one, or two (`tp:0,1`, 32-token prompt chunks) | 4,096 |
 | `qwen3.5-4b` | one | 4,096 |
 | `inkling-2-mini` | two (`tp:0,1`, BFP8 experts, 8-token chunks); one only with `--experts bfp4` | 2,048 |
-| `qwen4-35b-a3b` | two, half the layers on each (`pipeline:0,1`, its default and only topology; prompt chunks of 64, 256 and 1,024 tokens) | 9,216 |
+| `qwen4-35b-a3b` | two, half the layers on each (`pipeline:0,1`, its default and only topology; prompt chunks of 64, 256 and 1,024 tokens, past a context of 24,576 of 1,024 alone) | 9,216 |
 
 **Qwen4's thinking** is on by default at its template's `high` effort. `"reasoning_effort"` takes
 `xhigh`, `high`, `low` or `off`; any other value is a 400, as its template refuses it. Its model card
