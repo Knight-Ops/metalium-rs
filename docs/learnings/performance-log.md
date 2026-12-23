@@ -628,8 +628,8 @@ Levers 3A and 3C of the M2 prefill plan. Both keep every bit; only the deal and 
 - **3A (`delta_blocks::delta_blocks_split`).** `delta_blocks_raw` is one job a (value head, column slice): 64 of 120
   units for Qwen4, 32 blocks in a row on each. Only the recurrence reads the state, so the scan, decay masks, products
   and solve are now an op of their own, an item a (value head, block) over every unit, and the recurrence a second op.
-  The tensor between them (18 tiles a block and head) is written and read once. Taken from two blocks where units would
-  stand idle; the one-stage op stays for one block and as the gate's oracle.
+  The tensor between them (18 tiles a block and head) is written once, 75.5 MB with a layer's 1,024 rows, and mostly read
+  by both column slices (the recurrence reads 138.4 MB). Taken from two blocks where units would stand idle; the one-stage op stays for one block and as the gate's oracle.
 - **3C (`hyper_fused::stream_norm`, `NormTail`).** `hyper_write_norm` and the grouped RMSNorm (groups of 16 tiles or
   more) double-buffer their strips. A row's sum of squares is a left fold in tile order, so it stays on one unit; the
   units with one job more than the others leave their last divide-and-scale strips to a second op over all units.
