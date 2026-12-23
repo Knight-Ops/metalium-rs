@@ -393,6 +393,37 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Rows that each chose their keys (`Session::attention_chosen`): `[q, k, v, ids, skip]`, `t`
+    /// positions.
+    fn attention_chosen(
+        &mut self,
+        _buffers: [BufferId; 5],
+        _shape: tt_kernels::chosen_attention::Shape,
+        _t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Positions written into a cache laid by block (`Session::write_blocks`): `[cache, positions,
+    /// values]`, each head's rows of `d` columns from `heads[h]`. Into the cache itself with `into`,
+    /// else into a copy, which is what is returned.
+    fn write_blocks(
+        &mut self,
+        _buffers: [BufferId; 3],
+        _heads: &[[usize; 2]],
+        _d: usize,
+        _into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Blocks of such a cache as rows (`Session::take_blocks`).
+    fn take_blocks(
+        &mut self,
+        _cache: BufferId,
+        _ids: BufferId,
+        _d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A flash-style attention's whole rows (`Session::attention_online`): `[q, k, v, mask]`.
     #[allow(clippy::too_many_arguments)]
     fn attention_online(
@@ -2429,6 +2460,77 @@ impl DramBuffers {
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
+    }
+
+    pub fn attention_chosen<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [q, k, v, ids, skip]: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tq, ti, ts) = (
+            self.get(q)?.clone(),
+            self.get(ids)?.clone(),
+            self.get(skip)?.clone(),
+        );
+        let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        // Each position's row of every query head's.
+        let heads = shape.kv * shape.per;
+        let rows: Vec<u32> = (0..t * heads)
+            .map(|i| (i % heads * t + i / heads) as u32)
+            .collect();
+        let rows = s
+            .metadata(&rows, [t, heads], tt_kernels::tensor::Elem::I32)
+            .map_err(TtError::from)?;
+        let of = tt_kernels::chosen_attention::Operands {
+            q: &tq,
+            k: &tk,
+            v: &tv,
+            ids: &ti,
+            skip: &ts,
+            rows: &rows,
+        };
+        let c = s.attention_chosen(of, &shape, fidelity, budget);
+        s.free(rows).map_err(TtError::from)?;
+        Ok(self.insert(c.map_err(TtError::from)?))
+    }
+
+    pub fn write_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [cache, positions, values]: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tc, tv) = (self.operand(cache)?, self.operand(values)?);
+        let at = self.get(positions)?.clone();
+        if into {
+            s.write_blocks(&tc, &at, &tv, heads, d)
+                .map_err(TtError::from)?;
+            return Ok((cache, [tc.rows, tc.cols]));
+        }
+        let copy = s.copy(&tc).map_err(TtError::from)?;
+        if let Err(e) = s.write_blocks(&copy, &at, &tv, heads, d) {
+            let _ = s.free(copy);
+            return Err(e.into());
+        }
+        Ok(self.insert_any(copy))
+    }
+
+    pub fn take_blocks<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tc, ti) = (self.operand(cache)?, self.get(ids)?.clone());
+        let c = s.take_blocks(&tc, &ti, d).map_err(TtError::from)?;
+        Ok(self.insert_any(c))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6444,6 +6546,69 @@ pub(crate) fn delta_blocks_raw_in_place(
     Ok((made, next_generation(s)))
 }
 
+/// Rows that each chose their keys, on the device, without waiting (`Engine::attention_chosen`).
+pub(crate) fn attention_chosen(
+    device: TtDevice,
+    buffers: [BufferId; 5],
+    shape: tt_kernels::chosen_attention::Shape,
+    t: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "attention_chosen",
+        device,
+        [shape.kv * shape.per * t, shape.d],
+        move || format!("{t} rows' attention over blocks of their own"),
+        move |engine, ids| {
+            let mut b = buffers;
+            for x in &mut b {
+                *x = ids.get(*x)?;
+            }
+            engine.attention_chosen(b, shape, t)
+        },
+    )
+}
+
+/// A copy of a cache laid by block (`dims` as stored) with positions written into it, without
+/// waiting (`Engine::write_blocks`).
+pub(crate) fn write_blocks(
+    device: TtDevice,
+    buffers: [BufferId; 3],
+    heads: Vec<[usize; 2]>,
+    d: usize,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "write_blocks",
+        device,
+        dims,
+        || "positions written into a cache laid by block".into(),
+        move |engine, ids| {
+            let mut b = buffers;
+            for x in &mut b {
+                *x = ids.get(*x)?;
+            }
+            engine.write_blocks(b, &heads, d, false)
+        },
+    )
+}
+
+/// Blocks of a cache laid by block, as rows, without waiting (`Engine::take_blocks`).
+pub(crate) fn take_blocks(
+    device: TtDevice,
+    cache: BufferId,
+    ids_at: BufferId,
+    d: usize,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "take_blocks",
+        device,
+        dims,
+        || "blocks taken from a cache".into(),
+        move |engine, ids| engine.take_blocks(ids.get(cache)?, ids.get(ids_at)?, d),
+    )
+}
+
 /// A flash-style attention's block part on the device, without waiting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_online(
@@ -7356,6 +7521,41 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.wide_top_k_ids(&mut *self.session, a, limits, k)
+    }
+    fn attention_chosen(
+        &mut self,
+        buffers: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_chosen(
+            &mut *self.session,
+            buffers,
+            shape,
+            t,
+            self.fidelity,
+            self.budget,
+        )
+    }
+    fn write_blocks(
+        &mut self,
+        buffers: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.write_blocks(&mut *self.session, buffers, heads, d, into)
+    }
+    fn take_blocks(
+        &mut self,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.take_blocks(&mut *self.session, cache, ids, d)
     }
     fn matmul_routed(
         &mut self,
@@ -8271,6 +8471,34 @@ fn write_rows_in_place(
     Ok(next_generation(table))
 }
 
+/// [`Engine::write_blocks`] into `[cache, positions, values]`'s cache, a state of the open capture,
+/// in place, as [`scatter_rows_into`] writes one: the write's generation of the cache.
+pub(crate) fn write_blocks_into(
+    device: TtDevice,
+    buffers: [BufferId; 3],
+    heads: Vec<[usize; 2]>,
+    d: usize,
+) -> Result<u64, TtError> {
+    let cache = buffers[0];
+    if donated_since(cache).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {cache} is not state of the open capture: it is not written in place"
+        )));
+    }
+    run(device, move |engine, ids| {
+        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
+        if engine.capture_failed() || ids.healthy().is_err() {
+            return Ok(());
+        }
+        let mut b = buffers;
+        for x in &mut b {
+            *x = ids.get(*x)?;
+        }
+        engine.write_blocks(b, &heads, d, true).map(|_| ())
+    })?;
+    Ok(next_generation(cache))
+}
+
 /// `table`'s write generation after one more write in place.
 fn next_generation(table: BufferId) -> u64 {
     let mut g = locked(&GENERATIONS);
@@ -9054,6 +9282,41 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.wide_top_k_ids(self.fabric.chips[0].session(), a, limits, k)
+    }
+    fn attention_chosen(
+        &mut self,
+        buffers: [BufferId; 5],
+        shape: tt_kernels::chosen_attention::Shape,
+        t: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.attention_chosen(
+            self.fabric.chips[0].session(),
+            buffers,
+            shape,
+            t,
+            self.fidelity,
+            self.budget,
+        )
+    }
+    fn write_blocks(
+        &mut self,
+        buffers: [BufferId; 3],
+        heads: &[[usize; 2]],
+        d: usize,
+        into: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.write_blocks(self.fabric.chips[0].session(), buffers, heads, d, into)
+    }
+    fn take_blocks(
+        &mut self,
+        cache: BufferId,
+        ids: BufferId,
+        d: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.take_blocks(self.fabric.chips[0].session(), cache, ids, d)
     }
     fn matmul_routed(
         &mut self,

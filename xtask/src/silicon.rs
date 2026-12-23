@@ -478,6 +478,11 @@ pub const SMOKE: &[&str] = &[
     "step434_wide_top_k::burn_s_op",
     "step435_select_blocks::each_id_s_rows",
     "step435_select_blocks::burn_s_op",
+    // A cache laid by block: positions written, blocks taken, and a prompt chunk's rows each over
+    // the blocks it chose, on BF16 (which ttsim cannot pack) and through Burn.
+    "step436_chosen_attention::every_row",
+    "step437_block_cache::a_",
+    "step438_burn_block_cache::",
     // A short convolution as one op: each tap's shifted rows laid into `Dst` by the unpacker's
     // counters, bit for bit the composition (l1-dataflow track 3B).
     "step393_causal_conv::",

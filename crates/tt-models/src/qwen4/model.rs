@@ -954,6 +954,8 @@ impl<B: Backend> Qwen4<B> {
             .map(|_| DType::F32);
         // Kept whole on each card of a tensor-parallel device: the attention runs replicated
         // there (only the routed experts are dealt, by expert), as Inkling's.
+        let index_layers = self.layers.iter().filter(|l| l.indexer.is_some()).count();
+        let selects = index_layers > 0 && max_len > self.config.dense_limit();
         let hybrid = HybridCache::new(
             m,
             self.span.clone(),
@@ -961,14 +963,14 @@ impl<B: Backend> Qwen4<B> {
             max_len,
             DType::F32,
             (kv, true),
+            selects.then_some(self.config.indexer_compress),
             device,
         );
         let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).map(|ple| {
             assert!(max_len >= ple.past(), "a cache of {max_len} positions");
             ple.state(1, device).unsqueeze_dim::<4>(1)
         });
-        let index_layers = self.layers.iter().filter(|l| l.indexer.is_some()).count();
-        let index_keys = (index_layers > 0 && max_len > self.config.dense_limit()).then(|| {
+        let index_keys = selects.then(|| {
             let layout = CacheLayout::for_heads(1, self.config.indexer_dim);
             FixedCache::zeros_whole_in(
                 index_layers.div_ceil(2),
@@ -1044,14 +1046,29 @@ impl<B: Backend> Qwen4<B> {
         // The indexers' keys: written every pass of a long cache, the selection computed only
         // where the pass attends past the dense range.
         let sparse = len > cfg.dense_limit();
-        // A step's query reads its chosen groups' rows alone ([`ChosenKeys`]); a chunk's rows, each
-        // with its own choice, read the cache under a mask.
-        let c = cfg.indexer_compress;
+        // Each query reads its chosen groups' rows alone ([`ChosenKeys`]), a chunk's where the
+        // card has that attention as one op; elsewhere a chunk reads the cache under a mask.
+        let (c, k) = (
+            cfg.indexer_compress,
+            cfg.indexer_budget / cfg.indexer_compress,
+        );
+        let by_row = || {
+            let shape = burn_tt::ChosenShape {
+                kv: m.kv_heads,
+                per: m.heads / m.kv_heads,
+                d: m.head_dim,
+                ids: ChosenKeys::<B>::rows_of(c, k) / c,
+            };
+            cache.hybrid.kv().is_some_and(|kv| {
+                matches!(kv.layout(), CacheLayout::Blocks { block, .. } if block == c)
+                    && burn_tt::attention_chosen_runs::<B>(&dev, shape, kv.dtype())
+            })
+        };
         let gathers = sparse
-            && matches!(at, At::Step(_))
             && cache.index_keys.is_some()
             && len % c == 0
-            && max_len % c == 0;
+            && max_len % c == 0
+            && (matches!(at, At::Step(_)) || by_row());
         let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len, !gathers);
 
         // The n-gram layer's state: zeros for a chunk from position 0; a padded chunk's ends at
@@ -1080,6 +1097,9 @@ impl<B: Backend> Qwen4<B> {
                 At::Step(position) => keys.step_write_rows(position.clone(), len),
                 // The keys' and values' write's causal mask: the same chunk over the same
                 // positions, not built again.
+                At::Chunk { start, .. } if gathers => {
+                    keys.chunk_write_rows(start.clone(), t, len).0
+                }
                 At::Chunk { start, .. } => match &at_all.attend {
                     Some(attend) => keys.chunk_write_sharing(start.clone(), t, len, attend.later()),
                     None => keys.chunk_write_within(start.clone(), t, len).0,
@@ -1102,7 +1122,7 @@ impl<B: Backend> Qwen4<B> {
         let chosen = visible
             .as_ref()
             .filter(|_| gathers)
-            .map(|visible| ChosenKeys::new(visible.clone(), len, c, cfg.indexer_budget / c));
+            .map(|visible| ChosenKeys::new(visible.clone(), len, c, k));
         // The groups whose last row the pass writes (6.12): of rows `s .. s + t`, at most
         // `ceil(t / c)` groups from `s / c` on, whatever the alignment, all below the cache's end.
         // Their raw keys' rows and rotary rows, made once a pass. A group the pass touches but
@@ -1932,8 +1952,32 @@ mod tests {
     /// past the range. Prompts end mid-group and mid-chunk.
     #[test]
     fn past_the_dense_range_the_fixed_schedule_selects_as_the_eager_model_does() {
+        fixed_selects_as_eager(&SPARSE_TOY, false);
+    }
+
+    /// The same with Qwen4's heads of 256 columns, whose fixed cache is laid by the blocks the
+    /// attention chooses.
+    #[test]
+    fn past_the_dense_range_a_cache_laid_by_block_selects_as_the_eager_model_does() {
+        let mixer = crate::qwen35::Qwen35Config {
+            head_dim: 256,
+            ..SPARSE_TOY.mixer
+        };
+        fixed_selects_as_eager(
+            &Qwen4Config {
+                mixer,
+                ..SPARSE_TOY
+            },
+            true,
+        );
+    }
+
+    fn fixed_selects_as_eager(cfg: &Qwen4Config, by_block: bool) {
         use crate::generate::{generate_fixed, Shapes};
-        let model = Qwen4::<Flex>::random(&SPARSE_TOY, &FlexDevice);
+        let model = Qwen4::<Flex>::random(cfg, &FlexDevice);
+        let cache = model.fixed_cache(64, DType::F32, &FlexDevice);
+        let layout = cache.hybrid.kv().unwrap().layout();
+        assert_eq!(matches!(layout, CacheLayout::Blocks { .. }), by_block);
         let shapes = Shapes::new(64, &[8]);
         for len in [9usize, 21, 38] {
             let prompt: Vec<i32> = prompt(len).into_iter().map(|x| x as i32).collect();

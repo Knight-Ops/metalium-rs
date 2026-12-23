@@ -623,18 +623,35 @@ impl<B: Backend> GatedAttention<B> {
         let new_k = write.write(cache_k, k);
         let new_v = write.write(cache_v, v);
         let q = q.reshape([n, kv_heads, groups * t, d]);
+        let out_of = |out: Tensor<B, 4>, gate: Tensor<B, 3>| {
+            let context = out
+                .reshape([n, heads, t, d])
+                .swap_dims(1, 2)
+                .reshape([n, t, heads * d]);
+            project(context * sigmoid(gate), &self.o_proj)
+        };
+        let one;
         let (keys, values, mask) = match &reads {
             Reads::Prefix(mask) => (
                 write.attended(new_k.clone()),
                 write.attended(new_v.clone()),
                 *mask,
             ),
-            // The written cache's rows: the query's own block holds its own keys.
-            Reads::Chosen(chosen, ids) => (
-                chosen.gather(write.layout(), new_k.clone(), ids),
-                chosen.gather(write.layout(), new_v.clone(), ids),
-                chosen.skip(),
-            ),
+            // The written cache's rows: a query's own block holds its own keys.
+            Reads::Chosen(chosen, ids) if t == 1 => {
+                one = chosen.skip();
+                (
+                    chosen.gather(write.layout(), new_k.clone(), ids),
+                    chosen.gather(write.layout(), new_v.clone(), ids),
+                    &one,
+                )
+            }
+            Reads::Chosen(chosen, ids) => {
+                let kv = [new_k.clone(), new_v.clone()];
+                let scale = (d as f64).powf(-0.5);
+                let out = burn_tt::attention_chosen(q, kv, ids, chosen.skips(), scale);
+                return (out_of(out, gate), new_k, new_v);
+            }
         };
         // `online`: a chunk's rows (whole tile rows a head) as one op on the card, its key blocks
         // combined as they come (`burn_tt::attention_online`, the performance contract; the cache
@@ -674,11 +691,7 @@ impl<B: Backend> GatedAttention<B> {
                 },
             )
         });
-        let context = out
-            .reshape([n, heads, t, d])
-            .swap_dims(1, 2)
-            .reshape([n, t, heads * d]);
-        (project(context * sigmoid(gate), &self.o_proj), new_k, new_v)
+        (out_of(out, gate), new_k, new_v)
     }
 }
 
@@ -687,8 +700,10 @@ pub(crate) enum Reads<'a, B: Backend> {
     /// The positions the write reads but those the mask (`[1, 1, groups t, len]`, or
     /// `[1, 1, 1, len]` for one token) sets.
     Prefix(&'a Tensor<B, 4, Bool>),
-    /// One query's chosen blocks, by their ids ([`ChosenKeys::choose`]).
-    Chosen(&'a ChosenKeys<B>, Tensor<B, 1, Int>),
+    /// Each query's chosen blocks, by their ids ([`ChosenKeys::choose`]): a step's one query's
+    /// gathered, a chunk's each read by the attention itself (`burn_tt::attention_chosen`, a cache
+    /// laid by block).
+    Chosen(&'a ChosenKeys<B>, Tensor<B, 2, Int>),
 }
 
 /// The fewest chunk rows a head [`GatedAttention::forward_fixed`] runs as the online attention
@@ -2242,7 +2257,10 @@ impl<B: Backend> HybridCache<B> {
     /// recurrent states in F32. With `whole`, the keys and values are kept whole on every card of
     /// a tensor-parallel device ([`FixedCache::zeros_whole_in`]: a model whose attention such a
     /// device runs replicated), else placed by heads ([`FixedCache::zeros_in`]). `layers` are the
-    /// layers the cache serves, all of the model's or a pipeline stage's.
+    /// layers the cache serves, all of the model's or a pipeline stage's. With `blocks`, attention
+    /// past some length chooses its keys by blocks of that many positions, and the cache is laid by
+    /// them where it can be ([`CacheLayout::for_chosen_blocks`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cfg: &Qwen35Config,
         layers: std::ops::Range<usize>,
@@ -2250,11 +2268,15 @@ impl<B: Backend> HybridCache<B> {
         max_len: usize,
         dtype: DType,
         (kv, whole): (DType, bool),
+        blocks: Option<usize>,
         device: &B::Device,
     ) -> Self {
         let full = layers.filter(|&i| cfg.is_full(i)).count();
         assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
-        let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
+        let layout = match blocks {
+            Some(block) => CacheLayout::for_chosen_blocks(cfg.kv_heads, cfg.head_dim, block),
+            None => CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
+        };
         let kv = (full > 0).then(|| match whole {
             true => FixedCache::zeros_whole_in(full, layout, max_len, kv, device),
             false => FixedCache::zeros_in(full, layout, max_len, kv, device),
@@ -2282,8 +2304,8 @@ impl<B: Backend> HybridCache<B> {
     /// What every layer of a fixed-shape pass of `t` rows at `at`, attending to the first `len`
     /// positions, shares ([`FixedAt`]): where an attention layer writes and what it attends to,
     /// the rotary rows, and a chunk's padding. And the DeltaNets' states it starts from: zeros for
-    /// a chunk from position 0, whatever the cache held. Without `masked` a step's write has no
-    /// mask over the cache ([`FixedCache::step_write_rows`]): its layers choose what they read.
+    /// a chunk from position 0, whatever the cache held. Without `masked` the write has no mask over
+    /// the cache ([`FixedCache::step_write_rows`]): its layers choose what they read.
     pub(crate) fn fixed_at(
         &self,
         cfg: &Qwen35Config,
@@ -2307,7 +2329,10 @@ impl<B: Backend> HybridCache<B> {
             ),
             At::Chunk { start, .. } => match &self.kv {
                 Some(kv) => {
-                    let (write, own) = kv.chunk_write_within(start.clone(), t, len);
+                    let (write, own) = match masked {
+                        true => kv.chunk_write_within(start.clone(), t, len),
+                        false => kv.chunk_write_rows(start.clone(), t, len),
+                    };
                     (own, Some(write))
                 }
                 None => (start.clone().expand([t]) + rows(), None),
@@ -2446,6 +2471,7 @@ impl<B: Backend> Qwen35<B> {
             max_len,
             dtype,
             (kv, false),
+            None,
             device,
         )
     }

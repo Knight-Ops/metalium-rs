@@ -65,6 +65,15 @@ pub enum CacheLayout {
     /// `[1, 1, max_len, kv_heads head_dim]`: each position's heads together, as a projection's
     /// row holds them.
     PositionMajor { kv_heads: usize, head_dim: usize },
+    /// `[1, 1, 32 max_len / block, 32 kv_heads]`: each `block` positions of a head one tile
+    /// (`burn_tt::block_cache_shape`), for a sparse attention that chooses its keys by block: a
+    /// chosen one is then one read. Attention that reads a prefix has it copied out as rows first.
+    /// One sequence; `block head_dim` is 1,024.
+    Blocks {
+        kv_heads: usize,
+        head_dim: usize,
+        block: usize,
+    },
 }
 
 impl CacheLayout {
@@ -78,11 +87,27 @@ impl CacheLayout {
         }
     }
 
+    /// [`CacheLayout::Blocks`] where `block` positions of a head are one tile, else
+    /// [`Self::for_heads`]: for a cache long enough that its attention chooses blocks of `block`.
+    pub fn for_chosen_blocks(kv_heads: usize, head_dim: usize, block: usize) -> Self {
+        match burn_tt::blocks_fit(block, head_dim) {
+            true => CacheLayout::Blocks {
+                kv_heads,
+                head_dim,
+                block,
+            },
+            false => Self::for_heads(kv_heads, head_dim),
+        }
+    }
+
     /// `(kv_heads, head_dim)`.
     pub fn heads(self) -> (usize, usize) {
         match self {
             CacheLayout::HeadMajor { kv_heads, head_dim }
-            | CacheLayout::PositionMajor { kv_heads, head_dim } => (kv_heads, head_dim),
+            | CacheLayout::PositionMajor { kv_heads, head_dim }
+            | CacheLayout::Blocks {
+                kv_heads, head_dim, ..
+            } => (kv_heads, head_dim),
         }
     }
 
@@ -99,6 +124,12 @@ impl CacheLayout {
             CacheLayout::PositionMajor { kv_heads, head_dim } => {
                 [batch, 1, max_len, kv_heads * head_dim]
             }
+            CacheLayout::Blocks {
+                kv_heads, block, ..
+            } => {
+                assert_eq!(batch, 1, "a cache laid by block holds one sequence");
+                burn_tt::block_cache_shape(max_len, block, kv_heads)
+            }
         }
     }
 
@@ -107,7 +138,7 @@ impl CacheLayout {
     fn blocks(self, batch: usize) -> usize {
         match self {
             CacheLayout::HeadMajor { kv_heads, .. } => batch * kv_heads,
-            CacheLayout::PositionMajor { .. } => batch,
+            CacheLayout::PositionMajor { .. } | CacheLayout::Blocks { .. } => batch,
         }
     }
 }
@@ -322,7 +353,9 @@ impl<B: Backend> FixedCache<B> {
                 let n = blocks.dims()[0];
                 (blocks.clone() + position.clone().expand([n])).reshape([n, 1])
             }
-            (CacheLayout::PositionMajor { .. }, None) => position.clone().reshape([1, 1]),
+            (CacheLayout::PositionMajor { .. } | CacheLayout::Blocks { .. }, None) => {
+                position.clone().reshape([1, 1])
+            }
             // Each head's row of the cache's rows, built here once rather than in each layer.
             (CacheLayout::HeadMajor { kv_heads, .. }, None) => (self
                 .positions
@@ -386,6 +419,18 @@ impl<B: Backend> FixedCache<B> {
         self.chunk_write_masked(start, c, len, Some(later)).0
     }
 
+    /// [`Self::chunk_write_within`] without its mask, `c` rows as long as the cache: for queries that
+    /// read chosen blocks (`crate::chosen_keys`). [`FixedWrite::later`] of it panics.
+    pub fn chunk_write_rows(
+        &self,
+        start: Tensor<B, 1, Int>,
+        c: usize,
+        len: usize,
+    ) -> (FixedWrite<B>, Tensor<B, 1, Int>) {
+        let own = start.expand([c]) + self.positions.clone().narrow(0, 0, c);
+        (self.chunk_write_at(own.clone(), c, len, None), own)
+    }
+
     fn chunk_write_masked(
         &self,
         start: Tensor<B, 1, Int>,
@@ -398,7 +443,6 @@ impl<B: Backend> FixedCache<B> {
             c <= len && len <= max_len,
             "a chunk of {c} tokens attending to {len} of {max_len} positions"
         );
-        let layout = self.layout;
         let positions = self.positions.clone();
         let own = start.expand([c]) + positions.clone().narrow(0, 0, c);
         let later = later.unwrap_or_else(|| {
@@ -413,6 +457,24 @@ impl<B: Backend> FixedCache<B> {
                 .greater(own.clone().reshape([c, 1]).expand([c, len]))
                 .reshape([1, 1, c, len])
         });
+        (self.chunk_write_at(own.clone(), c, len, Some(later)), own)
+    }
+
+    /// The write of a chunk whose tokens' positions are `own` (`[c]`).
+    fn chunk_write_at(
+        &self,
+        own: Tensor<B, 1, Int>,
+        c: usize,
+        len: usize,
+        later: Option<Tensor<B, 4, Bool>>,
+    ) -> FixedWrite<B> {
+        let max_len = self.max_len;
+        assert!(
+            c <= len && len <= max_len,
+            "a chunk of {c} tokens attending to {len} of {max_len} positions"
+        );
+        let layout = self.layout;
+        let positions = self.positions.clone();
         let rows = match (layout, &self.blocks) {
             // A batch's sequences all at one start: each block's rows at the chunk's positions,
             // block by block, in the order a `[n, c]` (position-major) or `[n kv_heads, c]`
@@ -423,7 +485,9 @@ impl<B: Backend> FixedCache<B> {
                     + own.clone().reshape([1, c]).expand([n, c]))
                 .reshape([n * c, 1])
             }
-            (CacheLayout::PositionMajor { .. }, None) => own.clone().reshape([c, 1]),
+            (CacheLayout::PositionMajor { .. } | CacheLayout::Blocks { .. }, None) => {
+                own.clone().reshape([c, 1])
+            }
             // Head `h`'s token `i` at `h max_len + own[i]`, in the order a `[kv_heads, c]`
             // reshape of the new keys gives them.
             (CacheLayout::HeadMajor { kv_heads, .. }, None) => (positions
@@ -434,15 +498,12 @@ impl<B: Backend> FixedCache<B> {
                 + own.clone().reshape([1, c]).expand([kv_heads, c]))
             .reshape([kv_heads * c, 1]),
         };
-        (
-            FixedWrite::Masked {
-                layout,
-                rows,
-                later: Some(later),
-                len,
-            },
-            own,
-        )
+        FixedWrite::Masked {
+            layout,
+            rows,
+            later,
+            len,
+        }
     }
 }
 
@@ -487,6 +548,9 @@ impl<B: Backend> FixedWrite<B> {
                     )
                     .reshape(shape)
             }
+            (FixedWrite::Masked { rows, .. }, CacheLayout::Blocks { .. }) => {
+                burn_tt::write_block_cache(cache, rows, new)
+            }
             (FixedWrite::Masked { rows, .. }, CacheLayout::HeadMajor { .. }) => {
                 // Each head's new rows written over the cache's: nothing else is read or moved.
                 let [_, _, max_len, _] = shape;
@@ -505,19 +569,28 @@ impl<B: Backend> FixedWrite<B> {
 
     /// The keys or values a query reads from `cache` (as [`Self::write`] left it), head-major
     /// (`[n, kv_heads, len, head_dim]`): its first `len` positions for a step that attends to
-    /// fewer than the whole cache, else all of it. A view either way: no copy. Position-major,
-    /// head `h` is the column block `h head_dim` of the positions' rows.
+    /// fewer than the whole cache, else all of it. A view, no copy, but of a cache laid by block,
+    /// which is copied out as rows. Position-major, head `h` is the column block `h head_dim` of the
+    /// positions' rows.
     pub fn attended(&self, cache: Tensor<B, 4>) -> Tensor<B, 4> {
         let [n, c1, max_len, c3] = cache.dims();
         let FixedWrite::Masked { len, .. } = self;
         let len = *len;
+        if let CacheLayout::Blocks {
+            head_dim, block, ..
+        } = self.layout()
+        {
+            assert_eq!(len % block, 0, "{len} positions in blocks of {block}");
+            let ids = Tensor::arange(0..(len / block) as i64, &cache.device());
+            return burn_tt::take_blocks(cache, &ids, head_dim);
+        }
         let cache = if len < max_len {
             cache.slice([0..n, 0..c1, 0..len, 0..c3])
         } else {
             cache
         };
         match self.layout() {
-            CacheLayout::HeadMajor { .. } => cache,
+            CacheLayout::HeadMajor { .. } | CacheLayout::Blocks { .. } => cache,
             CacheLayout::PositionMajor { kv_heads, head_dim } => {
                 cache.reshape([n, len, kv_heads, head_dim]).swap_dims(1, 2)
             }
@@ -538,6 +611,50 @@ mod tests {
     use burn_flex::{Flex, FlexDevice};
 
     type B = Flex;
+
+    /// A cache laid by block holds what a position-major one does: after chunks and steps, aligned to
+    /// its blocks and not, every prefix reads back the same bits. Control: a write one position on
+    /// does not.
+    #[test]
+    fn a_cache_laid_by_block_reads_back_as_the_position_major_one() {
+        let device = FlexDevice;
+        let (kv, d, block, max_len) = (2usize, 128usize, 8usize, 96usize);
+        let run = |layout: CacheLayout, off: i64| -> Vec<Vec<f32>> {
+            let mut cache = FixedCache::<B>::zeros_in(1, layout, max_len, DType::F32, &device);
+            let mut read = Vec::new();
+            for (start, t, len) in [
+                (0i64, 32usize, 32usize),
+                (32, 40, 96),
+                (72, 1, 80),
+                (73, 1, 96),
+            ] {
+                let at = Tensor::<B, 1, Int>::from_data([start + off], &device);
+                let write = match t {
+                    1 => cache.step_write_rows(at, len),
+                    _ => cache.chunk_write_rows(at, t, len).0,
+                };
+                let new = Tensor::<B, 1, Int>::arange(0..(kv * t * d) as i64, &device)
+                    .add_scalar(1 + start * 100_000)
+                    .float()
+                    .reshape([1, kv, t, d]);
+                let (k, v) = cache.layer(0);
+                let (k, v) = (write.write(k, new.clone()), write.write(v, new.neg()));
+                for x in [&k, &v] {
+                    let x = write.attended(x.clone());
+                    assert_eq!(x.dims(), [1, kv, len, d]);
+                    read.push(x.into_data().to_vec().unwrap());
+                }
+                cache.set_state(vec![k, v]);
+            }
+            read
+        };
+        let blocks = CacheLayout::for_chosen_blocks(kv, d, block);
+        assert!(matches!(blocks, CacheLayout::Blocks { .. }));
+        assert_eq!(blocks.shape(max_len), [1, 1, 384, 64]);
+        let want = run(CacheLayout::for_heads(kv, d), 0);
+        assert!(run(blocks, 0) == want);
+        assert!(run(blocks, 1) != want, "the control");
+    }
 
     /// A write given another cache's causal mask of the same chunk ([`FixedCache::chunk_write_sharing`])
     /// is the write that builds its own: the same rows and the same mask, whatever the two caches'
