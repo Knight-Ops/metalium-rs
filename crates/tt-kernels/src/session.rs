@@ -2679,6 +2679,37 @@ fn capture_commands(
     let mut index = 0;
     while index < entries.len() {
         let mut entry = entries[index];
+        if entry[0] == op::LOOP {
+            let (reps, delta_entries, body_len, gen_step) =
+                tt_isa::dm::validate_loop(&entries[index..])
+                    .map_err(|e| TensorError::Shape(format!("invalid LOOP record ({e})")))?;
+            let total = 1 + delta_entries + body_len;
+            relative.push(entry);
+            relative.extend_from_slice(&entries[index + 1..index + 1 + delta_entries]);
+            let body = &entries[index + 1 + delta_entries..index + total];
+            let mut k = 0;
+            while k < body_len {
+                let mut be = body[k];
+                let bn = record::len(be[0]).max(1);
+                if matches!(be[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
+                    be[1] = be[1].wrapping_sub(base);
+                }
+                if matches!(be[0], op::KERNEL | op::LAUNCH) {
+                    for role in 0..3 {
+                        let address = be[2 + 2 * role] as u64;
+                        if address != 0 {
+                            retain(address);
+                        }
+                    }
+                }
+                relative.push(be);
+                relative.extend_from_slice(&body[k + 1..k + bn]);
+                k += bn;
+            }
+            let _ = (reps, gen_step);
+            index += total;
+            continue;
+        }
         let count = record::len(entry[0]);
         if index + count > entries.len() {
             return Err(TensorError::Shape(
@@ -2722,6 +2753,9 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
     let mut index = 0;
     while index < entries.len() {
         let head = entries[index];
+        if head[0] == op::LOOP {
+            return None;
+        }
         let count = record::len(head[0]);
         if count > 1 {
             entries.get(index..index + count)?;
@@ -9490,6 +9524,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<trace::UnitTrace, TensorError> {
         use tt_isa::dm::ENTRY_BYTES;
         debug_assert_eq!(uc.pending_sections.len(), 2 * uc.pair_calls.len());
+        trace::compress_unit_capture(&mut uc);
         let align = |bytes: u64| bytes.next_multiple_of(tt_isa::dram::ALIGN);
         let top = trace::chunked_len(&uc.stream);
         let mut offsets = Vec::with_capacity(uc.pending_sections.len());

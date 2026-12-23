@@ -37,7 +37,7 @@ impl Region {
 pub const IMAGES: Region = Region {
     name: "firmware images",
     base: 0,
-    end: tensix::Core::NC.default_reset_pc() as u64 + 0x2000,
+    end: roles::BASE[2] + roles::SLOT,
 };
 
 /// Where the three role images (T0 unpack, T1 math, T2 pack) are linked and
@@ -60,23 +60,22 @@ pub mod roles {
     /// stamping needs; the largest role image there is T1's, 6,916 bytes of the 7,104, so 188 are
     /// left. Host and firmware take it from here, so an image's load address is always the one it was
     /// linked at, and an image that outgrows its slot does not link.
-    pub const SLOT: u64 = if cfg!(feature = "profile") {
-        0x1BC0
-    } else {
-        0x1C00
-    };
-    /// The end of the last slot: NC's default reset PC, where its stub lives.
+    pub const SLOT: u64 = 0x1E00;
+    /// The boundary where NC's 8-byte jump stub sits (`0x1_2000..0x1_2008`).
     pub const END: u64 = Core::NC.default_reset_pc() as u64;
-    /// The load address (and link address) of the T0, T1 and T2 role images.
-    pub const BASE: [u64; 3] = [END - 3 * SLOT, END - 2 * SLOT, END - SLOT];
+    /// The load address (and link address) of the T0, T1 and T2 role images:
+    /// T0 and T1 below NC's stub, T2 right after it (ending at `0x1_3E20`).
+    pub const BASE: [u64; 3] = [END - 2 * SLOT, END - SLOT, END + 0x20];
     const _: () = assert!(BASE[0] % 32 == 0);
+    const _: () = assert!(BASE[2] >= crate::dm::nc::STUB_AT + 8);
+    const _: () = assert!(BASE[2] + SLOT <= crate::dataflow::AHEAD_CHUNK);
 }
 
 /// The data mover's descriptor list, its transpose scratch slot, and the
 /// chunk a trace streams through (`dm::op::CALL`).
 pub const MOVER: Region = Region {
     name: "mover list, scratch and trace chunk",
-    base: dm::LIST,
+    base: crate::dataflow::AHEAD_CHUNK,
     end: dm::TRACE_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES,
 };
 
@@ -222,7 +221,7 @@ const fn batch_times(name: &'static str, m: mailbox::role::Mailbox) -> Region {
 
 /// Every block of [`MAILBOXES`] the firmware and the host name by a constant, in address order:
 /// whatever of the region is not in one of these is unused.
-pub const FIXED: [Region; 16] = {
+pub const FIXED: [Region; 17] = {
     use mailbox::role::Mailbox;
     [
         mailbox_words("single-core mailbox", Mailbox::single_core()),
@@ -251,9 +250,9 @@ pub const FIXED: [Region; 16] = {
             end: dm::BATCH_LOG_END,
         },
         Region {
-            name: "NC mover mailbox and stream words",
+            name: "NC mover mailbox, stream words and reserved bytes",
             base: dm::nc::MAILBOX_BASE,
-            end: crate::dataflow::NC_WAITS + crate::dataflow::NC_WAIT_WORDS * 4,
+            end: dm::Mover::NC.at(dm::RESERVED_ENDPOINTS_END),
         },
         Region {
             name: "probe scratch",
@@ -264,6 +263,11 @@ pub const FIXED: [Region; 16] = {
             name: "NC mover list, scratch and trace chunk",
             base: dm::nc::LIST,
             end: dm::nc::END,
+        },
+        Region {
+            name: "B outer trace chunk",
+            base: crate::dataflow::OUTER_CHUNK,
+            end: crate::dataflow::OUTER_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES,
         },
     ]
 };

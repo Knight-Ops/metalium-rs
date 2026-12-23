@@ -46,14 +46,16 @@ pub unsafe fn invalidate_icache(last_written: u64, mask: u32) {
     }
 }
 
-/// Call the code at `address`: a function taking nothing, returning `a0`.
+/// Call the code at `address`, passing `args` in RISC-V `a0..a3`, returning `a0`.
+/// Existing `.ttinsn` code that takes no arguments ignores `a0..a3`.
 ///
 /// # Safety
 ///
 /// `address` holds valid RV32IM code ending in a return, and this core's instruction cache is
 /// current for it ([`invalidate_icache`]).
-pub unsafe fn call(address: u64) -> u32 {
+pub unsafe fn call(address: u64, args: [u32; 4]) -> u32 {
     // SAFETY: the caller's contract.
-    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(address as usize) };
-    f()
+    let f: extern "C" fn(u32, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(address as usize) };
+    f(args[0], args[1], args[2], args[3])
 }

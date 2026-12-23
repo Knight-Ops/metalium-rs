@@ -302,9 +302,34 @@ fn decode_contained(
     usable: u32,
     e: [u32; 8],
 ) -> std::result::Result<(), u32> {
-    if let Entry::Move { descriptor, .. } = Entry::decode(usable, e)? {
-        contained(arena, e[0], descriptor.l1, descriptor.range.len())
-            .map_err(|_| dm::error::RANGE)?;
+    match Entry::decode(usable, e)? {
+        Entry::Move { descriptor, .. } => {
+            contained(arena, e[0], descriptor.l1, descriptor.range.len())
+                .map_err(|_| dm::error::RANGE)?;
+        }
+        Entry::CopyWords {
+            src,
+            dst,
+            count,
+            src_stride,
+            dst_stride,
+            reps,
+            src_rep,
+            dst_rep,
+            halfwords,
+        } => {
+            let width = if halfwords { 2u64 } else { 4u64 };
+            for (at, stride, step) in [(src, src_stride, src_rep), (dst, dst_stride, dst_rep)] {
+                let end = at as u64
+                    + (reps - 1) as u64 * step as u64
+                    + (count - 1) as u64 * stride as u64
+                    + width;
+                if (at as u64) < arena.base || end > arena.end {
+                    return Err(dm::error::RANGE);
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -858,6 +883,67 @@ impl<N: NocId> DataMover<N> {
         }
         let mut i = 0;
         while i < entries.len() {
+            if entries[i][0] == op::LOOP {
+                if mover != Mover::B {
+                    return Err(DmError::Invalid(dm::error::DIRECTION));
+                }
+                let check_one = |e: [u32; 8]| {
+                    decode_contained(self.arena, usable, e)?;
+                    let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
+                        && u8::try_from(e[1])
+                            .ok()
+                            .zip(u8::try_from(e[2]).ok())
+                            .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
+                    if ethernet {
+                        return Err(dm::error::DIRECTION);
+                    }
+                    if matches!(
+                        e[0],
+                        op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
+                    ) && !self.l1_writes.admits(e)
+                    {
+                        return Err(dm::error::RANGE);
+                    }
+                    let credits = tt_isa::dm::CREDITS..tt_isa::dm::CREDITS_END;
+                    if e[0] == op::WAIT_CREDIT && !credits.contains(&(e[1] as u64)) {
+                        contained(self.arena, op::WAIT_CREDIT, e[1], 4)
+                            .map_err(|_| dm::error::RANGE)?;
+                    }
+                    Ok(())
+                };
+                let (reps, delta_entries, body_len, _gen_step) =
+                    dm::validate_loop(&entries[i..]).map_err(DmError::Invalid)?;
+                let total = 1 + delta_entries + body_len;
+                let mut body = [[0u32; 8]; dm::TRACE_CHUNK_ENTRIES as usize];
+                body[..body_len].copy_from_slice(&entries[i + 1 + delta_entries..i + total]);
+                let deltas = &entries[i + 1..i + 1 + delta_entries];
+                for iter in 0..reps {
+                    if iter > 0 {
+                        for d in deltas {
+                            for pair in d.chunks_exact(2) {
+                                let (pos, step) = (pair[0], pair[1]);
+                                if pos == 0 && step == 0 {
+                                    continue;
+                                }
+                                let (ei, wi) = dm::loop_delta_unpack(pos);
+                                body[ei][wi] = body[ei][wi].wrapping_add(step);
+                            }
+                        }
+                    }
+                    let mut k = 0;
+                    while k < body_len {
+                        let n = record::len(body[k][0]).max(1);
+                        if n == 1 {
+                            check_one(body[k]).map_err(DmError::Invalid)?;
+                        } else {
+                            record::expand(&body[k..k + n], check_one).map_err(DmError::Invalid)?;
+                        }
+                        k += n;
+                    }
+                }
+                i += total;
+                continue;
+            }
             let n = record::len(entries[i][0]);
             if !mover.permits(entries[i][0]) {
                 return Err(DmError::Invalid(dm::error::DIRECTION));
@@ -1533,6 +1619,13 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
         let mut index = 0;
         while index < section.len() {
             let head = section[index];
+            if head[0] == op::LOOP {
+                if writer {
+                    return Err(dm::error::DIRECTION);
+                }
+                index += dm::loop_span(head).ok_or(dm::error::LENGTH)?;
+                continue;
+            }
             let count = record::len(head[0]);
             if count > 1 {
                 // Only the L1 -> GDDR records may be the writer's.

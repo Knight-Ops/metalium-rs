@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
 | [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
 | [Qwen4-35B-A3B: the dense copy built on the core, four layers, kept](#qwen4-35b-a3b-the-dense-copy-built-on-the-core-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | the copy behind every dense select reads each tile once and writes rows of up to 2 KB: 0.548 -> 0.081 ms a layer-chunk at the MoE dispatch; the chunk replay -1.66% on the card clock, the same bits |
@@ -616,6 +617,59 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass (2026-12-23, cards 0 and 1)
+
+Contract: `Numerics::Performance`, release builds, branch `perf/firmware-slice4` off `fa7e3474`.
+Implemented Slice 4.0 (L1 slot rebalance: `roles::SLOT = 0x1E00`, `roles::BASE = [0x0_E400, 0x1_0200, 0x1_2020]`, `AHEAD_CHUNK = 0x1_3F00`, `OUTER_CHUNK = 0x13_F800`, `FIXED[13]` NC `ACK_WAIT`), carried `SKIP_IF` (`0x4C`), Slice 4A-1 (2-D strided `COPY_WORDS`/`COPY_HALFWORDS` with unrolled contiguous fast path), Slice 4A-2 (chunk-local `op::LOOP` `0x50` + exact peephole compressor in `Session::store_stream`), Slice 4B (`ARG[0..4]` + `PARAMED` firmware/ISA/`Code::pack_params` ABI, not yet wired into kernel emitters), Slice 4C (`burn-tt` `caller_numerics` propagation fix eliminating the `attention_online` refusal on `burn_tt::Tt`), and Firmware Review Pass A → A2 → A3 (`mover.rs::exec` explicit `IS_NC` opcode direction DCE, single-function `dm_b::run_entries_based` with `#[cold]` `run_loop`, `saved >= 16` loop profitability gate + strictly fewer 64-entry chunks, and `#[cold]` `corpus::push_parsed`).
+
+**Firmware image sizes (Pass A3, `cargo xtask fw-size`):**
+
+| set | image | bytes | slot | room |
+|---|---|--:|--:|--:|
+| safe | `dm_b` | 46,972 | 58,368 | 11,396 |
+| safe | `dm_nc` | 18,432 | 24,576 | 6,144 |
+| safe | `role_t0` | 6,488 | 7,680 | 1,192 |
+| safe | `role_t1` | 6,480 | 7,680 | 1,200 |
+| safe | `role_t2` | 6,480 | 7,680 | 1,200 |
+| profile | `dm_b` | 56,080 | 58,368 | 2,288 |
+| profile | `dm_nc` | 22,960 | 24,576 | 1,616 |
+| profile | `role_t0` | 7,388 | 7,680 | 292 |
+| profile | `role_t1` | 7,384 | 7,680 | 296 |
+| profile | `role_t2` | 7,396 | 7,680 | 284 |
+
+`dm_nc` dropped −1,660 B (`safe`) and −1,508 B (`profile`, raising headroom from 108 B to 1,616 B) from the explicit `IS_NC` opcode direction guard before `Entry::decode`.
+
+**`copy_words` 2-D strided + unrolled fast path (4L Card 0 `--profile`, `float_cat + float_add_scalar`):**
+- L1 copy time: **`399.0 -> 226.8 us` (−172.2 us, −43.2%)**
+- Whole op time: **`579.9 -> 406.9 us` (−173.1 us, −29.8%)**
+
+**4-layer progression (card 0, `--profile`, `C = 1,024`, cache `9,216`, `qwen4_traced_generation`):**
+
+| Stage | Run ID | `Chunk(1024)` card (ms) | `Step(9216)` card (ms) | `Step` summed (ms) | Entries (M) | Trace GDDR (MB) | 8k host prefill (ms) | GDDR free (GB) |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| Base (post-Slice 3) | `1797971378` | 89.10 | 8.43 | 8.56 | 6.44 | 208.8 | 1,954.9 | 27.820 |
+| Phase 2A (`LOOP` initial) | `1797985484` | 91.53 | 8.65 | 8.76 | 4.03 | 131.6 | 1,908.9 | 27.903 |
+| Pass A (`IS_NC` DCE + `saved`/chunk gate) | `1797990171` | 90.43 | 8.67 | 8.79 | 4.01 | 131.1 | 1,922.5 | 27.900 |
+| Pass A2 (`run_loop` cold + single `run_entries_based`) | `1797990800` | 89.82 | 8.56 | 8.67 | 4.21 | 137.4 | 1,894.7 | 27.894 |
+| **Pass A3 (`saved >= 16` + `push_parsed` cold)** | **`1797993618`** | **88.94** | **8.55** | **8.66** | **4.59** | **149.4** | **1,908.9** | **27.881** |
+
+Against base (`1797971378`), Pass A3 (`1797993618`) is **−0.16 ms** on `Chunk(1024)` (and −2.59 ms vs Phase 2A), **−28.8% entries**, **−59.5 MB (−28.5%) trace GDDR**, **−46.1 ms (−2.4%) 8k host prefill**, and **+61.4 MB GDDR free**; `moe_grouped_fused` moved `10,234.2 -> 10,128.6 us` (−105.5 us), `delta rule WY raw` `8,315.3 -> 8,435.8 us`, `Step(9216)` `float_matmul` `2,026.3 -> 2,003.9 us`, and `delta rule` `713.4 -> 718.0 us`.
+
+**Full 40-layer 2-card `LayerPipeline` (`burn_tt::Tt`, non-profile release, `qwen4_pipeline_generation_on_cards`, `TT_GEN_PREFILLS=3`):**
+
+| Stage (`C`, `max_len`) | Run ID | Steady 8k prefill (ms) | Decode (ms) | Build (s) | Chunk entries c0/c1 (M) | Trace GDDR c0/c1 (MB) | Copy-back c0/c1 (MB, segs) | Free/ch tt:0/tt:1 (GB) | `attention_online` |
+|---|---|--:|--:|--:|--:|--:|--:|--:|---|
+| Pre-Slice-4 (`1,024`, `9,216`) | `1797981630` | 3,623.1 | 56.95 | 345.1 | 30.14 / 30.33 | 975.6 / 981.9 | 301.5 (38) / 309.7 (39) | 1.45 / 1.50 | refused |
+| Pass A2 (`1,024`, `9,216`) | `1797991695` | 3,697.7 | 58.77 | 334.0 | 19.61 / 19.81 | 638.6 / 644.8 | 303.4 (39) / 310.9 (39) | 1.49 / 1.54 | OK |
+| **Pass A3 (`1,024`, `9,216`)** | **`1797994644`** | **3,619.6** (p10 3,616.7) | **57.82** (p10 57.73) | **353.5** | **21.74 / 21.94** | **706.6 / 712.9** | **309.4 (39) / 320.1 (39)** | **1.47 / 1.52** | **OK** |
+| Pre-Slice-4 (`2,048`, `10,240`) | `1797982105` | 3,556.9 | 57.88 | 515.6 | 56.22 / 56.62 | 1,814.9 / 1,827.8 | 474.3 (40) / 488.0 (39) | 1.27 / 1.33 | refused |
+| Pass A2 (`2,048`, `10,240`) | `1797992532` | 3,619.3 | 60.07 | 486.7 | 35.38 / 35.74 | 1,147.8 / 1,159.4 | 424.2 (40) / 434.1 (40) | 1.34 / 1.41 | OK |
+| **Pass A3 (`2,048`, `10,240`)** | **`1797993997`** | **3,558.3** (p10 3,549.1) | **58.73** (p10 58.63) | **500.5** | **40.22 / 40.57** | **1,302.0 / 1,313.5** | **447.9 (40) / 460.4 (39)** | **1.32 / 1.40** | **OK** |
+
+Pass A3 recovered **−78.1 ms** prefill / **−0.95 ms** decode at `C = 1,024` and **−61.0 ms** prefill / **−1.34 ms** decode at `C = 2,048` vs Pass A2, matching or slightly beating pre-Slice-4 `burn_tt::Tt` prefill while eliminating the `attention_online` refusal, cutting chunk trace GDDR by **−538.0 MB (−27.5%)** at `C = 1,024` and **−1,027.2 MB (−28.2%)** at `C = 2,048`, and producing identical generated tokens across all runs.
+
+**Verification:** Burn conformance `1797991277` (3,025 run: 2,975 passed, 50 failed as expected, 0 unexpected failures, 0 unexpected passes); Card 0 silicon gates `1797993541` (16/16 PASS incl. `step172`, `step221`, `step429`, `step430`, `step431`, `step12_mnist::the_mlp_trains_on_a_reduced_dataset`); `silicon_profile_mode` `1797984845` (2/2 PASS with `--feature profile`).
 
 ## Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill (2026-12-22, cards 0 and 1)
 

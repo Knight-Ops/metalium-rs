@@ -507,6 +507,7 @@ where
     let program_len_word = unsafe { l1_read32(mb.program_len()) };
     let streamed = program_len_word & tt_isa::dataflow::STREAMED != 0;
     let looped = program_len_word & mailbox::loops::LOOPED != 0;
+    let paramed = program_len_word & mailbox::params::PARAMED != 0;
     // Fused `.ttinsn` code (`crate::fused`): the math role's only, its loops in the code.
     let fused_code = program_len_word & tt_isa::ttinsn::FUSED != 0;
     let program_len = program_len_word & tt_isa::dataflow::LENGTH_MASK;
@@ -550,7 +551,8 @@ where
     if thread != Thread::INDEX
         || program_len > mailbox::PROGRAM_MAX
         || dump_rows > mailbox::DUMP_MAX_ROWS
-        || fused_code && (looped || streamed || guarded || Thread::INDEX != 1)
+        || fused_code && (looped || streamed || paramed || guarded || Thread::INDEX != 1)
+        || paramed && (streamed || guarded)
     {
         fail_in(mb, panic_code::EXPLICIT);
     }
@@ -602,11 +604,12 @@ where
     }
 
     if streamed {
-        if looped || dump_rows != 0 {
+        if looped || paramed || dump_rows != 0 {
             fail_in(mb, panic_code::EXPLICIT);
         }
         trace(tracing, Thread::INDEX, mailbox::trace::START);
         if let Err(code) = run_stream::<Riscv, Thread>(
+            mb,
             program,
             program_len,
             push_window,
@@ -622,82 +625,50 @@ where
         return program_len;
     }
 
-    // The block repeats (`mailbox::loops`): each inside the code, and any two
-    // disjoint or one inside the other, at most two deep -- checked, since a
-    // bad table would push whatever L1 holds.
-    let (code, code_len, n) = if looped {
-        // SAFETY: the program's first word, inside its checked extent.
-        let n = if program_len == 0 {
-            u32::MAX
-        } else {
-            unsafe { l1_read32(program) }
-        };
-        if n as usize > mailbox::loops::MAX || n + 1 > program_len {
-            fail_in(mb, panic_code::EXPLICIT);
-        }
-        (
-            program + 4 * (1 + n as u64),
-            program_len - 1 - n,
-            n as usize,
-        )
-    } else {
-        (program, program_len, 0)
-    };
-    let mut loops = [(0u32, 0u32, 0u32); mailbox::loops::MAX];
-    for (k, l) in loops.iter_mut().enumerate().take(n) {
-        // SAFETY: inside the header the bound above checked.
-        *l = mailbox::loops::decode(unsafe { l1_read32(program + 4 * (1 + k as u64)) });
-        if l.0 + l.1 > code_len {
-            fail_in(mb, panic_code::EXPLICIT);
-        }
-    }
-    for a in 0..n {
-        let mut depth = 0;
-        for b in 0..n {
-            let (x, y) = (loops[a], loops[b]);
-            let (xe, ye) = (x.0 + x.1, y.0 + y.1);
-            let disjoint = xe <= y.0 || ye <= x.0;
-            let inside = y.0 <= x.0 && xe <= ye && (x.0, x.1) != (y.0, y.1);
-            let around = x.0 <= y.0 && ye <= xe && (x.0, x.1) != (y.0, y.1);
-            if a != b && !(disjoint || inside || around) {
-                fail_in(mb, panic_code::EXPLICIT);
-            }
-            if a != b && inside {
-                depth += 1;
-            }
-        }
-        if depth > 1 {
-            fail_in(mb, panic_code::EXPLICIT);
-        }
-    }
-
-    trace(tracing, Thread::INDEX, mailbox::trace::START);
-    // The `.ttinsn` experiment's only change to this path: the image may push a
-    // program it was built with instead of reading it from L1
-    // (`experiment::try_push`). Without the feature this is the line it was.
-    #[cfg(feature = "ttinsn-experiment")]
-    let baked = experiment::try_push(code, code_len, &loops[..n]);
-    #[cfg(not(feature = "ttinsn-experiment"))]
-    let baked = false;
     let since = totals.now();
     if fused_code {
+        let args = read_args(mb);
+        trace(tracing, Thread::INDEX, mailbox::trace::START);
         // SAFETY: the host validated the code and ran it against the program's expansion
         // (`tt_isa::ttinsn`); it lies in the program region or cache, checked above, ending in
         // a return; this core's cache is invalidated after the host's writes.
         unsafe {
-            crate::fused::invalidate_icache(code, 1 << (1 + Thread::INDEX));
-            crate::fused::call(code);
+            crate::fused::invalidate_icache(program, 1 << (1 + Thread::INDEX));
+            crate::fused::call(program, args);
         }
-    } else if !baked {
-        let mut push = Pusher::<Riscv, Thread> {
-            program: code,
+    } else if !paramed && !looped {
+        #[cfg(feature = "ttinsn-experiment")]
+        let baked = experiment::try_push(program, program_len, &[]);
+        #[cfg(not(feature = "ttinsn-experiment"))]
+        let baked = false;
+        trace(tracing, Thread::INDEX, mailbox::trace::START);
+        if !baked {
+            let mut push = Pusher::<Riscv, Thread> {
+                program,
+                push_window,
+                until_drain: push_window,
+                pushed: 0,
+                patches: &[],
+                _p: core::marker::PhantomData,
+            };
+            push.span(push.start(program_len), program_len, &[]);
+            totals.counted(push.pushed);
+        }
+    } else {
+        trace(tracing, Thread::INDEX, mailbox::trace::START);
+        if push_parsed::<Riscv, Thread>(
+            mb,
+            program as u32,
+            program_len,
+            paramed,
+            looped,
             push_window,
-            until_drain: push_window,
-            pushed: 0,
-            _p: core::marker::PhantomData,
-        };
-        push.span(push.start(code_len), code_len, &loops[..n]);
-        totals.counted(push.pushed);
+            &mut totals,
+        )
+        .is_err()
+        {
+            fail_in(mb, panic_code::EXPLICIT);
+        }
     }
     let since = totals.pushed(since);
 
@@ -735,7 +706,172 @@ where
     program_len
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_parsed<Riscv, Thread>(
+    mb: Mailbox,
+    program: u32,
+    program_len: u32,
+    paramed: bool,
+    looped: bool,
+    push_window: u32,
+    totals: &mut Totals,
+) -> Result<(), ()>
+where
+    Thread: TensixThread,
+    Riscv: PushesTo<Thread>,
+{
+    let args = if paramed { read_args(mb) } else { [0; 4] };
+    let mut loops = [(0u32, 0u32, 0u32); mailbox::loops::MAX];
+    let mut patches = [(0u32, 0u32); mailbox::params::MAX];
+    let (code, code_len, n, np) = parse_program(
+        program,
+        program_len,
+        paramed,
+        looped,
+        &args,
+        &mut loops,
+        &mut patches,
+    )?;
+    let mut push = Pusher::<Riscv, Thread> {
+        program: code,
+        push_window,
+        until_drain: push_window,
+        pushed: 0,
+        patches: &patches[..np],
+        _p: core::marker::PhantomData,
+    };
+    push.span(push.start(code_len), code_len, &loops[..n]);
+    totals.counted(push.pushed);
+    Ok(())
+}
+
+fn read_args(mb: Mailbox) -> [u32; 4] {
+    // SAFETY: fixed aligned mailbox words (`mailbox::ARG`).
+    unsafe {
+        [
+            l1_read32(mb.arg(0)),
+            l1_read32(mb.arg(1)),
+            l1_read32(mb.arg(2)),
+            l1_read32(mb.arg(3)),
+        ]
+    }
+}
+
+/// Parse optional `PARAMED` and `LOOPED` headers ahead of a role program's code, applying
+/// `LoopCount` overrides into `loops` and collecting read-only word patches into `patches`.
+/// Returns `(code_addr, code_len, n_loops, n_patches)`.
+fn parse_program(
+    program: u32,
+    program_len: u32,
+    paramed: bool,
+    looped: bool,
+    args: &[u32; 4],
+    loops: &mut [(u32, u32, u32); mailbox::loops::MAX],
+    patches: &mut [(u32, u32); mailbox::params::MAX],
+) -> Result<(u64, u32, usize, usize), ()> {
+    let (mut at, mut rem) = (program, program_len);
+    let (p_at, p_count) = if paramed {
+        if rem == 0 {
+            return Err(());
+        }
+        // SAFETY: first word of checked program.
+        let count = unsafe { l1_read32(at as u64) };
+        if count == 0 || count as usize > mailbox::params::MAX || count + 1 > rem {
+            return Err(());
+        }
+        let header_at = at + 4;
+        at += 4 * (1 + count);
+        rem -= 1 + count;
+        (header_at, count as usize)
+    } else {
+        (0, 0)
+    };
+    let (code, code_len, n) = if looped {
+        if rem == 0 {
+            return Err(());
+        }
+        // SAFETY: first word of checked loops header.
+        let n = unsafe { l1_read32(at as u64) };
+        if n as usize > mailbox::loops::MAX || n + 1 > rem {
+            return Err(());
+        }
+        (at + 4 * (1 + n), rem - 1 - n, n as usize)
+    } else {
+        (at, rem, 0)
+    };
+    for (k, l) in loops.iter_mut().enumerate().take(n) {
+        // SAFETY: inside the loops header checked above.
+        *l = mailbox::loops::decode(unsafe { l1_read32((at + 4 * (1 + k as u32)) as u64) });
+        if l.0 + l.1 > code_len {
+            return Err(());
+        }
+    }
+    let active_loops = &loops[..n];
+    for (a, &x) in active_loops.iter().enumerate() {
+        let mut depth = 0u32;
+        let xe = x.0 + x.1;
+        for (b, &y) in active_loops.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            let ye = y.0 + y.1;
+            let disjoint = xe <= y.0 || ye <= x.0;
+            let inside = y.0 <= x.0 && xe <= ye && (x.0, x.1) != (y.0, y.1);
+            let around = x.0 <= y.0 && ye <= xe && (x.0, x.1) != (y.0, y.1);
+            if !(disjoint || inside || around) {
+                return Err(());
+            }
+            if inside {
+                depth += 1;
+            }
+        }
+        if depth > 1 {
+            return Err(());
+        }
+    }
+    let mut np = 0usize;
+    for k in 0..p_count {
+        // SAFETY: inside the params header checked above.
+        let raw = unsafe { l1_read32((p_at + 4 * k as u32) as u64) };
+        let (kind, arg_idx, shift16, target) = mailbox::params::decode(raw).ok_or(())?;
+        let val = args[arg_idx as usize];
+        match kind {
+            mailbox::params::Kind::LoopCount => {
+                if !looped
+                    || target as usize >= n
+                    || val == 0
+                    || val > mailbox::params::LOOP_COUNT_MAX
+                {
+                    return Err(());
+                }
+                loops[target as usize].2 = val;
+            }
+            mailbox::params::Kind::ReplaceWord => {
+                if target >= code_len {
+                    return Err(());
+                }
+                patches[np] = (target, val);
+                np += 1;
+            }
+            mailbox::params::Kind::ReplaceLo16 => {
+                if target >= code_len {
+                    return Err(());
+                }
+                // SAFETY: `target < code_len`.
+                let old = unsafe { l1_read32((code + 4 * target) as u64) };
+                let half = if shift16 { val >> 16 } else { val & 0xffff };
+                patches[np] = (target, (old & !0xffff) | half);
+                np += 1;
+            }
+        }
+    }
+    Ok((code as u64, code_len, n, np))
+}
+
 fn push_body<Riscv, Thread>(
+    mb: Mailbox,
     address: u32,
     length: u32,
     push_window: u32,
@@ -754,7 +890,14 @@ where
     if !dataflow::program(address, length) {
         return Err(dm::error::PROGRAM);
     }
-    if length & tt_isa::ttinsn::FUSED != 0 {
+    let fused_code = length & tt_isa::ttinsn::FUSED != 0;
+    let paramed = length & mailbox::params::PARAMED != 0;
+    let args = if fused_code || paramed {
+        read_args(mb)
+    } else {
+        [0; 4]
+    };
+    if fused_code {
         // Fused `.ttinsn` code (`crate::fused`), the math role's only; the run invalidated this
         // core's instruction cache before its first batch (`run_stream`).
         if Thread::INDEX != 1 {
@@ -763,74 +906,40 @@ where
         let since = totals.now();
         // SAFETY: the host validated the code and ran it against the program's expansion
         // (`tt_isa::ttinsn`); `dataflow::program` checked it lies in the program cache, aligned.
-        unsafe { crate::fused::call(address as u64) };
+        unsafe { crate::fused::call(address as u64, args) };
         let since = totals.pushed(since);
         trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
         wait_for_coprocessor();
         totals.drained(since);
         return Ok(());
     }
-    let words = length & !mailbox::loops::LOOPED;
-    let read = |offset| unsafe { l1_read32(address as u64 + offset * 4) };
-    let count = if length & mailbox::loops::LOOPED != 0 {
-        read(0)
-    } else {
-        0
-    };
-    if count as usize > mailbox::loops::MAX || (count != 0 && count + 1 > words) {
-        return Err(dm::error::PROGRAM);
-    }
-    let prefix = if length & mailbox::loops::LOOPED != 0 {
-        count + 1
-    } else {
-        0
-    };
-    if prefix > words {
-        return Err(dm::error::PROGRAM);
-    }
-    let code_len = words - prefix;
-    let mut loops = [(0u32, 0u32, 0u32); mailbox::loops::MAX];
-    for (index, entry) in loops.iter_mut().enumerate().take(count as usize) {
-        *entry = mailbox::loops::decode(read(1 + index as u64));
-        if entry.0 + entry.1 > code_len {
-            return Err(dm::error::PROGRAM);
-        }
-    }
-    for (index, current) in loops[..count as usize].iter().enumerate() {
-        let mut depth = 0;
-        for (other_index, other) in loops[..count as usize].iter().enumerate() {
-            if index == other_index {
-                continue;
-            }
-            let end = current.0 + current.1;
-            let other_end = other.0 + other.1;
-            let inside = other.0 <= current.0
-                && end <= other_end
-                && (current.0, end) != (other.0, other_end);
-            let outside = current.0 <= other.0
-                && other_end <= end
-                && (current.0, end) != (other.0, other_end);
-            if !(end <= other.0 || other_end <= current.0 || inside || outside) {
-                return Err(dm::error::PROGRAM);
-            }
-            if inside {
-                depth += 1;
-            }
-        }
-        if depth > 1 {
-            return Err(dm::error::PROGRAM);
-        }
-    }
+    let words = length & dataflow::LENGTH_MASK;
+    let looped = length & mailbox::loops::LOOPED != 0;
     let since = totals.now();
-    let mut push = Pusher::<Riscv, Thread> {
-        program: address as u64 + prefix as u64 * 4,
+    if !paramed && !looped {
+        let mut push = Pusher::<Riscv, Thread> {
+            program: address as u64,
+            push_window,
+            until_drain: push_window,
+            pushed: 0,
+            patches: &[],
+            _p: core::marker::PhantomData,
+        };
+        push.span(push.start(words), words, &[]);
+        totals.counted(push.pushed);
+    } else if push_parsed::<Riscv, Thread>(
+        mb,
+        address,
+        words,
+        paramed,
+        looped,
         push_window,
-        until_drain: push_window,
-        pushed: 0,
-        _p: core::marker::PhantomData,
-    };
-    push.span(push.start(code_len), code_len, &loops[..count as usize]);
-    totals.counted(push.pushed);
+        totals,
+    )
+    .is_err()
+    {
+        return Err(dm::error::PROGRAM);
+    }
     let since = totals.pushed(since);
     trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
     wait_for_coprocessor();
@@ -839,6 +948,7 @@ where
 }
 
 fn run_stream<Riscv, Thread>(
+    mb: Mailbox,
     program: u64,
     words: u32,
     push_window: u32,
@@ -906,6 +1016,7 @@ where
         batches.record(index, 1);
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
         push_body::<Riscv, Thread>(
+            mb,
             read(offset),
             read(offset + 1),
             push_window,
@@ -1067,7 +1178,7 @@ impl Batches {
 }
 
 /// Pushes ranges of a staged program, its block repeats expanded.
-struct Pusher<Riscv, Thread> {
+struct Pusher<'a, Riscv, Thread> {
     program: u64,
     push_window: u32,
     /// A countdown rather than `i % push_window`: T2 has no remainder
@@ -1075,10 +1186,12 @@ struct Pusher<Riscv, Thread> {
     until_drain: u32,
     /// Words pushed, in a `profile` image (`Totals`); 0 otherwise.
     pushed: u32,
+    /// Read-only runtime word substitutions (`mailbox::params::PARAMED`).
+    patches: &'a [(u32, u32)],
     _p: core::marker::PhantomData<(Riscv, Thread)>,
 }
 
-impl<Riscv, Thread> Pusher<Riscv, Thread>
+impl<Riscv, Thread> Pusher<'_, Riscv, Thread>
 where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
@@ -1156,24 +1269,39 @@ where
         // and math roles push as fast as their runner can. Sixteen is what fits
         // the registers.
         if self.push_window == 0 {
-            while i + 16 <= hi {
-                let at = self.program + (i as u64) * 4;
-                // SAFETY: sixteen words inside the staged program, whose length
-                // was checked by the caller.
-                let w: [u32; 16] =
-                    core::array::from_fn(|k| unsafe { l1_read32(at + 4 * k as u64) });
-                for word in w {
-                    // SAFETY: as the loop below.
-                    unsafe { push_word::<Riscv, Thread>(word) }
+            let mut clean = true;
+            for &(idx, _) in self.patches {
+                if idx >= lo && idx < hi {
+                    clean = false;
+                    break;
                 }
-                i += 16;
+            }
+            if clean {
+                while i + 16 <= hi {
+                    let at = self.program + (i as u64) * 4;
+                    // SAFETY: sixteen words inside the staged program, whose length
+                    // was checked by the caller.
+                    let w: [u32; 16] =
+                        core::array::from_fn(|k| unsafe { l1_read32(at + 4 * k as u64) });
+                    for word in w {
+                        // SAFETY: as the loop below.
+                        unsafe { push_word::<Riscv, Thread>(word) }
+                    }
+                    i += 16;
+                }
             }
         }
         while i < hi {
             // SAFETY: the word is inside the staged program, whose length was
             // checked; `Riscv` may push to `Thread`, which the type system
             // checked; the backend is out of reset.
-            unsafe { push_word::<Riscv, Thread>(l1_read32(self.program + (i as u64) * 4)) }
+            let mut word = unsafe { l1_read32(self.program + (i as u64) * 4) };
+            for &(idx, val) in self.patches {
+                if idx == i {
+                    word = val;
+                }
+            }
+            unsafe { push_word::<Riscv, Thread>(word) }
             i += 1;
             // Flow control for the simulator (`mailbox::PUSH_WINDOW`): silicon
             // stalls a push into a full FIFO, ttsim kills the process.

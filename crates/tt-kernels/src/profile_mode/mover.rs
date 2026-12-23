@@ -141,7 +141,7 @@ impl Soft {
         use tt_isa::dm::op;
         Some(match e[0] {
             op::READ_TRANSPOSED | op::READ_BROADCAST_COL => (Soft::Rearranged, 1),
-            op::COPY_WORDS | op::COPY_HALFWORDS => (Soft::Copied, e[3]),
+            op::COPY_WORDS | op::COPY_HALFWORDS => (Soft::Copied, e[3].saturating_mul(e[6].max(1))),
             // Rows by index columns (`tt_isa::dm::index_pick_flags`, 0 columns meaning 1).
             op::INDEX_PICK => (Soft::Picked, e[6] * ((e[7] >> 8) & 0xff).max(1)),
             op::TILIZE | op::UNTILIZE => (Soft::Laid, 1),
