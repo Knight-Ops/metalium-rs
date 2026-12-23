@@ -13,7 +13,7 @@ Audited against the code at `60f83930`, then built or bounded lever by lever. Wh
 | 1 `PARAMED` emitters | **Killed before building.** All of a four-layer chunk's copy-back costs 0.2-0.3 ms of 88.9; an 8k prefill's ~11-14 ms (extrapolated), not 200-300 | [log](../learnings/performance-log.md#qwen4-35b-a3b-paramed-programs-for-t0t2-bounded-out-four-layers-not-built-2026-12-23-card-1), [failed-approaches](../learnings/failed-approaches.md) |
 | 2 `Tt` against `TtBackend` | **Done at four layers.** Chunk replay 88.90 -> 86.69 ms (`TtBackend` 87.26). The cause was `rms_norm_heads`, not `derived`. The 40-layer run is open | [log](../learnings/performance-log.md), gate `step422_heads_read_in_place` |
 | 3A `delta_blocks` split, 3C norm balance | **Done at four layers.** Chunk replay 88.9 -> 81.6 ms (-8.2%): 3C -2.3 ms (one run), 3A -5.0 ms by difference. The 40-layer run is open | [log](../learnings/performance-log.md#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0), gates `step427_hyper_fused`, `step428_delta_wy_raw` |
-| 3B expert pages | In progress, branch `perf/m2-moe-balance` | |
+| 3B expert pages | **Done at four layers: the deal.** Chunk replay 88.92 -> 87.02 ms (-2.1%), real text -1.5%: the pages left over of a round go to the units GDDR serves fastest. Skipping unused pages on the card (~1.0-2.3 ms more a chunk, by probes) needs firmware and is open. The 40-layer run is open | [log](../learnings/performance-log.md#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0), gate `step426_moe_fused` |
 | 3D conv epilogue | **SiLU was already there** (`causal_conv::Epilogue::Silu`), so its gain is in the baseline. The scalar gate as one op is open | `crates/tt-kernels/src/causal_conv.rs` |
 | 3E | Open | |
 
@@ -156,9 +156,12 @@ Ranked by expected impact on 40L `C = 1,024 / 2,048` prefill using Pass A3 4L Ca
   2. Rebalance expert-page assignment across 120 units (even active-page count / round-robin across `pages`, channel-aware staggering of BFP8 weight reads) to bring the slowest unit down toward the `3,854 us` mean.
   3. Investigate `room 1,644.6 us` — test whether deeper `B` prefetch buffering or earlier credit releases between `gate` / `up` / `down` remove L1 slot stalls.
 - **Checklist:**
-  - [ ] Confirm skew source (page count vs active-expert weight bytes vs channel contention).
-  - [ ] Implement balanced deal + credit/prefetch tuning; verify bit-exact output against existing `moe_grouped_fused` gate.
-  - [ ] Measure 4L `--profile` and 40L 2-card `C=1k`/`C=2k`.
+  - [x] Skew source: the round's left-over pages sat on units 0-30, the rows GDDR serves slowest. Used pages were already even by count.
+  - [x] The deal, from the last unit (`moe_fused::page_unit`), bit for bit (`step426_moe_fused`).
+  - [ ] Credit and prefetch tuning (`room` stalls): not tried.
+  - [ ] Skip unused pages on the card: ~1.0-2.3 ms a four-layer chunk by probes; needs firmware (`SKIP_IF` over `PAIR_CALL` and `TILIZE`).
+  - [x] Measured at 4L with `--profile`: `C=1k` 88.92 -> 87.02 ms, `C=2k` 155.15 -> 153.20 ms, about 0.47 ms a layer at `C=1k`.
+  - [ ] Measure 40L on two cards, `C=1k`/`C=2k`.
 - **Expected gain:** `~0.6–1.0 ms` / MoE layer → `~12–20 ms` / 20L card → **`~100–160 ms` / 8k prefill**.
 
 ### 3C. `hyper_write_norm` & `rms_norm_grouped` — Eliminate the `128 mod 120 = 8` Wave Tail
