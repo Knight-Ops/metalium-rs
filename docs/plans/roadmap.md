@@ -139,6 +139,7 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   four layers, 1,024-row chunks: chunk replay -2.25% (-3.24 ms), ~-32 ms at 40 layers ([log](../learnings/performance-log.md#qwen4-35b-a3b-rmsnorms-reading-their-heads-where-they-lie-r1-general-stage-1a-four-layers-kept-2026-12-22-card-1)).
   Killed: the WY op reading `Kd` transposed (step 1b, a mover transpose serializes its chain) and grouped heads read in
   place (stage 2, a lost fusion and moved repacks); stage 3 (two-sided broadcasts) not built, stage 4 nothing left.
+  On `Tt` since 2026-12-23 (it had taken `TtBackend` only): chunk replay -2.5% there ([log](../learnings/performance-log.md#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1)).
   - [ ] Per-layer constants (masks, position grids) computed once a chunk: reuse at capture, sized first.
 - [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
   - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
