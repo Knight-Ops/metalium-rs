@@ -197,6 +197,8 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_serve::inkling_serves_on_two_cards", 9000),
+    // Qwen4-35B-A3B as a layer pipeline over cards 0 and 1 (not in `SMOKE`), at the served context.
+    ("silicon_serve::qwen4_serves_on_two_cards", 3600),
     // Inkling 2 Mini's decode bench (docs/plans/inkling-loop.md): on two cards under `--profile`,
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.

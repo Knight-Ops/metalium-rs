@@ -9,6 +9,7 @@ cargo xtask fetch-weights --model smollm2-1.7b-instruct   # weights, tokenizer, 
 cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct            # card 0
 cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct --topology tp:0,1
 cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1  # BFP8 experts
+cargo run -p tt-serve --release -- --model qwen4-35b-a3b                     # a pipeline over cards 0 and 1
 curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
@@ -38,11 +39,20 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   (`trim_blocks`, `lstrip_blocks`, Python's string methods, its `tojson` and
   `raise_exception`; `{% generation %}` tags dropped). Gate: a prompt set's chat message renders
   and tokenises to HuggingFace's ids (`crates/tt-serve/tests/text_against_huggingface.rs`).
+- **Qwen4-35B-A3B is served as a layer pipeline** ([layer-pipeline.md](layer-pipeline.md); `--topology
+  pipeline:0,1`, its default): 20 layers a card, `TracedPipeline` behind the same `Decoder` trait and the same
+  sampler, whose choice runs on the last stage's card. It is refused on one card and as tensor parallelism;
+  every other model is refused on a pipeline. 9,216 positions, prompt chunks of 64, 256 and 1,024.
+- **Qwen4's prompt is tokenised as its own encoder does it** (`Text::chat_ids`, `Family::ThinkLiteral`): the
+  template's markup with control tokens, each message's text apart and without them, so a user cannot write a
+  turn boundary. The template's one flat string does not give those ids. Gate: 12 conversations against the ids of
+  the checkpoint's `encoding_qwen4.py` (`reference/qwen4_chat.py`), and the flat string as the negative control.
 - **Reasoning as `reasoning_content`:** Qwen3.5's `<think>` .. `</think>` (on by default;
   `chat_template_kwargs: {"enable_thinking": false}` turns it off), Inkling 2's
   `<|content_thinking|>` parts (`reasoning_effort` passed to its template). A reply's ids are
   routed by id, then detokenised incrementally, a character never split.
-- **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `tools`,
+- **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
+  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools`,
   `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several
   prompts; a prompt longer than the context (`context_length_exceeded`); a sampler that chooses
   nothing. A `model` not served is 404 `model_not_found`.
@@ -77,6 +87,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   step 336.7 -> 136.3 ms on two cards.
 - [x] The sampled choice captured after each step trace (`step212`, `silicon_serve`'s captured-against-eager
   checks): Inkling's sampled step 95.7 ms on two cards against 91.1 greedy.
+- [x] Qwen4-35B-A3B on two cards: the sampler on `TracedPipeline` (gate `step388`, against burn-flex), its own
+  encoder's prompt ids, `silicon_serve::qwen4_serves_on_two_cards`. Results below.
+- [ ] Qwen4's `presence_penalty` (its model card recommends 1.5 without thinking) and tool calls: not served.
 - [ ] Qwen3.5-4B served on card 0 (a manual run: no Qwen prompt set to gate against yet).
 
 ## Later tiers
@@ -102,6 +115,21 @@ a killed traced build had wedged card 0's uploads). Passed:
   24 of 32 (the French Revolution summary parts at token 25);
 - a seeded sampled request (`temperature` 0.8, `top_p` 0.95) the same reply twice.
 
+
+### Qwen4-35B-A3B on two cards as a layer pipeline (2026-12-23)
+
+Performance contract, 9,216 positions, prompt chunks of 64, 256 and 1,024, every step and chunk attending to the
+whole cache.
+- **The bench** (`qwen4_pipeline_generation_on_cards`, `1797998787`, three prefills a length, medians): prefill of
+  24 tokens 274 ms, 200 tokens 564 ms, 1,000 tokens 1,861 ms (817-1,902), 8,192 tokens 3,643 ms; a decode step
+  58.16 ms. Loaded in 110.6 s, traces built in 584.8 s; 1.29 / 1.34 GB free on the fullest GDDR channel, 10.35 /
+  10.77 on all eight. The two smaller chunk sizes cost 0.36 GB of traces a card and ~230 s of build against 1,024 alone.
+- **`silicon_serve::qwen4_serves_on_two_cards`** (`1798000023`, 829 s, `reasoning_effort: "off"`): passed. Every
+  streamed greedy reply the generator's own, one from a prompt of over 1,024 tokens; a seeded sampled reply the same
+  twice; captured choices the eager ones; top-k of one the greedy tokens; another seed other tokens. 32 tokens in
+  2.14-2.20 s a request. Loaded in 124.2 s, traces built in 607.0 s, beside host tests.
+- Over the prompt set's own ids (Qwen3.5's template), 46 of 128 free-running greedy tokens are HuggingFace's before
+  the replies part. This is not a gate: agreement is held teacher-forced ([qwen4-35b-a3b.md](qwen4-35b-a3b.md)).
 
 ### Inkling 2 Mini's context on two cards (2026-12-04)
 

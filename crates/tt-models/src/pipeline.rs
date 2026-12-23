@@ -17,10 +17,10 @@ use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
 use crate::generate::{
-    check_request, chunk_inputs, clear_unprotected_programs, float, float_input, greedy, host_rows,
-    host_tensor, ids, index, input, logits, noted, padded, schedule, token, try_read,
-    with_chunk_reuse, CatchUp, Chunk, FixedShapeCache, FixedShapeDecoder, GenerateError,
-    Generation, Key, Shapes, Tokens, TracedBackend,
+    check_request, check_sampler, chunk_inputs, clear_unprotected_programs, float, float_input,
+    greedy, host_rows, host_tensor, ids, index, input, logits, noted, padded, schedule, token,
+    try_read, with_chunk_reuse, CatchUp, Chunk, Draws, FixedShapeCache, FixedShapeDecoder,
+    GenerateError, Generation, Key, SampledChoices, Sampler, Shapes, Tokens, TracedBackend,
 };
 
 /// One stage of one chunk.
@@ -292,7 +292,8 @@ struct Stage<'m, M: FixedShapeDecoder<B>, B: TracedBackend> {
 /// (`burn_tt::Topology::TensorParallel`), is [`crate::generate::TracedGenerator`]'s; this one is
 /// chosen by loading the model as stages.
 ///
-/// Greedy only: the last stage chooses the token on its card.
+/// The last stage chooses the token on its card: greedily in its own trace, or by a request's
+/// sampler from the logits that trace leaves ([`Self::prefill_token_with`]).
 pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     stages: [Stage<'m, M, B>; 2],
     devices: [TtDevice; 2],
@@ -300,6 +301,8 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// As [`crate::generate::TracedGenerator`]'s: what a step's host rows are computed after.
     history: Mutex<Vec<i32>>,
     times: RefCell<Vec<SlotTime>>,
+    /// The sampled choices captured after the last stage's traces, on its card.
+    choices: SampledChoices,
 }
 
 impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> {
@@ -373,7 +376,24 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             shapes,
             history: Mutex::new(Vec::new()),
             times: RefCell::new(Vec::new()),
+            choices: SampledChoices::new(),
         })
+    }
+
+    /// The cache's positions.
+    pub fn max_len(&self) -> usize {
+        self.shapes.max_len
+    }
+
+    /// As [`crate::generate::TracedGenerator::set_sampler_capture`]. Dev-facing.
+    #[doc(hidden)]
+    pub fn set_sampler_capture(&self, on: bool) {
+        self.choices.set_capture(on);
+    }
+
+    /// As [`crate::generate::TracedGenerator::sampler_traces`].
+    pub fn sampler_traces(&self) -> (usize, usize) {
+        self.choices.counts()
     }
 
     pub fn shapes(&self) -> &Shapes {
@@ -414,12 +434,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// Feed `prompt` from position 0: the logits after its last token.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
-        logits(self.prompt(prompt, 0, None)?)
+        logits(self.prompt(prompt, &[0], None)?)
     }
 
     /// Feed `prompt` from position 0: the greedy token after its last, chosen on the card.
     pub fn prefill_token(&self, prompt: &[i32]) -> Result<i32, GenerateError> {
-        token(self.prompt(prompt, 1, None)?)
+        token(self.prompt(prompt, &[1], None)?)
     }
 
     /// [`Self::prefill`] in the slots of `plan`, whatever it would compute ([`Schedule::check`] is the
@@ -430,17 +450,62 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         prompt: &[i32],
         plan: Schedule,
     ) -> Result<Vec<f32>, GenerateError> {
-        logits(self.prompt(prompt, 0, Some(plan))?)
+        logits(self.prompt(prompt, &[0], Some(plan))?)
     }
 
     /// One token at `position`, every earlier one already fed: the logits after it.
     pub fn decode(&self, token: i32, position: usize) -> Result<Vec<f32>, GenerateError> {
-        logits(self.step(token, position, 0)?)
+        logits(self.step(token, position, &[0])?)
     }
 
     /// [`Self::decode`]'s greedy token, chosen on the card.
     pub fn decode_token(&self, fed: i32, position: usize) -> Result<i32, GenerateError> {
-        token(self.step(fed, position, 1)?)
+        token(self.step(fed, position, &[1])?)
+    }
+
+    /// [`Self::prefill_token`] choosing by `sampler`, a sampler's noise read from `draws`: a request's
+    /// sampling, on the last stage's card from the logits where its trace left them, the choice
+    /// captured after that trace at its first sampled pick. Only the token is read back.
+    pub fn prefill_token_with(
+        &self,
+        prompt: &[i32],
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        if !sampler.draws() {
+            return self.prefill_token(prompt);
+        }
+        self.prompt(prompt, &[], None)?;
+        let chunks = schedule(prompt.len(), &self.shapes.chunks);
+        let last = *chunks.last().expect("a prompt has a chunk");
+        let len = self.shapes.chunk_len(last);
+        self.choose(Key::Chunk { c: last.c, len }, sampler, draws)
+    }
+
+    /// [`Self::decode_token`] choosing by `sampler` ([`Self::prefill_token_with`]).
+    pub fn decode_token_with(
+        &self,
+        fed: i32,
+        position: usize,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        if !sampler.draws() {
+            return self.decode_token(fed, position);
+        }
+        self.step(fed, position, &[])?;
+        self.choose(Key::Step(self.shapes.step_len(position)), sampler, draws)
+    }
+
+    /// `sampler`'s token from the logits the last stage's trace of `key` left on its card.
+    fn choose(&self, key: Key, sampler: &Sampler, draws: &mut Draws) -> Result<i32, GenerateError> {
+        let trace = self.stages[1]
+            .set
+            .get(key)
+            .ok_or_else(|| GenerateError::Refused(format!("no trace of {key:?}")))?;
+        self.choices.choose(trace, sampler, draws)
     }
 
     /// `steps` greedy tokens after `prompt` with every prediction's logits, as
@@ -475,12 +540,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(out)
     }
 
-    /// A prompt through both stages, as [`Schedule`] orders its chunks: output `which` of the last
+    /// A prompt through both stages, as [`Schedule`] orders its chunks: outputs `which` of the last
     /// chunk's last stage. `plan`: a gate's schedule instead.
     fn prompt(
         &self,
         prompt: &[i32],
-        which: usize,
+        which: &[usize],
         plan: Option<Schedule>,
     ) -> Result<Vec<OutputPayload>, GenerateError> {
         check_request(prompt, 1, self.shapes.max_len)?;
@@ -519,7 +584,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                         (key, chunk_payloads(prompt, chunk, v.stage, rows), reads)
                     })
                 });
-                out = self.slot(passes, &[which], t0)?.or(out);
+                out = self.slot(passes, which, t0)?.or(out);
             }
             Ok::<_, GenerateError>(out)
         })?;
@@ -527,12 +592,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(out.expect("a prompt has a chunk"))
     }
 
-    /// One token through both stages in turn.
+    /// One token through both stages in turn: outputs `which` of the last.
     fn step(
         &self,
         token: i32,
         position: usize,
-        which: usize,
+        which: &[usize],
     ) -> Result<Vec<OutputPayload>, GenerateError> {
         if position >= self.shapes.max_len {
             return Err(GenerateError::Capacity {
@@ -561,7 +626,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         }
         self.slot([Some((key, first, false)), None], &[], t0)?;
         let t0 = Instant::now();
-        let out = self.slot([None, Some((key, vec![None, at()], true))], &[which], t0)?;
+        let out = self.slot([None, Some((key, vec![None, at()], true))], which, t0)?;
         Ok(out.expect("the last stage's output"))
     }
 

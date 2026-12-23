@@ -10,7 +10,9 @@ step is the two stages in turn.
 
 - **Stages** (`tt_models::pipeline::StagedDecoder`). A stage is a run of layers with the cache of those layers alone. Qwen4: layers 0-19 with the embedding and the
   n-gram rows on card 0, 20-39 with the last read and the head on card 1 (`Qwen4::stage_for_inference`). No weight is held twice.
-- **Choosing it.** At load: a model loaded as stages runs in a `TracedPipeline`, a model loaded whole in a `TracedGenerator`. Nothing selects it by default.
+- **Choosing it.** At load: a model loaded as stages runs in a `TracedPipeline`, a model loaded whole in a `TracedGenerator`. In `tt-serve` it is Qwen4's
+  topology ([serving.md](serving.md)).
+- **Sampling**: `prefill_token_with` / `decode_token_with` choose on the last stage's card from the logits its trace left, as `TracedGenerator` does.
 - **The schedule** (`Schedule`) knows nothing of the model: a list of stages and their cards gives time slots, one stage a card a slot. 16 chunks take Qwen4 17 slots. It allows
   looped models; Inkling's eight stages take 69 slots for 16 chunks. `Schedule::check` refuses a visit before its input or before the previous chunk's visit of
   the same stage, and one whose input was overwritten.
