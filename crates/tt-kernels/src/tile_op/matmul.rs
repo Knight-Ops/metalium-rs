@@ -176,6 +176,7 @@ pub fn matmul(
                             }
                     )),
             b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
+            one_row: m.div_ceil(32) == 1,
             kt: k.div_ceil(32),
             schedule,
             out,
@@ -247,6 +248,9 @@ struct Mma {
     /// (`tensor::channel_runs`). The pairs name the same tiles in the same order, so the sum is
     /// the same.
     b_runs: Option<usize>,
+    /// Whether the product is one tile row: a streamed block's `B` then lies against the arena's end,
+    /// where a unit can read it ahead ([`matmul::block_stream_requirements`]).
+    one_row: bool,
     kt: usize,
     schedule: Schedule,
     /// How the result is packed, in the run of each output's last `K` chunk ([`matmul()`]).
@@ -266,7 +270,8 @@ fn cols_of(cols: &Option<Vec<Range<usize>>>, every: usize) -> Cols<'_> {
 /// What a run of [`Mma`] needs, by shape: the requirements are built once a shape.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Shape {
-    BlockStream([usize; 3], Slots),
+    /// With whether both of `B`'s halves lie against the arena's end.
+    BlockStream([usize; 3], Slots, bool),
     Slots([usize; 3], usize, bool, Slots),
     KBlock(usize, usize, Slots),
     Stream(usize, usize, u64),
@@ -325,7 +330,9 @@ impl Microkernel for Mma {
             return Err(at.refused());
         };
         let shape = match &self.schedule {
-            Schedule::BlockStream { tiles } => Shape::BlockStream(*tiles, self.route.slots()),
+            Schedule::BlockStream { tiles } => {
+                Shape::BlockStream(*tiles, self.route.slots(), self.one_row)
+            }
             Schedule::Blocks { staging, .. } => {
                 let (a_slots, slots, top_b) = self.slots(chunk.tiles, *staging);
                 Shape::Slots(chunk.tiles, a_slots, top_b, slots)
@@ -339,7 +346,9 @@ impl Microkernel for Mma {
             }
         };
         Ok(allocate::declared(&MEMO, shape, || match shape {
-            Shape::BlockStream(tiles, slots) => matmul::block_stream_requirements(tiles, slots),
+            Shape::BlockStream(tiles, slots, b_top) => {
+                matmul::block_stream_requirements(tiles, slots, b_top)
+            }
             Shape::Slots(tiles, a_slots, top_b, slots) => {
                 matmul::matmul_requirements_placed(tiles, a_slots, top_b, slots).req
             }
@@ -385,7 +394,7 @@ impl Microkernel for Mma {
         };
         match &self.schedule {
             Schedule::BlockStream { tiles: shape } => {
-                let mut layout = BlockStreamLayout::placed(*shape, route.slots(), l1);
+                let mut layout = BlockStreamLayout::placed(*shape, route.slots(), self.one_row, l1);
                 layout.b_by_column = self.b_by_column;
                 let (chunk, _) = layout.chunk(c, tiles);
                 // The `Dst` pass: the block row's subblocks, half-sync (`tile_op::dst`).

@@ -818,12 +818,24 @@ impl Program {
     /// the rest; the counter is cleared again after, so later addresses are
     /// absolute. Unrolled otherwise, with the offset in each address.
     pub fn for_each_row_group(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
+        self.row_loop(rows, 2, body);
+    }
+
+    /// [`Program::for_each_row_group`] two row groups at a time, at the offset `body` is handed and
+    /// two rows on: one group's instructions fill the cycle another's multiply-add takes to land. Of
+    /// whole tiles only.
+    pub fn for_each_two_row_groups(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
+        assert!(self.rows == 32 && !self.col0, "pairs of a whole tile's");
+        self.row_loop(rows, 4, body);
+    }
+
+    fn row_loop(&mut self, rows: u32, step: u16, body: impl Fn(&mut Self, u32)) {
         assert!(!self.in_loop, "a row loop inside a row loop");
         assert!(
             rows % 4 == 0 && rows > 0,
             "{rows} rows are not whole groups of four"
         );
-        let iterations = rows / 2;
+        let iterations = rows / u32::from(step);
         // The body once, at offset 0, to measure and patch.
         let mut b = Program {
             ins: Vec::new(),
@@ -872,14 +884,14 @@ impl Program {
         }
         if self.policy == LoopPolicy::Unrolled {
             for k in 0..iterations {
-                body(self, 2 * k);
+                body(self, u32::from(step) * k);
             }
             self.loops.push(LoopForm::Unrolled { body: b.ins.len() });
             return;
         }
         let mut ins = b.ins;
-        let step = ins[last_dst];
-        ins[last_dst] = Instruction::new(step.word() | (ROW_LOOP_ADDR_MOD << 13), step.def());
+        let last = ins[last_dst];
+        ins[last_dst] = Instruction::new(last.word() | (ROW_LOOP_ADDR_MOD << 13), last.def());
         if wraps_nop {
             ins.push(enc::nop());
         }
@@ -888,7 +900,7 @@ impl Program {
         let row = crate::datapath::addr_mod_entry(0);
         let stepping = crate::datapath::addr_mod_entry(ROW_LOOP_ADDR_MOD as usize);
         self.ins.push(thread_entry(row.dst_incr, 0));
-        self.ins.push(thread_entry(stepping.dst_incr, 2));
+        self.ins.push(thread_entry(stepping.dst_incr, step));
         self.ins.push(clear_dst_rwc());
         if fits {
             frontend::record(0, &ins, true, &mut self.ins).expect("fits, and a body has no REPLAY");

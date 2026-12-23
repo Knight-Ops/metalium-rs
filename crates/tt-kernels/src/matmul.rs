@@ -336,10 +336,10 @@ pub const TILE_DST_ROWS: u32 = 64;
 /// GPRs the matmul's unpack role steps its tiles with: each operand's base
 /// address (in `tile_base_units`) and its stride from one pair to the next.
 /// Clear of `datapath::SCRATCH_GPR`, the only other GPR a kernel uses.
-const A_BASE_GPR: u32 = 24;
-const B_BASE_GPR: u32 = 25;
-const A_STRIDE_GPR: u32 = 26;
-const B_STRIDE_GPR: u32 = 27;
+pub(crate) const A_BASE_GPR: u32 = 24;
+pub(crate) const B_BASE_GPR: u32 = 25;
+pub(crate) const A_STRIDE_GPR: u32 = 26;
+pub(crate) const B_STRIDE_GPR: u32 = 27;
 
 /// The constant step from each tile pair to the next, in bytes, if there is
 /// one: `(da, db)`, both non-negative multiples of the tile alignment. One
@@ -414,7 +414,7 @@ fn gpr_retarget(a_tile: u64, b_tile: u64, da: u64, db: u64) -> Vec<Instruction> 
 /// Both bases from their GPRs into the unpackers' configuration, and the
 /// separation `WRCFG.md` asks for before an unpack reads it. `A` is in0 and
 /// goes to `SrcB` (unpacker 1, `THCON_SEC1`); `B` to `SrcA` (`THCON_SEC0`).
-fn write_bases() -> [Instruction; 4] {
+pub(crate) fn write_bases() -> [Instruction; 4] {
     [
         backend::write_word(A_BASE_GPR, thcon::THCON_SEC1_REG3_Base_address.addr32()).unwrap(),
         backend::write_word(B_BASE_GPR, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
@@ -430,7 +430,7 @@ fn write_bases() -> [Instruction; 4] {
 /// On to the next tile pair: once both unpackers have drained, each base
 /// plus its stride (`ADDDMAREG`, `step38_gpr_add`), written back. The same
 /// eight words every pair.
-fn gpr_step() -> Vec<Instruction> {
+pub(crate) fn gpr_step() -> Vec<Instruction> {
     let mut p = Vec::new();
     if !PROBE_NO_DRAIN.load(std::sync::atomic::Ordering::Relaxed) {
         p.extend([
@@ -1297,7 +1297,7 @@ pub(crate) fn block_stream_layout(
     slots: Slots,
 ) -> Result<BlockStreamLayout, crate::runtime::RunError> {
     use crate::l1::PlanError;
-    let req = std::sync::Arc::new(block_stream_requirements(tiles, slots));
+    let req = std::sync::Arc::new(block_stream_requirements(tiles, slots, false));
     let bytes = block_stream_bytes(tiles, slots);
     let plan = req.plan(crate::l1::arena()).map_err(|e| match e {
         PlanError::DoesNotFit { .. } | PlanError::TooManyPages { .. } => {
@@ -1312,15 +1312,20 @@ pub(crate) fn block_stream_layout(
     Ok(BlockStreamLayout::placed(
         tiles,
         slots,
+        false,
         &crate::l1::Placed::new(req, plan, 0),
     ))
 }
 
 /// What a [`BlockStreamLayout`] of `[mb, kq, nb]` needs: two halves of `A`'s and `B`'s rings, two
-/// output sets and four semaphores ([`BlockStreamLayout::placed`] reads them back).
+/// output sets and four semaphores ([`BlockStreamLayout::placed`] reads them back). With `b_top`, a
+/// product of one tile row (a decode step's), both of `B`'s halves lie against the arena's end
+/// ([`crate::l1::Requirements::against_end`]), above what the small ops between two products plan, so
+/// that a unit can read them ahead under those ops (`tile_op::lower`).
 pub(crate) fn block_stream_requirements(
     [mb, kq, nb]: [usize; 3],
     slots: Slots,
+    b_top: bool,
 ) -> crate::l1::Requirements {
     use crate::l1::{Endpoint, Requirements};
     use tt_isa::dm::TILE_SLOT;
@@ -1343,11 +1348,17 @@ pub(crate) fn block_stream_requirements(
     for name in BLOCK_A {
         ring(name, slots.a, mb * kq, input.0, input.1);
     }
-    for name in BLOCK_B {
-        ring(name, slots.b, kq * nb, input.0, input.1);
+    if !b_top {
+        for name in BLOCK_B {
+            ring(name, slots.b, kq * nb, input.0, input.1);
+        }
     }
     for name in BLOCK_OUT {
         ring(name, TILE_SLOT, mb * nb, output.0, output.1);
+    }
+    if b_top {
+        let b = ring(BLOCK_B_TOP, slots.b, 2 * kq * nb, input.0, input.1);
+        req.against_end(b);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
     req.semaphore("matmul cleared", 0, 0..1);
@@ -1355,17 +1366,33 @@ pub(crate) fn block_stream_requirements(
     req
 }
 
+/// Both of `B`'s halves, one after the other, of a product of one tile row.
+const BLOCK_B_TOP: &str = "matmul B, both halves";
+
 const BLOCK_A: [&str; 2] = ["matmul A, half 0", "matmul A, half 1"];
 const BLOCK_B: [&str; 2] = ["matmul B, half 0", "matmul B, half 1"];
 const BLOCK_OUT: [&str; 2] = ["matmul out, set 0", "matmul out, set 1"];
 
 impl BlockStreamLayout {
     /// The layout of `tiles` where its [`block_stream_requirements`] were placed.
-    pub fn placed(tiles: [usize; 3], slots: Slots, l1: &crate::l1::Placed) -> BlockStreamLayout {
+    pub fn placed(
+        tiles: [usize; 3],
+        slots: Slots,
+        b_top: bool,
+        l1: &crate::l1::Placed,
+    ) -> BlockStreamLayout {
+        let [_, kq, nb] = tiles;
+        let b_at = match b_top {
+            true => {
+                let b = l1.addr(BLOCK_B_TOP);
+                [b, b + (kq * nb) as u64 * slots.b]
+            }
+            false => BLOCK_B.map(|b| l1.addr(b)),
+        };
         BlockStreamLayout {
             tiles,
             a_at: BLOCK_A.map(|a| l1.addr(a)),
-            b_at: BLOCK_B.map(|b| l1.addr(b)),
+            b_at,
             slots,
             out: BLOCK_OUT.map(|o| l1.addr(o)),
             sems: MatmulSemaphores::placed(l1),
@@ -2294,7 +2321,8 @@ pub(crate) fn block_stream_programs(
         Fidelity,
         bool,
         LiveRows,
-        u64,
+        // Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
+        [[u64; 2]; 3],
         MatmulSemaphores,
         bool,
         (
@@ -2326,7 +2354,7 @@ pub(crate) fn block_stream_programs(
         fidelity,
         b_transposed,
         live,
-        crate::l1::arena().end,
+        [layout.a_at, layout.b_at, layout.out],
         layout.sems,
         looped,
         (
@@ -2514,17 +2542,17 @@ pub(crate) struct Continuation<'a> {
 /// configuration it writes (`words`, which a reload writes again after unpacking a prior to
 /// `Dst`), the pair's face block on the unpack role (`ub`, 24 words: the replay buffer holds it with
 /// [`gpr_step`]), and the pair on the math role.
-struct PairCode {
-    prelude: Vec<Instruction>,
-    words: ConfigWords,
-    ub: Vec<Instruction>,
-    pair_math: Vec<Item>,
+pub(crate) struct PairCode {
+    pub(crate) prelude: Vec<Instruction>,
+    pub(crate) words: ConfigWords,
+    pub(crate) ub: Vec<Instruction>,
+    pub(crate) pair_math: Vec<Item>,
     /// The math role's address modifiers the order needs beyond [`math_prelude`]'s, written
     /// after it.
-    math_mods: Vec<Instruction>,
+    pub(crate) math_mods: Vec<Instruction>,
     /// The unpackers' `X` ranges (and `Z` where an operand is unpacked whole), in the prelude
     /// and again after a reload's `UnpackToDst`.
-    adc: Vec<Instruction>,
+    pub(crate) adc: Vec<Instruction>,
 }
 
 /// The order a K-tile pair's `MVMUL`s take (`docs/plans/prefill-operand-reuse.md` P4). Every
@@ -2673,7 +2701,7 @@ fn phases_outer_mods() -> Vec<Instruction> {
 
 /// [`PairCode`] for a product whose first pair is `(a0, b0)` (the bases its configuration names
 /// until a retarget moves them).
-fn pair_code(
+pub(crate) fn pair_code(
     (a0, b0): (u64, u64),
     fmts: SrcFormats,
     fidelity: Fidelity,

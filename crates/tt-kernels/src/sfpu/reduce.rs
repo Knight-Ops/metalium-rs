@@ -196,6 +196,12 @@ pub fn accumulate_squares(first: bool, valid: Option<u32>, rows: u32) -> Vec<Ins
     accumulate_with(ReduceOp::Sum, Axis::Cols, first, valid, true, rows)
 }
 
+/// [`accumulate`] for a sum over columns of whole tiles, over the tile's first `rows` rows only:
+/// what [`accumulate_squares`] does to a tile without squaring it.
+pub fn accumulate_rows(first: bool, rows: u32) -> Vec<Instruction> {
+    accumulate_with(ReduceOp::Sum, Axis::Cols, first, None, false, rows)
+}
+
 /// The `Dst` offsets, from a tile's first row and as `for_each_row_group(64, ..)` hands them,
 /// of the row groups that hold the tile's first `rows` (1..=32) tensor rows. Tensor rows 0..16
 /// are faces 0 (offsets 0..16) and 1 (16..32), rows 16..32 faces 2 and 3; each face is four

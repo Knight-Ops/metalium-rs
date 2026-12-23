@@ -1,0 +1,918 @@
+//! The scheduler over a decoder whose next token is a hash of every row its sequence's cache holds:
+//! a token in a wrong slot, at a wrong position, or a commit of the wrong prompt changes the reply.
+//! What each request must be answered is computed apart from the scheduler ([`alone`]).
+
+use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
+
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+use super::*;
+
+const CHUNK: Duration = Duration::from_millis(500);
+const COMMIT: Duration = Duration::from_millis(100);
+const STEP: Duration = Duration::from_millis(60);
+/// Token ids are below this; `STOP` ends a reply.
+const VOCAB: u64 = 60;
+const STOP: u32 = 7;
+/// What a cache row holds before anything is written to it.
+const UNWRITTEN: i32 = -1;
+
+/// The token after the sequence in `rows`, and the draw it takes where it is sampled.
+fn next_token(rows: &[i32], pick: &mut Pick<'_>) -> i32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |x: u64| h = (h ^ x).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
+    rows.iter().for_each(|&t| mix(t as u32 as u64));
+    if let Sampler::Sample { temperature, .. } = pick.sampler {
+        mix(u64::from(temperature.to_bits()));
+        mix(u64::from(pick.draws.draw().to_bits()));
+    }
+    ((h >> 17) % VOCAB) as i32
+}
+
+/// A bug put into the decoder, as if the scheduler had it: the tests must see each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bug {
+    /// A step feeds slot 0's token to slot 1 and the other way round.
+    SwappedSlots,
+    /// A step writes one position further than asked.
+    PositionOff,
+    /// A commit goes to the slot after the one asked for.
+    CommitElsewhere,
+    /// An idle slot's dummy is written to the next slot.
+    DummyInANeighbour,
+    /// A step also writes to the staging cache (several slots, one of them the staging cache).
+    DummyInStaging,
+    /// A commit leaves the slot's first row as it was.
+    CommitKeepsARow,
+    /// Every sampled slot draws from the first live one's draws.
+    SharedDraws,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Call {
+    Chunk {
+        staging: usize,
+        start: usize,
+        tokens: Vec<i32>,
+        last: bool,
+    },
+    Commit {
+        staging: usize,
+        slot: usize,
+        len: usize,
+    },
+    /// The position each live slot was fed at.
+    Step(Vec<Option<usize>>),
+}
+
+type Act = Box<dyn FnOnce()>;
+
+struct Script {
+    chunk_rows: usize,
+    max_len: usize,
+    staging: RefCell<Vec<Vec<i32>>>,
+    slots: RefCell<Vec<Vec<i32>>>,
+    /// A prompt goes on from the last chunk boundary it shares with the one its staging cache holds.
+    resumes: bool,
+    /// The one slot's cache is the staging cache, as `glimmer::traced::Traced` has it.
+    one_cache: bool,
+    clock: Cell<Duration>,
+    calls: RefCell<Vec<Call>>,
+    /// What happens during the call of that number: a request arrives, a client leaves.
+    acts: RefCell<Vec<(usize, Act)>>,
+    /// Calls that fail.
+    fail: Vec<usize>,
+    bug: Option<Bug>,
+}
+
+impl Script {
+    fn new(slots: usize, chunk_rows: usize, stagings: &[usize], max_len: usize) -> Script {
+        Script {
+            chunk_rows,
+            max_len,
+            staging: RefCell::new(stagings.iter().map(|&n| vec![UNWRITTEN; n]).collect()),
+            slots: RefCell::new(vec![vec![UNWRITTEN; max_len]; slots]),
+            resumes: true,
+            one_cache: false,
+            clock: Cell::new(Duration::ZERO),
+            calls: RefCell::default(),
+            acts: RefCell::default(),
+            fail: Vec::new(),
+            bug: None,
+        }
+    }
+
+    fn at(&self, call: usize, act: impl FnOnce() + 'static) {
+        self.acts.borrow_mut().push((call, Box::new(act)));
+    }
+
+    fn call(&self, call: Call, took: Duration) -> Result<(), GenerateError> {
+        let i = self.calls.borrow().len();
+        self.calls.borrow_mut().push(call);
+        self.clock.set(self.clock.get() + took);
+        let (now, later) = self.acts.take().into_iter().partition(|(at, _)| *at == i);
+        self.acts.replace(later);
+        for (_, act) in now {
+            act();
+        }
+        if self.fail.contains(&i) {
+            return Err(GenerateError::Refused(format!("call {i} was made to fail")));
+        }
+        Ok(())
+    }
+
+    fn serve(&self, jobs: mpsc::Receiver<Job>, policy: Policy) {
+        run_by(self, jobs, policy, &|| self.clock.get());
+        assert!(self.acts.borrow().is_empty(), "an act never happened");
+    }
+}
+
+impl SlotDecoder for Script {
+    fn slots(&self) -> usize {
+        self.slots.borrow().len()
+    }
+    fn max_len(&self) -> usize {
+        self.max_len
+    }
+    fn chunk_rows(&self) -> usize {
+        self.chunk_rows
+    }
+    fn stagings(&self) -> usize {
+        self.staging.borrow().len()
+    }
+    fn staging_len(&self, staging: usize) -> usize {
+        self.staging.borrow()[staging].len()
+    }
+    fn resumes(&self, _held: usize, common: usize) -> usize {
+        match self.resumes {
+            true => common / self.chunk_rows * self.chunk_rows,
+            false => 0,
+        }
+    }
+
+    fn chunk(
+        &self,
+        staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        let call = Call::Chunk {
+            staging,
+            start,
+            tokens: tokens.to_vec(),
+            last: last.is_some(),
+        };
+        if let Err(e) = self.call(call, CHUNK) {
+            // Nothing is known of a staging cache after a chunk that failed.
+            self.staging.borrow_mut()[staging].fill(UNWRITTEN);
+            return Err(e);
+        }
+        assert_eq!(start % self.chunk_rows, 0);
+        assert!(!tokens.is_empty() && tokens.len() <= self.chunk_rows);
+        assert!(last.is_some() || tokens.len() == self.chunk_rows);
+        let mut caches = self.staging.borrow_mut();
+        let rows = &mut caches[staging];
+        // Padded to a whole chunk, as a trace's fixed shape is.
+        for i in 0..self.chunk_rows.min(rows.len() - start) {
+            rows[start + i] = tokens.get(i).copied().unwrap_or(0);
+        }
+        Ok(last.map(|mut p| next_token(&rows[..start + tokens.len()], &mut p)))
+    }
+
+    fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
+        self.call(Call::Commit { staging, slot, len }, COMMIT)?;
+        if self.one_cache {
+            return Ok(());
+        }
+        let mut slots = self.slots.borrow_mut();
+        let slot = match self.bug {
+            Some(Bug::CommitElsewhere) => (slot + 1) % slots.len(),
+            _ => slot,
+        };
+        let from = usize::from(self.bug == Some(Bug::CommitKeepsARow));
+        // Only the prompt's rows are promised: the rest is what no one may read.
+        slots[slot][from..].fill(UNWRITTEN);
+        slots[slot][from..len].copy_from_slice(&self.staging.borrow()[staging][from..len]);
+        Ok(())
+    }
+
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<i32>, GenerateError> {
+        let live: Vec<bool> = picks.iter().map(Option::is_some).collect();
+        let fed = live.iter().zip(positions).map(|(&l, &p)| l.then_some(p));
+        let failed = self.call(Call::Step(fed.collect()), STEP);
+        let mut slots = self.slots.borrow_mut();
+        let n = slots.len();
+        assert!(tokens.len() == n && positions.len() == n && live.contains(&true));
+        // An idle slot does not make the step attend further than a live one does.
+        let furthest = (0..n).filter(|&s| live[s]).map(|s| positions[s]).max();
+        assert_eq!(positions.iter().copied().max(), furthest);
+        if failed.is_err() {
+            // Nothing is known of the slots after a step that failed.
+            slots.iter_mut().for_each(|s| s.fill(UNWRITTEN));
+        }
+        failed?;
+        let mut one = self.staging.borrow_mut();
+        let caches = if self.one_cache {
+            &mut *one
+        } else {
+            &mut *slots
+        };
+        for s in 0..n {
+            let (mut to, mut at) = (s, positions[s]);
+            match self.bug {
+                Some(Bug::SwappedSlots) if s < 2 && n > 1 => to = 1 - s,
+                Some(Bug::PositionOff) => at = (at + 1) % self.max_len,
+                Some(Bug::DummyInANeighbour) if !live[s] => to = (s + 1) % n,
+                _ => {}
+            }
+            caches[to][at] = tokens[s];
+        }
+        if self.bug == Some(Bug::DummyInStaging) {
+            for s in (0..n).filter(|&s| !live[s]) {
+                one[0][positions[s]] = tokens[s];
+            }
+            return self.choose(&slots, positions, picks);
+        }
+        self.choose(caches, positions, picks)
+    }
+}
+
+impl Script {
+    fn choose(
+        &self,
+        caches: &[Vec<i32>],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<i32>, GenerateError> {
+        let mut shared: Option<Draws> = None;
+        let mut next = Vec::new();
+        for (s, pick) in picks.iter_mut().enumerate() {
+            next.push(match pick {
+                // An idle slot's choice: a token that would show, were it used.
+                None => 1_000_000,
+                Some(p) if self.bug == Some(Bug::SharedDraws) => {
+                    let draws = shared.get_or_insert_with(|| p.draws.clone());
+                    let sampler = p.sampler;
+                    next_token(&caches[s][..=positions[s]], &mut Pick { sampler, draws })
+                }
+                Some(p) => next_token(&caches[s][..=positions[s]], p),
+            });
+        }
+        Ok(next)
+    }
+}
+
+/// A request to make.
+#[derive(Clone, Debug)]
+struct Ask {
+    prompt: Vec<u32>,
+    max_tokens: usize,
+    sampler: Sampler,
+}
+
+/// A prompt of `n` tokens that no other seed gives.
+fn ask(seed: u32, n: usize, max_tokens: usize) -> Ask {
+    let token = |i: u32| (seed.wrapping_mul(31) ^ i.wrapping_mul(2_654_435_761)) % 50_000;
+    let sampler = match seed % 3 {
+        0 => Sampler::Greedy,
+        s => Sampler::Sample {
+            temperature: s as f32,
+            top_k: None,
+            top_p: None,
+            seed: u64::from(seed),
+        },
+    };
+    Ask {
+        prompt: (0..n as u32).map(token).collect(),
+        max_tokens,
+        sampler,
+    }
+}
+
+impl Ask {
+    fn job(&self) -> (Job, UnboundedReceiver<Event>) {
+        let (events, rx) = unbounded_channel();
+        let job = Job {
+            prompt: self.prompt.clone(),
+            max_tokens: self.max_tokens,
+            sampler: self.sampler,
+            stops: vec![STOP],
+            events,
+        };
+        (job, rx)
+    }
+}
+
+/// What `ask` must be answered in a cache of `max_len` positions, whoever else is served.
+fn alone(ask: &Ask, max_len: usize) -> Vec<Event> {
+    let mut rows: Vec<i32> = ask.prompt.iter().map(|&t| t as i32).collect();
+    let mut draws = Draws::new(match ask.sampler {
+        Sampler::Sample { seed, .. } => seed,
+        Sampler::Greedy => 0,
+    });
+    let mut events = Vec::new();
+    while events.len() < ask.max_tokens && rows.len() <= max_len {
+        let mut pick = Pick {
+            sampler: &ask.sampler,
+            draws: &mut draws,
+        };
+        let t = next_token(&rows, &mut pick);
+        if t as u32 == STOP {
+            events.push(Event::End(Finish::Stop));
+            return events;
+        }
+        events.push(Event::Token(t as u32));
+        rows.push(t);
+    }
+    events.push(Event::End(Finish::Length));
+    events
+}
+
+fn drain(rx: &mut UnboundedReceiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// Serve `asks`, all there from the start, and return each one's events.
+fn serve(d: &Script, asks: &[Ask], policy: Policy) -> Vec<Vec<Event>> {
+    let (tx, jobs) = mpsc::channel();
+    let mut rxs = Vec::new();
+    for a in asks {
+        let (job, rx) = a.job();
+        tx.send(job).unwrap();
+        rxs.push(rx);
+    }
+    drop(tx);
+    d.serve(jobs, policy);
+    rxs.iter_mut().map(drain).collect()
+}
+
+fn mixed_asks() -> Vec<Ask> {
+    let lens = [5, 40, 1, 17, 8, 33, 16, 9, 25, 3];
+    lens.iter()
+        .enumerate()
+        .map(|(i, &n)| ask(i as u32 + 1, n, 20 + 3 * i))
+        .collect()
+}
+
+/// From the calls alone: the most chunks between two tokens of one reply (its slot fed at one
+/// position, then at the next), and the most steps between two chunks of one prompt.
+fn waits(calls: &[Call]) -> (usize, usize) {
+    let (mut chunks, mut steps) = (0, 0);
+    for (i, c) in calls.iter().enumerate() {
+        let after = &calls[i + 1..];
+        match c {
+            Call::Step(fed) => {
+                let next = after.iter().position(|c| matches!(c, Call::Step(_)));
+                let Some(between) = next else { continue };
+                let Call::Step(then) = &after[between] else {
+                    unreachable!()
+                };
+                let goes_on = |s: usize| {
+                    let moved = |c: &Call| matches!(c, Call::Commit { slot, .. } if *slot == s);
+                    fed[s].is_some_and(|p| then[s] == Some(p + 1))
+                        && !after[..between].iter().any(moved)
+                };
+                if (0..fed.len()).any(goes_on) {
+                    let chunk = |c: &&Call| matches!(c, Call::Chunk { .. });
+                    chunks = chunks.max(after[..between].iter().filter(chunk).count());
+                }
+            }
+            Call::Chunk {
+                staging,
+                start,
+                last: false,
+                tokens,
+            } => {
+                // The staging cache's next chunk: another prompt's where this one's client left.
+                let next = after
+                    .iter()
+                    .position(|c| matches!(c, Call::Chunk { staging: s, .. } if s == staging))
+                    .filter(|&i| {
+                        matches!(&after[i], Call::Chunk { start: t, .. }
+                            if *t == start + tokens.len())
+                    });
+                let step = |c: &&Call| matches!(c, Call::Step(_));
+                steps = steps.max(after[..next.unwrap_or(0)].iter().filter(step).count());
+            }
+            _ => {}
+        }
+    }
+    (chunks, steps)
+}
+
+#[test]
+fn many_requests_at_once_get_the_replies_each_gets_alone() {
+    // Some short, and some long enough to fill every slot at once.
+    let mut asks = mixed_asks();
+    asks.extend((1..=6).map(|i| talker(1000 * i, 7 * i as usize, 50, 128)));
+    for slots in 1..=4 {
+        for stagings in [&[128][..], &[128, 16]] {
+            for share in [0.0, 0.5] {
+                let d = Script::new(slots, 8, stagings, 128);
+                let got = serve(&d, &asks, Policy::new(share).unwrap());
+                for (a, got) in asks.iter().zip(got) {
+                    assert_eq!(got, alone(a, 128), "{slots} slots, {stagings:?}: {a:?}");
+                }
+                let most = d.calls.borrow().iter().fold(0, |m, c| match c {
+                    Call::Step(fed) => m.max(fed.iter().flatten().count()),
+                    _ => m,
+                });
+                assert!(most <= slots);
+                assert!(share > 0.0 || most == slots, "{most} of {slots} at once");
+            }
+        }
+    }
+}
+
+/// The controls of every test that compares with [`alone`]: a scheduler's mistakes, made by the
+/// decoder, change some reply.
+#[test]
+fn a_mistake_in_a_slot_a_position_a_commit_or_a_draw_changes_a_reply() {
+    let asks = mixed_asks();
+    for bug in [
+        Bug::SwappedSlots,
+        Bug::PositionOff,
+        Bug::CommitElsewhere,
+        Bug::DummyInANeighbour,
+        Bug::DummyInStaging,
+        Bug::CommitKeepsARow,
+        Bug::SharedDraws,
+    ] {
+        let mut d = Script::new(3, 8, &[64], 64);
+        d.bug = Some(bug);
+        let got = serve(&d, &asks, Policy::default());
+        let wrong = asks.iter().zip(&got).filter(|(a, g)| **g != alone(a, 64));
+        assert!(wrong.count() > 0, "{bug:?} was not seen");
+    }
+}
+
+#[test]
+fn one_slot_whose_cache_is_the_staging_cache_serves_in_turn() {
+    let asks = mixed_asks();
+    let mut d = Script::new(1, 8, &[64], 64);
+    (d.one_cache, d.resumes) = (true, false);
+    for (a, got) in asks.iter().zip(serve(&d, &asks, Policy::default())) {
+        assert_eq!(got, alone(a, 64), "{a:?}");
+    }
+}
+
+/// Where each prompt of `calls` began to be read, in order.
+fn starts(calls: &[Call]) -> Vec<usize> {
+    let mut begins = true;
+    let mut out = Vec::new();
+    for c in calls {
+        if let Call::Chunk { start, last, .. } = c {
+            out.extend(begins.then_some(*start));
+            begins = *last;
+        }
+    }
+    out
+}
+
+/// A conversation's next turn, a document asked about again, a prompt sent twice, and one cut short:
+/// each reads from the last whole chunk it shares with the prompt before it, and is answered as if it
+/// had read all of it.
+#[test]
+fn a_prompt_that_goes_on_from_the_last_one_reads_only_what_is_new() {
+    let first = ask(3, 21, 5);
+    let with = |keep: usize, more: u32| {
+        let mut a = first.clone();
+        a.prompt.truncate(keep);
+        a.prompt.extend((0..more).map(|i| 100 + i));
+        a
+    };
+    let asks = [
+        first.clone(),
+        with(21, 9),
+        with(20, 3),
+        with(20, 3),
+        with(16, 0),
+        ask(4, 21, 5),
+    ];
+    let d = Script::new(1, 8, &[64], 64);
+    let got = serve(&d, &asks, Policy::default());
+    for (a, got) in asks.iter().zip(got) {
+        assert_eq!(got, alone(a, 64), "{a:?}");
+    }
+    // Of 16 tokens all shared the last is still read, for the reply's first token.
+    assert_eq!(starts(&d.calls.take()), [0, 16, 16, 16, 8, 0]);
+}
+
+/// What a failed chunk left is not gone on from, and what the chunks before a leaver's end left is.
+#[test]
+fn a_staging_cache_is_gone_on_from_only_as_far_as_it_is_known() {
+    let a = ask(3, 40, 5);
+    let mut d = Script::new(1, 8, &[64], 64);
+    d.fail = vec![2];
+    let got = serve(&d, &[a.clone(), a.clone()], Policy::default());
+    assert!(failure(&got[0]).1.contains("call 2"));
+    assert_eq!(got[1], alone(&a, 64));
+    assert_eq!(starts(&d.calls.take())[0], 0);
+    let calls = {
+        let d = Script::new(1, 8, &[64], 64);
+        let (tx, jobs) = mpsc::channel();
+        let ((one, gone), (two, mut rx)) = (a.job(), a.job());
+        tx.send(one).unwrap();
+        tx.send(two).unwrap();
+        drop(tx);
+        // The first leaves while its third chunk runs.
+        d.at(2, move || drop(gone));
+        d.serve(jobs, Policy::default());
+        assert_eq!(drain(&mut rx), alone(&a, 64));
+        d.calls.take()
+    };
+    let read: Vec<usize> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Chunk { start, .. } => Some(*start),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(read, [0, 8, 16, 24, 32]);
+}
+
+/// A reply of `n` tokens that no end id cuts short, so a test can count on its length.
+fn talker(from: u32, prompt: usize, n: usize, max_len: usize) -> Ask {
+    (from..from + 10_000)
+        .map(|seed| ask(seed, prompt, n))
+        .find(|a| alone(a, max_len).len() == n + 1)
+        .expect("some reply is that long")
+}
+
+#[test]
+fn a_long_prompt_does_not_stall_the_others_beyond_the_policy() {
+    // A reply under way when a prompt of 40 chunks arrives.
+    let serve_with = |share: f64| {
+        let a = talker(1, 4, 60, 1024);
+        let long = ask(2, 40 * 8, 5);
+        let d = Script::new(2, 8, &[1024], 1024);
+        let (tx, jobs) = mpsc::channel();
+        let (job, mut rx) = a.job();
+        tx.send(job).unwrap();
+        let (job, mut long_rx) = long.job();
+        // Within the first step.
+        d.at(2, move || tx.send(job).unwrap());
+        d.serve(jobs, Policy::new(share).unwrap());
+        assert_eq!(drain(&mut rx), alone(&a, 1024));
+        assert_eq!(drain(&mut long_rx), alone(&long, 1024));
+        let calls = d.calls.take();
+        // While the first reply lasts.
+        let end = calls
+            .iter()
+            .rposition(|c| matches!(c, Call::Step(live) if live[0].is_some()))
+            .unwrap();
+        (waits(&calls[..=end]), calls)
+    };
+    // Half the time: 500 ms of chunk, then 9 steps of 60 ms (540).
+    assert_eq!(serve_with(0.5).0, (1, 9));
+    // No share: one step.
+    assert_eq!(serve_with(0.0).0, (1, 1));
+    // Three quarters: 1,500 ms, 25 steps.
+    assert_eq!(serve_with(0.75).0, (1, 25));
+
+    // The control of `waits`: the same calls with the whole prompt done after the first step.
+    let calls = serve_with(0.0).1;
+    let first_step = calls.iter().position(|c| matches!(c, Call::Step(_)));
+    let (mut stalled, rest) = (calls[..=first_step.unwrap()].to_vec(), &calls[3..]);
+    let chunk = |c: &&Call| matches!(c, Call::Chunk { .. });
+    let step = |c: &&Call| matches!(c, Call::Step(_));
+    stalled.extend(rest.iter().filter(chunk).cloned());
+    stalled.extend(rest.iter().filter(step).cloned());
+    assert_eq!(waits(&stalled).0, 40);
+}
+
+#[test]
+fn a_prompt_with_nobody_decoding_is_not_held_up() {
+    let d = Script::new(4, 8, &[1024], 1024);
+    let long = ask(2, 40 * 8, 1);
+    assert_eq!(
+        serve(&d, std::slice::from_ref(&long), Policy::default()),
+        [alone(&long, 1024)]
+    );
+    // One token: 40 chunks, no commit, no step.
+    assert_eq!(d.calls.borrow().len(), 40);
+}
+
+#[test]
+fn a_share_of_all_the_time_is_refused() {
+    for bad in [-0.1, 0.95, 1.0, f64::NAN] {
+        assert!(Policy::new(bad).is_err(), "{bad}");
+    }
+    assert!(Policy::new(Policy::MAX_DECODE_SHARE).is_ok());
+}
+
+#[test]
+fn a_second_staging_cache_lets_a_short_prompt_past_a_long_one() {
+    let long = ask(1, 40 * 8, 5);
+    let short = ask(2, 10, 5);
+    let first_chunks = |stagings: &[usize]| {
+        let d = Script::new(3, 8, stagings, 1024);
+        let got = serve(&d, &[long.clone(), short.clone()], Policy::default());
+        assert_eq!(got, [alone(&long, 1024), alone(&short, 1024)]);
+        let calls = d.calls.take();
+        let at = calls
+            .iter()
+            .position(|c| matches!(c, Call::Chunk { last: true, tokens, .. } if tokens.len() == 2));
+        at.unwrap()
+    };
+    // Its two chunks take turns with the long one's; without the second cache it waits for all 40.
+    assert_eq!(first_chunks(&[1024, 64]), 3);
+    assert!(first_chunks(&[1024]) >= 40);
+}
+
+#[test]
+fn requests_past_the_slots_are_served_in_arrival_order() {
+    // The short one is not let past the long one ahead of it, though the short cache is free.
+    let asks: Vec<Ask> = [20, 9, 100, 7, 30, 6]
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| talker(100 * (i as u32 + 1), n, 12, 256))
+        .collect();
+    for (slots, stagings) in [(1, &[256][..]), (2, &[256]), (1, &[256, 16])] {
+        let d = Script::new(slots, 8, stagings, 256);
+        let got = serve(&d, &asks, Policy::default());
+        for (a, got) in asks.iter().zip(got) {
+            assert_eq!(got, alone(a, 256));
+        }
+        let started: Vec<i32> = d
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Call::Chunk {
+                    start: 0, tokens, ..
+                } => Some(tokens[0]),
+                _ => None,
+            })
+            .collect();
+        let want: Vec<i32> = asks.iter().map(|a| a.prompt[0] as i32).collect();
+        assert_eq!(started, want, "{slots} slots, {stagings:?}");
+    }
+}
+
+/// The number of calls served for `gone`, whose client leaves during call `at`, with a request
+/// waiting for its slot. What the other one is answered is checked.
+fn leaves_at(gone: &Ask, at: usize, seen: usize) -> Vec<Call> {
+    let other = ask(5, 6, 8);
+    let d = Script::new(1, 8, &[256], 256);
+    let (tx, jobs) = mpsc::channel();
+    let (job, mut rx) = gone.job();
+    tx.send(job).unwrap();
+    let (job, mut other_rx) = other.job();
+    tx.send(job).unwrap();
+    drop(tx);
+    let got = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let kept = got.clone();
+    d.at(at, move || kept.replace(drain(&mut rx)).clear());
+    d.serve(jobs, Policy::default());
+    assert_eq!(drain(&mut other_rx), alone(&other, 256));
+    assert_eq!(got.borrow()[..], alone(gone, 256)[..seen]);
+    d.calls.take()
+}
+
+#[test]
+fn a_client_that_leaves_frees_its_slot_at_the_next_call() {
+    let long = talker(1, 80, 50, 256);
+    let starts_other = |c: &Call| matches!(c, Call::Chunk { tokens, .. } if tokens.len() == 6);
+    // During its third chunk of ten, before its first token.
+    let calls = leaves_at(&long, 2, 0);
+    assert!(starts_other(&calls[3]), "{calls:?}");
+    // During its last chunk: its first token goes nowhere and nothing is committed.
+    let calls = leaves_at(&long, 9, 0);
+    assert!(starts_other(&calls[10]), "{calls:?}");
+    // During its commit.
+    let calls = leaves_at(&long, 10, 1);
+    assert!(starts_other(&calls[11]), "{calls:?}");
+    // During its fifth step: four steps' tokens and the prompt's.
+    let calls = leaves_at(&long, 15, 5);
+    assert!(matches!(calls[15], Call::Step(_)));
+    assert!(starts_other(&calls[16]), "{calls:?}");
+}
+
+#[test]
+fn a_client_that_leaves_the_queue_never_takes_a_slot() {
+    let d = Script::new(1, 8, &[64], 64);
+    let (tx, jobs) = mpsc::channel();
+    let asks = [ask(1, 9, 9), ask(2, 9, 9), ask(4, 9, 9)];
+    let mut rxs = Vec::new();
+    for a in &asks {
+        let (job, rx) = a.job();
+        tx.send(job).unwrap();
+        rxs.push(rx);
+    }
+    drop(tx);
+    let second = rxs.remove(1);
+    d.at(0, move || drop(second));
+    d.serve(jobs, Policy::default());
+    assert_eq!(drain(&mut rxs[0]), alone(&asks[0], 64));
+    assert_eq!(drain(&mut rxs[1]), alone(&asks[2], 64));
+    let of_second =
+        |c: &Call| matches!(c, Call::Chunk { tokens, .. } if tokens[0] == asks[1].prompt[0] as i32);
+    assert!(!d.calls.borrow().iter().any(of_second));
+}
+
+#[test]
+fn what_cannot_be_served_is_refused_before_it_waits() {
+    let d = Script::new(1, 8, &[16], 16);
+    let good = talker(1, 4, 13, 16);
+    let bad = [ask(2, 0, 5), ask(3, 17, 5), ask(4, 3, 0)];
+    let mut asks = vec![good.clone()];
+    asks.extend(bad);
+    let (tx, jobs) = mpsc::channel();
+    let mut rxs: Vec<_> = asks
+        .iter()
+        .map(|a| {
+            let (job, rx) = a.job();
+            tx.send(job).unwrap();
+            rx
+        })
+        .collect();
+    drop(tx);
+    let mut refused = rxs.split_off(1);
+    // Refused by the first card call, though the only slot is taken.
+    d.at(0, move || {
+        for (rx, why) in refused.iter_mut().zip(["empty", "17 tokens", "max_tokens"]) {
+            match &drain(rx)[..] {
+                [Event::Failed(e)] => assert!(e.contains(why), "{e}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    d.serve(jobs, Policy::default());
+    // A prompt of 4 and the 13 tokens that 16 positions allow, the last not fed.
+    assert_eq!(drain(&mut rxs[0]), alone(&good, 16));
+    // A prompt that fills the cache gets its one token.
+    let full = talker(1, 16, 1, 16);
+    let d = Script::new(1, 8, &[16], 16);
+    assert_eq!(
+        serve(&d, std::slice::from_ref(&full), Policy::default()),
+        [alone(&full, 16)]
+    );
+}
+
+fn failure(events: &[Event]) -> (&[Event], &str) {
+    match events.split_last() {
+        Some((Event::Failed(e), before)) => (before, e),
+        other => panic!("not a failure: {other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_chunk_or_commit_fails_its_own_request_only() {
+    // Where the second's last chunk and its commit fall, from a run where nothing fails.
+    let asks = [talker(1, 4, 40, 128), ask(2, 10, 9), ask(4, 12, 9)];
+    let clean = Script::new(2, 8, &[128], 128);
+    serve(&clean, &asks, Policy::default());
+    let calls = clean.calls.take();
+    let second_chunk = calls
+        .iter()
+        .position(|c| matches!(c, Call::Chunk { start: 8, tokens, .. } if tokens.len() == 2))
+        .unwrap();
+    assert!(matches!(calls[second_chunk + 1], Call::Commit { .. }));
+    for (at, sent, why) in [
+        (second_chunk, 0, "prefilling the prompt"),
+        (second_chunk + 1, 1, "moving the prompt into its slot"),
+    ] {
+        let mut d = Script::new(2, 8, &[128], 128);
+        d.fail = vec![at];
+        let got = serve(&d, &asks, Policy::default());
+        assert_eq!(got[0], alone(&asks[0], 128));
+        assert_eq!(got[2], alone(&asks[2], 128));
+        let (before, e) = failure(&got[1]);
+        assert_eq!(before, &alone(&asks[1], 128)[..sent]);
+        assert!(e.contains(why) && e.contains(&format!("call {at}")), "{e}");
+    }
+}
+
+#[test]
+fn a_failed_step_fails_every_live_reply_and_no_other() {
+    // Two decode, the third's long prompt is being prefilled, the fourth waits.
+    let asks = [
+        talker(1, 4, 100, 256),
+        talker(500, 5, 100, 256),
+        ask(2, 60, 9),
+        ask(4, 12, 9),
+    ];
+    let clean = Script::new(3, 8, &[256], 256);
+    serve(&clean, &asks, Policy::default());
+    let calls = clean.calls.take();
+    let third = calls
+        .iter()
+        .position(|c| matches!(c, Call::Chunk { start: 24, .. }))
+        .unwrap();
+    assert!(matches!(&calls[third + 1], Call::Step(fed)
+            if fed[0].is_some() && fed[1].is_some() && fed[2].is_none()));
+    let mut d = Script::new(3, 8, &[256], 256);
+    d.fail = vec![third + 1];
+    let got = serve(&d, &asks, Policy::default());
+    for i in [0, 1] {
+        let (before, e) = failure(&got[i]);
+        assert!(!before.is_empty());
+        assert_eq!(before, &alone(&asks[i], 256)[..before.len()]);
+        assert!(e.contains("a decode step failed"), "{e}");
+    }
+    for i in [2, 3] {
+        assert_eq!(got[i], alone(&asks[i], 256), "request {i}");
+    }
+}
+
+#[test]
+fn a_card_that_is_lost_fails_every_request_and_ends() {
+    let asks = mixed_asks();
+    let mut d = Script::new(3, 8, &[64], 64);
+    d.fail = (12..1000).collect();
+    let got = serve(&d, &asks, Policy::default());
+    let failed = got
+        .iter()
+        .filter(|g| matches!(g.last(), Some(Event::Failed(_))));
+    assert!(failed.count() >= asks.len() - 3);
+    assert!(got
+        .iter()
+        .all(|g| matches!(g.last(), Some(Event::Failed(_) | Event::End(_)))));
+}
+
+/// Random traffic: arrivals and departures during any call, any number of slots, chunk sizes, shares
+/// and staging caches. Every reply is the one its request gets alone, or a beginning of it where
+/// the client left; the calls keep the policy's bounds.
+#[test]
+fn random_traffic_gets_the_replies_each_request_gets_alone() {
+    let mut state = 12_345u64;
+    let mut rand = move |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    };
+    let (mut whole, mut left) = (0, 0);
+    for round in 0..300 {
+        let slots = 1 + rand(5);
+        let chunk = [4, 8, 32][rand(3)];
+        let stagings = [&[128][..], &[128, 32], &[128, 128], &[32, 128, 64]][rand(4)];
+        let share = [0.0, 0.3, 0.5, 0.9][rand(4)];
+        let mut d = Script::new(slots, chunk, stagings, 128);
+        // In half the rounds prompts are often one another's beginnings, and go on from them.
+        d.resumes = round % 2 == 0;
+        let (tx, jobs) = mpsc::channel();
+        // A request arrives during a call that is sure to be made: one of the chunks of those before
+        // it that do not leave.
+        let mut sure = 0;
+        let mut asked = Vec::new();
+        for i in 0..1 + rand(12) {
+            let seeds = if d.resumes { 3 } else { 1 << 20 };
+            let a = ask(rand(seeds) as u32, 1 + rand(128), 1 + rand(60));
+            let (job, rx) = a.job();
+            let rx = std::rc::Rc::new(RefCell::new(Some(rx)));
+            let got = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let tx = tx.clone();
+            if i == 0 {
+                tx.send(job).unwrap();
+            } else {
+                d.at(rand(sure), move || tx.send(job).unwrap());
+            }
+            let leaves = i > 0 && rand(3) == 0;
+            if leaves {
+                // It may come after the reply's end: then the reply is whole.
+                let (rx, got) = (rx.clone(), got.clone());
+                d.at(rand(60), move || {
+                    let mut rx = rx.take().unwrap();
+                    got.replace(drain(&mut rx));
+                });
+            } else {
+                sure += match d.resumes {
+                    true => 1,
+                    false => a.prompt.len().div_ceil(chunk),
+                };
+            }
+            asked.push((a, rx, got, leaves));
+        }
+        drop(tx);
+        let policy = Policy::new(share).unwrap();
+        run_by(&d, jobs, policy, &|| d.clock.get());
+        for (a, rx, got, leaves) in asked {
+            let want = alone(&a, 128);
+            if let Some(mut rx) = rx.take() {
+                assert_eq!(drain(&mut rx), want, "round {round}: {a:?}");
+                whole += 1;
+            } else {
+                let got = got.borrow();
+                assert!(leaves && want.starts_with(&got), "round {round}: {a:?}");
+                left += usize::from(got.len() < want.len());
+            }
+        }
+        let (chunks, steps) = waits(&d.calls.take());
+        assert!(chunks <= 1, "round {round}: a stall of {chunks} chunks");
+        // Between two chunks of a prompt every staging cache has at most one turn.
+        let owed = (CHUNK + COMMIT).mul_f64(share / (1.0 - share));
+        let a_turn = (owed.as_nanos().div_ceil(STEP.as_nanos()) as usize).max(1);
+        let most = a_turn * stagings.len();
+        assert!(steps <= most, "round {round}: {steps} steps, not {most}");
+    }
+    assert!(whole > 800 && left > 100, "{whole} whole, {left} cut short");
+}

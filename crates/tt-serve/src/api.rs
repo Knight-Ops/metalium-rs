@@ -11,7 +11,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -38,13 +39,19 @@ pub struct AppState {
     pub created: u64,
 }
 
+/// Bytes of a request's body a position of the context: a token's text is a few, six times as many
+/// where a client escapes it (`\u0434`).
+const BODY_BYTES_A_TOKEN: usize = 64;
+
 /// The server's routes over `state`.
 pub fn router(state: Arc<AppState>) -> Router {
+    let body = DefaultBodyLimit::max((1 << 20) + state.max_len * BODY_BYTES_A_TOKEN);
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .layer(body)
         .with_state(state)
 }
 
@@ -181,7 +188,8 @@ struct ChatRequest {
     messages: Vec<Value>,
     tools: Option<Value>,
     response_format: Option<Value>,
-    /// OpenAI's reasoning control; passed to the chat template (Inkling 2 and Qwen4 read it).
+    /// OpenAI's reasoning control; passed to the chat template (Inkling 2, Qwen4 and Muse Glimmer
+    /// read it).
     reasoning_effort: Option<Value>,
     /// Not OpenAI's (vLLM's): variables for the chat template, e.g. Qwen3.5's `enable_thinking`.
     chat_template_kwargs: Option<Map<String, Value>>,
@@ -197,8 +205,15 @@ struct CompletionRequest {
     best_of: Option<usize>,
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
-    serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("the request body: {e}")))
+/// A request's body, or why it could not be read.
+type Body = Result<Bytes, BytesRejection>;
+
+fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiError> {
+    let body = body.map_err(|e| ApiError {
+        status: e.status(),
+        ..ApiError::invalid(format!("the request body: {}", e.body_text()))
+    })?;
+    serde_json::from_slice(&body).map_err(|e| ApiError::invalid(format!("the request body: {e}")))
 }
 
 /// A request's generation settings, checked.
@@ -586,7 +601,12 @@ fn streamed(
             return;
         }
         loop {
-            match p.on(rx.recv().await) {
+            // The client may leave before a token comes (in the queue, during a long prefill).
+            let event = tokio::select! {
+                e = rx.recv() => e,
+                () = tx.closed() => return,
+            };
+            match p.on(event) {
                 Step::More(d) => {
                     // The client left (checked each token: a reply's markup sends nothing):
                     // dropping `rx` ends the engine's run.
@@ -624,9 +644,9 @@ fn streamed(
         .into_response())
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
-        let r: ChatRequest = parse(&body)?;
+        let r: ChatRequest = parse(body)?;
         let settings = r.common.settings(&state, usize::MAX)?;
         if r.messages.is_empty() {
             return Err(ApiError::invalid("messages is empty"));
@@ -667,9 +687,9 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
     .unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
-        let r: CompletionRequest = parse(&body)?;
+        let r: CompletionRequest = parse(body)?;
         // OpenAI's default for this endpoint.
         let settings = r.common.settings(&state, 16)?;
         if r.echo == Some(true) {
@@ -695,7 +715,7 @@ async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
         };
         let prompt = state
             .text
-            .encode(&text)
+            .raw_ids(&text)
             .map_err(|e| ApiError::server(e.to_string()))?;
         if settings.stream {
             streamed(state, Shape::Text, prompt, true, settings)

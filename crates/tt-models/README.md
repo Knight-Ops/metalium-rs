@@ -15,7 +15,7 @@ cargo xtask fetch-weights --model resnet18
 cargo xtask fetch-weights --model qwen3.5-4b   # rungs 5-7 only by name (on_request): 9.3,
                                                # 15.9 and 27.2 GB
 cargo xtask fetch-weights --model qwen4-35b-a3b  # rung 8, 60.2 GB (on_request)
-cargo xtask fetch-weights --model muse-glimmer-1.5  # 59.6 GB (on_request; host only so far,
+cargo xtask fetch-weights --model muse-glimmer-1.5  # 59.6 GB (on_request; two cards,
                                                  # docs/plans/muse-glimmer.md)
 ```
 
