@@ -101,6 +101,7 @@ impl Kind {
             | op::FILL_HALFWORDS
             | op::FILL
             | op::INDEX_PICK
+            | op::COMPACT
             | op::TILIZE
             | op::UNTILIZE => Kind::Copy,
             op::CB | op::SHARED | op::RELEASED | op::CREDIT | op::WAIT_CREDIT => Kind::Credit,

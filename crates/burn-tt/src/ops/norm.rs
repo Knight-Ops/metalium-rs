@@ -103,7 +103,19 @@ fn norm_takes_rows_of(x: &TtTensor, cols: usize, width: usize, rows_any: bool) -
             crate::server::elementwise_mode(x.device),
             crate::ElementwiseMode::Matrix { .. }
         )
-        && tt_kernels::sfpu::norm::fits(width)
+        && takes_width(x, cols, width)
+}
+
+/// Whether the session has a statistic for rows of `width` columns of `x`, whose rows are `cols`
+/// wide. One job's where they fit it. Wider whole rows are read packed where there is one (the same
+/// sum, bit for bit), and split where there are more: a sum of another order, so the performance
+/// contract's alone (ADR 0008).
+pub(crate) fn takes_width(x: &TtTensor, cols: usize, width: usize) -> bool {
+    tt_kernels::sfpu::norm::fits(width)
+        || (width == cols
+            && tt_kernels::sfpu::norm::splits(cols)
+            && (x.shape().num_elements() == cols
+                || matches!(crate::numerics(x.device), Ok(crate::Numerics::Performance))))
 }
 
 /// Burn's composition on this backend: the norm (one op or Burn's five), then `float_mul` by
@@ -136,7 +148,7 @@ fn rms_norm_bf16(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     let cols = shape[rank - 1];
     let one_op = wide.is_storable()
         && crate::server::supports_dram(wide.device)
-        && tt_kernels::sfpu::norm::fits(cols)
+        && takes_width(&wide, cols, cols)
         && !shape.contains(&0);
     let stat = if one_op {
         let d = plain_dram(&wide);
@@ -442,7 +454,24 @@ fn rms_norm_grouped_composed(x: TtTensor, gamma: TtTensor, group: usize, eps: f3
     TtBackend::float_mul(normed, gamma)
 }
 
-/// [`rms_norm_grouped_native`], else [`rms_norm_grouped_composed`]: charged to an op of its own,
+/// The grouped norm of `x`'s rows where they are some of a wider buffer's columns
+/// ([`rms_norm_heads_native`], a head a group), else `None`.
+fn grouped_in_place(x: &TtTensor, gamma: &TtTensor, group: usize, eps: f32) -> Option<TtTensor> {
+    use burn_backend::ops::FloatTensorOps;
+    let shape = x.shape().to_vec();
+    let cols = *shape.last()?;
+    let wider = |v: crate::views::Strided| v.src.buffer.cols != cols;
+    if !grouped_shape_takes(cols, group) || !x.as_strided().is_some_and(wider) {
+        return None;
+    }
+    let rows = shape.iter().product::<usize>() / cols;
+    let heads = burn_backend::Shape::new([1, rows, cols / group, group]);
+    let y = rms_norm_heads_native(&TtBackend::float_reshape(x.clone(), heads), gamma, eps)?;
+    GROUPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(TtBackend::float_reshape(y, shape.into()))
+}
+
+/// [`grouped_in_place`], else [`rms_norm_grouped_native`], else [`rms_norm_grouped_composed`]: charged to an op of its own,
 /// `rms_norm_grouped`.
 pub(crate) fn rms_norm_grouped_tt(
     x: TtTensor,
@@ -450,6 +479,10 @@ pub(crate) fn rms_norm_grouped_tt(
     group: usize,
     eps: f32,
 ) -> TtTensor {
+    // Columns of a wider buffer (a joined projection's heads): read where they lie, not copied out.
+    if let Some(out) = grouped_in_place(&x, &gamma, group, eps) {
+        return out;
+    }
     let _op = crate::report::enter("rms_norm_grouped", true);
     let out = rms_norm_grouped_native(&x, &gamma, group, eps).unwrap_or_else(|why| {
         refused(&x.shape().to_vec(), group, &why, true);
@@ -628,9 +661,14 @@ pub fn rms_norm_heads_count() -> u64 {
 /// tiles in the same slots: `Session::rms_norm_grouped_blocks_as`). The result is `[n, t, heads,
 /// width]`, a view of a `[n t, heads width]` buffer (token-major, each head its column block).
 ///
-/// `None` (the caller norms as before) on any backend but `TtBackend`, and where the heads are
-/// not such blocks: a width not whole tiles or wider than a statistic job, rows not whole tiles,
-/// a head not starting on a tile, or `x`'s rows not one run of its buffer's rows.
+/// `None` (the caller norms as before) on any backend but `TtBackend` and `Tt`, and where the
+/// heads are not such blocks: a width not whole tiles or wider than a statistic job, rows not
+/// whole tiles, a head not starting on a tile, or `x`'s rows not one run of its buffer's rows.
+///
+/// On `Tt` the shapes alone decide (`heads_shape_takes`): how `x` lies is known only when its
+/// stream runs, and asking would run it. Heads whose shapes qualify are one operation of the
+/// stream; where they then turn out not to be blocks, the operation norms them as the caller would
+/// have (`rms_norm_heads_tt`), the same bits.
 pub fn rms_norm_heads<B: burn_backend::Backend>(
     x: &burn_tensor::Tensor<B, 4>,
     gamma: &burn_tensor::Tensor<B, 1>,
@@ -643,6 +681,25 @@ pub fn rms_norm_heads<B: burn_backend::Backend>(
             .downcast::<T>()
             .ok()
             .map(|b| *b)
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        if (x.dtype(), gamma.dtype()) != (DType::F32, DType::F32)
+            || !heads_shape_takes(x.dims(), gamma.dims()[0])
+        {
+            return None;
+        }
+        let x: Tensor<crate::Tt, 4> = cast(x.clone())?;
+        let g: Tensor<crate::Tt, 1> = cast(gamma.clone())?;
+        let (TensorPrimitive::Float(x), TensorPrimitive::Float(g)) =
+            (x.into_primitive(), g.into_primitive())
+        else {
+            return None;
+        };
+        let y = fused_heads::rms_norm_heads(x, g, eps as f32);
+        return cast(Tensor::<crate::Tt, 4>::from_primitive(
+            TensorPrimitive::Float(y),
+        ));
     }
     if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
         return None;
@@ -658,6 +715,75 @@ pub fn rms_norm_heads<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 4>::from_primitive(
         TensorPrimitive::Float(y),
     ))
+}
+
+/// Whether heads of shape `[n, t, heads, width]` scaled by `gammas` values may be blocks
+/// [`rms_norm_heads`] reads where they lie, as far as shapes say: whole tile rows, whole tile
+/// columns a head within one statistic job, and a scale a column of one head or of every head.
+#[cfg(feature = "fusion")]
+fn heads_shape_takes([n, t, heads, width]: [usize; 4], gammas: usize) -> bool {
+    let rows = n * t;
+    rows > 0
+        && heads > 0
+        && rows % 32 == 0
+        && width > 0
+        && width % 32 == 0
+        && tt_kernels::sfpu::norm::fits(width)
+        && (gammas == width || gammas == heads * width)
+}
+
+/// [`rms_norm_heads_native`], else the norm its callers fall back to on `None`: each head's row by
+/// itself with one scale a head ([`rms_norm_tt`]), the rows token-major in groups with a scale a
+/// column ([`rms_norm_grouped_tt`]).
+#[cfg(feature = "fusion")]
+fn rms_norm_heads_tt(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
+    use burn_backend::ops::FloatTensorOps;
+    if let Some(y) = rms_norm_heads_native(&x, &gamma, eps) {
+        return y;
+    }
+    let shape = x.shape();
+    let [n, t, heads, width] = [shape[0], shape[1], shape[2], shape[3]];
+    if gamma.shape().num_elements() == width {
+        return rms_norm_tt(x, gamma, eps);
+    }
+    let rows = TtBackend::float_reshape(x, [n, t, heads * width].into());
+    let y = rms_norm_grouped_tt(rows, gamma, width, eps);
+    TtBackend::float_reshape(y, shape)
+}
+
+#[cfg(feature = "fusion")]
+pub(crate) mod fused_heads {
+    use burn_fusion::FusionTensor;
+
+    use crate::fusion::{custom, TtFusionRuntime};
+    use crate::TtBackend;
+
+    /// The heads' norm in `Tt`'s fusion stream as one custom operation, run in order with the
+    /// rest.
+    pub(crate) fn rms_norm_heads(
+        x: FusionTensor<TtFusionRuntime>,
+        gamma: FusionTensor<TtFusionRuntime>,
+        eps: f32,
+    ) -> FusionTensor<TtFusionRuntime> {
+        let out = (x.shape.clone(), x.dtype);
+        custom::register(
+            "burn-tt:rms_norm_heads",
+            vec![x, gamma],
+            &[out],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x, gamma], [out]) = desc.as_fixed::<2, 1>();
+                let x = h.get_float_tensor::<TtBackend>(x);
+                let gamma = h.get_float_tensor::<TtBackend>(gamma);
+                h.register_float_tensor::<TtBackend>(
+                    &out.id,
+                    super::rms_norm_heads_tt(x, gamma, eps),
+                );
+            }),
+        )
+        .into_iter()
+        .next()
+        .expect("one output")
+    }
 }
 
 /// Each head's tile-aligned block of `x`'s buffer, `(the view, rows, the blocks' origins)`, or

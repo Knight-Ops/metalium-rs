@@ -140,6 +140,14 @@ impl<B: Backend> Rope<B> {
         }
     }
 
+    /// The tables with each of their single rows `t` times.
+    pub fn repeated(&self, t: usize) -> Self {
+        Self {
+            cos: self.cos.clone().repeat_dim(2, t),
+            sin: self.sin.clone().repeat_dim(2, t),
+        }
+    }
+
     /// The tables, `cos` and `sin` (`sin`'s first half negated).
     pub fn tables(&self) -> (Tensor<B, 4>, Tensor<B, 4>) {
         (self.cos.clone(), self.sin.clone())
@@ -182,6 +190,95 @@ impl<B: Backend> Rope<B> {
     }
 }
 
+/// Positions a coarse row of a [`LongRope`] stands for.
+const LONG_ROPE_STEP: usize = 1024;
+
+/// Rotary tables for positions up to `LONG_ROPE_STEP^2` (1,048,576) held as two tables of 1,024
+/// rows, a position's angle being `(p / 1024) 1024 f + (p mod 1024) f`: a step's rows are made
+/// from one row of each by the angle addition formulas, three products and two sums an element, once
+/// for every layer that shares the base. A table of every position ([`Rope::table`]) would hold
+/// 268 MB at 262,144 positions of 128 dimensions.
+///
+/// The two tables are host data computed in `f64` and rounded once to F32, so a row's error does not
+/// grow with its position: each element is within `8 * 2^-24` of its angle's cosine or sine (two
+/// rounded factors a product, two products, one sum). [`Rope::new`]'s angle, one F32 product, is
+/// off by up to `position * 2^-24` radians: 0.016 at 262,144.
+#[derive(Clone, Debug)]
+pub struct LongRope<B: Backend> {
+    coarse: Rope<B>,
+    fine: Rope<B>,
+}
+
+impl<B: Backend> LongRope<B> {
+    pub fn new(head_dim: usize, theta: f64, device: &B::Device) -> Self {
+        let half = head_dim / 2;
+        let table = |step: usize| {
+            let (mut cos, mut sin) = (Vec::new(), Vec::new());
+            for row in 0..LONG_ROPE_STEP {
+                let angle = |i: usize| {
+                    (row * step) as f64 * theta.powf(-(2.0 * i as f64) / head_dim as f64)
+                };
+                for _ in 0..2 {
+                    cos.extend((0..half).map(|i| angle(i).cos() as f32));
+                }
+                sin.extend((0..half).map(|i| -angle(i).sin() as f32));
+                sin.extend((0..half).map(|i| angle(i).sin() as f32));
+            }
+            let t = |v: Vec<f32>| {
+                Tensor::<B, 4>::from_data(
+                    TensorData::new(v, [1, 1, LONG_ROPE_STEP, head_dim]),
+                    (device, DType::F32),
+                )
+            };
+            Rope {
+                cos: t(cos),
+                sin: t(sin),
+            }
+        };
+        Self {
+            coarse: table(LONG_ROPE_STEP),
+            fine: table(1),
+        }
+    }
+
+    /// The most positions the tables reach.
+    pub const MAX_LEN: usize = LONG_ROPE_STEP * LONG_ROPE_STEP;
+
+    fn joined(coarse: Rope<B>, fine: Rope<B>) -> Rope<B> {
+        // `sin` carries its sign in both tables (`-1` on the first half), so it is on every term of
+        // the sum below and squares away in the cosine's.
+        Rope {
+            cos: coarse.cos.clone() * fine.cos.clone() - coarse.sin.clone() * fine.sin.clone(),
+            sin: coarse.sin * fine.cos + coarse.cos * fine.sin,
+        }
+    }
+
+    fn split(positions: Tensor<B, 1, Int>) -> [Tensor<B, 1, Int>; 2] {
+        let step = LONG_ROPE_STEP as i64;
+        let coarse = positions.clone().div_scalar(step);
+        let fine = positions - coarse.clone().mul_scalar(step);
+        [coarse, fine]
+    }
+
+    /// [`Rope::at`]: `[1, 1, n, head_dim]` for `positions` `[n]`.
+    pub fn at(&self, positions: Tensor<B, 1, Int>) -> Rope<B> {
+        let [coarse, fine] = Self::split(positions);
+        Self::joined(self.coarse.at(coarse), self.fine.at(fine))
+    }
+
+    /// Its tables: the coarse one's and the fine one's cosines and sines.
+    pub fn tables(&self) -> [Tensor<B, 4>; 4] {
+        let ((a, b), (c, d)) = (self.coarse.tables(), self.fine.tables());
+        [a, b, c, d]
+    }
+
+    /// [`Rope::each`]: `[n, 1, 1, head_dim]`, one position a sequence.
+    pub fn each(&self, positions: Tensor<B, 1, Int>) -> Rope<B> {
+        let [coarse, fine] = Self::split(positions);
+        Self::joined(self.coarse.each(coarse), self.fine.each(fine))
+    }
+}
+
 /// The rotary frequencies of a head of `head_dim` whose first `rotated` pairs turn:
 /// `theta^(-2i / head_dim)` for `i < rotated`, zero after. `rotated = head_dim / 2` is the ordinary
 /// embedding; fewer is a partial rotation spread over the whole head, the exponent's denominator
@@ -200,4 +297,41 @@ pub fn frequencies(head_dim: usize, rotated: usize, theta: f64) -> Vec<f32> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_flex::{Flex, FlexDevice};
+
+    /// Every element of a [`LongRope`] row is its angle's cosine or sine within the bound its
+    /// documentation derives, at the start, across a coarse row and at a million; the control, a
+    /// position one off, is far outside it.
+    #[test]
+    fn a_long_rope_s_rows_are_exact_at_every_position() {
+        let (d, theta) = (128, 500_000.0f64);
+        let rope = LongRope::<Flex>::new(d, theta, &FlexDevice);
+        let positions = [0i64, 1, 1023, 1024, 65_537, 262_143, 1_048_575];
+        let rows = rope.at(Tensor::from_data(positions.as_slice(), &FlexDevice));
+        let (cos, sin) = rows.tables();
+        let read = |t: Tensor<Flex, 4>| t.into_data().to_vec::<f32>().unwrap();
+        let (cos, sin) = (read(cos), read(sin));
+        let worst = |off: i64| {
+            let mut worst = 0f64;
+            for (r, p) in positions.iter().enumerate() {
+                for i in 0..d {
+                    let pair = i % (d / 2);
+                    let angle = (p + off) as f64 * theta.powf(-(2.0 * pair as f64) / d as f64);
+                    let sign = if i < d / 2 { -1.0 } else { 1.0 };
+                    worst = worst
+                        .max((cos[r * d + i] as f64 - angle.cos()).abs())
+                        .max((sin[r * d + i] as f64 - sign * angle.sin()).abs());
+                }
+            }
+            worst
+        };
+        let bound = 8.0 * f64::powi(2.0, -24);
+        assert!(worst(0) <= bound, "{:e} > {bound:e}", worst(0));
+        assert!(worst(1) > 0.1, "{}", worst(1));
+    }
 }

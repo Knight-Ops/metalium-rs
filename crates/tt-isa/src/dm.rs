@@ -594,6 +594,13 @@ pub mod op {
     /// writes a result: `[CHECK_FLAGS, slot, rows, cols, 0, ...]`.
     /// Only valid logical lanes are checked; zero reports DOMAIN.
     pub const CHECK_FLAGS: u32 = 0x48;
+    /// NC slides a dense row's chosen datums together, in L1, before it writes them:
+    /// `[COMPACT, flags, keys, ids, count, first, keep, fill]` ([`crate::compact`]). Of the first
+    /// `count` places those whose flag is 1 are kept, in order: their keys to the front of `keys`
+    /// (0: no keys), their ids over `flags` from its front, an id being `ids`' datum at the place
+    /// or, where `ids` is 0, `first` plus the place. The rest of the first `keep` places is `fill`
+    /// among the ids and [`crate::compact::NONE`] among the keys. More kept than `keep` is DOMAIN.
+    pub const COMPACT: u32 = 0x51;
     /// B selects one datum per row using resident I32 indices. All three slots
     /// are in L1: `[INDEX_PICK, indices, source, output, bound, first, rows,
     /// flags]`, `flags` built by [`index_pick_flags`]: the datum's bytes (2 or 4),
@@ -948,6 +955,7 @@ impl Mover {
                     && op != op::WRITE_L1
                     && op != op::WRITE_L1_MCAST
                     && op != op::CHECK_FLAGS
+                    && op != op::COMPACT
                     && !matches!(record::direction(op), Some(record::Direction::Write))
             }
             _ => {
@@ -955,6 +963,7 @@ impl Mover {
                     || op == op::WRITE_L1
                     || op == op::WRITE_L1_MCAST
                     || op == op::CHECK_FLAGS
+                    || op == op::COMPACT
                     || op == op::WAIT
                     || op == op::CB
                     || op == op::CREDIT
@@ -1581,6 +1590,8 @@ pub enum Entry {
     Poke { address: u32, value: u32 },
     /// Device-generated domain flags, checked by the writer before scatter.
     CheckFlags { slot: u32, rows: u32, cols: u32 },
+    /// [`op::COMPACT`].
+    Compact(crate::compact::Compact),
     /// [`op::LAUNCH`]: [`Entry::Kernel`] without the wait.
     Launch {
         generation: u32,
@@ -1688,6 +1699,9 @@ impl Entry {
                 return Err(error::ALIGNMENT);
             }
             return Ok(Entry::CheckFlags { slot, rows, cols });
+        }
+        if w[0] == op::COMPACT {
+            return crate::compact::Compact::decode(w).map(Entry::Compact);
         }
         // The hot path first: a plain read or write is most of every list
         // (`silicon_perf::mover_read_shapes` times it per entry).
@@ -3362,6 +3376,9 @@ mod tests {
         let entries = |at: u32| {
             [
                 [op::CHECK_FLAGS, at, 32, 32, 0, 0, 0, 0],
+                [op::COMPACT, at, local, local, 1024, 0, 512, 0],
+                [op::COMPACT, local, at, local, 1024, 0, 512, 0],
+                [op::COMPACT, local, local, at, 1024, 0, 512, 0],
                 [op::COPY_WORDS, local, at, 16, 4, 4, 0, 0],
                 [op::COPY_WORDS, at, local, 16, 4, 4, 0, 0],
                 [op::COPY_HALFWORDS, local, at, 16, 2, 2, 0, 0],
@@ -3788,6 +3805,7 @@ mod tests {
             op::SKIP_IF,
             op::POKE,
             op::CHECK_FLAGS,
+            op::COMPACT,
             record::SCATTER,
             record::WRITE_RUN,
             record::SCATTER_ROWS,

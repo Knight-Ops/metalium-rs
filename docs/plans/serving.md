@@ -10,6 +10,7 @@ cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct            # ca
 cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct --topology tp:0,1
 cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1  # BFP8 experts
 cargo run -p tt-serve --release -- --model qwen4-35b-a3b                     # a pipeline over cards 0 and 1
+cargo run -p tt-serve --release -- --model muse-glimmer-1.5                  # four users, 256k each, cards 0 and 1
 curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
@@ -19,8 +20,19 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - **One request at a time.** A request is prefilled from position 0 by the model's
   `TracedGenerator` (no cache kept between requests), then decoded a token a step until an end
   id, `max_tokens`, the cache's last position, a `stop` string, or the client leaving. Requests
-  queue behind it. Continuous batching needs `TracedBatch` to take per-sequence positions and
-  slots ([batched-decode.md](batched-decode.md) P2, P4): Tier 2 below.
+  queue behind it. Every model but Muse Glimmer 1.5; several at once needs a decoder with slots (next).
+- **Several requests at once** (`crates/tt-serve/src/slots.rs`): Muse Glimmer 1.5, four slots by default.
+  `slots::run` serves any `SlotDecoder`: prompts go a chunk at a time through a staging cache, are committed
+  into a slot, and one step feeds every slot its own token at its own position, each sampled from its own
+  request's draws. The policy (`slots::Policy`, stated in the module's documentation):
+  - while anyone decodes, at least one step runs between two prefill turns (a chunk; with a prompt's last, its commit
+    too), so the longest gap between two of a reply's tokens is one turn and one step;
+  - decoding gets a share of the time, half by default: a turn of `t` is followed by steps for `t * share / (1 - share)`,
+    and then the next turn runs, so a prompt takes about `1 / (1 - share)` of its time alone;
+  - first come, first served. A request is passed only by one that fits a free staging cache where it does not. A second
+    staging cache, which may be short, is optional: with one, a short prompt waits for the whole of a long one.
+  - A failed chunk or commit fails its request; a failed step fails every live reply (none got a token, and nothing says
+    which caches it wrote), not the waiting ones.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
   benches load it (`tt_serve::models::with_decoder`, which the gates call too).
 - **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;
@@ -32,7 +44,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   of its own after each step trace, at its first sampled pick (~0.6 s on Inkling over two cards),
   and replayed after with the noise, `1 / temperature`, `k` and `p` as inputs: a sampled token
   costs ~1-5 ms more than a greedy one. A `seed` gives the same reply; without one the server seeds
-  from the clock.
+  from the clock. Muse Glimmer's slots draw on the host (`generate::choose_on_host`), each from its own draws; its
+  logits can differ in their last bits with the furthest position of the slots beside it (the global attention's sums
+  are grouped by the length a step attends to), so a seeded reply is the same beside the same lengths.
 - **Text from the checkpoint's own files**, pinned in `PINS.toml`: `tokenizer.json`, the chat
   template (`chat_template.jinja`, else `tokenizer_config.json`'s), and the end ids
   (`eos_token`, `generation_config.json`). The template is rendered as `transformers` renders it
@@ -52,6 +66,15 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   `chat_template_kwargs: {"enable_thinking": false}` turns it off), Inkling 2's
   `<|content_thinking|>` parts (`reasoning_effort` passed to its template). A reply's ids are
   routed by id, then detokenised incrementally, a character never split.
+- **Muse Glimmer 1.5's text** (`Family::Recipients`): each message of a reply has a
+  recipient in its header (`<|start|>assistant to=self<|message|>`). `self` is `reasoning_content`, any other or none is
+  `content`, with a blank line between two messages of one field. `<|eom|>` ends a message, `<|eot|>` the turn. The prompt is
+  the template's flat string, tokenised whole: `transformers`' ids (11 conversations, `reference/glimmer_chat.py`). The template
+  breaks up every `<|` a message holds; what it would let through (template variables, a control token over two content
+  parts) is refused, as are roles it would drop. `reasoning_effort` is `low`, `medium`, `high` or `xhigh` (its default).
+- **A raw prompt starts as the model's tokenizer starts it** (`Text::raw_ids`, `/v1/completions`): Muse Glimmer's
+  beginning-of-text token, nothing for the other models.
+- **A streaming client that leaves before its first token** (queued, or in a long prefill) is noticed at once.
 - **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools`,
   `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several
@@ -95,11 +118,21 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 
 ## Later tiers
 
-- **Tier 2, several users:** continuous batching on batched-decode P2 (per-sequence positions)
-  and P4 (slots); a scheduler; trace persistence or a longer start (a batch-32 build is 27-44 min).
+- **Tier 2, several users:**
+  - [x] The scheduler and its policy (`slots.rs`, host tests over a scripted decoder: `crates/tt-serve/src/slots/tests.rs`).
+  - [x] A model behind `SlotDecoder`: Muse Glimmer 1.5's traced decoder (2026-12-23), four users of 262,144 tokens each on two
+    cards, driven over HTTP ([results](muse-glimmer.md#phase-2-results-2026-12-23-cards-0-and-1)); its silicon gate is
+    `silicon_serve`'s Glimmer test. It passes (`1798039220`, 8,640 positions a slot): greedy replies are
+    the same beside a long prompt, a repeated prompt goes on from its last chunk (13.57 s, then 10.82), a seed repeats.
+  - [x] A prompt goes on from the one its staging cache read last (`SlotDecoder::resumes`): only the tokens after the last
+    whole chunk they share are read.
+  - [ ] The same from a slot, so that several conversations taking turns do not each start over: what it needs is in
+    `slots.rs`' documentation.
+  - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
+    persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's
   `<|content_invoke_tool_json|>` parts are dropped today; Qwen's `<tool_call>` text is content),
-  JSON modes (a logit mask a step), a prefix cache across turns, authentication, metrics.
+  JSON modes (a logit mask a step), a prefix cache for the other models, authentication, metrics.
 
 ## Results
 
@@ -145,10 +178,14 @@ median of two past the first):
 | 32,768 | 13.40 ms | 1,219 ms | 213 s | `1798001294` |
 | 131,072 | 34.80 ms | 2,945 ms | 305 s | `1798001532` |
 
+**The step's column is superseded** (same day, [ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md)): a step now
+reads its chosen keys alone, and four layers take 8.42 ms at 9,216 positions, 8.46 at 24,576 and 8.55 at 131,072 (card 1;
+[log](../learnings/performance-log.md)). The prefill's column stands: a chunk still attends through a mask.
+
 The cost is the configured context's, not the conversation's: these prompts were 8,192 tokens or fewer. The step's
-jump past 24,576 is where `burn_tt::leave_out` stops taking the row (`sfpu::choose::MAX_TILES`, 6 tiles of 1,024
-groups of 4 positions) and the sparse attention's choice falls back to a tournament of sorts; that this is the
-cause is read from the code, not profiled.
+jump past 24,576 was where `burn_tt::leave_out` stops taking the row (`sfpu::choose::MAX_TILES`, 6 tiles of 1,024
+groups of 4 positions) and the sparse attention's choice falls back to a tournament of sorts, as a chunk's still does;
+that this is the cause is read from the code, not profiled.
 
 ### The real server on Qwen4 (2026-12-23)
 
@@ -166,16 +203,17 @@ and `content`, the same seed the same reply, `<|im_end|>` in a message left as t
 an unknown effort, a `presence_penalty` and a prompt past the context.
 
 **At 131,072 positions it runs, with prompt chunks of 1,024 alone** (`--context 128k --chunks 1024`, since the default
-there; same conditions). Loaded in 142.1 s, traces built in 1,563.6 s:
+there; same conditions). With the chosen keys gathered, loaded in 148.7 s, traces built in 1,597.2 s:
 
 | Prompt | First text | Then, a token |
 |---|---|---|
-| 1,048 tokens | 6.14 s | 320.8 ms |
-| 20,448 | 36.84 s | 319.9 ms |
-| 100,048 | 172.23 s | 319.7 ms |
+| 1,048 tokens | 5.82 s | 61.3 ms |
+| 20,448 | 37.30 s | 61.0 ms |
+| 100,048 | 174.52 s | 61.1 ms |
 
-Each reply found the word placed in its prompt. The token's cost is that of the four layers above: 26 ms more for
-their one attention layer, and the whole model has ten.
+Each reply found the word placed in its prompt. Before, a token took 320 ms at every length (6.14, 36.84
+and 172.23 s to the first text): each of the ten attention layers sorted and masked the whole cache. The 24,576-position
+table above was measured before the change too.
 
 Two other choices of chunks were refused while the traces were built, the server exiting with the error:
 - 64, 256 and 1,024: the chunk of 256 found no room on card 0 (`581919104 bytes free, the largest run 252204544`).
@@ -185,6 +223,10 @@ Two other choices of chunks were refused while the traces were built, the server
   each channel.
 
 No length between 24,576 and 131,072 was run on the whole model, nor any longer.
+
+**Stopping the server** (`SIGINT`): it ends the replies under way, then waits for the engine's thread to close the cards
+(`tt_serve::api::serve`). Until 2026-12-23 it exited without waiting. The first job on card 0 after one such exit, and the
+six after it, timed out reading host memory until both cards were reset; that the exit caused it is not proven.
 
 ### Inkling 2 Mini's context on two cards (2026-12-04)
 

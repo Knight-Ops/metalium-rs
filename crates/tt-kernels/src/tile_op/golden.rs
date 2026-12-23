@@ -615,8 +615,8 @@ impl Product {
         // The packed row in FP32 slots whatever its format, as `tensor::pack_row` allocates it.
         let p = operand(&mut alloc, [k / 32, 32], Elem::F32);
         let mut reads = self.reads;
-        // As `Session::matmul_dram` reads a packed `A`: whole tiles of its format.
-        reads.thin &= self.formats[0] == TileFormat::FP32;
+        // As `Session::matmul_dram` reads a packed `A`: whole tiles, but BF16's live rows.
+        reads.thin &= matches!(self.formats[0], TileFormat::FP32 | TileFormat::BF16);
         if self.packed_a {
             reads.packed_a = Some(&p);
         }

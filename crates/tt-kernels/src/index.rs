@@ -255,6 +255,25 @@ pub(crate) fn pick_many_jobs(
 /// so NC writes one out while B reads the next.
 const SELECT_TILES: usize = 24;
 
+/// The tiles of one [`select_taps_jobs`] batch, for an output of `rows` tile rows of `tiles`: a
+/// batch is part of one row. As narrow as gives every unit a batch where the rows alone do not (a
+/// decode step's one row of 64 tiles is 64 batches, not 3: a ragged batch fills its staged tiles'
+/// other rows a word at a time, ~10 us a tile). Narrower where the unit with the most tiles then has
+/// a tenth fewer: 65 rows of 16 on 120 units are 65 batches of 16, one a unit and 55 units idle, or
+/// 1,040 of 1, 9 a unit. A tenth, since each batch reads its indices again and lengthens a trace.
+fn select_width(tiles: usize, rows: usize, units: usize) -> usize {
+    let (rows, units) = (rows.max(1), units.max(1));
+    // The most a unit does, in quarter tiles: a batch's own reads are taken as one.
+    let most = |w: usize| (rows * tiles.div_ceil(w)).div_ceil(units) * (4 * w + 1);
+    let whole = tiles.div_ceil((units / rows).max(1)).clamp(1, SELECT_TILES);
+    let best = (1..=whole).rev().min_by_key(|&w| most(w)).unwrap_or(whole);
+    if 10 * most(best) <= 9 * most(whole) {
+        best
+    } else {
+        whole
+    }
+}
+
 /// Batches a job of [`select_rows_jobs`] may hold before the work is split
 /// over more tiles than there are.
 const SELECT_BATCHES: usize = 64;
@@ -271,13 +290,26 @@ const SELECT_BATCHES: usize = 64;
 ///
 /// `output`'s rows past `n` in its last tile row are zero (the batch's
 /// `FILL`), its columns past `cols` are the table's.
+///
+/// With `block` (2, 4, 8 or 16; 1: as above) an index names that many rows, from a multiple of it
+/// on: `output`, `[n block, table.cols]`, holds block `indices[i]` at rows `i block` on, each block
+/// one read a face of a tile column (`record::select_rows_block`), and an index outside the
+/// table's `table.rows / block` whole blocks is `DOMAIN`.
 pub(crate) fn select_rows_jobs(
     table: &DramTensor,
     indices: &DramTensor,
+    block: usize,
     output: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
-    select_taps_jobs(table, indices, table.rows, output, units)
+    if indices.rows != 1 || !block.is_power_of_two() || block > 16 || table.rows < block {
+        return Err(TensorError::Shape(format!(
+            "blocks of {block} rows of [{}, {}] at [{}, {}] indices: 1, 2, 4, 8 or 16 rows, one \
+             row of indices",
+            table.rows, table.cols, indices.rows, indices.cols
+        )));
+    }
+    select_taps_jobs(table, indices, table.rows / block, block, output, units)
 }
 
 /// Tile columns a [`select_dense_jobs`] batch gathers: each pick's are one 2 KB read.
@@ -916,10 +948,15 @@ pub fn select_taps_cols(table_cols: usize, taps: usize) -> usize {
 /// row's place in the face layout. A batch is one output tile row and up to
 /// [`SELECT_TILES`] of its tiles; it reads the (at most two) index tiles its
 /// taps are in, then one record a tap.
+///
+/// `block` is how many rows an index names (one tap: [`select_blocks_jobs`]), `bound` in blocks. An
+/// output tile row's `32 / block` indices are then part of their tile's row, which `idx_at` is moved
+/// to in the same way.
 pub(crate) fn select_taps_jobs(
     table: &DramTensor,
     indices: &DramTensor,
     bound: usize,
+    block: usize,
     output: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
@@ -930,10 +967,11 @@ pub(crate) fn select_taps_jobs(
         || taps == 0
         || table.rows == 0
         || table.cols == 0
-        || bound < table.rows
-        || bound > trt * 32
-        || bound > i32::MAX as usize
-        || [output.rows, output.cols] != [n, select_taps_cols(table.cols, taps)]
+        || (block > 1 && taps > 1)
+        || bound < table.rows / block
+        || bound * block > trt * 32
+        || bound * block > i32::MAX as usize
+        || [output.rows, output.cols] != [n * block, select_taps_cols(table.cols, taps)]
         || output.elem != table.elem
     {
         return Err(TensorError::Shape(
@@ -957,7 +995,7 @@ pub(crate) fn select_taps_jobs(
             })
         }
     };
-    let aside_bytes = if half {
+    let aside_bytes = if half && block == 1 {
         SELECT_TILES as u64 * 32 * 128
     } else {
         0
@@ -970,7 +1008,8 @@ pub(crate) fn select_taps_jobs(
         64,
         0..1,
     );
-    let aside = half.then(|| req.scratch("row select BF16 aside rows", aside_bytes, 64, 0..1));
+    let aside =
+        (aside_bytes > 0).then(|| req.scratch("row select BF16 aside rows", aside_bytes, 64, 0..1));
     let layout = req
         .plan(crate::l1::arena())
         .map_err(|e| TensorError::Shape(e.to_string()))?;
@@ -981,7 +1020,7 @@ pub(crate) fn select_taps_jobs(
     // check that says so.
     if !tt_isa::l1::DATA.contains(idx, 2 * TILE_SLOT)
         || !tt_isa::l1::DATA.contains(stage, 2 * SELECT_TILES as u64 * TILE_SLOT)
-        || (half && !tt_isa::l1::DATA.contains(aside, aside_bytes))
+        || (aside_bytes > 0 && !tt_isa::l1::DATA.contains(aside, aside_bytes))
     {
         return Err(TensorError::Shape(
             "the row select's slots are outside the data arena".into(),
@@ -989,13 +1028,9 @@ pub(crate) fn select_taps_jobs(
     }
     let ort = output.grid()[0];
     // One batch a tile row of the output and a group of its tap-major tiles: groups narrow
-    // enough for every unit to have one (a decode step's one row of 64 tiles is 64 groups, not
-    // 3), since a ragged batch fills its staged tiles' other rows one word at a time (~10 us a
-    // tile).
+    // enough that the units share the tiles evenly ([`select_width`]).
     let tiles = taps * ct;
-    let width = tiles
-        .div_ceil((units.max(1) / ort.max(1)).max(1))
-        .clamp(1, SELECT_TILES);
+    let width = select_width(tiles, ort, units);
     let groups = tiles.div_ceil(width);
     let table_ref = table.tensor_ref().encode();
     let mut jobs = Vec::new();
@@ -1005,8 +1040,10 @@ pub(crate) fn select_taps_jobs(
             .map(|(b, item)| {
                 let (oi, g) = (item / groups, item % groups);
                 let (k0, k1) = (g * width, ((g + 1) * width).min(tiles));
-                let count = 32.min(n - oi * 32);
+                let count = 32.min(n * block - oi * 32);
                 let first = stage + (b % 2 * SELECT_TILES) as u64 * TILE_SLOT;
+                // The first of this tile row's indices, in the index tile's row.
+                let index_at = tt_isa::dm::face_index(0, oi % block * (32 / block)) as u64 * 4;
                 // The index tile rows this group's taps are in: at most two,
                 // as a group holds at most `SELECT_TILES` < 32 taps.
                 let tile_rows = [k0 / ct / 32, (k1 - 1) / ct / 32];
@@ -1015,7 +1052,7 @@ pub(crate) fn select_taps_jobs(
                     if s == 1 && tr == tile_rows[0] {
                         break;
                     }
-                    let range = indices.tile(tr, oi);
+                    let range = indices.tile(tr, oi / block);
                     read.push([
                         op::READ,
                         range.channel().index() as u32,
@@ -1052,18 +1089,19 @@ pub(crate) fn select_taps_jobs(
                     let row = (q / 16 * 512 + q % 16 * 16) * 4;
                     read.push([
                         record::SELECT_ROWS,
-                        (slot + row) as u32,
-                        count as u32,
+                        (slot + row + index_at) as u32,
+                        (count / block) as u32,
                         bound as u32,
                         j0 as u32,
                         (j1 - j0) as u32,
                         (first + (k - k0) as u64 * TILE_SLOT) as u32,
-                        if half {
-                            record::SELECT_ROWS_BF16
-                                | ((aside / 64) as u32) << record::SELECT_ROWS_ASIDE_SHIFT
-                        } else {
-                            0
-                        },
+                        record::select_rows_block(block as u32)
+                            | if half {
+                                record::SELECT_ROWS_BF16
+                                    | ((aside / 64) as u32) << record::SELECT_ROWS_ASIDE_SHIFT
+                            } else {
+                                0
+                            },
                     ]);
                     read.extend(table_ref);
                     k += j1 - j0;
@@ -1743,6 +1781,26 @@ mod tests {
     /// one unit a batch, and rows named once land whatever order the units run in, neighbouring
     /// rows on different units among them. [`Repeats::LastWins`] keeps one job a column group.
     /// Control: where a row is named by two units, the order shows.
+    #[test]
+    fn a_selects_batches_share_its_tiles_evenly() {
+        // A decode step's row, and more rows than units: as wide as before.
+        assert_eq!(select_width(64, 1, 120), 1);
+        assert_eq!(select_width(16, 1200, 120), 16);
+        assert_eq!(select_width(96, 1200, 120), SELECT_TILES);
+        // The same five batches a row, of 20 each and not four of 24 and one of 4.
+        assert_eq!(select_width(100, 1200, 120), 20);
+        // Rows that leave units idle, and one row more than the units.
+        for (tiles, rows, units) in [(16, 65, 120), (16, 65, 110), (16, 121, 120), (24, 70, 120)] {
+            let w = select_width(tiles, rows, units);
+            let most = (rows * tiles.div_ceil(w)).div_ceil(units) * w;
+            let mean = (rows * tiles).div_ceil(units);
+            assert!(
+                4 * most <= 5 * mean,
+                "{tiles} {rows} {units}: {w}, {most} of {mean}"
+            );
+        }
+    }
+
     #[test]
     fn an_unordered_row_scatter_deals_its_batches_and_no_order_shows() {
         // Rows `r` and `r + 1` are in different batches: a transposed `[32, 8]`.

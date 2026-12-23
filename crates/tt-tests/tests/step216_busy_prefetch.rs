@@ -144,7 +144,8 @@ fn captured<T: tt_device::Transport>(
     (on, early): (bool, bool),
     inputs: &[u64],
 ) -> (Vec<Vec<f32>>, Ranges) {
-    s.write(x, &values(inputs[0], K)).unwrap();
+    let n = x.rows * x.cols;
+    s.write(x, &values(inputs[0], n)).unwrap();
     s.set_busy_prefetch(on);
     s.set_read_ahead_early(early);
     s.begin_trace().unwrap();
@@ -154,7 +155,7 @@ fn captured<T: tt_device::Transport>(
     s.set_read_ahead_early(true);
     let mut runs = vec![s.download(&y).unwrap()];
     for &seed in &inputs[1..] {
-        s.write(x, &values(seed, K)).unwrap();
+        s.write(x, &values(seed, n)).unwrap();
         s.replay(id).unwrap();
         s.sync().unwrap();
         runs.push(s.download(&y).unwrap());
@@ -221,6 +222,66 @@ fn a_products_units_read_their_b_under_the_ops_before_it() {
             s.free(t).unwrap();
         }
     });
+}
+
+/// A batched step's products, four rows in one tile row, `K` streamed in blocks (`[1, 8, 2]` tiles):
+/// each unit's first job reads its first two chunks' `B`, both halves of its ring, under the
+/// element-wise op before. The same bits, fresh and replayed; the lists of both later products, two
+/// records of five entries on each of units 0-3, moved ahead of the op before them; and off, the
+/// control, none is. All of it again with `A` pulled from two of the four units, whose copies are
+/// counted.
+#[test]
+fn a_few_rows_products_read_two_chunks_of_their_b_under_the_ops_before_it() {
+    use tt_kernels::tensor::{BlockStream, Reuse};
+    use tt_kernels::tile_op::reuse::copies;
+    let pull = Reuse::Pull {
+        holders: 2,
+        b_holders: None,
+    };
+    let run = |reuse: Reuse| {
+        with_session(|s| {
+            s.set_spread(Spread::Fixed(4));
+            s.set_operand_reuse(reuse).unwrap();
+            let before = copies();
+            s.set_block_stream(BlockStream::Fixed([1, 8, 2]));
+            let w = [(1, K), (2, K), (3, 256)]
+                .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
+            let x = s.upload(&values(10, 4 * K), 4, K).unwrap();
+            let inputs = [10, 20, 21];
+            let (off, off_ranges) = captured(s, &w, &x, (false, false), &inputs);
+            let (on, on_ranges) = captured(s, &w, &x, (true, false), &inputs);
+            for (i, &seed) in inputs.iter().enumerate() {
+                s.write(&x, &values(seed, 4 * K)).unwrap();
+                let y = forward(s, &w, &x);
+                let want = s.download(&y).unwrap();
+                s.free(y).unwrap();
+                assert_bits(&format!("busy prefetch off, run {i}"), &off[i], &want);
+                assert_bits(&format!("busy prefetch on, run {i}"), &on[i], &want);
+            }
+            assert_eq!(off_ranges.len(), on_ranges.len(), "the same ops");
+            // How much later each op starts on a unit than without: the lists moved in ahead of it, and
+            // the entry each product before it grew by (its first gather's `WAIT`).
+            for u in 0..4 {
+                let shift: Vec<usize> = off_ranges
+                    .iter()
+                    .zip(&on_ranges)
+                    .map(|(a, b)| b[u].start - a[u].start)
+                    .collect();
+                let steps: Vec<usize> = shift.windows(2).map(|p| p[1] - p[0]).collect();
+                let lists = steps.iter().filter(|&&d| d >= 10).count();
+                println!("unit {u}: ops start {shift:?} entries later");
+                assert_eq!(lists, 2, "unit {u}: a list ahead of each element-wise op");
+            }
+            assert_eq!(copies() > before, reuse == pull, "{reuse:?}: `A` copied");
+            s.set_operand_reuse(Reuse::Off).unwrap();
+            s.set_block_stream(BlockStream::Auto);
+            for t in w.into_iter().chain([x]) {
+                s.free(t).unwrap();
+            }
+        })
+    };
+    run(Reuse::Off);
+    run(pull);
 }
 
 /// F4a.2 (`docs/completed-plans/dataflow-compiler.md`): with `Session::set_read_ahead_early`, a unit's list

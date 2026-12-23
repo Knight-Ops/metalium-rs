@@ -1,0 +1,317 @@
+//! Muse Glimmer 1.5 on two cards, tensor parallel, against its reference (docs/plans/muse-glimmer.md).
+
+use burn::tensor::{DType, Int, Tensor, TensorData};
+use burn_flex::{Flex, FlexDevice};
+use burn_tt::Tt;
+use tt_models::glimmer::checkpoint::Checkpoint;
+use tt_models::glimmer::sharded::{SameDevice, ShardedGlimmer};
+use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
+use tt_models::llama::Precision;
+use tt_models::prompt_sets::{agreement, muse_glimmer_1_5::CASES, pearson};
+use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
+
+/// burn-flex's F32 logits at every position that predicts a continuation token, each case in one
+/// teacher-forced pass, each layer read from the checkpoint once.
+fn teacher() -> Vec<Vec<Vec<f32>>> {
+    let (shell, _) = Glimmer::<Flex>::muse_glimmer_1_5(0, Precision::F32, &FlexDevice).unwrap();
+    let forced = |c: &tt_models::prompt_sets::Case| {
+        [c.prompt, &c.continuation[..c.continuation.len() - 1]].concat()
+    };
+    let ids: Vec<Vec<i32>> = CASES.iter().map(forced).collect();
+    let ids: Vec<&[i32]> = ids.iter().map(Vec::as_slice).collect();
+    let layer =
+        |i| Glimmer::<Flex>::muse_glimmer_1_5_layer(i, Precision::F32, &FlexDevice).map(|(l, _)| l);
+    let logits = shell
+        .streamed_logits_of(
+            &ids,
+            MUSE_GLIMMER_1_5.layers,
+            DType::F32,
+            &FlexDevice,
+            layer,
+        )
+        .unwrap();
+    let rows = |(c, logits): (&tt_models::prompt_sets::Case, Tensor<Flex, 2>)| {
+        let [_, vocab] = logits.dims();
+        let flat = logits.into_data().to_vec::<f32>().unwrap();
+        let rows = flat.chunks(vocab).skip(c.prompt.len() - 1);
+        rows.map(<[f32]>::to_vec).collect()
+    };
+    CASES.iter().zip(logits).map(rows).collect()
+}
+
+/// The whole model under the performance contract (BFP8 matrices, BF16 activations, table, keys and
+/// values), teacher-forced over HuggingFace's prompt set: each case's prompt a chunk into the
+/// staging cache and a slot of its own, then the four continuations decoded **at once**, a token of
+/// each a step.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::four_seq"
+)]
+fn four_sequences_on_two_cards_agree_with_transformers() {
+    let flex = tt_ttsim::outside_fork(teacher);
+    with_mesh_pair(whole_grid(), |devices| {
+        for d in devices {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+        }
+        let weights = Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers).unwrap();
+        let model = ShardedGlimmer::<Tt>::new(
+            &MUSE_GLIMMER_1_5,
+            MUSE_GLIMMER_1_5.layers,
+            &weights,
+            &card_storage(),
+            &devices,
+            std::sync::Arc::new(Ethernet),
+        );
+        let g = Traced::new(&model, &Plan::for_context(3840, CASES.len(), &[960])).unwrap();
+        let mut got: Vec<Vec<Vec<f32>>> = Vec::new();
+        for (slot, case) in CASES.iter().enumerate() {
+            got.push(vec![g.chunk_logits(case.prompt, 0).unwrap()]);
+            g.commit(slot).unwrap();
+        }
+        let longest = CASES.iter().map(|c| c.continuation.len()).max().unwrap();
+        for i in 0..longest - 1 {
+            // A finished case's slot goes on with a token at position 0.
+            let going = |c: &&tt_models::prompt_sets::Case| i + 1 < c.continuation.len();
+            let at = |c: &tt_models::prompt_sets::Case| match going(&c) {
+                true => (c.continuation[i], c.prompt.len() + i),
+                false => (0, 0),
+            };
+            let (tokens, positions): (Vec<_>, Vec<_>) = CASES.iter().map(at).unzip();
+            let rows = g.step_logits(&tokens, &positions).unwrap();
+            for ((got, row), case) in got.iter_mut().zip(rows).zip(&CASES) {
+                if going(&case) {
+                    got.push(row);
+                }
+            }
+        }
+        let a = agreement(&CASES, &got, &flex);
+        println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots: {a}");
+        assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{a}");
+        assert!(a.pcc_mean >= PCC, "{a}");
+    });
+}
+
+/// The least agreement held: the rule of the other models' gates (`step269`) with burn-flex in F32,
+/// HuggingFace's own choices, as the baseline.
+const TOP1: f64 = 0.98;
+const TOP5: f64 = 0.98;
+const PCC: f64 = 0.995;
+
+/// The reference's answer to the first case opens so; for a few layers they are any tokens.
+const FORCED: [i32; 6] = [328, 19669, 200023, 2991, 1657, 3168];
+const POSITIONS: usize = 3840;
+const CHUNK: usize = 960;
+
+/// burn-flex's F32 logits of the model's first `depth` layers after `prompt` and after each of
+/// [`FORCED`].
+fn first_layers(depth: usize, prompt: &[i32]) -> Vec<Vec<f32>> {
+    let (model, _) = Glimmer::<Flex>::muse_glimmer_1_5(depth, Precision::F32, &FlexDevice).unwrap();
+    let ids = [prompt, &FORCED].concat();
+    let n = ids.len();
+    let ids = TensorData::new(ids, [1, n]);
+    let hidden = model.hidden(
+        Tensor::from_data(ids, &FlexDevice),
+        &mut model.cache(n, DType::F32, &FlexDevice),
+        DType::F32,
+    );
+    let (width, rows) = (hidden.dims()[2], FORCED.len() + 1);
+    let last = hidden.narrow(1, n - rows, rows);
+    let logits = model.logits(last.reshape([rows, width]));
+    let flat = logits.into_data().to_vec::<f32>().unwrap();
+    let vocab = flat.len() / rows;
+    flat.chunks(vocab).map(<[f32]>::to_vec).collect()
+}
+
+/// The same rows by `model`'s passes run eagerly: the prompt a chunk, then a step a token.
+fn eagerly(model: &ShardedGlimmer<Tt>) -> Vec<Vec<f32>> {
+    let devices = model.devices();
+    let mut cache = model.cache(POSITIONS, 1, CHUNK);
+    let ids = |v: Vec<i32>| -> Vec<Tensor<Tt, 2, Int>> {
+        let data = TensorData::new(v.clone(), [1, v.len()]);
+        let on = devices.iter().map(|d| Tensor::from_data(data.clone(), d));
+        on.collect()
+    };
+    let at = |p: usize| -> Vec<Tensor<Tt, 1, Int>> {
+        let data = TensorData::new(vec![p as i32], [1]);
+        let on = devices.iter().map(|d| Tensor::from_data(data.clone(), d));
+        on.collect()
+    };
+    let read = |parts: Vec<Tensor<Tt, 2>>| -> Vec<f32> {
+        let parts = parts.into_iter().map(|p| p.into_data().convert::<f32>());
+        parts.flat_map(|p| p.to_vec::<f32>().unwrap()).collect()
+    };
+    let prompt = CASES[0].prompt;
+    burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+        let mut padded = prompt.to_vec();
+        padded.resize(CHUNK, 0);
+        let last = at(prompt.len() - 1);
+        let (y, state) = model.chunk(&ids(padded), &at(0), &last, POSITIONS, &cache);
+        cache.set_state(state);
+        let mut got = vec![read(y)];
+        for (i, &token) in FORCED.iter().enumerate() {
+            let own = at(prompt.len() + i);
+            let (y, state) = model.step(&ids(vec![token]), &own, POSITIONS, &cache);
+            cache.set_state(state);
+            got.push(read(y));
+        }
+        got
+    })
+}
+
+/// The same rows by `model`'s traces, `prompt` read a chunk at a time.
+fn traced(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32]) -> Vec<Vec<f32>> {
+    let g = Traced::new(model, plan).unwrap();
+    let mut last = Vec::new();
+    for (i, chunk) in prompt.chunks(CHUNK).enumerate() {
+        last = g.chunk_logits(chunk, i * CHUNK).unwrap();
+    }
+    let mut got = vec![last];
+    for (i, &token) in FORCED.iter().enumerate() {
+        got.extend(g.step_logits(&[token], &[prompt.len() + i]).unwrap());
+    }
+    got
+}
+
+/// The least correlation of `got`'s rows with `want`'s, `-1` where one is not a number.
+fn least(name: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> f64 {
+    let rows = got.iter().zip(want).enumerate().map(|(i, (got, want))| {
+        let bad = got.iter().filter(|x| !x.is_finite()).count();
+        let r = pearson(got, want);
+        println!("{name}, row {i}: correlation {r:.6}, {bad} not finite");
+        if r.is_nan() {
+            -1.0
+        } else {
+            r
+        }
+    });
+    rows.fold(f64::INFINITY, f64::min)
+}
+
+fn whole_grid() -> Config {
+    Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        fidelity: FIDELITY,
+        ..Config::default()
+    }
+}
+
+/// The first layers of the model, both halves on one card and eagerly, each row's logits against
+/// burn-flex's F32 model of as many layers. Layers 0 to 2 slide and 3 is global, so one layer and
+/// four are every kind of layer, and tell the two apart. The answer of so few layers is noise, so
+/// the logits are held by their correlation.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::the_first"
+)]
+fn the_first_layers_on_one_card_are_burn_flex_s() {
+    let depths = [1, 4];
+    let want = tt_ttsim::outside_fork(|| depths.map(|d| first_layers(d, CASES[0].prompt)));
+    with_device(whole_grid(), |d| {
+        for (depth, want) in depths.into_iter().zip(&want) {
+            let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+            let model = ShardedGlimmer::<Tt>::new(
+                &MUSE_GLIMMER_1_5,
+                depth,
+                &weights,
+                &card_storage(),
+                &[d, d],
+                std::sync::Arc::new(SameDevice),
+            );
+            let least = least(&format!("{depth} layers"), &eagerly(&model), want);
+            assert!(least >= PCC, "{least}");
+        }
+    });
+}
+
+/// The first four layers with a half on each card, eagerly and by their traces: what
+/// [`the_first_layers_on_one_card_are_burn_flex_s`] leaves out is the exchange, and the captures.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::four_layers"
+)]
+fn four_layers_on_two_cards_are_burn_flex_s() {
+    let want = tt_ttsim::outside_fork(|| first_layers(4, CASES[0].prompt));
+    with_mesh_pair(whole_grid(), |devices| {
+        for d in devices {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+        }
+        let weights = Checkpoint::muse_glimmer_1_5(4).unwrap();
+        let model = ShardedGlimmer::<Tt>::new(
+            &MUSE_GLIMMER_1_5,
+            4,
+            &weights,
+            &card_storage(),
+            &devices,
+            std::sync::Arc::new(Ethernet),
+        );
+        let eager = least("eager", &eagerly(&model), &want);
+        let traced = least(
+            "traced",
+            &traced(
+                &model,
+                &Plan::for_context(POSITIONS, 1, &[CHUNK]),
+                CASES[0].prompt,
+            ),
+            &want,
+        );
+        assert!(eager >= PCC && traced >= PCC, "{eager} {traced}");
+    });
+}
+
+/// A prompt of 4,797 tokens through the first four layers on both cards, by their traces: past the
+/// sliding layers' window (2,048), round their ring (the window before a chunk, and the chunk), five
+/// chunks with the last one padded, and steps on both sides of position 4,800, where the global layer
+/// goes over to the plan's next length. Against burn-flex, which keeps every position and masks the
+/// window. The controls: each row is nearer burn-flex's answer to the prompt than its answers to two
+/// altered ones, one before the window, which only the global layer sees, and one at the window's far
+/// edge, in rows written before the ring came round.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::a_long"
+)]
+fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
+    // The cases' prompts over and over: ordinary text, no two windows of it alike.
+    let words = CASES.iter().flat_map(|c| c.prompt.iter().copied());
+    let words: Vec<i32> = words.collect();
+    let prompt: Vec<i32> = (0..4797)
+        .map(|i| words[(i + i / 700) % words.len()])
+        .collect();
+    let [want, before, edge] = tt_ttsim::outside_fork(|| {
+        [0..0, 1200..2200, 2800..2900].map(|stretch| {
+            let mut prompt = prompt.clone();
+            prompt[stretch].reverse();
+            first_layers(4, &prompt)
+        })
+    });
+    let plan = Plan::for_context(17_280, 1, &[CHUNK]);
+    assert_eq!(plan.lens, [17_280, 4_800]);
+    with_mesh_pair(whole_grid(), |devices| {
+        for d in devices {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+        }
+        let weights = Checkpoint::muse_glimmer_1_5(4).unwrap();
+        let model = ShardedGlimmer::<Tt>::new(
+            &MUSE_GLIMMER_1_5,
+            4,
+            &weights,
+            &card_storage(),
+            &devices,
+            std::sync::Arc::new(Ethernet),
+        );
+        let got = traced(&model, &plan, &prompt);
+        let least = least("a long prompt", &got, &want);
+        for (i, got) in got.iter().enumerate() {
+            let [own, before, edge] = [&want, &before, &edge].map(|w| pearson(got, &w[i]));
+            println!(
+                "row {i}: {own:.6}; altered before the window {before:.6}, at its edge {edge:.6}"
+            );
+            assert!(own > before && own > edge, "row {i}");
+        }
+        assert!(least >= PCC, "{least}");
+    });
+}

@@ -112,6 +112,30 @@ pub fn resolve_int_tensor(tensor: &burn_fusion::FusionTensor<TtFusionRuntime>) -
     client.resolve_tensor_int::<TtBackend>(tensor.clone())
 }
 
+/// A device tensor as a `Tt` tensor of this thread's stream: what came from outside the stream (the
+/// other card's part of a sum, `crate::mesh_pair::exchange`), for the ops after it to read. The
+/// inverse of [`resolve_float_tensor`].
+#[doc(hidden)]
+pub fn register_float_tensor(
+    native: crate::TtTensor,
+) -> burn_fusion::FusionTensor<TtFusionRuntime> {
+    use burn_backend::TensorMetadata;
+    let client = burn_fusion::get_client::<TtBackend>(&native.device);
+    let (shape, dtype) = (native.shape(), native.dtype());
+    let id = client.register_tensor_handle(crate::TtHandle::Tensor(native));
+    burn_fusion::Client::change_client_float::<TtBackend>(
+        burn_ir::TensorIr {
+            id,
+            shape,
+            dtype,
+            status: burn_ir::TensorStatus::ReadWrite,
+        },
+        client.clone(),
+        client,
+        burn_fusion::stream::StreamId::current(),
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TtOptimizationState {
     AddRelu {

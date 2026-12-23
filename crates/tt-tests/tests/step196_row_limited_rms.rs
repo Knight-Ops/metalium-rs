@@ -142,9 +142,8 @@ fn a_decode_row_s_statistic_reads_it_packed() {
                 for (n, packed) in [true, false].into_iter().enumerate() {
                     s.set_packed_rms(packed);
                     if !packed && !norm::fits(cols) {
-                        // Past one job's tiles the row is refused by name; packed it is not.
-                        let e = s.rms(&a, eps).unwrap_err().to_string();
-                        assert!(e.contains("does not fit"), "{label}: {e}");
+                        // Past one job's tiles the row is split over units, whose sums add in
+                        // another order: `step390_split_row_statistic` holds it to its own model.
                         continue;
                     }
                     let before = s.dataflow_stats().transfer_packets;

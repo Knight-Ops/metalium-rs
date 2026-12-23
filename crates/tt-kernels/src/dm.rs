@@ -1649,7 +1649,7 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
                     Entry::L1Write { .. } | Entry::L1Multicast { .. } if writer => {}
                     // A cross-core channel's credits, either way (`crate::channel`).
                     Entry::Credit { .. } | Entry::WaitCredit { .. } if writer => {}
-                    Entry::CheckFlags { .. } if writer => {}
+                    Entry::CheckFlags { .. } | Entry::Compact(_) if writer => {}
                     _ if writer => return Err(dm::error::OP),
                     _ => {}
                 }

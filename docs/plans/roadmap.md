@@ -139,6 +139,7 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   four layers, 1,024-row chunks: chunk replay -2.25% (-3.24 ms), ~-32 ms at 40 layers ([log](../learnings/performance-log.md#qwen4-35b-a3b-rmsnorms-reading-their-heads-where-they-lie-r1-general-stage-1a-four-layers-kept-2026-12-22-card-1)).
   Killed: the WY op reading `Kd` transposed (step 1b, a mover transpose serializes its chain) and grouped heads read in
   place (stage 2, a lost fusion and moved repacks); stage 3 (two-sided broadcasts) not built, stage 4 nothing left.
+  On `Tt` since 2026-12-23 (it had taken `TtBackend` only): chunk replay -2.5% there ([log](../learnings/performance-log.md#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1)).
   - [ ] Per-layer constants (masks, position grids) computed once a chunk: reuse at capture, sized first.
 - [ ] **More of a chunk's tensors in L1** ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md), "The put-back").
   - [x] The put-back: tensors left out for room go back where they fit (2026-12-20, card 0: Qwen4's four-layer 8k prefill -1.17%, decode -0.28%).
@@ -245,9 +246,10 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         reference's tokens; acceptance measured on burn-flex (no cards).
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
-- [ ] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md), a host-first lane started 2026-12-19):
-  phase 1 (pins, `tt_models::glimmer`, the transformers reference, host gates) on burn-flex, no cards; phase 2 on two
-  cards (BFP8, ~15.4 GB a card) after the plan's backend gaps (GQA without copying K/V, a windowed KV cache).
+- [x] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md)): on two cards, tensor parallel, BFP8,
+  served by `tt-serve` to four users of 262,144 positions each (2026-12-23). GQA attends without copying K/V, sliding
+  layers keep a ring. Open: its speed against the floors (the plan's results), going on from a slot's cache when several
+  conversations take turns.
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
@@ -517,6 +519,16 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   (-0.98%), two **63.5** (-1.06%), the prefill -0.77%; the moves still wait on full barriers for reused slots (row N3). Card B6 (a gate's gain half first) killed, +1.15%. Top three now: the MoE glue folded into one chain op (C4,
   ~-2.7 ms), zero blocks skipped on two cards (C7, -3 to -5 ms), long-context attention as one op (-10 to -18 ms at
   1,024). Found: the prompt chunk's planned capture refused (a plain trace, 2.8x the entries).
+- [ ] **Sparse attention at long context** ([ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md),
+  [how](../learnings/sparse-attention.md)):
+  - [x] A decode step gathers its chosen keys (`tt_models::chosen_keys`), its cost all but level from 9,216 to 131,072
+    positions.
+  - [ ] **A prompt chunk still sorts and masks the whole cache.** Four layers' chunk of 1,024 rows at 131,072 positions
+    replays in 374 ms (`1798040040`), 89 at 9,216 (`1798044979`). `burn_tt::leave_out` ends at 24,576 positions, where the
+    tournament of sorts takes over. Gathering does not fit a chunk (the ADR says why); the choice without the sorts does.
+  - [ ] **Short traces stall at random.** Replays of traces of 1.5 to 3.5 ms take 2 to 3 ms more, often every other one, plain
+    sums' as well as these ops' (card 1, `1798042740`, `step434_wide_top_k`'s probe); not seen under 1.5 ms. The cause
+    is not known. A median can land on it: time short traces by their fastest replay.
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
   256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
   ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by
@@ -757,7 +769,7 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **Silicon gates on a self-hosted nightly runner** (CI runs the simulator only).
 - [ ] **Public API and docs review;** firmware embedding for a crates.io build.
 - [ ] **Upstream PR to `burn-dispatch`;** a `burn-router`/`burn-remote` gate for `BackendIr` (B12 is implemented, its gate never run).
-- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); Qwen4-35B-A3B as a two-card layer pipeline 2026-12-23; a sampled token ~1-5 ms above a greedy one; Tier 2 (scheduler, continuous batching) waits on batched-decode P2/P4.
+- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); Qwen4-35B-A3B as a two-card layer pipeline 2026-12-23; Muse Glimmer 1.5 to four users at once 2026-12-23 (`slots.rs`); a sampled token ~1-5 ms above a greedy one; Tier 2 for the other models waits on batched-decode P2/P4.
   - [x] **Sampling on Inkling 2 Mini took 66.5 s a token on two cards**: profiled (host-staged gathers), `gather`
     made linear and the sampler rebuilt without sorts: 336.7 ms (2026-12-04, [serving.md](serving.md)).
   - [x] **Sampling's `[1, vocab]` row:** folded into dense rows by a native op (`burn_tt::fold_row`, gate
