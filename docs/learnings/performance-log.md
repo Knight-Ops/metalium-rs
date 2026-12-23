@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the fused MoE's pages dealt from the last unit, four layers, kept](#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the round's left-over pages go to the bottom rows, which GDDR serves fastest, not the top ones: the 1,024-row chunk replay 88.92 -> 87.02 ms (-2.1%), real text -1.5%, 2,048 rows -1.3%, decode unmoved |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
 | [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
@@ -619,6 +620,53 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the fused MoE's pages dealt from the last unit, four layers, kept (2026-12-23, card 0)
+
+M2 plan, lever 3B. **What was wrong:** `moe_grouped_fused` deals `ceil(t k / 32) + E` = 512 pages to 120 units in turn, so units 0-30 (and
+119, the last page's) held five and the rest four. Units are numbered from the grid's top row, and with every unit reading GDDR serves the top
+rows slowest ([operating notes](silicon-operating-notes.md#units-reading-gddr-together-are-served-unevenly-two-in-flight-evens-them-2026-10-22-cards-0-and-1)):
+over seven earlier card 0 profiles (`1797967378` to `1797993618`) a page took ~1,000 us in row 0 and ~740 in row 9. The fifth page sat on the
+slowest units. An unused page reads no weights but still gathers and tilizes its rows, runs its kernels and writes, so it costs time too.
+
+**Kept:** page `p` goes to unit `n - 1 - p % n` (`moe_fused::page_unit`). Only who does which page changes; the used pages, a prefix, stay as
+even by count as before. No tuning constant.
+
+Performance contract, four layers, `--profile`, card clock, card 0, matmul blocks pinned (the arms' choices the same), one binary a pair, one
+run an arm; median of 9 chunk replays (5 at 2,048 rows):
+
+| | In turn | From the last unit | Change |
+|---|--:|--:|--:|
+| 1,024-row chunk, cache 9,216, ms (`1798055354` / `1798055469`) | 88.92 | **87.02** | **-1.90 (-2.1%)** |
+| the same, a second pair (`1798056952` / `1798057065`) | 88.89 | 86.99 | -1.90 (-2.1%) |
+| the same, 8,192 tokens of real text (`1798055701` / `1798055818`) | 89.38 | 88.06 | -1.32 (-1.5%) |
+| the same, a second pair (`1798057413` / `1798057529`) | 89.35 | 88.01 | -1.34 (-1.5%) |
+| 2,048-row chunk, cache 10,240, ms (`1798057644` / `1798057925`) | 155.15 | 153.20 | -1.95 (-1.3%) |
+| `Step(9216)`, us (first pair) | 8,571.7 | 8,548.6 | within noise |
+| the op, one layer, us (second pair) | 4,833 | 4,474 | -359 |
+| its units' idle time (second pair) | 23.7% | 13.8% | |
+
+- **Real text has the bench prompt's skew.** Bench prompt / real text (this repository's `dataflow-compiler.md`, tokenised): the layer profiled read
+  1,302.8 / 1,302.6 MB, idle 23.7 / 23.3%, slowest unit 4,833 / 4,827 us. The skew is the grid's, not the routing's.
+- **The model said more.** A page's cost by position, held fixed, gave ~-0.85 ms a layer; the card gave about -0.47. Units contend, so moving work
+  moves the rates. The top row still ends last (4,473 us against 3,383-3,825 in rows 6-9). A deal weighted by position is worth at most
+  another ~0.17 ms a layer by the same model, under 1%, and needs constants of one grid: not built (position weights also lost at decode: H18 / X10,
+  [failed-approaches](failed-approaches.md)).
+
+**What is left needs a decision on the card (not built).** How many pages are used is known only there. Two probes, second pair's setup:
+
+| Probe | Chunk, ms | Against 86.99 |
+|---|--:|--:|
+| Pages from 384 on not dealt at all (`1798057178`; `1798055582` 84.64) | 84.71 | -2.29 (-2.6%) |
+| Pages from 384 on without their gather and tilize (`1798057292`) | 85.98 | -1.01 (-1.2%) |
+
+Both are timing probes with wrong results where more than 384 pages are used. They size the gain, not bound it: a skipped page would keep its
+credits and launches (less gain), and a layer that uses fewer than 384 pages would skip more (the one profiled used ~319, estimated from its bytes). On this commit `SKIP_IF` cannot do either. A dead skip ends only at a `CB` and refuses the `PAIR_CALL` after a page's gather list,
+`TILIZE` is not `dm::skippable`, and no compute role reads `dataflow::gate`. `perf/skip-if` (`e335d791`) has the roles' half but refuses a batch
+whose scatter writes, as `down`'s does.
+
+Gates: `the_pages_left_over_go_to_the_last_units` (host); `step426_moe_fused` 5/5 on ttsim, with its negative controls; card 0 `1798060320`, 19/19: `step426` 6/6 (120 units, bit for bit the
+unfused oracle), `step305_qwen4` 8/8, five single-card `step12_mnist` tests.
 
 ## Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass (2026-12-23, cards 0 and 1)
 
