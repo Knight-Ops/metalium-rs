@@ -131,6 +131,39 @@ whole cache.
 - Over the prompt set's own ids (Qwen3.5's template), 46 of 128 free-running greedy tokens are HuggingFace's before
   the replies part. This is not a gate: agreement is held teacher-forced ([qwen4-35b-a3b.md](qwen4-35b-a3b.md)).
 
+### What a longer context costs Qwen4 (2026-12-23)
+
+Four layers on card 0 (one of them attention; the whole model has ten), performance contract, 1,024-token chunks,
+every step and chunk attending to the whole cache (`qwen4_traced_generation`, one run a length; the prefill is the
+median of two past the first):
+
+| Context | Decode step | 8,192-token prefill | Build | Run |
+|---|---|---|---|---|
+| 9,216 | 8.78 ms | 763 ms | 161 s | `1798000904` |
+| 24,576 | 9.09 ms | 958 ms | 182 s | `1798001088` |
+| 32,768 | 13.40 ms | 1,219 ms | 213 s | `1798001294` |
+| 131,072 | 34.80 ms | 2,945 ms | 305 s | `1798001532` |
+
+The cost is the configured context's, not the conversation's: these prompts were 8,192 tokens or fewer. The step's
+jump past 24,576 is where `burn_tt::leave_out` stops taking the row (`sfpu::choose::MAX_TILES`, 6 tiles of 1,024
+groups of 4 positions) and the sparse attention's choice falls back to a tournament of sorts; that this is the
+cause is read from the code, not profiled.
+
+### The real server on Qwen4 (2026-12-23)
+
+`tt-serve --model qwen4-35b-a3b --context 24k` on cards 0 and 1, requests by HTTP, performance contract, one request a
+row, times seen by the client. Loaded in 108.8 s, traces built in 419.6 s.
+
+| Prompt | First text | Then, a token |
+|---|---|---|
+| 1,041 tokens | 2.22 s | 65.6 ms |
+| 10,041 | 6.73 s | 65.1 ms |
+| 20,441 | 10.84 s | 65.1 ms |
+
+Each answered its question about the prompt correctly. Also checked: a thinking reply split into `reasoning_content`
+and `content`, the same seed the same reply, `<|im_end|>` in a message left as text, a raw completion, and 400s for
+an unknown effort, a `presence_penalty` and a prompt past the context.
+
 ### Inkling 2 Mini's context on two cards (2026-12-04)
 
 `silicon_tp_inkling::probe_context_capacity_on_two_cards`, BFP8 experts over cards 0 and 1, performance
