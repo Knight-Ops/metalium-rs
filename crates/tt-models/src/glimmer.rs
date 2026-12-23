@@ -37,6 +37,10 @@
 //! 2 key/value heads): each key/value head's query heads are folded into its rows
 //! ([`grouped_attention`]), as Llama's fixed-shape step does (docs/plans/muse-glimmer.md, G1).
 
+pub mod checkpoint;
+pub mod sharded;
+pub mod traced;
+
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::activation::{sigmoid, silu};
@@ -602,21 +606,45 @@ impl<B: Backend> Glimmer<B> {
         depth: usize,
         dtype: DType,
         device: &B::Device,
-        mut layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
+        layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
     ) -> Result<Tensor<B, 2>, LoadError> {
+        let mut one = self.streamed_logits_of(&[tokens], depth, dtype, device, layer)?;
+        Ok(one.remove(0))
+    }
+
+    /// [`Glimmer::streamed_logits`] of each of `sequences`, each run by itself through a layer
+    /// before the next layer is read: every layer is read once.
+    pub fn streamed_logits_of(
+        &self,
+        sequences: &[&[i32]],
+        depth: usize,
+        dtype: DType,
+        device: &B::Device,
+        mut layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
+    ) -> Result<Vec<Tensor<B, 2>>, LoadError> {
         let cfg = &self.config;
         assert!(depth <= cfg.layers, "{depth} of {} layers", cfg.layers);
-        let t = tokens.len();
-        let ids = Tensor::from_data(TensorData::new(tokens.to_vec(), [1, t]), device);
-        let rope = self.rope(0, t, dtype, device);
-        let mut x = self.embed(ids, dtype);
+        let mut runs: Vec<_> = sequences
+            .iter()
+            .map(|tokens| {
+                let t = tokens.len();
+                let ids = Tensor::from_data(TensorData::new(tokens.to_vec(), [1, t]), device);
+                (self.rope(0, t, dtype, device), self.embed(ids, dtype))
+            })
+            .collect();
         for i in 0..depth {
             let one = layer(i)?;
-            let mut kv = LayerCache::new(cfg, t, dtype, device);
-            x = one.forward(cfg, i, x, cfg.rope_theta_of(i).map(|_| &rope), 0, &mut kv);
+            for (rope, x) in &mut runs {
+                let mut kv = LayerCache::new(cfg, x.dims()[1], dtype, device);
+                let rope = cfg.rope_theta_of(i).map(|_| &*rope);
+                *x = one.forward(cfg, i, x.clone(), rope, 0, &mut kv);
+            }
         }
-        let x = self.norm.forward(x).reshape([t, cfg.hidden]);
-        Ok(self.logits(x))
+        let logits = |(_, x): (_, Tensor<B, 3>)| {
+            let t = x.dims()[1];
+            self.logits(self.norm.forward(x).reshape([t, cfg.hidden]))
+        };
+        Ok(runs.into_iter().map(logits).collect())
     }
 }
 
@@ -653,14 +681,14 @@ impl<B: Backend> EagerDecoder<B> for Glimmer<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use burn::module::{Module, ModuleMapper, Param};
     use burn::tensor::Distribution;
     use burn_flex::{Flex, FlexDevice};
 
     /// Two sliding layers and a global one, twice; a window shorter than the prompts.
-    const TINY: GlimmerConfig = GlimmerConfig {
+    pub(crate) const TINY: GlimmerConfig = GlimmerConfig {
         hidden: 32,
         heads: 4,
         kv_heads: 2,
@@ -695,16 +723,35 @@ mod tests {
         }
     }
 
-    fn model(cfg: &GlimmerConfig) -> Glimmer<Flex> {
+    pub(crate) fn model(cfg: &GlimmerConfig) -> Glimmer<Flex> {
         <Flex as burn::tensor::backend::Backend>::seed(&FlexDevice, 7);
         Glimmer::<Flex>::new(cfg, cfg.layers, &FlexDevice).map(&mut Redraw)
     }
 
-    fn ids(tokens: &[i32]) -> Tensor<Flex, 2, Int> {
+    pub(crate) fn ids(tokens: &[i32]) -> Tensor<Flex, 2, Int> {
         Tensor::from_data(
             TensorData::new(tokens.to_vec(), [1, tokens.len()]),
             &FlexDevice,
         )
+    }
+
+    impl Glimmer<Flex> {
+        /// A norm's weight by its checkpoint name without `.weight`.
+        pub(crate) fn norm_weight(&self, name: &str) -> Tensor<Flex, 1> {
+            if name == "norm" {
+                return self.norm.weight().expect("the final norm is scaled");
+            }
+            let mut path = name.splitn(3, '.');
+            let l = &self.layers[path.nth(1).unwrap().parse::<usize>().unwrap()];
+            match path.next().unwrap() {
+                "input_layernorm" => &l.input_layernorm,
+                "post_attention_layernorm" => &l.post_attention_layernorm,
+                "pre_feedforward_layernorm" => &l.pre_feedforward_layernorm,
+                "post_feedforward_layernorm" => &l.post_feedforward_layernorm,
+                other => panic!("{other}"),
+            }
+            .weight()
+        }
     }
 
     fn last_logits(model: &Glimmer<Flex>, prompt: &[i32]) -> Vec<f32> {

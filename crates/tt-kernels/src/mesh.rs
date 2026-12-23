@@ -843,7 +843,7 @@ impl<T: Transport> Mesh<T> {
             let t = sent[1 - r];
             let o = self.cards[r]
                 .session
-                .empty(t.rows, t.cols, t.elem)
+                .landing(t.rows, t.cols, t.elem)
                 .map_err(on(r))?;
             out.push(o);
         }
@@ -876,8 +876,11 @@ impl<T: Transport> Mesh<T> {
             self.cards[r].session.drop_twin(o).map_err(on(r))?;
         }
         let descs = [0, 1].map(|c| exchange_desc("mesh exchange", &[sent[c]], &[into[c]]));
+        let both = self.fold.is_none();
         self.run_exchange(&lists, descs)?;
         for r in 0..2 {
+            let session = &mut self.cards[r].session;
+            session.note_exchange(&[sent[r]], both).map_err(on(r))?;
             into[r].set_pad(sent[1 - r].pad());
         }
         self.captured(lists, [0, 1].map(|c| slot_bytes([sent[c]])));
@@ -895,7 +898,7 @@ impl<T: Transport> Mesh<T> {
         let mut out: [Vec<DramTensor>; 2] = Default::default();
         for r in 0..2 {
             for t in sent[1 - r] {
-                match self.cards[r].session.empty(t.rows, t.cols, t.elem) {
+                match self.cards[r].session.landing(t.rows, t.cols, t.elem) {
                     Ok(o) => out[r].push(o),
                     Err(e) => {
                         for (rr, os) in out.into_iter().enumerate() {
@@ -955,7 +958,13 @@ impl<T: Transport> Mesh<T> {
             }
         }
         let descs = [0, 1].map(|c| exchange_desc("mesh exchange", sent[c], into[c]));
+        // Folded exchanges are one op at the fold's end: none says yet where the other card is.
+        let both = self.fold.is_none() && lists.iter().all(|l| !l.is_empty());
         self.run_exchange(&lists, descs)?;
+        for (c, sent) in sent.iter().enumerate() {
+            let session = &mut self.cards[c].session;
+            session.note_exchange(sent, both).map_err(on(c))?;
+        }
         for r in 0..2 {
             for (t, o) in sent[1 - r].iter().zip(into[r]) {
                 o.set_pad(t.pad());

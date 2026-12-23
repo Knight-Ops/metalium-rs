@@ -28,7 +28,9 @@ use tt_isa::isa::Instruction;
 
 use super::kernel::OUT_ROW;
 use super::ops::{greater_fill_in_place, sqrt_program};
-use super::reduce::{accumulate_squares, accumulate_squares_in_order, finish_rows, Axis, ReduceOp};
+use super::reduce::{
+    accumulate_rows, accumulate_squares, accumulate_squares_in_order, finish_rows, Axis, ReduceOp,
+};
 use super::{Format, LReg, LoopPolicy, Program};
 
 /// Most tiles a row may have: its slots fit the data arena and its role programs a program
@@ -38,6 +40,16 @@ pub const MAX_TILES: usize = 128;
 /// Whether a row of `cols` columns is one job.
 pub fn fits(cols: usize) -> bool {
     (1..=MAX_TILES).contains(&cols.div_ceil(32))
+}
+
+/// The tiles of a row one job of a split statistic squares and sums ([`math_part`]). Part of the
+/// result, as the order of a sum is, so fixed by the shape and not by the card's units.
+pub const PART_TILES: usize = 16;
+
+/// Whether a row of `cols` columns takes a split statistic: whole tiles, more of them than one
+/// job takes ([`fits`]), and no more parts than one job does.
+pub fn splits(cols: usize) -> bool {
+    cols % 32 == 0 && !fits(cols) && (cols / 32).div_ceil(PART_TILES) <= MAX_TILES
 }
 
 /// What a row's statistic is, from the folded sum `s` of its `n` columns' squares.
@@ -155,6 +167,29 @@ pub fn math_of(
     (squares, fin)
 }
 
+/// One part of a split statistic ([`splits`]): `tiles` whole tiles' squares summed, tile by tile,
+/// into one tile, its 32 columns not folded. [`math_of_parts`] reads the parts of a row.
+pub fn math_part(tiles: usize, rows: u32) -> Vec<Vec<Instruction>> {
+    (0..tiles)
+        .map(|n| accumulate_squares(n == 0, None, rows))
+        .collect()
+}
+
+/// The statistic of a row of `cols` columns from its `parts` parts' sums ([`math_part`]), added in
+/// order, then folded as [`math_of`] folds: the same squares as an unsplit row's, added in the
+/// order of the parts, so equal to it within the rounding of the sum and not bit for bit.
+pub fn math_of_parts(
+    parts: usize,
+    cols: usize,
+    stat: Statistic,
+    rows: u32,
+) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
+    let sums = (0..parts).map(|n| accumulate_rows(n == 0, rows)).collect();
+    let mut fin = finish_rows(ReduceOp::Sum, Axis::Cols, rows);
+    fin.extend(statistic_of(cols, stat, rows));
+    (sums, fin)
+}
+
 /// [`math`] for one row of `cols` (whole tiles) laid out `[cols / 32, 32]`
 /// (`tensor::pack_row`): its `cols / 1024` tiles' squares summed down their rows in order
 /// ([`accumulate_squares_in_order`]), then row 0 folded and the statistic. The same sums in the
@@ -228,6 +263,46 @@ fn reference_with(
         for r in 0..32.min(rows - 32 * i) {
             out.push(f32::from_bits(t[face_index(r, 0)]));
         }
+    }
+    out
+}
+
+/// What the device computes for `x` by a split statistic ([`splits`]): each part's program, then
+/// the parts', run by the interpreter over each tile row. Padding rows are NaN.
+pub fn reference_split(x: &[f32], rows: usize, cols: usize, stat: Statistic) -> Vec<f32> {
+    use super::interp::Vector;
+    use tt_isa::dm::face_index;
+    assert!(cols % 32 == 0 && x.len() == rows * cols);
+    let per = cols / 32;
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows.div_ceil(32) {
+        let held = 32.min(rows - 32 * i);
+        let mut parts = Vec::new();
+        for first in (0..per).step_by(PART_TILES) {
+            let tiles = PART_TILES.min(per - first);
+            let mut v = Vector::new();
+            for (n, program) in math_part(tiles, held as u32).iter().enumerate() {
+                let mut t = vec![0x7fc0_dead_u32; 1024];
+                for r in 0..held {
+                    for c in 0..32 {
+                        let at = (32 * i + r) * cols + 32 * (first + n) + c;
+                        t[face_index(r, c)] = x[at].to_bits();
+                    }
+                }
+                v.put_tile(super::kernel::A_ROW as usize, &t);
+                v.run(program).unwrap_or_else(|e| panic!("a part: {e}"));
+            }
+            parts.push(v.tile(OUT_ROW as usize));
+        }
+        let (sums, fin) = math_of_parts(parts.len(), cols, stat, held as u32);
+        let mut v = Vector::new();
+        for (part, program) in parts.iter().zip(&sums) {
+            v.put_tile(super::kernel::A_ROW as usize, part);
+            v.run(program).unwrap_or_else(|e| panic!("the parts: {e}"));
+        }
+        v.run(&fin).unwrap_or_else(|e| panic!("statistic: {e}"));
+        let t = v.tile(OUT_ROW as usize);
+        out.extend((0..held).map(|r| f32::from_bits(t[face_index(r, 0)])));
     }
     out
 }
@@ -325,6 +400,50 @@ mod tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// A split statistic is the exact one within the rounding of its sum: the squares are all
+    /// positive, so a sum of `n` of them in any order is within `n - 1` roundings of the exact sum,
+    /// and the longest chain here is a part's tiles, the parts and the 32 columns' fold. The square
+    /// root halves that, and the statistic's own steps (the mean, epsilon, the root) add at most
+    /// four units more. A part left out moves it far past that.
+    #[test]
+    fn a_split_statistic_is_the_exact_one_within_its_sum_s_rounding() {
+        let cols = 32 * 208;
+        assert!(splits(cols) && !splits(4096) && !splits(cols + 1));
+        for rows in [1, 5, 32, 37] {
+            let x: Vec<f32> = values(rows, cols, 7)
+                .into_iter()
+                .map(|v| {
+                    if v.is_finite() && v.abs() < 1e6 {
+                        v
+                    } else {
+                        1.5
+                    }
+                })
+                .collect();
+            let got = reference_split(&x, rows, cols, Statistic::Rms { eps: 1e-5 });
+            let steps = PART_TILES + (cols / 32).div_ceil(PART_TILES) + 32;
+            let bound = (steps as f64 / 2.0 + 4.0) * f64::from(f32::EPSILON);
+            for (r, &got) in got.iter().enumerate() {
+                let row = &x[r * cols..(r + 1) * cols];
+                let sum = |row: &[f32]| row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+                let of = |sum: f64| (sum / cols as f64 + f64::from(1e-5f32)).sqrt();
+                let want = of(sum(row));
+                let off = (f64::from(got) - want).abs() / want;
+                assert!(
+                    off <= bound,
+                    "row {r} of {rows}: {got} against {want}, {off:e}"
+                );
+                if sum(&row[..512]) > 0.0 {
+                    let short = of(sum(&row[512..]));
+                    assert!(
+                        (short - want).abs() / want > bound,
+                        "row {r}: a lost part passes"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

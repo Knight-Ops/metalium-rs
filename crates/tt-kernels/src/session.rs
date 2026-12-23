@@ -623,11 +623,12 @@ fn busy_start(
     if PROBE_BUSY_TOPS.load(std::sync::atomic::Ordering::Relaxed) {
         return own;
     }
-    // The ring's first slot, from the list's own `GATHER` record.
+    // The ring's first slot, from the list's own `GATHER` records.
     let Some(b_at) = capture.units[u].stream[block.clone()]
         .iter()
-        .find(|e| e[0] == tt_isa::dm::record::GATHER)
+        .filter(|e| e[0] == tt_isa::dm::record::GATHER)
         .map(|e| u64::from(e[3]))
+        .min()
     else {
         return last;
     };
@@ -3318,7 +3319,9 @@ pub const MEASURE_RUNS: usize = 5;
 /// same round's or earlier.
 ///
 /// A job is a block a chunk (a gather list, a kernel, a scatter list); every job of the op has
-/// as many chunks, and a group is as many chunks as the longest unit's fit one list.
+/// as many chunks, and a group is as many chunks as the longest unit's fit one list. A unit's first
+/// job may lead with a list read ahead ([`tensor::BUSY_PREFETCH`]), which waits on no unit: where any
+/// does, those lists are a round of their own before the first, a hole on a unit without one.
 #[allow(clippy::type_complexity)]
 fn linked_groups(
     jobs: &[tensor::Job],
@@ -3340,9 +3343,26 @@ fn linked_groups(
         return Ok(None);
     }
     let refuse = |why: &str| Err(TensorError::Shape(format!("a linked op: {why}")));
+    // A job's list read ahead, and its chunks.
+    let split = |job: &'_ [Step]| -> usize {
+        usize::from(
+            matches!(job.first(), Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH),
+        )
+    };
+    let mut leads = false;
     let mut chunks = None;
     let mut widest = 0usize;
-    for job in jobs.iter().filter(|j| !j.is_empty()) {
+    for (j, job) in jobs.iter().enumerate().filter(|(_, j)| !j.is_empty()) {
+        let (lead, job) = job.split_at(split(job));
+        if let Some(Step::List { entries, .. }) = lead.first() {
+            if j >= units {
+                return refuse("a list read ahead of a job not its unit's first");
+            }
+            if entries.iter().any(|e| e[0] == op::WAIT_CREDIT) {
+                return refuse("a list read ahead waits on a unit");
+            }
+            leads = true;
+        }
         if job.len() % 3 != 0 {
             return refuse("a job is not whole chunks");
         }
@@ -3369,6 +3389,10 @@ fn linked_groups(
     let mut out: Vec<Vec<Option<Vec<Step>>>> = vec![Vec::new(); units];
     for (j, job) in jobs.iter().enumerate() {
         let unit = &mut out[j % units];
+        let (lead, job) = job.split_at(split(job));
+        if leads && j < units {
+            unit.push((!lead.is_empty()).then(|| lead.to_vec()));
+        }
         if job.is_empty() {
             unit.extend(std::iter::repeat_with(|| None).take(groups));
             continue;
@@ -4713,6 +4737,31 @@ impl<T: Transport> Session<T> {
         self.dram_state()?
             .alloc
             .uploading(|a| a.unlogged(|a| DramTensor::alloc_elem(a, rows, cols, elem)))
+    }
+
+    /// [`Session::empty`] for what the other card of a mesh sends: in a capture that reuses its
+    /// GDDR, slots no op here can still be using when the other card writes them.
+    pub fn landing(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        self.dram_state()?
+            .alloc
+            .landing(|a| DramTensor::alloc_elem(a, rows, cols, elem))
+    }
+
+    /// An exchange with the other card of a mesh, sending `sent`, queued after every op so far
+    /// ([`Session::landing`]); `both` where each card sends the other something.
+    pub(crate) fn note_exchange(
+        &mut self,
+        sent: &[&DramTensor],
+        both: bool,
+    ) -> Result<(), TensorError> {
+        let sent = sent.iter().map(|t| &t.placement);
+        self.dram_state()?.alloc.note_exchange(sent, both);
+        Ok(())
     }
 
     /// Convert resident F32 data to physically packed BF16 using ties-even.
@@ -13352,7 +13401,10 @@ impl<T: Transport> Session<T> {
     }
 
     /// Each row's `sqrt(mean(a a) + eps)` over its columns, `[rows, 1]`: RMSNorm's statistic,
-    /// one job a tile row (`tensor::sfpu_rms`), bit for bit the ops it replaces.
+    /// one job a tile row (`tensor::sfpu_rms`), bit for bit the ops it replaces. Rows wider than
+    /// one job takes are split (`sfpu::norm::splits`; a single row is read packed instead, still in
+    /// order): their sums are of another order, so not those ops' bits but within the sum's
+    /// rounding of them. The caller chooses that by asking for such a row.
     pub fn rms(&mut self, a: &DramTensor, eps: f32) -> Result<DramTensor, TensorError> {
         let kt = a.cols / 32;
         if self.packed_rms
@@ -13383,11 +13435,121 @@ impl<T: Transport> Session<T> {
             out.set_pad(tensor::Pad::Undefined);
             return Ok(out);
         }
+        if crate::sfpu::norm::splits(a.cols) {
+            let work = tensor::row_statistic_parts(&mut self.dram_state()?.alloc, a)?;
+            let units = self.spread_for(tiles_of(a)).clamp(1, work.jobs.len());
+            let parts = self.execute_on(work, units, RESET_BUDGET)?;
+            parts.set_pad(tensor::Pad::Undefined);
+            let stat = crate::sfpu::norm::Statistic::Rms { eps };
+            let units = self.spread_for(a.grid()[0]);
+            let out = self
+                .dram_state()
+                .and_then(|d| tensor::row_statistic_of_parts(&mut d.alloc, &parts, a.cols, stat))
+                .and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+            self.free(parts)?;
+            let out = out?;
+            out.set_pad(tensor::Pad::Undefined);
+            return Ok(out);
+        }
         let units = self.spread_for(a.grid()[0]);
         let work = tensor::sfpu_rms(&mut self.dram_state()?.alloc, a, eps)?;
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
+    }
+
+    /// `y = x + norm(a + b) scale` over rows, and with `then` (a scale, an epsilon and the result's
+    /// element, F32 or BF16) `norm(y) scale` for the next product: what lies between two products of
+    /// a stream of wide rows, in five passes that write only what a later one reads
+    /// (`crate::sandwich`, which states the contract: not bit for bit those ops composed). `a` and
+    /// `b` F32 or both BF16, `x` F32; the scales `[32, cols]` F32, every row the same.
+    pub fn sum_norm_add(
+        &mut self,
+        [a, b]: [&DramTensor; 2],
+        (scale, eps): (&DramTensor, f32),
+        x: &DramTensor,
+        then: Option<(&DramTensor, f32, tensor::Elem)>,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        let mut spent = Vec::new();
+        let made = self.sum_norm_add_in([a, b], (scale, eps), x, then, &mut spent);
+        for t in spent {
+            self.free(t)?;
+        }
+        made
+    }
+
+    /// [`Session::sum_norm_add`], leaving in `spent` what is freed after it, made or not.
+    fn sum_norm_add_in(
+        &mut self,
+        parts: [&DramTensor; 2],
+        (scale, eps): (&DramTensor, f32),
+        x: &DramTensor,
+        then: Option<(&DramTensor, f32, tensor::Elem)>,
+        spent: &mut Vec<DramTensor>,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        use crate::sandwich;
+        let (rows, cols) = (x.rows, x.cols);
+        if rows == 0 || !sandwich::takes(cols) {
+            return Err(TensorError::Shape(format!(
+                "a stream of [{rows}, {cols}]: whole tiles of columns, in few enough parts"
+            )));
+        }
+        let wide = self.spread_for(tiles_of(x));
+        let few = self.spread_for(rows.div_ceil(32));
+        let squares_cols = sandwich::squares_cols(rows, cols);
+        let mut squares = |s: &mut Self| -> Result<usize, TensorError> {
+            let alloc = &mut s.dram_state()?.alloc;
+            let t = DramTensor::alloc_elem(alloc, rows, squares_cols, tensor::Elem::F32)?;
+            t.set_pad(tensor::Pad::Undefined);
+            spent.push(t);
+            Ok(spent.len() - 1)
+        };
+        let first = squares(self)?;
+        let second = match then {
+            Some(_) => Some(squares(self)?),
+            None => None,
+        };
+        let work = sandwich::sum(&mut self.dram_state()?.alloc, parts, &spent[first])?;
+        let sum = self.execute_on(work, wide, RESET_BUDGET)?;
+        sum.set_pad(tensor::Pad::Undefined);
+        spent.push(sum);
+        let sum = spent.len() - 1;
+        let work = sandwich::inverse(&mut self.dram_state()?.alloc, &spent[first], cols, eps)?;
+        let inverse = self.execute_on(work, few, RESET_BUDGET)?;
+        inverse.set_pad(tensor::Pad::Undefined);
+        spent.push(inverse);
+        let work = sandwich::scaled_add(
+            &mut self.dram_state()?.alloc,
+            &spent[sum],
+            &spent[sum + 1],
+            scale,
+            x,
+            second.map(|i| &spent[i]),
+        )?;
+        let y = self.execute_on(work, wide, RESET_BUDGET)?;
+        y.set_pad(tensor::Pad::Undefined);
+        let (Some((scale, eps, elem)), Some(second)) = (then, second) else {
+            return Ok((y, None));
+        };
+        let normed = (|| {
+            let work = sandwich::inverse(&mut self.dram_state()?.alloc, &spent[second], cols, eps)?;
+            let inverse = self.execute_on(work, few, RESET_BUDGET)?;
+            inverse.set_pad(tensor::Pad::Undefined);
+            spent.push(inverse);
+            let inverse = &spent[spent.len() - 1];
+            let work = sandwich::scaled(&mut self.dram_state()?.alloc, &y, inverse, scale, elem)?;
+            self.execute_on(work, wide, RESET_BUDGET)
+        })();
+        match normed {
+            Ok(n) => {
+                n.set_pad(tensor::Pad::Undefined);
+                Ok((y, Some(n)))
+            }
+            Err(e) => {
+                self.free(y)?;
+                Err(e)
+            }
+        }
     }
 
     /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)` over its columns,
@@ -14731,9 +14893,9 @@ impl<T: Transport> Session<T> {
             let n = if b_transposed { b.rows } else { b.cols };
             self.note_flops(2 * m as u64 * k as u64 * n as u64, Some(fidelity));
         }
-        // A packed `A` is read as whole tiles of its format.
+        // A block-float `A` is read as whole tiles: a face row of one is not read alone.
         let thin = self.thin_matmul_reads
-            && route.packed_a().is_none()
+            && matches!(route.packed_a(), None | Some(TileFormat::BF16))
             && tensor::thin_rows(m, a_transposed) != 0;
         let resident_a = self.resident_matmul_a;
         let unpack_b = self.unpack_transposed_b;
@@ -14799,6 +14961,9 @@ impl<T: Transport> Session<T> {
         };
         let packed_a = packed.as_ref().or(twin.as_ref());
         let packed_row = packed_a.is_some();
+        // A product of few rows over a long `K`, a batched step's: its units read their first
+        // blocks' `B` ahead as a one-row product's do (`tile_op::lower`), under the ops since the last.
+        let streams = packed_row || (mt == 1 && kt >= THIN_STREAM_K_TILES);
         let stream_k = self.streamed_k;
         let stream_prefetch = self.stream_prefetch;
         let prefetch_units = [self.prefetch_units, self.stream_prefetch_units];
@@ -14862,10 +15027,7 @@ impl<T: Transport> Session<T> {
         type BusyAnchor = Option<(Vec<usize>, Vec<usize>)>;
         let (busy, busy_anchor): (Vec<Option<u64>>, BusyAnchor) = match &self.capture {
             Some(c)
-                if self.busy_prefetch
-                    && packed_a.is_some()
-                    && b_fresh
-                    && !tensor::probing_skip_weights() =>
+                if self.busy_prefetch && streams && b_fresh && !tensor::probing_skip_weights() =>
             {
                 match &c.weight_anchor {
                     Some((_, lens)) => (
@@ -14996,11 +15158,12 @@ impl<T: Transport> Session<T> {
         // This product is the next one's anchor: a unit idle after it can prefetch for that one.
         // It is also the own anchor of each unit whose stream grew in it (a job, a list read
         // ahead), and of each unit that has none yet.
-        if out.is_ok() && packed_a.is_some() {
+        if out.is_ok() && streams {
             let rel = self.barriers;
             if let Some(c) = self.capture.as_mut() {
                 let rel = rel.wrapping_sub(c.barriers_base);
                 let lens: Vec<usize> = c.units.iter().map(|u| u.stream.len()).collect();
+                let lens_all = lens.len();
                 c.unit_anchors.resize(lens.len(), None);
                 for (u, (&len, own)) in lens.iter().zip(&mut c.unit_anchors).enumerate() {
                     if own.is_none() || before.get(u).is_some_and(|&b| len > b) {
@@ -15008,7 +15171,9 @@ impl<T: Transport> Session<T> {
                     }
                 }
                 c.weight_anchor = Some((rel, lens));
-                c.weight_units = units;
+                // Only a one-row product's weights stream on the units past its own, which the ops
+                // after it then leave alone (`Session::spread_for`).
+                c.weight_units = if packed_row { units } else { lens_all };
             }
         }
         let out_twin = match (out_twin, twinned) {
@@ -16231,6 +16396,149 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Attention whose scores are bounded (`attention_bounded::attention_bounded`): `chains`, each
+    /// whole, dealt over the units; where the units are at least twice the chains, each chain's
+    /// blocks cut into as many pieces as that leaves units for
+    /// (`attention_bounded::cut`) and the pieces added up by a second op.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_bounded(
+        &mut self,
+        q: &DramTensor,
+        segments: &[crate::attention_bounded::Segment<'_>],
+        chains: &[crate::attention_bounded::Chain],
+        dims: [usize; 3],
+        out_dims: [usize; 2],
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        use crate::attention_bounded as bounded;
+        let [d, lb, dv] = dims;
+        let g = chains.first().map_or(0, |c| c.q.len());
+        let blocks: usize = chains.iter().map(|c| c.blocks.len() * g).sum();
+        let units = self.spread_for(blocks * (d / 32 + dv / 32) * lb.div_ceil(32));
+        // As many pieces a chain for every chain: the merge takes them together.
+        let shortest = chains.iter().map(|c| c.blocks.len()).min().unwrap_or(0);
+        let pieces = (units / chains.len().max(1)).min(shortest);
+        let mut cut = Vec::new();
+        let mut merges = Vec::new();
+        if pieces > 1 {
+            for (n, c) in chains.iter().enumerate() {
+                let first = n * pieces;
+                for (p, run) in bounded::cut(c.blocks.len(), pieces).into_iter().enumerate() {
+                    cut.push(bounded::Chain {
+                        blocks: c.blocks[run].to_vec(),
+                        partial: Some(first + p),
+                        ..c.clone()
+                    });
+                }
+                merges.push(bounded::Merge {
+                    pieces: (first..first + pieces).collect(),
+                    o: c.o.clone(),
+                });
+            }
+        }
+        let beside = pieces > bounded::MERGED_IN_TURN;
+        let chains = if pieces > 1 { &cut } else { chains };
+        let units = units.min(chains.len()).max(1);
+        let partials = match merges.len() {
+            0 => None,
+            n => {
+                let dims = match beside {
+                    true => [n * g * bounded::partial_cols(dv), pieces * 32],
+                    false => [cut.len() * g * 32, bounded::partial_cols(dv)],
+                };
+                let alloc = &mut self.dram_state()?.alloc;
+                Some(tensor::DramTensor::alloc(alloc, dims[0], dims[1])?)
+            }
+        };
+        let result = (|| {
+            let work = self.dram_state().and_then(|s| {
+                bounded::attention_bounded(
+                    &mut s.alloc,
+                    q,
+                    segments,
+                    chains,
+                    partials.as_ref().map(|t| match beside {
+                        true => bounded::Partials::Beside(t, pieces),
+                        false => bounded::Partials::Rows(t),
+                    }),
+                    dims,
+                    out_dims,
+                    scale,
+                    fidelity,
+                    units,
+                )
+            });
+            let out = self.execute_on(work?, units, budget)?;
+            if let Some(p) = partials.as_ref().filter(|_| beside) {
+                if let Err(e) = self.merge_beside(p, &out, &merges, dv, budget) {
+                    self.free(out)?;
+                    return Err(e);
+                }
+            } else if let Some(p) = &partials {
+                let units = self
+                    .spread_for(merges.len() * g * pieces * (dv / 32 + 1))
+                    .min(merges.len() * g)
+                    .max(1);
+                let merged = bounded::attention_bounded_merge(p, &out, &merges, dv, units)
+                    .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, units, budget));
+                if let Err(e) = merged {
+                    self.free(out)?;
+                    return Err(e);
+                }
+            }
+            Ok(out)
+        })();
+        if let Some(p) = partials {
+            self.free(p)?;
+        }
+        let out = result?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// The merge of a bounded attention's pieces laid side by side: each tile row of `partials`
+    /// summed over its tiles ([`tensor::reduce_split_partials`], in levels of
+    /// [`ROW_CHUNK`](crate::sfpu::reduce::ROW_CHUNK)), then each item's quotient into `out`.
+    fn merge_beside(
+        &mut self,
+        partials: &DramTensor,
+        out: &DramTensor,
+        merges: &[crate::attention_bounded::Merge],
+        dv: usize,
+        budget: u64,
+    ) -> Result<(), TensorError> {
+        let mut level = None;
+        while level.as_ref().unwrap_or(partials).grid()[1] > 1 {
+            let next = tensor::reduce_split_partials(
+                &mut self.dram_state()?.alloc,
+                level.as_ref().unwrap_or(partials),
+                crate::sfpu::reduce::ReduceOp::Sum,
+            )
+            .and_then(|work| {
+                let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                self.execute_on(work, units, budget)
+            });
+            if let Some(l) = level.take() {
+                self.free(l)?;
+            }
+            let next = next?;
+            next.set_pad(tensor::Pad::Undefined);
+            level = Some(next);
+        }
+        let sums = level.as_ref().unwrap_or(partials);
+        let items: usize = merges.iter().map(|m| m.o.len()).sum();
+        let units = self.spread_for(items).clamp(1, items.max(1));
+        let divided =
+            crate::attention_bounded::attention_bounded_divide(sums, out, merges, dv, units)
+                .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, units, budget));
+        if let Some(l) = level {
+            self.free(l)?;
+        }
+        divided.map(|_| ())
+    }
+
     /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
     /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
     /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,
@@ -17341,10 +17649,12 @@ impl<T: Transport> Session<T> {
     /// Under [`tensor::BlockStream::Measured`] and [`tensor::Reuse::Auto`], time a one-tile-row
     /// product of several rows ([`tensor::ThinQuestion`], W3's batched decode) unshared, with
     /// `A` pulled from each of [`tensor::THIN_PULL_HOLDERS`] holders a group, and with `K`
-    /// streamed in each of [`tensor::THIN_BLOCKS`] that fits (review D1), the first time it is
-    /// planned, in [`MEASURE_ROUNDS`] interleaved rounds, and keep the least median for the
-    /// process ([`tensor::thin_measured_choice`]). In a capture only, as
-    /// [`Session::measure_product`]; not on ttsim. A measurement that fails keeps it unshared.
+    /// streamed in each of [`tensor::thin_blocks`] that fits (review D1), alone or with `A` pulled
+    /// from each of [`tensor::THIN_BLOCK_HOLDERS`] holders a group, the first time it is planned, in
+    /// [`MEASURE_ROUNDS`] interleaved rounds, and keep the least median for the process
+    /// ([`tensor::thin_measured_choice`]), less what a block's units could read ahead of it
+    /// ([`tensor::thin_ahead_us`]). In a capture only, as [`Session::measure_product`]; not on
+    /// ttsim. A measurement that fails keeps it unshared.
     #[allow(clippy::too_many_arguments)]
     fn measure_thin(
         &mut self,
@@ -17386,6 +17696,17 @@ impl<T: Transport> Session<T> {
             )
             .is_some()
         };
+        let blocks: Vec<[usize; 3]> = tensor::thin_blocks([q.tiles[1], q.tiles[2]], units)
+            .into_iter()
+            .filter(|&b| fits(b))
+            .collect();
+        let pulled = tensor::THIN_BLOCK_HOLDERS
+            .iter()
+            .filter(|&&h| h < units)
+            .flat_map(|&h| {
+                let pulled = move |&b: &[usize; 3]| Some(tensor::ThinChoice::PulledBlock(b, h));
+                blocks.iter().map(pulled)
+            });
         let candidates: Vec<Option<tensor::ThinChoice>> = std::iter::once(None)
             .chain(
                 tensor::THIN_PULL_HOLDERS
@@ -17393,12 +17714,8 @@ impl<T: Transport> Session<T> {
                     .filter(|&&h| h < units)
                     .map(|&h| Some(tensor::ThinChoice::Pull(h))),
             )
-            .chain(
-                tensor::THIN_BLOCKS
-                    .iter()
-                    .filter(|&&b| fits(b))
-                    .map(|&b| Some(tensor::ThinChoice::Block(b))),
-            )
+            .chain(blocks.iter().map(|&b| Some(tensor::ThinChoice::Block(b))))
+            .chain(pulled)
             .collect();
         let mode_of = |c: Option<tensor::ThinChoice>| match c {
             None => (tensor::BlockStream::Off, tensor::Reuse::Off),
@@ -17412,6 +17729,13 @@ impl<T: Transport> Session<T> {
             Some(tensor::ThinChoice::Block(block)) => {
                 (tensor::BlockStream::Fixed(block), tensor::Reuse::Off)
             }
+            Some(tensor::ThinChoice::PulledBlock(block, holders)) => (
+                tensor::BlockStream::Fixed(block),
+                tensor::Reuse::Pull {
+                    holders,
+                    b_holders: None,
+                },
+            ),
         };
         let timed = self.paused_to_measure("a thin product's reuse", |s| {
             s.unprofiled(|s| {
@@ -17470,10 +17794,34 @@ impl<T: Transport> Session<T> {
         self.count_measured(timed.is_ok(), (n, candidates.len() as u32 - n));
         match timed {
             Ok(timed) => {
-                let choice = timed
+                // In a step, less what its units read ahead of it, where they do (`matmul_dram`'s
+                // `streams`).
+                let ahead = self.busy_prefetch && q.tiles[1] >= THIN_STREAM_K_TILES;
+                let cost =
+                    |(c, us): &(Option<tensor::ThinChoice>, f64)| match c {
+                        Some(
+                            tensor::ThinChoice::Block(b) | tensor::ThinChoice::PulledBlock(b, _),
+                        ) if ahead => us - tensor::thin_ahead_us(&q, *b),
+                        _ => *us,
+                    };
+                let mut ranked = timed.clone();
+                ranked.sort_by(|x, y| cost(x).total_cmp(&cost(y)));
+                let choice = ranked.first().and_then(|t| t.0);
+                let best: Vec<String> = ranked
                     .iter()
-                    .min_by(|x, y| x.1.total_cmp(&y.1))
-                    .and_then(|t| t.0);
+                    .take(5)
+                    .map(|(c, us)| match c {
+                        None => format!("unshared {us:.2}"),
+                        Some(c) => format!("{c:?} {us:.2}"),
+                    })
+                    .collect();
+                eprintln!(
+                    "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {units} units: the \
+                     best with what they read ahead, us without: {}",
+                    q.m,
+                    q.tiles,
+                    best.join("; ")
+                );
                 tensor::note_thin_measured(q, choice, timed);
             }
             Err(e) => {

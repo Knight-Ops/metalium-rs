@@ -574,3 +574,42 @@ fn chunk_replay_host_stages() {
         }
     });
 }
+
+/// `silicon_bench_glimmer::glimmer_half_layers`'s traces: `TT_GEN_LAYERS` (1), `TT_GEN_MAX_LEN`
+/// (1024), `TT_GEN_SLOTS` (1) and `TT_GEN_CHUNKS` (`960`). Every capture must be its plan's: one that is
+/// not runs without L1 residency.
+#[test]
+#[ignore = "a plan: cargo xtask plan --filter glimmer_half_layers"]
+fn glimmer_half_layers() {
+    use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::sharded::ShardedGlimmer;
+    use tt_models::glimmer::traced::{card_storage, Plan, Traced};
+    use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    let number = |key: &str, default: usize| -> usize {
+        std::env::var(key).map_or(default, |v| v.parse().unwrap())
+    };
+    let depth = number("TT_GEN_LAYERS", 1);
+    with_dummy_device(bench_config(), |d| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+        let config = &MUSE_GLIMMER_1_5;
+        let model =
+            ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2);
+        let plan = Plan::for_context(
+            number("TT_GEN_MAX_LEN", 1024),
+            number("TT_GEN_SLOTS", 1),
+            &std::env::var("TT_GEN_CHUNKS").map_or(vec![960], |v| {
+                v.split(',').map(|c| c.parse().unwrap()).collect()
+            }),
+        );
+        let t0 = Instant::now();
+        Traced::new(&model, &plan).unwrap();
+        eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+        let report = burn_tt::startup::report().to_string();
+        eprintln!("{report}");
+        assert!(
+            !report.contains("capture refused"),
+            "a trace without its L1 plan"
+        );
+    });
+}
