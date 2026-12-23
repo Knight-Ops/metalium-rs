@@ -36,6 +36,7 @@ use super::hyper::{write, HyperConnection};
 use super::ple::{NgramContext, NgramHash, NgramRows, NgramTable, PleLayer, SyntheticTable};
 use super::qsa::QsaIndexer;
 use super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+use crate::chosen_keys::ChosenKeys;
 use crate::fp8::bf16;
 use crate::generate::{eager_tokens, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
 use crate::kv_cache::{CacheLayout, FixedCache};
@@ -48,7 +49,8 @@ use crate::moe::{
 use crate::pipeline::{Enter, StagedDecoder};
 use crate::quant::Format;
 use crate::qwen35::{
-    linear, At, GatedAttention, GatedDeltaNet, HybridCache, LayerState, Mlp, Qwen35Config, ToF32,
+    linear, At, GatedAttention, GatedDeltaNet, HybridCache, LayerState, Mlp, Qwen35Config, Reads,
+    ToF32,
 };
 use crate::rope::Rope;
 
@@ -1039,7 +1041,18 @@ impl<B: Backend> Qwen4<B> {
         };
         drop(embed);
         let positions = section::<B>(&dev, "positions");
-        let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len);
+        // The indexers' keys: written every pass of a long cache, the selection computed only
+        // where the pass attends past the dense range.
+        let sparse = len > cfg.dense_limit();
+        // A step's query reads its chosen groups' rows alone ([`ChosenKeys`]); a chunk's rows, each
+        // with its own choice, read the cache under a mask.
+        let c = cfg.indexer_compress;
+        let gathers = sparse
+            && matches!(at, At::Step(_))
+            && cache.index_keys.is_some()
+            && len % c == 0
+            && max_len % c == 0;
+        let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len, !gathers);
 
         // The n-gram layer's state: zeros for a chunk from position 0; a padded chunk's ends at
         // its prompt's last token.
@@ -1062,18 +1075,13 @@ impl<B: Backend> Qwen4<B> {
 
         let kv = cache.hybrid.kv().map_or_else(Vec::new, |kv| kv.state());
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
-        // The indexers' keys: written every pass of a long cache, the selection computed only
-        // where the pass attends past the dense range.
-        let sparse = len > cfg.dense_limit();
         let index = cache.index_keys.as_ref().map(|keys| {
             let write = match &at {
-                At::Step(position) => keys.step_write_within(position.clone(), len),
+                At::Step(position) => keys.step_write_rows(position.clone(), len),
                 // The keys' and values' write's causal mask: the same chunk over the same
                 // positions, not built again.
                 At::Chunk { start, .. } => match &at_all.attend {
-                    Some((attend, _)) => {
-                        keys.chunk_write_sharing(start.clone(), t, len, attend.later())
-                    }
+                    Some(attend) => keys.chunk_write_sharing(start.clone(), t, len, attend.later()),
                     None => keys.chunk_write_within(start.clone(), t, len).0,
                 },
             };
@@ -1091,6 +1099,10 @@ impl<B: Backend> Qwen4<B> {
             };
             own.add_scalar(1).clamp_max(len as i64)
         });
+        let chosen = visible
+            .as_ref()
+            .filter(|_| gathers)
+            .map(|visible| ChosenKeys::new(visible.clone(), len, c, cfg.indexer_budget / c));
         // The groups whose last row the pass writes (6.12): of rows `s .. s + t`, at most
         // `ceil(t / c)` groups from `s / c` on, whatever the alignment, all below the cache's end.
         // Their raw keys' rows and rotary rows, made once a pass. A group the pass touches but
@@ -1098,7 +1110,6 @@ impl<B: Backend> Qwen4<B> {
         // in the dense range they would cost every step (1% of a short one) and nothing reads
         // them, so a generator catches the cache up before the first selecting pass after a dense
         // one ([`FixedShapeDecoder::caught_up`]).
-        let c = cfg.indexer_compress;
         let touched = t.div_ceil(c);
         let groups = index.as_ref().filter(|_| sparse).map(|_| {
             let start = match &at {
@@ -1176,55 +1187,61 @@ impl<B: Backend> Qwen4<B> {
                     kv_at += 2;
                     let index_section = section::<B>(&dev, "attn.index");
                     let (a, b) = (kv[kv_at - 2].clone(), kv[kv_at - 1].clone());
-                    let (write, mask) = at_all
+                    let write = at_all
                         .attend
                         .as_ref()
                         .expect("a write for an attention layer");
-                    let unselected = match (&layer.indexer, &index) {
-                        (Some(indexer), Some((index_write, keys))) => {
-                            let (new, q) = indexer.project(cfg, h.clone(), &at_all.rope, sparse);
-                            let new = index_write.write(keys[index_new.len()].clone(), new);
-                            // The touched groups' keys, written over the cache's where the pass
-                            // selects; the cache's as they are where it does not.
-                            let old = cache.pooled[pooled_new.len()].clone();
-                            let d = cfg.indexer_dim;
-                            let pooled = match &groups {
-                                Some((at, rows, rope)) => {
-                                    let raw = new
-                                        .clone()
-                                        .reshape([max_len, d])
-                                        .select(0, rows.clone())
-                                        .reshape([1, 1, touched * c, d]);
-                                    let fresh =
-                                        indexer.pool(cfg, raw, rope).reshape([touched, 1, d]);
-                                    let [_, _, slots, _] = old.dims();
-                                    old.reshape([slots, 1, d])
-                                        .scatter_nd(at.clone(), fresh, IndexingUpdateOp::Assign)
-                                        .reshape([1, 1, slots, d])
-                                }
-                                None => old,
-                            };
-                            pooled_new.push(pooled.clone());
-                            index_new.push(new);
-                            q.map(|q| {
+                    // The chosen groups' ids, or the mask over the cache.
+                    let (mut ids, mut mask) = (None, None);
+                    if let (Some(indexer), Some((index_write, keys))) = (&layer.indexer, &index) {
+                        let (new, q) = indexer.project(cfg, h.clone(), &at_all.rope, sparse);
+                        let new = index_write.write(keys[index_new.len()].clone(), new);
+                        // The touched groups' keys, written over the cache's where the pass
+                        // selects; the cache's as they are where it does not.
+                        let old = cache.pooled[pooled_new.len()].clone();
+                        let d = cfg.indexer_dim;
+                        let pooled = match &groups {
+                            Some((at, rows, rope)) => {
+                                let raw = new
+                                    .clone()
+                                    .reshape([max_len, d])
+                                    .select(0, rows.clone())
+                                    .reshape([1, 1, touched * c, d]);
+                                let fresh = indexer.pool(cfg, raw, rope).reshape([touched, 1, d]);
+                                let [_, _, slots, _] = old.dims();
+                                old.reshape([slots, 1, d])
+                                    .scatter_nd(at.clone(), fresh, IndexingUpdateOp::Assign)
+                                    .reshape([1, 1, slots, d])
+                            }
+                            None => old,
+                        };
+                        pooled_new.push(pooled.clone());
+                        index_new.push(new);
+                        if let Some(q) = q {
+                            let grouped = pooled.slice([0..1, 0..1, 0..len / c, 0..d]);
+                            if let Some(chosen) = &chosen {
+                                ids = Some(chosen.choose(indexer.scores(q, grouped)));
+                            } else {
                                 let visible = visible.clone().expect("a selecting pass");
-                                let grouped = pooled.slice([0..1, 0..1, 0..len / c, 0..d]);
                                 let skip = indexer.unselected(cfg, q, grouped, len, visible);
-                                let [_, _, rows, _] = mask.dims();
                                 let skip = skip.reshape([1, 1, t, len]);
-                                let skip = match rows / t {
-                                    1 => skip,
-                                    groups => skip.repeat_dim(2, groups),
-                                };
-                                mask.clone().bool_or(skip)
-                            })
+                                mask = Some(write.later().bool_or(skip));
+                            }
                         }
-                        _ => None,
+                    }
+                    let mask = match &ids {
+                        Some(_) => None,
+                        None => Some(mask.unwrap_or_else(|| write.later())),
                     };
-                    let mask = unselected.as_ref().unwrap_or(mask);
+                    let reads = match (&chosen, ids, &mask) {
+                        (Some(chosen), Some(ids), _) => Reads::Chosen(chosen, ids),
+                        (_, _, Some(mask)) => Reads::Prefix(mask),
+                        _ => unreachable!("ids are a choice's, and else there is a mask"),
+                    };
                     drop(index_section);
                     let _s = section::<B>(&dev, "attn.core");
-                    let (y, k, v) = attn.forward_fixed(m, h, &at_all.rope, a, b, write, mask, true);
+                    let (y, k, v) =
+                        attn.forward_fixed(m, h, &at_all.rope, a, b, write, reads, true);
                     kv_new.extend([k, v]);
                     y
                 }

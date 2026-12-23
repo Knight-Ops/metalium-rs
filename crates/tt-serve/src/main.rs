@@ -4,14 +4,16 @@
 //! cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct
 //! cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1
 //! cargo run -p tt-serve --release -- --model qwen4-35b-a3b
+//! cargo run -p tt-serve --release -- --model muse-glimmer-1.5 --slots 4 --context 256k
 //! ```
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tt_models::quant::Format;
-use tt_serve::api::{router, AppState};
+use tt_serve::api::{router, serve, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
+use tt_serve::slots::Policy;
 use tt_serve::text::Text;
 
 const USAGE: &str = "\
@@ -21,18 +23,24 @@ USAGE:
   tt-serve --model <name> [options]
 
 OPTIONS:
-  --model <name>       smollm2-1.7b-instruct, qwen3.5-4b, inkling-2-mini or qwen4-35b-a3b (its
-                       checkpoint and tokenizer from `cargo xtask fetch-weights --model <name>`)
+  --model <name>       smollm2-1.7b-instruct, qwen3.5-4b, inkling-2-mini, qwen4-35b-a3b or
+                       muse-glimmer-1.5 (its checkpoint and tokenizer from `cargo xtask
+                       fetch-weights --model <name>`)
   --topology <cards>   a card (`0`, the default), two computing as one (`tp:0,1`), or half the
                        layers on each of two (`pipeline:0,1`: qwen4's default, and only qwen4's)
   --context <n>        the context in tokens, which a prompt and its reply share: `9216`, `32k`,
-                       `1m` (k is 1024); rounded up to whole prompt chunks. The default is
-                       smollm2/qwen3.5 4096, inkling 2048, qwen4 9216. A longer one takes more
-                       card memory and makes every token slower. Also `--max-len`
+                       `1m` (k is 1024); rounded to whole prompt chunks. The default is
+                       smollm2/qwen3.5 4096, inkling 2048, qwen4 9216, glimmer 256k. A
+                       longer one takes more card memory and makes every token slower. Also
+                       `--max-len`
   --chunks <a,b,..>    prompt chunk sizes (default: the cache's, Shapes::for_cache; 32 on two
                        cards; inkling 8; qwen4 64,256,1024, and 1024 alone past a
-                       context of 24k, where the others may not fit)
+                       context of 24k, where the others may not fit; glimmer 128,960)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
+  --slots <n>          requests decoded at once, each with the whole context (muse-glimmer: 4;
+                       the other models serve one at a time)
+  --decode-share <x>   the share of the cards' time replies keep while a prompt is read, 0 to 0.9
+                       (0.5; with several slots)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --help               this text
 ";
@@ -61,6 +69,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut max_len = None;
     let mut chunks = None;
     let mut experts = Format::Bfp8;
+    let mut slots = None;
+    let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let list = |v: &str| -> Result<Vec<usize>, String> {
         v.split(',')
@@ -96,6 +106,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     v => return Err(format!("--experts {v}: bfp8 or bfp4")),
                 }
             }
+            "--slots" => {
+                let v = value()?;
+                slots = Some(v.parse().map_err(|_| format!("--slots {v}: a count"))?);
+            }
+            "--decode-share" => {
+                let v = value()?;
+                let share = v
+                    .parse()
+                    .map_err(|_| format!("--decode-share {v}: 0 to 0.9"))?;
+                policy = Policy::new(share)?;
+            }
             "--bind" => {
                 let v = value()?;
                 bind = v
@@ -116,6 +137,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         max_len: asked,
         chunks,
         experts,
+        slots: slots.unwrap_or(model.default_slots()),
+        policy,
     }
     .with_whole_chunks();
     config.check()?;
@@ -165,11 +188,14 @@ fn run(args: Args) -> Result<(), String> {
         "tt-serve: loaded in {:.1} s, traces built in {:.1} s, {} positions",
         engine.ready.load_secs, engine.ready.build_secs, engine.ready.max_len
     );
-    eprintln!(
-        "tt-serve: note: the first sampled token after each decode length captures its choice once \
-         (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs ~1-5 ms more \
-         than a greedy one (docs/plans/serving.md)"
-    );
+    // Muse Glimmer's slots are sampled by the host, from logits read back.
+    if model != Model::MuseGlimmer1_5 {
+        eprintln!(
+            "tt-serve: note: the first sampled token after each decode length captures its choice \
+             once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \
+             ~1-5 ms more than a greedy one (docs/plans/serving.md)"
+        );
+    }
     let state = Arc::new(AppState {
         model: model.name().to_owned(),
         text,
@@ -179,22 +205,11 @@ fn run(args: Args) -> Result<(), String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     });
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("starting the runtime: {e}"))?;
-    rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(args.bind)
-            .await
-            .map_err(|e| format!("binding {}: {e}", args.bind))?;
-        eprintln!("tt-serve: listening on http://{}/v1", args.bind);
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .map_err(|e| format!("serving: {e}"))
-    })
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("tt-serve: stopping: ending the replies under way, then closing the cards");
+    };
+    serve(args.bind, router(state), engine.thread, stop)
 }
 
 #[cfg(test)]

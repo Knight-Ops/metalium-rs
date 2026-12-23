@@ -32,13 +32,10 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::Qwen4Config;
+use crate::chosen_keys::chosen;
 use crate::llama::project;
 use crate::qwen35::{linear, CenteredNorm};
 use crate::rope::Rope;
-
-/// The widest axis a backend's sort is asked to take ([`kth_largest`]): the card's
-/// (`tt_kernels::sfpu::sort::MAX_AXIS`).
-const SORT_AXIS: usize = 1024;
 
 /// One attention layer's indexer. Its parameters are the checkpoint's `self_attn.indexer.*`.
 #[derive(Module, Debug)]
@@ -129,6 +126,21 @@ impl<B: Backend> QsaIndexer<B> {
         self.pool(cfg, keys, &table.at(starts))
     }
 
+    /// Each group's score for each query, `sum_h relu(q_h . k_g) / sqrt(dim)`, `[t, groups]`: `q`
+    /// (`[1, heads, t, dim]`, [`Self::project`]'s) against `grouped` (`[1, 1, groups, dim]`,
+    /// [`Self::pool`]'s).
+    pub(crate) fn scores(&self, q: Tensor<B, 4>, grouped: Tensor<B, 4>) -> Tensor<B, 2> {
+        let ([_, heads, t, d], [_, _, groups, _]) = (q.dims(), grouped.dims());
+        let scores = q
+            .reshape([1, 1, heads * t, d])
+            .matmul(grouped.swap_dims(2, 3))
+            .reshape([heads, t, groups]);
+        burn::tensor::activation::relu(scores)
+            .sum_dim(0)
+            .reshape([t, groups])
+            .div_scalar((d as f64).sqrt())
+    }
+
     /// The keys each query leaves out, `[t, len]` (`true`: skipped): `q` (`[1, heads, t, dim]`,
     /// [`Self::project`]'s) against the keys of the first `len` positions' complete groups
     /// (`grouped`, `[1, 1, len / compress, dim]`, [`Self::pool`]'s), each query seeing its first
@@ -143,23 +155,14 @@ impl<B: Backend> QsaIndexer<B> {
         len: usize,
         visible: Tensor<B, 1, Int>,
     ) -> Tensor<B, 2, Bool> {
-        let [_, heads, t, d] = q.dims();
+        let [_, _, t, _] = q.dims();
         let c = cfg.indexer_compress;
         let groups = len / c;
         let budget = cfg.indexer_budget / c;
         let device = q.device();
         assert!(groups > budget, "{len} positions: every group is selected");
-        assert_eq!(grouped.dims(), [1, 1, groups, d], "a key a complete group");
-
-        // `sum_h relu(q_h . k_g) / sqrt(dim)`, `[t, groups]`.
-        let scores = q
-            .reshape([1, 1, heads * t, d])
-            .matmul(grouped.swap_dims(2, 3))
-            .reshape([heads, t, groups]);
-        let scores = burn::tensor::activation::relu(scores)
-            .sum_dim(0)
-            .reshape([t, groups])
-            .div_scalar((d as f64).sqrt());
+        let scores = self.scores(q, grouped);
+        assert_eq!(scores.dims(), [t, groups], "a key a complete group");
 
         // A query's complete groups: `g < visible / compress`.
         let limits = visible.div_scalar(c as i64).reshape([t, 1]);
@@ -225,36 +228,6 @@ pub fn expand_groups<B: Backend>(
 /// step's one row) the padded expand is small.
 const EXPAND_ROWS: usize = 32;
 
-/// Each row's chosen groups (`[t, groups]`): of its `complete` groups, the `budget` best by
-/// `scores` (`[t, groups]`, each at least 0), all of them where there are no more; of groups
-/// scored equal to the `budget`-th best, the earliest ([module](self): ties).
-pub(crate) fn chosen<B: Backend>(
-    scores: Tensor<B, 2>,
-    complete: Tensor<B, 2, Bool>,
-    budget: usize,
-) -> Tensor<B, 2, Bool> {
-    let [t, groups] = scores.dims();
-    // Groups not complete score -1, below every complete one.
-    let scores = scores.mask_fill(complete.clone().bool_not(), -1.0);
-    let threshold = kth_largest(scores.clone(), budget).expand([t, groups]);
-    let above = scores.clone().greater(threshold.clone());
-    let tied = scores.equal(threshold).bool_and(complete.clone());
-    let room = above
-        .clone()
-        .float()
-        .sum_dim(1)
-        .neg()
-        .add_scalar(budget as f64)
-        .expand([t, groups]);
-    let earliest = tied
-        .clone()
-        .float()
-        .cumsum(1)
-        .lower_equal(room)
-        .bool_and(tied);
-    above.bool_or(earliest).bool_and(complete)
-}
-
 /// `x` (`[n, heads, t, dim]`) with its first `rotary_dim` dimensions rotated by `rope`.
 fn rotate<B: Backend>(cfg: &Qwen4Config, x: Tensor<B, 4>, rope: &Rope<B>) -> Tensor<B, 4> {
     let [n, h, t, d] = x.dims();
@@ -265,33 +238,6 @@ fn rotate<B: Backend>(cfg: &Qwen4Config, x: Tensor<B, 4>, rope: &Rope<B>) -> Ten
     let rotated = rope.apply(x.clone().slice([0..n, 0..h, 0..t, 0..r]));
     let passed = x.slice([0..n, 0..h, 0..t, r..d]);
     Tensor::cat(vec![rotated, passed], 3)
-}
-
-/// Each row's `k`-th largest value of `x` (`[t, n]`, `n >= k`), `[t, 1]`: a descending sort's
-/// `k`-th value, which is its values' alone (any sort's tie order gives it). Rows wider than
-/// [`SORT_AXIS`] keep the `k` largest of each part of that width first, which hold the row's
-/// `k` largest.
-pub(crate) fn kth_largest<B: Backend>(x: Tensor<B, 2>, k: usize) -> Tensor<B, 2> {
-    let [t, n] = x.dims();
-    assert!(k >= 1 && k <= n && k <= SORT_AXIS, "the {k}-th of {n}");
-    let mut x = x;
-    let mut n = n;
-    while n > SORT_AXIS {
-        let parts: Vec<Tensor<B, 2>> = (0..n)
-            .step_by(SORT_AXIS)
-            .map(|from| {
-                let part = x.clone().slice([0..t, from..(from + SORT_AXIS).min(n)]);
-                let width = part.dims()[1];
-                match width > k {
-                    true => part.topk(k, 1),
-                    false => part,
-                }
-            })
-            .collect();
-        x = Tensor::cat(parts, 1);
-        n = x.dims()[1];
-    }
-    x.topk(k, 1).slice([0..t, k - 1..k])
 }
 
 #[cfg(test)]
@@ -358,80 +304,5 @@ mod tests {
             !got[5 * c - 1],
             "the position before group 5 is not skipped"
         );
-    }
-    use burn_flex::Flex;
-
-    type F = Flex;
-
-    /// The choice against a plain one: complete groups ordered by score, then by index, the first
-    /// `budget` taken. Scores on a coarse grid tie often (many at 0, as `relu`s make them), rows
-    /// see from no complete group to all of them, and some are wider than one sort.
-    #[test]
-    fn the_chosen_groups_are_the_best_and_of_ties_the_earliest() {
-        let device = Default::default();
-        let budget = 6;
-        for groups in [8usize, 40, 1100] {
-            let t = 9;
-            let mut state = 12345u64;
-            let mut next = || {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 33) as usize
-            };
-            let scores: Vec<f32> = (0..t * groups)
-                .map(|_| (next() % 5).saturating_sub(2) as f32 * 0.5)
-                .collect();
-            let visible: Vec<usize> = (0..t).map(|i| i * groups / (t - 1)).collect();
-            let complete: Vec<bool> = (0..t * groups)
-                .map(|x| x % groups < visible[x / groups])
-                .collect();
-            let got = chosen(
-                Tensor::<F, 2>::from_data(TensorData::new(scores.clone(), [t, groups]), &device),
-                Tensor::<F, 2, Bool>::from_data(
-                    TensorData::new(complete.clone(), [t, groups]),
-                    &device,
-                ),
-                budget,
-            )
-            .into_data()
-            .to_vec::<bool>()
-            .unwrap();
-            for i in 0..t {
-                let mut order: Vec<usize> = (0..visible[i]).collect();
-                order.sort_by(|&a, &b| {
-                    scores[i * groups + b]
-                        .total_cmp(&scores[i * groups + a])
-                        .then(a.cmp(&b))
-                });
-                let mut want = vec![false; groups];
-                for &g in order.iter().take(budget) {
-                    want[g] = true;
-                }
-                assert_eq!(
-                    &got[i * groups..(i + 1) * groups],
-                    &want[..],
-                    "{groups} groups, row {i}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_kth_largest_is_the_sorts_past_one_sort_s_width() {
-        let device = Default::default();
-        let n = 2500;
-        // A permutation of 0..n, with every tenth value repeated: ties across the parts.
-        let row: Vec<f32> = (0..n).map(|i| ((i * 7919) % n / 10 * 10) as f32).collect();
-        let x = Tensor::<F, 2>::from_data(TensorData::new(row.clone(), [1, n]), &device);
-        for k in [1, 512, 1000] {
-            let mut sorted = row.clone();
-            sorted.sort_by(|a, b| b.total_cmp(a));
-            let got = kth_largest(x.clone(), k)
-                .into_data()
-                .to_vec::<f32>()
-                .unwrap();
-            assert_eq!(got, vec![sorted[k - 1]], "k = {k}");
-        }
     }
 }

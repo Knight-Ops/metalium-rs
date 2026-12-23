@@ -19,6 +19,7 @@
 pub mod adc_copy;
 pub mod atomics;
 pub mod attention;
+pub mod attention_bounded;
 pub mod barriers;
 pub mod bf16;
 pub mod bfp;
@@ -51,6 +52,7 @@ pub mod program_cache;
 pub mod residency;
 pub mod route;
 pub mod runtime;
+pub mod sandwich;
 pub mod session;
 pub mod sfpu;
 pub mod shard;
@@ -60,6 +62,7 @@ pub mod startup;
 pub mod tensor;
 pub mod tile_op;
 pub mod trace;
+pub mod wide_top_k;
 
 mod local_movement;
 

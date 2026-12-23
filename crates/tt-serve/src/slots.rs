@@ -1,0 +1,533 @@
+//! Continuous batching: several requests at once over a decoder with several slots
+//! ([`SlotDecoder`]), each prefilled in chunks between the others' decode steps ([`run`]).
+//!
+//! A request waits in one queue until there is a free slot and a free staging cache, both of which
+//! it takes at once. Its prompt goes into the staging cache a chunk at a time; the last chunk
+//! chooses its first token, the staging cache is committed into its slot, and from then on every
+//! step feeds it. Its slot is free again as soon as it ends, fails, or its client leaves (seen
+//! between any two card calls).
+//!
+//! # Who gets the card ([`Policy`])
+//!
+//! One card call runs at a time, so while a prompt is prefilled the others wait. A **prefill turn**
+//! is one chunk, and with a prompt's last chunk its commit too.
+//! - **A stall is bounded:** while anyone is decoding, two prefill turns never run without a step
+//!   between them. The longest gap between two of a reply's tokens is one prefill turn and one step.
+//! - **Decoding gets its share:** a prefill turn that took `t` while someone was decoding is
+//!   followed by steps for at least `t * share / (1 - share)`.
+//! - **Prefill never starves:** those steps end at that time, give or take one step, and the next
+//!   prefill turn follows. So prefill keeps at least about `1 - share` of the time, less a step a
+//!   chunk; prompts in several staging caches divide it.
+//! - **First come, first served:** a free slot goes to the first waiting request that has a staging
+//!   cache to go to. With one staging cache that is arrival order. With several, a request can pass
+//!   one ahead of it only if that one fits none of the free staging caches; the one passed is
+//!   still first for the next slot once such a cache is free. Prompts in several staging caches take
+//!   turns, a chunk each, so a short one is not behind the whole of a long one.
+//!
+//! # What a failed card call means
+//!
+//! - A failed **chunk** or **commit** concerns its own request, which fails. Its slot was not live,
+//!   and the next commit overwrites it whole.
+//! - A failed **step** fails every live request: the step feeds them all, none got a token, and
+//!   nothing says which slots' caches it wrote. Requests waiting or being prefilled go on, since a
+//!   step does not touch a staging cache. Where the device itself is lost its error stays, and each
+//!   of them fails with it at its own next call.
+//!
+//! # A prompt that goes on from the one before it
+//!
+//! A staging cache keeps what it held after its commit. The next prompt given to it starts at the last
+//! chunk boundary the two prompts share, where the decoder says its caches still serve it
+//! ([`SlotDecoder::resumes`]), not at 0: a conversation's next turn, or one long document asked about
+//! again, reads only what is new. Every chunk before that boundary was a whole one of the same tokens
+//! at the same positions, so the reply is the one the whole prompt gives. A request takes, of the staging
+//! caches its size allows, one it can go on in.
+//!
+//! # Later: going on from a slot
+//!
+//! With one staging cache only the last prompt read can be gone on from, so conversations taking turns
+//! each start over. To start from what an earlier request left in its slot:
+//! - a retired slot keeps its token ids, and `admit` looks for the longest common prefix there too;
+//! - the decoder copies a slot back into a staging cache, the reverse of [`SlotDecoder::commit`];
+//! - idle slots stop being free to overwrite: `IDLE_POSITION` would destroy the first row of a kept
+//!   prefix, so a dummy has to go to a row the reused prefix does not hold;
+//! - a cache that is a ring (a sliding-window layer's) holds only the last window, so such a slot
+//!   can be extended from its end but not cut back to a shorter prefix, unless a copy was kept.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::UnboundedSender;
+use tt_models::generate::{Draws, GenerateError, Sampler};
+
+use crate::engine::{budget, Event, Finish, Job};
+
+/// How one sequence's next token is chosen: its request's sampler, and that request's own draws. A
+/// decoder takes noise for a sequence from its `draws` and from nowhere else, and as much for each
+/// token whatever the other slots hold. The logits it chooses from can differ in their last bits with
+/// the company: a decoder may run every slot at the length the furthest one needs, whose sums are
+/// grouped otherwise. So a seed gives the same reply beside the same lengths, and nearly always beside
+/// any.
+pub struct Pick<'a> {
+    pub sampler: &'a Sampler,
+    pub draws: &'a mut Draws,
+}
+
+/// A decoder of several sequences: prompts go through a staging cache into a slot, and a step feeds
+/// a token to every slot at once.
+pub trait SlotDecoder {
+    /// Sequences a step decodes; at least 1.
+    fn slots(&self) -> usize;
+    /// Positions a slot holds: a prompt and its reply together fit in them.
+    fn max_len(&self) -> usize;
+    /// The most prompt tokens a chunk takes. Every chunk of a prompt but its last has exactly this
+    /// many, so every chunk starts at a multiple of it. A decoder with smaller chunks too picks
+    /// one for the tokens it is given. A last chunk must be taken wherever its *tokens* fit the
+    /// staging cache, its padding included (so `max_len` is a multiple of this, or a smaller chunk
+    /// fits the rest).
+    fn chunk_rows(&self) -> usize;
+    /// Prompts that can be part-way through prefill at once; at least 1. One is enough. A second,
+    /// which may be much shorter ([`Self::staging_len`]), lets a short prompt through while a long
+    /// one is prefilled.
+    fn stagings(&self) -> usize {
+        1
+    }
+    /// Positions `staging` holds, for a prompt alone. At least one staging cache holds `max_len`.
+    fn staging_len(&self, staging: usize) -> usize {
+        let _ = staging;
+        self.max_len()
+    }
+    /// The position a prompt may start at in a staging cache that holds `held` tokens, the first
+    /// `common` of them its own too: a multiple of [`Self::chunk_rows`], at most `common`. Every
+    /// position a chunk there attends to must still be in the cache. 0, the default, is always right.
+    fn resumes(&self, held: usize, common: usize) -> usize {
+        let _ = (held, common);
+        0
+    }
+    /// Write a prompt's `tokens` into `staging` from position `start` on; with `last`, they are the
+    /// prompt's last, and the token after them is chosen and returned. A prompt's first chunk is at 0,
+    /// whatever the staging cache held, or where [`Self::resumes`] said.
+    fn chunk(
+        &self,
+        staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError>;
+    /// Copy the `len` positions prefilled into `staging` to `slot`. Nothing `slot` held before
+    /// may be seen by a later step: idle slots have been written to ([`Self::step`]).
+    ///
+    /// With one slot, the staging cache may be the slot's own cache and this do nothing: a prompt
+    /// holds its slot from its first chunk, so the slot is then never live during a chunk.
+    fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError>;
+    /// Feed `tokens[s]` at `positions[s]` to every slot `s`, and return each slot's next token,
+    /// chosen by `picks[s]`. A slot whose pick is `None` is idle: it holds no sequence, its cache may
+    /// be written at the position given, and its returned token is ignored. A step writes to no
+    /// staging cache (but see [`Self::commit`] for one slot).
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<i32>, GenerateError>;
+}
+
+/// Where an idle slot's dummy token is written. An idle slot is retired, or reserved for a prompt
+/// still in a staging cache; the commit that makes it live again overwrites it whole, so any
+/// position is harmless. The first is the cheapest: a decoder whose steps attend to a prefix
+/// that holds the furthest position is not made to take a longer one.
+const IDLE_POSITION: usize = 0;
+const IDLE_TOKEN: i32 = 0;
+
+/// How the card's time is shared between decode steps and prompt chunks while both are wanted (the
+/// module's documentation says what follows from it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Policy {
+    decode_share: f64,
+}
+
+impl Policy {
+    /// The largest share decoding may have: past it a long prompt would hardly move.
+    pub const MAX_DECODE_SHARE: f64 = 0.9;
+
+    /// Decoding's share of the time while a prompt is being prefilled, 0 to
+    /// [`Self::MAX_DECODE_SHARE`]. At 0 a single step runs between two prefill turns.
+    pub fn new(decode_share: f64) -> Result<Policy, String> {
+        if (0.0..=Self::MAX_DECODE_SHARE).contains(&decode_share) {
+            Ok(Policy { decode_share })
+        } else {
+            Err(format!(
+                "a decode share of {decode_share}: 0 to {}",
+                Self::MAX_DECODE_SHARE
+            ))
+        }
+    }
+
+    /// The time steps are owed after a prefill turn of `t`.
+    fn owed(&self, t: Duration) -> Duration {
+        t.mul_f64(self.decode_share / (1.0 - self.decode_share))
+    }
+}
+
+impl Default for Policy {
+    /// Half: a long prompt takes twice its time alone, and the others decode at half their speed.
+    fn default() -> Self {
+        Policy { decode_share: 0.5 }
+    }
+}
+
+/// A request that was not refused.
+struct Request {
+    prompt: Vec<i32>,
+    sampler: Sampler,
+    draws: Draws,
+    stops: Vec<u32>,
+    /// Tokens the reply may still take; at least 1.
+    left: usize,
+    events: UnboundedSender<Event>,
+}
+
+impl Request {
+    /// `job`, or `None` where it was refused (and told so).
+    fn new(job: Job, max_len: usize) -> Option<Request> {
+        let left = match budget(&job, max_len) {
+            Ok(b) => b,
+            Err(why) => {
+                let _ = job.events.send(Event::Failed(why));
+                return None;
+            }
+        };
+        let seed = match job.sampler {
+            Sampler::Sample { seed, .. } => seed,
+            Sampler::Greedy => 0,
+        };
+        Some(Request {
+            prompt: job.prompt.iter().map(|&t| t as i32).collect(),
+            sampler: job.sampler,
+            draws: Draws::new(seed),
+            stops: job.stops,
+            left,
+            events: job.events,
+        })
+    }
+
+    fn pick(&mut self) -> Pick<'_> {
+        Pick {
+            sampler: &self.sampler,
+            draws: &mut self.draws,
+        }
+    }
+
+    /// Send the token chosen for it, or its end. Whether the reply goes on.
+    fn take(&mut self, token: i32) -> bool {
+        let id = token as u32;
+        if self.stops.contains(&id) {
+            let _ = self.events.send(Event::End(Finish::Stop));
+            return false;
+        }
+        if self.events.send(Event::Token(id)).is_err() {
+            return false;
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            let _ = self.events.send(Event::End(Finish::Length));
+        }
+        self.left > 0
+    }
+
+    fn fail(self, what: &str, e: &GenerateError) {
+        let _ = self.events.send(Event::Failed(format!("{what}: {e}")));
+    }
+
+    fn gone(&self) -> bool {
+        self.events.is_closed()
+    }
+}
+
+/// A request whose prompt is part-way into a staging cache.
+struct Prefill {
+    request: Request,
+    /// The slot kept for it.
+    slot: usize,
+    /// Prompt tokens already in the staging cache: whole chunks.
+    at: usize,
+}
+
+/// A request that is decoding.
+struct Live {
+    request: Request,
+    /// Its latest token, not yet fed, and the position it goes to.
+    token: i32,
+    position: usize,
+}
+
+/// The next card call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Prefill { staging: usize },
+    Step,
+    Nothing,
+}
+
+struct Scheduler<'d, D: SlotDecoder + ?Sized> {
+    decoder: &'d D,
+    policy: Policy,
+    now: &'d dyn Fn() -> Duration,
+    waiting: VecDeque<Request>,
+    /// By staging cache.
+    prefills: Vec<Option<Prefill>>,
+    /// The tokens each staging cache holds from position 0 on.
+    held: Vec<Vec<i32>>,
+    /// By slot.
+    live: Vec<Option<Live>>,
+    /// The staging cache whose turn it is, or the first after it that is in use.
+    next_staging: usize,
+    /// Steps are owed this much time before the next prefill turn, and at least one step.
+    owed: Duration,
+    step_due: bool,
+}
+
+impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
+    fn new(decoder: &'d D, policy: Policy, now: &'d dyn Fn() -> Duration) -> Self {
+        Scheduler {
+            decoder,
+            policy,
+            now,
+            waiting: VecDeque::new(),
+            prefills: (0..decoder.stagings()).map(|_| None).collect(),
+            held: vec![Vec::new(); decoder.stagings()],
+            live: (0..decoder.slots()).map(|_| None).collect(),
+            next_staging: 0,
+            owed: Duration::ZERO,
+            step_due: false,
+        }
+    }
+
+    /// Queue `job`, or refuse it: before it takes a slot, whoever is ahead of it.
+    fn arrive(&mut self, job: Job) {
+        self.waiting
+            .extend(Request::new(job, self.decoder.max_len()));
+    }
+
+    /// Let go of the requests whose clients have left.
+    fn drop_gone(&mut self) {
+        self.waiting.retain(|r| !r.gone());
+        for p in &mut self.prefills {
+            p.take_if(|p| p.request.gone());
+        }
+        for l in &mut self.live {
+            l.take_if(|l| l.request.gone());
+        }
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        (0..self.live.len()).find(|&s| {
+            self.live[s].is_none() && self.prefills.iter().flatten().all(|p| p.slot != s)
+        })
+    }
+
+    /// Where `prompt` may start in `staging`, by what that holds. At least its last token is left to
+    /// read: the reply's first is chosen after it.
+    fn start(&self, staging: usize, prompt: &[i32]) -> usize {
+        let held = &self.held[staging];
+        let common = prompt.iter().zip(held).take_while(|(a, b)| a == b).count();
+        let common = common.min(prompt.len() - 1);
+        let at = self.decoder.resumes(held.len(), common);
+        assert!(
+            at <= common && at % self.decoder.chunk_rows() == 0,
+            "a prompt sharing {common} tokens resumed at {at}"
+        );
+        at
+    }
+
+    /// Give waiting requests, in order, the free slots and staging caches: each the one it has
+    /// least left to read in, of those the smallest that holds its prompt.
+    fn admit(&mut self) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let Some(slot) = self.free_slot() else { return };
+            let n = self.waiting[i].prompt.len();
+            let free = (0..self.prefills.len()).filter(|&s| self.prefills[s].is_none());
+            let Some((at, staging)) = free
+                .filter(|&s| self.decoder.staging_len(s) >= n)
+                .map(|s| (self.start(s, &self.waiting[i].prompt), s))
+                .min_by_key(|&(at, s)| (n - at, self.decoder.staging_len(s)))
+            else {
+                i += 1;
+                continue;
+            };
+            let request = self.waiting.remove(i).expect("i is in the queue");
+            self.prefills[staging] = Some(Prefill { request, slot, at });
+        }
+    }
+
+    fn decoding(&self) -> bool {
+        self.live.iter().any(Option::is_some)
+    }
+
+    fn turn(&self) -> Turn {
+        let n = self.prefills.len();
+        let staging = (0..n)
+            .map(|i| (self.next_staging + i) % n)
+            .find(|&s| self.prefills[s].is_some());
+        match staging {
+            None if self.decoding() => Turn::Step,
+            None => Turn::Nothing,
+            Some(_) if self.decoding() && (self.step_due || !self.owed.is_zero()) => Turn::Step,
+            Some(staging) => Turn::Prefill { staging },
+        }
+    }
+
+    /// The next chunk of the prompt in `staging`, and at its end its first token and its commit.
+    fn prefill(&mut self, staging: usize) {
+        let waited = self.decoding();
+        let t0 = (self.now)();
+        self.next_staging = (staging + 1) % self.prefills.len();
+        if let Some(p) = self.prefills[staging].take() {
+            self.prefill_chunk(staging, p);
+        }
+        if waited {
+            self.owed += self.policy.owed((self.now)().saturating_sub(t0));
+        }
+        self.step_due = true;
+    }
+
+    fn prefill_chunk(&mut self, staging: usize, mut p: Prefill) {
+        let n = p.request.prompt.len();
+        let end = n.min(p.at + self.decoder.chunk_rows());
+        let tokens = p.request.prompt[p.at..end].to_vec();
+        let last = (end == n).then(|| p.request.pick());
+        let is_last = last.is_some();
+        // What the cache holds past `p.at` is this prompt's from here on, once the chunk is written.
+        self.held[staging].truncate(p.at);
+        let first = match self.decoder.chunk(staging, &tokens, p.at, last) {
+            Ok(t) => t,
+            Err(e) => {
+                // Nothing says what a failed chunk wrote.
+                self.held[staging].clear();
+                return p.request.fail("prefilling the prompt", &e);
+            }
+        };
+        self.held[staging].extend(&tokens);
+        if !is_last {
+            p.at = end;
+            self.prefills[staging] = Some(p);
+            return;
+        }
+        let Some(token) = first else {
+            let e = GenerateError::Refused("a prompt's last chunk chose no token".into());
+            return p.request.fail("prefilling the prompt", &e);
+        };
+        // The first token goes out before the commit, which a reply of one token does not need.
+        if !p.request.take(token) || p.request.gone() {
+            return;
+        }
+        if let Err(e) = self.decoder.commit(staging, p.slot, n) {
+            return p.request.fail("moving the prompt into its slot", &e);
+        }
+        self.live[p.slot] = Some(Live {
+            request: p.request,
+            token,
+            position: n,
+        });
+    }
+
+    /// One token of every live request.
+    fn step(&mut self) {
+        let t0 = (self.now)();
+        let n = self.live.len();
+        let (mut tokens, mut positions) = (vec![IDLE_TOKEN; n], vec![IDLE_POSITION; n]);
+        for (s, l) in self.live.iter().enumerate() {
+            if let Some(l) = l {
+                (tokens[s], positions[s]) = (l.token, l.position);
+            }
+        }
+        let mut picks: Vec<Option<Pick<'_>>> = self
+            .live
+            .iter_mut()
+            .map(|l| l.as_mut().map(|l| l.request.pick()))
+            .collect();
+        let next = self.decoder.step(&tokens, &positions, &mut picks);
+        drop(picks);
+        let next = next.and_then(|v| match v.len() {
+            got if got == n => Ok(v),
+            got => Err(GenerateError::Refused(format!(
+                "a step of {n} slots gave {got} tokens"
+            ))),
+        });
+        match next {
+            Ok(next) => {
+                for (l, token) in self.live.iter_mut().zip(next) {
+                    // Those that end here leave their slots.
+                    l.take_if(|l| !l.request.take(token));
+                    if let Some(l) = l {
+                        l.token = token;
+                        l.position += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                for l in self.live.iter_mut().filter_map(Option::take) {
+                    l.request
+                        .fail("a decode step failed for every reply in it", &e);
+                }
+            }
+        }
+        self.step_due = false;
+        self.owed = self.owed.saturating_sub((self.now)().saturating_sub(t0));
+    }
+}
+
+/// Serve `jobs` on `decoder`, up to [`SlotDecoder::slots`] at once, until every sender is gone and
+/// every request has ended.
+pub fn run<D: SlotDecoder + ?Sized>(decoder: &D, jobs: Receiver<Job>, policy: Policy) {
+    let t0 = Instant::now();
+    run_by(decoder, jobs, policy, &|| t0.elapsed());
+}
+
+/// [`run`] by the clock `now`.
+fn run_by<D: SlotDecoder + ?Sized>(
+    decoder: &D,
+    jobs: Receiver<Job>,
+    policy: Policy,
+    now: &dyn Fn() -> Duration,
+) {
+    let max_len = decoder.max_len();
+    assert!(
+        decoder.slots() > 0
+            && decoder.chunk_rows() > 0
+            && (0..decoder.stagings()).any(|s| decoder.staging_len(s) >= max_len),
+        "a decoder has a slot, a chunk size and a staging cache of its {max_len} positions"
+    );
+    let mut s = Scheduler::new(decoder, policy, now);
+    loop {
+        // What has arrived, between any two card calls.
+        let open = loop {
+            match jobs.try_recv() {
+                Ok(job) => s.arrive(job),
+                Err(TryRecvError::Empty) => break true,
+                Err(TryRecvError::Disconnected) => break false,
+            }
+        };
+        s.drop_gone();
+        s.admit();
+        if !s.decoding() {
+            // Nobody is left to owe steps to.
+            (s.owed, s.step_due) = (Duration::ZERO, false);
+        }
+        match s.turn() {
+            Turn::Prefill { staging } => s.prefill(staging),
+            Turn::Step => s.step(),
+            // Nothing is running, so nothing can be waiting either: every slot and staging cache
+            // is free, and a request that fits none of them was refused.
+            Turn::Nothing if open => match jobs.recv() {
+                Ok(job) => s.arrive(job),
+                Err(_) => return,
+            },
+            Turn::Nothing => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

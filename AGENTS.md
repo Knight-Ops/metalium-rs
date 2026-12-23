@@ -20,7 +20,7 @@ C/C++ specification models and simulator FFI are development-only test oracles.
 - `tt-tests`: cross-crate gates, simulator engines and external Flex comparisons.
   `burn-tt-conformance`: Burn's own backend tests against `burn-tt`
   (`cargo xtask conformance`; dev-only). `tt-mnist`: application/model workloads.
-  `tt-models`: pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5-4B, Nemotron/Gemma 4, MOSS-Image, Inkling 2 Mini; Qwen4-35B-A3B in progress; Muse Glimmer 1.5 host-only), strict safetensors loading and
+  `tt-models`: pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5-4B, Nemotron/Gemma 4, MOSS-Image, Inkling 2 Mini; Qwen4-35B-A3B in progress; Muse Glimmer 1.5 on two cards, tensor parallel), strict safetensors loading and
   mixed-precision plans, checked against Flex (`cargo xtask fetch-weights`; dev-only).
   `tt-serve`: an OpenAI-compatible HTTP server for those language models (dev-only, as `tt-models`;
   [serving.md](docs/plans/serving.md)).

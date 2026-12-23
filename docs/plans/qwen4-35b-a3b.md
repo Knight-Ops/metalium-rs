@@ -217,6 +217,10 @@ mask grows. A query's selected keys are summed as the dense attention sums them.
 keys, but at 8,192 positions a step's whole KV read is ~160 MB, ~0.4 ms on two cards: not worth a new op before it
 is measured.
 
+**A decode step gathers since 2026-12-23** ([ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md),
+[how](../learnings/sparse-attention.md)): the masked form below cost four layers 34.79 ms a step at 131,072 positions,
+the gathered one 8.55. The masked form is what a prompt chunk and an eager pass still take.
+
 - **Weights:** each attention layer's `self_attn.indexer.{index_qk_proj, q_layernorm, k_layernorm}`, held on Qwen4's
   `Layer` as `indexer` (the shared `GatedAttention` is unchanged). `index_qk_proj` is stored BF16 under both
   contracts (the scores only choose keys, but a rounding that moves one past another changes the choice).
@@ -239,7 +243,8 @@ is measured.
   2,048 groups, so the threshold is found by tournament (`kth_largest`): each 1,024-wide part keeps its 512 largest,
   which together hold the row's 512 largest. On the card this and the ties are one op since 2026-12-20
   (`burn_tt::leave_out`, `sfpu/choose.rs`): a bisection, no sort, for rows of up to `choose::MAX_TILES` packed tiles and
-  budgets up to 2,047. The tournament is what other backends and other shapes take.
+  budgets up to 2,047. The tournament is what other backends and other shapes take, prompt chunks past 24,576 positions
+  among them.
 - [x] Host model and selection (`qsa.rs` tests against a plain sort with ties; at once against token by token past
   the range; the fixed schedule against eager; negative control: the dense budget's logits differ by 2.4e-2, against
   1.2e-7 agreement).

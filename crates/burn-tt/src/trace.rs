@@ -193,9 +193,20 @@ pub fn set_state_in_place(on: bool) {
 /// The buffers a capture owns as its state while its step runs ([`server::donate`]), given
 /// back when it is dropped, so an error or a panic inside the step cannot leave one donated.
 #[derive(Default)]
-struct Donation(Vec<server::BufferId>);
+pub(crate) struct Donation(Vec<server::BufferId>);
 
 impl Donation {
+    /// `state`'s own buffers, where a capture writes its state in place ([`set_state_in_place`]).
+    pub(crate) fn of(state: &[TtTensor]) -> Self {
+        let mut donation = Donation::default();
+        if STATE_IN_PLACE.load(std::sync::atomic::Ordering::SeqCst) {
+            for t in state {
+                donation.give(t.to_dram().buffer.id);
+            }
+        }
+        donation
+    }
+
     fn give(&mut self, id: server::BufferId) {
         server::donate(id);
         self.0.push(id);

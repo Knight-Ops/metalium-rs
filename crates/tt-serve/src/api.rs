@@ -6,12 +6,16 @@
 //! strings.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -26,6 +30,39 @@ use tt_models::generate::{check_sampler, Sampler};
 use crate::engine::{room, Event, Finish, Job};
 use crate::text::{Delta, Reply, StopStrings, Text};
 
+/// Serve `routes` at `bind` until `stop`, then return once the engine's thread has ended.
+///
+/// The thread owns the cards, and closes them as it ends: a process that exits before that takes its
+/// pinned memory from cards that may still be reading it. The thread ends when the last sender of
+/// its queue is gone, so `routes` must hold the only ones.
+pub fn serve(
+    bind: SocketAddr,
+    routes: Router,
+    engine: JoinHandle<()>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting the runtime: {e}"))?;
+    let served = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|e| format!("binding {bind}: {e}"))?;
+        eprintln!("tt-serve: listening on http://{bind}/v1");
+        axum::serve(listener, routes)
+            .with_graceful_shutdown(stop)
+            .await
+            .map_err(|e| format!("serving: {e}"))
+    });
+    // What the runtime's tasks still hold of the queue goes with it.
+    drop(rt);
+    let ended = engine
+        .join()
+        .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
+    served.and(ended)
+}
+
 /// What the handlers share.
 pub struct AppState {
     /// The served model's name (`model` in requests and responses).
@@ -38,13 +75,19 @@ pub struct AppState {
     pub created: u64,
 }
 
+/// Bytes of a request's body a position of the context: a token's text is a few, six times as many
+/// where a client escapes it (`\u0434`).
+const BODY_BYTES_A_TOKEN: usize = 64;
+
 /// The server's routes over `state`.
 pub fn router(state: Arc<AppState>) -> Router {
+    let body = DefaultBodyLimit::max((1 << 20) + state.max_len * BODY_BYTES_A_TOKEN);
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .layer(body)
         .with_state(state)
 }
 
@@ -181,7 +224,8 @@ struct ChatRequest {
     messages: Vec<Value>,
     tools: Option<Value>,
     response_format: Option<Value>,
-    /// OpenAI's reasoning control; passed to the chat template (Inkling 2 and Qwen4 read it).
+    /// OpenAI's reasoning control; passed to the chat template (Inkling 2, Qwen4 and Muse Glimmer
+    /// read it).
     reasoning_effort: Option<Value>,
     /// Not OpenAI's (vLLM's): variables for the chat template, e.g. Qwen3.5's `enable_thinking`.
     chat_template_kwargs: Option<Map<String, Value>>,
@@ -197,8 +241,15 @@ struct CompletionRequest {
     best_of: Option<usize>,
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
-    serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("the request body: {e}")))
+/// A request's body, or why it could not be read.
+type Body = Result<Bytes, BytesRejection>;
+
+fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiError> {
+    let body = body.map_err(|e| ApiError {
+        status: e.status(),
+        ..ApiError::invalid(format!("the request body: {}", e.body_text()))
+    })?;
+    serde_json::from_slice(&body).map_err(|e| ApiError::invalid(format!("the request body: {e}")))
 }
 
 /// A request's generation settings, checked.
@@ -586,7 +637,12 @@ fn streamed(
             return;
         }
         loop {
-            match p.on(rx.recv().await) {
+            // The client may leave before a token comes (in the queue, during a long prefill).
+            let event = tokio::select! {
+                e = rx.recv() => e,
+                () = tx.closed() => return,
+            };
+            match p.on(event) {
                 Step::More(d) => {
                     // The client left (checked each token: a reply's markup sends nothing):
                     // dropping `rx` ends the engine's run.
@@ -624,9 +680,9 @@ fn streamed(
         .into_response())
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
-        let r: ChatRequest = parse(&body)?;
+        let r: ChatRequest = parse(body)?;
         let settings = r.common.settings(&state, usize::MAX)?;
         if r.messages.is_empty() {
             return Err(ApiError::invalid("messages is empty"));
@@ -667,9 +723,9 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
     .unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
-        let r: CompletionRequest = parse(&body)?;
+        let r: CompletionRequest = parse(body)?;
         // OpenAI's default for this endpoint.
         let settings = r.common.settings(&state, 16)?;
         if r.echo == Some(true) {
@@ -695,7 +751,7 @@ async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
         };
         let prompt = state
             .text
-            .encode(&text)
+            .raw_ids(&text)
             .map_err(|e| ApiError::server(e.to_string()))?;
         if settings.stream {
             streamed(state, Shape::Text, prompt, true, settings)
@@ -705,4 +761,53 @@ async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
     }
     .await
     .unwrap_or_else(IntoResponse::into_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    /// Routes holding the only sender of a queue, and a thread that takes a while to close its
+    /// cards once the queue ends; the flag says it has.
+    fn slow_to_close() -> (Router, JoinHandle<()>, Arc<AtomicBool>) {
+        let (jobs, rx) = mpsc::channel::<()>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        let engine = std::thread::spawn(move || {
+            for () in rx {}
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let routes = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .with_state(Arc::new(jobs));
+        (routes, engine, closed)
+    }
+
+    #[test]
+    fn a_stopped_server_returns_once_the_cards_are_closed() {
+        let (routes, engine, closed) = slow_to_close();
+        serve(([127, 0, 0, 1], 0).into(), routes, engine, async {}).unwrap();
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
+    }
+
+    #[test]
+    fn an_address_in_use_still_closes_the_cards() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (routes, engine, closed) = slow_to_close();
+        let stop = std::future::pending();
+        let e = serve(taken.local_addr().unwrap(), routes, engine, stop).unwrap_err();
+        assert!(e.contains("binding"), "{e}");
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
+    }
+
+    #[test]
+    fn an_engine_that_panicked_is_an_error() {
+        let engine = std::thread::spawn(|| panic!("the test's own panic"));
+        let bind = ([127, 0, 0, 1], 0).into();
+        let e = serve(bind, Router::new(), engine, async {}).unwrap_err();
+        assert!(e.contains("engine thread panicked"), "{e}");
+    }
 }

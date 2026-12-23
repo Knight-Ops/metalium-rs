@@ -225,12 +225,15 @@ pub(super) fn gathers(
                 let head = entries[at];
                 if head[0] == record::GATHER {
                     let flags = head[1];
-                    if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
-                        return Err(TensorError::Shape(
-                            "operand reuse: a gather read ahead or streamed is not shared".into(),
-                        ));
-                    }
+                    // One that does not read the operand (`B`'s own read ahead of its chunk, under a
+                    // shared `A`) is no gather of it.
                     if flags & operand.resident() == 0 {
+                        if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
+                            return Err(TensorError::Shape(
+                                "operand reuse: a gather read ahead or streamed is not shared"
+                                    .into(),
+                            ));
+                        }
                         let slot = operand.slot(flags).map_err(|code| {
                             TensorError::Shape(format!(
                                 "operand reuse: a gather's format code ({code})"

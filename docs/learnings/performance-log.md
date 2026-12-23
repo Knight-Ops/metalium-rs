@@ -13,6 +13,8 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1) | 2026-12-23 | `rms_norm_heads` ran on `TtBackend` only, so on `Tt` q / k were copied and `rope` composed: the chunk replay 88.90 -> 86.69 ms (-2.5%), `TtBackend`'s 87.26; decode flat |
+| [Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept](#qwen4-35b-a3b-a-decode-step-reads-its-chosen-keys-alone-at-any-context-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | four layers' step at 131,072 positions 34.79 -> 8.55 ms, level at 9,216; the whole model's likelihood unchanged within its error |
+| [Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots](#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | 2026-12-23 | 52 layers: a chunk of 960 733 -> 582 ms, a step 82.7 -> 66.7 ms; the global attention's block shape |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
 | [Qwen4-35B-A3B: fused L1-resident grouped MoE expert-page stage (Slice 1), four layers, kept](#qwen4-35b-a3b-fused-l1-resident-grouped-moe-expert-page-stage-slice-1-four-layers-kept-2026-12-22-card-0) | 2026-12-22 | `xp`, `g`, `u`, `h` kept wholly in L1 across `SELECT_ROWS_DENSE`+`TILIZE` -> `gate` -> `up` -> `swiglu*wp` -> `down` (`Untilize`), BF16 `h_page` under performance contract: 4L 1,024-row chunk card clock **142.2 -> 107.4 ms (-24.5%)**, GDDR 32.6 -> 27.30 GB (-16.3%), ops ~590 -> 487, release 8k 4L steady prefill 897.4 ms |
@@ -653,6 +655,83 @@ the stream runs, so an operation whose heads turn out not to be blocks norms the
 
 **Left.** `Tt` spends 157 us more on the QSA mask: burn-fusion 0.22 does not forward `not_equal_elem`, so it runs as
 `equal_elem` then `bool_not`. The 40-layer model was not run.
+
+## Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept (2026-12-23, cards 0 and 1)
+
+Performance contract, 1,024-row chunks, a prompt of 8,192 tokens, traced. The design is
+[ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md); how a model takes it up and each operation's times,
+[sparse-attention.md](sparse-attention.md).
+
+**A decode step of four layers, one of them attention** (`silicon_bench_models::qwen4_traced_generation`, card 1, medians):
+
+| Positions | Before | After |
+|---|---|---|
+| 9,216 | 8.386 / 8.443 ms (`1798045865`, `1798045922`) | 8.417 / 8.378 (`1798045679`, `1798045979`): level |
+| 24,576 | 8.992 (`1798044685`) | 8.460 (`1798044480`) |
+| 32,768 | 13.394 (`1798044256`) | 8.531 (`1798044039`) |
+| 131,072 | 34.789 (`1798043725`) | 8.549 (`1798046035`) |
+
+**The whole model over HTTP at 131,072 positions**, both cards: 61.0 to 61.3 ms a token after prompts of
+1,048, 20,448 and 100,048 tokens (319.7 to 320.8 before), one request each ([serving.md](../plans/serving.md)). The first
+text is not faster: 174.5 s after 100,048 tokens (172.2 before), since a prompt chunk still sorts and masks the cache.
+
+**Its predictions are not worse.** The gathered attention sums the masked one's terms without the zeros between them, so its
+bits differ. Over 2,048 scored positions of the whole model (`silicon_pipeline_qwen4`, both cards), the mean negative log
+likelihood went from 1.95224 to 1.95394: +0.0017 nats, standard error 0.0027, against a line of 0.01 set before the run. The
+right token came first at 1,176 positions before and 1,168 after; 30 positions changed. The gate's overlapped chunks agree
+with whole ones in every one of 8,194,560 logits.
+
+**First regressed, then fixed:** a gather gave each unit a tile row, so 65 rows of tiles left 55 of 120 units idle and the
+9,216-position step lost 1.2%. Its tiles are now dealt evenly (`index::select_width`).
+
+Not addressed here: a prompt chunk still sorts and masks the whole cache (374 ms for four layers' 1,024 rows at 131,072
+positions, `1798040040`, against 89 at 9,216).
+
+## Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots (2026-12-23, cards 0 and 1)
+
+Contract: performance (BF16 activations, BFP8 weights, BF16 keys and values, HiFi2; the stream and every sum F32), release
+builds, branch `glimmer/serving`. Agreement with the base model after every change of arithmetic:
+[muse-glimmer.md](../plans/muse-glimmer.md#phase-2-results-2026-12-23-cards-0-and-1). Each number is one run's median
+(8 chunks, 64 steps).
+
+**Half the model, 4 layers (3 sliding, 1 global) and the head, card 0, four slots of 8,192 positions**
+(`silicon_bench_glimmer::glimmer_half_layers`, no exchanges):
+
+| build | chunk of 960 | step (4 rows) | run |
+|---|--:|--:|---|
+| HiFi4, FP32 operands for products of few rows | 49.78 ms | 9.61 ms | `1798015558` |
+| BF16 operands there too | 49.77 | 8.75 | `1798019615` |
+| HiFi2 | 47.24 | 8.77 | `1798019776` |
+| sum, sandwich norm and next norm one op (`sum_norm_add`); `q\|k\|v\|gate` one product; one-row products' blocks timed | 39.81 | 7.66 | `1798025039` |
+| global attention by 8 heads and 256 keys a block, its exponential two row groups at a time; the head's weight by column | 37.28 | 7.47 | `1798027376` |
+| products of few rows read their first two chunks' weight ahead | 37.28 | 7.29 | `1798029878` |
+| blocks chosen with that in the score, and with `A` pulled from 8 or 16 holders as candidates | 37.35 | **7.21** | `1798031583` |
+| the same, `TT_BUSY_PREFETCH=0` (control) | 37.47 | 7.46 | `1798031902` |
+
+**Both cards** (`glimmer_on_cards`): 4 layers 59.63 / 10.35 ms (HiFi4, `1798015716`), 58.64 / 9.68 (HiFi2,
+`1798019955`); 52 layers 733.2 / 82.70 (HiFi4, `1798014955`), 709.7 / 76.14 (HiFi2, `1798024120`), 582.4 / 66.73 (the
+fourth row's build, `1798026454`), **553.6 / 63.29** (the last build, `1798036530`).
+
+**`attention_bounded`'s shape** (16 heads, 30 tile rows of queries, 120 units, card 0; `g` heads and `lb` keys a block):
+
+| keys | `g` 16, `lb` 64 (the first rule's choice) | 8, 128 | 8, 256 | 4, 256 | 2, 256 |
+|--:|--:|--:|--:|--:|--:|
+| 8,192 | 2.68 ms | 2.15 | **1.80** | 2.00 | 2.87 |
+| 65,536 | 17.91 | 14.19 | **11.46** | | |
+| 8,192, two row groups at a time (`1798027670`) | 2.55 | 2.03 | **1.69** | | |
+
+The partial sums are read back and packed once a block, ~3,600 cycles an item, so long blocks win until L1 ends them.
+
+**The head's weight by column.** Its 3,157 tile columns are no multiple of the 8 channels, so it was laid tile by tile
+and read 1,088 bytes at a time (757 MB in 2.2 ms). A weight is now laid by column where that takes at most 1/256 more GDDR.
+
+**A weight read ahead under the small ops before its product** was there for one-row products (`BUSY_PREFETCH`); a step of
+four slots has four rows, streams `K` in blocks, and read nothing ahead. Now a block's `B` ring lies against the arena's
+end and a unit's first two chunks fill it early. Read ahead a product (half model, profile `1798030631`): `o` 7.7 of
+17.5 MB, `gate|up` 11.5 of 161.5, `down` 29.7 of 85.1, `q|k|v|gate` 20.1 of 37.1 (130 us for the first of a step, which has
+no ops before it, 90 for the others). What L1 holds bounds it, not the time under the small ops. The blocks' own timing
+(`Session::measure_thin`) runs a product alone, where nothing is read ahead, so its score credits what a block could
+read. `A` pulled from holders wins for `gate|up` alone (364 us against 372, `1798031583`).
 
 ## Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass (2026-12-23, cards 0 and 1)
 
