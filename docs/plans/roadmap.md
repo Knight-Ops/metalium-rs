@@ -518,6 +518,16 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   (-0.98%), two **63.5** (-1.06%), the prefill -0.77%; the moves still wait on full barriers for reused slots (row N3). Card B6 (a gate's gain half first) killed, +1.15%. Top three now: the MoE glue folded into one chain op (C4,
   ~-2.7 ms), zero blocks skipped on two cards (C7, -3 to -5 ms), long-context attention as one op (-10 to -18 ms at
   1,024). Found: the prompt chunk's planned capture refused (a plain trace, 2.8x the entries).
+- [ ] **Sparse attention at long context** ([ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md),
+  [how](../learnings/sparse-attention.md)):
+  - [x] A decode step gathers its chosen keys (`tt_models::chosen_keys`), its cost all but level from 9,216 to 131,072
+    positions.
+  - [ ] **A prompt chunk still sorts and masks the whole cache.** Four layers' chunk of 1,024 rows at 131,072 positions
+    replays in 374 ms (`1798040040`), 89 at 9,216 (`1798044979`). `burn_tt::leave_out` ends at 24,576 positions, where the
+    tournament of sorts takes over. Gathering does not fit a chunk (the ADR says why); the choice without the sorts does.
+  - [ ] **Short traces stall at random.** Replays of traces of 1.5 to 3.5 ms take 2 to 3 ms more, often every other one, plain
+    sums' as well as these ops' (card 1, `1798042740`, `step434_wide_top_k`'s probe); not seen under 1.5 ms. The cause
+    is not known. A median can land on it: time short traces by their fastest replay.
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
   256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
   ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by

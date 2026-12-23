@@ -4,6 +4,7 @@
 
 pub mod attention_sinks;
 pub mod batched;
+pub mod chosen_keys;
 pub mod delta_bound;
 pub mod fp8;
 pub mod gemma4;

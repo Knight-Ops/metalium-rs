@@ -415,6 +415,12 @@ pub const PAD_WRITE: u32 = 0x17;
 /// `(flags >> SELECT_ROWS_ASIDE_SHIFT) * 64`, `cols x count x 128` bytes of the data arena.
 /// The output tiles are BF16 tiles at the FP32 slots' stride from `stage_at`.
 ///
+/// With [`select_rows_block`] in its flags an index names a **block** of 2, 4, 8 or 16 rows, aligned
+/// to its size: `count` blocks (their rows at most 32), `bound` of them, block `v`'s rows `v` times
+/// the size and on, going to the output tile's rows in order. Such rows are one piece of a face, so
+/// each is one read of `size x 64` bytes a face (32 a row of BF16, which needs no aside region: two
+/// rows or more keep every address's place mod 64).
+///
 /// The slots are not checked against the data arena here (the mover's image has
 /// no room for it; `tt_kernels::index::select_rows_jobs` places them from its
 /// plan and refuses any outside it); each read's L1 range is checked as any
@@ -446,6 +452,15 @@ pub const fn select_rows_dense(flags: u32) -> bool {
 /// [`SELECT_ROWS`]'s flags bits from which the aside region's address, in 64-byte units, is held
 /// (with [`SELECT_ROWS_BF16`]; no other bit is defined).
 pub const SELECT_ROWS_ASIDE_SHIFT: u32 = 8;
+/// [`SELECT_ROWS`]'s flags bits that hold the base-2 logarithm of an index's rows, 0 for one row.
+const SELECT_ROWS_BLOCK_SHIFT: u32 = 4;
+const SELECT_ROWS_BLOCK: u32 = 7 << SELECT_ROWS_BLOCK_SHIFT;
+
+/// [`SELECT_ROWS`]'s flags for indices of `rows` rows each: 1, 2, 4, 8 or 16.
+pub const fn select_rows_block(rows: u32) -> u32 {
+    assert!(rows.is_power_of_two() && rows <= 16);
+    rows.trailing_zeros() << SELECT_ROWS_BLOCK_SHIFT
+}
 /// A run of consecutive words of one role's mailbox: `[POKE_RUN, address,
 /// count, v0, v1, v2, v3, v4]` + `[v5, ..., v12]`, `count` in
 /// `1..=`[`POKE_RUN_MAX`], the values past `count` zero. The same words
@@ -1176,6 +1191,56 @@ fn select_bf16_rows(
     Ok(())
 }
 
+/// [`SELECT_ROWS`] of blocks of rows ([`select_rows_block`]), checks and reads: every index before
+/// any read. Out of line and called through trait objects, as [`select_bf16_rows`]: the one-row
+/// loop is the hot one.
+#[inline(never)]
+fn select_row_blocks(
+    rec: &[[u32; 8]],
+    index: &mut dyn FnMut(u32) -> u32,
+    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
+) -> Result<(), u32> {
+    let [_, idx_at, count, bound, j0, cols, stage_at, flags] = rec[0];
+    let half = flags & SELECT_ROWS_BF16;
+    let log = flags >> SELECT_ROWS_BLOCK_SHIFT;
+    // Nothing else goes with a block: `log` is the flags' last field.
+    if log > 4 || flags != half | log << SELECT_ROWS_BLOCK_SHIFT {
+        return Err(super::error::RANGE);
+    }
+    if count == 0 || bound > i32::MAX as u32 >> log {
+        return Err(super::error::LENGTH);
+    }
+    let (table, cols) = indexed_rows(rec, count << log, bound << log, j0, cols)?;
+    if (half != 0) != (table.slot != 0) {
+        return Err(super::error::RANGE);
+    }
+    const DATA: u32 = TILE_DATA as u32;
+    let word = |r: u32| idx_at + DATA + (r / 16 * 256 + r % 16) * 4;
+    for r in 0..count {
+        if index(word(r)) >= bound {
+            return Err(super::error::DOMAIN);
+        }
+    }
+    let row_bytes = 64 >> half;
+    let slot = table.slot_bytes();
+    let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * row_bytes;
+    let mut port = 0;
+    for r in 0..count {
+        let v = index(word(r)) << log;
+        let mut row = table.cursor(v / 32, j0)?;
+        for j in 0..cols {
+            let (ch, off) = row.next_with_slot(slot)?;
+            for h in 0..2 {
+                let from = off + face_row(v % 32) + h * 16 * row_bytes;
+                let to = stage_at + j * TILE_SLOT as u32 + face_row(r << log) + h * 16 * row_bytes;
+                emit([super::op::READ, ch, port, from, to, row_bytes << log, 0, 0])?;
+                port = if port + 1 == PORTS { 0 } else { port + 1 };
+            }
+        }
+    }
+    Ok(())
+}
+
 /// [`ColumnWalk`]'s reads of `x`, in a record [`gather_by_column`] took out of line, as every
 /// by-column path is: [`TensorRef::tile`], [`Cursor`] and the [`GATHER`] arm stay the interleaved
 /// code alone. The mover's per-tile loops are hot for every op, and a by-column branch in them, or
@@ -1720,6 +1785,9 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let [_, idx_at, count, bound, j0, cols, stage_at, flags] = h;
             // A BF16 table names its slots; an FP32 one, and any other flag, none.
             let half = flags & SELECT_ROWS_BF16 != 0;
+            if flags & SELECT_ROWS_BLOCK != 0 {
+                return select_row_blocks(rec, index, &mut |e| sink.entry(e));
+            }
             let dense = select_rows_dense(flags);
             if !dense
                 && (flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) & !SELECT_ROWS_BF16 != 0
@@ -2952,6 +3020,79 @@ mod tests {
                 Err(crate::dm::error::RANGE),
                 "{flags:#x}"
             );
+        }
+    }
+
+    /// Blocks of rows ([`select_rows_block`]): the reads put every datum of each block's rows in the
+    /// output's rows, where the face layout says, for either datum size; each is one piece, its ends
+    /// congruent mod 64, and only as many as the blocks' faces. Refused: a block of 32, more rows
+    /// than a tile's, an aside region or the dense form with it, an index at the bound.
+    #[test]
+    fn select_rows_reads_a_block_of_rows_in_one_piece_a_face() {
+        for (half, log) in [0u32, 1]
+            .into_iter()
+            .flat_map(|h| (1..=4).map(move |l| (h, l)))
+        {
+            let mut table = t(3, 5);
+            table.first = 2;
+            table.slot = [0, BF16_TILE_SLOT as u32][half as usize];
+            let (size, bytes) = (1u32 << log, 4 >> half);
+            let bound = 96 >> log;
+            let values: Vec<u32> = (0..32 >> log).map(|r| (r * 5 + 2) % bound).collect();
+            let (j0, cols, count) = (1u32, 3u32, values.len() as u32);
+            let flags = (half * SELECT_ROWS_BF16) | select_rows_block(size);
+            let rec = |count: u32, bound: u32, flags: u32| {
+                let [m0, m1] = table.encode();
+                [
+                    [SELECT_ROWS, IDX, count, bound, j0, cols, STAGE, flags],
+                    m0,
+                    m1,
+                ]
+            };
+            let mut l1 = std::collections::HashMap::<u32, (u32, u32)>::new();
+            let mut reads = 0;
+            expand_reads(&rec(count, bound, flags), l1_of(&values), |e| {
+                assert_eq!((e[0], e[5]), (op::READ, 16 * bytes * size));
+                assert_eq!(e[3] % 64, e[4] % 64, "{e:x?}");
+                for b in 0..e[5] {
+                    assert!(l1.insert(e[4] + b, (e[1], e[3] + b)).is_none());
+                }
+                reads += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(reads, count * cols * 2);
+            for (r, j, c) in (0..count * size)
+                .flat_map(|r| (0..cols).flat_map(move |j| (0..32).map(move |c| (r, j, c))))
+            {
+                let v = values[(r / size) as usize] * size + r % size;
+                let slot = if half == 1 { BF16_TILE_SLOT } else { TILE_SLOT };
+                let (ch, off) = table.tile_in(v / 32, j0 + j, slot).unwrap();
+                let at = |row: u32| {
+                    TILE_DATA as u32
+                        + bytes * crate::dm::face_index(row as usize, c as usize) as u32
+                };
+                let to = STAGE + j * TILE_SLOT as u32 + at(r);
+                assert_eq!(
+                    l1.get(&to),
+                    Some(&(ch, off + at(v % 32))),
+                    "{size}: {r} {j} {c}"
+                );
+            }
+            let refused = |rec: [[u32; 8]; 3]| {
+                expand_reads(&rec, l1_of(&values), |_| panic!("a read")).unwrap_err()
+            };
+            use crate::dm::error::{DOMAIN, LENGTH, RANGE};
+            assert_eq!(refused(rec(count + 1, bound, flags)), LENGTH);
+            assert_eq!(refused(rec(0, bound, flags)), LENGTH);
+            assert_eq!(refused(rec(count, u32::MAX, flags)), LENGTH);
+            assert_eq!(
+                refused(rec(count, *values.iter().max().unwrap(), flags)),
+                DOMAIN
+            );
+            for bad in [5 << 4, flags | 1 << 8, flags | SELECT_ROWS_DENSE, flags ^ 1] {
+                assert_eq!(refused(rec(1, bound, bad)), RANGE, "{bad:#x}");
+            }
         }
     }
 

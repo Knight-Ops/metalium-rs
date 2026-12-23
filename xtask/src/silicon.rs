@@ -283,6 +283,16 @@ const LONG: &[(&str, u64)] = &[
         "step305_qwen4::past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it",
         1800,
     ),
+    // The same on `Tt`, the backend it is served on: cut off at the default 120 s beside a host build
+    // (`1798041594`, 2026-12-23).
+    (
+        "step305_qwen4::past_the_dense_range_the_first_four_layers_trace_their_selection_on_tt_as_flex_emulates_it",
+        1200,
+    ),
+    (
+        "step305_qwen4::the_first_four_layers_trace_on_tt_as_flex_emulates_them",
+        1200,
+    ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (
@@ -484,6 +494,14 @@ pub const SMOKE: &[&str] = &[
     "step391_leave_out::each_row",
     "step391_leave_out::the_mask_s_rows",
     "step391_leave_out::burn_s_op",
+    // The ids of a row's k best at any length, as a tree of short choices, and the rows they name
+    // gathered from a cache a block a read: a sparse attention's step (ADR 0009).
+    "step434_wide_top_k::one_level",
+    "step434_wide_top_k::two_levels",
+    "step434_wide_top_k::three_levels",
+    "step434_wide_top_k::burn_s_op",
+    "step435_select_blocks::each_id_s_rows",
+    "step435_select_blocks::burn_s_op",
     // A short convolution as one op: each tap's shifted rows laid into `Dst` by the unpacker's
     // counters, bit for bit the composition (l1-dataflow track 3B).
     "step393_causal_conv::",

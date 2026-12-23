@@ -1281,6 +1281,12 @@ fn gather_native(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
 /// falls back): a table of rank other than two, one packed as two-byte or
 /// BFP storage, indices that are not I32, an empty selection.
 fn select_rows_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor> {
+    select_blocks_native(tensor, indices, 1)
+}
+
+/// [`select_rows_native`] where an index names `block` rows (1, 2, 4, 8 or 16) that start at a
+/// multiple of it (`Session::select_row_blocks`): `[n block, cols]`.
+fn select_blocks_native(tensor: &TtTensor, indices: &TtTensor, block: usize) -> Option<TtTensor> {
     let n = indices.shape().num_elements();
     // A BF16 table in its own slots (roadmap W1): its rows moved as they are, with no staging
     // (`gather_native`'s per-element repack of the table a token, 229 s for `step167`'s BF16 run).
@@ -1304,13 +1310,18 @@ fn select_rows_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor>
     {
         return None;
     }
-    let (id, dims) =
-        crate::server::select_rows(tensor.device, table.buffer.id, index.buffer.id, [n, cols]);
+    let (id, dims) = crate::server::select_rows(
+        tensor.device,
+        table.buffer.id,
+        index.buffer.id,
+        block,
+        [n * block, cols],
+    );
     Some(device_result_shaped(
         tensor.device,
         id,
         dims,
-        vec![n, cols].into(),
+        vec![n * block, cols].into(),
         tensor.dtype(),
     ))
 }
@@ -4735,6 +4746,7 @@ pub mod float {
 }
 
 mod accurate_matmul;
+pub(crate) mod chosen;
 mod conv;
 mod ctc;
 mod deform_conv;

@@ -799,6 +799,14 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.leave_out(&mut self.session, a, limits, k)
         }
+        fn wide_top_k_ids(
+            &mut self,
+            a: burn_tt::BufferId,
+            limits: burn_tt::BufferId,
+            k: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.wide_top_k_ids(&mut self.session, a, limits, k)
+        }
         fn matmul_routed(
             &mut self,
             a: burn_tt::BufferId,
@@ -1207,8 +1215,10 @@ fn sim_chips_factory(
             &mut self,
             table: burn_tt::BufferId,
             indices: burn_tt::BufferId,
+            block: usize,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.select_rows(&mut self.session, table, indices)
+            self.buffers
+                .select_rows(&mut self.session, table, indices, block)
         }
         fn select_taps(
             &mut self,

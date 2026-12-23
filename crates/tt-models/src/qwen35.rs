@@ -40,6 +40,7 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
 
+use crate::chosen_keys::ChosenKeys;
 use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use crate::llama::{project, repeat_kv, Precision};
@@ -585,8 +586,7 @@ impl<B: Backend> GatedAttention<B> {
 
     /// [`Self::forward`] over a [`FixedCache`] layer (`cache_k`, `cache_v`, as it stores them):
     /// the keys and values written where `write` says, each query attending to the positions
-    /// `write` reads but those `mask` (`[1, 1, groups t, len]`, or `[1, 1, 1, len]` for one
-    /// token) sets, with each group of query heads folded into the rows, as
+    /// `reads` says, with each group of query heads folded into the rows, as
     /// `crate::llama::Layer::forward` does. The output and the layer's new keys and values.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_fixed(
@@ -597,7 +597,7 @@ impl<B: Backend> GatedAttention<B> {
         cache_k: Tensor<B, 4>,
         cache_v: Tensor<B, 4>,
         write: &FixedWrite<B>,
-        mask: &Tensor<B, 4, Bool>,
+        reads: Reads<'_, B>,
         online: bool,
     ) -> (Tensor<B, 3>, Tensor<B, 4>, Tensor<B, 4>) {
         let [n, t, _] = x.dims();
@@ -629,7 +629,19 @@ impl<B: Backend> GatedAttention<B> {
         let new_k = write.write(cache_k, k);
         let new_v = write.write(cache_v, v);
         let q = q.reshape([n, kv_heads, groups * t, d]);
-        let (keys, values) = (write.attended(new_k.clone()), write.attended(new_v.clone()));
+        let (keys, values, mask) = match &reads {
+            Reads::Prefix(mask) => (
+                write.attended(new_k.clone()),
+                write.attended(new_v.clone()),
+                *mask,
+            ),
+            // The written cache's rows: the query's own block holds its own keys.
+            Reads::Chosen(chosen, ids) => (
+                chosen.gather(write.layout(), new_k.clone(), ids),
+                chosen.gather(write.layout(), new_v.clone(), ids),
+                chosen.skip(),
+            ),
+        };
         // `online`: a chunk's rows (whole tile rows a head) as one op on the card, its key blocks
         // combined as they come (`burn_tt::attention_online`, the performance contract; the cache
         // read as it lies). `None` (another backend, the reference contract, a shape it refuses, by
@@ -674,6 +686,15 @@ impl<B: Backend> GatedAttention<B> {
             .reshape([n, t, heads * d]);
         (project(context * sigmoid(gate), &self.o_proj), new_k, new_v)
     }
+}
+
+/// What of a layer's written cache a fixed-shape pass's queries attend to.
+pub(crate) enum Reads<'a, B: Backend> {
+    /// The positions the write reads but those the mask (`[1, 1, groups t, len]`, or
+    /// `[1, 1, 1, len]` for one token) sets.
+    Prefix(&'a Tensor<B, 4, Bool>),
+    /// One query's chosen blocks, by their ids ([`ChosenKeys::choose`]).
+    Chosen(&'a ChosenKeys<B>, Tensor<B, 1, Int>),
 }
 
 /// The fewest chunk rows a head [`GatedAttention::forward_fixed`] runs as the online attention
@@ -1793,8 +1814,9 @@ impl<B: Backend> Layer<B> {
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
-                let (write, mask) = at.attend.as_ref().expect("a write for an attention layer");
-                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, mask, false);
+                let write = at.attend.as_ref().expect("a write for an attention layer");
+                let reads = Reads::Prefix(&write.later());
+                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, reads, false);
                 (y, [k, v])
             }
             _ => unreachable!("a layer has one mixer"),
@@ -1818,9 +1840,9 @@ pub(crate) struct Padding<B: Backend> {
 /// What every layer of a fixed-shape step shares: where an attention layer writes and what it
 /// attends to, the rotary rows of the step's positions, and a chunk's padding.
 pub(crate) struct FixedAt<B: Backend> {
-    /// Where the keys and values go, and that write's mask with each row repeated for the query
-    /// heads folded into it (`None` for a model without attention layers).
-    pub(crate) attend: Option<(FixedWrite<B>, Tensor<B, 4, Bool>)>,
+    /// Where the keys and values go, and that write's mask, a row a position (`[1, 1, t, len]`),
+    /// but where the pass asked for none (`None` for a model without attention layers).
+    pub(crate) attend: Option<FixedWrite<B>>,
     pub(crate) rope: Rope<B>,
     pub(crate) padding: Option<Padding<B>>,
 }
@@ -2266,22 +2288,28 @@ impl<B: Backend> HybridCache<B> {
     /// What every layer of a fixed-shape pass of `t` rows at `at`, attending to the first `len`
     /// positions, shares ([`FixedAt`]): where an attention layer writes and what it attends to,
     /// the rotary rows, and a chunk's padding. And the DeltaNets' states it starts from: zeros for
-    /// a chunk from position 0, whatever the cache held.
+    /// a chunk from position 0, whatever the cache held. Without `masked` a step's write has no
+    /// mask over the cache ([`FixedCache::step_write_rows`]): its layers choose what they read.
     pub(crate) fn fixed_at(
         &self,
         cfg: &Qwen35Config,
         at: &At<B>,
         t: usize,
         len: usize,
+        masked: bool,
     ) -> (FixedAt<B>, Vec<Tensor<B, 4>>) {
         let rows = || self.positions.clone().narrow(0, 0, t);
         // Each token's position, where its keys and values go, and what each query attends to.
-        let (own, write) = match at {
+        // The mask is a row a position, `[1, 1, t, len]`: what the online attention reads, and what
+        // QSA's skip is or-ed into; the composition repeats it over the groups itself
+        // (`GatedAttention::forward_fixed`).
+        let (own, attend) = match at {
             At::Step(position) => (
                 position.clone(),
-                self.kv
-                    .as_ref()
-                    .map(|kv| kv.step_write_within(position.clone(), len)),
+                self.kv.as_ref().map(|kv| match masked {
+                    true => kv.step_write_within(position.clone(), len),
+                    false => kv.step_write_rows(position.clone(), len),
+                }),
             ),
             At::Chunk { start, .. } => match &self.kv {
                 Some(kv) => {
@@ -2291,13 +2319,6 @@ impl<B: Backend> HybridCache<B> {
                 None => (start.clone().expand([t]) + rows(), None),
             },
         };
-        // The mask a row a position, `[1, 1, t, len]`: what the online attention reads, and what
-        // QSA's skip is or-ed into; the composition repeats it over the groups itself
-        // (`GatedAttention::forward_fixed`).
-        let attend = write.map(|write| {
-            let later = write.later();
-            (write, later)
-        });
         // A padding row's rotary row is clamped into the table (its keys land past the prompt and
         // are overwritten before anything reads them).
         let rope = self.rope.at(own.clamp_max(self.max_len as i64 - 1));
@@ -2456,7 +2477,7 @@ impl<B: Backend> Qwen35<B> {
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
-        let (at_all, recurrent) = cache.fixed_at(cfg, &at, t, len);
+        let (at_all, recurrent) = cache.fixed_at(cfg, &at, t, len, true);
 
         let kv = cache.kv.as_ref().map_or_else(Vec::new, |kv| kv.state());
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());

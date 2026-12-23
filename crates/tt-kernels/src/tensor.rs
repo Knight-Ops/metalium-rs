@@ -16123,7 +16123,7 @@ mod tests {
         let out = DramTensor::alloc(&mut alloc, t, h).unwrap();
         let tiled = down(&mut alloc, None);
         show("(c) down, tiled", &census(&tiled.jobs, 1));
-        let faces = crate::index::select_rows_jobs(&tiled.out, &idx, &out, units).unwrap();
+        let faces = crate::index::select_rows_jobs(&tiled.out, &idx, 1, &out, units).unwrap();
         show("(a) 8 face-row selects", &census(&faces, k));
         for how in [super::RowsWrite::FaceRows, super::RowsWrite::Untilize] {
             let dense = down(&mut alloc, Some(how));

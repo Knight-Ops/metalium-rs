@@ -4614,6 +4614,16 @@ where
             bf.leave_out(s, m.id(a)?, m.id(limits)?, k)
         })
     }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("wide_top_k_ids", |bf, s, m| {
+            bf.wide_top_k_ids(s, m.id(a)?, m.id(limits)?, k)
+        })
+    }
     fn scan(
         &mut self,
         a: BufferId,
@@ -4874,16 +4884,17 @@ where
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // Indices local to each card (slice 9's pages, each card's own experts' tokens): each
         // card's rows of the table, a result local to each card.
         if self.any_local(&[Some(table), Some(indices)]) {
             return self.local_op("select", |bf, s, m| {
-                bf.select_rows(s, m.id(table)?, m.id(indices)?)
+                bf.select_rows(s, m.id(table)?, m.id(indices)?, block)
             });
         }
         self.rep_op("select", |bf, s, m| {
-            bf.select_rows(s, m.id(table)?, m.id(indices)?)
+            bf.select_rows(s, m.id(table)?, m.id(indices)?, block)
         })
     }
     fn select_taps(

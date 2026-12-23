@@ -12489,15 +12489,26 @@ impl<T: Transport> Session<T> {
         table: &DramTensor,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
-        let units = self.spread_for(indices.cols.div_ceil(32) * table.cols.div_ceil(32));
-        let out = DramTensor::alloc_elem(
-            &mut self.dram_state()?.alloc,
-            indices.cols,
-            table.cols,
-            table.elem,
-        )?;
+        self.select_row_blocks(table, indices, 1)
+    }
+
+    /// Blocks of `block` rows (1, 2, 4, 8 or 16) of `table` chosen by `indices`, a resident `[1, n]`
+    /// I32 tensor: rows `i block ..` of the `[n block, table.cols]` result are `table`'s from
+    /// `indices[i] block` on, bit for bit ([`crate::index::select_rows_jobs`]), a block a read of
+    /// each face. An index outside the table's whole blocks is `DOMAIN` from the mover. The padding is
+    /// [`Session::select_rows`]'.
+    pub fn select_row_blocks(
+        &mut self,
+        table: &DramTensor,
+        indices: &DramTensor,
+        block: usize,
+    ) -> Result<DramTensor, TensorError> {
+        let rows = indices.cols * block;
+        let units = self.spread_for(rows.div_ceil(32) * table.cols.div_ceil(32));
+        let out =
+            DramTensor::alloc_elem(&mut self.dram_state()?.alloc, rows, table.cols, table.elem)?;
         let desc = crate::graph::OpDesc::new("select_rows", [table, indices], [&out]);
-        let result = crate::index::select_rows_jobs(table, indices, &out, units)
+        let result = crate::index::select_rows_jobs(table, indices, block, &out, units)
             .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
         if let Err(error) = result {
             self.dram_state()?.alloc.free(&out.placement);
@@ -12576,7 +12587,7 @@ impl<T: Transport> Session<T> {
                 )?;
                 let bound = table.rows + usize::from(zero_row);
                 let desc = crate::graph::OpDesc::new("select_taps", [used, indices], [&out]);
-                let result = crate::index::select_taps_jobs(used, indices, bound, &out, units)
+                let result = crate::index::select_taps_jobs(used, indices, bound, 1, &out, units)
                     .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
                 if let Err(error) = result {
                     self.dram_state()?.alloc.free(&out.placement);
@@ -14103,6 +14114,46 @@ impl<T: Transport> Session<T> {
         let out = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
         self.free(packed)?;
         out
+    }
+
+    /// The ids of each row's `k` largest scores ([`crate::wide_top_k`]), of equals the earliest,
+    /// ascending, as an I32 `[rows, k]`: `scores` an F32 `[rows, cols]` of whole tiles, of whose row
+    /// `r` the first `limits[r]` (I32 `[rows, 1]`, at most `cols`) count. A row with fewer than `k`
+    /// that count has them first, then `fill`. `k` up to [`crate::sfpu::choose_ids::MAX_K`], `cols`
+    /// any: the rows packed, then a level a [`crate::sfpu::choose_ids::fan_in`] of the length, a job a
+    /// segment. [`Session::top_k_ids`] is the choice for `k` up to 16.
+    pub fn wide_top_k_ids(
+        &mut self,
+        scores: &DramTensor,
+        limits: &DramTensor,
+        k: usize,
+        fill: u32,
+    ) -> Result<DramTensor, TensorError> {
+        let mut dense = self.leave_out_packed(scores)?;
+        let (mut places, mut limits) = (scores.cols, Some(limits));
+        loop {
+            let from = crate::wide_top_k::Level {
+                dense: &dense,
+                places,
+                rows: scores.rows,
+                limits,
+            };
+            let (last, survivors) = (from.is_last(), from.survivors(k));
+            let work = self
+                .dram_state()
+                .and_then(|d| crate::wide_top_k::level(&mut d.alloc, from, k, fill));
+            let out = work.and_then(|work| {
+                let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                self.execute_on(work, units, RESET_BUDGET)
+            });
+            self.free(dense)?;
+            dense = out?;
+            dense.set_pad(tensor::Pad::Undefined);
+            if last {
+                return Ok(dense);
+            }
+            (places, limits) = (survivors, None);
+        }
     }
 
     /// [`Session::leave_out`]'s result in the packed rows' form: its first two ops.

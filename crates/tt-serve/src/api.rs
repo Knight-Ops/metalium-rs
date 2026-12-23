@@ -6,8 +6,11 @@
 //! strings.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -26,6 +29,39 @@ use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
 use crate::text::{Delta, Reply, StopStrings, Text};
+
+/// Serve `routes` at `bind` until `stop`, then return once the engine's thread has ended.
+///
+/// The thread owns the cards, and closes them as it ends: a process that exits before that takes its
+/// pinned memory from cards that may still be reading it. The thread ends when the last sender of
+/// its queue is gone, so `routes` must hold the only ones.
+pub fn serve(
+    bind: SocketAddr,
+    routes: Router,
+    engine: JoinHandle<()>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting the runtime: {e}"))?;
+    let served = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|e| format!("binding {bind}: {e}"))?;
+        eprintln!("tt-serve: listening on http://{bind}/v1");
+        axum::serve(listener, routes)
+            .with_graceful_shutdown(stop)
+            .await
+            .map_err(|e| format!("serving: {e}"))
+    });
+    // What the runtime's tasks still hold of the queue goes with it.
+    drop(rt);
+    let ended = engine
+        .join()
+        .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
+    served.and(ended)
+}
 
 /// What the handlers share.
 pub struct AppState {
@@ -725,4 +761,53 @@ async fn completions(State(state): State<Arc<AppState>>, body: Body) -> Response
     }
     .await
     .unwrap_or_else(IntoResponse::into_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    /// Routes holding the only sender of a queue, and a thread that takes a while to close its
+    /// cards once the queue ends; the flag says it has.
+    fn slow_to_close() -> (Router, JoinHandle<()>, Arc<AtomicBool>) {
+        let (jobs, rx) = mpsc::channel::<()>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        let engine = std::thread::spawn(move || {
+            for () in rx {}
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let routes = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .with_state(Arc::new(jobs));
+        (routes, engine, closed)
+    }
+
+    #[test]
+    fn a_stopped_server_returns_once_the_cards_are_closed() {
+        let (routes, engine, closed) = slow_to_close();
+        serve(([127, 0, 0, 1], 0).into(), routes, engine, async {}).unwrap();
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
+    }
+
+    #[test]
+    fn an_address_in_use_still_closes_the_cards() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (routes, engine, closed) = slow_to_close();
+        let stop = std::future::pending();
+        let e = serve(taken.local_addr().unwrap(), routes, engine, stop).unwrap_err();
+        assert!(e.contains("binding"), "{e}");
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
+    }
+
+    #[test]
+    fn an_engine_that_panicked_is_an_error() {
+        let engine = std::thread::spawn(|| panic!("the test's own panic"));
+        let bind = ([127, 0, 0, 1], 0).into();
+        let e = serve(bind, Router::new(), engine, async {}).unwrap_err();
+        assert!(e.contains("engine thread panicked"), "{e}");
+    }
 }

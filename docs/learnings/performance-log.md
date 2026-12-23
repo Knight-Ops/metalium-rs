@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept](#qwen4-35b-a3b-a-decode-step-reads-its-chosen-keys-alone-at-any-context-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | four layers' step at 131,072 positions 34.79 -> 8.55 ms, level at 9,216; the whole model's likelihood unchanged within its error |
 | [Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots](#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | 2026-12-23 | 52 layers: a chunk of 960 733 -> 582 ms, a step 82.7 -> 66.7 ms; the global attention's block shape |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
@@ -620,6 +621,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept (2026-12-23, cards 0 and 1)
+
+Performance contract, 1,024-row chunks, a prompt of 8,192 tokens, traced. The design is
+[ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md); how a model takes it up and each operation's times,
+[sparse-attention.md](sparse-attention.md).
+
+**A decode step of four layers, one of them attention** (`silicon_bench_models::qwen4_traced_generation`, card 1, medians):
+
+| Positions | Before | After |
+|---|---|---|
+| 9,216 | 8.386 / 8.443 ms (`1798045865`, `1798045922`) | 8.417 / 8.378 (`1798045679`, `1798045979`): level |
+| 24,576 | 8.992 (`1798044685`) | 8.460 (`1798044480`) |
+| 32,768 | 13.394 (`1798044256`) | 8.531 (`1798044039`) |
+| 131,072 | 34.789 (`1798043725`) | 8.549 (`1798046035`) |
+
+**The whole model over HTTP at 131,072 positions**, both cards: 61.0 to 61.3 ms a token after prompts of
+1,048, 20,448 and 100,048 tokens (319.7 to 320.8 before), one request each ([serving.md](../plans/serving.md)). The first
+text is not faster: 174.5 s after 100,048 tokens (172.2 before), since a prompt chunk still sorts and masks the cache.
+
+**Its predictions are not worse.** The gathered attention sums the masked one's terms without the zeros between them, so its
+bits differ. Over 2,048 scored positions of the whole model (`silicon_pipeline_qwen4`, both cards), the mean negative log
+likelihood went from 1.95224 to 1.95394: +0.0017 nats, standard error 0.0027, against a line of 0.01 set before the run. The
+right token came first at 1,176 positions before and 1,168 after; 30 positions changed. The gate's overlapped chunks agree
+with whole ones in every one of 8,194,560 logits.
+
+**First regressed, then fixed:** a gather gave each unit a tile row, so 65 rows of tiles left 55 of 120 units idle and the
+9,216-position step lost 1.2%. Its tiles are now dealt evenly (`index::select_width`).
+
+Not addressed here: a prompt chunk still sorts and masks the whole cache (374 ms for four layers' 1,024 rows at 131,072
+positions, `1798040040`, against 89 at 9,216).
 
 ## Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots (2026-12-23, cards 0 and 1)
 

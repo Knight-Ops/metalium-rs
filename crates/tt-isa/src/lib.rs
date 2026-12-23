@@ -15,6 +15,7 @@ pub mod adc;
 pub mod arc;
 pub mod backend;
 pub mod cfg;
+pub mod compact;
 pub mod dataflow;
 pub mod dm;
 pub mod dram;
