@@ -455,10 +455,12 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Rows of `table`, `block` of them an index (`tt_kernels::session::Session::select_row_blocks`).
     fn select_rows(
         &mut self,
         _table: BufferId,
         _indices: BufferId,
+        _block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -817,6 +819,16 @@ pub trait Engine {
     /// The columns each row of `a` leaves out keeping its `k` best of its first `limits[r]`, a Bool
     /// `[rows, cols]` left on the device (`tt_kernels::session::Session::leave_out`).
     fn leave_out(
+        &mut self,
+        _a: BufferId,
+        _limits: BufferId,
+        _k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// The ids of each row's `k` largest of its first `limits[r]` scores, ascending, 0 past them, an
+    /// I32 `[rows, k]` left on the device (`tt_kernels::session::Session::wide_top_k_ids`).
+    fn wide_top_k_ids(
         &mut self,
         _a: BufferId,
         _limits: BufferId,
@@ -2695,12 +2707,14 @@ impl DramBuffers {
     }
 
     /// `table`'s rows chosen by the resident `[1, n]` index tensor `indices`
-    /// ([`Session::select_rows`]): a 32-bit table only, a packed one refused.
+    /// ([`Session::select_rows`]), or with `block` past 1 its blocks of that many rows
+    /// ([`Session::select_row_blocks`]): a 32-bit or BF16 table, a packed one refused.
     pub fn select_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // A BF16 table's rows through `SELECT_ROWS_BF16` (roadmap W1, the BF16 lookup); a BFP
         // one's rows are not whole face-rows of their own.
@@ -2710,9 +2724,12 @@ impl DramBuffers {
             ));
         }
         let indices = self.get(indices)?.clone();
-        let out = s
-            .select_rows(&self.operand(table)?, &indices)
-            .map_err(TtError::from)?;
+        let table = self.operand(table)?;
+        let out = match block {
+            1 => s.select_rows(&table, &indices),
+            _ => s.select_row_blocks(&table, &indices, block),
+        }
+        .map_err(TtError::from)?;
         Ok(self.insert_any(out))
     }
 
@@ -3317,6 +3334,18 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
         let c = s.leave_out(&ta, &tl, k).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn wide_top_k_ids<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
+        let c = s.wide_top_k_ids(&ta, &tl, k, 0).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -5425,6 +5454,24 @@ pub(crate) fn leave_out(
     )
 }
 
+/// The ids of each of `rows` rows' `k` largest scores on the device, without waiting
+/// (`Engine::wide_top_k_ids`).
+pub(crate) fn wide_top_k_ids(
+    device: TtDevice,
+    a: BufferId,
+    limits: BufferId,
+    rows: usize,
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "wide_top_k_ids",
+        device,
+        [rows, k],
+        move || format!("the ids of the {k} best of each of {rows} rows"),
+        move |engine, ids| engine.wide_top_k_ids(ids.get(a)?, ids.get(limits)?, k),
+    )
+}
+
 /// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
 /// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
 /// row `i` of the result row `i` of `a`'s (`Engine::matmul_routed`).
@@ -6625,12 +6672,13 @@ pub(crate) fn gather_indexed(
     )
 }
 
-/// `table`'s rows chosen by `indices` (a resident `[1, n]` I32 buffer): the
-/// result is `dims`, `[n, table columns]`.
+/// `table`'s rows chosen by `indices` (a resident `[1, n]` I32 buffer), `block` of them an index:
+/// the result is `dims`, `[n block, table columns]`.
 pub(crate) fn select_rows(
     device: TtDevice,
     table: BufferId,
     indices: BufferId,
+    block: usize,
     dims: [usize; 2],
 ) -> (BufferId, [usize; 2]) {
     submit(
@@ -6638,7 +6686,7 @@ pub(crate) fn select_rows(
         device,
         dims,
         || "checked resident row select".into(),
-        move |engine, ids| engine.select_rows(ids.get(table)?, ids.get(indices)?),
+        move |engine, ids| engine.select_rows(ids.get(table)?, ids.get(indices)?, block),
     )
 }
 
@@ -7300,6 +7348,15 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.leave_out(&mut *self.session, a, limits, k)
     }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.wide_top_k_ids(&mut *self.session, a, limits, k)
+    }
     fn matmul_routed(
         &mut self,
         a: BufferId,
@@ -7671,11 +7728,13 @@ where
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_rows(
             &mut *self.session,
             table,
             indices,
+            block,
         )
     }
     fn select_taps(
@@ -8987,6 +9046,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.leave_out(self.fabric.chips[0].session(), a, limits, k)
     }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.wide_top_k_ids(self.fabric.chips[0].session(), a, limits, k)
+    }
     fn matmul_routed(
         &mut self,
         a: BufferId,
@@ -9303,9 +9371,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .select_rows(self.fabric.chips[0].session(), table, indices)
+            .select_rows(self.fabric.chips[0].session(), table, indices, block)
     }
     fn select_taps(
         &mut self,

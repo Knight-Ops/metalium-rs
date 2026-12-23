@@ -31,6 +31,7 @@
 pub mod approx;
 pub mod chain;
 pub mod choose;
+pub mod choose_ids;
 pub mod integer;
 pub mod interp;
 pub mod kernel;

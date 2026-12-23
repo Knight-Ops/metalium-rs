@@ -79,6 +79,7 @@ fn local(head: u32) -> bool {
             | op::COPY_HALFWORDS
             | op::FILL_HALFWORDS
             | op::CHECK_FLAGS
+            | op::COMPACT
             | op::INDEX_PICK
             | op::FILL
             | op::KERNEL

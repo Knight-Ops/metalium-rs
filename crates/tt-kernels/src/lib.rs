@@ -60,6 +60,7 @@ pub mod startup;
 pub mod tensor;
 pub mod tile_op;
 pub mod trace;
+pub mod wide_top_k;
 
 mod local_movement;
 
