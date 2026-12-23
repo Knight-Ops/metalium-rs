@@ -120,11 +120,12 @@ pub enum FixedWrite<B: Backend> {
     /// `[max_len, kv_heads head_dim]` rows; head-major, head `h`'s key or value of token `i` goes
     /// to row `rows[h t + i]` (`[kv_heads t, 1]`, `h max_len + position`: made once a step, not
     /// once a layer) of its `[kv_heads max_len, head_dim]` rows. Query `i` attends to the first
-    /// `len` positions but those set in row `i` of `later` (`[1, 1, t, len]`).
+    /// `len` positions but those set in row `i` of `later` (`[1, 1, t, len]`; `None` for a write
+    /// whose query says itself what it reads, [`FixedCache::step_write_rows`]).
     Masked {
         layout: CacheLayout,
         rows: Tensor<B, 2, Int>,
-        later: Tensor<B, 4, Bool>,
+        later: Option<Tensor<B, 4, Bool>>,
         len: usize,
     },
 }
@@ -286,6 +287,29 @@ impl<B: Backend> FixedCache<B> {
     /// the cache's prefix in place.
     pub fn step_write_within(&self, position: Tensor<B, 1, Int>, len: usize) -> FixedWrite<B> {
         let max_len = self.max_len;
+        let FixedWrite::Masked { layout, rows, .. } = self.step_write_rows(position.clone(), len);
+        let at = position.clone().expand([max_len]);
+        let later = if len == max_len {
+            self.positions.clone().greater(at)
+        } else {
+            self.positions
+                .clone()
+                .narrow(0, 0, len)
+                .greater(position.expand([len]))
+        }
+        .reshape([1, 1, 1, len]);
+        FixedWrite::Masked {
+            layout,
+            rows,
+            later: Some(later),
+            len,
+        }
+    }
+
+    /// [`Self::step_write_within`] without its mask, which is as long as the cache: for a query that
+    /// reads chosen rows (`crate::chosen_keys`). [`FixedWrite::later`] of it panics.
+    pub fn step_write_rows(&self, position: Tensor<B, 1, Int>, len: usize) -> FixedWrite<B> {
+        let max_len = self.max_len;
         assert!(
             (1..=max_len).contains(&len),
             "attending to {len} of {max_len} positions"
@@ -308,20 +332,10 @@ impl<B: Backend> FixedCache<B> {
                 + position.clone().expand([kv_heads]))
             .reshape([kv_heads, 1]),
         };
-        let at = position.clone().expand([max_len]);
-        let later = if len == max_len {
-            self.positions.clone().greater(at)
-        } else {
-            self.positions
-                .clone()
-                .narrow(0, 0, len)
-                .greater(position.expand([len]))
-        }
-        .reshape([1, 1, 1, len]);
         FixedWrite::Masked {
             layout,
             rows,
-            later,
+            later: None,
             len,
         }
     }
@@ -424,7 +438,7 @@ impl<B: Backend> FixedCache<B> {
             FixedWrite::Masked {
                 layout,
                 rows,
-                later,
+                later: Some(later),
                 len,
             },
             own,
@@ -513,7 +527,7 @@ impl<B: Backend> FixedWrite<B> {
     /// The positions each query must not attend to, of those it reads: an attention mask.
     pub fn later(&self) -> Tensor<B, 4, Bool> {
         match self {
-            FixedWrite::Masked { later, .. } => later.clone(),
+            FixedWrite::Masked { later, .. } => later.clone().expect("a write made with a mask"),
         }
     }
 }
@@ -569,9 +583,8 @@ mod tests {
             r0.clone()
                 .into_data()
                 .assert_eq(&r1.clone().into_data(), true);
-            l0.clone()
-                .into_data()
-                .assert_eq(&l1.clone().into_data(), true);
+            let (l0, l1) = (l0.clone().unwrap(), l1.clone().unwrap());
+            l0.clone().into_data().assert_eq(&l1.into_data(), true);
             let counted = l0.clone().bool_not().int().sum_dim(3).reshape([c]);
             let visible = own.add_scalar(1).clamp_max(len as i64);
             counted.into_data().assert_eq(&visible.into_data(), true);

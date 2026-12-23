@@ -2031,7 +2031,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     if !IS_NC
         && matches!(
             w[0],
-            op::WRITE | op::WRITE_L1 | op::WRITE_L1_MCAST | op::CHECK_FLAGS
+            op::WRITE | op::WRITE_L1 | op::WRITE_L1_MCAST | op::CHECK_FLAGS | op::COMPACT
         )
     {
         return Err(dm::error::DIRECTION);
@@ -2316,6 +2316,14 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                     }
                 }
             }
+        }
+        Entry::Compact(c) => {
+            if !IS_NC { return Err(dm::error::DIRECTION); }
+            // As `CHECK_FLAGS`: the packed flags are visible first, and the slid datums before
+            // the writes that follow read them.
+            publish();
+            c.run(|at| rd(at as u64), |at, v| wr(at as u64, v))?;
+            publish();
         }
         // Only as a list of its own, which `run_list_at` runs (B's).
         Entry::Call { .. } => {

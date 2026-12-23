@@ -405,6 +405,20 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Attention whose scores are bounded (`Session::attention_bounded`): the queries, then each
+    /// segment's `[k, v, bias]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_bounded(
+        &mut self,
+        _q: BufferId,
+        _segments: &[BoundedSegment],
+        _chains: &[tt_kernels::attention_bounded::Chain],
+        _dims: [usize; 3],
+        _out: [usize; 2],
+        _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A flash-style attention's block part (`Session::attention_partials`): `[q, k, v, mask, bias]`,
     /// each key/value head's blocks in `items` (those with a `block` read where `index`, an I32
     /// buffer, and its bound name), the result's rows laid out by `layout`.
@@ -455,10 +469,12 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Rows of `table`, `block` of them an index (`tt_kernels::session::Session::select_row_blocks`).
     fn select_rows(
         &mut self,
         _table: BufferId,
         _indices: BufferId,
+        _block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -824,6 +840,16 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The ids of each row's `k` largest of its first `limits[r]` scores, ascending, 0 past them, an
+    /// I32 `[rows, k]` left on the device (`tt_kernels::session::Session::wide_top_k_ids`).
+    fn wide_top_k_ids(
+        &mut self,
+        _a: BufferId,
+        _limits: BufferId,
+        _k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A routed product: `a` against the blocks of `b` that `ids`' row names
     /// (`tt_kernels::session::Session::matmul_routed`), at `fidelity` or the engine's own.
     #[allow(clippy::too_many_arguments)]
@@ -940,6 +966,17 @@ pub trait Engine {
         _scale: BufferId,
         _streams: usize,
         _eps: f32,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// What lies between two products of a stream with sandwich norms (`Session::sum_norm_add`):
+    /// `ids` its two parts, the stream, the scale and, with `then`, the next norm's scale; `[y]` or
+    /// `[y, normed]`.
+    fn sum_norm_add(
+        &mut self,
+        _ids: &[BufferId],
+        _eps: [f32; 2],
+        _then: Option<Elem>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
@@ -2443,6 +2480,44 @@ impl DramBuffers {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn attention_bounded<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        q: BufferId,
+        segments: &[BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tq = self.get(q)?.clone();
+        // Keys, values and bias are read as they lie, BF16 as BF16.
+        let operands = segments
+            .iter()
+            .map(|&(k, v, bias)| {
+                let bias = bias
+                    .map(|(b, by)| Ok::<_, TtError>((self.operand(b)?, by)))
+                    .transpose()?;
+                Ok((self.operand(k)?, self.operand(v)?, bias))
+            })
+            .collect::<Result<Vec<_>, TtError>>()?;
+        let segments: Vec<_> = operands
+            .iter()
+            .map(|(k, v, bias)| tt_kernels::attention_bounded::Segment {
+                k,
+                v,
+                bias: bias.as_ref().map(|(b, by)| (b, *by)),
+            })
+            .collect();
+        let c = s
+            .attention_bounded(&tq, &segments, chains, dims, out, scale, fidelity, budget)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn attention_partials<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2695,12 +2770,14 @@ impl DramBuffers {
     }
 
     /// `table`'s rows chosen by the resident `[1, n]` index tensor `indices`
-    /// ([`Session::select_rows`]): a 32-bit table only, a packed one refused.
+    /// ([`Session::select_rows`]), or with `block` past 1 its blocks of that many rows
+    /// ([`Session::select_row_blocks`]): a 32-bit or BF16 table, a packed one refused.
     pub fn select_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // A BF16 table's rows through `SELECT_ROWS_BF16` (roadmap W1, the BF16 lookup); a BFP
         // one's rows are not whole face-rows of their own.
@@ -2710,9 +2787,12 @@ impl DramBuffers {
             ));
         }
         let indices = self.get(indices)?.clone();
-        let out = s
-            .select_rows(&self.operand(table)?, &indices)
-            .map_err(TtError::from)?;
+        let table = self.operand(table)?;
+        let out = match block {
+            1 => s.select_rows(&table, &indices),
+            _ => s.select_row_blocks(&table, &indices, block),
+        }
+        .map_err(TtError::from)?;
         Ok(self.insert_any(out))
     }
 
@@ -3320,6 +3400,18 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn wide_top_k_ids<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
+        let c = s.wide_top_k_ids(&ta, &tl, k, 0).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed<T: tt_device::Transport>(
         &mut self,
@@ -3528,6 +3620,31 @@ impl DramBuffers {
             .hyper_write_norm(&tx, &ty, &tw, &ts, streams, eps)
             .map_err(TtError::from)?;
         Ok(vec![self.insert(x_next), self.insert(xn)])
+    }
+
+    pub fn sum_norm_add<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t: Vec<_> = ids
+            .iter()
+            .map(|&id| self.operand(id))
+            .collect::<Result<_, _>>()?;
+        if t.len() != 4 + usize::from(then.is_some()) {
+            return Err(TtError::Device(format!(
+                "a stream's sum and norm of {} buffers",
+                t.len()
+            )));
+        }
+        let then = then.map(|elem| (&t[4], eps[1], elem));
+        let (y, normed) = s
+            .sum_norm_add([&t[0], &t[1]], (&t[3], eps[0]), &t[2], then)
+            .map_err(TtError::from)?;
+        let made = std::iter::once(y).chain(normed);
+        Ok(made.map(|t| self.insert_any(t)).collect())
     }
 
     pub fn hyper_read_mix<T: tt_device::Transport>(
@@ -5425,6 +5542,24 @@ pub(crate) fn leave_out(
     )
 }
 
+/// The ids of each of `rows` rows' `k` largest scores on the device, without waiting
+/// (`Engine::wide_top_k_ids`).
+pub(crate) fn wide_top_k_ids(
+    device: TtDevice,
+    a: BufferId,
+    limits: BufferId,
+    rows: usize,
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "wide_top_k_ids",
+        device,
+        [rows, k],
+        move || format!("the ids of the {k} best of each of {rows} rows"),
+        move |engine, ids| engine.wide_top_k_ids(ids.get(a)?, ids.get(limits)?, k),
+    )
+}
+
 /// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
 /// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
 /// row `i` of the result row `i` of `a`'s (`Engine::matmul_routed`).
@@ -5663,6 +5798,27 @@ pub(crate) fn hyper_write_norm(
         || "fused hyper-connection write and grouped RMSNorm".into(),
         move |engine, i| {
             engine.hyper_write_norm(i.get(x)?, i.get(y)?, i.get(w)?, i.get(scale)?, streams, eps)
+        },
+    )
+}
+
+/// What lies between two products of a stream with sandwich norms (`Engine::sum_norm_add`), without
+/// waiting: the stream `dims`, and with `then` its norm.
+pub(crate) fn sum_norm_add(
+    device: TtDevice,
+    ids: Vec<BufferId>,
+    eps: [f32; 2],
+    then: Option<Elem>,
+    dims: [usize; 2],
+) -> Vec<(BufferId, [usize; 2])> {
+    submit_many(
+        "sum_norm_add",
+        device,
+        vec![dims; 1 + usize::from(then.is_some())],
+        || "a stream's sum and norms".into(),
+        move |engine, map| {
+            let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
+            engine.sum_norm_add(&ids, eps, then)
         },
     )
 }
@@ -6422,6 +6578,43 @@ pub(crate) fn attention_online(
     )
 }
 
+/// A bounded attention's keys, values and bias (`tt_kernels::attention_bounded::Segment`).
+pub type BoundedSegment = (
+    BufferId,
+    BufferId,
+    Option<(BufferId, tt_kernels::attention_bounded::Bias)>,
+);
+
+/// Attention whose scores are bounded on the device, without waiting.
+pub(crate) fn attention_bounded(
+    device: TtDevice,
+    q: BufferId,
+    segments: Vec<BoundedSegment>,
+    chains: Vec<tt_kernels::attention_bounded::Chain>,
+    dims: [usize; 3],
+    out: [usize; 2],
+    scale: f32,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "attention_bounded",
+        device,
+        out,
+        || "bounded attention".into(),
+        move |engine, ids| {
+            let segments = segments
+                .iter()
+                .map(|&(k, v, bias)| {
+                    let bias = bias
+                        .map(|(b, by)| Ok::<_, TtError>((ids.get(b)?, by)))
+                        .transpose()?;
+                    Ok((ids.get(k)?, ids.get(v)?, bias))
+                })
+                .collect::<Result<Vec<_>, TtError>>()?;
+            engine.attention_bounded(ids.get(q)?, &segments, &chains, dims, out, scale)
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_partials(
     device: TtDevice,
@@ -6625,12 +6818,13 @@ pub(crate) fn gather_indexed(
     )
 }
 
-/// `table`'s rows chosen by `indices` (a resident `[1, n]` I32 buffer): the
-/// result is `dims`, `[n, table columns]`.
+/// `table`'s rows chosen by `indices` (a resident `[1, n]` I32 buffer), `block` of them an index:
+/// the result is `dims`, `[n block, table columns]`.
 pub(crate) fn select_rows(
     device: TtDevice,
     table: BufferId,
     indices: BufferId,
+    block: usize,
     dims: [usize; 2],
 ) -> (BufferId, [usize; 2]) {
     submit(
@@ -6638,7 +6832,7 @@ pub(crate) fn select_rows(
         device,
         dims,
         || "checked resident row select".into(),
-        move |engine, ids| engine.select_rows(ids.get(table)?, ids.get(indices)?),
+        move |engine, ids| engine.select_rows(ids.get(table)?, ids.get(indices)?, block),
     )
 }
 
@@ -7300,6 +7494,15 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.leave_out(&mut *self.session, a, limits, k)
     }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.wide_top_k_ids(&mut *self.session, a, limits, k)
+    }
     fn matmul_routed(
         &mut self,
         a: BufferId,
@@ -7416,6 +7619,15 @@ where
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.hyper_write_norm(&mut *self.session, x, y, w, scale, streams, eps)
+    }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.sum_norm_add(&mut *self.session, ids, eps, then)
     }
     fn hyper_read_mix(
         &mut self,
@@ -7584,6 +7796,28 @@ where
             sinks,
         )
     }
+    fn attention_bounded(
+        &mut self,
+        q: BufferId,
+        segments: &[BoundedSegment],
+        chains: &[tt_kernels::attention_bounded::Chain],
+        dims: [usize; 3],
+        out: [usize; 2],
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_bounded(
+            &mut *self.session,
+            q,
+            segments,
+            chains,
+            dims,
+            out,
+            scale,
+            self.fidelity,
+            self.budget,
+        )
+    }
     fn attention_online(
         &mut self,
         buffers: [BufferId; 4],
@@ -7671,11 +7905,13 @@ where
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_rows(
             &mut *self.session,
             table,
             indices,
+            block,
         )
     }
     fn select_taps(
@@ -8987,6 +9223,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.leave_out(self.fabric.chips[0].session(), a, limits, k)
     }
+    fn wide_top_k_ids(
+        &mut self,
+        a: BufferId,
+        limits: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.wide_top_k_ids(self.fabric.chips[0].session(), a, limits, k)
+    }
     fn matmul_routed(
         &mut self,
         a: BufferId,
@@ -9121,6 +9366,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         self.buffers
             .hyper_write_norm(self.fabric.chips[0].session(), x, y, w, scale, streams, eps)
+    }
+    fn sum_norm_add(
+        &mut self,
+        ids: &[BufferId],
+        eps: [f32; 2],
+        then: Option<Elem>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        self.buffers
+            .sum_norm_add(self.fabric.chips[0].session(), ids, eps, then)
     }
     fn hyper_read_mix(
         &mut self,
@@ -9303,9 +9557,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         &mut self,
         table: BufferId,
         indices: BufferId,
+        block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .select_rows(self.fabric.chips[0].session(), table, indices)
+            .select_rows(self.fabric.chips[0].session(), table, indices, block)
     }
     fn select_taps(
         &mut self,

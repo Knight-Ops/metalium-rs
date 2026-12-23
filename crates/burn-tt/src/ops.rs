@@ -73,19 +73,19 @@ fn packed_weight_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
 }
 
 /// [`packed_weight_matmul`] with its result's dtype named: an F32 `a` against a logical F32
-/// weight, F32; a BF16 `a` against a logical BF16 weight, BF16 (each output rounded once); or a
+/// weight, F32; a BF16 `a` against a weight of either, BF16 (each output rounded once); or a
 /// BF16 `a` against a logical F32 weight, F32 -- the product of `a`'s values in F32, which the
 /// card reads as they lie (`a` widened is exact, and a product of BF16 `A` is its widened
 /// product bit for bit). `None` for any other.
 pub(crate) fn packed_weight_matmul_as(a: &TtTensor, b: &TtTensor, out: DType) -> Option<TtTensor> {
     use crate::storage::StorageFormat;
     // An F32 `a` against a packed weight, an F32 result; or (roadmap W1) a BF16 `a` against a
-    // logical BF16 one, stored BFP, with a BF16 result; or a BF16 `a` against a logical F32 one
+    // packed one, with a BF16 result; or a BF16 `a` against a logical F32 one
     // with an F32 result.
     let bf16 = match (a.dtype(), b.dtype(), out) {
         (DType::F32, DType::F32 | DType::BF16, DType::F32)
         | (DType::BF16, DType::F32, DType::F32) => false,
-        (DType::BF16, DType::BF16, DType::BF16) => true,
+        (DType::BF16, DType::F32 | DType::BF16, DType::BF16) => true,
         _ => return None,
     };
     if b.storage_format() == StorageFormat::F32
@@ -1281,6 +1281,12 @@ fn gather_native(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
 /// falls back): a table of rank other than two, one packed as two-byte or
 /// BFP storage, indices that are not I32, an empty selection.
 fn select_rows_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor> {
+    select_blocks_native(tensor, indices, 1)
+}
+
+/// [`select_rows_native`] where an index names `block` rows (1, 2, 4, 8 or 16) that start at a
+/// multiple of it (`Session::select_row_blocks`): `[n block, cols]`.
+fn select_blocks_native(tensor: &TtTensor, indices: &TtTensor, block: usize) -> Option<TtTensor> {
     let n = indices.shape().num_elements();
     // A BF16 table in its own slots (roadmap W1): its rows moved as they are, with no staging
     // (`gather_native`'s per-element repack of the table a token, 229 s for `step167`'s BF16 run).
@@ -1304,13 +1310,18 @@ fn select_rows_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor>
     {
         return None;
     }
-    let (id, dims) =
-        crate::server::select_rows(tensor.device, table.buffer.id, index.buffer.id, [n, cols]);
+    let (id, dims) = crate::server::select_rows(
+        tensor.device,
+        table.buffer.id,
+        index.buffer.id,
+        block,
+        [n * block, cols],
+    );
     Some(device_result_shaped(
         tensor.device,
         id,
         dims,
-        vec![n, cols].into(),
+        vec![n * block, cols].into(),
         tensor.dtype(),
     ))
 }
@@ -3082,7 +3093,7 @@ pub mod float {
                 crate::server::elementwise_mode(x.device),
                 crate::ElementwiseMode::Matrix { .. }
             )
-            || !tt_kernels::sfpu::norm::fits(cols)
+            || !norm::takes_width(x, cols, cols)
         {
             return None;
         }
@@ -4735,6 +4746,7 @@ pub mod float {
 }
 
 mod accurate_matmul;
+pub(crate) mod chosen;
 mod conv;
 mod ctc;
 mod deform_conv;
@@ -6902,6 +6914,251 @@ pub fn attention_online_folded<B: burn_backend::Backend>(
     p.matmul(v.cast(DType::F32)) / sum.expand([b, kv, m, dv])
 }
 
+/// Keys and values an [`attention_bounded`] reads: a cache's, or a chunk's own.
+#[derive(Clone, Debug)]
+pub struct BoundedKeys<B: burn_backend::Backend> {
+    /// `[b, kv, l, d]` and `[b, kv, l, dv]`, F32 or BF16.
+    pub k: burn_tensor::Tensor<B, 4>,
+    pub v: burn_tensor::Tensor<B, 4>,
+    /// Added to the scores before the scale, of the keys' dtype: zero for a key seen and
+    /// [`BOUNDED_MASKED`] for one that is not. `None`: every key is seen.
+    pub bias: Option<BoundedBias<B>>,
+}
+
+/// The bias of an [`attention_bounded`]'s keys, a row a key.
+#[derive(Clone, Debug)]
+pub enum BoundedBias<B: burn_backend::Backend> {
+    /// `[l, 1]`: every query alike.
+    Shared(burn_tensor::Tensor<B, 2>),
+    /// `[l, t]`: column `r` each head's row `r`.
+    Position(burn_tensor::Tensor<B, 2>),
+    /// `[l, b]`: column `s` every query of sequence `s`.
+    Sequence(burn_tensor::Tensor<B, 2>),
+}
+
+impl<B: burn_backend::Backend> BoundedBias<B> {
+    fn tensor(&self) -> &burn_tensor::Tensor<B, 2> {
+        match self {
+            Self::Shared(x) | Self::Position(x) | Self::Sequence(x) => x,
+        }
+    }
+}
+
+/// Which [`BoundedBias`] a tensor is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BiasKind {
+    Shared,
+    Position,
+    Sequence,
+}
+
+impl BiasKind {
+    fn of<B: burn_backend::Backend>(bias: &BoundedBias<B>) -> Self {
+        match bias {
+            BoundedBias::Shared(_) => Self::Shared,
+            BoundedBias::Position(_) => Self::Position,
+            BoundedBias::Sequence(_) => Self::Sequence,
+        }
+    }
+
+    #[cfg(feature = "fusion")]
+    fn over<B: burn_backend::Backend>(self, x: burn_tensor::Tensor<B, 2>) -> BoundedBias<B> {
+        match self {
+            Self::Shared => BoundedBias::Shared(x),
+            Self::Position => BoundedBias::Position(x),
+            Self::Sequence => BoundedBias::Sequence(x),
+        }
+    }
+
+    /// Its columns for `b` sequences of `t` positions.
+    fn cols(self, [b, t]: [usize; 2]) -> usize {
+        match self {
+            Self::Shared => 1,
+            Self::Position => t,
+            Self::Sequence => b,
+        }
+    }
+}
+
+/// The bias of a key a query does not see.
+pub const BOUNDED_MASKED: f32 = tt_kernels::attention_bounded::MASKED;
+
+/// Attention over many positions for a head whose scores are bounded, one kernel a block of keys
+/// (`tt_kernels::attention_bounded`): `q` `[b, h, t, d]`, `t` whole tile rows, each key/value
+/// head's `h / kv` query heads together, against the keys of every segment: `softmax((q k^T + bias)
+/// scale) v`, `[b, h, t, dv]`. On the card the queries are read where they lie if each head's are
+/// whole tiles of a buffer (a projection's columns), and the result lies as a projection reads it,
+/// a position's heads along one row.
+///
+/// **The caller answers for the bound**: `|q k^T scale| <=` [`tt_kernels::attention_bounded::MAX_SCORE`]
+/// for every query and key (normed ones, say), and every query sees a key. The performance
+/// contract's. `None` on another backend, under the reference contract, or where the card's op
+/// does not take the shapes (named, `attention_fallbacks_named`): the caller composes. In `Tt`'s
+/// fusion stream one custom op.
+pub fn attention_bounded<B: burn_backend::Backend>(
+    q: &burn_tensor::Tensor<B, 4>,
+    segments: &[BoundedKeys<B>],
+    scale: f64,
+) -> Option<burn_tensor::Tensor<B, 4>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) || segments.is_empty() {
+        return None;
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        type Fused = burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>;
+        fn fused<B: burn_backend::Backend, const D: usize>(x: &Tensor<B, D>) -> Option<Fused> {
+            let x: Tensor<crate::Tt, D> = cast(x.clone())?;
+            match x.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        }
+        let dev: &dyn Any = &q.device();
+        let numerics = dev
+            .downcast_ref::<crate::TtDevice>()
+            .and_then(|&d| crate::numerics::numerics(d).ok())
+            .unwrap_or(crate::Numerics::Reference);
+        if numerics != crate::Numerics::Performance {
+            return None;
+        }
+        let [b, h, t, _] = q.dims();
+        let dv = segments[0].v.dims()[3];
+        let mut inputs = vec![fused(q)?];
+        for s in segments {
+            inputs.extend([fused(&s.k)?, fused(&s.v)?]);
+            if let Some(bias) = &s.bias {
+                inputs.push(fused(bias.tensor())?);
+            }
+        }
+        let kinds: Vec<Option<BiasKind>> = segments
+            .iter()
+            .map(|s| s.bias.as_ref().map(BiasKind::of))
+            .collect();
+        let outs = crate::fusion::custom::register(
+            "burn-tt:attention_bounded",
+            inputs,
+            &[(burn_backend::Shape::new([b, h, t, dv]), DType::F32)],
+            std::sync::Arc::new(move |desc, handles| {
+                let mut ins = desc.inputs.iter();
+                let mut next = || {
+                    let x = ins.next().expect("an operand a declared input");
+                    TensorPrimitive::Float(handles.get_float_tensor::<crate::TtBackend>(x))
+                };
+                let q = Tensor::from_primitive(next());
+                let segments: Vec<BoundedKeys<crate::TtBackend>> = kinds
+                    .iter()
+                    .map(|kind| BoundedKeys {
+                        k: Tensor::from_primitive(next()),
+                        v: Tensor::from_primitive(next()),
+                        bias: kind.map(|kind| kind.over(Tensor::from_primitive(next()))),
+                    })
+                    .collect();
+                let y = crate::numerics::with_numerics(numerics, || {
+                    attention_bounded(&q, &segments, scale).unwrap_or_else(|| {
+                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
+                        attention_bounded_folded(q, &segments, scale)
+                    })
+                });
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float attention")
+                };
+                handles.register_float_tensor::<crate::TtBackend>(&desc.outputs[0].id, y);
+            }),
+        );
+        return cast::<_, Tensor<B, 4>>(Tensor::<crate::Tt, 4>::from_primitive(
+            TensorPrimitive::Float(outs.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    fn native<B: burn_backend::Backend, const D: usize>(x: &Tensor<B, D>) -> Option<TtTensor> {
+        let x: Tensor<crate::TtBackend, D> = cast(x.clone())?;
+        match x.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    }
+    let tq = native(q)?;
+    if !crate::server::supports_dram(tq.device) {
+        return None;
+    }
+    let segments = segments
+        .iter()
+        .map(|s| {
+            let bias = match &s.bias {
+                Some(b) => Some((native(b.tensor())?, BiasKind::of(b))),
+                None => None,
+            };
+            Some((native(&s.k)?, native(&s.v)?, bias))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let _op = crate::report::enter("attention/bounded", true);
+    let y = module::attention_bounded_rows(&tq, &segments, scale)?;
+    crate::report::made(true);
+    cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}
+
+/// Whether [`attention_bounded`] is an op of `device`'s: a `burn-tt` device with GDDR execution
+/// under the performance contract (a trace's capture included). What a caller asks before it makes
+/// the biases.
+pub fn attention_bounded_on<B: burn_backend::Backend>(device: &B::Device) -> bool {
+    let device: &dyn std::any::Any = device;
+    ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+        && device
+            .downcast_ref::<crate::TtDevice>()
+            .is_some_and(|&d| crate::server::supports_dram(d) && crate::numerics::reorders(d))
+}
+
+/// [`attention_bounded`]'s composition, whose rounding is not the op's: the segments' keys end to
+/// end, a softmax over the biased scores, the product with the values (all widened to F32).
+pub fn attention_bounded_folded<B: burn_backend::Backend>(
+    q: burn_tensor::Tensor<B, 4>,
+    segments: &[BoundedKeys<B>],
+    scale: f64,
+) -> burn_tensor::Tensor<B, 4> {
+    use burn_tensor::Tensor;
+    let [b, h, t, d] = q.dims();
+    let kv = segments[0].k.dims()[1];
+    let m = h / kv * t;
+    let q = q.reshape([b, kv, m, d]);
+    let scores = segments.iter().map(|s| {
+        let l = s.k.dims()[2];
+        let y = q
+            .clone()
+            .matmul(s.k.clone().cast(DType::F32).swap_dims(2, 3));
+        match &s.bias {
+            None => y,
+            Some(bias) => {
+                let columns = bias.tensor().clone().cast(DType::F32).swap_dims(0, 1);
+                let bias = match bias {
+                    BoundedBias::Shared(_) => columns.reshape([1, 1, 1, l]),
+                    BoundedBias::Position(_) => columns.reshape([1, 1, t, l]),
+                    BoundedBias::Sequence(_) => columns.reshape([b, 1, 1, l]),
+                };
+                let y = y.reshape([b, h, t, l]) + bias;
+                y.reshape([b, kv, m, l])
+            }
+        }
+    });
+    let s = Tensor::cat(scores.collect(), 3).mul_scalar(scale);
+    let v = segments.iter().map(|s| s.v.clone().cast(DType::F32));
+    let v = Tensor::cat(v.collect(), 2);
+    burn_tensor::activation::softmax(s, 3)
+        .matmul(v)
+        .reshape([b as i32, h as i32, t as i32, -1])
+}
+
 /// [`attention_partials`]' composition over its folded rows, the block part of
 /// `tt_models::attention_sinks::attention_sinks_flash` row for row: each row's scores over each
 /// block, its maximum clamped below at `-f32::MAX`, `exp(s - m_b)`, their sum and their product
@@ -7343,6 +7600,7 @@ mod pool;
 mod region;
 pub(crate) mod rope;
 pub(crate) mod rounded;
+pub(crate) mod sandwich;
 mod scan;
 pub(crate) mod short_conv;
 pub(crate) mod sigmoid;
@@ -7994,6 +8252,185 @@ pub mod module {
                 strides: vec![[kv * m, 0], [m, 0], [1, 0], [0, 1]],
             },
             Shape::new([b, kv, m, dv]),
+            DType::F32,
+            device,
+        ))
+    }
+
+    /// A segment of [`attention_bounded`]: keys, values and their bias.
+    pub(crate) type BoundedTensors = (TtTensor, TtTensor, Option<(TtTensor, BiasKind)>);
+
+    /// [`super::attention_bounded`] on the card: a chain a key/value head and tile row of
+    /// positions, of as many of its query heads as fit L1 beside a block of keys.
+    pub(crate) fn attention_bounded_rows(
+        query: &TtTensor,
+        segments: &[BoundedTensors],
+        scale: f64,
+    ) -> Option<TtTensor> {
+        use tt_kernels::attention_bounded::{shape, Bias, Block, Chain};
+        /// A card's units, for the shape's estimate only: the session spreads over what there are.
+        const UNITS: usize = 120;
+        use tt_kernels::tensor::Elem;
+        let device = query.device;
+        let qs = query.shape().to_vec();
+        let refuse = |why: &str| {
+            let keys: Vec<_> = segments
+                .iter()
+                .map(|(k, v, b)| (k.shape(), v.shape(), b.as_ref().map(|(b, _)| b.shape())))
+                .collect();
+            fallback_named(format!(
+                "bounded attention: {why}, queries {qs:?}, keys {keys:?}"
+            ));
+            None
+        };
+        if !crate::numerics::reorders(device) {
+            return refuse("the reference contract");
+        }
+        let dtype = segments[0].0.dtype();
+        let kv_elem = match dtype {
+            DType::F32 => Elem::F32,
+            DType::BF16 => Elem::BF16,
+            _ => return refuse("keys that are neither F32 nor BF16"),
+        };
+        let mut parts = segments
+            .iter()
+            .flat_map(|(k, v, b)| [Some(k), Some(v), b.as_ref().map(|(b, _)| b)])
+            .flatten();
+        if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
+            || crate::matmul_mode::fidelity_override().is_some()
+            || !crate::server::supports_batched_layout(device)
+            || query.dtype() != DType::F32
+            || parts.any(|x| x.device != device || x.dtype() != dtype)
+        {
+            return refuse("not the fast matmul mode, an F32 query, or one device and dtype");
+        }
+        let [b, h, t, d] = [qs[0], qs[1], qs[2], qs[3]];
+        let kv = segments[0].0.shape()[1];
+        let dv = segments[0].1.shape()[3];
+        let sound = |(k, v, bias): &BoundedTensors| {
+            let l = k.shape()[2];
+            k.shape().to_vec() == [b, kv, l, d]
+                && v.shape().to_vec() == [b, kv, l, dv]
+                && l > 0
+                && l % 32 == 0
+                && bias
+                    .as_ref()
+                    .is_none_or(|(x, kind)| x.shape().to_vec() == [l, kind.cols([b, t])])
+        };
+        if t == 0 || t % 32 != 0 || kv == 0 || h % kv != 0 || !segments.iter().all(sound) {
+            return refuse("shapes it does not take");
+        }
+        let has = |kind: Option<BiasKind>| {
+            let mut kinds = segments
+                .iter()
+                .filter_map(|(.., bias)| Some(bias.as_ref()?.1));
+            kinds.any(|k| kind.is_none_or(|kind| k == kind))
+        };
+        if has(None) && (scale as f32) < tt_kernels::attention_bounded::MASKED_SCALE {
+            return refuse("a mask at so small a scale");
+        }
+        // A kernel's rows read one column of every one-column bias: a sequence's own, or the first.
+        if b > 1 && has(Some(BiasKind::Sequence)) && has(Some(BiasKind::Shared)) {
+            return refuse("a sequence's own mask beside a shared one");
+        }
+        let groups = h / kv;
+        let lengths: Vec<_> = segments.iter().map(|(k, ..)| k.shape()[2]).collect();
+        let rows = b * kv * (t / 32);
+        let Some((g, lb)) = shape([d, dv], groups, rows, &lengths, kv_elem, UNITS) else {
+            return refuse("no block of its keys fits L1");
+        };
+        let Some((queries, heads)) = float::operand_blocks(query, &[b, h]) else {
+            return refuse("queries not in blocks it reads");
+        };
+        let whole = |x: &crate::Block| !x.transposed && x.at.iter().all(|at| at % 32 == 0);
+        if !heads.iter().all(whole) {
+            return refuse("a head's queries not whole tiles");
+        }
+        // Each segment's buffers, and where each key/value head's keys and values begin.
+        let mut buffers = Vec::with_capacity(segments.len());
+        let mut starts = Vec::with_capacity(segments.len());
+        for (k, v, bias) in segments {
+            let (Some((kb, ks)), Some((vb, vs))) = (
+                float::operand_blocks(k, &[b, kv]),
+                float::operand_blocks(v, &[b, kv]),
+            ) else {
+                return refuse("keys or values not in blocks it reads");
+            };
+            if !ks.iter().chain(&vs).all(whole) {
+                return refuse("keys or values not whole tiles, or transposed");
+            }
+            let bias = match bias {
+                None => None,
+                Some((x, kind)) => match float::operand_blocks(x, &[]) {
+                    Some((id, at)) if at.len() == 1 && !at[0].transposed && at[0].at == [0, 0] => {
+                        let by = match kind {
+                            BiasKind::Position => Bias::Each,
+                            BiasKind::Shared | BiasKind::Sequence => Bias::One,
+                        };
+                        Some((id, by))
+                    }
+                    _ => return refuse("a bias not laid as plain rows"),
+                },
+            };
+            buffers.push((kb, vb, bias));
+            let heads = ks.iter().zip(&vs).map(|(k, v)| (k.at, v.at));
+            starts.push(heads.collect::<Vec<_>>());
+        }
+        let mut chains = Vec::with_capacity(b * kv * (t / 32) * (groups / g));
+        for i in 0..b * kv {
+            for tr in (0..t).step_by(32) {
+                let mut blocks = Vec::new();
+                for (segment, (k, _, bias)) in segments.iter().enumerate() {
+                    let (k0, v0) = starts[segment][i];
+                    let l = k.shape()[2];
+                    let col = match bias {
+                        Some((_, BiasKind::Position)) => tr,
+                        Some((_, BiasKind::Sequence)) => i / kv,
+                        _ => 0,
+                    };
+                    blocks.extend((0..l).step_by(lb).map(|at| Block {
+                        segment,
+                        keys: lb.min(l - at),
+                        k: [k0[0] + at, k0[1]],
+                        v: [v0[0] + at, v0[1]],
+                        bias: [at, col],
+                    }));
+                }
+                for first in (0..groups).step_by(g) {
+                    let items = first..first + g;
+                    let query = |n: usize| {
+                        let [row, col] = heads[i * groups + n].at;
+                        [row + tr, col]
+                    };
+                    let result = |n: usize| [i / kv * t + tr, (i % kv * groups + n) * dv];
+                    chains.push(Chain {
+                        q: items.clone().map(query).collect(),
+                        o: items.map(result).collect(),
+                        blocks: blocks.clone(),
+                        partial: None,
+                    });
+                }
+            }
+        }
+        let (id, out_dims) = crate::server::attention_bounded(
+            device,
+            queries,
+            buffers,
+            chains,
+            [d, lb, dv],
+            [b * t, h * dv],
+            scale as f32,
+        );
+        let out = device_view(device, id, out_dims, None, DType::F32)
+            .to_dram()
+            .clone();
+        Some(TtTensor::view(
+            crate::views::Strided {
+                src: out,
+                base: [0, 0],
+                strides: vec![[t, 0], [0, dv], [1, 0], [0, 1]],
+            },
+            Shape::new([b, h, t, dv]),
             DType::F32,
             device,
         ))

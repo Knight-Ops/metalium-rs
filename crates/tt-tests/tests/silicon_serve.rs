@@ -12,6 +12,9 @@
 //! * the sampled choices captured after each trace (`TracedGenerator`'s sampler traces) are the
 //!   same tokens run eagerly, on one card, on two, on Inkling 2 Mini over two, and on Qwen4-35B-A3B as a
 //!   layer pipeline over two;
+//! * Muse Glimmer 1.5 serves several requests at once over two cards: a greedy reply beside three
+//!   others is the reply its prompt gets alone, a fact in the middle of a long prompt is found, a
+//!   seeded sampled reply is the same twice and another seed's is not;
 //! * Qwen4's one most likely token, sampled (`top_k` 1), is its greedy one, and other noise gives other
 //!   tokens.
 //!
@@ -29,11 +32,12 @@ use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use tt_models::generate::Sampler;
-use tt_models::prompt_sets::{inkling_2_mini, qwen4_35b_a3b, smollm2_1_7b, Case};
+use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
-use tt_serve::models::{with_decoder, Cards, EngineConfig, Model};
+use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
+use tt_serve::slots;
 use tt_serve::text::{Delta, Text};
 
 const STEPS: usize = 32;
@@ -53,6 +57,8 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         max_len,
         chunks: Some(chunks.to_vec()),
         experts: Format::Bfp8,
+        slots: 1,
+        policy: Default::default(),
     }
 }
 
@@ -489,6 +495,166 @@ fn qwen4_serves_on_two_cards() {
             assert_ne!(hot(5), hot(6), "other noise, the same tokens");
             let one = sampled_ids(g, cases, sampler(1.0, Some(1), None, 5));
             assert_eq!(one, sampled_ids(g, cases, Sampler::Greedy), "top-k of one");
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// Filler with one fact in its middle, asked for at its end: about 15 tokens an entry.
+fn needle(entries: usize) -> String {
+    const PLACES: [&str; 5] = ["harbour", "orchard", "railway", "library", "mountain"];
+    let entry = |i: usize| {
+        let (place, day, count) = (PLACES[i % 5], i * 7 % 365, i * 13 % 97);
+        format!("Entry {i}: the {place} was visited on day {day} and {count} items were counted. ")
+    };
+    let filler = |r: std::ops::Range<usize>| r.map(entry).collect::<String>();
+    filler(0..entries / 2)
+        + "The password of the lighthouse is cobalt-4417. "
+        + &filler(entries / 2..entries)
+        + "\n\nWhat is the password of the lighthouse?"
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
+              --filter silicon_serve::glimmer_serves_four_users_on_two_cards"
+)]
+fn glimmer_serves_four_users_on_two_cards() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = Model::MuseGlimmer1_5;
+        let config = EngineConfig {
+            slots: m.default_slots(),
+            ..config(m, m.default_cards(), 8640, &[128, 960])
+        };
+        let users = config.slots;
+        assert_eq!(users, 4, "the model's slots");
+        with_slots(&config, |g, ready| {
+            println!(
+                "MEASURE serve glimmer: loaded in {:.1} s, traces built in {:.1} s, {users} slots \
+                 of {} positions",
+                ready.load_secs, ready.build_secs, ready.max_len
+            );
+            let (jobs, rx) = mpsc::channel();
+            let state = Arc::new(AppState {
+                model: m.name().into(),
+                text: text(m),
+                jobs,
+                max_len: ready.max_len,
+                created: 0,
+            });
+            let ask = move |content: &str, more: Value| {
+                let mut body = json!({
+                    "model": m.name(),
+                    "messages": [{"role": "user", "content": content}],
+                    "reasoning_effort": "low",
+                    "temperature": 0,
+                    "max_tokens": 400,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                });
+                for (k, v) in more.as_object().unwrap() {
+                    body[k] = v.clone();
+                }
+                body
+            };
+            // The client on its own thread; this one runs the cards until the client lets go.
+            let client = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(users)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let app = router(state);
+                    let together = |bodies: Vec<Value>| {
+                        let app = app.clone();
+                        async move {
+                            let t0 = std::time::Instant::now();
+                            let running: Vec<_> = bodies
+                                .into_iter()
+                                .map(|b| {
+                                    let app = app.clone();
+                                    tokio::spawn(async move { chat(&app, b).await })
+                                })
+                                .collect();
+                            let mut served = Vec::new();
+                            for r in running {
+                                served.push(r.await.unwrap());
+                            }
+                            (served, t0.elapsed().as_secs_f64())
+                        }
+                    };
+                    let greedy = || {
+                        let cases = muse_glimmer_1_5::CASES.iter();
+                        cases.map(|c| ask(c.chat, json!({}))).collect::<Vec<_>>()
+                    };
+                    let mut alone = Vec::new();
+                    for body in greedy() {
+                        alone.extend(together(vec![body]).await.0);
+                    }
+                    let beside = together(greedy()).await;
+                    let mut mixed = greedy();
+                    mixed[0] = ask(&needle(250), json!({}));
+                    let long = together(mixed).await;
+                    // Another prompt read last, so that the next starts over: then alone, and again,
+                    // which reads only its last chunk.
+                    let _ = together(vec![ask(muse_glimmer_1_5::CASES[0].chat, json!({}))]).await;
+                    let whole = together(vec![ask(&needle(250), json!({}))]).await;
+                    let resumed = together(vec![ask(&needle(250), json!({}))]).await;
+                    let sampled = |seed: u64| {
+                        let more =
+                            json!({"temperature": 1.0, "top_p": 0.95, "top_k": 64, "seed": seed});
+                        ask(muse_glimmer_1_5::CASES[3].chat, more)
+                    };
+                    let drawn = together(vec![sampled(7), sampled(7), sampled(8)]).await;
+                    (alone, beside, long, whole, resumed, drawn)
+                })
+            });
+            slots::run(g, rx, config.policy);
+            let (alone, beside, long, whole, resumed, drawn) = client.join().unwrap();
+            for (what, (served, secs)) in [
+                ("four greedy", &beside),
+                ("a long prompt beside three", &long),
+                ("the long prompt alone", &whole),
+                ("the long prompt again", &resumed),
+                ("three sampled", &drawn),
+            ] {
+                let tokens: u64 = served.iter().map(|s| s.tokens).sum();
+                println!(
+                    "MEASURE serve glimmer: {what}: {tokens} tokens in {secs:.2} s, {:.1} a second \
+                     together",
+                    tokens as f64 / secs
+                );
+            }
+            println!("the first: {:?}", alone[0]);
+            println!("the long prompt's: {:?}", long.0[0]);
+            assert!(alone[0].reply.content.contains("Paris"), "{:?}", alone[0]);
+            assert!(alone[2].reply.content.contains("408"), "{:?}", alone[2]);
+            assert_eq!(beside.0, alone, "greedy replies beside each other");
+            assert_eq!(
+                long.0[1..],
+                alone[1..],
+                "greedy replies beside a long prompt"
+            );
+            let found = &long.0[0].reply.content;
+            assert!(found.contains("cobalt-4417"), "{:?}", long.0[0]);
+            assert_eq!(
+                whole.0[0], long.0[0],
+                "a long prompt alone and beside three"
+            );
+            assert_eq!(resumed.0, whole.0, "a prompt gone on from its own chunks");
+            assert!(
+                resumed.1 < whole.1,
+                "the same prompt again took {:.2} s, not less than {:.2}",
+                resumed.1,
+                whole.1
+            );
+            assert_eq!(drawn.0[0], drawn.0[1], "a seeded reply twice");
+            assert_ne!(drawn.0[0], drawn.0[2], "another seed, the same reply");
         })
         .unwrap();
     }) {

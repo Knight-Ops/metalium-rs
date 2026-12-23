@@ -137,6 +137,70 @@ impl Sampler {
     }
 }
 
+/// The token `sampler` draws from `logits` on the host, `u` its uniform in `[0, 1)`
+/// ([`Draws::uniform`]); [`argmax`]'s where it is greedy. The distribution is [`Sampler::Sample`]'s,
+/// its cut-offs exact and what lies more than [`REACH`] below the largest left out; the draw is
+/// by the kept tokens' cumulative probability, not the card's Gumbel, so a seed gives another
+/// token here than there. For a decoder whose logits lie on several cards, or several sequences'
+/// at once.
+pub fn choose_on_host(logits: &[f32], sampler: &Sampler, u: f64) -> usize {
+    use rayon::prelude::*;
+    let best = argmax(logits);
+    let Sampler::Sample {
+        temperature,
+        top_k,
+        top_p,
+        ..
+    } = *sampler
+    else {
+        return best;
+    };
+    let score = |x: f32| f64::from(x) / f64::from(temperature);
+    let top = score(logits[best]);
+    // `(token, its weight)`, the largest's 1.
+    let mut kept: Vec<(usize, f64)> = logits
+        .par_iter()
+        .enumerate()
+        .with_min_len(8192)
+        .filter(|(_, &x)| score(x) >= top - f64::from(REACH))
+        .map(|(i, &x)| (i, (score(x) - top).exp()))
+        .collect();
+    if let Some(k) = top_k.filter(|&k| k < kept.len()) {
+        let mut weights: Vec<f64> = kept.iter().map(|w| w.1).collect();
+        let (_, &mut edge, _) = weights.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+        kept.retain(|w| w.1 >= edge);
+    }
+    if let Some(p) = top_p.filter(|&p| p < 1.0) {
+        let mut weights: Vec<f64> = kept.iter().map(|w| w.1).collect();
+        let whole = f64::from(p) * weights.iter().sum::<f64>();
+        // Only as many of the largest sorted as reach `p`: a few of a vocabulary, mostly.
+        let mut head = 512;
+        let edge = loop {
+            let n = head.min(weights.len());
+            if n < weights.len() {
+                weights.select_nth_unstable_by(n - 1, |a, b| b.total_cmp(a));
+            }
+            weights[..n].sort_unstable_by(|a, b| b.total_cmp(a));
+            let mut left = whole;
+            let edge = weights[..n].iter().find(|w| {
+                left -= *w;
+                left <= 0.0
+            });
+            if edge.is_some() || n == weights.len() {
+                break edge.copied().unwrap_or(0.0);
+            }
+            head *= 16;
+        };
+        kept.retain(|w| w.1 >= edge);
+    }
+    let mut left = u * kept.iter().map(|w| w.1).sum::<f64>();
+    let drawn = kept.iter().find(|w| {
+        left -= w.1;
+        left < 0.0
+    });
+    drawn.or(kept.last()).map_or(best, |w| w.0)
+}
+
 /// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw
 /// from [`Draws::gumbel`] lies in about `[-2.86, 17.33]` (its uniforms in `[2^-25, 1 - 2^-25]`), so a
 /// token more than ~20.2 below the largest never wins the draw. The cut-offs are searched in the
@@ -453,6 +517,13 @@ impl Draws {
     /// A uniform draw in `[0, 1)`.
     pub fn draw(&mut self) -> f32 {
         self.next_bits() as f32 / (1u64 << 24) as f32
+    }
+
+    /// A uniform draw in `[0, 1)` of 48 bits: a token's whole noise where the host chooses it
+    /// ([`choose_on_host`]).
+    pub fn uniform(&mut self) -> f64 {
+        let high = u64::from(self.next_bits());
+        (high << 24 | u64::from(self.next_bits())) as f64 / (1u64 << 48) as f64
     }
 
     /// `n` Gumbel draws, `-ln(-ln u)` for uniforms `u = (bits + 0.5) / 2^24` in
@@ -1401,6 +1472,8 @@ pub trait TracedBackend: Backend<Device = TtDevice> + burn_tt::storage::StorageB
     fn float_native(t: Self::FloatTensorPrimitive) -> TtTensor;
     /// The device tensor of an int primitive.
     fn int_native(t: Self::IntTensorPrimitive) -> TtTensor;
+    /// A float device tensor as this backend's: one made outside its ops (an exchange between cards).
+    fn from_native(t: TtTensor) -> Self::FloatTensorPrimitive;
 }
 
 impl TracedBackend for TtBackend {
@@ -1408,6 +1481,9 @@ impl TracedBackend for TtBackend {
         t
     }
     fn int_native(t: TtTensor) -> TtTensor {
+        t
+    }
+    fn from_native(t: TtTensor) -> TtTensor {
         t
     }
 }
@@ -1418,6 +1494,9 @@ impl TracedBackend for Tt {
     }
     fn int_native(t: Self::IntTensorPrimitive) -> TtTensor {
         burn_tt::resolve_int_tensor(&t)
+    }
+    fn from_native(t: TtTensor) -> Self::FloatTensorPrimitive {
+        burn_tt::register_float_tensor(t)
     }
 }
 
@@ -2311,6 +2390,49 @@ mod tests {
 
     /// A chunk's rows made while the chunk before it runs are the rows made just before it: every
     /// chunk once, in order, each after its own history. An error ends the prompt at its chunk.
+    /// Every `u` of a fine grid drawn on the host: each token's share of them is its probability
+    /// among what the cut-offs keep, and nothing else is ever drawn.
+    #[test]
+    fn a_host_draw_follows_the_cut_distribution() {
+        let logits = [1.0f32, 3.0, -2.0, 2.5, 2.5, 0.0, -90.0];
+        let shares = |top_k, top_p, temperature: f32| {
+            let sampler = super::Sampler::Sample {
+                temperature,
+                top_k,
+                top_p,
+                seed: 0,
+            };
+            let mut n = [0usize; 7];
+            for i in 0..100_000 {
+                n[super::choose_on_host(&logits, &sampler, (i as f64 + 0.5) / 1e5)] += 1;
+            }
+            n.map(|n| n as f64 / 1e5)
+        };
+        let of = |kept: &[usize], temperature: f64| {
+            let w = |i: usize| (f64::from(logits[i]) / temperature).exp();
+            let total: f64 = kept.iter().map(|&i| w(i)).sum();
+            std::array::from_fn::<_, 7, _>(|i| if kept.contains(&i) { w(i) / total } else { 0.0 })
+        };
+        let check = |got: [f64; 7], want: [f64; 7]| {
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 5e-5, "{got:?} for {want:?}");
+            }
+        };
+        check(shares(None, None, 1.0), of(&[0, 1, 2, 3, 4, 5], 1.0));
+        check(shares(None, None, 0.5), of(&[0, 1, 2, 3, 4, 5], 0.5));
+        // A tie at the edge is kept whole.
+        check(shares(Some(2), None, 1.0), of(&[1, 3, 4], 1.0));
+        check(shares(Some(4), None, 2.0), of(&[0, 1, 3, 4], 2.0));
+        // Token 1 holds about 0.42 of it, and with its two equal followers 0.93.
+        check(shares(None, Some(0.3), 1.0), of(&[1], 1.0));
+        check(shares(None, Some(0.6), 1.0), of(&[1, 3, 4], 1.0));
+        check(shares(Some(1), Some(0.9), 1.0), of(&[1], 1.0));
+        assert_eq!(
+            super::choose_on_host(&logits, &super::Sampler::Greedy, 0.9),
+            1
+        );
+    }
+
     #[test]
     fn rows_made_ahead_are_the_rows_made_in_turn() {
         use crate::qwen4::{model::Qwen4, QWEN4_TOY};

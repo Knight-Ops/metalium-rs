@@ -16,9 +16,10 @@ use tower::ServiceExt;
 use tt_models::generate::{Draws, GenerateError, Sampler};
 use tt_models::prompt_sets::smollm2_1_7b::CASES;
 use tt_serve::api::{router, AppState};
-use tt_serve::engine::{self, Decoder};
+use tt_serve::engine::{self, Decoder, Event, Finish, Job};
 use tt_serve::models::Model;
-use tt_serve::text::Text;
+use tt_serve::slots::{self, Pick, Policy, SlotDecoder};
+use tt_serve::text::{Family, Text};
 
 const REPLY: &str = "Hello there! How can I help?";
 /// `<|im_end|>`: SmolLM2's end of a turn.
@@ -371,4 +372,200 @@ async fn what_is_not_served_is_refused_by_name() {
     )
     .await;
     assert_eq!(got, StatusCode::OK, "{body}");
+}
+
+/// Three slots whose replies are `Canned`'s, each slot on its own: a slot is fed back the token it
+/// was given, at the position after its last. Its requests' tokens come in the same steps.
+struct CannedSlots {
+    reply: Vec<i32>,
+    staged: Cell<usize>,
+    /// Each slot's prompt.
+    prompts: [Cell<usize>; 3],
+    most: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SlotDecoder for CannedSlots {
+    fn slots(&self) -> usize {
+        3
+    }
+    fn max_len(&self) -> usize {
+        512
+    }
+    fn chunk_rows(&self) -> usize {
+        16
+    }
+    fn chunk(
+        &self,
+        _: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        // Long enough for the other requests to arrive.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        self.staged.set(start + tokens.len());
+        Ok(last.map(|_| self.reply[0]))
+    }
+    fn commit(&self, _: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
+        assert_eq!(len, self.staged.get());
+        self.prompts[slot].set(len);
+        Ok(())
+    }
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<i32>, GenerateError> {
+        let live = picks.iter().flatten().count();
+        self.most
+            .fetch_max(live, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let next = |s: usize| {
+            let i = positions[s] + 1 - self.prompts[s].get();
+            assert_eq!(tokens[s], self.reply[i - 1], "slot {s}");
+            self.reply[i]
+        };
+        Ok((0..3)
+            .map(|s| if picks[s].is_some() { next(s) } else { 0 })
+            .collect())
+    }
+}
+
+/// An app whose engine is whatever reads the jobs returned.
+fn app(name: &str, text: Text, max_len: usize) -> (axum::Router, mpsc::Receiver<Job>) {
+    let (jobs, rx) = mpsc::channel();
+    let state = Arc::new(AppState {
+        model: name.into(),
+        text,
+        jobs,
+        max_len,
+        created: 0,
+    });
+    (router(state), rx)
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/smollm2-1.7b-instruct"
+)]
+async fn several_clients_are_answered_at_once() {
+    let m = Model::Smollm2_1_7bInstruct;
+    let text = Text::open(&m.dir(), m.family()).unwrap();
+    let mut reply: Vec<i32> = text
+        .encode(REPLY)
+        .unwrap()
+        .iter()
+        .map(|&t| t as i32)
+        .collect();
+    reply.push(END);
+    let (app, jobs) = app(m.name(), text, 512);
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = most.clone();
+    std::thread::spawn(move || {
+        let d = CannedSlots {
+            reply,
+            staged: Cell::new(0),
+            prompts: Default::default(),
+            most: seen,
+        };
+        slots::run(&d, jobs, Policy::default());
+    });
+    let ask = |i: usize| {
+        let words = "word ".repeat(10 * i);
+        let body = json!({"messages": [{"role": "user", "content": words}], "stream": i % 2 == 0});
+        let app = app.clone();
+        async move { post(&app, "/v1/chat/completions", chat(body)).await }
+    };
+    let (a, b, c, d) = tokio::join!(ask(1), ask(2), ask(3), ask(4));
+    for (i, (status, body)) in [a, b, c, d].into_iter().enumerate() {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text: String = if i % 2 == 0 {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .into()
+        } else {
+            let of = |e: &Value| {
+                e["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(String::from)
+            };
+            events(&body).iter().filter_map(of).collect()
+        };
+        assert_eq!(text, REPLY, "request {i}");
+    }
+    let most = most.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(most >= 2, "{most} at once");
+}
+
+/// A client that leaves before its first token (in the queue, in a long prefill) is seen to leave.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/smollm2-1.7b-instruct"
+)]
+async fn a_streaming_client_that_leaves_before_a_token_is_seen_to_leave() {
+    let m = Model::Smollm2_1_7bInstruct;
+    let text = Text::open(&m.dir(), m.family()).unwrap();
+    let (app, jobs) = app(m.name(), text, 512);
+    let r = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .body(Body::from(chat(json!({"stream": true})).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // The first event (the role) read: the server now waits for a token.
+    let mut body = r.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(first.starts_with(b"data: "), "{first:?}");
+    let job = jobs.recv().unwrap();
+    assert!(!job.events.is_closed());
+    drop(body);
+    tokio::time::timeout(std::time::Duration::from_secs(10), job.events.closed())
+        .await
+        .expect("the engine was not told");
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/muse-glimmer-1.5"
+)]
+async fn glimmer_s_chat_is_its_ids_in_and_its_fields_out() {
+    let file = tt_models::load::weights_path("muse-glimmer-1.5");
+    let text = Text::open(file.parent().unwrap(), Family::Recipients).unwrap();
+    let reply = text
+        .encode(" to=self<|message|>Simple.<|eom|><|start|>assistant to=user<|message|>Paris.")
+        .unwrap();
+    let cases: Vec<Value> = serde_json::from_str(include_str!("glimmer_chat_ids.json")).unwrap();
+    let want: Vec<u32> = serde_json::from_value(cases[0]["ids"].clone()).unwrap();
+    let (app, jobs) = app("muse-glimmer-1.5", text, 512);
+    let engine = std::thread::spawn(move || {
+        let job = jobs.recv().unwrap();
+        for t in reply {
+            job.events.send(Event::Token(t)).unwrap();
+        }
+        job.events.send(Event::End(Finish::Stop)).unwrap();
+        (job.prompt, job.stops)
+    });
+    let body = json!({
+        "model": "muse-glimmer-1.5",
+        "messages": cases[0]["messages"],
+        "reasoning_effort": "low",
+        "chat_template_kwargs": {"current_date": "2026-12-19"},
+    });
+    let (status, body) = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let message = &v["choices"][0]["message"];
+    assert_eq!(message["reasoning_content"], "Simple.");
+    assert_eq!(message["content"], "Paris.");
+    let (prompt, stops) = engine.join().unwrap();
+    assert_eq!(prompt, want);
+    assert_eq!(stops, [200_001, 200_008]);
 }
