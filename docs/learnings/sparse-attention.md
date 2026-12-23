@@ -51,6 +51,11 @@ let y = burn_tt::attention_chosen(q, [keys, values], &ids, chunk.skips(), scale)
 op composes a gather of every row's keys, `t` times a step's memory. There the masked form is the right one
 (`burn_tt::leave_out`, `chosen_keys::chosen`, `Reads::Prefix`), as `Qwen4::fixed` shows.
 
+**Short caches keep the mask.** Reading each row's own keys costs about the same at any context, and more than one dense pass
+over a short cache. The two cross near 16,384 positions for Qwen4 (below), so it lays a cache by block, and reads its chunks so,
+from there on (`qwen4::model::BLOCKS_FROM`; `Qwen4::set_blocks_from` moves it, for gates that compare the two ways). Another
+model has its own crossing: measure it.
+
 **The layout.** `CacheLayout::Blocks` puts `block` positions of a head in one tile, position by position. Nothing reads that
 tensor as it lies: `FixedWrite::write` and `FixedWrite::attended` translate, so a decoder's dense path does not change, but for
 one copy of the prefix a pass. It holds one sequence.
@@ -101,6 +106,16 @@ prompt of 8,192 tokens, traced, median (`qwen4_traced_generation`, 1,024-row chu
 | 131,072 | 34.79 ms (`1798043725`) | 8.55 ms (`1798046035`) |
 
 The 24,576 and 32,768 rows were taken before a gather shared its tiles evenly over the units (below).
+
+**A prompt chunk**, the same four layers, 1,024 rows, card clock (`--profile`), median:
+
+| Context | Masked, whole cache | Chosen blocks read |
+|---|---|---|
+| 9,216 | 90.67 ms (`1798058916`) | 99.36 ms (`1798056944`) |
+| 16,384 | 101.44 ms (`1798059158`) | |
+| 24,576 | 113.50 ms (`1798059441`) | |
+| 32,768 | | 99.95 ms (`1798056689`) |
+| 131,072 | 374 ms (`1798040040`) | 117.63 ms (`1798056400`) |
 
 The operations alone, one row, `k` = 512 (`step434_wide_top_k`, `step435_select_blocks`, a trace of eight calls less one of
 four, over four):

@@ -64,7 +64,9 @@ follow this: a refusal by name at some context, or a slower path past it, is not
   held that a chunk had to mask the cache for that reason. It was wrong: the reads are whole tiles from every channel at once,
   and the products over 2,080 keys a row are fewer than those over 131,072.
 - A chunk's attention costs the same at any context, so it loses to the dense attention at short ones: a pass that attends to
-  few enough positions that every block is chosen copies the prefix out as rows and attends densely.
+  few enough positions that every block is chosen copies the prefix out as rows and attends densely, and a model lays a cache by
+  block only from the length where that pays (Qwen4: 16,384 positions). This chooses the faster of two forms that both work at
+  any length; it is not a limit.
 - A cache is laid by block only where it is long enough to be chosen from and `block x head_dim` is one tile (1,024 values).
   Any other keeps its layout, and its chunks the mask.
 - Under the reference contract a chunk masks the cache: the op sums a row's keys in runs.
