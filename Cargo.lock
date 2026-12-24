@@ -694,6 +694,7 @@ dependencies = [
  "burn-ir",
  "burn-std",
  "burn-tensor",
+ "bytemuck",
  "libc",
  "num-traits",
  "rand 0.10.3",
