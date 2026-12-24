@@ -44,8 +44,11 @@ use tt_serve::text::{Delta, Text};
 
 const STEPS: usize = 32;
 
+/// The card the runner chose (`--device`).
 fn one_card() -> Cards {
-    burn_tt::Topology::single(0).into()
+    let card =
+        std::env::var("TT_SILICON_DEVICE").map_or(0, |d| d.parse().expect("a card's number"));
+    burn_tt::Topology::single(card).into()
 }
 
 fn two_cards() -> Cards {
