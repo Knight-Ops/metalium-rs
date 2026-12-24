@@ -5184,6 +5184,7 @@ dependencies = [
  "http-body-util",
  "image",
  "libm",
+ "safetensors 0.7.0",
  "serde_json",
  "tokio",
  "tower",

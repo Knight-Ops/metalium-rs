@@ -230,4 +230,6 @@ pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argm
   (`silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`). Blocks of 8.
 - [ ] At 262,144 positions: refused for GDDR with four slots (`1798106066`) and with three (`1798110901`), the last while capturing its
   tenth trace. A chunk's trace held 232 MB of lists at 12 layers of half the model, long ones of the pulled blocks the card timed
-  (`1798120150`); streamed weights replace those blocks. To rerun with three.
+  (`1798120150`); streamed weights replace those blocks. With them three slots build and a
+  prompt of 262,589 tokens is read in 185.3 s, but 0.116 GB a card is left, none on the fullest channel, and copying the prompt
+  to a slot is refused (`1798125163`). Next: traces that share their scratch.

@@ -191,6 +191,8 @@ pub struct Layer<B: Backend> {
 pub struct LayerCache<B: Backend> {
     pub k: Tensor<B, 4>,
     pub v: Tensor<B, 4>,
+    /// Threads a call's query rows are parted over ([`parted_attention`]).
+    threads: usize,
 }
 
 impl<B: Backend> LayerCache<B> {
@@ -199,6 +201,7 @@ impl<B: Backend> LayerCache<B> {
         Self {
             k: Tensor::zeros(shape, (device, dtype)),
             v: Tensor::zeros(shape, (device, dtype)),
+            threads: 1,
         }
     }
 }
@@ -268,6 +271,36 @@ pub fn grouped_attention<B: Backend>(
     out.reshape([n, heads, t, dv])
 }
 
+/// [`grouped_attention`] with the query rows parted over `threads` threads, for a host backend whose
+/// attention runs on one (burn-flex 0.21's does): a row's output reads no other row.
+fn parted_attention<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Option<Tensor<B, 4, Bool>>,
+    scale: f64,
+    threads: usize,
+) -> Tensor<B, 4> {
+    let t = q.dims()[2];
+    if threads == 1 || t == 1 {
+        return grouped_attention(q, k, v, mask, scale);
+    }
+    let rows = t.div_ceil(threads);
+    let parts = std::thread::scope(|s| {
+        let part = |from: usize| {
+            let n = rows.min(t - from);
+            let q = q.clone().narrow(2, from, n);
+            let mask = mask.clone().map(|m| m.narrow(2, from, n));
+            let (k, v) = (k.clone(), v.clone());
+            s.spawn(move || grouped_attention(q, k, v, mask, scale))
+        };
+        let running: Vec<_> = (0..t).step_by(rows).map(part).collect();
+        let done = running.into_iter().map(|r| r.join().expect("a part"));
+        done.collect::<Vec<_>>()
+    });
+    Tensor::cat(parts, 2)
+}
+
 impl<B: Backend> Attention<B> {
     fn new(cfg: &GlimmerConfig, device: &B::Device) -> Self {
         let (q, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
@@ -309,12 +342,13 @@ impl<B: Backend> Attention<B> {
         cache.v = cache.v.clone().slice_assign(at, v.swap_dims(1, 2));
         let seen = [0..n, 0..kv_heads, 0..total, 0..d];
         let window = (!cfg.is_global(index)).then_some(cfg.sliding_window);
-        let out = grouped_attention(
+        let out = parted_attention(
             q,
             cache.k.clone().slice(seen.clone()),
             cache.v.clone().slice(seen),
             mask(start, t, window, &x.device()),
             (d as f64).powf(-0.5),
+            cache.threads,
         );
         let context = out.swap_dims(1, 2).reshape([n, t, heads * d]);
         let gate = sigmoid(project(x, &self.gate_proj));
@@ -733,6 +767,9 @@ impl<B: Backend> Glimmer<B> {
             for (rope, x, tapped) in &mut runs {
                 let t = x.dims()[1];
                 let mut kv = LayerCache::new(cfg, t, dtype, device);
+                if rows < t {
+                    kv.threads = std::thread::available_parallelism().map_or(1, usize::from);
+                }
                 let parts = (0..t)
                     .step_by(rows)
                     .map(|from| {
@@ -1069,7 +1106,8 @@ pub(crate) mod tests {
             );
             let folded = grouped_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale);
             let want = repeated.into_data().to_vec::<f32>().unwrap();
-            let got = folded.into_data().to_vec::<f32>().unwrap();
+            let parted = parted_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale, 3);
+            let got = [folded, parted].map(|x| x.into_data().to_vec::<f32>().unwrap());
             let hidden = m.clone().map_or(vec![false; t * l], |m| {
                 m.into_data().to_vec::<bool>().unwrap()
             });
@@ -1082,7 +1120,14 @@ pub(crate) mod tests {
                 scale,
             );
             let mut worst = (0f64, 0f64);
-            for ((&a, &b), &limit) in got.iter().zip(&want).zip(&bound) {
+            let of = |g: &[f32]| {
+                g.iter()
+                    .copied()
+                    .zip(want.clone())
+                    .zip(bound.clone())
+                    .collect::<Vec<_>>()
+            };
+            for ((a, b), limit) in got.iter().flat_map(|g| of(g)) {
                 let diff = (a as f64 - b as f64).abs();
                 assert!(diff <= limit, "{heads} over {kv_heads}: {diff} > {limit}");
                 worst = (worst.0.max(diff), worst.1.max(diff / limit));
