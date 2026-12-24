@@ -66,6 +66,11 @@ impl PrefixStore {
         }
     }
 
+    /// Tokens a chunk.
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+
     fn node(&self, i: usize) -> &Node {
         self.nodes[i].as_ref().expect("a chunk kept")
     }

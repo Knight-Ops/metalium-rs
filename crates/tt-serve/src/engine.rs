@@ -27,6 +27,22 @@ pub trait Decoder {
         let _ = common;
         0
     }
+    /// [`SlotDecoder::recalls`].
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let _ = (prompt, common);
+        0
+    }
+    /// [`SlotDecoder::recall`]: [`Self::resumes`] is then of `prompt`.
+    fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        let _ = (prompt, common);
+        Ok(0)
+    }
+    /// Keep earlier prompts, as many as fit in `bytes` of each card: the positions there is room for
+    /// (`TracedGenerator::keep_sequences`).
+    fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let _ = bytes;
+        Ok(0)
+    }
     /// Read a prompt's `tokens` from position `start` on: 0, where [`Self::resumes`] said, or where
     /// the call before ended. With `last`, they are the prompt's last, and the token after them is
     /// chosen and returned.
@@ -78,6 +94,18 @@ impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, 
         TracedGenerator::resumes(self, common)
     }
 
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        TracedGenerator::recalls(self, prompt, common)
+    }
+
+    fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        TracedGenerator::recall(self, prompt, common)
+    }
+
+    fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        TracedGenerator::keep_sequences(self, bytes)
+    }
+
     fn read(
         &self,
         tokens: &[i32],
@@ -122,6 +150,18 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_
 
     fn resumes(&self, common: usize) -> usize {
         TracedPipeline::resumes(self, common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        TracedPipeline::recalls(self, prompt, common)
+    }
+
+    fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        TracedPipeline::recall(self, prompt, common)
+    }
+
+    fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        TracedPipeline::keep_sequences(self, bytes)
     }
 
     fn read(
@@ -172,6 +212,19 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
 
     fn resumes(&self, _held: usize, common: usize) -> usize {
         self.0.resumes(common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(
+        &self,
+        _staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        self.0.recall(prompt, common)
     }
 
     fn chunk(

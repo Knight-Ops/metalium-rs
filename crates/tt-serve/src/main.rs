@@ -41,6 +41,9 @@ OPTIONS:
                        the other models serve one at a time)
   --decode-share <x>   the share of the cards' time replies keep while a prompt is read, 0 to 0.9
                        (0.5; with several slots)
+  --keep <GB>          each card's memory for earlier conversations, so that several taking turns
+                       each go on from their own (default: what is free, less 2 GB; 0: only the last
+                       one; one request at a time and not `tp:`)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --help               this text
 ";
@@ -70,6 +73,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut chunks = None;
     let mut experts = Format::Bfp8;
     let mut slots = None;
+    let mut keep = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let list = |v: &str| -> Result<Vec<usize>, String> {
@@ -117,6 +121,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--decode-share {v}: 0 to 0.9"))?;
                 policy = Policy::new(share)?;
             }
+            "--keep" => {
+                let v = value()?;
+                let gb = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|gb| (0.0..=1024.0).contains(gb));
+                let gb = gb.ok_or_else(|| format!("--keep {v}: gigabytes a card"))?;
+                keep = Some((gb * 1e9) as u64);
+            }
             "--bind" => {
                 let v = value()?;
                 bind = v
@@ -139,6 +152,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         experts,
         slots: slots.unwrap_or(model.default_slots()),
         policy,
+        keep,
     }
     .with_whole_chunks();
     config.check()?;
@@ -188,6 +202,12 @@ fn run(args: Args) -> Result<(), String> {
         "tt-serve: loaded in {:.1} s, traces built in {:.1} s, {} positions",
         engine.ready.load_secs, engine.ready.build_secs, engine.ready.max_len
     );
+    if engine.ready.kept > 0 {
+        eprintln!(
+            "tt-serve: room for {} tokens of earlier conversations on the cards",
+            engine.ready.kept
+        );
+    }
     // Muse Glimmer's slots are sampled by the host, from logits read back.
     if model != Model::MuseGlimmer1_5 {
         eprintln!(

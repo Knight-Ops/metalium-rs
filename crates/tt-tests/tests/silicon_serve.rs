@@ -61,6 +61,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         experts: Format::Bfp8,
         slots: 1,
         policy: Default::default(),
+        keep: None,
     }
 }
 

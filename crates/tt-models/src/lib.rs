@@ -26,6 +26,7 @@ pub mod qwen35;
 pub mod qwen4;
 pub mod resnet;
 pub mod rope;
+mod saved;
 pub mod short_conv;
 pub mod speculative;
 pub mod vit;

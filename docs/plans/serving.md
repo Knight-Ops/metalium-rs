@@ -28,7 +28,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     `FixedShapeCache::running`) is copied on the card at a prompt's last two boundaries and put back
     (`generate::Kept`, `SharedStateTraces::save_state`). Two, because a next turn often parts from the last prompt a few
     tokens before its end.
-  - A model of one slot keeps one conversation: another's prompt in between starts it over.
+  - A model of one slot keeps the last conversation in its cache, and earlier ones beside it where there is room
+    (`SlotDecoder::recalls`, below); without, another's prompt in between starts it over.
   - Muse Glimmer 1.5 goes on from its staging cache, or from a slot (below); with one slot, whose cache the staging
     cache is, it does not.
 - **Several requests at once:** Muse Glimmer 1.5, four slots by default.
@@ -160,12 +161,19 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     card). Limits: at most one conversation a slot; one that shares less than its last prompt, by more than about a chunk
     (960 tokens), starts over (`Plan::resumes`).
   - [ ] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
-    users served; before Qwen4's slots, in the loop, for every model). A decoder of several slots that can go on from one keeps
-    one a slot (above); a model of one slot keeps one in all, and nobody keeps more than its slots. The intent: a
-    conversation is saved by the positions it uses, not the context configured; the limit is memory, not a count, and a server
-    that could not keep one whole context a user refuses to start; a prompt goes on from the saved one it shares most with. By
-    the shapes, Qwen4 takes 14 KB a position a card, and 31 MB a kept boundary: 0.2 GB at 8,192 tokens, 1.9 at 131,072. Not
-    measured: what a copy out and back costs, and whether one from host memory beats reading the prompt again.
+    users served). Built for every generator of one sequence on a card or a layer pipeline, its tests on ttsim passing
+    (2026-12-24: `prefix_store`'s, `step388_layer_pipeline`'s `.._taking_turns_go_on_from_their_own`, `slots`');
+    **not yet run on the cards**.
+    - After a prompt is read, its chunks not yet kept are copied out of the cache on the card, a page each, and the running
+      state at its last two boundaries (`tt_models::saved`). A prompt is given back what it shares with any of them, and goes
+      on there: the same bits as reading it whole. Prompts that begin alike share those pages.
+    - `tt_models::prefix_store` says which go: the chunk unused longest that no other follows, so a long conversation
+      goes from its end and what several share goes last.
+    - Room is `--keep` GB a card, by default what is free once the traces are built, less 2 GB; less than one whole context
+      keeps none. By the shapes, Qwen4 takes 14 KB a position a card and 31 MB a boundary's state.
+    - Open: the cards (what a save and a recall cost at 128k; that sampled choices still capture beside a full
+      store); two cards computing as one; Glimmer's four slots, which keep a conversation each; a refusal to start
+      where there is less than a whole context a user, once a model here serves several; host memory behind it.
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's

@@ -23,6 +23,7 @@ use crate::generate::{
     FixedShapeDecoder, GenerateError, Generation, Kept, Key, SampledChoices, Sampler, Shapes,
     Tokens, TracedBackend,
 };
+use crate::saved::{self, PageShapes, Saved};
 
 /// One stage of one chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -306,6 +307,8 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     times: RefCell<Vec<SlotTime>>,
     /// The sampled choices captured after the last stage's traces, on its card.
     choices: SampledChoices,
+    /// Earlier sequences ([`Self::keep_sequences`]).
+    saved: RefCell<Option<Saved>>,
 }
 
 impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> {
@@ -380,6 +383,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             history: Mutex::new(Vec::new()),
             times: RefCell::new(Vec::new()),
             choices: SampledChoices::new(),
+            saved: RefCell::default(),
         })
     }
 
@@ -451,6 +455,59 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         }
     }
 
+    /// As [`crate::generate::TracedGenerator::keep_sequences`], in `bytes` of each card.
+    pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let shapes = [0, 1].map(|s| PageShapes::of::<B, _>(&self.stages[s]._cache, chunk));
+        let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
+            return Ok(0);
+        };
+        let caches = shapes.into_iter().flatten().zip(&self.devices);
+        let caches = caches.map(|(s, d)| s.make::<B>(room, d)).collect();
+        *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
+        Ok(room[0] * chunk)
+    }
+
+    /// Keep the prompt just read ([`Self::keep_sequences`]).
+    fn save(&self) {
+        if let Some(saved) = self.saved.borrow_mut().as_mut() {
+            let [mut a, mut b] = [0, 1].map(|s| self.stages[s].kept.borrow_mut());
+            let mut of = [
+                (&self.stages[0].set, &mut *a),
+                (&self.stages[1].set, &mut *b),
+            ];
+            saved.save(&self.history.lock().unwrap(), &mut of);
+        }
+    }
+
+    /// As [`crate::generate::TracedGenerator::recalls`].
+    pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let saved = self.saved.borrow();
+        saved.as_ref().map_or(0, |s| s.furthest(prompt, common))
+    }
+
+    /// As [`crate::generate::TracedGenerator::recall`].
+    pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        let mut saved = self.saved.borrow_mut();
+        let Some(saved) = saved.as_mut() else {
+            return Ok(0);
+        };
+        let mut history = self.history.lock().unwrap();
+        let live = std::mem::take(&mut *history);
+        let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let [mut a, mut b] = [0, 1].map(|s| self.stages[s].kept.borrow_mut());
+        let mut of = [
+            (&self.stages[0].set, &mut *a),
+            (&self.stages[1].set, &mut *b),
+        ];
+        let loaded = saved.load(prompt, common, live, &mut of);
+        match loaded {
+            Ok(at) => *history = prompt[..at].to_vec(),
+            Err(_) => [a, b].iter_mut().for_each(|k| k.forget()),
+        }
+        loaded
+    }
+
     /// As [`crate::generate::TracedGenerator::prefill_on`], the chunks of `tokens` overlapped as a
     /// prompt's: the fewer the calls a prompt is fed in, the more of them overlap.
     pub fn prefill_on(
@@ -465,9 +522,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         };
         check_sampler(sampler)?;
         if !sampler.draws() {
-            return token(self.prompt(tokens, start, &[1], None)?).map(Some);
+            let picked = token(self.prompt(tokens, start, &[1], None)?)?;
+            self.save();
+            return Ok(Some(picked));
         }
         self.prompt(tokens, start, &[], None)?;
+        self.save();
         let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
         let last = *chunks.last().expect("a prompt has a chunk");
         let len = self.shapes.chunk_len(last);
