@@ -299,6 +299,41 @@ impl Tensor {
         sets.next().is_some_and(|first| sets.all(|s| s == first))
     }
 
+    /// The units that read it, over all its readers, by the tiles they read: a group's units read alike.
+    fn reader_groups(&self) -> BTreeMap<BTreeSet<u32>, Vec<usize>> {
+        let mut groups: BTreeMap<BTreeSet<u32>, Vec<usize>> = BTreeMap::new();
+        for (unit, tiles) in self.read_by() {
+            groups.entry(tiles).or_default().push(unit);
+        }
+        groups
+    }
+
+    /// Whether several units write one tile of it, each a piece, some tile has more readers than a
+    /// piece is written to by unicast ([`UNICAST_READERS`]), and no tile is read by more groups of
+    /// units than that: the packed rows of a product of a few rows, whose units compute a row or two
+    /// each ([`crate::tensor::pack_rows`]). A multicast a piece would serialize all of them (Qwen4's
+    /// three-row pass, 0.9 ms a product). A tensor written a whole tile a move is left as it is.
+    fn grouped_rows(&self) -> bool {
+        let in_pieces = self.uses.iter().any(|u| {
+            let mut seen = BTreeSet::new();
+            u.writes.values().flatten().any(|t| !seen.insert(t))
+        });
+        if !in_pieces {
+            return false;
+        }
+        // Each tile's groups, and its readers.
+        let mut read: BTreeMap<u32, [usize; 2]> = BTreeMap::new();
+        for (tiles, units) in self.reader_groups() {
+            for t in tiles {
+                let [groups, readers] = read.entry(t).or_default();
+                *groups += 1;
+                *readers += units.len();
+            }
+        }
+        read.values().any(|r| r[1] > UNICAST_READERS)
+            && read.values().all(|r| r[0] <= UNICAST_READERS)
+    }
+
     /// Whether some tile of it is read on more than one unit, over all its readers: a producer then
     /// writes that tile once for each.
     pub fn fans(&self) -> bool {
@@ -1321,7 +1356,8 @@ pub enum Rows {
     Multicast,
     /// 2f (a): a copy on `h` of its readers ([`holders`]), each producer writing its tiles to each
     /// by unicast, each reader pulling what it reads from its holder (`op::READ_L1`). Only for a
-    /// row every reader reads alike ([`Tensor::read_alike`]), so a holder's copy serves each.
+    /// row every reader reads alike ([`Tensor::read_alike`]), so a holder's copy serves each, or
+    /// rows a few groups of units read, each alike ([`Tensor::grouped_rows`]), `h` holders a group.
     Held(usize),
 }
 
@@ -1887,19 +1923,7 @@ impl Plan {
                         }
                     }
                     let held = match rows {
-                        Rows::Held(h) => place
-                            .iter()
-                            .enumerate()
-                            .filter(|&(t, p)| {
-                                matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
-                            })
-                            .map(|(t, _)| {
-                                let readers: Vec<usize> =
-                                    g.tensors[t].read_by().into_keys().collect();
-                                let (holders, of) = holders(&readers, h);
-                                (t, Held { holders, of })
-                            })
-                            .collect(),
+                        Rows::Held(h) => held_rows(g, &place, h),
                         _ => BTreeMap::new(),
                     };
                     return Plan {
@@ -1996,13 +2020,15 @@ impl Plan {
         }
         for (&t, h) in &self.held {
             let tensor = &g.tensors[t];
-            let readers: BTreeSet<usize> = tensor.read_by().into_keys().collect();
+            let by = tensor.read_by();
+            // A holder holds what it reads itself, so it serves the readers of the same tiles.
             let serves = matches!(self.place.get(t), Some(Place::Resident { .. }))
-                && tensor.read_alike()
                 && !h.holders.is_empty()
-                && h.holders.iter().all(|v| readers.contains(v))
-                && h.of.keys().copied().eq(readers.iter().copied())
-                && h.of.values().all(|v| h.holders.contains(v));
+                && h.holders.iter().all(|v| by.contains_key(v))
+                && h.of.keys().eq(by.keys())
+                && h.of
+                    .iter()
+                    .all(|(u, v)| h.holders.contains(v) && by[u] == by[v]);
             if !serves {
                 return Err(Hazard::NotHeld { tensor: t });
             }
@@ -2253,9 +2279,9 @@ impl Plan {
 ///
 /// A dropped tensor's writes ([`Plan::dropped`]) go nowhere: removed from the list.
 ///
-/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding
-/// every tile its readers read: a read becomes an `op::READ_L1` of the reader's holder's region,
-/// and a write one `op::WRITE_L1` to each holder, no multicast. Reads of consecutive slots from
+/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding the
+/// tiles its readers read: a read becomes an `op::READ_L1` of the reader's holder's region, and a
+/// write one `op::WRITE_L1` to each holder of the tile, no multicast. Reads of consecutive slots from
 /// one tile into consecutive slots are one `READ_L1`, up to a request.
 ///
 /// A record that touches a resident tensor is rewritten whole, so all its moves must; anything
@@ -2330,13 +2356,11 @@ impl Applied {
             .map(|(t, tensor)| {
                 let per_unit = tensor.read_by();
                 match plan.held.get(&t) {
-                    Some(h) => {
-                        let all: BTreeSet<u32> = per_unit.into_values().flatten().collect();
-                        h.holders
-                            .iter()
-                            .map(|&v| (v, all.iter().copied().collect()))
-                            .collect()
-                    }
+                    Some(h) => per_unit
+                        .into_iter()
+                        .filter(|(unit, _)| h.holders.contains(unit))
+                        .map(|(unit, tiles)| (unit, tiles.into_iter().collect()))
+                        .collect(),
                     None => per_unit
                         .into_iter()
                         .map(|(unit, tiles)| (unit, tiles.into_iter().collect()))
@@ -2943,12 +2967,19 @@ impl Applied {
                         done += n;
                     }
                 } else if let Some(h) = self.plan.held.get(&t) {
-                    let to = self.address(t, h.holders[0], tile).ok_or_else(|| {
-                        format!("op {k}: tile {tile} of held tensor {t} has no holder")
-                    })? + byte;
+                    let before = out.len();
                     for &v in &h.holders {
+                        let Some(at) = self.address(t, v, tile) else {
+                            continue;
+                        };
                         let (x, y) = self.coords[v];
-                        out.push([op::WRITE_L1, x as u32, y as u32, to as u32, w[4], len, 0, 0]);
+                        let to = (at + byte) as u32;
+                        out.push([op::WRITE_L1, x as u32, y as u32, to, w[4], len, 0, 0]);
+                    }
+                    if out.len() == before {
+                        return Err(format!(
+                            "op {k}: tile {tile} of held tensor {t} has no holder"
+                        ));
                     }
                 } else {
                     for (at, units) in self.holders(t, tile) {
@@ -3069,6 +3100,27 @@ pub enum RowScheme {
     /// own then multicasts the row whole from there, a request at a time, to every rectangle of the
     /// other readers, which read their own copy.
     Relay,
+}
+
+/// The rows of `g` a plan of `place` holds on `h` readers of each group that reads them alike
+/// ([`Rows::Held`]): a row every reader reads whole (one group), and [`Tensor::grouped_rows`].
+fn held_rows(g: &Graph, place: &[Place], h: usize) -> BTreeMap<usize, Held> {
+    let held = |(t, p): (usize, &Place)| {
+        let tensor = &g.tensors[t];
+        let resident = matches!(p, Place::Resident { .. });
+        if !(resident && (tensor.replicated() || tensor.grouped_rows())) {
+            return None;
+        }
+        let (mut all, mut of) = (Vec::new(), BTreeMap::new());
+        for readers in tensor.reader_groups().values() {
+            let (holders, theirs) = holders(readers, h);
+            all.extend(holders);
+            of.extend(theirs);
+        }
+        all.sort_unstable();
+        Some((t, Held { holders: all, of }))
+    };
+    place.iter().enumerate().filter_map(held).collect()
 }
 
 /// The holders of a row read whole by `readers` (ascending unit indices) when `h` of them hold it
@@ -3491,18 +3543,7 @@ impl Plan {
                     }
                 }
                 let held = match rows {
-                    Rows::Held(h) => place
-                        .iter()
-                        .enumerate()
-                        .filter(|&(t, p)| {
-                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
-                        })
-                        .map(|(t, _)| {
-                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
-                            let (holders, of) = holders(&readers, h);
-                            (t, Held { holders, of })
-                        })
-                        .collect(),
+                    Rows::Held(h) => held_rows(g, &place, h),
                     _ => BTreeMap::new(),
                 };
                 return Plan {
@@ -3755,18 +3796,7 @@ impl Plan {
                     }
                 }
                 let held = match rows {
-                    Rows::Held(h) => place
-                        .iter()
-                        .enumerate()
-                        .filter(|&(t, p)| {
-                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
-                        })
-                        .map(|(t, _)| {
-                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
-                            let (holders, of) = holders(&readers, h);
-                            (t, Held { holders, of })
-                        })
-                        .collect(),
+                    Rows::Held(h) => held_rows(g, &place, h),
                     _ => BTreeMap::new(),
                 };
                 return Plan {
@@ -5208,6 +5238,70 @@ mod tests {
                 "unit {u}"
             );
         }
+    }
+
+    /// Two rows (a tile each), each read by six units of its own: held on two of each row's readers,
+    /// each piece written to its row's holders alone and each reader served by one of its own row's.
+    /// A reader of both rows is a group of its own. Written a tile a move, nothing is held; nor where
+    /// more groups read a tile than it is worth writing to.
+    #[test]
+    fn each_group_s_row_is_held_by_its_own_readers() {
+        const ROWS: [&[u32]; 2] = [&[0], &[1]];
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_log();
+        let twin = crate::tensor::DramTensor::alloc(&mut alloc, 64, 32).unwrap();
+        let index = Index::new(alloc.logged());
+        let of_two_rows = |pieces: usize, more: &[&'static [u32]]| {
+            let writes: Vec<Access> = (0..2 * pieces)
+                .map(|u| (0, u, true, ROWS[u / pieces]))
+                .collect();
+            let mut reads: Vec<Access> = (0..12).map(|u| (0, u, false, ROWS[u / 6])).collect();
+            reads.extend(
+                more.iter()
+                    .zip(12..)
+                    .map(|(&tiles, u)| (0, u, false, tiles)),
+            );
+            let g = graph(&[6], &[("pack_row", &writes), ("matmul", &reads)]);
+            let plan = Plan::make_rows(&g, 96 << 10, Rows::Held(2), |_, _| true);
+            plan.check(&g).unwrap();
+            assert!(matches!(plan.place[0], Place::Resident { .. }));
+            (g, plan)
+        };
+        let (g, plan) = of_two_rows(2, &[]);
+        let held = &plan.held[&0];
+        assert_eq!(held.holders, [1, 4, 7, 10]);
+        let of: Vec<usize> = held.of.values().copied().collect();
+        assert_eq!(of, [1, 1, 1, 4, 4, 4, 7, 7, 7, 10, 10, 10]);
+        // A reader served by the other row's holder is refused.
+        let mut bad = plan.clone();
+        bad.held.get_mut(&0).unwrap().of.insert(0, 7);
+        assert_eq!(bad.check(&g), Err(Hazard::NotHeld { tensor: 0 }));
+
+        let coords: Vec<(u8, u8)> = (1..13).map(|x| (x, 2)).collect();
+        let base = tt_isa::l1::DATA.end - (96 << 10);
+        let a = Applied::new(g, plan, vec![0, 0], base, coords).unwrap();
+        for (row, holders) in [(0, [1, 4]), (1, [7, 10])] {
+            // Output tiles `32 row..` of the pack: this row's pieces.
+            let writes = crate::tensor::packed_twin_writes(&twin, 32 * row, 16, 0x4_0000);
+            let out = a.rewrite(&index, 0, 2 * row, &writes).unwrap();
+            assert_eq!(out.len(), 2 * writes.len());
+            for (w, pair) in writes.iter().zip(out.chunks(2)) {
+                let (_, tile, byte) = index.locate(w[1], w[3]).unwrap();
+                assert_eq!(tile as usize, row);
+                for (e, v) in pair.iter().zip(holders) {
+                    let to = (a.address(0, v, tile).unwrap() + byte) as u32;
+                    let x = a.coords[v].0 as u32;
+                    assert_eq!(*e, [op::WRITE_L1, x, 2, to, w[4], 64, 0, 0]);
+                }
+            }
+        }
+
+        let (_, both) = of_two_rows(2, &[&[0, 1]]);
+        assert_eq!(both.held[&0].holders, [1, 4, 7, 10, 12]);
+        assert_eq!(both.held[&0].of[&12], 12);
+        assert!(of_two_rows(1, &[]).1.held.is_empty());
+        let many: [&[u32]; 4] = [&[0, 2], &[0, 3], &[0, 4], &[0, 5]];
+        assert!(of_two_rows(2, &many).1.held.is_empty());
     }
 
     /// Phase 3: a product's output (`[1, 4]` tiles, tensor 0) written by `SCATTER`s, units 0 and 1

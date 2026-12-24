@@ -5067,9 +5067,9 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let (rows, cols, format) = (t.rows(), t.cols(), t.format().host());
         let tiles = t.tile_count();
-        let get = |i: usize| values[(i / cols) * stride + col0 + i % cols].to_bits();
+        let row = |r: usize| &values[r * stride + col0..][..cols];
         let pack = |range: std::ops::Range<usize>, out: &mut [u8]| {
-            crate::matmul::pack_bfp_into(&get, rows, cols, range, format, out, slot)
+            crate::matmul::pack_bfp_into(&row, rows, cols, range, format, out, slot)
         };
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;

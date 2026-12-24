@@ -831,34 +831,26 @@ impl TtTensor {
                         [rows, cols],
                     ));
                 }
-                // The host's copies of the values on their way up; the upload itself runs on the
-                // device's server thread.
+                // Values are shared with the upload, which runs on the device's server thread, not
+                // copied; ints and bools become words here.
                 let span = crate::startup::span(crate::startup::Stage::HostCopy);
                 span.bytes((self.cell.shape.num_elements() * self.cell.dtype.size()) as u64);
-                let data = self.host().clone().into_data();
+                let data = self.host().shared();
                 let id = if is_half(self.cell.dtype) {
-                    let mut data = data;
-                    data.dtype = DType::U16;
-                    let bits = data.to_vec::<u16>().expect("two-byte storage bits");
-                    server::upload_bf16(self.device, bits, rows, cols)
+                    server::upload_bf16(self.device, data, rows, cols)
                 } else {
                     match device_elem(self.cell.dtype) {
                         Some(Elem::F32) => match self.deal() {
                             // Dealt by expert as it goes up: each card its half, as F32.
                             Some((dim, experts)) => server::store_experts(
                                 self.device,
-                                Arc::new(data),
+                                data,
                                 [rows, cols],
                                 dim,
                                 experts,
                                 None,
                             ),
-                            None => {
-                                let values = data
-                                    .to_vec::<f32>()
-                                    .expect("an F32 tensor reads back as f32");
-                                server::upload(self.device, values, rows, cols)
-                            }
+                            None => server::upload(self.device, data, rows, cols),
                         },
                         Some(Elem::I32) => {
                             let v = data
@@ -868,7 +860,7 @@ impl TtTensor {
                             server::upload_bits(self.device, bits, rows, cols, Elem::I32)
                         }
                         Some(Elem::Bool) => {
-                            let v = data
+                            let v = burn_backend::TensorData::clone(&data)
                                 .convert_dtype(DType::Bool(burn_backend::BoolStore::Native))
                                 .to_vec::<bool>()
                                 .expect("a bool tensor reads back as bool");
