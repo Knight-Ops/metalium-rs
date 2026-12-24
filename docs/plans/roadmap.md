@@ -554,6 +554,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   **The key selection is one op (2026-12-20):** four layers at an 8,704 cache, decode 10.76 -> 8.92 ms a step, 8k
   prefill -4.2% ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0)). Open: the whole
   model's time and its agreement with transformers.
+  **A step's delta rule and router go the way a chunk's do (2026-12-24):** 56.67 -> **53.08 ms** a step over two cards
+  ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1)). Open: the padding's fill beside the rule, 72-76 us a layer.
   **A short causal convolution is one op (2026-12-22):** the DeltaNet's and the PLE layer's convolutions
   (`tt_kernels::causal_conv`, taps shifted by unpacker 0's input counters, the window never built), bit for bit the
   composition; four layers' 8k prefill -9.9% at 1,024-row chunks ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0)).
