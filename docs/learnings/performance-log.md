@@ -13,7 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
-| [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: 12.64 -> 7.22 ms over 66,240 keys, 27.86 over 263,040 (the old kernel's time there in doubt: 40.65 or 49.11); a race in the sharing found and gated; BFP8 keys and values measured, not built |
+| [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: over 263,040 keys 40.7-49.2 -> 27.5-27.8 ms by where the keys lie in GDDR (1.48-1.78x), over 66,240 10.6-12.7 -> 7.2; a race in the sharing found and gated; BFP8 keys and values measured, not built |
 | [Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept](#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards, a step 56.67 -> 53.08 ms (-6.3%), prefill unchanged, a text predicted as well |
 | [Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept](#qwen4-35b-a3b-a-prompt-chunk-reads-its-chosen-blocks-alone-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 8,192 tokens through four layers at 131,072 positions 2,952 -> 1,026 ms; caches under 16,384 positions keep the mask; the whole model's likelihood unchanged within its error |
 | [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
@@ -359,28 +359,41 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 
 `attention_bounded` alone (`silicon_bench_attention_bounded`, new), 16 heads of 128, 120 units, traced. Performance contract: BF16 keys
 and values, HiFi2, F32 sums; deterministic, and `step397_attention_bounded` predicts it bit for bit. A **chunk** is 960 rows
-over the cache and its own 960 keys; a **step** one row of each of four sequences, each over its own cache. Medians of three
-runs, us:
+over the cache and its own 960 keys; a **step** one row of each of four sequences, each over its own cache. One run a kernel, us, each
+op with its keys starting at GDDR channel 0 / 2 / 3 (below):
 
 | form | keys | before | after | |
 |---|--:|--:|--:|--:|
-| chunk | 3,072 | 908.2 | **700.3** | 1.30x |
-| chunk | 4,800 | 1,282.1 | **858.3** | 1.49x |
-| chunk | 17,280 | 3,345.8 | **2,211.1** | 1.51x |
-| chunk | 66,240 | 12,636.0 | **7,218.2** | 1.75x |
-| chunk | 263,040 | 40,650.0 | **27,858.4** | 1.46x |
-| step | 3,072 | 77.4 | **78.7** | 0.98x |
-| step | 4,800 | 97.9 | **95.9** | 1.02x |
-| step | 17,280 | 219.9 | **215.7** | 1.02x |
-| step | 66,240 | 666.5 | **643.4** | 1.04x |
-| step | 263,040 | 2,394.3 | **2,378.1** | 1.01x |
+| chunk | 3,072 | 911 / 947 / 919 | **698 / 707 / 685** | 1.31-1.34x |
+| chunk | 4,800 | 1,227 / 1,291 / 1,329 | **868 / 884 / 858** | 1.41-1.55x |
+| chunk | 17,280 | 3,073 / 3,296 / 3,617 | **2,175 / 2,213 / 2,185** | 1.41-1.66x |
+| chunk | 66,240 | 10,566 / 11,693 / 12,743 | **7,207 / 7,277 / 7,235** | 1.47-1.76x |
+| chunk | 263,040 | 40,690 / 44,930 / 49,151 | **27,512 / 27,761 / 27,590** | 1.48-1.78x |
+| step | 3,072 | 80.3 / 80.5 / 80.4 | 80.0 / 76.0 / 85.7 | level |
+| step | 4,800 | 102.1 / 98.6 / 98.7 | 99.5 / 98.7 / 100.1 | level |
+| step | 17,280 | 228.8 / 219.0 / 228.1 | 213.6 / 210.0 / 219.0 | 1.04-1.07x |
+| step | 66,240 | 668.8 / 668.2 / 690.0 | 646.5 / 644.8 / 653.6 | 1.03-1.06x |
+| step | 263,040 | 2,429 / 2,438 / 2,521 | 2,362 / 2,388 / 2,410 | 1.02-1.05x |
 
-Before: `1798100495`, `1798100518`, `1798100541` (the kernel of main `4754d1c7`). After: `1798098110`, `1798098133`, `1798098157`.
+Before: `1798124581` (the kernel of main `4754d1c7`). After: `1798126777`. Three earlier runs of each, the keys wherever they fell, agree within
+3% a length (`1798100495`, `1798100518`, `1798100541`; `1798098110`, `1798098133`, `1798098157`).
 
-**The old kernel's time at 263,040 keys is in doubt.** It read 49.11 ms once on an older base (`1798081462`, main `3d5f9e2d`) and 40.65 ms
-three times on `4754d1c7`. The 40.65 does not scale from the 66,240 row beside it, which would give about 49.7; the new kernel's 27.86 does (28.4).
-The bench times four copies of the op in a trace less one copy, so a slow replay of the one copy would read low, for either kernel. The raw
-replay times are pending. The gain at that length is 1.46x by the one reading and 1.76x by the other.
+**Where the keys lie moved the old kernel by up to 21%, the new one by 3%.** Keys and values are four tile columns each, laid by column, so each lies
+on four of the eight channels, starting where the last allocation ended. The first baseline read 49.11 ms at 263,040 keys (`1798081462`) and
+three later runs 40.65, only because one more length was timed before it. The slope itself (four copies in a trace less one) is sound: 1, 2, 4 and 6 copies
+replay in 40.9, 81.6, 163 and 244 ms (`1798104688`). The bench now times an op at three starts and requires the same bits at each
+([silicon-operating-notes.md](silicon-operating-notes.md#a-tensor-of-few-columns-lies-on-few-channels-and-which-moves-its-readers-2026-12-24-card-0)).
+
+**Not explained:** over a series of replays at 263,040 keys the new kernel slows by 1-3% (four copies: 109.8 to 111.8 ms over 12, `1798109988`);
+the old one does not.
+
+**The lists are longer.** One op's trace in GDDR at 263,040 keys: 43.2 MB of lists against 13.5, and 3.7 MB of programs against 2.0; at 66,240 11.9 against
+4.2, and 4.0 against 2.3. So 13 global layers take 0.39 GB more for a chunk of the longest length and 0.10 GB for one of 66,240, of the 0.69 GB
+a card the served model lost.
+
+**Block shapes** (one run each, keys from channel 0, chunk at 66,240 / 263,040 keys, ms): 8 heads by 256 keys, the op's choice, 7.21 / 27.51; 4 by 352
+12.61 / 49.15 (`1798126847`); 4 by 384 12.66 / 49.40 (`1798126867`); 4 by 416 12.58 / 48.96 (`1798126887`); 2 by 480 23.25 / 91.59 (`1798126906`);
+8 by 288 does not fit L1. Fewer heads a chain read the keys more times.
 
 **What bound it.** The old kernel's own probes at 66,240 / 263,040 keys (one run each on the older base, wrong results by design), against
 11,655 / 49,112 us whole there (`1798081462`): no reads 8,290 / 32,061 (`1798081483`), no exponential 9,593 / 40,143 (`1798081491`), no reload of the partial

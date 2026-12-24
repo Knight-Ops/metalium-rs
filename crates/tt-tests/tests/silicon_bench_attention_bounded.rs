@@ -6,12 +6,14 @@
 //!   cache of as many keys.
 //!
 //! Heads of 128, keys and values BF16, queries F32, HiFi2: the performance contract. The time is a
-//! traced replay's, of `REPS` ops less one's. Outside the timing, every result is checked whole against
+//! traced replay's, of `REPS` ops less one's, at three placements of the keys ([`STARTS`]), each
+//! reported. Outside the timing, every result is checked whole against
 //! the op's with no unit sharing its reads, and a row of each chain against the exact softmax in `f64`
 //! and the one of a key fewer.
 //!
 //! `cargo xtask bench --device 0 --filter silicon_bench_attention_bounded`; `TT_ATTN_KEYS`
-//! (`4800,17280,66240,263040`), `TT_ATTN_FORMS` (`chunk,step`), `TT_ATTN_SHAPE` (`g,lb`: not the op's own).
+//! (`4800,17280,66240,263040`), `TT_ATTN_FORMS` (`chunk,step`), `TT_ATTN_SHAPE` (`g,lb`: not the op's own),
+//! `TT_ATTN_STARTS` (`0,2,3`).
 #![cfg(feature = "silicon")]
 
 use tt_kernels::attention_bounded::{shape, Bias, Block, Chain, Segment, MASKED};
@@ -32,6 +34,10 @@ const WARMUPS: usize = 2;
 const SAMPLES: usize = 7;
 const REPS: usize = 4;
 const BUDGET: u64 = 20_000_000_000;
+/// The GDDR channels the keys' columns start at: four of the eight hold them and the next four the values.
+/// Which, was whatever the tensors before left, and moved a kernel bound by its reads by 20% (card 0,
+/// 263,040 keys, `1798117335`, `1798117373`: 40.7 ms from channel 0, 48.8 from 3).
+const STARTS: &str = "0,2,3";
 
 fn list(name: &str, default: &str) -> Vec<String> {
     let v = std::env::var(name).unwrap_or(default.into());
@@ -57,12 +63,41 @@ fn put(s: &mut Card, x: &[f32], cols: usize) -> DramTensor {
     s.upload_bf16_weight(&halves, x.len() / cols, cols).unwrap()
 }
 
+/// One-tile tensors up to the channel before `start`, so that the next tensor's first column lies there.
+fn spacers(s: &mut Card, start: usize) -> Vec<DramTensor> {
+    let mut held = Vec::new();
+    while held.last().map(first_channel) != Some((start + 7) % 8) {
+        assert!(held.len() < 16, "no tile landed before channel {start}");
+        held.push(put(s, &[0.0; 32 * 32], 32));
+    }
+    held
+}
+
+fn first_channel(t: &DramTensor) -> usize {
+    t.slot(0).channel().index() as usize
+}
+
 /// `[op us, its result]`: every traced copy's, and an untraced run's, whole and bit for bit the result
 /// of units that each read their own keys and values.
 fn op_us(s: &mut Card, op: &mut impl FnMut(&mut Card) -> DramTensor) -> (f64, Vec<f32>) {
     let mut made = Vec::new();
     let us = trace_slope_us(s, REPS, WARMUPS, SAMPLES, |s| made.push(op(s)));
     made.push(op(s));
+    s.begin_trace().unwrap();
+    made.push(op(s));
+    let id = s.end_trace().unwrap();
+    s.replay(id).unwrap();
+    s.sync().unwrap();
+    let units = s.trace_footprint(id).unwrap();
+    let mb = |f: fn(&tt_kernels::trace::UnitFootprint) -> u64| {
+        units.iter().flatten().map(f).sum::<u64>() as f64 / 1e6
+    };
+    println!(
+        "a trace of it: {:.2} MB of lists, {:.2} MB of programs in GDDR",
+        mb(|u| u.gddr_bytes),
+        mb(|u| u.program_store_bytes)
+    );
+    s.release_trace(id).unwrap();
     s.set_operand_reuse(Reuse::Off).unwrap();
     made.push(op(s));
     s.set_operand_reuse(Reuse::Auto).unwrap();
@@ -138,14 +173,34 @@ fn off_exact(
     })
 }
 
-fn report(form: &str, keys: usize, [g, lb]: [usize; 2], us: f64, off: [f64; 2]) {
+/// `at` a placement of the keys each: the op's times there, and its result, the same at all.
+fn placed(mut at: impl FnMut(usize) -> (f64, Vec<f32>)) -> (Vec<f64>, Vec<f32>) {
+    let mut times = Vec::new();
+    let mut first: Option<Vec<f32>> = None;
+    for start in list("TT_ATTN_STARTS", STARTS) {
+        let start = start.parse().unwrap();
+        let (us, got) = at(start);
+        times.push(us);
+        let want = first.get_or_insert_with(|| got.clone());
+        let same = want
+            .iter()
+            .zip(&got)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same, "another result with the keys from channel {start}");
+    }
+    (times, first.unwrap())
+}
+
+fn report(form: &str, keys: usize, [g, lb]: [usize; 2], us: &[f64], off: [f64; 2]) {
     let [e, fewer] = off;
-    println!("{form}, {keys} keys, {g} heads by {lb} keys: {us:.1} us; {e:.2e} off the exact softmax, {fewer:.2e} off a key fewer");
+    let each: Vec<String> = us.iter().map(|us| format!("{us:.1}")).collect();
+    let each = each.join(" / ");
+    println!("{form}, {keys} keys, {g} heads by {lb} keys: {each} us; {e:.2e} off the exact softmax, {fewer:.2e} off a key fewer");
     record(
         &format!("attention_bounded {form} {keys}"),
         "us",
         "host",
-        Stats::of([us]),
+        Stats::of(us.iter().copied()),
     );
     assert!(
         e < fewer,
@@ -184,22 +239,6 @@ fn chunk(s: &mut Card, keys: usize) {
     let each: Vec<f32> = (0..ROWS * ROWS)
         .map(|i| mask(seen(keys + i / ROWS, i % ROWS)))
         .collect();
-    let tq = s.upload(&q, HEADS * ROWS, D).unwrap();
-    let [ck, cv] = [&k, &v].map(|x| put(s, &x[..keys * D], D));
-    let [ok, ov] = [&k, &v].map(|x| put(s, &x[keys * D..], D));
-    let (cb, ob) = (put(s, &one, 1), put(s, &each, ROWS));
-    let segments = [
-        Segment {
-            k: &ck,
-            v: &cv,
-            bias: Some((&cb, Bias::One)),
-        },
-        Segment {
-            k: &ok,
-            v: &ov,
-            bias: Some((&ob, Bias::Each)),
-        },
-    ];
     let [g, lb] = chosen(HEADS, ROWS / 32, &[keys, ROWS]);
     let mut chains = Vec::new();
     for tr in (0..ROWS).step_by(32) {
@@ -214,20 +253,44 @@ fn chunk(s: &mut Card, keys: usize) {
             });
         }
     }
-    let mut op = |s: &mut Card| {
-        s.attention_bounded(
-            &tq,
-            &segments,
-            &chains,
-            [D, lb, D],
-            [ROWS, HEADS * D],
-            1.0,
-            Fidelity::HiFi2,
-            BUDGET,
-        )
-        .unwrap()
-    };
-    let (us, got) = op_us(s, &mut op);
+    let (us, got) = placed(|start| {
+        let held = spacers(s, start);
+        let tq = s.upload(&q, HEADS * ROWS, D).unwrap();
+        let [ck, cv] = [&k, &v].map(|x| put(s, &x[..keys * D], D));
+        let [ok, ov] = [&k, &v].map(|x| put(s, &x[keys * D..], D));
+        let (cb, ob) = (put(s, &one, 1), put(s, &each, ROWS));
+        let segments = [
+            Segment {
+                k: &ck,
+                v: &cv,
+                bias: Some((&cb, Bias::One)),
+            },
+            Segment {
+                k: &ok,
+                v: &ov,
+                bias: Some((&ob, Bias::Each)),
+            },
+        ];
+        assert_eq!(first_channel(&ck), start);
+        let mut op = |s: &mut Card| {
+            s.attention_bounded(
+                &tq,
+                &segments,
+                &chains,
+                [D, lb, D],
+                [ROWS, HEADS * D],
+                1.0,
+                Fidelity::HiFi2,
+                BUDGET,
+            )
+            .unwrap()
+        };
+        let timed = op_us(s, &mut op);
+        for t in [tq, ck, cv, ok, ov, cb, ob].into_iter().chain(held) {
+            s.free(t).unwrap();
+        }
+        timed
+    });
     // A row of every chain of up to eight heads.
     let rows = (0..ROWS / 32).flat_map(|tr| [0, 8].map(|h| (h + tr % 8, tr * 32 + tr * 7 % 32)));
     let off = off_exact(rows.collect(), |(h, t)| {
@@ -237,10 +300,7 @@ fn chunk(s: &mut Card, keys: usize) {
         let got = &got[(t * HEADS + h) * D..][..D];
         want.map(|want| worst(got, &want))
     });
-    report("chunk", keys, [g, lb], us, off);
-    for t in [tq, ck, cv, ok, ov, cb, ob] {
-        s.free(t).unwrap();
-    }
+    report("chunk", keys, [g, lb], &us, off);
 }
 
 fn step(s: &mut Card, keys: usize) {
@@ -254,14 +314,6 @@ fn step(s: &mut Card, keys: usize) {
             false => MASKED,
         })
         .collect();
-    let tq = s.upload(&q, SEQUENCES * 32, D).unwrap();
-    let [tk, tv] = [&k, &v].map(|x| put(s, x, D));
-    let tb = put(s, &bias, SEQUENCES);
-    let segments = [Segment {
-        k: &tk,
-        v: &tv,
-        bias: Some((&tb, Bias::One)),
-    }];
     let [g, lb] = chosen(1, SEQUENCES, &[keys]);
     let chains: Vec<Chain> = (0..SEQUENCES)
         .map(|n| Chain {
@@ -271,20 +323,36 @@ fn step(s: &mut Card, keys: usize) {
             partial: None,
         })
         .collect();
-    let mut op = |s: &mut Card| {
-        s.attention_bounded(
-            &tq,
-            &segments,
-            &chains,
-            [D, lb, D],
-            [SEQUENCES * 32, D],
-            1.0,
-            Fidelity::HiFi2,
-            BUDGET,
-        )
-        .unwrap()
-    };
-    let (us, got) = op_us(s, &mut op);
+    let (us, got) = placed(|start| {
+        let held = spacers(s, start);
+        let tq = s.upload(&q, SEQUENCES * 32, D).unwrap();
+        let [tk, tv] = [&k, &v].map(|x| put(s, x, D));
+        let tb = put(s, &bias, SEQUENCES);
+        let segments = [Segment {
+            k: &tk,
+            v: &tv,
+            bias: Some((&tb, Bias::One)),
+        }];
+        assert_eq!(first_channel(&tk), start);
+        let mut op = |s: &mut Card| {
+            s.attention_bounded(
+                &tq,
+                &segments,
+                &chains,
+                [D, lb, D],
+                [SEQUENCES * 32, D],
+                1.0,
+                Fidelity::HiFi2,
+                BUDGET,
+            )
+            .unwrap()
+        };
+        let timed = op_us(s, &mut op);
+        for t in [tq, tk, tv, tb].into_iter().chain(held) {
+            s.free(t).unwrap();
+        }
+        timed
+    });
     let off = off_exact((0..SEQUENCES).map(|n| (n, n * 5)).collect(), |(n, r)| {
         let row = n * 32 + r;
         let all = (0..keys).filter(|&key| seen(key, n));
@@ -294,10 +362,7 @@ fn step(s: &mut Card, keys: usize) {
         let got = &got[row * D..][..D];
         want.map(|want| worst(got, &want))
     });
-    report("step", keys, [g, lb], us, off);
-    for t in [tq, tk, tv, tb] {
-        s.free(t).unwrap();
-    }
+    report("step", keys, [g, lb], &us, off);
 }
 
 #[test]

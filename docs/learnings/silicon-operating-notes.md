@@ -2556,3 +2556,24 @@ from one credit releasing every mover):
 - **`op::LOOP` (`0x50`, `tt_isa::dm`, `tt_firmware::mover`):** chunk-local loop header spanning `1 + body + deltas` entries inside one 64-entry trace chunk (`TRACE_CHUNK_ENTRIES = 64`). `fetch_ahead` must advance by `1 + body + deltas` on `op::LOOP` so it does not walk into delta words. Keep `run_loop` `#[cold] #[inline(never)]` out of `.text.hot` and keep `run_entries_based` as one single function at `0x74` (splitting `run_slice` out regressed `dm_b` I-cache locality and decode latency by ~3.5%).
 - **`ARG[0..4]` + `PARAMED` (`crates/tt-isa/src/mailbox.rs`, `crates/tt-firmware/src/{fused.rs, corpus.rs}`, `step431_role_runtime_args`):** `ARG_COUNT = 4` at `MAILBOX_BASE + 0x70`, `PARAMED = 1 << 28`. Cached role programs in `PROGRAM_CACHE` are never mutated; patching happens on the fly during the push into the instruction FIFO. Keeping `paramed || looped` inside `#[cold] #[inline(never)] fn push_parsed` avoids a 448-byte stack zeroing on plain and fused role launches.
 - **`mover.rs::exec` opcode direction DCE:** guarding `Entry::decode` with explicit `IS_NC && matches!(w[0], ...)` / `!IS_NC && matches!(w[0], ...)` lists lets LLVM dead-code-eliminate B-only decode arms from `dm_nc` (−1,660 B `safe`, −1,508 B `profile`, raising `dm_nc` `profile` room from 108 B to 1,616 B) and NC-only arms from `dm_b`.
+
+## A tensor of few columns lies on few channels, and which moves its readers (2026-12-24, card 0)
+
+A weight of fewer tile columns than the card has channels is laid by column on one channel a column (`Layout::for_weight`), and the
+allocator starts it on the channel after the last allocation's. Muse Glimmer's keys and values (4 columns each) so lie on four channels each,
+and which four depends on everything allocated before.
+
+The bounded attention of 120 units that each read the same keys and values from GDDR (960 rows over 263,040 keys, ms, one run each):
+
+| keys from channel | 0 | 2 | 3 | 4 | 6 |
+|---|--:|--:|--:|--:|--:|
+| every unit reads (`4754d1c7`) | 40.7 | 45.0 | 48.8 | 40.7 | 43.9 |
+| one unit in four reads (`853bd689`) | 27.5 | 27.8 | 27.7 | 28.0 | 28.3 |
+
+Runs `1798117335`, `1798117373`; `1798120191`, `1798120234`. The values take the next four channels. Padding of 8 to 65,536 tiles before the tensors changed the
+time only by the channel it moved them to, not by the address within it (66,240 keys, ten placements each).
+
+**The cause is not measured.** Which of a channel's ports, or which columns of units, are slower to the crossed sets was not looked at.
+
+**What to do:** time an op bound by such reads at more than one start (`silicon_bench_attention_bounded` does, at 0, 2 and 3). A pair of single
+runs with different allocations before them can differ by 20% with the same code.
