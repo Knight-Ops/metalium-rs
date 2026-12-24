@@ -254,8 +254,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         whether its card side is built.
 - [x] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md)): on two cards, tensor parallel, BFP8,
   served by `tt-serve` to four users of 262,144 positions each (2026-12-23). GQA attends without copying K/V, sliding
-  layers keep a ring. Open: its speed against the floors (the plan's results), going on from a slot's cache when several
-  conversations take turns.
+  layers keep a ring. Conversations taking turns go on from their slots. Open: its speed against the floors
+  (the plan's "Next: speed"), long prompts near 262,144 tokens, drafting.
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
@@ -745,6 +745,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   prefill 12.8% faster on card 0 (2026-12-19); on two cards the whole model's agreement in 32-row chunks passes and an 8k
   prefill takes 41.88 s against 47.76, main's other changes included (2026-12-20). The knob `TT_DELTA_WY` and the
   products' route are deleted.
+- [x] **The raw delta rule on every unit, the norms' uneven jobs dealt evenly** (M2 levers 3A and 3C, 2026-12-23): Qwen4 4L
+  chunk replay -8.2% on the card clock, decode flat, bit for bit
+  ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0)).
 - [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`. **Make it predict time** (owner, 2026-12-17; after Qwen4's 6.13a runs at blocks of 64 and of 4 are in; on 6.13a the
   dummy counted +17% entries for WY where the card ran 11% faster, because the token-at-a-time op's cost is its in-L1
   loop, which entries do not price):

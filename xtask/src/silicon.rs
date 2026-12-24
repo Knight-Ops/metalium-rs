@@ -739,6 +739,8 @@ pub const SMOKE: &[&str] = &[
     // Muse Glimmer 1.5: its first layers against burn-flex, both halves on one card.
     "step398_glimmer::the_first_layers_on_one_card",
     "step399_sum_norm_add::",
+    // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
+    "step406_stacked_rows::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

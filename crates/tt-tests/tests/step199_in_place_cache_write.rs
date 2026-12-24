@@ -646,6 +646,27 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
         "a write to block 2 must show"
     );
 
+    // Each block read back over other values, the state left as it was; a block that is not whole tile
+    // rows is refused.
+    if (fd[1] * fd[2]) % 32 == 0 {
+        for (block, seeds) in [(1, [7, 9]), (2, [11, 13]), (0, [1, 5])] {
+            let to = one(15, 17, 0);
+            set.read_state_block(block, &to).unwrap();
+            let read = to.map(|t| {
+                let t = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(t));
+                bits(&t.cast(DType::F32).into_data().to_vec::<f32>().unwrap())
+            });
+            let want = one(seeds[0], seeds[1], block).map(|t| {
+                let t = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(t));
+                bits(&t.cast(DType::F32).into_data().to_vec::<f32>().unwrap())
+            });
+            assert_eq!(read, want, "block {block} read back");
+        }
+        assert_eq!(got(&set), expect([[1, 5], [7, 9], [11, 13]]), "after reads");
+    } else {
+        assert!(set.read_state_block(1, &one(15, 17, 0)).is_err(), "a part");
+    }
+
     // Refusals, each leaving the state as it was.
     let [vf, vb] = one(15, 17, 0);
     assert!(

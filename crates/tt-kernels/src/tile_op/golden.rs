@@ -546,6 +546,7 @@ fn session_reads() -> Reads<'static> {
         resident_a: true,
         unpack_b: true,
         packed_a: None,
+        stacked_a: None,
         stream_k: true,
         stream_prefetch: true,
         prefetch_units: [crate::session::PREFETCH_UNITS; 2],

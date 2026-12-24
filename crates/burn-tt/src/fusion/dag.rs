@@ -40,6 +40,11 @@
 //!   block ends at the split as it did without them (taking every split broke the QK L2 clips'
 //!   fusion on the card: failed-approaches).
 //!
+//! - **A rounded end**: a cast to BF16 of the last link's result, read by nothing else, ends a
+//!   graph that already pays: its last run rounds the result once before its pack
+//!   (`Session::eltwise3_as`), bit for bit the run and then the cast. An activation's or a
+//!   gate's output that a product reads as its BF16 `A`.
+//!
 //! No lead, but for one: a fuser that stays open past a block's first op it cannot take changes
 //! which ops burn-fusion's other fusers see (G2.2, failed-approaches), so a graph behind a product
 //! (a message gate's second half) is still not found. The exception is a block's first op that
@@ -126,6 +131,9 @@ pub struct DagMatch {
     /// Ops before the graph, run as themselves ([`passes`]): 0 or 1, counted in `num_ops`.
     #[serde(default)]
     pub lead: usize,
+    /// The BF16 cast of the last link's result that ends the graph (also in `outputs`).
+    #[serde(default)]
+    pub rounded: Option<TensorIr>,
 }
 
 /// How a tensor meets the graph's (relative) shape.
@@ -190,6 +198,8 @@ struct State {
     /// operations as themselves, which would take the operations after the split from the
     /// fusers that begin there (the L2 clip's square, `tt_l2_clip`; G2.2's pattern).
     ready: bool,
+    /// A cast to BF16 of the last link's result, which ends the graph ([`State::round`]).
+    rounded: Option<TensorIr>,
 }
 
 /// A block's first op the fuser passes over, to run before the graph: a `max_dim` over the last
@@ -340,6 +350,25 @@ impl State {
         false
     }
 
+    /// A cast to BF16 as the graph's end: of the last link's result, read here for the last time, in
+    /// a graph of one shape that already pays (so a block it ends is ready without it too).
+    fn round(&mut self, input: &TensorIr, out: &TensorIr) -> bool {
+        let last = self.links.len().checked_sub(1).map(DagSrc::Link);
+        let made = self.made.iter().position(|(m, ..)| m.id == input.id);
+        let ends = made.is_some_and(|i| Some(self.made[i].1) == last)
+            && (self.made.iter())
+                .filter(|m| Some(m.1) == last && !m.2)
+                .count()
+                == 1
+            && input.status == TensorStatus::ReadWrite;
+        if !(self.ready && ends) || self.summed || self.split.is_some() || self.pending {
+            return false;
+        }
+        self.made[made.expect("found above")].2 = true;
+        self.rounded = Some(out.clone());
+        true
+    }
+
     /// `kind` over `args` making `out`, if the forms hold: a row sum of a whole tensor whose
     /// dimensions before the summed one are 1, once; after it, rows alone; otherwise whole
     /// tensors, an addition, subtraction or product reading one column among them.
@@ -439,6 +468,11 @@ impl State {
                     Some((src, f)) => self.make(out, src, f),
                     None => false,
                 }
+            }
+            OperationIr::BaseFloat(BaseOperationIr::Cast(CastOpIr { input, out }))
+                if input.dtype == DType::F32 && out.dtype == DType::BF16 =>
+            {
+                self.round(input, out)
             }
             OperationIr::BaseFloat(BaseOperationIr::Reshape(ShapeOpIr { input, out }))
                 if tt_kernels::tensor::column_blocks() =>
@@ -542,11 +576,13 @@ impl State {
         if self.links.is_empty() {
             return None;
         }
+        let last = DagSrc::Link(self.links.len() - 1);
         let outputs = self
             .made
             .iter()
             .filter(|(.., dead)| !dead)
             .map(|(t, src, _)| (t.clone(), *src))
+            .chain(self.rounded.clone().map(|t| (t, last)))
             .collect::<Vec<_>>();
         if outputs.is_empty() {
             return None;
@@ -561,6 +597,7 @@ impl State {
             split: self.full_ir.clone().zip(self.split.clone()),
             blocks: self.blocks.clone(),
             lead: self.lead,
+            rounded: self.rounded.clone(),
         })
     }
 }
@@ -743,6 +780,8 @@ impl OperationFuser<TtOptimization> for DagFuser {
         self.state.ready = self.paying().is_some();
         if self.state.take(operation) {
             self.record();
+            // The rounded result is of another element: nothing after it is the graph's.
+            self.closed = self.state.rounded.is_some();
         } else {
             self.closed = true;
         }

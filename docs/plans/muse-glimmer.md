@@ -266,15 +266,18 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
   a slot at each slot's own position. `tt_serve::slots` schedules them ([serving.md](serving.md)).
 - **A prompt that goes on from the last one read** starts at the last boundary of 960 tokens the two share
   (`Plan::resumes`), where the sliding layers' rings still hold the window before it: a prompt that extends the last one
-  always does, one cut back by more than about a chunk starts over. There is one staging cache, so conversations that
-  take turns each start over.
+  always does, one cut back by more than about a chunk starts over. So does one that extends what a slot still holds,
+  prompt and reply: the slot is copied back into the staging cache first (`TracedGlimmer::reload`), so four conversations
+  can take turns.
 - **Caches (G2, closed).** Sliding layers keep a ring of the window and a chunk; global layers keep every position.
   At 262,144 positions and four slots: 0.47 GB of GDDR a card is left (`Served`, below).
 - **Global attention (G1, closed)** is `burn_tt::attention_bounded` (`tt_kernels::attention_bounded`). Unit-RMS
   queries and keys bound the scores (`3.87 sqrt(128) = 43.8`), so the softmax needs no running maximum: blocks of keys
   sum `e^s V` and `e^s` by addition alone, on as many units as there are.
 - **The sandwich norms (G5, closed)** are one op with the sum and the next norm: `burn_tt::sum_norm_add`,
-  `y = x + rms_norm(a + b) g` and the next product's normed BF16 input, in five passes (`tt_kernels::sandwich`).
+  `y = x + rms_norm(a + b) g` and the next product's normed BF16 input. It is one op whose units hand each other the rows'
+  sums of squares and their inverses through L1 (`tt_kernels::sandwich::linked`), or five passes, an op each, where a
+  row's parts outnumber the units or L1 or a list has no room. Both ways give the same bits.
 - **G6, G7, G8, closed:** q and k normed where they lie (`rms_norm_grouped`), a placement of its own, and `q|k|v|gate`
   one product.
 
@@ -288,6 +291,7 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
 | HiFi2 | 99.14% | 100% | 0.999781 (0.997760) | `1798022992` |
 | HiFi2, fused sandwich, `q\|k\|v\|gate` | 99.14% | 100% | 0.999806 (0.998226) | `1798025677` |
 | the same, attention in longer blocks, weights read ahead | 100% | 100% | 0.999807 (0.998339) | `1798035252` |
+| the sandwich norm linked, rows stacked, attention's constants in GDDR | 100% | 100% | 0.999819 (0.998817) | `1798072436` |
 
 These are 116 short positions. Past the sliding window (2,048), four layers of both cards read a prompt of 4,797 tokens
 and match burn-flex: correlation 0.999894 the least of seven rows, below it with earlier tokens altered
@@ -301,7 +305,10 @@ checked against the base model at long context yet.
 | HiFi4, FP32 short reads | 733.2 ms | 82.70 ms | `1798014955` |
 | HiFi2, BF16 short reads | 709.7 ms | 76.14 ms | `1798024120` |
 | fused sandwich, `q\|k\|v\|gate`, blocks timed for one-row products | 582.4 ms | 66.73 ms | `1798026454` |
-| attention in longer blocks, the head by column, weights read ahead | **553.6 ms** | **63.29 ms** | `1798036530` |
+| attention in longer blocks, the head by column, weights read ahead | 553.6 ms | 63.29 ms | `1798036530` |
+| the sandwich norm linked, rows stacked, attention's constants in GDDR | **508.3 ms** | **54.14 ms** (56.24 with every slot sampled) | `1798073538` |
+
+What each change gave on half the model at 4 layers: [log](../learnings/performance-log.md#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1).
 
 Floors: 28.9 ms a step (weights at 487 GB/s), ~73 ms a chunk of 960 (products at 332 TFLOPS).
 
@@ -316,18 +323,25 @@ build above): loaded in 74.7 s, traces built in 1,504 s, 0.47 GB of GDDR a card 
 
 ## Next: speed
 
-Where a step goes, half the model, 4 layers (profile `1798030631`, card 0; a layer's mean, us): products ~740 (584 at 485
-GB/s), the two sandwich norms ~180, the global or sliding attention and the ops round it ~215, plus two exchanges on two
-cards. The small ops are now nearly half of a step.
+Where a step's 54.1 ms go. The weights' reads are 28.9 at the card's full rate and the products take ~34 (0.62 a layer
+and 1.6 the head, half the model at 4 layers, profile `1798068822`), the exchanges ~4; the rest is the ops between products. A step nearer 38-44 ms is what the products' measured rate and shorter small
+ops would give; below that only fewer passes a token help (drafting, last item).
 
-- [ ] **The small ops of a step**: 30-odd a layer of 10-25 us each, most of it launch, barrier and the slowest unit. The
-  sandwich norm's five passes (~91 us) could be one op whose units hand each other the row sums by credits.
+- [x] **The small ops of a step** (2026-12-24): the sandwich norm's five passes one linked op, a product's few rows of `A`
+  stacked eight to a tile by the op that makes them, bounded attention's constant tiles read and not filled, a unit a
+  tile of quotients, the host's draws from the cards' parts as they lie. 63.29 -> 54.14 ms.
+- [ ] **The rest of them**: the attention's merge is three ops of 15, 6 and 18.5 us a layer where one could do; the two
+  sandwich norms 63.5 us each, five dependent passes; the ops once a step that make the masks and indices ~0.5 ms.
 - [ ] **Exchanges**: ~4 ms a step and ~70 ms a chunk of 960 over 104 exchanges. BFP8 parts would halve the bytes; it needs
   the agreement run again.
 - [ ] **`silu_mul`** on a chunk: 429 us a layer.
 - [ ] **Global attention at 262,144 positions**: `attention_bounded` costs 2,227 cycles a score tile, 1,510 of them
-  neither products, exponentials nor reloads. At full length it is about half of a chunk's time.
+  neither products, exponentials nor reloads. By that count a chunk of 960 spends ~0.70 s in it at full length beside the
+  0.51 s of the rest, and a prompt of 262,144 tokens takes about four minutes. Not measured.
 - [ ] **GDDR margin** at 262,144 positions and four slots: 0.47 GB a card.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions, and a fact asked for from
   the middle of a prompt near 262,144.
-- [ ] **Conversations taking turns**: a slot's own cache is not gone on from; only the staging cache's last prompt is.
+- [x] **Conversations taking turns** go on from their slots ([serving.md](serving.md)). One that goes back to
+  before its last prompt's end by more than about a chunk starts over.
+- [ ] **Drafting** with the model's DFlash-2 draft: how many drafted tokens it gets accepted, and what a pass over the drafted
+  rows costs, decide it.

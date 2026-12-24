@@ -1229,9 +1229,27 @@ pub(crate) struct BlockStreamLayout {
     /// `j count + kk`), as the gather takes a `B` laid by column a column a request
     /// (`record::REF_L1_BY_COLUMN`, `record::BSpan`); else by row (`kk cols + j`, a tile a read).
     pub b_by_column: bool,
+    /// `A`'s one tile row read from a stack of this many rows a tile (`tensor::stack_rows`), its
+    /// tiles a [`tt_isa::dm::TILE_SLOT`] apart from the start of its half, and how many of `K` the
+    /// first of them holds before the chunk's own.
+    pub a_stacked: Option<[usize; 2]>,
 }
 
 impl BlockStreamLayout {
+    /// Where `A` tile `q` of a half is, row-major over the chunk, from the half's start. A
+    /// stacked one's rows are `rows` of a face's, so the unpacker, which reads two faces from here
+    /// on, takes them as the tile's first and the next tiles' as its later ones: rows past those the
+    /// product has.
+    pub fn a_offset(&self, q: usize) -> u64 {
+        let Some([rows, before]) = self.a_stacked else {
+            return q as u64 * self.slots.a;
+        };
+        let q = before + q;
+        let (tile, row) = ((q * rows / 32) as u64, (q * rows % 32) as u64);
+        let line = crate::tensor::packed_row_bytes(TileFormat::BF16);
+        tile * tt_isa::dm::TILE_SLOT + (row / 16) * 32 * line + (row % 16) * line
+    }
+
     /// Where `B` tile `(kk, j)` of a chunk of `count` `K` tiles and `cols` columns sits in its half,
     /// in slots ([`BlockStreamLayout::b_by_column`]).
     pub fn b_index(&self, kk: usize, j: usize, count: usize, cols: usize) -> usize {
@@ -1267,7 +1285,7 @@ impl BlockStreamLayout {
                 let pairs = (0..count)
                     .map(|kk| {
                         (
-                            a_at + (i * count + kk) as u64 * self.slots.a,
+                            a_at + self.a_offset(i * count + kk),
                             b_at + self.b_index(kk, j, count, cols) as u64 * self.slots.b,
                         )
                     })
@@ -1400,6 +1418,7 @@ impl BlockStreamLayout {
             loaded: l1.semaphore("matmul loaded"),
             init: l1.semaphore_init(),
             b_by_column: false,
+            a_stacked: None,
         }
     }
 }
@@ -1475,6 +1494,10 @@ pub(crate) fn block_stream_kernel_looped(
     use crate::code::Loop;
     use crate::datapath::{pack_dest_units, tile_base_units as units};
     use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+    // A stacked `A`'s tiles are not one step apart.
+    if layout.a_stacked.is_some() {
+        return None;
+    }
     let h = c % 2;
     let continuing = c > 0;
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
@@ -1657,6 +1680,11 @@ const B_KSTEP_GPR: [u32; 2] = [47, 48];
 /// further each, so no step from the last back to the first is negative.
 const B_KROW_GPR: u32 = 49;
 const PACK_ROW_GPR: u32 = 50;
+/// The unpack role's steps over a stacked `A` ([`BlockStreamLayout::a_offset`]) beside
+/// [`A_STRIDE_GPR`], one tile to the next in a face: to the tile's other pair of faces, and to the
+/// next tile of the stack.
+const A_FACES_GPR: u32 = 51;
+const A_TILE_GPR: u32 = 52;
 
 /// A negative control of the subblocked kernel (`step246_dst_subblocks`), process-wide and set
 /// before any product's programs are built: the program caches key on it. Each makes the products
@@ -1805,7 +1833,18 @@ pub(crate) fn block_stream_kernel_subblocked(
 
     // Unpack.
     let mut unpack = prelude;
-    set(&mut unpack, A_STRIDE_GPR, units(layout.slots.a));
+    // `A`'s step past each of a chunk's tiles: its GPR.
+    let a_step = |q: usize| match layout.a_stacked {
+        Some([rows, before]) if (before + q + 1) * rows % 32 == 0 => A_TILE_GPR,
+        Some([rows, before]) if (before + q + 1) * rows % 16 == 0 => A_FACES_GPR,
+        _ => A_STRIDE_GPR,
+    };
+    let a_steps: std::collections::BTreeMap<u32, u64> = (0..count)
+        .map(|q| (a_step(q), layout.a_offset(q + 1) - layout.a_offset(q)))
+        .collect();
+    for (&gpr, &bytes) in &a_steps {
+        set(&mut unpack, gpr, units(bytes));
+    }
     // `B`'s column step, in slots ([`BlockStreamLayout::b_index`]): a subblock's columns are
     // that far apart, a subblock `w` of them; its next `K` tile is a slot past the current one's
     // first column (by column, from [`B_KROW_GPR`]) or a row less its `w - 1` columns past its
@@ -1827,7 +1866,8 @@ pub(crate) fn block_stream_kernel_subblocked(
     }
     let a_row_step = units(count as u64 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
-    set(&mut unpack, A_ROW_GPR, units(a_at) - a_row_step);
+    let a_first = a_at + layout.a_offset(0);
+    set(&mut unpack, A_ROW_GPR, units(a_first) - a_row_step);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
     if continuing {
         set(&mut unpack, PRIOR_GPR, units(prior0) - slot);
@@ -1908,10 +1948,11 @@ pub(crate) fn block_stream_kernel_subblocked(
                 [
                     backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
                     backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
-                    encode::adddmareg(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR).unwrap(),
                 ]
                 .map(Item::I),
             );
+            // Where `A`'s step goes.
+            let a_at = step.len();
             // By column, both read the `K` row's first column: neither waits on the other's sum.
             step.extend(
                 match by_column {
@@ -1928,10 +1969,30 @@ pub(crate) fn block_stream_kernel_subblocked(
             );
             step.push(Item::I(crate::datapath::gpr_settled()));
             step.extend(write_bases().map(Item::I));
-            p.extend(lowered(vec![Item::Repeat {
-                times: count as u32,
-                body: step,
-            }]));
+            let by = |q: usize| encode::adddmareg(A_BASE_GPR, a_step(q), A_BASE_GPR).unwrap();
+            p.extend(lowered(match layout.a_stacked {
+                // The step that differs right after `A`'s own unpack, which has waited for the
+                // last write of its base: the rest is one body, recorded once.
+                Some(_) => {
+                    let rest = Item::unrolled(&step[1..]);
+                    (0..count)
+                        .flat_map(|q| {
+                            let rest = Item::Shared {
+                                key: 0,
+                                body: rest.clone(),
+                            };
+                            [step[0].clone(), Item::I(by(q)), rest]
+                        })
+                        .collect()
+                }
+                None => {
+                    step.insert(a_at, Item::I(by(0)));
+                    vec![Item::Repeat {
+                        times: count as u32,
+                        body: step,
+                    }]
+                }
+            }));
         }
         p
     };
@@ -2331,6 +2392,7 @@ pub(crate) fn block_stream_programs(
             DstMutation,
             Out,
             bool,
+            Option<[usize; 2]>,
         ),
     );
     static CACHE: OnceLock<Mutex<HashMap<Key, BlockPrograms>>> = OnceLock::new();
@@ -2363,6 +2425,7 @@ pub(crate) fn block_stream_programs(
             dst_mutation(),
             out,
             layout.b_by_column,
+            layout.a_stacked,
         ),
     );
     let count = |v: &BlockPrograms| {

@@ -42,16 +42,17 @@
 //! at the same positions, so the reply is the one the whole prompt gives. A request takes, of the staging
 //! caches its size allows, one it can go on in.
 //!
-//! # Later: going on from a slot
+//! # A prompt that goes on from a slot
 //!
-//! With one staging cache only the last prompt read can be gone on from, so conversations taking turns
-//! each start over. To start from what an earlier request left in its slot:
-//! - a retired slot keeps its token ids, and `admit` looks for the longest common prefix there too;
-//! - the decoder copies a slot back into a staging cache, the reverse of [`SlotDecoder::commit`];
-//! - idle slots stop being free to overwrite: `IDLE_POSITION` would destroy the first row of a kept
-//!   prefix, so a dummy has to go to a row the reused prefix does not hold;
-//! - a cache that is a ring (a sliding-window layer's) holds only the last window, so such a slot
-//!   can be extended from its end but not cut back to a shorter prefix, unless a copy was kept.
+//! A decoder that [keeps its slots](SlotDecoder::keeps_slots) serves conversations that take turns the
+//! same way. A slot's tokens, the prompt and the reply fed to it, are remembered past the reply's end. A
+//! prompt that shares more with a slot than with any free staging cache has that slot copied back into
+//! one ([`SlotDecoder::reload`]) and goes on there. It then takes the same slot, if that is free, so a
+//! conversation keeps one; the slot of a request that goes on from none is the one unused longest. A
+//! live slot can be gone on from as well: two readers of one document share its reading.
+//!
+//! The reply's own positions were written by steps, not by a prompt's chunks. The two round alike but
+//! not always the same, so such a reply can differ in a late token from the one the whole prompt gives.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -104,6 +105,32 @@ pub trait SlotDecoder {
         let _ = (held, common);
         0
     }
+    /// Whether a later prompt can go on from what a slot was left with. An idle slot that holds a
+    /// sequence is then fed its dummy at the position after it, however far beyond the live ones that
+    /// is; what it holds must survive that, and the step need not attend that far.
+    fn keeps_slots(&self) -> bool {
+        false
+    }
+    /// [`Self::resumes`] for a prompt that shares its first `common` tokens with the `held` of `slot`:
+    /// its prompt's, then its reply's as far as steps fed it.
+    fn resumes_slot(&self, slot: usize, held: usize, common: usize) -> usize {
+        let _ = slot;
+        self.resumes(held + 1, common)
+    }
+    /// Make `staging`, which has room for all of the `held` tokens of `slot`, what a prompt needs that
+    /// starts at `at` ([`Self::resumes_slot`]): the reverse of [`Self::commit`]. Asked only of a decoder
+    /// that [keeps its slots](Self::keeps_slots).
+    fn reload(
+        &self,
+        slot: usize,
+        held: usize,
+        staging: usize,
+        at: usize,
+    ) -> Result<(), GenerateError> {
+        Err(GenerateError::Refused(format!(
+            "slot {slot}'s first {at} of {held} positions back into staging cache {staging}"
+        )))
+    }
     /// Write a prompt's `tokens` into `staging` from position `start` on; with `last`, they are the
     /// prompt's last, and the token after them is chosen and returned. A prompt's first chunk is at 0,
     /// whatever the staging cache held, or where [`Self::resumes`] said.
@@ -121,8 +148,8 @@ pub trait SlotDecoder {
     /// holds its slot from its first chunk, so the slot is then never live during a chunk.
     fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError>;
     /// Feed `tokens[s]` at `positions[s]` to every slot `s`, and return each slot's next token,
-    /// chosen by `picks[s]`. A slot whose pick is `None` is idle: it holds no sequence, its cache may
-    /// be written at the position given, and its returned token is ignored. A step writes to no
+    /// chosen by `picks[s]`. A slot whose pick is `None` is idle: its cache may be written at the
+    /// position given, and its returned token is ignored. A step writes to no
     /// staging cache (but see [`Self::commit`] for one slot).
     fn step(
         &self,
@@ -134,7 +161,7 @@ pub trait SlotDecoder {
 
 /// Where an idle slot's dummy token is written. An idle slot is retired, or reserved for a prompt
 /// still in a staging cache; the commit that makes it live again overwrites it whole, so any
-/// position is harmless. The first is the cheapest: a decoder whose steps attend to a prefix
+/// position is harmless, but where it [holds a sequence](SlotDecoder::keeps_slots) to go on from. The first is the cheapest: a decoder whose steps attend to a prefix
 /// that holds the furthest position is not made to take a longer one.
 const IDLE_POSITION: usize = 0;
 const IDLE_TOKEN: i32 = 0;
@@ -280,6 +307,11 @@ struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     held: Vec<Vec<i32>>,
     /// By slot.
     live: Vec<Option<Live>>,
+    /// The tokens each slot holds from position 0 on, where the decoder keeps them.
+    kept: Vec<Vec<i32>>,
+    /// When each slot last took a token, in turns of the scheduler; 0 for never.
+    used: Vec<u64>,
+    turns: u64,
     /// The staging cache whose turn it is, or the first after it that is in use.
     next_staging: usize,
     /// Steps are owed this much time before the next prefill turn, and at least one step.
@@ -297,6 +329,9 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             prefills: (0..decoder.stagings()).map(|_| None).collect(),
             held: vec![Vec::new(); decoder.stagings()],
             live: (0..decoder.slots()).map(|_| None).collect(),
+            kept: vec![Vec::new(); decoder.slots()],
+            used: vec![0; decoder.slots()],
+            turns: 0,
             next_staging: 0,
             owed: Duration::ZERO,
             step_due: false,
@@ -320,19 +355,25 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         }
     }
 
-    fn free_slot(&self) -> Option<usize> {
-        (0..self.live.len()).find(|&s| {
-            self.live[s].is_none() && self.prefills.iter().flatten().all(|p| p.slot != s)
-        })
+    fn is_free(&self, slot: usize) -> bool {
+        self.live[slot].is_none() && self.prefills.iter().flatten().all(|p| p.slot != slot)
     }
 
-    /// Where `prompt` may start in `staging`, by what that holds. At least its last token is left to
-    /// read: the reply's first is chosen after it.
-    fn start(&self, staging: usize, prompt: &[i32]) -> usize {
-        let held = &self.held[staging];
+    /// The free slot unused longest.
+    fn free_slot(&self) -> Option<usize> {
+        let free = (0..self.live.len()).filter(|&s| self.is_free(s));
+        free.min_by_key(|&s| self.used[s])
+    }
+
+    /// Where `prompt` may start in a cache that holds `held`, a staging cache or `slot`. At least its
+    /// last token is left to read: the reply's first is chosen after it.
+    fn start(&self, held: &[i32], slot: Option<usize>, prompt: &[i32]) -> usize {
         let common = prompt.iter().zip(held).take_while(|(a, b)| a == b).count();
         let common = common.min(prompt.len() - 1);
-        let at = self.decoder.resumes(held.len(), common);
+        let at = match slot {
+            None => self.decoder.resumes(held.len(), common),
+            Some(slot) => self.decoder.resumes_slot(slot, held.len(), common),
+        };
         assert!(
             at <= common && at % self.decoder.chunk_rows() == 0,
             "a prompt sharing {common} tokens resumed at {at}"
@@ -340,25 +381,71 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         at
     }
 
-    /// Give waiting requests, in order, the free slots and staging caches: each the one it has
-    /// least left to read in, of those the smallest that holds its prompt.
+    /// Give waiting requests, in order, the free slots and staging caches: each the staging cache it
+    /// has least left to read in, of those the smallest that holds its prompt; and what a slot holds
+    /// copied there, where that leaves it less.
     fn admit(&mut self) {
         let mut i = 0;
         while i < self.waiting.len() {
-            let Some(slot) = self.free_slot() else { return };
-            let n = self.waiting[i].prompt.len();
+            let Some(mut slot) = self.free_slot() else {
+                return;
+            };
+            let prompt = &self.waiting[i].prompt;
+            let n = prompt.len();
             let free = (0..self.prefills.len()).filter(|&s| self.prefills[s].is_none());
-            let Some((at, staging)) = free
+            let Some((mut at, staging)) = free
                 .filter(|&s| self.decoder.staging_len(s) >= n)
-                .map(|s| (self.start(s, &self.waiting[i].prompt), s))
+                .map(|s| (self.start(&self.held[s], None, prompt), s))
                 .min_by_key(|&(at, s)| (n - at, self.decoder.staging_len(s)))
             else {
                 i += 1;
                 continue;
             };
+            let room = self.decoder.staging_len(staging);
+            let from = (0..self.kept.len())
+                .filter(|&s| self.kept[s].len() <= room)
+                .map(|s| {
+                    (
+                        self.start(&self.kept[s], Some(s), prompt),
+                        self.is_free(s),
+                        s,
+                    )
+                })
+                .max_by_key(|&(at, free, s)| (at, free, std::cmp::Reverse(s)))
+                .filter(|&(there, ..)| there > at);
+            if let Some((there, free, from)) = from {
+                at = if self.reload(from, staging, there) {
+                    there
+                } else {
+                    0
+                };
+                if free {
+                    slot = from;
+                }
+            }
             let request = self.waiting.remove(i).expect("i is in the queue");
             self.prefills[staging] = Some(Prefill { request, slot, at });
         }
+    }
+
+    /// `slot`'s sequence copied into `staging` for a prompt that starts at `at`. False where that
+    /// failed: the staging cache then holds nothing known.
+    fn reload(&mut self, slot: usize, staging: usize, at: usize) -> bool {
+        let t0 = (self.now)();
+        // Past `at` nothing says that the staging cache holds what the slot does; the one token more
+        // says that it was written past it.
+        let kept = &self.kept[slot];
+        let held = kept[..kept.len().min(at + 1)].to_vec();
+        self.held[staging].clear();
+        match self.decoder.reload(slot, kept.len(), staging, at) {
+            Ok(()) => self.held[staging] = held,
+            // The prompt can still be read whole.
+            Err(e) => eprintln!("slot {slot} not gone on from: {e}"),
+        }
+        if self.decoding() {
+            self.owed += self.policy.owed((self.now)().saturating_sub(t0));
+        }
+        !self.held[staging].is_empty()
     }
 
     fn decoding(&self) -> bool {
@@ -422,8 +509,12 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         if !p.request.take(token) || p.request.gone() {
             return;
         }
+        self.kept[p.slot].clear();
         if let Err(e) = self.decoder.commit(staging, p.slot, n) {
             return p.request.fail("moving the prompt into its slot", &e);
+        }
+        if self.decoder.keeps_slots() && n < self.decoder.max_len() {
+            self.kept[p.slot].clone_from(&p.request.prompt);
         }
         self.live[p.slot] = Some(Live {
             request: p.request,
@@ -438,8 +529,10 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         let n = self.live.len();
         let (mut tokens, mut positions) = (vec![IDLE_TOKEN; n], vec![IDLE_POSITION; n]);
         for (s, l) in self.live.iter().enumerate() {
-            if let Some(l) = l {
-                (tokens[s], positions[s]) = (l.token, l.position);
+            match l {
+                Some(l) => (tokens[s], positions[s]) = (l.token, l.position),
+                None if !self.kept[s].is_empty() => positions[s] = self.kept[s].len(),
+                None => {}
             }
         }
         let mut picks: Vec<Option<Pick<'_>>> = self
@@ -455,6 +548,19 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                 "a step of {n} slots gave {got} tokens"
             ))),
         });
+        self.turns += 1;
+        for s in (0..n).filter(|&s| self.live[s].is_some()) {
+            self.used[s] = self.turns;
+            match &next {
+                Ok(_) if self.decoder.keeps_slots() => self.kept[s].push(tokens[s]),
+                // Nothing says what a failed step wrote.
+                _ => self.kept[s].clear(),
+            }
+            // A full slot has no position after its sequence for a dummy, nor room to go on in.
+            if self.kept[s].len() >= self.decoder.max_len() {
+                self.kept[s].clear();
+            }
+        }
         match next {
             Ok(next) => {
                 for (l, token) in self.live.iter_mut().zip(next) {

@@ -155,6 +155,12 @@ pub(crate) fn take_planned_top() -> u64 {
     take_planned().top
 }
 
+/// What was noted since [`take_planned`] last ran, kept: for a builder of two ops, whose second is
+/// submitted after the first has taken the note, to note again before it is.
+pub(crate) fn planned() -> Planned {
+    PLANNED.with(|t| t.get())
+}
+
 /// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
 pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
     let before = take_planned();

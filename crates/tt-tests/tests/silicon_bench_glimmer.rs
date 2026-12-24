@@ -81,10 +81,27 @@ fn pick(draws: &mut Draws) -> (&'static Sampler, &mut Draws) {
     (&Sampler::Greedy, draws)
 }
 
-fn greedy_step(g: &Traced<'_, burn_tt::Tt>, tokens: &[i32], positions: &[usize]) -> Vec<i32> {
+/// As the model's authors advise (docs/plans/muse-glimmer.md).
+const ADVISED: Sampler = Sampler::Sample {
+    temperature: 1.0,
+    top_k: Some(64),
+    top_p: Some(0.95),
+    seed: 0,
+};
+
+fn step(
+    g: &Traced<'_, burn_tt::Tt>,
+    sampler: &Sampler,
+    tokens: &[i32],
+    positions: &[usize],
+) -> Vec<i32> {
     let mut draws = vec![Draws::new(0); tokens.len()];
-    let mut picks: Vec<_> = draws.iter_mut().map(|d| Some(pick(d))).collect();
+    let mut picks: Vec<_> = draws.iter_mut().map(|d| Some((sampler, d))).collect();
     g.step(tokens, positions, &mut picks).unwrap()
+}
+
+fn greedy_step(g: &Traced<'_, burn_tt::Tt>, tokens: &[i32], positions: &[usize]) -> Vec<i32> {
+    step(g, &Sampler::Greedy, tokens, positions)
 }
 
 /// Chunks through the cache, then decode steps of every slot, timed.
@@ -102,18 +119,26 @@ fn time(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, name: &str) {
         report(&key, "ms", "host", Stats::of(times));
     }
     for slot in 0..plan.slots {
-        g.commit(slot).unwrap();
+        g.commit(slot, plan.max_len).unwrap();
     }
     let mut next = vec![1000; plan.slots];
-    let mut times = Vec::new();
-    for i in 0..env("TT_GEN_NEW", "64").parse().unwrap() {
-        let positions: Vec<usize> = (0..plan.slots).map(|s| 3000 + 17 * s + i).collect();
-        let t = Instant::now();
-        next = greedy_step(g, &next, &positions);
-        times.push(ms(t));
+    let new = env("TT_GEN_NEW", "64").parse().unwrap();
+    for (k, (what, sampler)) in [("", Sampler::Greedy), (", every slot sampled", ADVISED)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut times = Vec::new();
+        for i in 0..new {
+            let positions: Vec<usize> = (0..plan.slots)
+                .map(|s| 3000 + 17 * s + k * new + i)
+                .collect();
+            let t = Instant::now();
+            next = step(g, &sampler, &next, &positions);
+            times.push(ms(t));
+        }
+        let key = format!("{name}, decode step{what}");
+        report(&key, "ms", "host", Stats::of(times));
     }
-    let key = format!("{name}, decode step");
-    report(&key, "ms", "host", Stats::of(times));
 }
 
 /// `TT_GEN_LAYERS` (4), `TT_GEN_MAX_LEN` (8192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960),
@@ -189,7 +214,7 @@ fn glimmer_on_cards() {
             let next = g.chunk(&CHAT[start..end], start, last).unwrap();
             answer.extend(next);
         }
-        g.commit(slot).unwrap();
+        g.commit(slot, CHAT.len()).unwrap();
         while answer.len() < ANSWER.len() {
             // The other slots hold nothing: their rows are whatever a token at position 0 gives.
             let (mut tokens, mut positions) = (vec![0; plan.slots], vec![0; plan.slots]);

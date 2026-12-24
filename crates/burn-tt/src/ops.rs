@@ -2930,6 +2930,16 @@ pub mod float {
     /// in `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for. `None` elsewhere:
     /// the caller runs those ops.
     pub fn float_eltwise_f32(kind: u32, scalars: [f32; 2], args: &[&TtTensor]) -> Option<TtTensor> {
+        float_eltwise_f32_as(kind, scalars, args, None)
+    }
+
+    /// [`float_eltwise_f32`], its result rounded once to `out` as [`device_op_as`] does.
+    pub fn float_eltwise_f32_as(
+        kind: u32,
+        scalars: [f32; 2],
+        args: &[&TtTensor],
+        out: Option<DType>,
+    ) -> Option<TtTensor> {
         let (&a, rest) = args.split_first()?;
         let plain = |t: &&TtTensor| {
             t.dtype() == DType::F32
@@ -2951,7 +2961,7 @@ pub mod float {
             scalar: scalars[0],
             scalar2: scalars[1],
         };
-        device_op(op, a, rest.first().copied(), rest.get(1).copied())
+        device_op_as(op, a, rest.first().copied(), rest.get(1).copied(), out)
     }
 
     /// An element-wise chain (`tt_kernels::sfpu::chain`) past one shape, its result `out`'s
