@@ -92,8 +92,13 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
                 }
             }
         }
-        // The same positions again: each pass writes the keys and values the steps left there.
-        let mut checked: Vec<Vec<Vec<f32>>> = got.iter().map(|g| vec![g[0].clone()]).collect();
+        // The same positions again by passes, from the prompts read again: the slot of the case that
+        // finished first has had its prompt's first position written over since.
+        let mut checked: Vec<Vec<Vec<f32>>> = Vec::new();
+        for (slot, case) in CASES.iter().enumerate() {
+            checked.push(vec![g.chunk_logits(case.prompt, 0).unwrap()]);
+            g.commit(slot, case.prompt.len()).unwrap();
+        }
         for i in (0..longest - 1).step_by(ROWS) {
             let (mut tokens, mut positions) = (Vec::new(), Vec::new());
             let fed = |c: &tt_models::prompt_sets::Case| {
@@ -119,6 +124,11 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
             ("a token a step", got),
             ("checked eight at a time", checked),
         ] {
+            for i in 0..CASES.len() {
+                let of = i..i + 1;
+                let a = agreement(&CASES[of.clone()], &got[of.clone()], &flex[of]);
+                println!("case {i}, {how}: {a}");
+            }
             let a = agreement(&CASES, &got, &flex);
             println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots, {how}: {a}");
             assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{how}: {a}");

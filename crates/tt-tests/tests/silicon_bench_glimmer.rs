@@ -101,6 +101,18 @@ fn build<'m>(model: &'m ShardedGlimmer<burn_tt::Tt>, plan: &Plan) -> Traced<'m, 
             );
         }
     }
+    let lists = g.lists().unwrap();
+    let mb = |b: u64| b as f64 / 1e6;
+    for (what, bytes) in g.taken() {
+        let of = lists.iter().find(|(key, _)| key == what);
+        let [l, p] = of.map_or([0; 2], |&(_, b)| b);
+        println!(
+            "TAKEN {what}: {:.1} MB, of it lists {:.1}, programs {:.1}",
+            mb(*bytes),
+            mb(l),
+            mb(p)
+        );
+    }
     println!("FALLBACKS {:?}", burn_tt::attention_fallbacks_named());
     g
 }

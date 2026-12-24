@@ -298,6 +298,8 @@ pub struct Traced<'m, B: TracedBackend> {
     rings: Vec<Vec<TtTensor>>,
     /// The tokens of the prompt committed to each slot.
     prompts: Vec<std::cell::Cell<usize>>,
+    /// [`Self::taken`].
+    taken: Vec<(String, u64)>,
 }
 
 fn ints<B: TracedBackend, const D: usize>(
@@ -382,6 +384,14 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 }
             }
         }
+        // What is left where the engine says so (not a simulator's).
+        let free = || burn_tt::gddr_free_bytes(devices[0]).map_or(0, |(_, all)| all);
+        let (mut left, mut taken) = (free(), Vec::new());
+        let mut took = |what: String| {
+            let now = free();
+            taken.push((what, left.saturating_sub(now)));
+            left = now;
+        };
         let mut caches = vec![model.cache(plan.max_len, 1, largest)];
         if slots > 1 {
             caches.push(model.cache(plan.max_len, slots, largest));
@@ -393,6 +403,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             1 => Vec::new(),
             _ => native_state(caches[1].rings_apart()),
         };
+        took(format!("the caches of {} positions", plan.max_len));
         let mut sets = Vec::new();
         for (i, cache) in caches.iter().enumerate() {
             let mut set = Set::new(&devices, cache)?;
@@ -412,6 +423,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 sets[last].capture(Key::Step(len), &by_card([t, p]), || {
                     Self::passed(model.step(&tokens, &positions, len, &caches[last]))
                 })?;
+                took(format!("{:?}", Key::Step(len)));
             }
             for &rows in &plan.rounds {
                 room()?;
@@ -425,6 +437,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                     }
                     (outs, state)
                 })?;
+                took(format!("{:?}", Key::Round { rows, len }));
             }
             for &rows in &plan.checks {
                 room()?;
@@ -433,6 +446,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 sets[last].capture(Key::Check { rows, len }, &by_card([t, p]), || {
                     Self::passed(model.step(&tokens, &positions, len, &caches[last]))
                 })?;
+                took(format!("{:?}", Key::Check { rows, len }));
             }
         }
         let mut capture_chunks = || {
@@ -444,6 +458,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 sets[0].capture(Key::Chunk { c, len }, &by_card([t, s, e]), || {
                     Self::passed(model.chunk(&tokens, &start, &end, len, &caches[0]))
                 })?;
+                took(format!("{:?}", Key::Chunk { c, len }));
             }
             Ok(())
         };
@@ -459,6 +474,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             sets,
             rings,
             prompts: vec![Default::default(); slots],
+            taken,
         })
     }
 
@@ -480,6 +496,28 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    /// The first card's GDDR bytes the caches took, then each trace, in the order they were made: a
+    /// trace keeps its lists, its programs and the tensors its replays write.
+    pub fn taken(&self) -> &[(String, u64)] {
+        &self.taken
+    }
+
+    /// Of a lone card's traces, the bytes of [`Self::taken`] that are lists and that are programs.
+    pub fn lists(&self) -> Result<Vec<(String, [u64; 2])>, GenerateError> {
+        let mut all = Vec::new();
+        for set in &self.sets {
+            let Set::One(set) = set else { continue };
+            for (key, units) in set.footprint()?.traces {
+                let units = units.iter().flatten();
+                let bytes = units.fold([0; 2], |[l, p], u| {
+                    [l + u.gddr_bytes, p + u.program_store_bytes]
+                });
+                all.push((format!("{key:?}"), bytes));
+            }
+        }
+        Ok(all)
     }
 
     pub fn devices(&self) -> &[TtDevice] {

@@ -627,13 +627,14 @@ pub fn with_slots<R>(
         ..Plan::for_context(config.max_len, config.slots, chunks)
     };
     let g = Traced::new(&model, &plan).map_err(|e| format!("building the traces: {e}"))?;
+    let g = Glimmer(g);
     let ready = Ready {
-        max_len: plan.max_len,
+        max_len: g.max_len(),
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
         kept: 0,
     };
-    Ok(f(&Glimmer(g), ready))
+    Ok(f(&g, ready))
 }
 
 /// Start the engine on its own thread, and wait until its traces are built.
