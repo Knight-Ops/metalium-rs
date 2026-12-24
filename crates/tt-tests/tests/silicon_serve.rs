@@ -44,8 +44,11 @@ use tt_serve::text::{Delta, Text};
 
 const STEPS: usize = 32;
 
+/// The card the runner chose (`--device`).
 fn one_card() -> Cards {
-    burn_tt::Topology::single(0).into()
+    let card =
+        std::env::var("TT_SILICON_DEVICE").map_or(0, |d| d.parse().expect("a card's number"));
+    burn_tt::Topology::single(card).into()
 }
 
 fn two_cards() -> Cards {
@@ -61,6 +64,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         experts: Format::Bfp8,
         slots: 1,
         policy: Default::default(),
+        keep: None,
     }
 }
 
@@ -256,7 +260,8 @@ fn serve_cases(
 
 /// A conversation's second turn as the server reads it: its prompt is the first's, the reply and a new
 /// message, and only what comes after the last chunk boundary of the first's is read. Its greedy reply
-/// is the one the whole prompt, read from 0, gets. `prompt` is longer than the largest chunk.
+/// is the one the whole prompt, read from 0, gets, and so it is once another conversation has been read
+/// over it. `prompt` is longer than the largest chunk.
 fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
     let reply = |prompt: &[i32], start: usize| {
         let mut draws = Draws::new(0);
@@ -302,6 +307,30 @@ fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
         second.len()
     );
     assert_eq!(got, want, "{label}: the second turn");
+    // Another conversation is read in between, and this one put back from what was kept of it.
+    let (other, _) = reply(message, 0);
+    let common = second.len() - 1;
+    let t0 = std::time::Instant::now();
+    let at = g.recall(&second, common).unwrap();
+    let put_back = t0.elapsed().as_secs_f64();
+    assert!(
+        at >= start,
+        "{label}: {at} positions kept of {}",
+        second.len()
+    );
+    let (again, on) = reply(&second, at);
+    println!(
+        "MEASURE serve {label}: after another conversation, {at} positions put back in \
+         {put_back:.2} s and the first token {on:.2} s later"
+    );
+    assert_eq!(
+        again, want,
+        "{label}: the second turn after another conversation"
+    );
+    assert_ne!(
+        other, want,
+        "{label}: two conversations of one reply tell nothing"
+    );
     assert_eq!(
         want,
         g.reference_greedy(&second, STEPS).unwrap().unwrap(),

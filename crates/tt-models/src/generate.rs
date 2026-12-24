@@ -30,6 +30,8 @@ use burn_tt::{
     InputPayload, OutputPayload, SharedStateTraces, Tt, TtBackend, TtDevice, TtError, TtTensor,
 };
 
+use crate::saved::{self, PageShapes, Saved};
+
 /// The logits a run of next-token predictions produced.
 #[derive(Debug)]
 pub struct Generation {
@@ -1627,6 +1629,37 @@ impl Kept {
         Ok(())
     }
 
+    /// The boundaries kept, but for a model with no running state, which needs none.
+    pub(crate) fn boundaries(&self) -> Vec<usize> {
+        self.at.iter().flatten().copied().collect()
+    }
+
+    /// Copy what is kept at `position` into `to`, tensors as these.
+    pub(crate) fn give(&self, position: usize, to: &[TtTensor]) -> Result<(), GenerateError> {
+        let Some(i) = self.at.iter().position(|&at| at == Some(position)) else {
+            return Err(GenerateError::Refused(format!(
+                "the state at position {position}, where {:?} are kept",
+                self.at
+            )));
+        };
+        SharedStateTraces::<Key>::new(to.to_vec())?.write_state(&self.copies[i])?;
+        Ok(())
+    }
+
+    /// The sequence is another now, `from` its running state at `position`: the one place it can be
+    /// gone on from.
+    pub(crate) fn take(&mut self, position: usize, from: &[TtTensor]) -> Result<(), GenerateError> {
+        self.forget();
+        SharedStateTraces::<Key>::new(self.copies[0].clone())?.write_state(from)?;
+        self.at[0] = Some(position);
+        Ok(())
+    }
+
+    /// Nothing says what the cache holds.
+    pub(crate) fn forget(&mut self) {
+        (self.at, self.now) = ([None; KEPT], None);
+    }
+
     /// The running state is on its way elsewhere: [`Self::arrived`] says where, if it gets there.
     pub(crate) fn leave(&mut self) {
         self.now = None;
@@ -1858,6 +1891,8 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
     /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
     kept: std::cell::RefCell<Kept>,
+    /// Earlier sequences ([`Self::keep_sequences`]).
+    saved: std::cell::RefCell<Option<Saved>>,
 }
 
 /// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
@@ -2196,6 +2231,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             history: std::sync::Mutex::new(Vec::new()),
             catch_up,
             kept: std::cell::RefCell::new(kept),
+            saved: Default::default(),
         })
     }
 
@@ -2389,6 +2425,56 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .resumes(common, self.shapes.largest_chunk())
     }
 
+    /// Keep the prompts read from here on beside the last one, as many as fit in `bytes` of GDDR, the
+    /// least recently used given up first, so that sequences taking turns each go on from their own
+    /// ([`Self::recalls`]). The positions there is room for: 0, and nothing is kept, where that is less
+    /// than one whole cache, or a chunk is not whole tile rows of every state tensor.
+    pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let device = self.sets[self.prefill].device();
+        let shapes = [PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
+            return Ok(0);
+        };
+        let caches = shapes.into_iter().flatten();
+        let caches = caches
+            .map(|s| s.make::<B>(room, &device))
+            .collect::<Result<_, _>>()?;
+        *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
+        Ok(room[0] * chunk)
+    }
+
+    /// The furthest position, within its first `common` tokens, that `prompt` can go on from by what
+    /// is kept of earlier sequences ([`Self::keep_sequences`]), once [`Self::recall`] has put it back.
+    pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let saved = self.saved.borrow();
+        saved.as_ref().map_or(0, |s| s.furthest(prompt, common))
+    }
+
+    /// Put back what is kept of `prompt` within its first `common` tokens in place of the last
+    /// prompt's: [`Self::prefill_on`] goes on from the position returned. After an error, only from 0.
+    pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        let mut saved = self.saved.borrow_mut();
+        let Some(saved) = saved.as_mut() else {
+            return Ok(0);
+        };
+        let mut history = self.history.lock().unwrap();
+        let live = std::mem::take(&mut *history);
+        let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let mut kept = self.kept.borrow_mut();
+        let loaded = saved.load(
+            prompt,
+            common,
+            live,
+            &mut [(&self.sets[self.prefill], &mut kept)],
+        );
+        match loaded {
+            Ok(at) => *history = prompt[..at].to_vec(),
+            Err(_) => kept.forget(),
+        }
+        loaded
+    }
+
     /// Feed `tokens` from position `start` on, the tokens before it the last prompt's
     /// ([`Self::resumes`] says from where) or fed just before: with `pick`, the token its sampler
     /// chooses after them, as [`Self::prefill_token_with`] of the whole prompt chooses it.
@@ -2409,6 +2495,11 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
             Ok(())
         })?;
+        if let (Some(saved), Some(_)) = (self.saved.borrow_mut().as_mut(), picked) {
+            let mut kept = self.kept.borrow_mut();
+            let of = &mut [(&self.sets[self.prefill], &mut *kept)];
+            saved.save(&self.history.lock().unwrap(), of);
+        }
         Ok(picked)
     }
 

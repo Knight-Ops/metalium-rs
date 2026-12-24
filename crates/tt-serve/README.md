@@ -56,8 +56,8 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
   A client that leaves a stream cancels its request at the next token.
 - **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the last
   whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the new
-  message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps one, which another conversation's
-  prompt in between starts over. Send the earlier messages unchanged.
+  message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps as many as the card memory
+  left over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). Send the earlier messages unchanged.
 - **Sampling:** `temperature`, `top_p`, `top_k` (an extension), `seed`; `temperature: 0` is greedy.
   The choice runs on the card and is captured as a trace after each step trace's first sampled
   pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,

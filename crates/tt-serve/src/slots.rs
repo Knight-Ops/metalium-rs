@@ -43,6 +43,13 @@
 //! at the same positions, so the reply is the one the whole prompt gives. A request takes, of the staging
 //! caches its size allows, one it can go on in.
 //!
+//! # A prompt that goes on from an earlier one
+//!
+//! A decoder may keep earlier prompts beside its caches ([`SlotDecoder::recalls`]), as many as it has
+//! room for. A prompt that shares more with one of those than with any staging cache or slot has it put
+//! back into its staging cache and goes on there, so conversations taking turns need not have a slot
+//! each.
+//!
 //! # A prompt that goes on from a slot
 //!
 //! A decoder that [keeps its slots](SlotDecoder::keeps_slots) serves conversations that take turns the
@@ -138,6 +145,24 @@ pub trait SlotDecoder {
         Err(GenerateError::Refused(format!(
             "slot {slot}'s first {at} of {held} positions back into staging cache {staging}"
         )))
+    }
+    /// The furthest position, within its first `common` tokens, that `prompt` can start at by what the
+    /// decoder keeps of earlier prompts beside its caches, once [`Self::recall`] has put that into a
+    /// staging cache: a multiple of [`Self::chunk_rows`]. 0, the default, is nothing.
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let _ = (prompt, common);
+        0
+    }
+    /// Put what is kept of `prompt` within its first `common` tokens into `staging`, in place of what
+    /// that held: the position the prompt goes on from, that [`Self::recalls`] said.
+    fn recall(
+        &self,
+        staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        let _ = (staging, prompt, common);
+        Ok(0)
     }
     /// Write a prompt's `tokens` into `staging` from position `start` on; with `last`, they are the
     /// prompt's last, and the token after them is chosen and returned. A prompt's first chunk is at 0,
@@ -431,6 +456,9 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                     slot = from;
                 }
             }
+            if self.decoder.recalls(&self.waiting[i].prompt, n - 1) > at {
+                at = self.recall(staging, i);
+            }
             let request = self.waiting.remove(i).expect("i is in the queue");
             self.prefills[staging] = Some(Prefill { request, slot, at });
         }
@@ -454,6 +482,27 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             self.owed += self.policy.owed((self.now)().saturating_sub(t0));
         }
         !self.held[staging].is_empty()
+    }
+
+    /// What the decoder keeps of the `i`th waiting prompt put into `staging`: where it starts, 0 where
+    /// that failed, the staging cache then holding nothing known.
+    fn recall(&mut self, staging: usize, i: usize) -> usize {
+        let t0 = (self.now)();
+        let prompt = &self.waiting[i].prompt;
+        self.held[staging].clear();
+        let at = match self.decoder.recall(staging, prompt, prompt.len() - 1) {
+            Ok(at) => at,
+            // The prompt can still be read whole.
+            Err(e) => {
+                eprintln!("an earlier prompt not gone on from: {e}");
+                0
+            }
+        };
+        self.held[staging].extend(&prompt[..at]);
+        if self.decoding() {
+            self.owed += self.policy.owed((self.now)().saturating_sub(t0));
+        }
+        at
     }
 
     fn decoding(&self) -> bool {
