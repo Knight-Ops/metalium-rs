@@ -248,8 +248,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
 - [x] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md)): on two cards, tensor parallel, BFP8,
   served by `tt-serve` to four users of 262,144 positions each (2026-12-23). GQA attends without copying K/V, sliding
-  layers keep a ring. Open: its speed against the floors (the plan's results), going on from a slot's cache when several
-  conversations take turns.
+  layers keep a ring. Conversations taking turns go on from their slots. Open: its speed against the floors
+  (the plan's "Next: speed"), long prompts near 262,144 tokens, drafting.
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).

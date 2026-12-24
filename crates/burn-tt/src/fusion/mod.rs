@@ -544,9 +544,12 @@ fn execute_dag(
                 .filter(|(_, a)| matches!(a, Src::Input(k) if m.blocks.contains(k)))
                 .map(|(p, _)| p)
                 .collect();
+            // The graph's end, rounded to BF16 as it is packed.
+            let ends = m.rounded.is_some() && seg.links.end == graph.links.len();
+            let to = ends.then_some(DType::BF16);
             let fused = match (seg.links.len(), block_at.as_slice()) {
                 (1, _) => None,
-                (_, []) => chain_op(seg.kind, &refs, out_shape, &fits),
+                (_, []) => chain_op(seg.kind, &refs, out_shape, to, &fits),
                 (_, &[p]) => chain_spread_op(seg.kind, &refs, p, by, out_shape, &fits),
                 _ => None,
             };
@@ -573,6 +576,11 @@ fn execute_dag(
                         count("tt_chain_ops");
                     }
                 }
+            }
+            if ends {
+                // Already BF16 where the run rounded it: no cast then.
+                let end = values[seg.links.end - 1].take().expect("made above");
+                values[seg.links.end - 1] = Some(crate::ops::cast_native(end, DType::BF16));
             }
         }
     }
@@ -602,11 +610,13 @@ fn execute_dag(
 
 /// A run of several links as one op on `args` (its result `out`): the same shape, a column as its
 /// second operand (its first, the chain's operands swapped), or a row sum's rows
-/// ([`crate::ops::float::float_chain_f32`]); `None` where none holds.
+/// ([`crate::ops::float::float_chain_f32`]); `None` where none holds. `to`: the element type asked
+/// for, which a run of one shape makes itself; another's result is F32.
 fn chain_op(
     kind: u32,
     args: &[&crate::TtTensor],
     out: burn_backend::Shape,
+    to: Option<DType>,
     fits: &dyn Fn(u32) -> bool,
 ) -> Option<crate::TtTensor> {
     use burn_backend::TensorMetadata;
@@ -615,7 +625,7 @@ fn chain_op(
     if same && out == args[0].shape() {
         let chain = sfpu_chain::get(kind)?;
         if chain.reduces().is_none() {
-            return crate::ops::float::float_eltwise_f32(kind, [0.0; 2], args);
+            return crate::ops::float::float_eltwise_f32_as(kind, [0.0; 2], args, to);
         }
     }
     if let Some(t) = crate::ops::float::float_chain_f32(kind, args, out.clone()) {

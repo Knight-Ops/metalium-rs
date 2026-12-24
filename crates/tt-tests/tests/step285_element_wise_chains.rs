@@ -22,7 +22,9 @@
 //! - **Past one shape (G2.2):** a convolution at a decode row (`cat` then one op: the product,
 //!   the sum over the window's rows and the tail), a softmax's `exp(x - max)` (a column), a gate's
 //!   second half after its product, an output gate `o sigmoid(g)` (past the fixed pattern): bit
-//!   for bit, one op each. A sum past a tile row's rows and a row broadcast run as
+//!   for bit, one op each. An output gate then cast to BF16, a product's `A`: one op, rounded as it
+//!   is packed, the bits of the gate and then the cast (on the card alone: ttsim refuses the BF16
+//!   pack); read again unrounded, the gate and the cast as themselves. A sum past a tile row's rows and a row broadcast run as
 //!   their ops, correct.
 
 use std::collections::HashMap;
@@ -408,6 +410,55 @@ fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
                 "o sigmoid(g): one op"
             );
             assert_eq!(calls(&ops, "sigmoid") + calls(&ops, "float_mul"), 0);
+        }
+    });
+}
+
+/// `o sigmoid(g)` cast to BF16 is one op; where the unrounded result is read too, the cast is its own.
+#[cfg(feature = "silicon")]
+#[test]
+fn a_graph_cast_to_bf16_is_one_op_rounded_as_it_is_packed() {
+    use burn::tensor::DType;
+    fn rounded<B: Backend>(x: Tensor<B, 3>) -> Vec<u32> {
+        bits(x.cast(DType::BF16).cast(DType::F32))
+    }
+    with_device(Config::default(), |d| {
+        for shape in [[1, 4, 2048], [1, 5, 37], [1, 70, 96]] {
+            let n: usize = shape.iter().product();
+            let (o, g) = (values(n, 60), values(n, 61));
+            let what = format!("o sigmoid(g) as BF16 {shape:?}");
+            let on = || {
+                let made = gated(
+                    tensor::<TtBackend>(&o, shape, &d),
+                    tensor::<TtBackend>(&g, shape, &d),
+                );
+                (bits(made.clone()), rounded(made))
+            };
+            let (wide, want) = on();
+            assert_ne!(wide, want, "{what}: the cast rounds");
+            let tt = || gated(tensor::<Tt>(&o, shape, &d), tensor::<Tt>(&g, shape, &d));
+            burn_tt::reset_fusion_counters();
+            let (got, ops) = reported(|| rounded(tt()));
+            assert_bits(&what, &got, &want);
+            if reach() {
+                assert_eq!(burn_tt::fused_count("tt_chain_ops"), 1, "{what}: one op");
+                // The one back to F32.
+                assert_eq!(ops.get("float_cast"), Some(&1), "{what}: casts");
+            }
+            let (kept, got) = {
+                let made = tt();
+                let narrow = made.clone().cast(DType::BF16);
+                let sum = made + tensor::<Tt>(&vec![-0.0; n], shape, &d);
+                (bits(sum), bits(narrow.cast(DType::F32)))
+            };
+            let want_kept = bits(
+                Tensor::<TtBackend, 3>::from_data(
+                    TensorData::new(wide.iter().map(|&b| f32::from_bits(b)).collect(), shape),
+                    &d,
+                ) + tensor::<TtBackend>(&vec![-0.0; n], shape, &d),
+            );
+            assert_bits(&format!("{what}, read twice"), &got, &want);
+            assert_bits(&format!("{what}, unrounded"), &kept, &want_kept);
         }
     });
 }

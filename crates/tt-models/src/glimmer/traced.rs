@@ -86,7 +86,8 @@ impl Plan {
     /// Where a prompt may start whose first `common` tokens are those of a staged prompt of `held`:
     /// the last boundary of largest chunks they share, or 0 where a sliding layer's ring of `config`'s
     /// has lost a row of the window before it. A ring's rows are written on by the staged prompt's
-    /// chunks past the boundary, padding too; the global layers keep every position.
+    /// chunks past the boundary, padding too; the global layers keep every position. So too for a
+    /// slot's sequence, whose rows past its prompt steps wrote.
     pub fn resumes(
         &self,
         config: &crate::glimmer::GlimmerConfig,
@@ -222,15 +223,42 @@ impl Set {
         })
     }
 
-    /// Block `slot` of this set's state overwritten with `from`'s.
-    fn write_block(&self, slot: usize, from: &Set) -> Result<(), GenerateError> {
-        match (self, from) {
-            (Set::One(to), Set::One(from)) => to.write_state_block(slot, from.state())?,
-            (Set::Pair(to), Set::Pair(from)) => to.write_state_block(slot, from.state())?,
-            _ => unreachable!("a model's sets are on the same cards"),
+    /// Each card's state.
+    fn state(&self) -> Vec<&[TtTensor]> {
+        match self {
+            Set::One(set) => vec![set.state()],
+            Set::Pair(set) => set.state().iter().map(Vec::as_slice).collect(),
         }
-        Ok(())
     }
+}
+
+/// On each card, block `slot` of every tensor of `slots` that `which` picks by its place, copied to
+/// or from the tensor of `one` in the same place, a block of its own.
+fn copy_block(
+    slots: &[&[TtTensor]],
+    slot: usize,
+    one: &[&[TtTensor]],
+    which: impl Fn(usize) -> bool,
+    way: Way,
+) -> Result<(), GenerateError> {
+    for (slots, one) in slots.iter().zip(one) {
+        let picked = |t: &[TtTensor]| -> Vec<TtTensor> {
+            let picked = t.iter().enumerate().filter(|&(i, _)| which(i));
+            picked.map(|(_, t)| t.clone()).collect()
+        };
+        let set = SharedStateTraces::<Key>::new(picked(slots))?;
+        match way {
+            Way::In => set.write_state_block(slot, &picked(one))?,
+            Way::Out => set.read_state_block(slot, &picked(one))?,
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Way {
+    In,
+    Out,
 }
 
 /// A model's chunks over a staging cache of one sequence and its steps over a cache of
@@ -242,6 +270,13 @@ pub struct Traced<'m, B: TracedBackend> {
     _caches: Vec<ShardedCache<B>>,
     /// The staging cache's set, and the slots' where they are not one.
     sets: Vec<Set>,
+    /// Beside slots of their own, the sliding layers' rings as each slot's prompt left them, `[card]`
+    /// a tensor for each of [`Set::state`]'s in its order, a global layer's a token one: a reply's
+    /// steps write round the slot's own rings, and what follows may share the prompt alone, not the
+    /// reply.
+    rings: Vec<Vec<TtTensor>>,
+    /// The tokens of the prompt committed to each slot.
+    prompts: Vec<std::cell::Cell<usize>>,
 }
 
 fn ints<B: TracedBackend, const D: usize>(
@@ -314,6 +349,10 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         for cache in &caches {
             cache.upload_tables();
         }
+        let rings = match slots {
+            1 => Vec::new(),
+            _ => native_state(caches[1].rings_apart()),
+        };
         let mut sets = Vec::new();
         for cache in &caches {
             sets.push(Set::new(&devices, cache)?);
@@ -350,6 +389,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             devices,
             _caches: caches,
             sets,
+            rings,
+            prompts: vec![Default::default(); slots],
         })
     }
 
@@ -477,26 +518,66 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             let Some((sampler, draws)) = pick.as_mut().filter(|p| p.0.draws()) else {
                 return best[r].0;
             };
-            let row: Vec<f32> = logits
+            let row: Vec<&[f32]> = logits
                 .iter()
-                .flat_map(|v| v[r * part..(r + 1) * part].iter().copied())
+                .map(|v| &v[r * part..(r + 1) * part])
                 .collect();
             choose_on_host(&row, sampler, draws.uniform()) as i32
         });
         Ok(rows.collect())
     }
 
-    /// The staging cache's sequence copied into `slot`. Nothing where there is one slot, whose
-    /// cache is the staging cache.
-    pub fn commit(&self, slot: usize) -> Result<(), GenerateError> {
+    /// The staging cache's sequence, a prompt of `len` tokens, copied into `slot`. Nothing where there
+    /// is one slot, whose cache is the staging cache.
+    pub fn commit(&self, slot: usize, len: usize) -> Result<(), GenerateError> {
         if self.sets.len() > 1 {
-            self.sets[1].write_block(slot, &self.sets[0])?;
+            let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
+            copy_block(&slots, slot, &staged, |_| true, Way::In)?;
+            copy_block(&self.rings(), slot, &staged, |i| self.slides(i), Way::In)?;
+            self.prompts[slot].set(len);
         }
         Ok(())
     }
 
-    /// One token of each slot at its position: each one's next by its pick, the greedy one where it
-    /// has none.
+    /// Where a prompt may start that shares its first `common` tokens with the `held` of `slot`, whose
+    /// idle steps were given the position after them: where the slot's own rings allow
+    /// ([`Plan::resumes`]), or those its prompt left.
+    pub fn resumes(&self, slot: usize, held: usize, common: usize) -> usize {
+        let of = |written, common| {
+            let config = self.model.config();
+            self.plan.resumes(config, written, common)
+        };
+        let prompt = self.prompts[slot].get();
+        of(held + 1, common).max(of(prompt, common.min(prompt)))
+    }
+
+    /// `slot`'s sequence of `held` tokens copied into the staging cache for a prompt that starts at
+    /// `at`, which [`Self::resumes`] gave.
+    pub fn reload(&self, slot: usize, held: usize, at: usize) -> Result<(), GenerateError> {
+        if self.sets.len() > 1 {
+            let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
+            let own = self.plan.resumes(self.model.config(), held + 1, at) == at;
+            let from_own = |i: usize| own || !self.slides(i);
+            copy_block(&slots, slot, &staged, from_own, Way::Out)?;
+            if !own {
+                copy_block(&self.rings(), slot, &staged, |i| self.slides(i), Way::Out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rings(&self) -> Vec<&[TtTensor]> {
+        self.rings.iter().map(Vec::as_slice).collect()
+    }
+
+    /// Whether a cache's `i`th tensor is a sliding layer's.
+    fn slides(&self, i: usize) -> bool {
+        !self.model.config().is_global(i / 2)
+    }
+
+    /// One token of each slot at its position: each one's next by its pick, the greedy one where none
+    /// has any. Where some have, a slot without is idle: written to at its position like the others,
+    /// but the step attends no further for it, and what it chose there means nothing.
     pub fn step(
         &self,
         tokens: &[i32],
@@ -514,7 +595,10 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             [] => &BEST,
             wanted => wanted,
         };
-        let outs = self.run_step(tokens, positions, wanted)?;
+        let live = |i: usize| picks[i].is_some() || picks.iter().all(Option::is_none);
+        let live = positions.iter().enumerate().filter(|&(i, _)| live(i));
+        let furthest = live.map(|(_, &p)| p).max().unwrap_or(0);
+        let outs = self.run_step(tokens, positions, furthest, wanted)?;
         self.choose(outs, picks)
     }
 
@@ -524,14 +608,17 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         tokens: &[i32],
         positions: &[usize],
     ) -> Result<Vec<Vec<f32>>, GenerateError> {
-        let outs = self.run_step(tokens, positions, &[LOGITS])?;
+        let furthest = positions.iter().copied().max().unwrap_or(0);
+        let outs = self.run_step(tokens, positions, furthest, &[LOGITS])?;
         self.rows(outs, self.plan.slots)
     }
 
+    /// The cards' `wanted` outputs of the shortest step that attends to position `furthest`.
     fn run_step(
         &self,
         tokens: &[i32],
         positions: &[usize],
+        furthest: usize,
         wanted: &[usize],
     ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
         let n = self.plan.slots;
@@ -542,9 +629,14 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 positions.len()
             )));
         }
-        let len = self
-            .plan
-            .len_for(positions.iter().max().map_or(1, |p| p + 1))?;
+        // An idle slot's position too must be a row of its own cache.
+        if let Some(&p) = positions.iter().find(|&&p| p >= self.plan.max_len) {
+            return Err(GenerateError::Capacity {
+                needed: p + 1,
+                max_len: self.plan.max_len,
+            });
+        }
+        let len = self.plan.len_for(furthest + 1)?;
         let bits = |v: Vec<u32>| InputPayload::Bits(v);
         let inputs = vec![
             bits(tokens.iter().map(|&t| t as u32).collect()),

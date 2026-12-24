@@ -1095,6 +1095,8 @@ pub struct Session<T: Transport> {
     thin_matmul_reads: bool,
     /// [`Session::set_packed_thin_a`].
     packed_thin_a: bool,
+    /// [`Session::set_stacked_a`].
+    stacked_a: bool,
     /// [`Session::set_packed_rms`].
     packed_rms: bool,
     /// [`Session::set_rms_divide`].
@@ -1830,6 +1832,8 @@ struct DramState {
     /// The zero rows a row gather's padding reads ([`Session::zero_row`]), one per
     /// width and datum kind, kept for as long as GDDR is.
     zero_rows: Vec<(usize, tensor::Elem, DramTensor)>,
+    /// The constant tiles bounded attention reads, by its keys' dtype ([`Session::attention_constants`]).
+    attention_constants: Vec<(tensor::Elem, [DramTensor; 2])>,
     /// The masks a short-row softmax's padding is zeroed by ([`Session::softmax_mask`]), one per
     /// `[rows, cols]`, kept for as long as GDDR is.
     softmax_masks: Vec<([usize; 2], DramTensor)>,
@@ -3263,7 +3267,13 @@ enum Item {
 
 /// Blocks per group at most: a group is one list, and a block is a gather
 /// record, a launch, a wait and a scatter record.
-const GROUP_MAX: usize = 40;
+pub(crate) const GROUP_MAX: usize = 40;
+
+/// What a linked group's list holds past its blocks' entries at most: the packet's header, launch,
+/// last wait, a leading catch-up and a folded barrier ([`linked_groups`]).
+pub(crate) const LINKED_LIST: usize = 8;
+/// And past a block's: its credits and slot-reuse waits (`execution_groups`).
+pub(crate) const LINKED_CHUNK: usize = 6 + 3;
 
 /// [`crate::dm::PEER_WATCH`] on ttsim while [`Session::settle_after_refusal`] waits, in
 /// simulated cycles: a unit that moved none of its words in as long has stopped. Silicon's 20 ms
@@ -3299,7 +3309,8 @@ pub const MEASURE_COPIES_MOST: usize = 16;
 pub const MEASURE_GAIN: f64 = 0.01;
 /// Replays that warm a measured candidate's trace before it is timed ([`Session::time_product`]).
 pub const MEASURE_WARMUPS: usize = 2;
-/// Replays of a measured candidate's trace whose median is its time.
+/// Replays of a measured candidate's trace whose fastest is its time: what else the host does only
+/// adds to one.
 pub const MEASURE_RUNS: usize = 5;
 
 /// Compatible gather/compute/scatter batches, including single-buffered ones.
@@ -3319,7 +3330,8 @@ pub const MEASURE_RUNS: usize = 5;
 /// same round's or earlier.
 ///
 /// A job is a block a chunk (a gather list, a kernel, a scatter list); every job of the op has
-/// as many chunks, and a group is as many chunks as the longest unit's fit one list. A unit's first
+/// as many chunks, and a group is as many chunks as the longest unit's fit one list. Jobs of
+/// different chunk counts are taken only where each unit has one, and it is one list. A unit's first
 /// job may lead with a list read ahead ([`tensor::BUSY_PREFETCH`]), which waits on no unit: where any
 /// does, those lists are a round of their own before the first, a hole on a unit without one.
 #[allow(clippy::type_complexity)]
@@ -3351,6 +3363,7 @@ fn linked_groups(
     };
     let mut leads = false;
     let mut chunks = None;
+    let mut uneven = false;
     let mut widest = 0usize;
     for (j, job) in jobs.iter().enumerate().filter(|(_, j)| !j.is_empty()) {
         let (lead, job) = job.split_at(split(job));
@@ -3366,9 +3379,7 @@ fn linked_groups(
         if job.len() % 3 != 0 {
             return refuse("a job is not whole chunks");
         }
-        if *chunks.get_or_insert(job.len() / 3) != job.len() / 3 {
-            return refuse("its jobs have different chunk counts");
-        }
+        uneven |= *chunks.get_or_insert(job.len() / 3) != job.len() / 3;
         for block in job.chunks(3) {
             let (Step::List { entries: g, .. }, Step::Kernel { .. }, Step::List { entries: s, .. }) =
                 (&block[0], &block[1], &block[2])
@@ -3381,9 +3392,34 @@ fn linked_groups(
     let Some(chunks) = chunks else {
         return Ok(None);
     };
-    // A block's credits and slot-reuse waits (`execution_groups`), and the packet's header,
-    // launch, last wait, a leading catch-up and a folded barrier.
-    let per = (LIST_MAX as usize - 8) / (widest + 6 + 3);
+    if uneven {
+        // Jobs of different chunk counts cannot be cut at the same chunks: only whole, a unit's
+        // one job in one list, so that all any unit waits for is in the first round.
+        let entries = |job: &tensor::Job| -> usize {
+            let lists = job.iter().map(|step| match step {
+                Step::List { entries, .. } => entries.len(),
+                _ => 0,
+            });
+            lists.sum::<usize>() + job.len() / 3 * LINKED_CHUNK + LINKED_LIST
+        };
+        let whole =
+            |job: &tensor::Job| entries(job) <= LIST_MAX as usize && job.len() / 3 <= GROUP_MAX;
+        if leads || jobs.len() > units || !jobs.iter().all(whole) {
+            return refuse("its jobs have different chunk counts, and are not one list each");
+        }
+        let mut out: Vec<Vec<Option<Vec<Step>>>> = jobs
+            .iter()
+            .map(|job| {
+                (!job.is_empty())
+                    .then(|| Some(job.clone()))
+                    .into_iter()
+                    .collect()
+            })
+            .collect();
+        out.resize(units, Vec::new());
+        return Ok(Some(out));
+    }
+    let per = (LIST_MAX as usize - LINKED_LIST) / (widest + LINKED_CHUNK);
     let k = per.clamp(1, GROUP_MAX);
     let groups = chunks.div_ceil(k);
     let mut out: Vec<Vec<Option<Vec<Step>>>> = vec![Vec::new(); units];
@@ -3926,6 +3962,7 @@ impl<T: Transport> Session<T> {
             matmul_k_block_limit: None,
             thin_matmul_reads: true,
             packed_thin_a: true,
+            stacked_a: true,
             packed_rms: true,
             rms_divide: true,
             prefetch_keeps_units: true,
@@ -4647,6 +4684,7 @@ impl<T: Transport> Session<T> {
             nc_image,
             w4,
             zero_rows: Vec::new(),
+            attention_constants: Vec::new(),
             softmax_masks: Vec::new(),
             capture_zero_rows: Vec::new(),
             capture_softmax_masks: Vec::new(),
@@ -11710,6 +11748,14 @@ impl<T: Transport> Session<T> {
 
     /// `t`, bit for bit, as a tensor of its own ([`tensor::copy`]): data
     /// movement only, any element type.
+    /// `t` (BF16, `[2..=8, K]`, `K` whole tiles) stacked ([`tensor::stack_rows`]): what a product of
+    /// those rows reads as its `A` ([`Session::set_stacked_a`]).
+    pub fn stack_rows(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(t.grid()[1]);
+        let work = tensor::stack_rows(&mut self.dram_state()?.alloc, t, units)?;
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
     /// `t` (`[1, K]`, `K` whole tiles) laid out `[K / 32, 32]` ([`tensor::pack_row`]), on every
     /// unit: what a one-row product reads as its packed `A` ([`Session::set_packed_thin_a`]).
     pub fn pack_row(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
@@ -13494,7 +13540,78 @@ impl<T: Transport> Session<T> {
                 "a stream of [{rows}, {cols}]: whole tiles of columns, in few enough parts"
             )));
         }
+        // The second result's stack, one the packed result is laid for (`tensor::bf16_result`).
+        let stacks = |elem| {
+            rows > 1
+                && elem == tensor::Elem::BF16
+                && tensor::bf16_result() != crate::sfpu::kernel::Out::Bf16AsFp32
+        };
+        let stack = match then {
+            Some((.., elem)) if stacks(elem) => self.new_twin(rows, cols, elem)?,
+            _ => None,
+        };
+        let made = self.sum_norm_add_on(parts, (scale, eps), x, then, stack.as_ref(), spent);
+        let (y, normed) = match made {
+            Ok((y, Some(n))) => (y, Ok(n)),
+            Ok((y, None)) => return Ok((y, None)),
+            Err(e) => {
+                if let Some(stack) = stack {
+                    self.free(stack)?;
+                }
+                return Err(e);
+            }
+        };
+        self.keep_twin(&normed, stack)?;
+        Ok((y, Some(normed?)))
+    }
+
+    /// [`Session::sum_norm_add_in`], its second result written again in `stack` where given.
+    fn sum_norm_add_on(
+        &mut self,
+        parts: [&DramTensor; 2],
+        (scale, eps): (&DramTensor, f32),
+        x: &DramTensor,
+        then: Option<(&DramTensor, f32, tensor::Elem)>,
+        stack: Option<&DramTensor>,
+        spent: &mut Vec<DramTensor>,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        use crate::sandwich;
+        let (rows, cols) = (x.rows, x.cols);
         let wide = self.spread_for(tiles_of(x));
+        // One op, its units handing each other the rows' sums, where they may read and write each
+        // other's L1 and enough of them run it.
+        let stream = sandwich::Stream {
+            parts,
+            scale: (scale, eps),
+            x,
+            then,
+            stack,
+        };
+        let tiles = self.reuse_tiles(wide);
+        if !tiles.is_empty() {
+            let made = sandwich::linked(&mut self.dram_state()?.alloc, &stream, &tiles)?;
+            if let Some(sandwich::Linked {
+                work,
+                normed,
+                units,
+            }) = made
+            {
+                return match self.writing_arena(|s| s.execute_on(work, units, RESET_BUDGET)) {
+                    Ok(y) => {
+                        for t in std::iter::once(&y).chain(&normed) {
+                            t.set_pad(tensor::Pad::Undefined);
+                        }
+                        Ok((y, normed))
+                    }
+                    Err(e) => {
+                        if let Some(n) = normed {
+                            self.free(n)?;
+                        }
+                        Err(e)
+                    }
+                };
+            }
+        }
         let few = self.spread_for(rows.div_ceil(32));
         let squares_cols = sandwich::squares_cols(rows, cols);
         let mut squares = |s: &mut Self| -> Result<usize, TensorError> {
@@ -13537,7 +13654,8 @@ impl<T: Transport> Session<T> {
             inverse.set_pad(tensor::Pad::Undefined);
             spent.push(inverse);
             let inverse = &spent[spent.len() - 1];
-            let work = sandwich::scaled(&mut self.dram_state()?.alloc, &y, inverse, scale, elem)?;
+            let alloc = &mut self.dram_state()?.alloc;
+            let work = sandwich::scaled(alloc, &y, inverse, scale, elem, stack)?;
             self.execute_on(work, wide, RESET_BUDGET)
         })();
         match normed {
@@ -14959,6 +15077,28 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
+        let n = if b_transposed { b.rows } else { b.cols };
+        let mkn = [m, if a_transposed { a.rows } else { a.cols }, n];
+        let stacks = self.stack_for(a, a_transposed, mkn, b_transposed, (route, fidelity), units);
+        let stack = self.stacked_twin(a).filter(|_| stacks).cloned();
+        let stacked = match stacks && stack.is_none() {
+            true => {
+                let stacking = self
+                    .dram_state()
+                    .and_then(|d| tensor::stack_rows(&mut d.alloc, ca.as_ref().unwrap_or(a), units))
+                    .and_then(|work| self.execute_on(work, units, budget));
+                match stacking {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        for c in [ca, cb].into_iter().flatten() {
+                            let _ = self.free(c);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            false => None,
+        };
         let packed_a = packed.as_ref().or(twin.as_ref());
         let packed_row = packed_a.is_some();
         // A product of few rows over a long `K`, a batched step's: its units read their first
@@ -15105,6 +15245,7 @@ impl<T: Transport> Session<T> {
                         resident_a,
                         unpack_b,
                         packed_a,
+                        stacked_a: stack.as_ref().or(stacked.as_ref()),
                         stream_k,
                         stream_prefetch,
                         prefetch_units,
@@ -15184,7 +15325,7 @@ impl<T: Transport> Session<T> {
             (twin, _) => twin,
         };
         self.keep_twin(&out, out_twin)?;
-        for c in [ca, cb, packed].into_iter().flatten() {
+        for c in [ca, cb, packed, stacked].into_iter().flatten() {
             self.free(c)?;
         }
         let out = out?;
@@ -16402,13 +16543,20 @@ impl<T: Transport> Session<T> {
                 Some(tensor::DramTensor::alloc(alloc, dims[0], dims[1])?)
             }
         };
+        let kv = segments.first().map_or(tensor::Elem::F32, |s| s.k.elem);
         let result = (|| {
+            let [columns, ones] = self.attention_constants(kv)?;
+            let fixed = bounded::Fixed {
+                columns: &columns,
+                ones: &ones,
+            };
             let work = self.dram_state().and_then(|s| {
                 bounded::attention_bounded(
                     &mut s.alloc,
                     q,
                     segments,
                     chains,
+                    fixed,
                     partials.as_ref().map(|t| match beside {
                         true => bounded::Partials::Beside(t, pieces),
                         false => bounded::Partials::Rows(t),
@@ -16448,6 +16596,32 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// The constant tiles bounded attention reads over keys and values of `kv`
+    /// (`attention_bounded::Fixed`): uploaded once and kept as long as GDDR is, nothing writing them; from
+    /// inside a capture outside it ([`Session::paused`]), as no replay need make them.
+    fn attention_constants(&mut self, kv: tensor::Elem) -> Result<[DramTensor; 2], TensorError> {
+        let kept = &self.dram_state()?.attention_constants;
+        if let Some((_, made)) = kept.iter().find(|(e, _)| *e == kv) {
+            return Ok(made.clone());
+        }
+        let made = self.paused(|s| -> Result<_, TensorError> {
+            let (values, [rows, cols]) = crate::attention_bounded::fixed_columns();
+            let columns = s.upload(&values, rows, cols)?;
+            let ones = match kv {
+                tensor::Elem::BF16 => DramTensor::from_bf16(
+                    s.upload_bf16(&[0x3f80; 1024], 32, 32)?,
+                    tensor::Pad::Zero,
+                ),
+                _ => s.upload(&[1.0; 1024], 32, 32)?,
+            };
+            Ok([columns, ones])
+        })??;
+        self.dram_state()?
+            .attention_constants
+            .push((kv, made.clone()));
+        Ok(made)
+    }
+
     /// The merge of a bounded attention's pieces laid side by side: each tile row of `partials`
     /// summed over its tiles ([`tensor::reduce_split_partials`], in levels of
     /// [`ROW_CHUNK`](crate::sfpu::reduce::ROW_CHUNK)), then each item's quotient into `out`.
@@ -16461,13 +16635,14 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let mut level = None;
         while level.as_ref().unwrap_or(partials).grid()[1] > 1 {
+            let read = tiles_of(level.as_ref().unwrap_or(partials));
             let next = tensor::reduce_split_partials(
                 &mut self.dram_state()?.alloc,
                 level.as_ref().unwrap_or(partials),
                 crate::sfpu::reduce::ReduceOp::Sum,
             )
             .and_then(|work| {
-                let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                let units = self.spread_for(read).clamp(1, work.jobs.len());
                 self.execute_on(work, units, budget)
             });
             if let Some(l) = level.take() {
@@ -16479,7 +16654,11 @@ impl<T: Transport> Session<T> {
         }
         let sums = level.as_ref().unwrap_or(partials);
         let items: usize = merges.iter().map(|m| m.o.len()).sum();
-        let units = self.spread_for(items).clamp(1, items.max(1));
+        // A unit a tile where there are as many: a step's four rows of quotients on a unit each took
+        // 32 us, reads and all (card 0, `1798056599`).
+        let units = self
+            .spread_for(usize::MAX)
+            .clamp(1, (items * (dv / 32)).max(1));
         let divided =
             crate::attention_bounded::attention_bounded_divide(sums, out, merges, dv, units)
                 .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, units, budget));
@@ -17170,6 +17349,14 @@ impl<T: Transport> Session<T> {
         self.packed_thin_a = on;
     }
 
+    /// Whether a product of 2 to 8 rows run in one-tile-row blocks reads a BF16 `A` from a stack of
+    /// those rows made first ([`tensor::stack_rows`]; on by default): each unit then reads a tile for
+    /// `32 / rows` of `K`, not two faces of each tile. Off, the gates compare the two: bit for bit in
+    /// the rows the product has.
+    pub fn set_stacked_a(&mut self, on: bool) {
+        self.stacked_a = on;
+    }
+
     /// Whether RMSNorm's statistic of one row over a long `K` reads the row packed
     /// ([`tensor::pack_row`], [`PACKED_A_K_TILES`]; on by default): the packing spread over the
     /// units, then `K / 1024` tile reads on the statistic's one unit, where the row takes `K / 32`
@@ -17195,6 +17382,48 @@ impl<T: Transport> Session<T> {
         self.packed_twins_on = on;
     }
 
+    /// Whether a product of a few rows, measured fastest in one-tile-row blocks, reads its `A` from
+    /// a stack of those rows ([`tensor::stack_rows`]) made first.
+    fn stack_for(
+        &self,
+        a: &DramTensor,
+        a_transposed: bool,
+        mkn: [usize; 3],
+        b_transposed: bool,
+        (route, fidelity): (SrcRoute, Fidelity),
+        units: usize,
+    ) -> bool {
+        let q = tensor::ThinQuestion::of(mkn, [a_transposed, b_transposed], route, fidelity, units);
+        let Some(q) = q.filter(|_| self.stacked_a) else {
+            return false;
+        };
+        let block = match (self.block_stream, self.reuse) {
+            (tensor::BlockStream::Fixed(b), tensor::Reuse::Off | tensor::Reuse::Auto)
+                if b[0] == 1 =>
+            {
+                Some(b)
+            }
+            (tensor::BlockStream::Measured, _) => {
+                match tensor::thin_measured_choice(&q).flatten() {
+                    Some(tensor::ThinChoice::Block(b)) => Some(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        !a_transposed
+            && a.elem == tensor::Elem::BF16
+            && a.cols % 32 == 0
+            && tensor::stack_height(a.rows).is_some()
+            && block.is_some_and(|block| {
+                // As the product then plans it ([`tensor::matmul_dram_prefetching_into`]): the block
+                // may not fit, or be all of `K`.
+                let mode = tensor::BlockStream::Fixed(block);
+                tensor::block_stream_choice(mode, q.tiles, units, f64::INFINITY, route, fidelity)
+                    .is_some_and(|c| tensor::stacks(c.tiles[1]))
+            })
+    }
+
     /// `t`'s packed twin, if it has one and twins are on ([`Session::set_packed_twins`]).
     pub fn packed_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
         if !self.packed_twins_on {
@@ -17206,6 +17435,15 @@ impl<T: Transport> Session<T> {
             .map(|(_, twin)| twin)
     }
 
+    /// `t`'s stack ([`tensor::stack_rows`]), if the op that made it wrote one.
+    fn stacked_twin(&self, t: &DramTensor) -> Option<&DramTensor> {
+        let on = self.packed_twins_on && self.stacked_a && t.rows > 1;
+        let own = |(p, twin): &&(tensor::Placement, DramTensor)| {
+            on && *p == t.placement && tensor::twin_stacks(twin)
+        };
+        self.twins.iter().find(own).map(|(_, twin)| twin)
+    }
+
     /// A twin for a `[rows, cols]` element-wise result of `elem`, when one is made.
     fn new_twin(
         &mut self,
@@ -17213,6 +17451,17 @@ impl<T: Transport> Session<T> {
         cols: usize,
         elem: tensor::Elem,
     ) -> Result<Option<DramTensor>, TensorError> {
+        // A few rows' stack, for a BF16 result a product may read ([`tensor::stack_rows`]).
+        if let Some(height) = tensor::stack_height(rows).filter(|_| {
+            self.packed_twins_on
+                && self.stacked_a
+                && elem == tensor::Elem::BF16
+                && cols % 32 == 0
+                && cols / 32 >= PACKED_A_K_TILES
+        }) {
+            let alloc = &mut self.dram_state()?.alloc;
+            return tensor::stack_tensor(alloc, cols / 32, height).map(Some);
+        }
         if !(self.packed_twins_on
             && rows == 1
             && cols % 32 == 0
@@ -17455,7 +17704,7 @@ impl<T: Transport> Session<T> {
 
     /// What `op(A) @ op(B)` run as `block` with `reuse` costs inside a trace, us: traces of
     /// `copies` and of twice as many products back to back, each replayed
-    /// ([`MEASURE_WARMUPS`] replays to warm, the median of [`MEASURE_RUNS`], each synced), the
+    /// ([`MEASURE_WARMUPS`] replays to warm, the fastest of [`MEASURE_RUNS`], each synced), the
     /// difference a product. What a replay costs whatever it holds (starting every unit's stream,
     /// most of a small product's time alone) cancels: a product timed alone favours blocks that
     /// leave units out, which a model's trace does not pay for (ViT-Tiny's products timed alone
@@ -17500,9 +17749,14 @@ impl<T: Transport> Session<T> {
         let r = self.set_operand_reuse(reuse).and_then(|()| {
             // A difference that does not resolve (noise made the longer trace no slower) is timed
             // once more; still unresolved, the candidate is skipped and named, never taken as
-            // infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26).
+            // infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26). So is one
+            // whose products take far less than the shorter trace did ([`product_time`]): a host held up
+            // during that trace alone timed Muse Glimmer's `down` at 3.6, 277 and 440 us for 1,150, and a
+            // chunk ran 5-17% slower for the blocks it chose (2026-12-23). Three such, and the longest
+            // stands, the least far off.
             let mut last = (0.0, 0.0);
-            for _ in 0..2 {
+            let mut doubted: Option<f64> = None;
+            for _ in 0..3 {
                 let once = match self.replay_time(a, b, route, fidelity, budget, copies)? {
                     Ok(us) => us,
                     Err(cause) => return Ok(Err(cause)),
@@ -17511,10 +17765,14 @@ impl<T: Transport> Session<T> {
                     Ok(us) => us,
                     Err(cause) => return Ok(Err(cause)),
                 };
-                if let Some(us) = product_time(once, twice, copies) {
-                    return Ok(Ok(us));
+                match product_time(once, twice, copies) {
+                    Some((us, true)) => return Ok(Ok(us)),
+                    Some((us, false)) => doubted = Some(doubted.map_or(us, |d| d.max(us))),
+                    None => last = (once, twice),
                 }
-                last = (once, twice);
+            }
+            if let Some(us) = doubted {
+                return Ok(Ok(us));
             }
             Ok(Err(format!(
                 "its time did not resolve: {} copies {:.1} us, {} copies {:.1} us",
@@ -17529,7 +17787,7 @@ impl<T: Transport> Session<T> {
         r
     }
 
-    /// The median replay of a trace of `copies` products `op(A) @ op(B)` back to back, us
+    /// The fastest replay of a trace of `copies` products `op(A) @ op(B)` back to back, us
     /// ([`Session::time_product`]); `Err(cause)` inside when the products did not capture.
     fn replay_time(
         &mut self,
@@ -17592,8 +17850,7 @@ impl<T: Transport> Session<T> {
         }
         let released = self.release_trace(id);
         ran.and(released)?;
-        times.sort_by(f64::total_cmp);
-        Ok(Ok(times[times.len() / 2]))
+        Ok(Ok(times.into_iter().fold(f64::INFINITY, f64::min)))
     }
 
     /// Under [`tensor::BlockStream::Measured`] and [`tensor::Reuse::Auto`], time a one-tile-row
@@ -17602,8 +17859,9 @@ impl<T: Transport> Session<T> {
     /// streamed in each of [`tensor::thin_blocks`] that fits (review D1), alone or with `A` pulled
     /// from each of [`tensor::THIN_BLOCK_HOLDERS`] holders a group, the first time it is planned, in
     /// [`MEASURE_ROUNDS`] interleaved rounds, and keep the least median for the process
-    /// ([`tensor::thin_measured_choice`]), less what a block's units could read ahead of it
-    /// ([`tensor::thin_ahead_us`]). In a capture only, as [`Session::measure_product`]; not on
+    /// ([`tensor::thin_measured_choice`]). Each is timed alone: what a step's units read ahead of a
+    /// block is paid in the ops before it, and counting it as free chose no faster step
+    /// (failed-approaches, 2026-12-23). In a capture only, as [`Session::measure_product`]; not on
     /// ttsim. A measurement that fails keeps it unshared.
     #[allow(clippy::too_many_arguments)]
     fn measure_thin(
@@ -17744,18 +18002,8 @@ impl<T: Transport> Session<T> {
         self.count_measured(timed.is_ok(), (n, candidates.len() as u32 - n));
         match timed {
             Ok(timed) => {
-                // In a step, less what its units read ahead of it, where they do (`matmul_dram`'s
-                // `streams`).
-                let ahead = self.busy_prefetch && q.tiles[1] >= THIN_STREAM_K_TILES;
-                let cost =
-                    |(c, us): &(Option<tensor::ThinChoice>, f64)| match c {
-                        Some(
-                            tensor::ThinChoice::Block(b) | tensor::ThinChoice::PulledBlock(b, _),
-                        ) if ahead => us - tensor::thin_ahead_us(&q, *b),
-                        _ => *us,
-                    };
                 let mut ranked = timed.clone();
-                ranked.sort_by(|x, y| cost(x).total_cmp(&cost(y)));
+                ranked.sort_by(|x, y| x.1.total_cmp(&y.1));
                 let choice = ranked.first().and_then(|t| t.0);
                 let best: Vec<String> = ranked
                     .iter()
@@ -17766,8 +18014,7 @@ impl<T: Transport> Session<T> {
                     })
                     .collect();
                 eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {units} units: the \
-                     best with what they read ahead, us without: {}",
+                    "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {units} units, us: {}",
                     q.m,
                     q.tiles,
                     best.join("; ")
@@ -18928,6 +19175,24 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// `f`, which queues one op whose units write each other's L1 where the op's arena placed what
+    /// they write: the movers admit that while it is queued, and after it what they did before (a
+    /// planned capture's region, or nothing).
+    fn writing_arena<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, TensorError>,
+    ) -> Result<R, TensorError> {
+        let listed = tt_isa::l1::LISTED;
+        let before = self.l1_writes.clone();
+        self.set_l1_writes(crate::dm::L1Writes {
+            window: listed.base..listed.end,
+            ..before.clone()
+        })?;
+        let made = f(self);
+        self.set_l1_writes(before)?;
+        made
+    }
+
     /// In a planned capture, rewrite the op being queued as its plan says (`Applied::rewrite`),
     /// each unit's lists. A list that is not its plan's stops the plan for the rest of the
     /// capture, which [`Session::end_trace`] then refuses: nothing it ran is kept.
@@ -19711,11 +19976,17 @@ impl Session<tt_kmd::Kmd> {
 /// A product's time from traces of `copies` and `2 copies` of it, us: their difference a copy
 /// ([`Session::time_product`]). `None` where the difference does not resolve one: the longer
 /// trace no slower, or by less than a thousandth of the shorter, which no product of a trace
-/// can be (noise, not a time).
-fn product_time(once: f64, twice: f64, copies: usize) -> Option<f64> {
+/// can be (noise, not a time). And whether to believe it: what it leaves the shorter trace beside its
+/// products is no more than [`REPLAY_MOST_US`] and a tenth of it.
+fn product_time(once: f64, twice: f64, copies: usize) -> Option<(f64, bool)> {
     let d = twice - once;
-    (d.is_finite() && d > once * 1e-3).then(|| d / copies.max(1) as f64)
+    let believed = once - d <= REPLAY_MOST_US + 0.1 * once;
+    (d.is_finite() && d > once * 1e-3).then(|| (d / copies.max(1) as f64, believed))
 }
+
+/// What a replay costs whatever it holds, at most, us: starting every unit's stream, its programs put
+/// back and the sync (0.05-0.4 ms before the first unit starts, card 0, `1798032505`, `1798046670`).
+const REPLAY_MOST_US: f64 = 500.0;
 
 #[cfg(test)]
 mod tests {
@@ -19761,7 +20032,10 @@ mod tests {
     #[test]
     fn a_product_time_that_does_not_resolve_is_none() {
         use super::product_time;
-        assert_eq!(product_time(100.0, 300.0, 2), Some(100.0));
+        assert_eq!(product_time(100.0, 300.0, 2), Some((100.0, true)));
+        // Two products of 1,150 us and 200 more; then the shorter trace held up for 1.5 ms.
+        assert_eq!(product_time(2500.0, 4800.0, 2), Some((1150.0, true)));
+        assert_eq!(product_time(4000.0, 4800.0, 2), Some((400.0, false)));
         assert_eq!(product_time(100.0, 100.0, 1), None);
         assert_eq!(product_time(100.0, 90.0, 1), None);
         assert_eq!(product_time(1000.0, 1000.5, 1), None);

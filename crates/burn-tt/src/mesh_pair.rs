@@ -1206,6 +1206,19 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
         Ok(())
     }
 
+    /// Each card's `values` overwritten with block `index` of its state
+    /// (`crate::SharedStateTraces::read_state_block`).
+    pub fn read_state_block(
+        &self,
+        index: usize,
+        values: &[Vec<TtTensor>; 2],
+    ) -> Result<(), TtError> {
+        for (state, values) in self.state.iter().zip(values) {
+            crate::SharedStateTraces::<K>::new(state.clone())?.read_state_block(index, values)?;
+        }
+        Ok(())
+    }
+
     /// Capture the step keyed `key`: `f` reads the state and returns each card's outputs and new
     /// state. As a card's own set captures ([`crate::SharedStateTraces::capture`]): `f` runs once to
     /// plan which tensors live in L1 and again under the plan where residency is on, and a capture

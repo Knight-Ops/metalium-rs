@@ -468,8 +468,26 @@ impl SlotDecoder for Glimmer<'_> {
             .chunk(tokens, start, last.map(|p| (p.sampler, p.draws)))
     }
 
-    fn commit(&self, _staging: usize, slot: usize, _len: usize) -> Result<(), GenerateError> {
-        self.0.commit(slot)
+    fn commit(&self, _staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
+        self.0.commit(slot, len)
+    }
+
+    fn keeps_slots(&self) -> bool {
+        self.slots() > 1
+    }
+
+    fn resumes_slot(&self, slot: usize, held: usize, common: usize) -> usize {
+        self.0.resumes(slot, held, common)
+    }
+
+    fn reload(
+        &self,
+        slot: usize,
+        held: usize,
+        _staging: usize,
+        at: usize,
+    ) -> Result<(), GenerateError> {
+        self.0.reload(slot, held, at)
     }
 
     fn step(

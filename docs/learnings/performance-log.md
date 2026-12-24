@@ -14,7 +14,7 @@ The chronology is the [Change log](#change-log).
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1) | 2026-12-23 | `rms_norm_heads` ran on `TtBackend` only, so on `Tt` q / k were copied and `rope` composed: the chunk replay 88.90 -> 86.69 ms (-2.5%), `TtBackend`'s 87.26; decode flat |
 | [Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept](#qwen4-35b-a3b-a-decode-step-reads-its-chosen-keys-alone-at-any-context-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | four layers' step at 131,072 positions 34.79 -> 8.55 ms, level at 9,216; the whole model's likelihood unchanged within its error |
-| [Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots](#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | 2026-12-23 | 52 layers: a chunk of 960 733 -> 582 ms, a step 82.7 -> 66.7 ms; the global attention's block shape |
+| [Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots](#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | 2026-12-23 | 52 layers: a chunk of 960 733 -> 508 ms, a step 82.7 -> 54.1 ms; the global attention's block shape |
 | [Qwen4-35B-A3B: `PARAMED` programs for T0/T2 bounded out, four layers, not built](#qwen4-35b-a3b-paramed-programs-for-t0t2-bounded-out-four-layers-not-built-2026-12-23-card-1) | 2026-12-23 | what programs copied back inside a replay cost: 0.2-0.3 ms of an 88.9 ms chunk (0.3%); every kernel is streamed, so one `ARG` set a launch saves 5% of the bytes, four a batch 40%: under 0.2% of the chunk |
 | [Qwen4-35B-A3B: Slice 4 firmware primitives (`COPY_WORDS` 2-D, `op::LOOP`, `ARG[0..4]`/`PARAMED`, `caller_numerics` fix) and firmware review pass](#qwen4-35b-a3b-slice-4-firmware-primitives-copy_words-2-d-oploop-arg04paramed-caller_numerics-fix-and-firmware-review-pass-2026-12-23-cards-0-and-1) | 2026-12-23 | L1 slot rebalance (`SLOT = 0x1E00`), 2-D strided `copy_words` (`float_cat` copy `399.0 -> 226.8 us`, −43.2%), chunk-local `op::LOOP` (`0x50`) + peephole compressor, `ARG[0..4]`/`PARAMED` ABI, `attention_online` `caller_numerics` fix, and `dm_nc` opcode DCE (−1,660 B `safe` / −1,508 B `profile`): 4L `Chunk(1024)` **`88.94 ms`** (vs `89.10` base, **−28.5% trace GDDR**); 40L 2-card `burn_tt::Tt` **`3,619.6 ms`** (`C=1k`, **−538.0 MB** trace GDDR) / **`3,558.3 ms`** (`C=2k`, **−1.00 GB** trace GDDR), zero refusals |
 | [Qwen4-35B-A3B: Slice 5A chunk sweep (4L) and full 40L 2-card `LayerPipeline` 8,192-token prefill](#qwen4-35b-a3b-slice-5a-chunk-sweep-4l-and-full-40l-2-card-layerpipeline-8192-token-prefill-2026-12-22-cards-0-and-1) | 2026-12-22 | zero code/firmware edits: 4L steady 8k prefill `757.3 -> 662.1 -> 653.0 ms` (`C=1k/2k/4k`); full 40L 2-card PP 8k prefill `TtBackend`: **3,542.8 ms** (`C=1k`) / **3,466.4 ms** (`C=2k`, decode `59.81 / 60.06 ms`); `burn_tt::Tt`: **3,623.1 ms** (`C=1k`) / **3,556.9 ms** (`C=2k`, decode **56.95 / 57.88 ms**, −4.8%/−3.6%, but `DSU-0-0` refused `attention_online` as reference contract) |
@@ -708,10 +708,34 @@ builds, branch `glimmer/serving`. Agreement with the base model after every chan
 | products of few rows read their first two chunks' weight ahead | 37.28 | 7.29 | `1798029878` |
 | blocks chosen with that in the score, and with `A` pulled from 8 or 16 holders as candidates | 37.35 | **7.21** | `1798031583` |
 | the same, `TT_BUSY_PREFETCH=0` (control) | 37.47 | 7.46 | `1798031902` |
+| the sandwich norm's five passes one linked op (below) | **34.48** | **7.04** | `1798048088` |
 
 **Both cards** (`glimmer_on_cards`): 4 layers 59.63 / 10.35 ms (HiFi4, `1798015716`), 58.64 / 9.68 (HiFi2,
 `1798019955`); 52 layers 733.2 / 82.70 (HiFi4, `1798014955`), 709.7 / 76.14 (HiFi2, `1798024120`), 582.4 / 66.73 (the
 fourth row's build, `1798026454`), **553.6 / 63.29** (the last build, `1798036530`).
+
+**The sandwich norm as one linked op** (`tt_kernels::sandwich::linked`; card 0, half the model, 4 layers). The five passes were an op each, handing `s`, `y` and the row sums over through GDDR. Now a
+unit keeps its part of a row in L1 through all of them, sends its sums of squares to a hub unit, and takes the inverse
+back by multicast. A chunk's 30 tile rows are dealt in 8 groups of 15 units, three or four rows a unit. Profile
+`1798048471` against the five passes' `1798032505`:
+
+| | five passes | linked | GDDR read, written (linked) |
+|---|--:|--:|--:|
+| a step's (4 rows) | ~92 us | **~56 us** | |
+| a chunk's (960 rows) | 637 us | **263 us** | 66.2, 38.3 MB |
+
+- The chunk's 37.35 -> 34.48 ms is between two runs whose four chunk products chose the same blocks. A "before" beside it
+  (`1798048859`: 40.18 ms, step 7.20) is no baseline for the chunk: there `TT_MATMUL_BLOCK=measured` timed `[4,4,8]` of
+  `[30,208,136]` at 415 us, where the best block of the other runs takes 569-580, and chose it. In `1798045411` it timed
+  `[7,8,8]` of `[30,208,624]` at 810 us (others: 2,319-2,406 the best) and chose that: 41.45 ms. **Compare chunks only
+  between runs of the same blocks.** The cause: a product's time is a long trace's less a short one's, and a host held up
+  during the short one alone made the product look fast. Such a pair is now timed again (`product_time`).
+- The step's sandwiches save ~275 us of the profile's spans, but the bench 166 us: the same profile's products take
+  ~100 us longer. A row's hub for both norms held slots that reached into the L1 where `gate|up` reads its weights ahead
+  (`1798053059`). Each norm now has a hub of its own (below).
+- `part_tiles` now picks parts one linked op can take: 6 tiles for a step's rows (was 11), 14 for a chunk's (was 13). The
+  parts are part of the result, so its bits changed, for the passes and `reference` alike. The agreement with the base
+  model holds (`1798072436`).
 
 **`attention_bounded`'s shape** (16 heads, 30 tile rows of queries, 120 units, card 0; `g` heads and `lb` keys a block):
 
@@ -731,8 +755,32 @@ four slots has four rows, streams `K` in blocks, and read nothing ahead. Now a b
 end and a unit's first two chunks fill it early. Read ahead a product (half model, profile `1798030631`): `o` 7.7 of
 17.5 MB, `gate|up` 11.5 of 161.5, `down` 29.7 of 85.1, `q|k|v|gate` 20.1 of 37.1 (130 us for the first of a step, which has
 no ops before it, 90 for the others). What L1 holds bounds it, not the time under the small ops. The blocks' own timing
-(`Session::measure_thin`) runs a product alone, where nothing is read ahead, so its score credits what a block could
-read. `A` pulled from holders wins for `gate|up` alone (364 us against 372, `1798031583`).
+(`Session::measure_thin`) runs a product alone, where nothing is read ahead; crediting a block with what it could read
+chose no faster step and is gone ([failed-approaches.md](failed-approaches.md)). `A` pulled from holders wins for `gate|up` alone (364 us against 372, `1798031583`).
+
+**After the linked sandwich** (branch `glimmer/speed`; the same bench, the ops round the products of a step):
+
+| build | chunk of 960 | step (4 rows) | step, every slot sampled | run |
+|---|--:|--:|--:|---|
+| the linked sandwich norm | 34.48 ms | 7.04 ms | | `1798048088` |
+| the four rows of a product's `A` stacked in one tile (8 tiles of `K` a tile), a hub a norm | 34.37 | 6.64 | 10.79 | `1798053586` |
+| the host draws from the cards' parts of the logits as they lie | 34.37 | 6.58 | 8.12 | `1798056157` |
+| bounded attention's constant tiles read from GDDR, a unit a tile of quotients | 34.15 | 6.40 | 8.02 | `1798059710` |
+| the last again, twice | 34.17, 34.50 | 6.48, 6.69 | 7.90, 8.30 | `1798067867`, `1798068405` |
+
+- One build's step moves by 4% between runs, so a single run cannot settle 1%.
+- **Both cards, 52 layers**: chunk 553.6 -> **508.3 ms**, step 63.29 -> **54.14**, sampled 56.24 (`1798073538`). Agreement with
+  the base model 100% top-1 and top-5 over 116 positions, PCC 0.999819 mean, 0.998817 least (`1798072436`). Traces built in
+  514 s for slots of 8,192 positions.
+- A product of four rows had read two faces of each of `A`'s tiles on every unit. The op that makes `A` now also writes its
+  live rows stacked, eight to a tile, and a unit reads an eighth of the tiles.
+- Every unit of a bounded attention had filled its own constant tiles with word writes. They now lie in GDDR and are read:
+  sliding attention 72.6 -> 44.3 us, global 110.9 -> 79.7, the divide 33 -> 18.5 (profiles `1798056599`, `1798062519`).
+
+**A pass over a few dozen rows of one slot**, a bound on what checking drafted tokens costs (the same bench, three slots;
+the head on the last row only): 32 rows 10.09 ms, 64 rows 12.60, beside a step of 6.38 (`1798068452`). In the profile
+(`1798068822`) the 32-row products take 4.63 ms against the step's 4.06; the prompt's softmax attention takes 1.87 against
+the step's bounded 0.34.
 
 ## Qwen4-35B-A3B: `PARAMED` programs for T0/T2 bounded out, four layers, not built (2026-12-23, card 1)
 

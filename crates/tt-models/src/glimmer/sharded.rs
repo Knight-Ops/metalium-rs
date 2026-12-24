@@ -388,6 +388,18 @@ impl<B: Backend> ShardedCache<B> {
         &self.state
     }
 
+    /// Tensors as [`Self::state`]'s, apart from it: a sliding layer's of its shape, a global layer's of
+    /// one row, not to be used.
+    pub(crate) fn rings_apart(&self) -> Vec<Vec<Tensor<B, 4>>> {
+        let apart = |t: &Tensor<B, 4>| {
+            let [n, one, rows, w] = t.dims();
+            let rows = if rows == self.ring { rows } else { 32 };
+            Tensor::zeros([n, one, rows, w], (&t.device(), t.dtype()))
+        };
+        let shards = self.state.iter();
+        shards.map(|s| s.iter().map(apart).collect()).collect()
+    }
+
     pub fn set_state(&mut self, state: Vec<Vec<Tensor<B, 4>>>) {
         assert_eq!(state.len(), self.state.len(), "a state a shard");
         for (new, old) in state.iter().flatten().zip(self.state.iter().flatten()) {

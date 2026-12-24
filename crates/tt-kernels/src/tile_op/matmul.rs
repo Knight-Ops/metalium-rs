@@ -41,7 +41,12 @@ pub struct Side {
 pub enum Schedule {
     /// `[mb, nb]` blocks of output tiles (`tiles`, `[mb, kq, nb]`), a job each, `K` in chunks of
     /// `kq` continued in L1 halves ([`Combine::L1Halves`]; `docs/plans/prefill-operand-reuse.md`).
-    BlockStream { tiles: [usize; 3] },
+    /// With `stacked`, a one-tile-row product's `A` read from its stack of that many rows
+    /// (`tensor::stack_rows`), each chunk whole tiles of it.
+    BlockStream {
+        tiles: [usize; 3],
+        stacked: Option<(TensorRef, usize)>,
+    },
     /// `K` whole in `Dst` ([`Combine::InDst`]): `[mc, nc]` blocks, or one tile row's columns in
     /// the runs `cols` deals (`tensor::thin_runs`), staged in alternating halves under
     /// [`Staging::SlotsHalf`]; `A` held across a unit's blocks where `resident_a` (or packed).
@@ -105,7 +110,7 @@ pub fn matmul(
     }
     let out_elem = result_elem(out);
     let combine = match &schedule {
-        Schedule::BlockStream { tiles } => Combine::L1Halves { chunk: tiles[1] },
+        Schedule::BlockStream { tiles, .. } => Combine::L1Halves { chunk: tiles[1] },
         Schedule::Blocks { .. } => Combine::InDst,
         Schedule::KBlocks { k_block } => Combine::GddrPartials { chunk: *k_block },
         Schedule::Stream { kq, .. } => Combine::L1Halves { chunk: *kq },
@@ -138,9 +143,27 @@ pub fn matmul(
             "a product on TileOp reads its tiles into slots, not as the host stages them".into(),
         ));
     }
-    let a_layout = match packed {
-        Some(row) => Layout::Packed { tiles: a.at, row },
-        None => Layout::Tiles(a.at),
+    let a_layout = match (packed, &schedule) {
+        (Some(row), _) => Layout::Packed { tiles: a.at, row },
+        (
+            None,
+            &Schedule::BlockStream {
+                tiles,
+                stacked: Some((stack, rows)),
+            },
+        ) => {
+            if m > rows || a.transposed || !tensor::stacks(tiles[1]) {
+                return Err(TensorError::Shape(format!(
+                    "[{m}, {k}] @ [{k}, {n}] of an `A` stacked {rows} rows a tile"
+                )));
+            }
+            Layout::Stacked {
+                tiles: a.at,
+                stack,
+                rows,
+            }
+        }
+        _ => Layout::Tiles(a.at),
     };
     Ok(TileOp {
         domain: vec![
@@ -330,7 +353,7 @@ impl Microkernel for Mma {
             return Err(at.refused());
         };
         let shape = match &self.schedule {
-            Schedule::BlockStream { tiles } => {
+            Schedule::BlockStream { tiles, .. } => {
                 Shape::BlockStream(*tiles, self.route.slots(), self.one_row)
             }
             Schedule::Blocks { staging, .. } => {
@@ -393,9 +416,13 @@ impl Microkernel for Mma {
             mop,
         };
         match &self.schedule {
-            Schedule::BlockStream { tiles: shape } => {
+            Schedule::BlockStream {
+                tiles: shape,
+                stacked,
+            } => {
                 let mut layout = BlockStreamLayout::placed(*shape, route.slots(), self.one_row, l1);
                 layout.b_by_column = self.b_by_column;
+                layout.a_stacked = stacked.map(|(_, rows)| [rows, k0 % (32 / rows)]);
                 let (chunk, _) = layout.chunk(c, tiles);
                 // The `Dst` pass: the block row's subblocks, half-sync (`tile_op::dst`).
                 let dst = matmul::dst_row_plan(cols);
@@ -624,7 +651,7 @@ impl Microkernel for Mma {
 
     fn block(&self) -> Option<Blocks<'_>> {
         Some(match &self.schedule {
-            Schedule::BlockStream { tiles } => Blocks {
+            Schedule::BlockStream { tiles, .. } => Blocks {
                 rows: tiles[0],
                 cols: Cols::Every(tiles[2]),
                 pipelined: false,
@@ -953,5 +980,21 @@ impl Plan {
         }
         jobs.extend(laid);
         Ok(tiles)
+    }
+}
+
+#[cfg(test)]
+mod stacked {
+    use super::*;
+
+    #[test]
+    fn a_chunk_s_stacked_tiles_fit_where_its_own_do() {
+        let slot = TileFormat::BF16.slot_bytes() as usize;
+        for each in [4usize, 8, 16] {
+            for kq in (1..=128).filter(|&kq| tensor::stacks(kq)) {
+                let most = (kq + each - 1).div_ceil(each);
+                assert!(most * TILE_SLOT as usize <= kq * slot, "{kq} of {each}");
+            }
+        }
     }
 }

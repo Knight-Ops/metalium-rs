@@ -2344,6 +2344,7 @@ pub fn matmul_dram(
             resident_a: false,
             unpack_b: false,
             packed_a: None,
+            stacked_a: None,
             stream_k: false,
             stream_prefetch: false,
             prefetch_units: [usize::MAX; 2],
@@ -2651,6 +2652,9 @@ pub(crate) struct Reads<'a> {
     /// The tensor, not only its reference: the product reads it, and not `A`, from GDDR, which
     /// its description says ([`crate::graph::OpDesc`]).
     pub packed_a: Option<&'a DramTensor>,
+    /// `A`'s few rows stacked ([`stack_rows`]), which a product streamed in one-tile-row blocks
+    /// reads instead.
+    pub stacked_a: Option<&'a DramTensor>,
     /// With `packed_a`, each output column's `K` in chunks the mover reads while the kernel
     /// computes the chunk before (`tile_op::matmul::Schedule::Stream`).
     pub stream_k: bool,
@@ -3020,6 +3024,144 @@ fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
         });
     }
     Ok(packed_row_bytes(t.format()))
+}
+
+/// The rows a tile of a stack ([`stack_rows`]) gives each tile of a tensor of `rows` rows, where one
+/// may be made: a power of two, 2 to 8. (One row has a packing of its own, [`pack_row`]; more than
+/// eight would halve the reads at best.)
+pub(crate) fn stack_height(rows: usize) -> Option<usize> {
+    (2..=8).contains(&rows).then(|| rows.next_power_of_two())
+}
+
+/// Whether chunks of `kq` tiles may be read from a stack: its tiles, a [`TILE_SLOT`] each in L1 and
+/// one more than a chunk fills where the chunk starts inside one, then fit where `kq` BF16 tiles do.
+pub(crate) fn stacks(kq: usize) -> bool {
+    kq >= 4
+}
+
+/// Products built to read a stack in this process: what a gate reads to know one did.
+static STACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stacks made by an op of their own ([`stack_rows`]) in this process.
+static STACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many stacks an op of their own has made in this process, not the op whose result it is.
+pub fn stacks_made() -> u64 {
+    STACKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many products have been built to read a stack ([`stack_rows`]) in this process.
+pub fn stacks_read() -> u64 {
+    STACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PROBE_STACK_SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A gate's negative control, never a result: each tile's rows stacked from its second row on.
+#[doc(hidden)]
+pub fn probe_stack_shift(on: bool) {
+    PROBE_STACK_SHIFT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The tensor `kt` tiles' first `rows` rows are stacked in ([`stack_rows`], a producer's twin): one
+/// tile row of BF16 tiles, its padding undefined.
+pub(crate) fn stack_tensor(alloc: &mut DramAlloc, kt: usize, rows: usize) -> Result<DramTensor> {
+    let out = DramTensor::alloc_elem(alloc, 32, 32 * (kt * rows).div_ceil(32), Elem::BF16)?;
+    out.set_pad(Pad::Undefined);
+    Ok(out)
+}
+
+/// Whether a result's twin ([`Session::set_packed_twins`]) is a stack: two tiles or more side
+/// by side (of [`crate::session::PACKED_A_K_TILES`] or more), where a packed row's are a column.
+///
+/// [`Session::set_packed_twins`]: crate::session::Session::set_packed_twins
+pub(crate) fn twin_stacks(twin: &DramTensor) -> bool {
+    twin.cols > 32
+}
+
+/// The writes that put tiles `tiles`' first `rows` rows into `stack` ([`stack_rows`]): BF16 tiles
+/// whose datums lie from `at` in L1, `step` apart; two writes a tile, a face's rows each.
+pub(crate) fn stack_writes(
+    stack: &DramTensor,
+    rows: usize,
+    tiles: std::ops::Range<usize>,
+    at: u64,
+    step: u64,
+) -> Vec<[u32; 8]> {
+    let line = packed_row_bytes(TileFormat::BF16);
+    let face = 16 * line;
+    let shift = match PROBE_STACK_SHIFT.load(std::sync::atomic::Ordering::Relaxed) {
+        true => line,
+        false => 0,
+    };
+    let write = |(q, kk): (usize, usize)| {
+        let (dst, r) = (stack.tile(0, kk * rows / 32), (kk * rows % 32) as u64);
+        [0, 1].map(|half| {
+            let to = (2 * (r / 16) + half) * face + (r % 16) * line;
+            [
+                tt_isa::dm::op::WRITE,
+                dst.channel().index() as u32,
+                0,
+                (dst.offset() + TILE_DATA + to) as u32,
+                (at + q as u64 * step + half * face + shift) as u32,
+                (rows as u64 * line) as u32,
+                0,
+                0,
+            ]
+        })
+    };
+    tiles.enumerate().flat_map(write).collect()
+}
+
+/// `t` (BF16, `[2..=8, K]`, `K` whole tiles) with the rows it has stacked: tile `kk`'s first
+/// `rows` ([`stack_height`]) rows are rows `kk rows % 32` on of tile `kk rows / 32` of the result, one
+/// tile row of BF16 tiles. What the units of a product of few rows read of `A` is then a tile for
+/// `32 / rows` of `K`, not two faces of each, most of which it does not use
+/// (`matmul::BlockStreamLayout::a_offset`). Data movement alone (a read and two writes a tile), so bit
+/// for bit; rows past `t`'s are what its padding holds.
+pub fn stack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
+    use tt_isa::dm::op;
+    let rows = stack_height(t.rows).filter(|_| t.elem == Elem::BF16 && t.cols % 32 == 0);
+    let Some(rows) = rows.filter(|_| t.cols > 0) else {
+        return Err(TensorError::Shape(format!(
+            "a stack of [{}, {}] {:?}: 2 to 8 rows of whole BF16 tiles",
+            t.rows, t.cols, t.elem
+        )));
+    };
+    let (kt, line) = (t.cols / 32, packed_row_bytes(TileFormat::BF16));
+    let group = 64.min(kt);
+    let stage = staging("stacked rows", group)? + TILE_DATA;
+    let out = stack_tensor(alloc, kt, rows)?;
+    let jobs = runs(kt, units, group)
+        .into_iter()
+        .map(|run| {
+            let write = stack_writes(&out, rows, run.clone(), stage, TILE_SLOT);
+            let read = run
+                .enumerate()
+                .map(|(q, kk)| {
+                    let src = t.tile(0, kk);
+                    [
+                        op::READ,
+                        src.channel().index() as u32,
+                        (kk % tt_isa::dram::PORTS as usize) as u32,
+                        (src.offset() + TILE_DATA) as u32,
+                        (stage + q as u64 * TILE_SLOT) as u32,
+                        ((16 + rows as u64 + 1) * line) as u32,
+                        0,
+                        0,
+                    ]
+                })
+                .collect();
+            vec![Step::Transfer {
+                what: "stacked rows",
+                depth: 1,
+                batches: vec![TransferBatch { read, write }],
+            }]
+        })
+        .collect();
+    STACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let desc = crate::graph::OpDesc::new("stack_rows", [t], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 const SPLIT_ROW: &str = "split row";
@@ -3859,6 +4001,11 @@ pub(crate) fn matmul_dram_prefetching_into(
                 elem: t.elem,
                 live_rows: reads.thin,
             };
+            // `A`'s stack, where the blocks take whole tiles of it (`Session::stack_for`).
+            let stack = reads
+                .stacked_a
+                .zip(stack_height(m))
+                .filter(|_| matches!(reuse, Reuse::Off | Reuse::Auto) && stacks(layout.tiles[1]));
             let mut op = crate::tile_op::matmul(
                 side(a, a_transposed),
                 side(b, b_transposed),
@@ -3869,6 +4016,7 @@ pub(crate) fn matmul_dram_prefetching_into(
                 None,
                 crate::tile_op::matmul::Schedule::BlockStream {
                     tiles: layout.tiles,
+                    stacked: stack.map(|(s, rows)| (s.tensor_ref(), rows)),
                 },
                 reads.out,
                 crate::matmul::PackLayout::Tiles,
@@ -3882,8 +4030,12 @@ pub(crate) fn matmul_dram_prefetching_into(
             if op.share.as_ref().is_none_or(|s| s.early) {
                 op.ahead = busy.to_vec();
             }
+            STACKS.fetch_add(
+                u64::from(stack.is_some()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             op.reads = vec![
-                crate::graph::Declared::of_tensor(a),
+                crate::graph::Declared::of_tensor(stack.map_or(a, |(s, _)| s)),
                 crate::graph::Declared::of_tensor(b),
             ];
             let mut work = op.build_into(alloc, units, Overlap::Off, into)?;
@@ -4093,7 +4245,7 @@ pub const THIN_BLOCKS: [[usize; 3]; 6] = [
 /// every unit runs one job and reads `A` once: `A` is every job's, and a wide product's jobs read it
 /// more often than they need (the 624 + 624 columns of Muse Glimmer's `gate|up` in jobs of 4 on 96
 /// units: 312 times). And two columns of half of `K` a chunk, the whole of which is read ahead
-/// ([`thin_ahead_us`]).
+/// (`tile_op::lower`).
 pub fn thin_blocks([kt, nt]: [usize; 2], units: usize) -> Vec<[usize; 3]> {
     let share = nt.div_ceil(units.max(1));
     let widest = THIN_BLOCKS.iter().map(|b| b[2]).max().unwrap_or(0);
@@ -4105,26 +4257,6 @@ pub fn thin_blocks([kt, nt]: [usize; 2], units: usize) -> Vec<[usize; 3]> {
     let whole = (half > 64 && half <= 128).then_some([1, half, 2]);
     THIN_BLOCKS.into_iter().chain(wide).chain(whole).collect()
 }
-
-/// The time block `[1, kq, nb]` of `q` saves in a step by what its units read of `B` before it, under
-/// the ops since the last product: each unit's first two chunks (`tile_op::lower`), at the card's rate
-/// of [`THIN_AHEAD_BYTES_A_US`], and no more than those ops last. Its measured time, copies of the
-/// product with nothing between them, has none of it.
-pub fn thin_ahead_us(q: &ThinQuestion, [_, kq, nb]: [usize; 3]) -> f64 {
-    let [_, kt, nt] = q.tiles;
-    let Some(kq) = even_chunks(kt, kq) else {
-        return 0.0;
-    };
-    let columns = nt.min(nb * q.units);
-    let bytes = (2 * kq).min(kt) * columns * q.route.b_slot() as usize;
-    (bytes as f64 / THIN_AHEAD_BYTES_A_US).min(THIN_AHEAD_MOST_US)
-}
-
-/// What the card's GDDR gives a one-tile-row product's reads (446-485 GB/s, card 0, 2026-12-23).
-const THIN_AHEAD_BYTES_A_US: f64 = 450e3;
-/// The ops between two products of a decode step, about: the norms and sums of a residual, or an
-/// attention (88 and 130 us in Muse Glimmer's step, card 0, `1798028058`).
-const THIN_AHEAD_MOST_US: f64 = 80.0;
 
 /// How a measured one-tile-row product of several rows runs, other than unshared: `A` pulled
 /// from holders, or `K` streamed in one-tile-row blocks (`A` unshared). Bit for bit either way.
@@ -7019,6 +7151,7 @@ pub(crate) fn matmul_dram_batched_limited(
                     None,
                     crate::tile_op::matmul::Schedule::BlockStream {
                         tiles: layout.tiles,
+                        stacked: None,
                     },
                     crate::matmul::Out::Fp32,
                     crate::matmul::PackLayout::Tiles,
@@ -15547,6 +15680,7 @@ mod tests {
                     resident_a: true,
                     unpack_b: false,
                     packed_a: Some(&p),
+                    stacked_a: None,
                     stream_k: false,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -15712,6 +15846,7 @@ mod tests {
                 resident_a,
                 unpack_b: false,
                 packed_a: None,
+                stacked_a: None,
                 stream_k: false,
                 stream_prefetch: false,
                 prefetch_units: [usize::MAX; 2],
@@ -16839,6 +16974,7 @@ mod tests {
                         resident_a: true,
                         unpack_b: false,
                         packed_a: packed.then_some(&p),
+                        stacked_a: None,
                         stream_k: false,
                         stream_prefetch: false,
                         prefetch_units: [usize::MAX; 2],
@@ -16931,6 +17067,7 @@ mod tests {
                         resident_a: true,
                         unpack_b: false,
                         packed_a: packed.then_some(&p),
+                        stacked_a: None,
                         stream_k: false,
                         stream_prefetch: false,
                         prefetch_units: [usize::MAX; 2],
@@ -17011,6 +17148,7 @@ mod tests {
                     resident_a: true,
                     unpack_b: false,
                     packed_a: None,
+                    stacked_a: None,
                     stream_k: false,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -17119,6 +17257,7 @@ mod tests {
                     resident_a: true,
                     unpack_b: false,
                     packed_a: Some(&p),
+                    stacked_a: None,
                     stream_k: false,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -17211,6 +17350,7 @@ mod tests {
                     resident_a: true,
                     unpack_b: false,
                     packed_a: Some(&p),
+                    stacked_a: None,
                     stream_k: true,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -17292,6 +17432,7 @@ mod tests {
                         resident_a: true,
                         unpack_b: false,
                         packed_a: Some(&p),
+                        stacked_a: None,
                         stream_k: true,
                         stream_prefetch: on,
                         prefetch_units: [usize::MAX, 40],
@@ -17678,6 +17819,7 @@ mod block_stream_tests {
             resident_a: true,
             unpack_b: true,
             packed_a: None,
+            stacked_a: None,
             stream_k: false,
             stream_prefetch: false,
             prefetch_units: [usize::MAX; 2],
