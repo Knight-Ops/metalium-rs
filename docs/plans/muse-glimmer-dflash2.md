@@ -34,11 +34,11 @@ another digest).
   `hidden_states[layer + 1]`, the one leaving, for this architecture; earlier Muse drafts differ. The choice rests on
   them: the control (`--taps 0,12,24,36,48`, the streams entering) is worse on every pooled figure but one, and only a
   little (block 16: 4.31 tokens a pass to the ends against 4.48, 4.69 a whole round against 5.08; block 8: 4.00 both,
-  4.17 against 4.33), which 112 tokens cannot tell from chance. Repeat it on long transcripts. - *Which logits.* The
-  target scales its logits by 0.196 and caps them at 20. 1.0's DFlash-2 states the same two constants in its
-  configuration, 1.5's states neither, so every implementation gives 1.5's selector the head's raw product. That is
-  what the configuration says and what is built. The control agrees: scaled and capped, block 16 falls from 4.48 to
-  3.29 tokens a pass over the prompt set.
+  4.17 against 4.33), which 112 tokens cannot tell from chance. Repeat it on long transcripts.
+- *Which logits.* The target scales its logits by 0.196 and caps them at 20. 1.0's DFlash-2 states the same two
+  constants in its configuration, 1.5's states neither, so every implementation gives 1.5's selector the head's raw
+  product. That is what the configuration says and what is built. The control agrees: scaled and capped, block 16
+  falls from 4.48 to 3.29 tokens a pass over the prompt set.
 
 ## The host side
 
