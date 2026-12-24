@@ -1797,6 +1797,10 @@ from NC's L1 into a peer Tensix tile's L1 (gate `step218_l1_write_records`; card
   stream on the idle units, 11-23 against 23-70. One holder serializes its readers (a `[1, 8192]` row, 64 readers:
   33 us), eight cost each producer more writes (28). The unicasts slow under the stream too (4 -> 11-16 us), but
   less than GDDR's reads do. Delivered by one gatherer's multicast, an op and a barrier more: 16-51 us.
+- **Rows that groups of units read cost the same when each group holds its own** (`Tensor::grouped_rows`, 2026-12-24):
+  a three-row product's packed rows (12 tiles, 768 pieces of 64 B from 96 units), each read by about 32 of 96 units,
+  took 896-916 us as a multicast a piece and 15-16 us with 2 holders a group (`1798096130`, `1798097154`, card 1).
+  Until then the plan took only a row *every* reader reads for a held one, and multicast the rest.
 - **NC multicasts through NoC #1 too** (`op::WRITE_L1_MCAST`, `step218` `1792525425`): the first NoC #1 multicast
   here, a 2x2 rectangle in translated coordinates with the corners swapped (`multicast::corners_hi`), landed in all four
   tiles and none beside them; no hang. Completion is NoC #1's `WR_ACK_RECEIVED`, read after NC's earlier writes have
