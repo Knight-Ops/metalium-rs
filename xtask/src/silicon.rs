@@ -211,6 +211,8 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_bench_glimmer::glimmer_half_layers", 3600),
     // The whole of it on both (59.6 GB of weights read and narrowed, two traces a card).
     ("silicon_bench_glimmer::glimmer_on_cards", 7200),
+    // As served at 262,144 positions, a prompt that fills them read: 1,700 s (`1798115367`).
+    ("silicon_glimmer_long::glimmer_reads_a_prompt_that_fills_its_caches", 7200),
     // Its first layers against burn-flex's, on one card (125 s) and on both (210 s), and the whole of
     // it against its reference's four sequences (810 s), 2026-12-23.
     (

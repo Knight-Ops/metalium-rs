@@ -13052,7 +13052,7 @@ impl Eltwise {
             GELU_BACKWARD | SIGMOID_BACKWARD | LOG_SIGMOID_BACKWARD => b_zero,
             // `0 * 0.5`, then times `y`.
             SILU => true,
-            SILU_MUL => b_zero,
+            SILU_MUL | crate::sfpu::approx::kind::SILU_MUL => b_zero,
             // `atan2(+0, +0) = +0`.
             ATAN2 => b_zero,
             // `((0 % s) + s) % s` is a zero (the sign of `s`) for a

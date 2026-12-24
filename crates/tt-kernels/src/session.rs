@@ -16776,6 +16776,8 @@ impl<T: Transport> Session<T> {
             }
         }
         let beside = pieces > bounded::MERGED_IN_TURN;
+        let pipelined = self.pipeline;
+        let tiles = self.reuse_tiles(units);
         let chains = if pieces > 1 { &cut } else { chains };
         let units = units.min(chains.len()).max(1);
         let partials = match merges.len() {
@@ -16812,6 +16814,8 @@ impl<T: Transport> Session<T> {
                     scale,
                     fidelity,
                     units,
+                    pipelined,
+                    &tiles,
                 )
             });
             let out = self.execute_on(work?, units, budget)?;

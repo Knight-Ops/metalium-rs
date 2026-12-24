@@ -217,7 +217,7 @@ pub fn busiest_channel(b: &OpBytes) -> (usize, f64, f64) {
 /// How many times over an op that moves `moved` bytes goes over the `distinct` ones among them.
 /// `None` where those were not counted.
 pub fn times_over(moved: u64, distinct: u64) -> Option<f64> {
-    (distinct > 0).then(|| moved as f64 / distinct as f64)
+    (distinct > 0).then_some(moved as f64 / distinct as f64)
 }
 
 /// The bytes an op moves beyond one pass over the bytes it touches, reads and writes each.
