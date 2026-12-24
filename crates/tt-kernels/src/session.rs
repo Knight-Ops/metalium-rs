@@ -16298,7 +16298,8 @@ impl<T: Transport> Session<T> {
 
     /// The fused L1-resident chunkwise delta rule starting directly from token-major
     /// `[s, q, k, v, g, beta]` and writing token-major `[T, vh * vd_full]`
-    /// ([`crate::delta_blocks::delta_blocks_raw`]).
+    /// ([`crate::delta_blocks::delta_blocks_raw`]). `T` need not be whole blocks: the last block's
+    /// missing rows are rows of zeros, bit for bit (`step428_delta_wy_raw`).
     #[allow(clippy::too_many_arguments)]
     pub fn delta_blocks_raw_with(
         &mut self,
@@ -16313,7 +16314,39 @@ impl<T: Transport> Session<T> {
         let _ = kh;
         let work_est = vh * 3 * (kd / 32) * (vd / 32);
         let spread = self.spread_for(work_est).max(1);
-        let nb = operands[1].rows / crate::delta_blocks::BLOCK;
+        let nb = operands[1].rows.div_ceil(crate::delta_blocks::BLOCK);
+        // Rows short of a block: the block's rest decays by `exp(0)` and writes nothing, as zeros in
+        // every operand say. The op then reads and writes whole tiles, the result's rest undefined.
+        let t_rows = operands[1].rows;
+        // Operands of unlike rows are refused below.
+        if t_rows % crate::delta_blocks::BLOCK != 0
+            && operands[1..].iter().all(|t| t.rows == t_rows)
+        {
+            let mut copies: Vec<Option<DramTensor>> = Vec::with_capacity(5);
+            for t in &operands[1..] {
+                copies.push(self.meet(t, tensor::PadNeed::Zero)?);
+            }
+            let whole = nb * crate::delta_blocks::BLOCK;
+            let made = (operands[1..].iter().zip(&copies))
+                .map(|(&t, met)| {
+                    let t = met.as_ref().unwrap_or(t);
+                    t.tiles_view(whole, t.cols)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|v| {
+                    let met = std::array::from_fn(|i| match i {
+                        0 => operands[0],
+                        _ => &v[i - 1],
+                    });
+                    self.delta_blocks_raw_with(met, s_out, dims, route, fidelity, budget)
+                });
+            for t in copies.into_iter().flatten() {
+                self.free(t)?;
+            }
+            let (out, fresh) = made?;
+            let cols = out.cols;
+            return Ok((out.into_tiles(t_rows, cols)?, fresh));
+        }
         let split = crate::delta_blocks::slices(vh, [kd, vd], spread);
         let job_vd = vd / split;
         if crate::delta_blocks::split_pays(nb, vh * split, spread)

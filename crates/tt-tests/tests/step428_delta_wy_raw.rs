@@ -10,6 +10,8 @@
 //!   with distinct inputs and in-place state update matches the unfused path.
 //! - The two-stage form (`delta_blocks::delta_blocks_split`) gives the one-stage op's bits, outputs
 //!   and state, eager and replayed; with its wide stage's decay masks skipped it does not.
+//! - Rows short of a block (a decode step's one) give the bits of the same rows closed by zeros, whatever
+//!   the operands' tiles hold past them; a false claim that they hold zeros does not.
 //! - Negative control: `probe_delta_wy_raw(true)` changes outputs meaningfully; invalid shapes
 //!   and L1 overflows refuse cleanly.
 //! - Silicon Qwen4 shape (`T=1024, kh=16, vh=32, kd=128, vd=128`, 120 units).
@@ -427,6 +429,79 @@ fn two_stages_without_the_decay_masks_are_caught() {
     check_split([64, 2, 4, 64, 64], 64, 5, true, "skip_decay");
 }
 
+/// The first `t` rows of `dims`' blocks by the op given `t` rows, against the op given whole blocks
+/// whose rest is zeros: the bits of the `t` outputs and of the state. The short operands' tiles hold
+/// other numbers past row `t`; with `lie` they claim zeros there.
+fn check_short(dims: [usize; 5], units: usize, lie: bool) {
+    let [t, kh, vh, kd, vd] = dims;
+    let whole = t.next_multiple_of(32);
+    let data = raw_data([whole, kh, vh, kd, vd], whole, 31);
+    let cols = [vd, kh * kd, kh * kd, vh * vd, vh, vh];
+    with_session(units, |sess| {
+        let mut run = |short: bool| {
+            let tensors: Vec<_> = (0..6)
+                .map(|i| {
+                    let (mut v, c) = (data[i].clone(), cols[i]);
+                    if i == 0 {
+                        return sess.upload(&v, vh * kd, c).unwrap();
+                    }
+                    if !short {
+                        v[t * c..].fill(0.0);
+                    }
+                    let x = sess.upload(&v, whole, c).unwrap();
+                    match short {
+                        true => {
+                            let x = x.into_tiles(t, c).unwrap();
+                            if lie {
+                                x.set_pad(tt_kernels::tensor::Pad::Zero);
+                            }
+                            x
+                        }
+                        false => x,
+                    }
+                })
+                .collect();
+            let (out, state) = sess
+                .delta_blocks_raw_with(
+                    std::array::from_fn(|i| &tensors[i]),
+                    None,
+                    [kh, vh, kd, vd],
+                    SrcRoute::Tf32FromFp32,
+                    Fidelity::HiFi4,
+                    1 << 40,
+                )
+                .unwrap();
+            assert_eq!(
+                [out.rows, out.cols],
+                [if short { t } else { whole }, vh * vd]
+            );
+            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            let mut o = bits(sess.download(&out).unwrap());
+            o.truncate(t * vh * vd);
+            (o, bits(sess.download(&state.unwrap()).unwrap()))
+        };
+        let (short, closed) = (run(true), run(false));
+        assert!(short.0.iter().any(|&b| b != 0));
+        assert_eq!(
+            short == closed,
+            !lie,
+            "{dims:?}: rows short of a block, their claim false {lie}"
+        );
+    });
+}
+
+#[test]
+fn rows_short_of_a_block_are_rows_closed_by_zeros() {
+    for t in [1, 3, 31, 33] {
+        check_short([t, 2, 4, 64, 64], 8, false);
+    }
+}
+
+#[test]
+fn a_false_claim_of_zeros_past_the_rows_is_caught() {
+    check_short([3, 2, 4, 64, 64], 8, true);
+}
+
 #[test]
 fn delta_wy_raw_negative_control_and_overflow() {
     check_raw_vs_unfused(
@@ -447,7 +522,7 @@ fn delta_wy_raw_negative_control_and_overflow() {
     with_session(4, |s| {
         let sd = s.upload(&vec![0.0f32; 4 * 64 * 64], 4 * 64, 64).unwrap();
         let qd = s.upload(&vec![0.0f32; 30 * 2 * 64], 30, 2 * 64).unwrap();
-        let kd = s.upload(&vec![0.0f32; 30 * 2 * 64], 30, 2 * 64).unwrap();
+        let kd = s.upload(&vec![0.0f32; 29 * 2 * 64], 29, 2 * 64).unwrap();
         let vd = s.upload(&vec![0.0f32; 30 * 4 * 64], 30, 4 * 64).unwrap();
         let gd = s.upload(&vec![0.0f32; 30 * 4], 30, 4).unwrap();
         let bd = s.upload(&vec![0.0f32; 30 * 4], 30, 4).unwrap();
@@ -460,7 +535,7 @@ fn delta_wy_raw_negative_control_and_overflow() {
                 Fidelity::HiFi4,
                 1 << 40,
             )
-            .expect_err("non-multiple-of-32 T must refuse");
+            .expect_err("operands of unlike rows must refuse");
         assert!(err.to_string().contains("raw"), "{err}");
     });
 }
