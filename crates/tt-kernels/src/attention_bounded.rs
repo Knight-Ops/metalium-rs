@@ -22,6 +22,11 @@
 //! chain's last block `O / L` is written, or, for a piece of a chain, `O` and `L` themselves, which
 //! [`attention_bounded_merge`] adds up.
 //!
+//! **Reads.** A block's keys and values lie in one half of their slots while the kernel before works from
+//! the other. Many units read the same blocks (every tile row of a chunk's positions, the same cache):
+//! in groups of [`SHARED`] one reads them from GDDR and the others copy them from its L1, handed
+//! over by credits (`shared_reads`). The session then takes the op as linked, a chain one job.
+//!
 //! **Contract.** The performance contract (ADR 0008): deterministic, not bit for bit the softmax
 //! composed. Each step's arithmetic is a product's of the engine or an SFPU program's of this
 //! crate, so a gate predicts the result exactly from their models (`step397_attention_bounded`).
@@ -31,7 +36,7 @@ use std::sync::Arc;
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::thcon;
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -49,6 +54,7 @@ use crate::tensor::{
     block_ref, share_semaphore_init, DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError,
     Work,
 };
+use crate::tile_op::dst::DstPlan;
 
 /// The largest `|score|` (after the scale) a caller may bring: `e^60 < 2^87`, so a sum of 2^20 of
 /// them times values below `2^20` is an FP32 number, and `e^-60 > 2^-87` a normal one.
@@ -105,14 +111,14 @@ fn score_floor(scale: f32) -> f32 {
     f32::from_bits(x.to_bits() & 0xffff_0000)
 }
 
-/// `Dst` rows 0..64, `e^(x scale)` in place: `y = x scale log2 e`, `n = round(y)`, `g = n - y`,
+/// `Dst` rows `at..at + 64`, `e^(x scale)` in place: `y = x scale log2 e`, `n = round(y)`, `g = n - y`,
 /// `2^-g` by its cubic and `n` added to the exponent. Two row groups in turn, so that the
 /// second's instruction fills the cycle the first's takes to land.
-fn exp_rows(p: &mut Program, scale: f32) {
+fn exp_rows(p: &mut Program, scale: f32, at: u32) {
     let floor = score_floor(scale);
     p.for_each_two_row_groups(64, |p, o| {
         let both = |p: &mut Program, step: &dyn Fn(&mut Program, u32, [LReg; 3])| {
-            for (o, r) in [o, o + 2].into_iter().zip(GROUPS) {
+            for (o, r) in [at + o, at + o + 2].into_iter().zip(GROUPS) {
                 step(p, o, r);
             }
         };
@@ -139,7 +145,7 @@ fn exp_rows(p: &mut Program, scale: f32) {
 pub fn exp_code(scale: f32) -> Code {
     let mut p = Program::new();
     exp_constants(&mut p, scale);
-    exp_rows(&mut p, scale);
+    exp_rows(&mut p, scale, 0);
     p.finish_code()
 }
 
@@ -165,7 +171,7 @@ pub struct Segment<'a> {
 }
 
 /// One block of keys.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
     pub segment: usize,
     /// Its keys, whole tiles of them: the op's `lb`, or fewer.
@@ -267,9 +273,10 @@ struct Slots {
     q: u64,
     first: u64,
     eye: u64,
-    k: u64,
+    /// Keys (their bias's tiles after them) and values, a half a block in turn.
+    k: [u64; 2],
     ones_b: u64,
-    v: u64,
+    v: [u64; 2],
     p: u64,
     o: u64,
     l: u64,
@@ -277,6 +284,9 @@ struct Slots {
     cleared: Semaphore,
     loaded: Semaphore,
     stored: Semaphore,
+    /// The quotient's own, starting at one where the blocks' starts at a section each: with one set
+    /// of starting values it joins their region.
+    quotient_free: Semaphore,
     init: Vec<crate::runtime::SemaphoreInit>,
 }
 
@@ -292,10 +302,10 @@ fn plan([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
     let q = take("bounded q", g * kt, TILE_SLOT);
     let first = take("bounded first column", 1, TILE_SLOT);
     let eye = take("bounded identity", 1, TILE_SLOT);
-    // The bias's tiles follow the keys' as one more row of `K^T`.
-    let k = take("bounded k", (kt + 1) * nt, kv_slot);
+    // The bias's tiles follow the keys'.
+    let k = [0; 2].map(|_| take("bounded k", (kt + 1) * nt, kv_slot));
     let ones_b = take("bounded ones as values", 1, kv_slot);
-    let v = take("bounded v", nt * dvt, kv_slot);
+    let v = [0; 2].map(|_| take("bounded v", nt * dvt, kv_slot));
     let p = take("bounded p", g * nt.max(dvt), TILE_SLOT);
     let o = take("bounded o", g * dvt, TILE_SLOT);
     let l = take("bounded l", g, TILE_SLOT);
@@ -303,22 +313,25 @@ fn plan([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
     let cleared = req.semaphore("bounded cleared", 0, 0..1);
     let loaded = req.semaphore("bounded loaded", 0, 0..1);
     let stored = req.semaphore("bounded stored", 0, 0..1);
+    let quotient_free = req.semaphore("bounded quotient free", 1, 0..1);
     let plan = req.plan(crate::l1::arena()).ok()?;
+    let sems = MatmulSemaphores::planned(&plan, sems);
     Some(Slots {
         q: plan.addr(q),
         first: plan.addr(first),
         eye: plan.addr(eye),
-        k: plan.addr(k),
+        k: k.map(|k| plan.addr(k)),
         ones_b: plan.addr(ones_b),
-        v: plan.addr(v),
+        v: v.map(|v| plan.addr(v)),
         p: plan.addr(p),
         o: plan.addr(o),
         l: plan.addr(l),
-        sems: MatmulSemaphores::planned(&plan, sems),
+        sems,
         cleared: plan.semaphore(cleared),
         loaded: plan.semaphore(loaded),
         stored: plan.semaphore(stored),
-        init: plan.semaphore_init(),
+        quotient_free: plan.semaphore(quotient_free),
+        init: matmul::subblock_init(&plan.semaphore_init(), sems, DstPlan::HALF),
     })
 }
 
@@ -350,7 +363,7 @@ const KEY_TILE_CYCLES: u64 = 810;
 const READ_BYTES_A_CYCLE: u64 = 606;
 
 /// The keys a block may hold.
-const BLOCKS: [usize; 8] = [288, 256, 224, 192, 160, 128, 64, 32];
+const BLOCKS: [usize; 11] = [384, 352, 320, 288, 256, 224, 192, 160, 128, 64, 32];
 
 /// The `(g, lb)` expected to take least: `groups` query heads a key/value head, `rows` tile rows of
 /// positions over all key/value heads, each against `segments` keys, on `units` units.
@@ -392,7 +405,6 @@ pub fn shape(
 const A_BASE: u32 = matmul::A_BASE_GPR;
 const B_BASE: u32 = matmul::B_BASE_GPR;
 const A_STRIDE: u32 = matmul::A_STRIDE_GPR;
-const B_STRIDE: u32 = matmul::B_STRIDE_GPR;
 const SLOT: u32 = 28;
 const A_ROW: u32 = 29;
 const A_ROW_STEP: u32 = 30;
@@ -402,15 +414,58 @@ const ZERO: u32 = 41;
 const L_PRIOR: u32 = 42;
 const B_SLOT: u32 = 43;
 const FIXED: u32 = 44;
+/// `B`'s step from a subblock's last column to its first a row on, a subblock width each.
+const B_KSTEP: [u32; 2] = [45, 46];
+const B_WIDTH: [u32; 2] = [47, 48];
+/// The step between the keys of a score's neighbours; the bias's tile, and its step a subblock.
+const K_SLOT: u32 = 27;
+const BIAS: u32 = 49;
+const BIAS_WIDTH: [u32; 2] = [50, 51];
 /// The pack role's.
 const OUT: u32 = 40;
 const OUT_L: u32 = 41;
+const PACK_ROW: u32 = 50;
 
-/// The roles of one block: see the module's documentation. `first` starts `O` and `L`; a later
-/// block continues them.
+/// `n` tiles cut into subblocks of as many as a `Dst` section holds, the last the rest.
+fn subblocks(n: usize) -> Vec<usize> {
+    let most = DstPlan::HALF.capacity();
+    (0..n).step_by(most).map(|at| most.min(n - at)).collect()
+}
+
+/// `body(item, section of its first subblock)` for `g` items of `each` subblocks, the sections in turn:
+/// one item's words repeated, or two's where an item's subblocks are odd.
+fn items(
+    g: usize,
+    each: usize,
+    code: &mut Vec<Instruction>,
+    loops: &mut Vec<Loop>,
+    mut body: impl FnMut(&mut Vec<Instruction>, usize),
+) {
+    let period = 1 + each % 2;
+    let start = code.len();
+    if g >= period {
+        (0..period).for_each(|i| body(code, i * each % 2));
+        if g / period > 1 {
+            loops.push(Loop {
+                start: start as u32,
+                len: (code.len() - start) as u32,
+                count: (g / period) as u32,
+            });
+        }
+    }
+    (0..g % period).for_each(|i| body(code, i * each % 2));
+}
+
+/// The roles of one block whose keys and values lie in half `half`: see the module's documentation.
+/// `first` starts `O` and `L`; a later block continues them.
+///
+/// `Dst` is handed over by halves (`tile_op::dst`): a subblock of up to four tiles of `P`, or of
+/// `O`, accumulates in one while the pack role drains the other, and each step of its products
+/// holds the left operand's tile in `SrcB` while the right's pass.
 #[allow(clippy::too_many_arguments)]
 fn block_roles(
     at: &Slots,
+    half: usize,
     [g, kt, nt, dvt]: [usize; 4],
     route: SrcRoute,
     fidelity: Fidelity,
@@ -422,20 +477,39 @@ fn block_roles(
     let fmts = route.src_formats();
     let slot = units(TILE_SLOT);
     let b_slot = units(slots.b);
+    let (at_k, at_v) = (at.k[half], at.v[half]);
+    let dst = DstPlan::HALF;
     let add = |d: u32, a: u32, b: u32| encode::adddmareg(d, a, b).unwrap();
     let set =
         |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
     let lowered = |items: Vec<Item>| crate::loops::lower_with(&items, false).words;
-    let scores = matmul::pair_code((at.q, at.k), fmts, fidelity, true, LiveRows::All);
-    let values = matmul::pair_code((at.p, at.v), fmts, fidelity, false, LiveRows::All);
+    let scores = matmul::pair_code((at.q, at_k), fmts, fidelity, true, LiveRows::All);
+    let values = matmul::pair_code((at.p, at_v), fmts, fidelity, false, LiveRows::All);
+    let (keys, columns) = (subblocks(nt), subblocks(dvt));
 
-    // Unpack. A run of `n` pairs from the bases in `A_BASE` and `B_BASE`, stepped by the strides.
-    let run = |n: usize, ub: &[Instruction]| {
-        let body = ub.iter().copied().chain(matmul::gpr_step());
-        lowered(vec![Item::Repeat {
-            times: n as u32,
-            body: body.map(Item::I).collect(),
-        }])
+    // Unpack. `A`'s tile, then `B`'s `w`, `B`'s base on by `step` between them.
+    let strip = |ub: &[Instruction], w: usize, step: u32| -> Vec<Instruction> {
+        let [a, b] = ub else {
+            panic!("a pair of whole tiles is two unpacks")
+        };
+        let mut p = vec![*a, *b];
+        for _ in 1..w {
+            p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+            p.push(add(B_BASE, step, B_BASE));
+            p.push(crate::datapath::gpr_settled());
+            let base = thcon::THCON_SEC0_REG3_Base_address.addr32();
+            p.push(backend::write_word(B_BASE, base).unwrap());
+            p.push(tt_isa::sfpu::nop());
+            p.push(
+                backend::stallwait(
+                    backend::block::UNPACKER | backend::block::CONFIG,
+                    backend::cond::CONFIG_BUSY,
+                )
+                .unwrap(),
+            );
+            p.push(*b);
+        }
+        p
     };
     let settle = |p: &mut Vec<Instruction>| {
         p.push(crate::datapath::gpr_settled());
@@ -445,45 +519,68 @@ fn block_roles(
         p.push(backend::wait_for_unpacker0(before).unwrap());
         p.push(backend::wait_for_unpacker1(before).unwrap());
     };
+    // `n` steps from the bases in `A_BASE` and `B_BASE`: a strip, `A` on by its stride and `B` by
+    // `kstep`.
+    let run = |n: usize, ub: &[Instruction], w: usize, step: u32, kstep: u32| {
+        let mut body = strip(ub, w, step);
+        drained(&mut body, Before::CONFIG);
+        body.push(add(A_BASE, A_STRIDE, A_BASE));
+        body.push(add(B_BASE, kstep, B_BASE));
+        settle(&mut body);
+        lowered(vec![Item::Repeat {
+            times: n as u32,
+            body: body.into_iter().map(Item::I).collect(),
+        }])
+    };
+    let bases = |p: &mut Vec<Instruction>, a: u32, b: u32| {
+        drained(p, Before::CONFIG);
+        p.push(add(A_BASE, ZERO, a));
+        p.push(add(B_BASE, ZERO, b));
+        settle(p);
+    };
+    // The steps of subblocks of whole width, and of the last where it is narrower: `B`'s tiles
+    // `within` a strip apart, a strip's first tile `across` past the one before's (the sum of a
+    // GPR wraps, so a step back is one).
+    let widths = |p: &mut Vec<Instruction>, within: u32, across: u32, parts: &[usize]| {
+        for (x, w) in [parts[0], parts[parts.len() - 1]].into_iter().enumerate() {
+            set(p, B_KSTEP[x], across.wrapping_sub((w as u32 - 1) * within));
+            set(p, B_WIDTH[x], w as u32 * within);
+        }
+    };
+    let width = |parts: &[usize], w: usize| usize::from(w != parts[0]);
     let mut unpack = scores.prelude;
+    let mut unpack_loops = Vec::new();
     set(&mut unpack, SLOT, slot);
     set(&mut unpack, B_SLOT, b_slot);
     set(&mut unpack, ZERO, 0);
     set(&mut unpack, A_STRIDE, units(slots.a));
-    set(&mut unpack, B_STRIDE, units(nt as u64 * slots.b));
     set(&mut unpack, A_ROW_STEP, units(kt as u64 * slots.a));
     set(&mut unpack, A_ROW, units(at.q) - units(kt as u64 * slots.a));
     let e = if bias == Bias::Each { at.eye } else { at.first };
     set(&mut unpack, FIXED, units(e));
-    let mut unpack_loops = Vec::new();
-    let mut nest = |p: &[Instruction], start: usize, count: usize| {
-        if count > 1 {
-            unpack_loops.push(Loop {
-                start: start as u32,
-                len: (p.len() - start) as u32,
-                count: count as u32,
-            });
-        }
-    };
-    let item = unpack.len();
-    set(&mut unpack, B_COL, units(at.k) - b_slot);
-    unpack.push(add(A_ROW, A_ROW_STEP, A_ROW));
-    let tile = unpack.len();
-    unpack.push(add(B_COL, B_SLOT, B_COL));
-    drained(&mut unpack, Before::CONFIG);
-    unpack.push(add(A_BASE, ZERO, A_ROW));
-    unpack.push(add(B_BASE, ZERO, B_COL));
-    settle(&mut unpack);
-    unpack.extend(run(kt, &scores.ub));
-    if bias != Bias::None {
-        // The last step left `B` at the bias's tile of this column.
-        drained(&mut unpack, Before::CONFIG);
-        unpack.push(add(A_BASE, ZERO, FIXED));
-        settle(&mut unpack);
-        unpack.extend(scores.ub.iter().copied());
+    // Key `n`'s `kt` tiles lie together, its unpack transposing each: a strip crosses keys.
+    let k_slot = kt as u32 * b_slot;
+    set(&mut unpack, K_SLOT, k_slot);
+    widths(&mut unpack, k_slot, b_slot, &keys);
+    for (x, w) in [keys[0], keys[keys.len() - 1]].into_iter().enumerate() {
+        set(&mut unpack, BIAS_WIDTH[x], w as u32 * b_slot);
     }
-    nest(&unpack, tile, nt);
-    nest(&unpack, item, g);
+    items(g, keys.len(), &mut unpack, &mut unpack_loops, |p, _| {
+        set(p, B_COL, units(at_k));
+        set(p, BIAS, units(at_k) + nt as u32 * k_slot);
+        p.push(add(A_ROW, A_ROW_STEP, A_ROW));
+        for &w in &keys {
+            let x = width(&keys, w);
+            bases(p, A_ROW, B_COL);
+            p.extend(run(kt, &scores.ub, w, K_SLOT, B_KSTEP[x]));
+            if bias != Bias::None {
+                bases(p, FIXED, BIAS);
+                p.extend(strip(&scores.ub, w, B_SLOT));
+                p.push(add(BIAS, BIAS_WIDTH[x], BIAS));
+            }
+            p.push(add(B_COL, B_WIDTH[x], B_COL));
+        }
+    });
     drained(&mut unpack, Before::EVERYTHING);
     // All of `P` is in L1.
     unpack.extend(sync::take(at.stored, Before::UNPACKER));
@@ -493,58 +590,85 @@ fn block_roles(
     set(&mut unpack, FIXED, units(at.ones_b));
     set(&mut unpack, O_PRIOR, units(at.o) - slot);
     set(&mut unpack, L_PRIOR, units(at.l) - slot);
-    let reload = |p: &mut Vec<Instruction>, prior: u32| {
+    widths(&mut unpack, b_slot, dvt as u32 * b_slot, &columns);
+    let (to_dst, to_src) = matmul::reload_switch(&values.words, at.o);
+    // A later block's partials into the section the math role cleared, while no `MVMUL` runs.
+    let reload = |p: &mut Vec<Instruction>, prior: u32, section: usize, w: usize| {
         if first {
             return;
         }
         p.extend(sync::take(at.cleared, Before::UNPACKER));
-        p.extend(crate::datapath::thread_config());
+        p.push(matmul::src_set_ovrd(false));
         p.extend(crate::datapath::clear_unpacker0_adcs());
-        let mut words = ConfigWords::new();
-        // Any prior: the base is the GPR's, written below.
-        crate::datapath::tile_unpack_config(&mut words, at.o);
-        p.extend(crate::datapath::config_program(&words));
-        p.extend(crate::datapath::unpack_datums_to_dst_gpr(
-            prior,
-            Some(SLOT),
-            crate::datapath::TILE_DATUMS,
-            0,
-        ));
+        p.extend(crate::datapath::config_program(&to_dst));
+        for t in 0..w {
+            p.extend(crate::datapath::unpack_datums_to_dst_gpr(
+                prior,
+                Some(SLOT),
+                crate::datapath::TILE_DATUMS,
+                dst.row(section, t),
+            ));
+        }
         p.extend(sync::post_after(Unit::Unpacker0, at.loaded));
-        p.extend(crate::datapath::src_thread_config());
+        p.push(matmul::src_set_ovrd(true));
         p.extend(crate::datapath::clear_unpacker0_adcs());
-        p.extend(crate::datapath::config_program(&values.words));
+        p.extend(crate::datapath::config_program(&to_src));
         p.extend(values.adc.iter().copied());
     };
-    let item = unpack.len();
-    set(&mut unpack, B_COL, units(at.v) - b_slot);
-    set(&mut unpack, B_STRIDE, units(dvt as u64 * slots.b));
-    unpack.push(add(A_ROW, A_ROW_STEP, A_ROW));
-    let tile = unpack.len();
-    reload(&mut unpack, O_PRIOR);
-    unpack.push(add(B_COL, B_SLOT, B_COL));
-    drained(&mut unpack, Before::CONFIG);
-    unpack.push(add(A_BASE, ZERO, A_ROW));
-    unpack.push(add(B_BASE, ZERO, B_COL));
-    settle(&mut unpack);
-    unpack.extend(run(nt, &values.ub));
-    nest(&unpack, tile, dvt);
-    // The tile of ones, read again for every key tile.
-    reload(&mut unpack, L_PRIOR);
-    set(&mut unpack, B_STRIDE, 0);
-    drained(&mut unpack, Before::CONFIG);
-    unpack.push(add(A_BASE, ZERO, A_ROW));
-    unpack.push(add(B_BASE, ZERO, FIXED));
-    settle(&mut unpack);
-    unpack.extend(run(nt, &values.ub));
-    nest(&unpack, item, g);
+    let each = columns.len() + 1;
+    items(g, each, &mut unpack, &mut unpack_loops, |p, from| {
+        set(p, B_COL, units(at_v));
+        p.push(add(A_ROW, A_ROW_STEP, A_ROW));
+        for (s, &w) in columns.iter().enumerate() {
+            let x = width(&columns, w);
+            reload(p, O_PRIOR, (from + s) % 2, w);
+            bases(p, A_ROW, B_COL);
+            p.extend(run(nt, &values.ub, w, B_SLOT, B_KSTEP[x]));
+            p.push(add(B_COL, B_WIDTH[x], B_COL));
+        }
+        // The tile of ones, read again for every key tile.
+        reload(p, L_PRIOR, (from + columns.len()) % 2, 1);
+        bases(p, A_ROW, FIXED);
+        p.extend(run(nt, &values.ub, 1, ZERO, ZERO));
+    });
     drained(&mut unpack, Before::EVERYTHING);
 
-    // Math: the same words for every tile of a phase.
-    let repeat = |start: usize, p: &[Instruction], count: usize| Loop {
-        start: start as u32,
-        len: (p.len() - start) as u32,
-        count: count as u32,
+    // Math.
+    let offset = |row: u32| {
+        crate::datapath::thread_entry(
+            tt_isa::cfg::generated::thread::DEST_TARGET_REG_CFG_MATH_Offset,
+            row as u16,
+        )
+    };
+    // `n` steps of a subblock's products: `A`'s tile stays in `SrcB` until its last.
+    let (release_a, _) = tt_isa::matrix::Banks::after_reset()
+        .unpack_a(encode::UnpacrRegular::ZERO)
+        .and_then(|(_, b)| b.release_a())
+        .unwrap();
+    let steps = |pair: &[Item], section: usize, w: usize, n: usize| {
+        let [Item::I(reset), unit @ Item::Repeat { .. }, Item::I(release_both)] = pair else {
+            panic!("a pair of whole tiles is a reset, its unit and a release")
+        };
+        let body = (0..w).flat_map(|t| {
+            let last = if t + 1 < w { release_a } else { *release_both };
+            [
+                Item::I(offset(dst.row(section, t))),
+                Item::I(*reset),
+                unit.clone(),
+                Item::I(last),
+            ]
+        });
+        lowered(vec![Item::Repeat {
+            times: n as u32,
+            body: body.collect(),
+        }])
+    };
+    let clear = |p: &mut Vec<Instruction>, section: usize, w: usize| {
+        for t in 0..w {
+            let block = dst.row(section, t) / 8;
+            let blocks = block..block + matmul::dst_tile_blocks();
+            p.extend(blocks.map(|b| encode::zeroacc(1, 0, 0, b).unwrap()));
+        }
     };
     let mut math_loops = Vec::new();
     let mut math = matmul::math_prelude();
@@ -552,84 +676,121 @@ fn block_roles(
     let mut constants = Program::new();
     exp_constants(&mut constants, scale);
     math.extend(constants.finish());
-    let mut rows = Program::new();
-    exp_rows(&mut rows, scale);
-    let rows = rows.finish_code();
-    assert!(rows.loops.is_empty(), "the exponential's rows are replayed");
-    let tile = math.len();
-    math.extend(sync::take(at.sems.free, Before::MATRIX));
-    math.push(encode::zeroacc(3, 0, 0, 0).unwrap());
-    math.extend(lowered(vec![Item::Repeat {
-        times: (kt + usize::from(bias != Bias::None)) as u32,
-        body: scores.pair_math,
-    }]));
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    math.extend(rows.ins);
-    math.extend(sync::post_after(Unit::Sfpu, at.sems.ready));
-    math_loops.push(repeat(tile, &math, g * nt));
-    // Phase 2's prelude clears `Dst`: only once the last of `P` has left it.
-    math.extend(sync::take(at.sems.free, Before::MATRIX));
+    let terms = kt + usize::from(bias != Bias::None);
+    items(g, keys.len(), &mut math, &mut math_loops, |p, from| {
+        for (s, &w) in keys.iter().enumerate() {
+            let section = (from + s) % 2;
+            p.extend(sync::take(at.sems.free, Before::MATRIX));
+            clear(p, section, w);
+            p.extend(steps(&scores.pair_math, section, w, terms));
+            p.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            // The exponential's rows are `Dst`'s own.
+            p.push(offset(0));
+            for t in 0..w {
+                let mut rows = Program::new();
+                exp_rows(&mut rows, scale, dst.row(section, t));
+                let rows = rows.finish_code();
+                assert!(rows.loops.is_empty(), "the exponential's rows are replayed");
+                p.extend(rows.ins);
+            }
+            p.extend(sync::post_after(Unit::Sfpu, at.sems.ready));
+        }
+    });
+    // Phase 2's prelude clears `Dst`: only once the last of `P` has left both halves.
+    for _ in 0..dst.sections() {
+        math.extend(sync::take(at.sems.free, Before::MATRIX));
+    }
     math.extend(matmul::math_prelude());
     math.extend(values.math_mods);
-    math.extend(sync::post_after(Unit::Matrix, at.sems.free));
-    let tile = math.len();
-    math.extend(sync::take(at.sems.free, Before::MATRIX));
-    math.push(encode::zeroacc(3, 0, 0, 0).unwrap());
-    if !first {
-        math.extend(sync::post_after(Unit::Matrix, at.cleared));
-        math.extend(sync::take(at.loaded, Before::MATRIX));
+    for _ in 0..dst.sections() {
+        math.extend(sync::post_after(Unit::Matrix, at.sems.free));
     }
-    math.extend(lowered(vec![Item::Repeat {
-        times: nt as u32,
-        body: values.pair_math,
-    }]));
-    math.extend(sync::post_after(Unit::Matrix, at.sems.ready));
-    math_loops.push(repeat(tile, &math, g * (dvt + 1)));
+    items(g, each, &mut math, &mut math_loops, |p, from| {
+        for (s, w) in columns.iter().copied().chain([1]).enumerate() {
+            let section = (from + s) % 2;
+            p.extend(sync::take(at.sems.free, Before::MATRIX));
+            if first {
+                clear(p, section, w);
+            } else {
+                p.extend(sync::post_after(Unit::Matrix, at.cleared));
+                p.extend(sync::take(at.loaded, Before::MATRIX));
+            }
+            p.extend(steps(&values.pair_math, section, w, nt));
+            p.extend(sync::post_after(Unit::Matrix, at.sems.ready));
+        }
+    });
+    // Later programs on this thread take `Dst` from row 0.
+    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(offset(0));
 
-    // Pack: the configuration once, then each tile's destination from its GPR.
+    // Pack: the configuration once, then each tile's destination and `Dst` rows from their GPRs.
     let mut words = ConfigWords::new();
     crate::datapath::pack_config(&mut words, at.p + TILE_DATA);
     let mut pack = crate::datapath::config_program(&words);
     set(&mut pack, SLOT, slot);
-    let one = |p: &mut Vec<Instruction>, out: u32| {
-        p.push(backend::wait_for_packer(Before::CONFIG).unwrap());
-        p.push(add(out, SLOT, out));
-        p.push(crate::datapath::gpr_settled());
-        let dest = thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32();
-        p.push(backend::write_word(out, dest).unwrap());
-        p.push(tt_isa::sfpu::nop());
-        p.push(
-            backend::stallwait(
-                backend::block::PACKER | backend::block::CONFIG,
-                backend::cond::CONFIG_BUSY,
-            )
-            .unwrap(),
-        );
+    let offset_word = tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset;
+    let row_word = |row: u32| {
+        let mut w = words;
+        w.set(offset_word, row).unwrap();
+        let mut found = w.words().iter().filter(|w| w.0 == offset_word.addr32());
+        found
+            .next()
+            .expect("pack_config writes the offset's word")
+            .1
+    };
+    let row_gpr = |section: usize, t: usize| PACK_ROW + (section * dst.capacity() + t) as u32;
+    for section in 0..dst.sections() as usize {
+        for t in 0..dst.capacity() {
+            let row = dst.row(section, t);
+            set(&mut pack, row_gpr(section, t), row_word(row));
+        }
+    }
+    let drain = |p: &mut Vec<Instruction>, out: u32, section: usize, w: usize| {
         p.extend(sync::take(at.sems.ready, Before::PACKER));
-        p.extend(lowered(crate::datapath::pack_rows_items(
-            crate::datapath::TILE_DST_ROWS,
-        )));
+        for t in 0..w {
+            p.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+            p.push(add(out, SLOT, out));
+            p.push(crate::datapath::gpr_settled());
+            let dest = thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32();
+            p.push(backend::write_word(out, dest).unwrap());
+            p.push(backend::write_word(row_gpr(section, t), offset_word.addr32()).unwrap());
+            p.push(tt_isa::sfpu::nop());
+            p.push(
+                backend::stallwait(
+                    backend::block::PACKER | backend::block::CONFIG,
+                    backend::cond::CONFIG_BUSY,
+                )
+                .unwrap(),
+            );
+            p.extend(lowered(crate::datapath::pack_rows_items(
+                crate::datapath::TILE_DST_ROWS,
+            )));
+        }
         p.extend(sync::post_after(Unit::Packer, at.sems.free));
     };
     let dest = |slot0: u64| pack_dest_units(slot0 + TILE_DATA) - slot;
     let mut pack_loops = Vec::new();
     set(&mut pack, OUT, dest(at.p));
-    let tile = pack.len();
-    one(&mut pack, OUT);
-    pack_loops.push(repeat(tile, &pack, g * nt));
+    items(g, keys.len(), &mut pack, &mut pack_loops, |p, from| {
+        for (s, &w) in keys.iter().enumerate() {
+            drain(p, OUT, (from + s) % 2, w);
+        }
+    });
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
     pack.extend(sync::post_after(Unit::Packer, at.stored));
     set(&mut pack, OUT, dest(at.o));
     set(&mut pack, OUT_L, dest(at.l));
-    let tile = pack.len();
-    one(&mut pack, OUT);
-    if dvt > 1 {
-        pack_loops.push(repeat(tile, &pack, dvt));
-    }
-    one(&mut pack, OUT_L);
-    if g > 1 {
-        pack_loops.push(repeat(tile, &pack, g));
-    }
+    items(g, each, &mut pack, &mut pack_loops, |p, from| {
+        for (s, &w) in columns.iter().enumerate() {
+            drain(p, OUT, (from + s) % 2, w);
+        }
+        drain(p, OUT_L, (from + columns.len()) % 2, 1);
+    });
+    // Later packs read `Dst` from row 0.
+    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    set(&mut pack, PACK_ROW, row_word(0));
+    pack.push(crate::datapath::gpr_settled());
+    pack.push(backend::write_word(PACK_ROW, offset_word.addr32()).unwrap());
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
 
     let code = [unpack, math, pack];
@@ -641,7 +802,18 @@ fn block_roles(
 }
 
 /// `out = a (kind) b` over `tiles` tiles, `b` a tile each or, with `per`, one a run of `per`.
-fn binary(kind: u32, tiles: usize, [a, b, out]: [u64; 3], per: Option<usize>) -> Result<Step> {
+fn binary(kind: u32, tiles: usize, slots: [u64; 3], per: Option<usize>) -> Result<Step> {
+    binary_with(kind, tiles, slots, per, None)
+}
+
+/// [`binary`] on `sems`, whose starting values the caller sets, or its own.
+fn binary_with(
+    kind: u32,
+    tiles: usize,
+    [a, b, out]: [u64; 3],
+    per: Option<usize>,
+    sems: Option<sk::SfpuSemaphores>,
+) -> Result<Step> {
     let (operands, code) = code_for_rows(kind, [0.0; 2], Broadcast::None, 32)
         .ok_or_else(|| error(format!("no program for kind {kind:#x}")))?;
     let planned = sk::plan_layout(tiles, operands).map_err(error)?;
@@ -653,7 +825,7 @@ fn binary(kind: u32, tiles: usize, [a, b, out]: [u64; 3], per: Option<usize>) ->
         b_per: per,
         c_at: None,
         out_at: out,
-        sems: planned.sems,
+        sems: sems.unwrap_or(planned.sems),
         init: planned.init,
     };
     let (roles, loops) = sk::roles_code(&layout, operands, &code);
@@ -749,6 +921,246 @@ fn deal(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
     laid
 }
 
+/// Units that share one's reads of the keys and values: it reads them from GDDR, the others copy them
+/// from its L1. 960 rows over 263,040 keys (card 0): 46.9 ms alone (`1798094379`), 27.9 in fours
+/// (`1798098157`); twos and eights timed within 1.5% of fours (`1798094405`, `1798094418`).
+const SHARED: usize = 4;
+
+/// The credit words of the copies ([`tt_isa::dm::CREDITS`]): a reader's count of the blocks its holder
+/// has read, and a holder's of the copies taken of each half's.
+const READY: u32 = 0;
+const FREED: [u32; 2] = [1, 2];
+
+/// Blocks copied from another unit's L1 in this process: what a gate reads to know that units shared.
+static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn copies() -> u64 {
+    COPIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What is done to every copy, for a gate: two faults that must show, and a delay that must not.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyFault {
+    /// It reads a unit that holds other keys.
+    WrongHolder = 1,
+    /// It does not wait for its holder's reads.
+    BeforeReady = 2,
+    /// It is taken long after its holder's reads, whose next ones must still wait for it.
+    Late = 3,
+}
+
+static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[doc(hidden)]
+pub fn probe_copies(fault: Option<CopyFault>) {
+    FAULT.store(
+        fault.map_or(0, |f| f as u8),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Times a late copy ([`CopyFault::Late`]) first reads its block from GDDR.
+const LATE: usize = 6;
+
+fn faulty(fault: CopyFault) -> bool {
+    FAULT.load(std::sync::atomic::Ordering::Relaxed) == fault as u8
+}
+
+/// A unit's part in a group whose units read the same keys and values, block for block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Alone,
+    /// Reads them, for the units at these tiles as well.
+    Holder(Vec<(u8, u8)>),
+    /// Copies them from the unit at `from`, crediting its `holder`: one unit, but for a gate's fault.
+    Reader {
+        holder: (u8, u8),
+        from: (u8, u8),
+    },
+}
+
+/// What one unit reads of the keys and values: each block's place, and the half it lands in.
+type Reads = Vec<(Block, usize)>;
+
+/// Each unit's part: the units whose `reads` are the same in groups of `most`, the first the holder.
+/// Nobody shares where `tiles` does not name every unit's tile.
+fn parts(reads: &[Reads], tiles: &[(u8, u8)], most: usize) -> Vec<Part> {
+    let mut parts = vec![Part::Alone; reads.len()];
+    if tiles.len() < reads.len() || most < 2 {
+        return parts;
+    }
+    let mut same: std::collections::HashMap<&Reads, Vec<usize>> = std::collections::HashMap::new();
+    for (u, r) in reads.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+        same.entry(r).or_default().push(u);
+    }
+    for group in same.values().flat_map(|units| units.chunks(most)) {
+        if let [holder, readers @ ..] = group {
+            if !readers.is_empty() {
+                parts[*holder] = Part::Holder(readers.iter().map(|&u| tiles[u]).collect());
+            }
+            for &u in readers {
+                let (holder, from) = (tiles[*holder], tiles[*holder]);
+                parts[u] = Part::Reader { holder, from };
+            }
+        }
+    }
+    if faulty(CopyFault::WrongHolder) {
+        let holders: Vec<usize> = (0..parts.len())
+            .filter(|&u| matches!(parts[u], Part::Holder(_)))
+            .collect();
+        for (u, part) in parts.iter_mut().enumerate() {
+            if let Part::Reader { from, .. } = part {
+                let other = holders.iter().find(|&&h| reads[h] != reads[u]);
+                *from = other.map_or(*from, |&h| tiles[h]);
+            }
+        }
+    }
+    parts
+}
+
+/// The kernels of a chain: one a block, and its quotient's unless its sums are a piece's.
+fn kernels_of(chain: &Chain) -> usize {
+    chain.blocks.len() + usize::from(chain.partial.is_none())
+}
+
+/// The half each kernel of each chain takes. A unit's next chain starts in the one its last chain
+/// ended in, which ends the ownership region between them: its queries replace the last one's in
+/// place.
+fn halves_of(chains: &[Chain], units: usize, pipelined: bool) -> Vec<Vec<usize>> {
+    let mut halves: Vec<Vec<usize>> = Vec::with_capacity(chains.len());
+    for (n, chain) in chains.iter().enumerate() {
+        let start = match n.checked_sub(units) {
+            Some(before) => *halves[before].last().expect("a chain has blocks"),
+            None => 0,
+        };
+        let half = |i| if pipelined { (start + i) % 2 } else { 0 };
+        halves.push((0..kernels_of(chain)).map(half).collect());
+    }
+    halves
+}
+
+/// What each unit reads of the keys and values. The bias is each unit's own to read.
+fn reads_of(chains: &[Chain], halves: &[Vec<usize>], units: usize) -> Vec<Reads> {
+    let mut reads: Vec<Reads> = vec![Vec::new(); units.min(chains.len())];
+    for (n, (chain, halves)) in chains.iter().zip(halves).enumerate() {
+        let same = |b: &Block| Block { bias: [0; 2], ..*b };
+        reads[n % units].extend(chain.blocks.iter().map(same).zip(halves.iter().copied()));
+    }
+    reads
+}
+
+/// `chains` with as many kernels each: a shorter chain's longest block cut in two until it has as
+/// many as the longest. Its sums are the same, added in the same order. `None` where a chain has no
+/// block left to cut.
+fn even(chains: &[Chain]) -> Option<Vec<Chain>> {
+    let most = chains.iter().map(kernels_of).max()?;
+    let mut out = chains.to_vec();
+    for chain in &mut out {
+        while kernels_of(chain) < most {
+            let longest = chain.blocks.iter().map(|b| b.keys).max()?;
+            let at = chain.blocks.iter().position(|b| b.keys == longest)?;
+            let first = longest / 64 * 32;
+            if first == 0 {
+                return None;
+            }
+            let mut rest = chain.blocks[at];
+            chain.blocks[at].keys = first;
+            rest.keys -= first;
+            for from in [&mut rest.k, &mut rest.v, &mut rest.bias] {
+                from[0] += first;
+            }
+            chain.blocks.insert(at + 1, rest);
+        }
+    }
+    Some(out)
+}
+
+/// A unit's counts in its credit words as its lists are built.
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    ready: u32,
+    freed: [u32; 2],
+}
+
+fn credit((x, y): (u8, u8), word: u32, by: u32) -> [u32; 8] {
+    let word = tt_isa::dm::credit_word(word);
+    [op::CREDIT, x as u32, y as u32, word, by, 0, 0, 0]
+}
+
+fn wait_credit(word: u32, count: u32) -> [u32; 8] {
+    let word = tt_isa::dm::credit_word(word);
+    [op::WAIT_CREDIT, word, count, 0, 0, 0, 0, 0]
+}
+
+/// The entries that bring one block to half `half`: `own`, the unit's own reads into it, and its keys and
+/// values, by `gathers`, which read `slots` (address and bytes), or by copies of them.
+///
+/// A holder reads anything into a half, its `own` too, only once every copy of what it last read there
+/// is taken: a shorter block's bias lies where a longer one's keys did. It credits its readers when
+/// the reads have landed ([`op::CREDIT`] waits for them); a reader waits for that, copies, and
+/// credits the half free. A reader's copy waits only for its holder's reads, a holder's reads only
+/// for copies of blocks before, so the waits cannot cycle.
+fn shared_reads(
+    part: &Part,
+    counts: &mut Counts,
+    half: usize,
+    own: Vec<[u32; 8]>,
+    gathers: Vec<[u32; 8]>,
+    slots: &[(u64, u64)],
+) -> Vec<[u32; 8]> {
+    let mut p = Vec::new();
+    match part {
+        Part::Alone => {
+            p.extend(own);
+            p.extend(gathers);
+        }
+        Part::Holder(readers) => {
+            if counts.freed[half] > 0 {
+                p.push(wait_credit(FREED[half], counts.freed[half]));
+            }
+            p.extend(own);
+            p.extend(gathers);
+            p.extend(readers.iter().map(|&at| credit(at, READY, 1)));
+            counts.freed[half] += readers.len() as u32;
+        }
+        &Part::Reader { holder, from: unit } => {
+            counts.ready += 1;
+            p.extend(own);
+            if faulty(CopyFault::Late) {
+                // Into slots the copy then fills.
+                (0..LATE).for_each(|_| p.extend(&gathers));
+            }
+            if !faulty(CopyFault::BeforeReady) {
+                p.push(wait_credit(READY, counts.ready));
+            }
+            COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let max = tt_isa::noc::niu::MAX_REQUEST_BYTES as u64;
+            for &(from, bytes) in slots {
+                for off in (0..bytes).step_by(max as usize) {
+                    let (at, len) = ((from + off) as u32, (bytes - off).min(max) as u32);
+                    p.push([op::READ_L1, unit.0 as u32, unit.1 as u32, at, at, len, 0, 0]);
+                }
+            }
+            p.push(credit(holder, FREED[half], 1));
+        }
+    }
+    p
+}
+
+/// A unit's credit words back to zero, for its last list: a holder's once every copy is counted.
+fn restore(at: (u8, u8), counts: Counts) -> Vec<[u32; 8]> {
+    let mut p = Vec::new();
+    if counts.ready > 0 {
+        p.push(credit(at, READY, counts.ready.wrapping_neg()));
+    }
+    for (word, n) in FREED.into_iter().zip(counts.freed).filter(|&(_, n)| n > 0) {
+        p.push(wait_credit(word, n));
+        p.push(credit(at, word, n.wrapping_neg()));
+    }
+    p
+}
+
 /// Whether the tile row of `width` columns at `at` lies on whole tiles of `[rows, cols]`.
 fn tile_row([r, c]: [usize; 2], width: usize, [rows, cols]: [usize; 2]) -> bool {
     r % 32 == 0 && c % 32 == 0 && r + 32 <= rows && c + width <= cols
@@ -769,6 +1181,8 @@ pub fn attention_bounded(
     scale: f32,
     fidelity: Fidelity,
     units: usize,
+    pipelined: bool,
+    tiles: &[(u8, u8)],
 ) -> Result<Work> {
     q.expect("a bounded attention's queries", Elem::F32)?;
     let kv = segments.first().ok_or_else(|| error("no keys"))?.k.elem;
@@ -836,58 +1250,98 @@ pub fn attention_bounded(
     let bias_of = |s: &Segment<'_>| s.bias.map_or(Bias::None, |(_, by)| by);
     let eye = segments.iter().any(|s| bias_of(s) == Bias::Each);
     let mut kernels = std::collections::HashMap::new();
-    let mut kernel = |nt: usize, first: bool, bias: Bias| -> Result<Step> {
-        if let Some(k) = kernels.get(&(nt, first, bias)) {
+    let mut kernel = |nt: usize, first: bool, bias: Bias, half: usize| -> Result<Step> {
+        if let Some(k) = kernels.get(&(nt, first, bias, half)) {
             return Ok(Step::clone(k));
         }
-        let (roles, loops) =
-            block_roles(&at, [g, kt, nt, dvt], route, fidelity, scale, first, bias)?;
+        let (roles, loops) = block_roles(
+            &at,
+            half,
+            [g, kt, nt, dvt],
+            route,
+            fidelity,
+            scale,
+            first,
+            bias,
+        )?;
         let step = Step::Kernel {
             roles: Arc::new(roles),
             init: at.init.clone(),
             mop: Box::new([None; 3]),
             loops: Arc::new(loops),
-            half: None,
+            half: pipelined.then_some(half as u8),
         };
-        kernels.insert((nt, first, bias), step.clone());
+        kernels.insert((nt, first, bias, half), step.clone());
         Ok(step)
     };
     // `O / L`, into the slots `P` leaves.
-    let divide = binary(kind_sfpu::DIV, g * dvt, [at.o, at.l, at.p], Some(dvt))?;
+    let mut divide = binary_with(
+        kind_sfpu::DIV,
+        g * dvt,
+        [at.o, at.l, at.p],
+        Some(dvt),
+        // Each block leaves these two at the zero they start from.
+        Some(sk::SfpuSemaphores {
+            unpacked: at.stored,
+            computed: at.sems.ready,
+            free: at.quotient_free,
+        }),
+    )?;
+    if let Step::Kernel { init, .. } = &mut divide {
+        init.clone_from(&at.init);
+    }
     let out = DramTensor::alloc(alloc, out_dims[0], out_dims[1])?;
     let result = (|| {
         let unread = q.tensor_ref().encode();
         // `B`'s `[n, m]` tiles from `t` at `from`, read to `slot`; `A` is resident, so its
         // reference is never read.
-        let gather =
-            |t: &DramTensor, from: [usize; 2], [n, m]: [usize; 2], slot: u64, flags: u32| {
-                let extent = match flags & record::GATHER_B_UNPACK_TRANSPOSE {
-                    0 => [n * 32, m * 32],
-                    _ => [m * 32, (n * 32).min(t.cols.saturating_sub(from[1]))],
-                };
-                let r = block_ref(t, from, extent, "a block's keys, values or bias")?.encode();
-                Ok::<_, TensorError>([
-                    [
-                        record::GATHER,
-                        (n as u32) << 8 | record::GATHER_A_RESIDENT | b_format | flags,
-                        at.q as u32,
-                        slot as u32,
-                        0,
-                        1,
-                        0,
-                        m as u32,
-                    ],
-                    unread[0],
-                    unread[1],
-                    r[0],
-                    r[1],
-                ])
-            };
-        let transposed = 1 << 1 | record::GATHER_B_UNPACK_TRANSPOSE;
-        let mut lists = Vec::with_capacity(chains.len());
-        for chain in chains {
+        let gather = |t: &DramTensor, from: [usize; 2], [n, m]: [usize; 2], slot: u64| {
+            // A bias's one tile of columns may be ragged.
+            let extent = [n * 32, (m * 32).min(t.cols.saturating_sub(from[1]))];
+            let r = block_ref(t, from, extent, "a block's keys, values or bias")?.encode();
+            Ok::<_, TensorError>([
+                [
+                    record::GATHER,
+                    (n as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
+                    at.q as u32,
+                    slot as u32,
+                    0,
+                    1,
+                    0,
+                    m as u32,
+                ],
+                unread[0],
+                unread[1],
+                r[0],
+                r[1],
+            ])
+        };
+        let mut lists: Vec<Vec<Job>> = Vec::with_capacity(chains.len());
+        let units = units.max(1);
+        // Units that share are one linked op, whose jobs are all of as many kernels
+        // (`session::linked_groups`): chains that are not are cut so, or nobody shares.
+        let mut halves = halves_of(chains, units, pipelined);
+        let mut parts = parts(&reads_of(chains, &halves, units), tiles, SHARED);
+        let evened;
+        let mut chains = chains;
+        if parts.iter().any(|p| *p != Part::Alone) {
+            match even(chains) {
+                Some(cut) => {
+                    evened = cut;
+                    chains = &evened;
+                    halves = halves_of(chains, units, pipelined);
+                    parts = self::parts(&reads_of(chains, &halves, units), tiles, SHARED);
+                }
+                None => parts.fill(Part::Alone),
+            }
+        }
+        let mut counts = vec![Counts::default(); parts.len()];
+        for (n, chain) in chains.iter().enumerate() {
             let nb = chain.blocks.len();
-            let mut jobs = Vec::with_capacity(nb);
+            let unit = n % units;
+            // One job a chain: a linked op's job is cut into lists by itself, and only blocks of one
+            // list overlap.
+            let mut whole: Job = Vec::with_capacity(3 * (nb + 1));
             // The column of its tile that every one-column bias of the chain is.
             let one = |b: &&Block| bias_of(&segments[b.segment]) == Bias::One;
             let mut cols = chain.blocks.iter().filter(one).map(|b| b.bias[1] % 32);
@@ -898,6 +1352,7 @@ pub fn attention_bounded(
             for (b, block) in chain.blocks.iter().enumerate() {
                 let s = &segments[block.segment];
                 let nt = block.keys / 32;
+                let half = halves[n][b];
                 let mut reads = Vec::new();
                 if b == 0 {
                     let column =
@@ -906,21 +1361,27 @@ pub fn attention_bounded(
                     if eye {
                         reads.extend(column(FIXED_TILES - 1, at.eye)?);
                     }
-                    reads.extend(gather(fixed.ones, [0, 0], [1, 1], at.ones_b, 0)?);
+                    reads.extend(gather(fixed.ones, [0, 0], [1, 1], at.ones_b)?);
                     for (i, &r) in chain.q.iter().enumerate() {
                         let slot = at.q + (i * kt) as u64 * TILE_SLOT;
                         reads.extend(row_run(q, r, kt, slot, false)?);
                     }
                 }
-                reads.extend(gather(s.k, block.k, [kt, nt], at.k, transposed)?);
+                let mut own = Vec::new();
                 if let Some((bias, _)) = s.bias {
-                    let slot = at.k + (kt * nt) as u64 * route.b_slot();
+                    let slot = at.k[half] + (kt * nt) as u64 * route.b_slot();
                     let [row, col] = block.bias;
                     let tile = [row, col / 32 * 32];
-                    reads.extend(gather(bias, tile, [1, nt], slot, transposed)?);
+                    own.extend(gather(bias, tile, [nt, 1], slot)?);
                 }
-                reads.extend(gather(s.v, block.v, [nt, dvt], at.v, 0)?);
-                let mut steps = vec![kernel(nt, b == 0, bias_of(s))?];
+                let mut keyed = Vec::new();
+                keyed.extend(gather(s.k, block.k, [nt, kt], at.k[half])?);
+                keyed.extend(gather(s.v, block.v, [nt, dvt], at.v[half])?);
+                let bytes = |t: usize| (t * nt) as u64 * route.b_slot();
+                let slots = [(at.k[half], bytes(kt)), (at.v[half], bytes(dvt))];
+                let count = &mut counts[unit];
+                reads.extend(shared_reads(&parts[unit], count, half, own, keyed, &slots));
+                let mut steps = vec![kernel(nt, b == 0, bias_of(s), half)?];
                 let mut writes = Vec::new();
                 if b + 1 == nb {
                     match (chain.partial, partials) {
@@ -932,7 +1393,11 @@ pub fn attention_bounded(
                             }
                         }
                         _ => {
-                            steps.push(divide.clone());
+                            let mut divide = divide.clone();
+                            if let Step::Kernel { half, .. } = &mut divide {
+                                *half = pipelined.then_some(halves[n][nb] as u8);
+                            }
+                            steps.push(divide);
                             for (i, &r) in chain.o.iter().enumerate() {
                                 let slot = at.p + (i * dvt) as u64 * TILE_SLOT;
                                 writes.extend(row_run(&out, r, dvt, slot, true)?);
@@ -940,9 +1405,13 @@ pub fn attention_bounded(
                         }
                     }
                 }
-                jobs.push(job(reads, steps, writes));
+                if b + 1 == nb && n + units >= chains.len() && parts[unit] != Part::Alone {
+                    writes.extend(restore(tiles[unit], counts[unit]));
+                }
+                whole.extend(job(reads, steps, writes));
             }
-            lists.push(jobs);
+            share_semaphore_init(&mut whole);
+            lists.push(vec![whole]);
         }
         Ok(deal(lists, units))
     })();
@@ -1225,6 +1694,111 @@ mod tests {
                 assert!(y > 0.0 && y <= 2f64.powf(EXP_FLOOR + 1.0), "{s}: {y:e}");
             }
         }
+    }
+
+    /// A shorter chain takes as many kernels as the longest, over the same keys in the same order.
+    #[test]
+    fn chains_are_evened_over_the_same_keys() {
+        let block = |at: usize, keys| Block {
+            segment: 0,
+            keys,
+            k: [at, 0],
+            v: [at + 64, 0],
+            bias: [at, 3],
+        };
+        let chain = |blocks: Vec<Block>, partial| Chain {
+            q: vec![[0, 0]],
+            o: vec![[0, 0]],
+            blocks,
+            partial,
+        };
+        let long = chain((0..5).map(|b| block(b * 288, 288)).collect(), Some(0));
+        let short = chain((0..2).map(|b| block(b * 288, 288)).collect(), Some(1));
+        let cut = even(&[long.clone(), short]).unwrap();
+        assert_eq!(cut[0].blocks, long.blocks);
+        assert_eq!(cut[1].blocks.len(), 5);
+        let mut at = 0;
+        for b in &cut[1].blocks {
+            assert_eq!((b.k, b.v, b.bias), ([at, 0], [at + 64, 0], [at, 3]));
+            assert!(b.keys >= 32 && b.keys % 32 == 0);
+            at += b.keys;
+        }
+        assert_eq!(at, 576);
+        let least = chain(vec![block(0, 32)], Some(1));
+        assert!(even(&[long, least]).is_none());
+    }
+
+    /// Units reading the same blocks share; the credits a group sends each word are the ones taken
+    /// back, and nobody waits for more than is sent.
+    #[test]
+    fn units_of_the_same_reads_share_them_in_groups() {
+        let block = |k: usize| Block {
+            segment: 0,
+            keys: 256,
+            k: [k, 0],
+            v: [k, 0],
+            bias: [0; 2],
+        };
+        let runs: [Reads; 2] =
+            [0, 1000].map(|k| (0..5).map(|b| (block(k + b), b % 2)).collect::<Vec<_>>());
+        let reads: Vec<Reads> = (0..11).map(|u| runs[u % 2].clone()).collect();
+        let tiles: Vec<(u8, u8)> = (0..11).map(|u| (u, 2)).collect();
+        assert!(parts(&reads, &[], 4).iter().all(|p| *p == Part::Alone));
+        let parts = parts(&reads, &tiles, 4);
+        assert_eq!(parts[0], Part::Holder(vec![(2, 2), (4, 2), (6, 2)]));
+        assert_eq!(parts[8], Part::Holder(vec![(10, 2)]));
+        assert_eq!(parts[9], Part::Alone);
+        let mut sent = std::collections::HashMap::<(u32, u32), i64>::new();
+        let mut most = std::collections::HashMap::<(u32, u32), i64>::new();
+        for (u, part) in parts.iter().enumerate() {
+            let mut counts = Counts::default();
+            let gather = vec![[record::GATHER, 0, 0, 0, 0, 0, 0, 0]];
+            let slots = [(0x2_0000, 40_000u64), (0x4_0000, 100)];
+            let own = [record::READ_RUN, 0, 0, 0, 0, 0, 0, 0];
+            let mut list: Vec<[u32; 8]> = Vec::new();
+            for &(_, half) in &reads[u] {
+                list.extend(shared_reads(
+                    part,
+                    &mut counts,
+                    half,
+                    vec![own],
+                    gather.clone(),
+                    &slots,
+                ));
+            }
+            // A holder's reads into a half, its own too, follow its wait for the copies taken there:
+            // five blocks in two halves wait three times.
+            if let Part::Holder(_) = part {
+                let waits = |e: &[u32; 8]| e[0] == op::WAIT_CREDIT;
+                assert_eq!(list.iter().filter(|e| waits(e)).count(), 3);
+                assert!(!list
+                    .windows(2)
+                    .any(|w| w[0][0] == record::READ_RUN && waits(&w[1])));
+            }
+            let read = list.iter().filter(|e| e[0] == record::GATHER).count();
+            let copied: u32 = list
+                .iter()
+                .filter(|e| e[0] == op::READ_L1)
+                .map(|e| e[5])
+                .sum();
+            match part {
+                Part::Reader { .. } => assert_eq!((read, copied), (0, 5 * 40_100)),
+                _ => assert_eq!((read, copied), (5, 0)),
+            }
+            list.extend(restore(tiles[u], counts));
+            for e in list {
+                match e[0] {
+                    op::CREDIT if (e[4] as i32) > 0 => {
+                        *sent.entry((e[1], e[3])).or_default() += i64::from(e[4]);
+                    }
+                    op::CREDIT => {
+                        *most.entry((e[1], e[3])).or_default() = -i64::from(e[4] as i32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(sent, most);
     }
 
     /// The fastest of the shapes timed on the card is the one chosen, of a chunk over a short and a

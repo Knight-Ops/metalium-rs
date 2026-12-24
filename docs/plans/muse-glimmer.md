@@ -335,9 +335,11 @@ ops would give; below that only fewer passes a token help (drafting, last item).
 - [ ] **Exchanges**: ~4 ms a step and ~70 ms a chunk of 960 over 104 exchanges. BFP8 parts would halve the bytes; it needs
   the agreement run again.
 - [ ] **`silu_mul`** on a chunk: 429 us a layer.
-- [ ] **Global attention at 262,144 positions**: `attention_bounded` costs 2,227 cycles a score tile, 1,510 of them
-  neither products, exponentials nor reloads. By that count a chunk of 960 spends ~0.70 s in it at full length beside the
-  0.51 s of the rest, and a prompt of 262,144 tokens takes about four minutes. Not measured.
+- [ ] **Global attention at 262,144 positions**: a chunk of 960 over 263,040 keys takes 27.9 ms in the op alone (one card's
+  16 heads; 2026-12-24, `1798098157`), so a chunk's 13 global layers about 0.36 s by that count; it took 40.7 or 49.1 ms, a
+  baseline in doubt. Units now share their reads in fours
+  ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0)). Next: longer
+  blocks, longer lists, a shorter exponential. The whole model at that length is not measured since.
 - [ ] **GDDR margin** at 262,144 positions and four slots: 0.47 GB a card.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions, and a fact asked for from
   the middle of a prompt near 262,144.
