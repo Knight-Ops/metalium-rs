@@ -494,6 +494,70 @@ fn several_rows_at_once_are_each_rows_product_alone_bit_for_bit() {
     });
 }
 
+/// A rows product into fewer columns than a tile (Qwen4's hyper-connections: `[8192, 4]`, every block
+/// chosen in order): each row bit for bit its product alone and the dense oracle's, the columns past the
+/// weight's never in the result. A columns product of such a weight has no whole block and is refused.
+#[test]
+fn several_rows_into_a_few_columns_are_each_rows_product_alone_bit_for_bit() {
+    with_session(|s| {
+        let (block, experts, n) = (2usize, 3usize, 4usize);
+        let kdim = 32 * block * experts;
+        let di = rows_ids(s, &[[0, 1, 2]; 8]);
+        for (format, layout) in [
+            (TileFormat::FP32, Layout::Interleaved),
+            (TileFormat::BF16, Layout::ByColumn),
+            (TileFormat::BFP8, Layout::ByColumn),
+        ] {
+            // `rows_weight` zeroes block 3, which three blocks do not have.
+            let b = rows_weight(s, 33, [kdim, n], 0, block, format, layout);
+            for t in [2usize, 3, 7] {
+                let what = format!("{format:?} [{t}, {kdim}] @ [{kdim}, {n}]");
+                let av = values(60 + t as u64, t * kdim);
+                let (together, alone) = rows_and_alone(s, &av, t, &b, &di, 0, block, Routed::Rows);
+                assert_eq!(together.len(), t * n, "{what}: the result's size");
+                for (i, one) in alone.iter().enumerate() {
+                    assert_eq!(&together[i * n..(i + 1) * n], &one[..], "{what}, row {i}");
+                    let row = &av[i * kdim..(i + 1) * kdim];
+                    let want = dense_row(s, row, &b, &[0, 1, 2], block, experts, Routed::Rows);
+                    assert_eq!(one, &bits(&want), "{what}, row {i}: dense");
+                }
+                assert!(
+                    (1..t).all(|i| alone[i] != alone[0]),
+                    "{what}: rows alike would hide a swap"
+                );
+            }
+            s.free(b).unwrap();
+        }
+        let narrow = rows_weight(
+            s,
+            34,
+            [96, n],
+            1,
+            block,
+            TileFormat::FP32,
+            Layout::Interleaved,
+        );
+        let a = s.upload(&values(35, 96), 1, 96).unwrap();
+        assert!(
+            s.matmul_routed(
+                &a,
+                &narrow,
+                &di,
+                [0, 3],
+                block,
+                Routed::Columns,
+                Fidelity::HiFi4,
+                Elem::F32
+            )
+            .is_err(),
+            "a columns product of {n} columns"
+        );
+        for t in [a, narrow, di] {
+            s.free(t).unwrap();
+        }
+    });
+}
+
 /// **Negative control:** each row's output written to the mirrored row's place
 /// (`tensor::probe_routed_rows_swapped`) is caught (the rows choose different experts), in both
 /// modes: exactly the mirror of the rows alone. Off again, each row's own.
