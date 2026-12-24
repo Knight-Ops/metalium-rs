@@ -497,6 +497,10 @@ model at 128 rows:
 - **Grouped products wait by the page.** A page goes whole to one unit. At 256 rows 128 pages meet 120 units, so eight units get two: that is the
   worst case, not a trend. From 1,024 rows every unit has enough pages that the card's traffic binds.
 
+**By count, not by time (2026-12-23):** the paragraph below holds for pages a unit, but a page costs more in the grid's top rows. The fused op now
+deals from the last unit, so the pages left over fall on the fastest ones: Qwen4's four-layer chunk -2.1%
+([log](../learnings/performance-log.md#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0)).
+
 **With R1 (#113)** unused pages read nothing and the used ones are dealt first, in turn. So the deal is already as even as whole pages allow, whatever
 the routing. Simulated, two cards, 128 experts, top-8, `step382`'s page times, 447 GB/s; seconds of grouped products at 8k, uniform / 10% of the experts
 taking 30% of the picks:

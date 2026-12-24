@@ -18,7 +18,8 @@ use burn::tensor::{Tensor, TensorData};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::hyper_fused::{
-    probe_hyper_read_mix, probe_hyper_write_norm, read_mix_fits, write_norm_fits,
+    norm_tails, probe_grouped_streamed, probe_hyper_read_mix, probe_hyper_write_norm,
+    probe_norm_tail, probe_norm_tail_wrong_statistic, read_mix_fits, write_norm_fits,
 };
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
@@ -167,13 +168,52 @@ fn write_norm_oracle<T: tt_device::Transport>(
         }
     }
     let xnt = s.upload(&x_next, t, x.cols).unwrap();
+    // The op of whole jobs, not the streamed form this file gates.
+    probe_grouped_streamed(Some(false));
     let xn = s
         .rms_norm_grouped_as(&xnt, Some(scale), h, eps, Elem::F32)
         .unwrap();
+    probe_grouped_streamed(None);
     let xn_host = s.download(&xn).unwrap();
     let _ = s.free(xnt);
     let _ = s.free(xn);
     (x_next, xn_host)
+}
+
+/// `[x, y, w, scale]` of `hyper_write_norm` at `T = tokens`, `S = streams`, `H = h`.
+fn write_norm_operands<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    tokens: usize,
+    streams: usize,
+    h: usize,
+    seed: u64,
+) -> [DramTensor; 4] {
+    let width = streams * h;
+    let x = s
+        .upload(&values(seed + 1, tokens * width), tokens, width)
+        .unwrap();
+    let y = s.upload(&values(seed + 2, tokens * h), tokens, h).unwrap();
+    let w = s
+        .upload(
+            &values(seed + 3, tokens * streams)
+                .into_iter()
+                .map(|v| v * 1.5 + 0.25)
+                .collect::<Vec<_>>(),
+            tokens,
+            streams,
+        )
+        .unwrap();
+    let scale = s
+        .upload(
+            &values(seed + 4, width)
+                .into_iter()
+                .map(|v| v * 0.5 + 1.0)
+                .collect::<Vec<_>>(),
+            1,
+            width,
+        )
+        .unwrap();
+    [x, y, w, scale]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,32 +228,8 @@ fn check_write_norm(
     label: &str,
 ) {
     with_session(units, |s| {
-        let width = streams * h;
         let eps = 1e-6f32;
-        let x = s
-            .upload(&values(seed + 1, tokens * width), tokens, width)
-            .unwrap();
-        let y = s.upload(&values(seed + 2, tokens * h), tokens, h).unwrap();
-        let w = s
-            .upload(
-                &values(seed + 3, tokens * streams)
-                    .into_iter()
-                    .map(|v| v * 1.5 + 0.25)
-                    .collect::<Vec<_>>(),
-                tokens,
-                streams,
-            )
-            .unwrap();
-        let scale = s
-            .upload(
-                &values(seed + 4, width)
-                    .into_iter()
-                    .map(|v| v * 0.5 + 1.0)
-                    .collect::<Vec<_>>(),
-                1,
-                width,
-            )
-            .unwrap();
+        let [x, y, w, scale] = write_norm_operands(s, tokens, streams, h, seed);
 
         probe_hyper_write_norm(probe.0, probe.1);
         let (x_next_d, xn_d) = s
@@ -359,6 +375,91 @@ fn check_read_mix(
 fn hyper_write_norm_matches_unfused_bits() {
     check_write_norm(37, 4, 256, 101, 8, (false, false), true, "T=37 S=4 H=256");
     check_write_norm(65, 3, 128, 202, 8, (false, false), true, "T=65 S=3 H=128");
+}
+
+/// [`check_write_norm`] with the uneven jobs' ends left to the tail as `strips` says, on a number
+/// of units its jobs do not divide evenly over.
+fn check_tail(shape: [usize; 3], units: usize, strips: Option<usize>, wrong: bool, label: &str) {
+    let [tokens, streams, h] = shape;
+    with_session(units, |s| {
+        let [x, y, w, scale] = write_norm_operands(s, tokens, streams, h, 707);
+        let before = norm_tails();
+        probe_norm_tail(strips);
+        probe_norm_tail_wrong_statistic(wrong);
+        let (x_next, xn) = s
+            .hyper_write_norm(&x, &y, &w, &scale, streams, 1e-6)
+            .unwrap();
+        probe_norm_tail(None);
+        probe_norm_tail_wrong_statistic(false);
+        let tails = norm_tails() - before;
+        assert_eq!(tails, u64::from(strips != Some(0)), "{label}: tails built");
+        let got = [&x_next, &xn].map(|t| bits(&s.download(t).unwrap()));
+        let (want_next, want_xn) = write_norm_oracle(s, &x, &y, &w, &scale, streams, 1e-6);
+        assert_eq!(got[0], bits(&want_next), "{label}: x_next");
+        assert_eq!(
+            got[1] == bits(&want_xn),
+            !wrong,
+            "{label}: xn, wrong statistic {wrong}"
+        );
+        // The grouped norm alone, its jobs dealt the same way, against the op without a tail.
+        let mut alone = |streamed: bool, strips: Option<usize>, wrong: bool| {
+            let before = norm_tails();
+            probe_grouped_streamed(Some(streamed));
+            probe_norm_tail(strips);
+            probe_norm_tail_wrong_statistic(wrong);
+            let t = s
+                .rms_norm_grouped_as(&x_next, Some(&scale), h, 1e-6, Elem::F32)
+                .unwrap();
+            probe_grouped_streamed(None);
+            probe_norm_tail(None);
+            probe_norm_tail_wrong_statistic(false);
+            let made = bits(&s.download(&t).unwrap());
+            s.free(t).unwrap();
+            (made, norm_tails() - before)
+        };
+        let (old, none) = alone(false, None, false);
+        let (new, one) = alone(true, strips, wrong);
+        assert_eq!(none, 0, "{label}: no tail");
+        assert_eq!(
+            one,
+            u64::from(strips != Some(0)),
+            "{label}: the grouped norm's tail"
+        );
+        assert_eq!(old, bits(&want_xn), "{label}: the grouped norm's oracle");
+        assert_eq!(
+            new == old,
+            !wrong,
+            "{label}: the grouped norm, wrong statistic {wrong}"
+        );
+        for t in [x, y, w, scale, x_next, xn] {
+            let _ = s.free(t);
+        }
+    });
+}
+
+#[test]
+fn a_norms_uneven_jobs_end_on_every_unit_bit_for_bit() {
+    // 8 jobs of 8 tiles (strips of 4) on 7 units, one with two jobs: some or all of its four
+    // Phase 1 strips left; a ragged last tile row.
+    for strips in [0, 1, 3, 4] {
+        check_tail(
+            [37, 4, 256],
+            7,
+            Some(strips),
+            false,
+            &format!("8 on 7, {strips} strips"),
+        );
+    }
+    // 9 jobs of three one-tile strips on 4 units; one-tile jobs, whose strips are not
+    // double-buffered; fewer jobs than units.
+    check_tail([65, 3, 96], 4, Some(2), false, "9 on 4, H=96");
+    check_tail([65, 3, 32], 4, Some(2), false, "9 on 4, H=32");
+    check_tail([37, 3, 256], 8, Some(1), false, "6 on 8");
+}
+
+#[test]
+fn a_norms_tail_with_the_wrong_statistic_is_caught() {
+    check_tail([37, 4, 256], 7, Some(3), true, "wrong statistic");
 }
 
 #[test]
@@ -594,4 +695,92 @@ fn hyper_fused_qwen4_shape_bit_exact() {
         true,
         "Qwen4 read_mix BFP8 ByColumn",
     );
+}
+
+/// Prints the time of the grouped norm alone, as the op of whole jobs and streamed, at the shapes
+/// Qwen4's 1,024-row chunk runs it at: what `STREAMED_TILES` and the tail's constants are read
+/// from. `--include-ignored`.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "a timing probe: prints, asserts nothing"]
+fn probe_grouped_norm_times() {
+    for [rows, cols, group] in [
+        [1024usize, 8192usize, 2048usize],
+        [512, 8192, 2048],
+        [1024, 8192, 512],
+        [1024, 4096, 128],
+        [1024, 2048, 128],
+    ] {
+        with_session(120, |s| {
+            let x = s.upload(&values(11, rows * cols), rows, cols).unwrap();
+            let scale = s.upload(&values(12, cols), 1, cols).unwrap();
+            let mut time = |streamed: bool, tail: Option<usize>| {
+                const COPIES: usize = 8;
+                probe_grouped_streamed(Some(streamed));
+                probe_norm_tail(tail);
+                s.begin_trace().unwrap();
+                let mut last: Option<DramTensor> = None;
+                for _ in 0..COPIES {
+                    let from = last.as_ref().unwrap_or(&x);
+                    let next = s
+                        .rms_norm_grouped_as(from, Some(&scale), group, 1e-6, Elem::F32)
+                        .unwrap();
+                    if let Some(t) = last.replace(next) {
+                        s.free(t).unwrap();
+                    }
+                }
+                s.free(last.expect("a copy")).unwrap();
+                let id = s.end_trace().unwrap();
+                probe_grouped_streamed(None);
+                probe_norm_tail(None);
+                let mut times: Vec<f64> = (0..9)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        s.replay(id).unwrap();
+                        s.sync().unwrap();
+                        start.elapsed().as_secs_f64() * 1e6 / COPIES as f64
+                    })
+                    .skip(2)
+                    .collect();
+                s.release_trace(id).unwrap();
+                times.sort_by(f64::total_cmp);
+                times[times.len() / 2]
+            };
+            println!(
+                "[{rows}, {cols}] by {group}: whole jobs {:.1} us, streamed {:.1}, with its tail {:.1}",
+                time(false, None),
+                time(true, Some(0)),
+                time(true, None)
+            );
+        });
+    }
+}
+
+/// Both of a streamed norm's ops say what L1 they plan: captured below a persistent region
+/// (`Session::set_l1_region`), neither is refused as an op that "did not plan its L1 layout while
+/// captured" (`TraceError::IntoRegion`; the tail was, in Qwen4's `Chunk` trace, 1798055056), and
+/// the replay gives the eager bits.
+#[test]
+fn a_norm_with_a_tail_is_captured_below_a_region() {
+    with_session(7, |s| {
+        let [x, y, w, scale] = write_norm_operands(s, 64, 4, 256, 707);
+        probe_norm_tail(Some(3));
+        let (a, b) = s.hyper_write_norm(&x, &y, &w, &scale, 4, 1e-6).unwrap();
+        let want = [&a, &b].map(|t| bits(&s.download(t).unwrap()));
+        s.set_l1_region(64 << 10);
+        let before = norm_tails();
+        s.begin_trace().unwrap();
+        let (c, d) = s.hyper_write_norm(&x, &y, &w, &scale, 4, 1e-6).unwrap();
+        let id = s.end_trace().expect("captured below a region");
+        probe_norm_tail(None);
+        assert_eq!(norm_tails() - before, 1, "a tail captured");
+        s.replay(id).unwrap();
+        s.sync().unwrap();
+        let got = [&c, &d].map(|t| bits(&s.download(t).unwrap()));
+        assert!(got == want, "replayed below a region");
+        s.release_trace(id).unwrap();
+        for t in [x, y, w, scale, a, b, c, d] {
+            s.free(t).unwrap();
+        }
+    });
 }

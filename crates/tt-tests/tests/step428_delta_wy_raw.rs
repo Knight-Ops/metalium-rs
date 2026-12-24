@@ -8,12 +8,14 @@
 //!   with `splits=2`; zero-beta padded tail rows; signed zeros/negatives).
 //! - `burn_tt::delta_wy_raw` on `Tt` (Fusion) eager and `TracedInference::capture` + 2 replays
 //!   with distinct inputs and in-place state update matches the unfused path.
+//! - The two-stage form (`delta_blocks::delta_blocks_split`) gives the one-stage op's bits, outputs
+//!   and state, eager and replayed; with its wide stage's decay masks skipped it does not.
 //! - Negative control: `probe_delta_wy_raw(true)` changes outputs meaningfully; invalid shapes
 //!   and L1 overflows refuse cleanly.
 //! - Silicon Qwen4 shape (`T=1024, kh=16, vh=32, kd=128, vd=128`, 120 units).
 
 use burn::tensor::{Tensor, TensorData};
-use tt_kernels::delta_blocks::{fits_raw, probe_delta_wy_raw};
+use tt_kernels::delta_blocks::{fits_raw, probe_delta_split, probe_delta_wy_raw};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_models::qwen35::delta_wy_wide;
@@ -291,6 +293,140 @@ fn delta_wy_raw_matches_unfused_shapes() {
     );
 }
 
+type RawData = [Vec<f32>; 6];
+
+/// `[s, q, k, v, g, beta]` for `[t, kh, vh, kd, vd]`, the rows from `pad_from` padding.
+fn raw_data([t, kh, vh, kd, vd]: [usize; 5], pad_from: usize, seed: u64) -> RawData {
+    let mut data = [
+        rand_vec(seed + 1, vh * kd * vd, 0.25),
+        rand_vec(seed + 2, t * kh * kd, 0.25),
+        rand_vec(seed + 3, t * kh * kd, 0.25),
+        rand_vec(seed + 4, t * vh * vd, 0.25),
+        rand_vec(seed + 5, t * vh, 0.05)
+            .into_iter()
+            .map(|x| -0.02 - x.abs())
+            .collect(),
+        rand_vec(seed + 6, t * vh, 0.4)
+            .into_iter()
+            .map(|x| 0.1 + x.abs())
+            .collect(),
+    ];
+    for x in &mut data[1..] {
+        let cols = x.len() / t;
+        x[pad_from.min(t) * cols..].fill(0.0);
+    }
+    data[1][0] = 0.0;
+    data[1][1] = -0.0;
+    data[2][0] = -0.0;
+    data
+}
+
+/// The two stages against the one-stage op, bit for bit: eager, then a replayed trace of three calls
+/// in a row, each from the state the last left (`s_out` the state itself).
+fn check_split(dims: [usize; 5], pad_from: usize, units: usize, skip_decay: bool, label: &str) {
+    let [t, kh, vh, kd, vd] = dims;
+    let data = raw_data(dims, pad_from, 606);
+    let bits = |v: Vec<f32>| -> Vec<u32> { v.into_iter().map(f32::to_bits).collect() };
+    with_session(units, |s| {
+        let shapes = [
+            [vh * kd, vd],
+            [t, kh * kd],
+            [t, kh * kd],
+            [t, vh * vd],
+            [t, vh],
+            [t, vh],
+        ];
+        let up: Vec<_> = data
+            .iter()
+            .zip(shapes)
+            .map(|(x, [r, c])| s.upload(x, r, c).unwrap())
+            .collect();
+        let [_, q, k, v, g, beta] = &up[..] else {
+            unreachable!()
+        };
+        let mut run = |split: bool, skip_decay: bool, traced: bool| {
+            let state = s.upload(&data[0], vh * kd, vd).unwrap();
+            probe_delta_split(Some(split));
+            probe_delta_wy_raw(skip_decay);
+            if traced {
+                s.begin_trace().unwrap();
+            }
+            let mut outs = Vec::new();
+            for _ in 0..3 {
+                let (o, fresh) = s
+                    .delta_blocks_raw_with(
+                        [&state, q, k, v, g, beta],
+                        Some(&state),
+                        [kh, vh, kd, vd],
+                        SrcRoute::Tf32FromFp32,
+                        Fidelity::HiFi4,
+                        1 << 40,
+                    )
+                    .unwrap();
+                assert!(fresh.is_none());
+                outs.push(o);
+            }
+            probe_delta_split(None);
+            probe_delta_wy_raw(false);
+            let id = traced.then(|| s.end_trace().unwrap());
+            if let Some(id) = id {
+                // The capture ran the calls once; from the first state again, the replay does.
+                let first = s.upload(&data[0], vh * kd, vd).unwrap();
+                s.copy_into(&first, &state).unwrap();
+                s.replay(id).unwrap();
+                s.sync().unwrap();
+            }
+            let mut got: Vec<Vec<u32>> =
+                outs.iter().map(|o| bits(s.download(o).unwrap())).collect();
+            got.push(bits(s.download(&state).unwrap()));
+            if let Some(id) = id {
+                s.release_trace(id).unwrap();
+            }
+            for o in outs {
+                s.free(o).unwrap();
+            }
+            got
+        };
+        let one = run(false, false, false);
+        assert!(one[0] != one[1], "{label}: the state is carried");
+        assert_eq!(
+            run(true, skip_decay, false) == one,
+            !skip_decay,
+            "{label}: two stages, eager, decay skipped {skip_decay}"
+        );
+        if !skip_decay {
+            assert!(
+                run(true, false, true) == one,
+                "{label}: two stages, replayed"
+            );
+        }
+    });
+}
+
+#[test]
+fn two_stages_give_the_one_stage_ops_bits() {
+    // Whole heads a job; heads in two slices with padding rows and fewer wide items than units.
+    check_split(
+        [96, 2, 4, 64, 64],
+        96,
+        5,
+        false,
+        "T=96 kh=2 vh=4 kd=64 vd=64",
+    );
+    check_split(
+        [64, 1, 4, 32, 64],
+        49,
+        8,
+        false,
+        "T=64 kh=1 vh=4 kd=32 vd=64 split padded",
+    );
+}
+
+#[test]
+fn two_stages_without_the_decay_masks_are_caught() {
+    check_split([64, 2, 4, 64, 64], 64, 5, true, "skip_decay");
+}
+
 #[test]
 fn delta_wy_raw_negative_control_and_overflow() {
     check_raw_vs_unfused(
@@ -433,4 +569,126 @@ fn delta_wy_raw_qwen4_shape() {
         true,
         "Qwen4 delta_wy_raw",
     );
+}
+
+#[cfg(feature = "silicon")]
+#[test]
+fn two_stages_give_the_one_stage_ops_bits_at_qwen4s_shape() {
+    check_split([1024, 16, 32, 128, 128], 1000, 120, false, "Qwen4");
+}
+
+/// Prints the raw rule's time at Qwen4's shape, one stage and two: what `split_pays`' constants
+/// are read from. `--include-ignored`.
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "a timing probe: prints, asserts nothing"]
+fn probe_delta_split_times() {
+    for t in [32usize, 64, 128, 256, 512, 1024, 2048] {
+        let dims = [t, 16, 32, 128, 128];
+        let data = raw_data(dims, t, 606);
+        with_session(120, |s| {
+            let shapes = [
+                [4096, 128],
+                [t, 2048],
+                [t, 2048],
+                [t, 4096],
+                [t, 32],
+                [t, 32],
+            ];
+            let up: Vec<_> = data
+                .iter()
+                .zip(shapes)
+                .map(|(x, [r, c])| s.upload(x, r, c).unwrap())
+                .collect();
+            let [state, q, k, v, g, beta] = &up[..] else {
+                unreachable!()
+            };
+            let mut time = |split: bool| {
+                const COPIES: usize = 4;
+                probe_delta_split(Some(split));
+                s.begin_trace().unwrap();
+                for _ in 0..COPIES {
+                    let (o, _) = s
+                        .delta_blocks_raw_with(
+                            [state, q, k, v, g, beta],
+                            Some(state),
+                            [16, 32, 128, 128],
+                            SrcRoute::Tf32FromFp32,
+                            Fidelity::HiFi4,
+                            1 << 40,
+                        )
+                        .unwrap();
+                    s.free(o).unwrap();
+                }
+                let id = s.end_trace().unwrap();
+                probe_delta_split(None);
+                let mut times: Vec<f64> = (0..9)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        s.replay(id).unwrap();
+                        s.sync().unwrap();
+                        start.elapsed().as_secs_f64() * 1e6 / COPIES as f64
+                    })
+                    .skip(2)
+                    .collect();
+                s.release_trace(id).unwrap();
+                times.sort_by(f64::total_cmp);
+                times[times.len() / 2]
+            };
+            println!(
+                "T={t}: one stage {:.1} us, two {:.1} us",
+                time(false),
+                time(true)
+            );
+        });
+    }
+}
+
+/// The raw rule's ops, one stage and two, say what L1 they plan: captured twice below a persistent
+/// region (the second time from memoised programs) none is refused (`TraceError::IntoRegion`).
+#[test]
+fn the_raw_rule_is_captured_below_a_region() {
+    let dims = [64, 2, 4, 64, 64];
+    let [t, kh, vh, kd, vd] = dims;
+    let data = raw_data(dims, t, 606);
+    with_session(5, |s| {
+        let shapes = [
+            [vh * kd, vd],
+            [t, kh * kd],
+            [t, kh * kd],
+            [t, vh * vd],
+            [t, vh],
+            [t, vh],
+        ];
+        let up: Vec<_> = data
+            .iter()
+            .zip(shapes)
+            .map(|(x, [r, c])| s.upload(x, r, c).unwrap())
+            .collect();
+        let [state, q, k, v, g, beta] = &up[..] else {
+            unreachable!()
+        };
+        s.set_l1_region(64 << 10);
+        for (split, pass) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            probe_delta_split(Some(split));
+            s.begin_trace().unwrap();
+            let (o, fresh) = s
+                .delta_blocks_raw_with(
+                    [state, q, k, v, g, beta],
+                    None,
+                    [kh, vh, kd, vd],
+                    SrcRoute::Tf32FromFp32,
+                    Fidelity::HiFi4,
+                    1 << 40,
+                )
+                .unwrap();
+            probe_delta_split(None);
+            let id = s
+                .end_trace()
+                .unwrap_or_else(|e| panic!("split {split}, pass {pass}: {e}"));
+            s.release_trace(id).unwrap();
+            s.free(o).unwrap();
+            s.free(fresh.expect("a state")).unwrap();
+        }
+    });
 }
