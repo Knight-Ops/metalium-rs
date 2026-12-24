@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; half the model at 4 layers 34.43 -> 28.50 ms (-17.2%), decode flat |
 | [Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept](#qwen4-35b-a3b-a-prompt-chunk-reads-its-chosen-blocks-alone-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 8,192 tokens through four layers at 131,072 positions 2,952 -> 1,026 ms; caches under 16,384 positions keep the mask; the whole model's likelihood unchanged within its error |
 | [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
 | [Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept](#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the WY rule's wide part an op over 120 units, its recurrence a second on 64: 2.81 -> 1.17 ms a layer; streamed norms, extra jobs' ends dealt over all units; the chunk replay 88.9 -> 81.6 ms (-8.2%) on the card clock, decode flat, bit for bit |
@@ -627,6 +628,74 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Weight streaming: a chunk's products over resident strips of `A`, kept (2026-12-24, card 0)
+
+Contract: performance's formats (BF16 `A`, BFP8 `B`, HiFi2), and **the blocked product's bits**: `K` is still taken in ascending
+order on the FP32 accumulator. Release, branch `glimmer/weight-stream`. Code: `tt_kernels::matmul::weight_stream`; on by default
+in a capture, `TT_WEIGHT_STREAM=0` or `Session::set_weight_stream(false)` off.
+
+**What bound the blocked product.** At Muse Glimmer 1.5's chunk shapes (960 rows, half the model a card) it reaches 91-111 TFLOPS.
+Every unit reads its own copy of the weight's columns, and every `K` block reloads and repacks its FP32 partials. Without the
+reads `gate|up` took 1,758 us of 2,334, without the reloads too 1,344.
+
+**The product.** A unit keeps two tile rows of `A` in L1 for the whole op. A subblock of 2 x 4 result tiles takes all of its `K` in
+`Dst` and is packed once. `B` passes by in chunks of about 26 `K` tiles: one unit of each rectangle reads a chunk and multicasts it to
+the rest, over a ring of three slots. Where `A`'s strip does not fit L1, `K` is cut over 2 to 4 units, each handing its FP32
+partial to the next.
+
+| product, tiles `[M, K, N]` | blocked | streamed | | cut (`kq`, parts, groups) |
+|---|--:|--:|--:|---|
+| `gate\|up` `[30, 208, 624]` | 2,346 us | **1,370 us** | -42% | 26, 2, 4 |
+| `down` `[30, 312, 208]` | 1,144 | **837** | -27% | 26, 4, 2 |
+| `q\|k\|v\|gate` `[30, 208, 136]` | 575 | **427** | -26% | 26, 2, 4 |
+| `o` `[30, 64, 208]` | 291 | **214** | -26% | 32, 1, 8 |
+| a layer | 4,356 | **2,848** | -35% | |
+
+(`silicon_probe_weight_stream`, `1798096133`: traced, F32 result, each eager and replayed output equal to the blocked product's.)
+
+**Half the model, 4 layers, four slots of 8,192 positions** (`silicon_bench_glimmer::glimmer_half_layers`, one run an arm):
+
+| | chunk of 960 | step (4 rows) | run |
+|---|--:|--:|---|
+| `TT_WEIGHT_STREAM=0` | 34.43 ms (p10-p90 34.42-34.48) | 6.52 ms | `1798102888` |
+| on | **28.50** (28.45-28.52) | 6.48 | `1798103218` |
+
+1.48 ms a layer, against 1.51 from the products alone. Over 52 layers that would take the chunk of 508 ms on two cards to ~431:
+**projected, not run**.
+
+**Other shapes**, as the session chooses, no model of theirs run:
+
+| tiles `[M, K, N]` | blocked | chosen, all streams | |
+|---|--:|--:|--:|
+| `[16, 64, 624]` | 478 us | 354 | -26% |
+| `[32, 64, 208]` | 307 us | 242 | -21% |
+| `[32, 208, 208]` | 807 us | 681 | -16% |
+| `[23, 129, 208]` | 465 us | 333 | -28% |
+| `[64, 64, 136]` | 374 us | 302 | -19% |
+| `[64, 400, 208]` | 3199 us | 2642 | -17% |
+| `[30, 400, 136]` | 1052 us | 751 | -29% |
+| `[32, 129, 624]` | 1586 us | 1069 | -33% |
+
+(`1798117192`, BF16 x BFP8, HiFi2, F32 result, a replay of each equal to the blocked product.)
+
+**The choice** (`weight_stream::choose`): BF16 `A`, BFP8 `B` stored by column, HiFi2, 15 tile rows or more, in a capture with measured
+blocks. A model fitted to cuts of Glimmer's four products picks the cut, and it is taken where that is 10% under a blocked product at 110
+TFLOPS. It is within 8% of 14 of the 17 products timed and 9%, 15% and 19% under the rest, so a shape near the line could lose; none timed did. It is asked before
+any block is measured, so these products no longer cost a trace build their candidates.
+
+**Validated.** On card 0, each against the blocked product, bit for bit: the four products above, eager and replayed (`1798096133`);
+`step445_weight_stream` (`1798116967`): eight cuts on eight units, the planner's own choice with BF16 and F32 results over 20 replays,
+three streams among ops whose barriers the capture drops, and a multicast sent one tile off its slot as the control; every logit of
+shard 0 of Glimmer's first four layers after a traced chunk and six steps
+(`step398_glimmer::a_chunk_s_streamed_products_keep_every_logit`, `1798117040`). The write records and multicast products that share
+the changed mover: `step218` (`1798102700`), `step274` (`1798102727`); training: `step12_mnist`'s reduced run (`1798117190`). On ttsim:
+`step445`'s eight cuts and control, `step172`, `step173`, `step218`, `step274`. **Not run:** the whole model, card 1 or both cards, and any
+other model end to end.
+
+
+**What did not work on the way:** [failed-approaches.md](failed-approaches.md), "Weight streaming"; why the sender's place matters, and a race
+only a replay showed: [silicon-operating-notes.md](silicon-operating-notes.md), "Where a multicast is sent from".
 
 ## Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept (2026-12-23, cards 0 and 1)
 

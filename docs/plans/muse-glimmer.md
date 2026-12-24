@@ -332,6 +332,10 @@ ops would give; below that only fewer passes a token help (drafting, last item).
   tile of quotients, the host's draws from the cards' parts as they lie. 63.29 -> 54.14 ms.
 - [ ] **The rest of them**: the attention's merge is three ops of 15, 6 and 18.5 us a layer where one could do; the two
   sandwich norms 63.5 us each, five dependent passes; the ops once a step that make the masks and indices ~0.5 ms.
+- [x] **A chunk's four dense products** (2026-12-24): their weights streamed past resident strips of `A`, the same bits. 4.36 ->
+  2.85 ms a layer; half the model at 4 layers 34.43 -> 28.50 ms a chunk
+  ([log](../learnings/performance-log.md#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0)).
+- [ ] **The whole model with it on two cards**: the chunk should come to ~431 ms from 508; not run, nor has card 1 run the product.
 - [ ] **Exchanges**: ~4 ms a step and ~70 ms a chunk of 960 over 104 exchanges. BFP8 parts would halve the bytes; it needs
   the agreement run again.
 - [ ] **`silu_mul`** on a chunk: 429 us a layer.
