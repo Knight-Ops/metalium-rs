@@ -160,10 +160,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     share only the prompt: each slot's rings are kept as its prompt left them as well (`Traced::rings`, 61 MB a slot a
     card). Limits: at most one conversation a slot; one that shares less than its last prompt, by more than about a chunk
     (960 tokens), starts over (`Plan::resumes`).
-  - [ ] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
-    users served). Built for every generator of one sequence on a card or a layer pipeline, its tests on ttsim passing
-    (2026-12-24: `prefix_store`'s, `step388_layer_pipeline`'s `.._taking_turns_go_on_from_their_own`, `slots`');
-    **not yet run on the cards**.
+  - [x] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
+    users served). For every generator of one sequence on a card or a layer pipeline (2026-12-24; gates: `prefix_store`'s, `slots`',
+    `step388_layer_pipeline`'s `.._taking_turns_go_on_from_their_own` on ttsim; on the cards `silicon_serve`'s of SmolLM2-1.7B
+    `1798092056` and Qwen4 `1798092257`).
     - After a prompt is read, its chunks not yet kept are copied out of the cache on the card, a page each, and the running
       state at its last two boundaries (`tt_models::saved`). A prompt is given back what it shares with any of them, and goes
       on there: the same bits as reading it whole. Prompts that begin alike share those pages.
@@ -171,8 +171,19 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
       goes from its end and what several share goes last.
     - Room is `--keep` GB a card, by default what is free once the traces are built, less 2 GB; less than one whole context
       keeps none. By the shapes, Qwen4 takes 14 KB a position a card and 31 MB a boundary's state.
-    - Open: the cards (what a save and a recall cost at 128k; that sampled choices still capture beside a full
-      store); two cards computing as one; Glimmer's four slots, which keep a conversation each; a refusal to start
+    - Qwen4 served live at 131,072 positions with two conversations taking turns (chunks of 1,024, performance contract,
+      greedy; one run), the first text of each turn; every reply the one the conversation got alone. There was room for 286,720
+      positions, two whole contexts:
+
+      | tokens sent | turn 1 | turn 2 | turn 3 |
+      |---|--:|--:|--:|
+      | 100,039 / 100,068 / 100,086 | 53.72 s | 2.75 s | 2.72 s |
+      | 8,039 / 8,068 / 8,087 | 6.41 s | 1.16 s | 1.15 s |
+
+    - Keeping 97 pages takes about 1 s a card, once, and putting them back the same, one card after the other
+      (`copy_state_rows` waits for each head's rows). The first form uploaded every page's zeros and called the server ready
+      with them queued: the first prompt took 95 s. The card makes them now, and the start waits for them.
+    - Open: the two cards' copies at once; two cards computing as one; Glimmer's four slots, which keep a conversation each; a refusal to start
       where there is less than a whole context a user, once a model here serves several; host memory behind it.
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
