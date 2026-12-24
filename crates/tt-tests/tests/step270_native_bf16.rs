@@ -831,6 +831,64 @@ fn f32_values(n: usize, salt: u32, special: bool) -> Vec<f32> {
         .collect()
 }
 
+fn short_silu_mul() -> Eltwise {
+    Eltwise {
+        kind: tt_kernels::sfpu::approx::kind::SILU_MUL,
+        scalar: 0.0,
+        scalar2: 0.0,
+    }
+}
+
+/// The performance contract's `silu(gate) * up` (`sfpu::approx::kind::SILU_MUL`) on a device is its
+/// program as the interpreter runs it, bit for bit, whole and for a row's few rows. Control: the
+/// reference contract's program gives other bits.
+#[test]
+fn the_short_silu_mul_is_its_program() {
+    if let Err(e) = fork_scope(|| {
+        let mut s = open();
+        for [r, c] in [[64, 96], [1, 2048], [4, 256]] {
+            let [x, y] = [51, 52].map(|salt| f32_values(r * c, salt, false));
+            let [a, b] = [&x, &y].map(|v| s.upload(v, r, c).unwrap());
+            let mut bits = |op: Eltwise| {
+                let y = s.eltwise(op, &a, Some(&b)).unwrap();
+                s.download_bits(&y).unwrap()
+            };
+            let kind = short_silu_mul().kind;
+            // The interpreter takes whole tiles.
+            let [rows, cols] = [r, c].map(|n| n.next_multiple_of(32));
+            let whole = |v: &[f32]| {
+                let mut out = vec![1.0; rows * cols];
+                for (to, from) in out.chunks_mut(cols).zip(v.chunks(c)) {
+                    to[..c].copy_from_slice(from);
+                }
+                out
+            };
+            let want = tt_kernels::sfpu::ops::reference(
+                kind,
+                0.0,
+                &whole(&x),
+                Some(&whole(&y)),
+                rows,
+                cols,
+            );
+            let want: Vec<u32> = want
+                .chunks(cols)
+                .take(r)
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(bits(short_silu_mul()), want, "[{r}, {c}]");
+            let long = Eltwise {
+                kind: kind_sfpu::SILU_MUL,
+                ..short_silu_mul()
+            };
+            assert_ne!(bits(long), want, "[{r}, {c}]: the control");
+        }
+    }) {
+        panic!("{e}");
+    }
+}
+
 /// **An F32 op with a BF16 result is its F32 result rounded once**
 /// (`Session::eltwise3_as`, `eltwise_blocks_as`, `rms_norm_as`; roadmap W1's BF16 activations: a
 /// norm's output and `silu(gate) * up` rounded where they are made, for the products after them).
@@ -877,10 +935,13 @@ fn an_f32_op_with_a_bf16_result_is_its_result_rounded() {
         ];
         let mut cases: Vec<(String, Run<'_, _>)> = Vec::new();
         for (x, y) in &held {
-            cases.push((
-                format!("silu_mul on [{}, {}]", x.rows, x.cols),
-                Box::new(move |s, out| s.eltwise3_as(silu_mul, x, Some(y), None, out).unwrap()),
-            ));
+            // The performance contract's shorter program too.
+            for op in [silu_mul, short_silu_mul()] {
+                cases.push((
+                    format!("{:#x} on [{}, {}]", op.kind, x.rows, x.cols),
+                    Box::new(move |s, out| s.eltwise3_as(op, x, Some(y), None, out).unwrap()),
+                ));
+            }
         }
         let gu = &gate_up;
         cases.push((

@@ -68,6 +68,31 @@ Everything here lives in the shared layers (`tt-layout`, `tt-kernels`, `burn-tt`
     baseline's three digests (run `1796695804`).
 - [ ] The 1.7B bench's captures and the batch-32 build (44 min, roadmap) measured cold and warm.
 
+## Phase 1a: a measured product's fastest candidates kept across builds (2026-12-24)
+
+A choice is kept for its own build of the kernels, so any change to their source searched again for every product.
+
+- [x] `tt_kernels::shortlist`: a full search also keeps its five fastest candidates, and the best of each kind (unshared,
+  pulled, blocked), with their times, in `shortlists/<fingerprint>.tsv`. Its fingerprint is the firmware's, the knobs'
+  and that of `tt-isa` and the files that make a product's programs and jobs (`build.rs`, `PRODUCT`). Of the 195 commits
+  to the kernels, `tt-isa` and the firmware from 2026-12-08 to 12-24, 151 leave those alone.
+- [x] Another build times the list alone, and a multi-row product climbs from its fastest. If every candidate takes the
+  time it took, within 10%, the fastest is the choice. If one does not, the code under the product changed: it is
+  searched in full, and the new times kept. An answered list keeps its first times, so drifts do not add up.
+- [x] Why the list is checked and not trusted, and why its choice is not kept as it was (searches of one product by two
+  runs, read from the logs of the card runs of 2026-12-24, 01:21 on): the earlier choice is not among the later one's
+  five fastest in 15 of 241 multi-row pairs. The earlier five hold the later choice in 95 of 100, and one within 5.8% of
+  it in 98; what is left is products whose full search ends on another peak from run to run. Before that date a
+  candidate could be timed far too fast (a 30 x 312 x 208 product at 3.56 us for ~1,150), and a list trusted would have
+  kept such a choice for good.
+- [x] What it can miss: a change outside the fingerprint (`session.rs`, `tensor.rs`) that makes a candidate off the list
+  faster and moves none on it. An empty `TT_CACHE_DIR` searches in full.
+- [x] The startup report counts the products a shortlist answered beside those measured.
+- [x] Gate (ttsim, the gate's own scores for times): `step245_measured_block::another_build_times_an_earlier_one_s_fastest_alone`,
+  a multi-row and a one-tile-row product, each build its own process: fewer candidates, the full search's choice, the
+  same bits. Controls: one candidate off its time, and another fingerprint, each searched in full.
+- [ ] On cards: a new build's trace build with and without the list, and its step and chunk medians.
+
 ## Phase 1b: residency plans kept across processes (2026-12-24)
 
 Every step a build captures runs its graph twice after the warm-up: a plan pass, which decides what lives in L1, and
@@ -154,6 +179,16 @@ the capture that applies the plan. The plan pass is about half of a warm build's
   `ExpertBank::dense` fused the same way for NVFP4 and MXFP8 (a rounded bank keeps the per-expert path); the
   shard loader's BF16/F32 decode and `Linear` transpose in parallel. Each held to the previous path bit for bit by a
   unit test (`fp8`, `qwen4::experts`, `inkling`).
+- [x] The packer and the FP8 decode vectorised (2026-12-24), every byte as before: `tt_layout::bfp::pack_tiles` packs a
+  tile in ~1.0 us a thread from 6.4-8.7 (held to `pack_tile`, still the reference, over every BF16 value under every
+  group exponent within its rounding's reach); `fp8::dequantize_blocks_transposed` decodes by arithmetic, not a table,
+  32x32 values at a time. Qwen4's first four layers on a dummy card, two runs each, alternated: load 18.8-20.4 ->
+  **13.7-14.8 s**, packing 5.6-6.5 -> 1.9-2.0 s, decode 7.4-8.4 -> 4.8-5.2 s, every trace's digest the same. Not timed
+  on cards. Walking the transpose in squares without the arithmetic decode gained nothing at Qwen4's expert shapes.
+- [x] An F32, BF16 or F16 host tensor's upload shares its buffer with the device's server thread (2026-12-24); it was
+  copied twice first, 3.9 GB in 4.2-5.1 s of the same four layers' load, now none. Load 13.0 -> **10.3 s** and, on a
+  busier host, 23.8 -> 19.0 s (dummy card, alternated), every trace's digest the same.
+  Both changes against main (`7816875c`), three runs each, alternated: load 18.3 / 18.5 / 21.7 -> **10.8 / 10.9 / 10.9 s**.
 - [ ] Further: dequantised straight into the packer's tiles, without the whole F32 matrices (`ExpertLayout::lay_out`
   and the halves' column copy remain).
 - [ ] BF16 tables and by-column BF16 weights through the DMA (zero-copy H1/H4), and `widened_on_host`'s upload

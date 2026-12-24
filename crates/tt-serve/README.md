@@ -66,17 +66,23 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
   where a client may not read to the end; a client that leaves frees its slot.
 - **Reasoning** goes to `reasoning_content` (Qwen3.5's and Qwen4's `<think>`, Inkling's thinking parts);
   `chat_template_kwargs` and `reasoning_effort` reach the template.
+- **Tool calls:** `tools` declares functions as OpenAI's API does, and a reply's calls come back as `tool_calls`, with
+  `finish_reason: "tool_calls"`; streamed, each call is one whole delta once the model has written it. Served for every
+  model but SmolLM2 (it was not trained on a format), each in its own markup (`src/tools/`, one small module a format).
+  An argument is given the type its schema names: `123` for a `string` parameter stays `"123"`. Arguments are **not**
+  checked against the schema or constrained to it, as `strict` would have them, and markup that is not a whole call comes
+  back as content. `tool_choice` is `auto` or `none`; `parallel_tool_calls: false` ends the reply at its first call.
 - **Refused by name** (400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
-  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools`, a
-  `response_format`
-  other than text, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
-  than the context, a sampler that chooses nothing, and for Qwen4 a message's `tool_calls`. An unknown `model` is 404.
+  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a
+  `tool_choice` that forces a call, `tools` for SmolLM2, a `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
+  than the context, a sampler that chooses nothing. An unknown `model` is 404.
 
 ## Modules
 
 | Module | What it is |
 |---|---|
 | `text` | The checkpoint's tokenizer (`tokenizers`) and chat template (`minijinja`, rendered as `transformers` renders it), end ids and stop strings, a reply routed into content and reasoning by token id, an incremental detokenizer that never splits a character. |
+| `tools` | Tool calls: what OpenAI's API says of them (tools, schemas, a call), shared, and each model's markup as a `Format` (`qwen`, `inkling`, `glimmer`). To add a model's: its `Format`, and what opens a call in `Text::open`. |
 | `slots` | `SlotDecoder` and the loop: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them; a reply ends on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
 | `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |

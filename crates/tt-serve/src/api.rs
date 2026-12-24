@@ -2,7 +2,8 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, penalties and `min_p` other than their neutral values, tool calls, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
+//! log probabilities, penalties and `min_p` other than their neutral values, a `tool_choice` that
+//! forces a call, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
 //! strings.
 
 use std::convert::Infallible;
@@ -29,6 +30,7 @@ use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
 use crate::text::{Delta, Reply, StopStrings, Text};
+use crate::tools::ToolCall;
 
 /// Serve `routes` at `bind` until `stop`, then return once the engine's thread has ended.
 ///
@@ -222,7 +224,9 @@ struct ChatRequest {
     #[serde(flatten)]
     common: Common,
     messages: Vec<Value>,
-    tools: Option<Value>,
+    tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     response_format: Option<Value>,
     /// OpenAI's reasoning control; passed to the chat template (Inkling 2, Qwen4 and Muse Glimmer
     /// read it).
@@ -259,6 +263,10 @@ struct Settings {
     stops: Vec<String>,
     stream: bool,
     include_usage: bool,
+    /// The tools declared to the model, whose calls are read.
+    tools: Vec<Value>,
+    /// The reply ends at its first call.
+    one_call: bool,
 }
 
 impl Common {
@@ -346,6 +354,8 @@ impl Common {
                 .stream_options
                 .as_ref()
                 .is_some_and(|o| o.include_usage),
+            tools: Vec::new(),
+            one_call: false,
         })
     }
 }
@@ -392,6 +402,9 @@ struct Progress<'t> {
     reply: Reply<'t>,
     stops: StopStrings,
     completion_tokens: usize,
+    one_call: bool,
+    /// The reply has called a tool.
+    called: bool,
 }
 
 enum Step {
@@ -401,11 +414,16 @@ enum Step {
 }
 
 impl<'t> Progress<'t> {
-    fn new(reply: Reply<'t>, stops: Vec<String>) -> Self {
+    fn new(state: &'t AppState, prompt: &[u32], raw: bool, settings: &Settings) -> Self {
         Progress {
-            reply,
-            stops: StopStrings::new(stops),
+            reply: match raw {
+                true => state.text.reply_raw(),
+                false => state.text.reply_with(prompt, &settings.tools),
+            },
+            stops: StopStrings::new(settings.stops.clone()),
             completion_tokens: 0,
+            one_call: settings.one_call,
+            called: false,
         }
     }
 
@@ -419,8 +437,13 @@ impl<'t> Progress<'t> {
                 };
                 let (content, hit) = self.stops.push(&d.content);
                 d.content = content;
+                self.called |= !d.calls.is_empty();
                 if hit {
                     Step::Done(d, "stop")
+                } else if self.one_call && self.called {
+                    d.calls.truncate(1);
+                    d.content.push_str(&self.stops.finish());
+                    Step::Done(d, "tool_calls")
                 } else {
                     Step::More(d)
                 }
@@ -435,7 +458,12 @@ impl<'t> Progress<'t> {
                     content.push_str(&self.stops.finish());
                 }
                 d.content = content;
+                if self.one_call {
+                    d.calls.truncate(1);
+                }
+                self.called |= !d.calls.is_empty();
                 let reason = match (hit, finish) {
+                    (false, Finish::Stop) if self.called => "tool_calls",
                     (true, _) | (false, Finish::Stop) => "stop",
                     (false, Finish::Length) => "length",
                 };
@@ -486,6 +514,15 @@ fn usage(prompt: usize, completion: usize) -> Value {
     })
 }
 
+/// A call as OpenAI gives it, under an id of its own.
+fn tool_call(c: &ToolCall) -> Value {
+    json!({
+        "id": response_id("call"),
+        "type": "function",
+        "function": {"name": c.name, "arguments": c.arguments},
+    })
+}
+
 /// Which endpoint a reply is shaped for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -523,6 +560,14 @@ impl Shape {
                 if !d.content.is_empty() || role {
                     delta.insert("content".into(), d.content.clone().into());
                 }
+                if !d.calls.is_empty() {
+                    let indexed = |c: &ToolCall| {
+                        let mut v = tool_call(c);
+                        v["index"] = c.index.into();
+                        v
+                    };
+                    delta.insert("tool_calls".into(), d.calls.iter().map(indexed).collect());
+                }
                 json!({"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish})
             }
             Shape::Text => {
@@ -537,7 +582,13 @@ impl Shape {
             Shape::Chat => {
                 let mut message = Map::new();
                 message.insert("role".into(), "assistant".into());
-                message.insert("content".into(), d.content.clone().into());
+                let silent = d.content.is_empty() && !d.calls.is_empty();
+                let content = (!silent).then(|| d.content.clone());
+                message.insert("content".into(), content.into());
+                if !d.calls.is_empty() {
+                    let calls = d.calls.iter().map(tool_call).collect();
+                    message.insert("tool_calls".into(), calls);
+                }
                 if !d.reasoning.is_empty() {
                     message.insert("reasoning_content".into(), d.reasoning.clone().into());
                 }
@@ -559,22 +610,19 @@ async fn whole(
     settings: Settings,
 ) -> Result<Response, ApiError> {
     let mut rx = submit(&state, &prompt, &settings)?;
-    let reply = if raw {
-        state.text.reply_raw()
-    } else {
-        state.text.reply(&prompt)
-    };
-    let mut p = Progress::new(reply, settings.stops);
+    let mut p = Progress::new(&state, &prompt, raw, &settings);
     let mut all = Delta::default();
     let finish = loop {
         match p.on(rx.recv().await) {
             Step::More(d) => {
                 all.content.push_str(&d.content);
                 all.reasoning.push_str(&d.reasoning);
+                all.calls.extend(d.calls);
             }
             Step::Done(d, finish) => {
                 all.content.push_str(&d.content);
                 all.reasoning.push_str(&d.reasoning);
+                all.calls.extend(d.calls);
                 break finish;
             }
             Step::Failed(e) => return Err(ApiError::server(e)),
@@ -620,12 +668,7 @@ fn streamed(
             }
             Ok(SseEvent::default().data(v.to_string()))
         };
-        let reply = if raw {
-            state.text.reply_raw()
-        } else {
-            state.text.reply(&prompt)
-        };
-        let mut p = Progress::new(reply, settings.stops);
+        let mut p = Progress::new(&state, &prompt, raw, &settings);
         if shape == Shape::Chat
             && tx
                 .send(chunk(
@@ -683,19 +726,29 @@ fn streamed(
 async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
         let r: ChatRequest = parse(body)?;
-        let settings = r.common.settings(&state, usize::MAX)?;
+        let mut settings = r.common.settings(&state, usize::MAX)?;
         if r.messages.is_empty() {
             return Err(ApiError::invalid("messages is empty"));
         }
-        if r.tools
-            .as_ref()
-            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-        {
+        let tools = r.tools.unwrap_or_default();
+        if !tools.is_empty() && !state.text.serves_tools() {
             return Err(ApiError::unsupported(
                 "tools",
-                "tool calls are not served yet",
+                "tool calls are not served for this model",
             ));
         }
+        match r.tool_choice.as_ref().map(|c| (c, c.as_str())) {
+            None | Some((Value::Null, _) | (_, Some("auto"))) => settings.tools = tools,
+            // A tool that is not declared is not called.
+            Some((_, Some("none"))) => {}
+            Some((c, _)) => {
+                return Err(ApiError::unsupported(
+                    "tool_choice",
+                    format!("tool_choice {c}: only \"auto\" and \"none\", a call cannot be forced"),
+                ))
+            }
+        }
+        settings.one_call = r.parallel_tool_calls == Some(false);
         if let Some(f) = &r.response_format {
             if f.get("type").and_then(Value::as_str) != Some("text") {
                 return Err(ApiError::unsupported(
@@ -711,7 +764,7 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Res
         let messages = normalized(&r.messages)?;
         let prompt = state
             .text
-            .chat_ids(&messages, &vars)
+            .chat_ids_with(&messages, &settings.tools, &vars)
             .map_err(|e| ApiError::invalid(e.to_string()))?;
         if settings.stream {
             streamed(state, Shape::Chat, prompt, false, settings)

@@ -11,7 +11,8 @@
 //! What every entry depends on beyond its own inputs is [`build`]'s: the source of the code that
 //! builds programs and lists ([`SOURCE`]), and every `TT_*` knob in the environment ([`knobs`]).
 //!
-//! Kept so far: the measured block choices (`crate::tensor`, [`BLOCKS_VERSION`]).
+//! Kept so far: the measured block choices (`crate::tensor`, [`BLOCKS_VERSION`]), and each measured
+//! product's fastest candidates, which outlive a build (`crate::shortlist`, [`SHORTLISTS_VERSION`]).
 
 use std::path::PathBuf;
 
@@ -24,6 +25,14 @@ pub const BLOCKS_VERSION: u32 = 1;
 /// code, which can change without the firmware images changing, so what one build measured is
 /// never read by another. Any change to those sources makes the caches miss once.
 pub const SOURCE: &str = env!("TT_KERNELS_SOURCE");
+
+/// The format of the shortlist file (`crate::shortlist`). Raise it whenever its lines change, or
+/// how a candidate is timed: a time of the old kind says nothing about one of the new.
+pub const SHORTLISTS_VERSION: u32 = 1;
+
+/// The identity of the sources that make a product's programs and jobs (`build.rs`, `PRODUCT`):
+/// what a shortlist is kept under in place of [`SOURCE`].
+pub const PRODUCT_SOURCE: &str = env!("TT_PRODUCT_SOURCE");
 
 /// Knobs that cannot change a product's programs, lists or timing: the caches' own, the test
 /// runner's (which card, which simulator library, its time limits), outputs (re-blessing, the ISA
@@ -91,9 +100,18 @@ pub fn knobs() -> Vec<String> {
 /// A fingerprint of `kind` at `version` with what every entry depends on: [`SOURCE`] and
 /// [`knobs`]. The caller folds in its own inputs (the firmware images, for block choices).
 pub fn build(kind: &str, version: u32) -> Fingerprint {
+    of_source(kind, version, SOURCE)
+}
+
+/// [`build`] with [`PRODUCT_SOURCE`] in place of every source: an entry other builds may read.
+pub fn product(kind: &str, version: u32) -> Fingerprint {
+    of_source(kind, version, PRODUCT_SOURCE)
+}
+
+fn of_source(kind: &str, version: u32, source: &str) -> Fingerprint {
     knobs()
         .iter()
-        .fold(Fingerprint::new(kind, version).with_str(SOURCE), |f, k| {
+        .fold(Fingerprint::new(kind, version).with_str(source), |f, k| {
             f.with_str(k)
         })
 }

@@ -95,7 +95,7 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   beginning-of-text token, nothing for the other models.
 - **A streaming client that leaves before its first token** (queued, or in a long prefill) is noticed at once.
 - **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
-  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools`,
+  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a `tool_choice` that forces a call, `tools` for SmolLM2,
   `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several
   prompts; a prompt longer than the context (`context_length_exceeded`); a sampler that chooses
   nothing. A `model` not served is 404 `model_not_found`.
@@ -133,7 +133,11 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   checks): Inkling's sampled step 95.7 ms on two cards against 91.1 greedy.
 - [x] Qwen4-35B-A3B on two cards: the sampler on `TracedPipeline` (gate `step388`, against burn-flex), its own
   encoder's prompt ids, `silicon_serve::qwen4_serves_on_two_cards`. Results below.
-- [ ] Qwen4's `presence_penalty` (its model card recommends 1.5 without thinking) and tool calls: not served.
+- [ ] Qwen4's `presence_penalty` (its model card recommends 1.5 without thinking): not served.
+- [x] Tool calls (2026-12-24), for Qwen3.5, Qwen4, Inkling 2 and Muse Glimmer 1.5: one `Format` a markup
+  (`tt_serve::tools`), prompts id for id as `transformers` or Qwen4's own encoder writes them, replies as `transformers`
+  reads them where the checkpoint says how (`tests/tool_chat_ids.json`). Left: `tool_choice` that forces a call and
+  `strict` schemas, which need the sampler constrained to a grammar.
 - [ ] Qwen3.5-4B served on card 0 (a manual run: no Qwen prompt set to gate against yet).
 
 ## Later tiers
@@ -191,9 +195,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
       where there is less than a whole context a user, once a model here serves several; host memory behind it.
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
-- **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's
-  `<|content_invoke_tool_json|>` parts are dropped today; Qwen's `<tool_call>` text is content),
-  JSON modes (a logit mask a step), authentication, metrics.
+- **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits),
+  JSON modes, `strict` tools and a forced tool call (a logit mask a step), authentication, metrics.
 
 ## Results
 

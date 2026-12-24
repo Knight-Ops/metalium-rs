@@ -3,6 +3,7 @@
 //! card, one at a time or several at once as the model allows, its tokens streamed as they are chosen.
 //!
 //! - [`text`]: the chat template, tokenizer and stop ids, and a reply's ids as OpenAI's fields;
+//! - [`tools`]: tool calls, each model's own way of writing them a module;
 //! - [`slots`]: the generation loop on the thread that owns the card, for a decoder of one slot or
 //!   several (continuous batching);
 //! - [`engine`]: what it is given and answers with, and a generator of one sequence as a decoder of
@@ -15,3 +16,4 @@ pub mod engine;
 pub mod models;
 pub mod slots;
 pub mod text;
+pub mod tools;
