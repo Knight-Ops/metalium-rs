@@ -72,6 +72,10 @@ enum Call {
         staging: usize,
         at: usize,
     },
+    Recall {
+        staging: usize,
+        at: usize,
+    },
     /// The position each live slot was fed at.
     Step(Vec<Option<usize>>),
 }
@@ -87,6 +91,8 @@ struct Script {
     resumes: bool,
     /// A slot can be copied back into a staging cache.
     keeps: bool,
+    /// Prompts kept beside the caches once read, where `Some`.
+    recalls: Option<RefCell<Vec<Vec<i32>>>>,
     /// The one slot's cache is the staging cache, as `glimmer::traced::Traced` has it.
     one_cache: bool,
     clock: Cell<Duration>,
@@ -107,6 +113,7 @@ impl Script {
             slots: RefCell::new(vec![vec![UNWRITTEN; max_len]; slots]),
             resumes: true,
             keeps: false,
+            recalls: None,
             one_cache: false,
             clock: Cell::new(Duration::ZERO),
             calls: RefCell::default(),
@@ -168,6 +175,28 @@ impl SlotDecoder for Script {
         self.keeps
     }
 
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let Some(kept) = &self.recalls else { return 0 };
+        let shared = |k: &Vec<i32>| prompt.iter().zip(k).take_while(|(a, b)| a == b).count();
+        let most = kept.borrow().iter().map(shared).max().unwrap_or(0);
+        most.min(common) / self.chunk_rows * self.chunk_rows
+    }
+
+    fn recall(
+        &self,
+        staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        let at = self.recalls(prompt, common);
+        let failed = self.call(Call::Recall { staging, at }, RELOAD);
+        let mut caches = self.staging.borrow_mut();
+        caches[staging].fill(UNWRITTEN);
+        failed?;
+        caches[staging][..at].copy_from_slice(&prompt[..at]);
+        Ok(at)
+    }
+
     fn reload(
         &self,
         slot: usize,
@@ -216,7 +245,11 @@ impl SlotDecoder for Script {
         for i in 0..self.chunk_rows.min(rows.len() - start) {
             rows[start + i] = tokens.get(i).copied().unwrap_or(0);
         }
-        Ok(last.map(|mut p| next_token(&rows[..start + tokens.len()], &mut p)))
+        let whole = &rows[..start + tokens.len()];
+        if let (Some(kept), Some(_)) = (&self.recalls, &last) {
+            kept.borrow_mut().push(whole.to_vec());
+        }
+        Ok(last.map(|mut p| next_token(whole, &mut p)))
     }
 
     fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
@@ -545,6 +578,47 @@ fn a_prompt_that_goes_on_from_the_last_one_reads_only_what_is_new() {
     }
     // Of 16 tokens all shared the last is still read, for the reply's first token.
     assert_eq!(starts(&d.calls.take()), [0, 16, 16, 16, 8, 0]);
+}
+
+/// Two conversations taking turns over one cache, by a decoder that keeps earlier prompts: each reads
+/// only what is new. The last one read is gone on from where it lies, and one that cannot be put back
+/// is read whole.
+#[test]
+fn conversations_taking_turns_go_on_from_the_prompts_kept() {
+    let more = |a: &Ask, n: u32| {
+        let mut a = a.clone();
+        a.prompt.extend((0..n).map(|i| 200 + i));
+        a
+    };
+    let (a, b) = (ask(3, 21, 5), ask(4, 30, 5));
+    let (a2, b2) = (more(&a, 9), more(&b, 4));
+    let asks = [a, b, a2.clone(), more(&a2, 2), b2.clone(), more(&a2, 7)];
+    for fail in [None, Some(())] {
+        let mut d = Script::new(1, 8, &[64], 64);
+        d.recalls = Some(RefCell::default());
+        if fail.is_some() {
+            // The first call of the third prompt.
+            let calls = {
+                let first = Script::new(1, 8, &[64], 64);
+                serve(&first, &asks[..2], Policy::default());
+                first.calls.take().len()
+            };
+            d.fail = vec![calls];
+        }
+        for (a, got) in asks.iter().zip(serve(&d, &asks, Policy::default())) {
+            assert_eq!(got, alone(a, 64), "{a:?}");
+        }
+        let calls = d.calls.take();
+        let third = if fail.is_some() { 0 } else { 16 };
+        // The last begins with the whole of the fourth, 32 tokens.
+        assert_eq!(starts(&calls), [0, 0, third, 24, 24, 32]);
+        let recalls = calls.iter().filter(|c| matches!(c, Call::Recall { .. }));
+        assert_eq!(
+            recalls.count(),
+            3,
+            "none where the cache itself holds as much"
+        );
+    }
 }
 
 /// Talks of 20 tokens or so, a turn each in the order `turns` over two slots that keep what they hold:

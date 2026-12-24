@@ -304,9 +304,12 @@ pub fn elems(kind: u32) -> Sig {
     if let Some(s) = super::chain::sig(kind) {
         return s;
     }
-    // The Approx programs (`approx.rs`) are unary, `F32` to `F32`.
+    // The Approx programs (`approx.rs`) are `F32` to `F32`, unary but for one.
     if super::approx::is_approx(kind) {
-        return sig(&[F32], F32);
+        return match kind {
+            super::approx::kind::SILU_MUL => sig(&[F32, F32], F32),
+            _ => sig(&[F32], F32),
+        };
     }
     if (kind_sfpu::HARDWARE_ROUND..kind_sfpu::HARDWARE_ROUND + 6).contains(&kind) {
         return sig(&[F32], F32);
@@ -2416,7 +2419,10 @@ pub fn operands(kind: u32) -> Option<Operands> {
         return super::chain::operands(kind);
     }
     if super::approx::is_approx(kind) {
-        return Some(Operands::Unary);
+        return Some(match kind {
+            super::approx::kind::SILU_MUL => Operands::Binary,
+            _ => Operands::Unary,
+        });
     }
     if (kind_sfpu::HARDWARE_ROUND..kind_sfpu::HARDWARE_ROUND + 6).contains(&kind) {
         return Some(Operands::Unary);
@@ -3174,6 +3180,7 @@ pub fn row_limited(kind: u32) -> bool {
             | kind_sfpu::SIGMOID
             | kind_sfpu::SILU
             | kind_sfpu::SILU_MUL
+            | super::approx::kind::SILU_MUL
             | kind_sfpu::MUL_ADD
             | kind_sfpu::ADD_ADD
             | kind_sfpu::SCALE_MASK_FILL
@@ -3351,9 +3358,9 @@ pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Cod
     if !fill_kept(kind, scalars) {
         return None;
     }
-    // The Approx twin of a transcendental (`approx.rs`).
+    // The approximate programs (`approx.rs`).
     if let Some(code) = super::approx::code(kind) {
-        return Some((Operands::Unary, code));
+        return Some((operands(kind)?, code));
     }
     if (kind_sfpu::HARDWARE_ROUND..kind_sfpu::HARDWARE_ROUND + 6).contains(&kind) {
         use tt_isa::numerics::stochastic::{Precision, Rounding};
@@ -4143,6 +4150,7 @@ mod fit {
             kind_sfpu::SUB_EXP,
             kind_sfpu::SILU,
             kind_sfpu::SILU_MUL,
+            super::super::approx::kind::SILU_MUL,
             kind::SUB,
             kind::MUL,
             kind::MUL_SCALAR,
@@ -5983,6 +5991,7 @@ mod row_limited_tests {
             kind_sfpu::SIGMOID,
             kind_sfpu::SILU,
             kind_sfpu::SILU_MUL,
+            super::super::approx::kind::SILU_MUL,
             kind_sfpu::MUL_ADD,
             kind_sfpu::ADD_ADD,
             kind_sfpu::SCALE_MASK_FILL,

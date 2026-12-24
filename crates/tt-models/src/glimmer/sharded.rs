@@ -508,6 +508,16 @@ impl<B: Backend> ShardedCache<B> {
         held.mask_fill(unwritten, i32::MAX as i64)
     }
 
+    /// `(last - row) mod ring` for the ring's rows `rows` (`[ring, m]`) and positions `last`
+    /// (`[1, m]`): how long before each the row was written. A remainder of the positions alone, then
+    /// a turn of the ring where the row comes after: a remainder of every element is a slow op.
+    fn ages(&self, last: Tensor<B, 2, Int>, rows: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
+        let ring = self.ring as i64;
+        let apart = last.remainder_scalar(ring).expand(rows.dims()) - rows;
+        let after = apart.clone().lower_elem(0);
+        apart.clone().mask_where(after, apart.add_scalar(ring))
+    }
+
     /// [`BOUNDED_MASKED`] where `hidden`, zero elsewhere.
     fn bias(&self, hidden: Tensor<B, 2, Bool>) -> Tensor<B, 2> {
         let dims = hidden.dims();
@@ -524,7 +534,7 @@ impl<B: Backend> ShardedCache<B> {
         // How long before its sequence's token a ring row was written: seen within the window, and
         // not before the sequence began.
         let ring = self.ring;
-        let age = (own.clone().expand([ring, n]) - rows(ring)).remainder_scalar(ring as i64);
+        let age = self.ages(own.clone(), rows(ring));
         let oldest = own.clamp_max(self.window as i64 - 1).expand([ring, n]);
         let seen = |hidden| Seen::Stepped {
             bias: self.bias(hidden),

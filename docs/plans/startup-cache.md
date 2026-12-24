@@ -68,6 +68,48 @@ Everything here lives in the shared layers (`tt-layout`, `tt-kernels`, `burn-tt`
     baseline's three digests (run `1796695804`).
 - [ ] The 1.7B bench's captures and the batch-32 build (44 min, roadmap) measured cold and warm.
 
+## Phase 1b: residency plans kept across processes (2026-12-24)
+
+Every step a build captures runs its graph twice after the warm-up: a plan pass, which decides what lives in L1, and
+the capture that applies the plan. The plan pass is about half of a warm build's capture time.
+
+- [x] `tt_kernels::plan_store`: a plan (`residency::Applied`) in one file, `plans/<fingerprint>/<name>.plan` under the
+  cache root. It names tensors by their place in the capture's allocations, so it holds at other GDDR addresses. The
+  fingerprint is the block choices' (source, knobs, firmware) with the toolchain's hasher; the name is the caller's
+  (`SharedStateTraces::set_plan_name`, `PairStateTraces::set_plan_name`: the model's type, the stage or set, the step's
+  key, the contract, every input's and state's shape and dtype) with the session's residency settings and units.
+  A dummy card's plans are kept apart from a card's.
+- [x] Named by `TracedGenerator`, `TracedPipeline`, the batched generator and Muse Glimmer's `Traced` (one card, or the
+  pair).
+- [x] A kept plan is applied as one of the same process is: every op's moves held to the plan's before it is queued, the
+  whole capture at its end, and refused by name if it is another graph's. The caller then plans again and the file is
+  replaced. `Applied::verify` also refuses a plan that keeps in L1 a tensor this capture returns, or the other card's
+  E1 moves: neither shows in the streams, so a later build's graph could differ in it alone.
+- [x] On a mesh both cards' plans are used or neither's: a card whose file is lost would capture plainly, slower, with
+  nothing said. A card whose plan pass found nothing says so in a `.none` file.
+- [x] A capture applying a plan pauses to make the constants its plan pass would have (a short softmax's mask, a zero
+  row, a constant row's packed twin; data movement alone). Without it Qwen4's step was refused at op 147 of a warm
+  start. Bounded attention's constants are uploads, not data movement: the eager pass makes them first.
+- [x] Gates (ttsim): `step219_residency_decode::a_plan_kept_by_name_is_applied_by_a_later_process` (another session,
+  other addresses, one capture, bit for bit; controls: no store, another name, another setting, another graph) and
+  `::a_kept_plan_s_capture_makes_the_constants_its_plan_pass_made` (fails with the pause refused). Unit tests: the
+  file's round trip, every truncation and one flipped bit a byte a miss, `verify`'s two new refusals.
+- [x] On dummy cards (performance contract; host time of the trace build alone, one run each, no card):
+
+  | Build | Caches off | Cold | Kept plans |
+  |---|--:|--:|--:|
+  | Qwen4, 4 layers, 10,240 positions, a 2,048-row chunk, one card | 43.9 s | 43.5 s | **27.3 s** |
+  | The same, two cards, a stage each | 38.1 s | 38.3 s | **25.5 s** |
+  | Inkling, 6 layers, 2,048 positions, a 512-row chunk, one card | 60.3 s | 53.5 s | **36.9 s** |
+  | Muse Glimmer, 4 layers, 8,640 positions, a 960-row chunk, one card | 9.8 s | 10.3 s | **6.8 s** |
+
+  A cold build's digests equal a build's with caches off. Warm, every decode step's digest is the cold one, and so are
+  Glimmer's two traces and both Qwen4 stages' chunks. The one-card chunks' are not, nor Qwen4's catch-up's: their
+  tensors lie at other addresses (Qwen4's chunk then has 298 barriers for 304, Inkling's 860 for 860). Each unit's
+  entries of every kind but waits are equal in all those compared (Qwen4 on one card, Inkling).
+- [ ] A warm start of a whole model on cards, and its step and chunk medians against a cold start's.
+- [ ] Old plans are never deleted: about 2.5 MB a build of the kernels for four layers of Qwen4.
+
 ## Phase 2: weights packed on the host, uploaded packed
 
 - [x] `tt_layout::bfp`: the card's BFP packer on the host, bit for bit (BF16 truncation, the group's largest raw

@@ -1340,10 +1340,34 @@ impl<T: Transport> Mesh<T> {
         self.begin_each(|s| s.begin_trace_planned_as(key))
     }
 
+    /// [`Session::keep_plan_as`] on each card, each its own half's plan.
+    pub fn keep_plan_as(&mut self, key: u64, name: &str) {
+        for (c, card) in self.cards.iter_mut().enumerate() {
+            card.session.keep_plan_as(key, &format!("{name}, card {c}"));
+        }
+    }
+
+    /// Whether [`Mesh::begin_trace_cached`] would apply a plan: a card keeps one under `key`, and
+    /// each that does not is known to plan nothing. One card's file of an earlier process lost, the
+    /// other's is not used either: both plan again.
+    pub fn has_plan(&mut self, key: u64) -> bool {
+        // Every card asked: each reads its own.
+        let has: Vec<bool> = (self.cards.iter_mut())
+            .map(|c| c.session.has_plan(key))
+            .collect();
+        let lost = (self.cards.iter().zip(&has)).any(|(c, &h)| !h && !c.session.plans_nothing(key));
+        if lost {
+            for c in &mut self.cards {
+                c.session.drop_plan(key);
+            }
+        }
+        !lost && has.contains(&true)
+    }
+
     /// A capture applying each card's plan kept under `key` ([`Session::begin_trace_cached`]); a
     /// card without one captures plainly. `false`, beginning nothing, if neither keeps one.
     pub fn begin_trace_cached(&mut self, key: u64) -> Result<bool> {
-        if !self.cards.iter().any(|c| c.session.has_plan(key)) {
+        if !self.has_plan(key) {
             return Ok(false);
         }
         self.begin_each(|s| s.begin_trace_cached(key))
