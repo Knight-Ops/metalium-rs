@@ -1008,7 +1008,11 @@ pub(crate) mod tests {
     /// pair term decides: without it the walk is another.
     #[test]
     fn the_walk_is_the_selectors_definition() {
-        let (target, draft) = toy();
+        let (target, mut draft) = toy();
+        // The toy's weights are drawn from a generator every test shares: a pair term large enough
+        // to decide some choice whatever the draw.
+        let s = &mut draft.candidate_selector;
+        s.successor_codebook = s.successor_codebook.clone().map(|t| t * 16.);
         let d = primed(&target, &draft, &prompt());
         let s = &draft.candidate_selector;
         let (r, drafts) = (TOY.rank, 5);
