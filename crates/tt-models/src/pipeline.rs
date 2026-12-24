@@ -818,6 +818,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             h.finish()
         });
         let kept = Kept::new::<B, _>(&cache, device);
+        set.set_plan_name(format!("{}, stage {s}", std::any::type_name::<M>()));
         let taken: BTreeMap<_, _> = entered.iter().map(|(&c, x)| (c, float_input(x))).collect();
         let capture = |set: &mut SharedStateTraces<Key>, key: Key| {
             let fed = tokens(key);

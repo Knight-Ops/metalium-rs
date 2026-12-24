@@ -686,6 +686,20 @@ pub(crate) fn leave_planned() {
     PLANNED.with(|p| *p.borrow_mut() = None);
 }
 
+/// Set the planned capture's place aside while it pauses for an op that is not its own
+/// (`Session::paused_as`), for [`resume_planned`]. Nothing outside one.
+pub(crate) fn suspend_planned() -> Suspended {
+    Suspended(PLANNED.with(|p| p.borrow_mut().take()))
+}
+
+/// Take the planned capture up again where [`suspend_planned`] left it.
+pub(crate) fn resume_planned(at: Suspended) {
+    PLANNED.with(|p| *p.borrow_mut() = at.0);
+}
+
+/// What [`suspend_planned`] set aside.
+pub(crate) struct Suspended(Option<Planned>);
+
 /// The planned capture queued its op `next - 1`: the tile ops lowered from now on are op `next`'s.
 pub(crate) fn op_queued(next: usize) {
     PLANNED.with(|p| {
@@ -899,6 +913,10 @@ mod tests {
         assert_eq!(decision_for(7), Ok(None), "op 0's first");
         op_queued(1);
         assert_eq!(decision_for(7), Ok(None), "op 1's first");
+        let at = suspend_planned();
+        assert_eq!(decision_for(7), Ok(None), "an op while it is paused");
+        op_queued(9);
+        resume_planned(at);
         assert_eq!(decision_for(7), Ok(Some(Decision::Mark)), "op 1's second");
         op_queued(2);
         assert_eq!(decision_for(7), Ok(None));

@@ -257,6 +257,25 @@ fn crowded_graphs() -> std::sync::MutexGuard<'static, std::collections::HashSet<
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The name later processes find the residency plan of `name`'s step `key` under
+/// ([`SharedStateTraces::set_plan_name`]): with it the contract, and the shape and dtype of each of
+/// `tensors`, the step's inputs and state.
+pub(crate) fn kept_plan_name<'a>(
+    name: &str,
+    key: &impl std::fmt::Debug,
+    numerics: crate::Numerics,
+    tensors: impl Iterator<Item = &'a TtTensor>,
+) -> String {
+    let named = tt_kernels::cache::Fingerprint::new("graph", 1)
+        .with_str(name)
+        .with_str(&format!("{key:?} {numerics:?}"));
+    tensors
+        .fold(named, |n, t| {
+            n.with_str(&format!("{:?} {:?}", t.shape(), t.dtype()))
+        })
+        .hex()
+}
+
 /// Which capture [`TracedInference::capture_pass`] begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
@@ -935,6 +954,8 @@ pub struct SharedStateTraces<K: Ord + Copy + std::fmt::Debug = usize> {
     traces: std::collections::BTreeMap<K, TracedInference>,
     /// [`SharedStateTraces::set_plan_scope`].
     plan_scope: u64,
+    /// [`SharedStateTraces::set_plan_name`].
+    plan_name: Option<String>,
 }
 
 impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
@@ -971,6 +992,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             state,
             traces: Default::default(),
             plan_scope: 0,
+            plan_name: None,
         })
     }
 
@@ -982,6 +1004,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
     /// scope spares that.
     pub fn set_plan_scope(&mut self, scope: u64) {
         self.plan_scope = scope;
+    }
+
+    /// Keep these steps' residency plans for later processes, and capture under an earlier one's
+    /// where there is one: a restart then runs each step's capture once, not twice
+    /// (`tt_kernels::plan_store`). `name` says whose steps they are, the same in every process: the
+    /// model's code and which part of it. With it go the step's key, the contract and every input's
+    /// and state's shape and dtype. Two graphs of one name cost each other a refused capture, never
+    /// a result.
+    pub fn set_plan_name(&mut self, name: impl Into<String>) {
+        self.plan_name = Some(name.into());
     }
 
     /// The state every trace reads and writes back, in the order given to [`Self::new`].
@@ -1217,6 +1249,11 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             }
             h.finish()
         };
+        if let Some(name) = &self.plan_name {
+            let tensors = inputs.iter().copied().chain(&self.state);
+            let named = kept_plan_name(name, &key, crate::numerics(self.device)?, tensors);
+            server::run(self.device, move |e, _| e.keep_plan_as(plan_key, &named))?;
+        }
         let held: Vec<K> = self.traces.keys().copied().collect();
         let (trace, first) =
             TracedInference::capture_donating_planned(inputs, &donated, plan_key, || {
