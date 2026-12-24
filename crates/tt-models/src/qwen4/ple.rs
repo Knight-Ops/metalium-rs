@@ -1150,22 +1150,25 @@ mod tests {
             touched.set(std::time::Instant::now());
             awake.reads() >= 5
         });
-        // Once the window has passed since the last lookup, the reads stop (a read decided just
-        // before may still land: wait for 100 ms without one), and stay stopped.
+        // Once the window has passed since the last lookup, the reads stop: none begins, and only the
+        // one begun before may still land, however long the disk takes over it (more than 100 ms on a
+        // CI runner, 2026-12-24). A reader that went on would make a hundred in this time.
         std::thread::sleep(
             (touched.get() + window + Duration::from_millis(20))
                 .saturating_duration_since(std::time::Instant::now()),
         );
-        until("100 ms without a read after the window", &|| {
-            let before = awake.reads();
-            std::thread::sleep(Duration::from_millis(100));
-            awake.reads() == before
+        let most = awake.reads() + 1;
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            awake.reads() <= most,
+            "{} reads, more than {most}, after the window passed",
+            awake.reads()
+        );
+        // Past that one, so a read the next lookups caused.
+        until("a read after the next lookup", &|| {
+            awake.touch();
+            awake.reads() > most
         });
-        let idle = awake.reads();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(awake.reads(), idle, "it reads after the window passed");
-        awake.touch();
-        until("a read after the next lookup", &|| awake.reads() > idle);
         drop(awake);
         std::fs::remove_file(&path).unwrap();
     }
