@@ -722,7 +722,7 @@ impl<B: Backend> Verifier for GlimmerVerifier<'_, B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::acceptance::{agreeing, replay};
     use crate::generate::EagerDecoder;
@@ -735,7 +735,7 @@ mod tests {
     const DEV: FlexDevice = FlexDevice;
 
     /// The draft for [`TINY`]: a window shorter than the prompt, a block shorter than the window.
-    const TOY: DFlashConfig = DFlashConfig {
+    pub(crate) const TOY: DFlashConfig = DFlashConfig {
         hidden: 32,
         layers: 2,
         heads: 4,
@@ -757,7 +757,72 @@ mod tests {
         logit_cap: None,
     };
 
-    fn toy() -> (Glimmer<B>, DFlash<B>) {
+    /// The draft as a source of weights, named as in its file.
+    impl crate::glimmer::sharded::Weights for DFlash<B> {
+        fn joined(
+            &self,
+            parts: &[(&str, std::ops::Range<usize>)],
+            inputs: std::ops::Range<usize>,
+        ) -> Vec<f32> {
+            let s = &self.candidate_selector;
+            let matrix = |name: &str| match name {
+                "fc" => self.fc.weight.val(),
+                "candidate_selector.hidden_projection" => s.hidden_projection.weight.val(),
+                "candidate_selector.predecessor_codebook" => s.predecessor_codebook.val(),
+                "candidate_selector.successor_codebook" => s.successor_codebook.val(),
+                _ => {
+                    let (l, name) = self.layer_of(name);
+                    let a = &l.self_attn;
+                    match name {
+                        "self_attn.q_proj" => &a.q_proj,
+                        "self_attn.k_proj" => &a.k_proj,
+                        "self_attn.v_proj" => &a.v_proj,
+                        "self_attn.o_proj" => &a.o_proj,
+                        "attention_conv.kernel_projection" => &l.attention_conv.kernel_projection,
+                        "mlp_conv.kernel_projection" => &l.mlp_conv.kernel_projection,
+                        "mlp.gate_proj" => &l.mlp.gate_proj,
+                        "mlp.up_proj" => &l.mlp.up_proj,
+                        "mlp.down_proj" => &l.mlp.down_proj,
+                        other => panic!("{other}"),
+                    }
+                    .weight
+                    .val()
+                }
+            };
+            let parts = parts.iter();
+            let parts = parts.map(|(name, out)| matrix(name).slice([inputs.clone(), out.clone()]));
+            floats(Tensor::cat(parts.collect(), 1))
+        }
+
+        fn vector(&self, name: &str) -> Vec<f32> {
+            let norm = |n: &Norm<B>| floats(n.weight().expect("a scaled norm"));
+            match name {
+                "norm" => return norm(&self.norm),
+                "hidden_norm" => return norm(&self.hidden_norm),
+                _ => {}
+            }
+            let (l, name) = self.layer_of(name);
+            match name {
+                "input_layernorm" => norm(&l.input_layernorm),
+                "post_attention_layernorm" => norm(&l.post_attention_layernorm),
+                "self_attn.q_norm" => norm(&l.self_attn.q_norm),
+                "self_attn.k_norm" => norm(&l.self_attn.k_norm),
+                "attention_conv.base_kernel" => floats(l.attention_conv.base_kernel.val()),
+                "mlp_conv.base_kernel" => floats(l.mlp_conv.base_kernel.val()),
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    impl DFlash<B> {
+        fn layer_of<'a>(&self, name: &'a str) -> (&Layer<B>, &'a str) {
+            let mut path = name.splitn(3, '.').skip(1);
+            let l: usize = path.next().unwrap().parse().unwrap();
+            (&self.layers[l], path.next().unwrap())
+        }
+    }
+
+    pub(crate) fn toy() -> (Glimmer<B>, DFlash<B>) {
         let target = model(&TINY);
         (target, DFlash::<B>::new(&TOY, &DEV))
     }
@@ -766,7 +831,7 @@ mod tests {
         vec![3, 17, 42, 8, 61, 5, 29, 7, 12, 40, 33]
     }
 
-    fn taps_of(target: &Glimmer<B>, tokens: &[i32]) -> Tensor<B, 3> {
+    pub(crate) fn taps_of(target: &Glimmer<B>, tokens: &[i32]) -> Tensor<B, 3> {
         let mut cache = target.cache(tokens.len(), DType::F32, &DEV);
         target
             .hidden_with_taps(ids(tokens), &mut cache, TOY.taps, DType::F32)

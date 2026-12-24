@@ -259,7 +259,38 @@ fn four_layers_on_two_cards_are_burn_flex_s() {
             &want,
         );
         assert!(eager >= PCC && traced >= PCC, "{eager} {traced}");
+        checks_drafted_tokens(&model, CASES[0].prompt, &want);
     });
+}
+
+/// `prompt` in one slot of two and [`FORCED`] after it by passes of eight tokens a slot, as a draft's
+/// are checked: two right ones and six others, then from the first refused on, the other four and two
+/// more. Each right token's row is `want`'s; the control, a refused token's, is not.
+fn checks_drafted_tokens(model: &ShardedGlimmer<Tt>, prompt: &[i32], want: &[Vec<f32>]) {
+    const ROWS: usize = 8;
+    let plan = Plan {
+        slots: 2,
+        checks: vec![ROWS],
+        ..Plan::for_context(POSITIONS, 2, &[CHUNK])
+    };
+    let g = Traced::new(model, &plan).unwrap();
+    let mut got = vec![g.chunk_logits(prompt, 0).unwrap()];
+    g.commit(1, prompt.len()).unwrap();
+    let other = 1000;
+    let mut refused = Vec::new();
+    for (from, right) in [(0, 2), (2, 4)] {
+        let mut tokens = vec![other; 2 * ROWS];
+        tokens[ROWS..ROWS + right].copy_from_slice(&FORCED[from..from + right]);
+        let rows = g.check_logits(&tokens, &[0, prompt.len() + from]).unwrap();
+        got.extend_from_slice(&rows[ROWS..ROWS + right]);
+        if from == 0 {
+            refused = rows[ROWS + right].clone();
+        }
+    }
+    let least = least("checked eight at a time", &got, want);
+    let refused = pearson(&refused, &want[3]);
+    println!("after a refused token: {refused:.6}");
+    assert!(least >= PCC && refused < least, "{least} {refused}");
 }
 
 /// A prompt of 4,797 tokens through the first four layers on both cards, by their traces: past the

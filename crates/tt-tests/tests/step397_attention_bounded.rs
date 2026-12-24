@@ -521,8 +521,28 @@ fn a_model_s_attention_is_one_op_within_the_products_fidelity() {
 /// sequence. Each sequence's rows are the exact softmax over the keys it sees, and not the other's.
 #[test]
 fn a_step_masks_each_sequence_s_keys_by_its_own_column() {
+    // Sequence `s` has written its first keys.
+    let held = [1, 100, CACHE];
+    step_masks::<32>(1, move |s, _| held[s], burn_tt::BoundedBias::Sequence);
+}
+
+/// A step of several rows a sequence, each seeing one key more than the last, over two tiles of
+/// queries a sequence: a bias column a row of a tile.
+#[test]
+fn a_step_masks_each_row_of_a_tile_by_its_own_column() {
+    let held = [1, 100, CACHE - 32];
+    step_masks::<64>(32, move |s, r| held[s] + r % 32, burn_tt::BoundedBias::Tile);
+}
+
+/// Three sequences' queries over caches of their own, row `r` of sequence `s` seeing the first
+/// `seen(s, r)` keys by column `s columns + r % columns` of the bias: against the exact softmax. The
+/// control takes sequence 0's rows for sequence 1's.
+fn step_masks<const ROWS: usize>(
+    columns: usize,
+    seen: impl Fn(usize, usize) -> usize + Copy,
+    kind: fn(Tensor<Tt, 2>) -> burn_tt::BoundedBias<Tt>,
+) {
     const SEQUENCES: usize = 3;
-    const ROWS: usize = 32;
     let config = Config {
         budget: BUDGET,
         tiles: Some(burn_tt::TileChoice::Count(8)),
@@ -537,12 +557,10 @@ fn a_step_masks_each_sequence_s_keys_by_its_own_column() {
             let q = values(11, SEQUENCES * ROWS * D, 1.5);
             let k = values(12, SEQUENCES * CACHE * D, 1.0);
             let v = values(13, SEQUENCES * CACHE * DV, 2.0);
-            // Sequence `s` has written its first `held[s]` positions.
-            let held = [1, 100, CACHE];
             let want = |masked_as: usize| -> Vec<f64> {
                 let row = |s: usize, r: usize| {
                     let (mut o, mut l) = ([0f64; DV], 0f64);
-                    for key in 0..held[if s == 0 { masked_as } else { s }] {
+                    for key in 0..seen(if s == 0 { masked_as } else { s }, r) {
                         let at = (s * CACHE + key) * D;
                         let score: f64 = (0..D)
                             .map(|i| f64::from(q[(s * ROWS + r) * D + i]) * f64::from(k[at + i]))
@@ -562,20 +580,20 @@ fn a_step_masks_each_sequence_s_keys_by_its_own_column() {
             };
             let bias: Vec<f32> = (0..CACHE)
                 .flat_map(|key| {
-                    held.map(|h| match key < h {
-                        true => 0.0,
-                        false => burn_tt::BOUNDED_MASKED,
+                    (0..SEQUENCES * columns).map(move |c| {
+                        match key < seen(c / columns, c % columns) {
+                            true => 0.0,
+                            false => burn_tt::BOUNDED_MASKED,
+                        }
                     })
                 })
                 .collect();
-            let bias = TensorData::new(bias, [CACHE, SEQUENCES]).convert_dtype(DType::BF16);
+            let bias =
+                TensorData::new(bias, [CACHE, SEQUENCES * columns]).convert_dtype(DType::BF16);
             let keys = burn_tt::BoundedKeys {
                 k: upload(k.clone(), [SEQUENCES, 1, CACHE, D], DType::BF16),
                 v: upload(v.clone(), [SEQUENCES, 1, CACHE, DV], DType::BF16),
-                bias: Some(burn_tt::BoundedBias::Sequence(Tensor::from_data(
-                    bias,
-                    (&device, DType::BF16),
-                ))),
+                bias: Some(kind(Tensor::from_data(bias, (&device, DType::BF16)))),
             };
             let queries = upload(q.clone(), [SEQUENCES, 1, ROWS, D], DType::F32);
             let y = burn_tt::attention_bounded(&queries, &[keys], 1.0).expect("the card's op");

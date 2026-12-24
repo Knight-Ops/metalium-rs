@@ -6944,12 +6944,14 @@ pub enum BoundedBias<B: burn_backend::Backend> {
     Position(burn_tensor::Tensor<B, 2>),
     /// `[l, b]`: column `s` every query of sequence `s`.
     Sequence(burn_tensor::Tensor<B, 2>),
+    /// `[l, 32 b]`: column `32 s + r` row `r` of every tile of sequence `s`'s queries.
+    Tile(burn_tensor::Tensor<B, 2>),
 }
 
 impl<B: burn_backend::Backend> BoundedBias<B> {
     fn tensor(&self) -> &burn_tensor::Tensor<B, 2> {
         match self {
-            Self::Shared(x) | Self::Position(x) | Self::Sequence(x) => x,
+            Self::Shared(x) | Self::Position(x) | Self::Sequence(x) | Self::Tile(x) => x,
         }
     }
 }
@@ -6960,6 +6962,7 @@ pub(crate) enum BiasKind {
     Shared,
     Position,
     Sequence,
+    Tile,
 }
 
 impl BiasKind {
@@ -6968,6 +6971,7 @@ impl BiasKind {
             BoundedBias::Shared(_) => Self::Shared,
             BoundedBias::Position(_) => Self::Position,
             BoundedBias::Sequence(_) => Self::Sequence,
+            BoundedBias::Tile(_) => Self::Tile,
         }
     }
 
@@ -6977,6 +6981,7 @@ impl BiasKind {
             Self::Shared => BoundedBias::Shared(x),
             Self::Position => BoundedBias::Position(x),
             Self::Sequence => BoundedBias::Sequence(x),
+            Self::Tile => BoundedBias::Tile(x),
         }
     }
 
@@ -6986,6 +6991,7 @@ impl BiasKind {
             Self::Shared => 1,
             Self::Position => t,
             Self::Sequence => b,
+            Self::Tile => 32 * b,
         }
     }
 }
@@ -7155,6 +7161,9 @@ pub fn attention_bounded_folded<B: burn_backend::Backend>(
                     BoundedBias::Shared(_) => columns.reshape([1, 1, 1, l]),
                     BoundedBias::Position(_) => columns.reshape([1, 1, t, l]),
                     BoundedBias::Sequence(_) => columns.reshape([b, 1, 1, l]),
+                    BoundedBias::Tile(_) => {
+                        columns.reshape([b, 1, 32, l]).repeat_dim(2, t.div_ceil(32))
+                    }
                 };
                 let y = y.reshape([b, h, t, l]) + bias;
                 y.reshape([b, kv, m, l])
@@ -8374,7 +8383,7 @@ pub mod module {
                 Some((x, kind)) => match float::operand_blocks(x, &[]) {
                     Some((id, at)) if at.len() == 1 && !at[0].transposed && at[0].at == [0, 0] => {
                         let by = match kind {
-                            BiasKind::Position => Bias::Each,
+                            BiasKind::Position | BiasKind::Tile => Bias::Each,
                             BiasKind::Shared | BiasKind::Sequence => Bias::One,
                         };
                         Some((id, by))
@@ -8396,6 +8405,7 @@ pub mod module {
                     let col = match bias {
                         Some((_, BiasKind::Position)) => tr,
                         Some((_, BiasKind::Sequence)) => i / kv,
+                        Some((_, BiasKind::Tile)) => i / kv * 32,
                         _ => 0,
                     };
                     blocks.extend((0..l).step_by(lb).map(|at| Block {
