@@ -957,6 +957,14 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
         }
         self.hybrid.set_state(state);
     }
+
+    /// The DeltaNets' and the n-gram layer's. The indexers' keys and group keys hold a row a
+    /// position and a group.
+    fn running(&self) -> Vec<usize> {
+        let mut running = self.hybrid.running();
+        running.extend(self.ple.iter().map(|_| self.state().len() - 1));
+        running
+    }
 }
 
 impl<B: Backend> Qwen4<B> {

@@ -18,9 +18,10 @@ use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTe
 
 use crate::generate::{
     check_request, check_sampler, chunk_inputs, clear_unprotected_programs, float, float_input,
-    greedy, host_rows, host_tensor, ids, index, input, logits, noted, padded, schedule, token,
-    try_read, with_chunk_reuse, CatchUp, Chunk, Draws, FixedShapeCache, FixedShapeDecoder,
-    GenerateError, Generation, Key, SampledChoices, Sampler, Shapes, Tokens, TracedBackend,
+    greedy, host_rows, host_tensor, ids, index, input, keeps, logits, noted, padded, schedule_from,
+    sequence, token, try_read, with_chunk_reuse, CatchUp, Chunk, Draws, FixedShapeCache,
+    FixedShapeDecoder, GenerateError, Generation, Kept, Key, SampledChoices, Sampler, Shapes,
+    Tokens, TracedBackend,
 };
 
 /// One stage of one chunk.
@@ -280,6 +281,8 @@ struct Stage<'m, M: FixedShapeDecoder<B>, B: TracedBackend> {
     _cache: M::Cache,
     set: SharedStateTraces<Key>,
     catch_up: RefCell<CatchUp>,
+    /// Where its cache can be gone on from: the same positions on both stages.
+    kept: RefCell<Kept>,
     /// The second stage's streams a hop writes, by a chunk's rows (`None`: a step's one row):
     /// the input buffer of every trace of that many.
     taken: BTreeMap<Option<usize>, TtTensor>,
@@ -434,12 +437,47 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// Feed `prompt` from position 0: the logits after its last token.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
-        logits(self.prompt(prompt, &[0], None)?)
+        logits(self.prompt(prompt, 0, &[0], None)?)
+    }
+
+    /// As [`crate::generate::TracedGenerator::resumes`].
+    pub fn resumes(&self, common: usize) -> usize {
+        let largest = self.shapes.largest_chunk();
+        let [a, b] = [0, 1].map(|s| self.stages[s].kept.borrow().resumes(common, largest));
+        // They differ where a prompt failed between the two.
+        match a == b {
+            true => a,
+            false => 0,
+        }
+    }
+
+    /// As [`crate::generate::TracedGenerator::prefill_on`], the chunks of `tokens` overlapped as a
+    /// prompt's: the fewer the calls a prompt is fed in, the more of them overlap.
+    pub fn prefill_on(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        pick: Option<(&Sampler, &mut Draws)>,
+    ) -> Result<Option<i32>, GenerateError> {
+        let Some((sampler, draws)) = pick else {
+            self.prompt(tokens, start, &[], None)?;
+            return Ok(None);
+        };
+        check_sampler(sampler)?;
+        if !sampler.draws() {
+            return token(self.prompt(tokens, start, &[1], None)?).map(Some);
+        }
+        self.prompt(tokens, start, &[], None)?;
+        let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
+        let last = *chunks.last().expect("a prompt has a chunk");
+        let len = self.shapes.chunk_len(last);
+        self.choose(Key::Chunk { c: last.c, len }, sampler, draws)
+            .map(Some)
     }
 
     /// Feed `prompt` from position 0: the greedy token after its last, chosen on the card.
     pub fn prefill_token(&self, prompt: &[i32]) -> Result<i32, GenerateError> {
-        token(self.prompt(prompt, &[1], None)?)
+        token(self.prompt(prompt, 0, &[1], None)?)
     }
 
     /// [`Self::prefill`] in the slots of `plan`, whatever it would compute ([`Schedule::check`] is the
@@ -450,7 +488,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         prompt: &[i32],
         plan: Schedule,
     ) -> Result<Vec<f32>, GenerateError> {
-        logits(self.prompt(prompt, &[0], Some(plan))?)
+        logits(self.prompt(prompt, 0, &[0], Some(plan))?)
     }
 
     /// One token at `position`, every earlier one already fed: the logits after it.
@@ -472,15 +510,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        check_sampler(sampler)?;
-        if !sampler.draws() {
-            return self.prefill_token(prompt);
-        }
-        self.prompt(prompt, &[], None)?;
-        let chunks = schedule(prompt.len(), &self.shapes.chunks);
-        let last = *chunks.last().expect("a prompt has a chunk");
-        let len = self.shapes.chunk_len(last);
-        self.choose(Key::Chunk { c: last.c, len }, sampler, draws)
+        let picked = self.prefill_on(prompt, 0, Some((sampler, draws)))?;
+        Ok(picked.expect("a prompt has a chunk"))
     }
 
     /// [`Self::decode_token`] choosing by `sampler` ([`Self::prefill_token_with`]).
@@ -540,17 +571,32 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(out)
     }
 
-    /// A prompt through both stages, as [`Schedule`] orders its chunks: outputs `which` of the last
-    /// chunk's last stage. `plan`: a gate's schedule instead.
+    /// `tokens` from position `start` on ([`Self::prefill_on`]) through both stages, as [`Schedule`]
+    /// orders their chunks: outputs `which` of the last chunk's last stage. `plan`: a gate's schedule
+    /// instead.
     fn prompt(
         &self,
-        prompt: &[i32],
+        tokens: &[i32],
+        start: usize,
         which: &[usize],
         plan: Option<Schedule>,
     ) -> Result<Vec<OutputPayload>, GenerateError> {
-        check_request(prompt, 1, self.shapes.max_len)?;
+        // Until every token is fed, the sequence is the one before `start`.
+        let whole = {
+            let mut history = self.history.lock().unwrap();
+            let whole = sequence(&history, tokens, start, &self.shapes)?;
+            history.truncate(start);
+            whole
+        };
+        let prompt = &whole[..];
         self.stages[0].model.prefetch_host_rows(prompt);
-        let chunks = schedule(prompt.len(), &self.shapes.chunks);
+        for stage in &self.stages {
+            let mut kept = stage.kept.borrow_mut();
+            kept.go_to(&stage.set, start)?;
+            kept.leave();
+        }
+        let largest = self.shapes.largest_chunk();
+        let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
         let plan = plan.unwrap_or_else(|| Schedule::new(&[0, 1], chunks.len()));
         self.times.borrow_mut().clear();
         let model = self.stages[0].model;
@@ -585,10 +631,19 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                     })
                 });
                 out = self.slot(passes, which, t0)?.or(out);
+                // Between two slots: the next runs each stage's next chunk over the state.
+                for v in slot.iter().flatten() {
+                    let (stage, chunk) = (&self.stages[v.stage], chunks[v.chunk]);
+                    stage.kept.borrow_mut().arrived(
+                        &stage.set,
+                        chunk.start + chunk.n,
+                        keeps(&chunks, v.chunk, largest),
+                    )?;
+                }
             }
             Ok::<_, GenerateError>(out)
         })?;
-        *self.history.lock().unwrap() = prompt.to_vec();
+        *self.history.lock().unwrap() = whole;
         Ok(out.expect("a prompt has a chunk"))
     }
 
@@ -604,6 +659,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 needed: position + 1,
                 max_len: self.shapes.max_len,
             });
+        }
+        for stage in &self.stages {
+            stage.kept.borrow_mut().leave();
         }
         let t0 = Instant::now();
         let key = Key::Step(self.shapes.step_len(position));
@@ -759,6 +817,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             (std::any::type_name::<M>(), model as *const M as usize, s).hash(&mut h);
             h.finish()
         });
+        let kept = Kept::new::<B, _>(&cache, device);
         let taken: BTreeMap<_, _> = entered.iter().map(|(&c, x)| (c, float_input(x))).collect();
         let capture = |set: &mut SharedStateTraces<Key>, key: Key| {
             let fed = tokens(key);
@@ -813,6 +872,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             _cache: cache,
             set,
             catch_up: RefCell::new(CatchUp::new(past)),
+            kept: RefCell::new(kept),
             taken,
         })
     }
@@ -1149,6 +1209,9 @@ mod tests {
             }
             fn set_state(&mut self, state: Vec<Tensor<TtBackend, 4>>) {
                 self.state = state;
+            }
+            fn running(&self) -> Vec<usize> {
+                Vec::new()
             }
         }
 

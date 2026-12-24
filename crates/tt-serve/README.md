@@ -51,11 +51,13 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
   `stream: true` sends server-sent events ending in `data: [DONE]`; `usage` and `finish_reason`
   (`stop`, `length`) as OpenAI's.
 - **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
-  A prompt that begins with the last one it read (a conversation's next turn, with nobody else's prompt in between) is read
-  from the last whole chunk they share.
   A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
-  the replies beside it and does not stop them. **Every other model takes one request at a time**, queued. Each prompt
-  is prefilled from position 0. A client that leaves a stream cancels its request at the next token.
+  the replies beside it and does not stop them. **Every other model takes one request at a time**, queued.
+  A client that leaves a stream cancels its request at the next token.
+- **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the last
+  whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the new
+  message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps one, which another conversation's
+  prompt in between starts over. Send the earlier messages unchanged.
 - **Sampling:** `temperature`, `top_p`, `top_k` (an extension), `seed`; `temperature: 0` is greedy.
   The choice runs on the card and is captured as a trace after each step trace's first sampled
   pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,
@@ -75,8 +77,8 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
 | Module | What it is |
 |---|---|
 | `text` | The checkpoint's tokenizer (`tokenizers`) and chat template (`minijinja`, rendered as `transformers` renders it), end ids and stop strings, a reply routed into content and reasoning by token id, an incremental detokenizer that never splits a character. |
-| `engine` | `Decoder` (what the loop needs of a generator; `TracedGenerator` and the two-card `TracedPipeline` implement it), `Job` / `Event`, and the loop: prefill, decode a token a step, stop on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
-| `slots` | `SlotDecoder` and the scheduler of several requests at once: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them. |
+| `slots` | `SlotDecoder` and the loop: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them; a reply ends on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
+| `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. |
 
@@ -86,8 +88,8 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
   replies routed by field, Qwen's thinking switch (needs `--features weights` and the fetched files).
   Qwen4's ids are its own chat encoder's, in `tests/qwen4_chat_ids.json`, written by
   `uv run crates/tt-serve/reference/qwen4_chat.py`.
-- `tests/http_api.rs`: the API and the engine loop over a canned decoder (no card).
-- `slots`' own tests: the scheduler over a scripted decoder and clock (no card).
+- `tests/http_api.rs`: the API and the loop over a canned decoder (no card).
+- `slots`' and `engine`'s own tests: the loop over scripted decoders and a clock (no card).
 - Silicon, in `tt-tests` (`tests/silicon_serve.rs`): SmolLM2-1.7B on card 0 (`SMOKE`), the 1.7B on two
   cards (sampled choices bit for bit the one-card oracle's), Inkling 2 Mini on two cards, Qwen4-35B-A3B as a
   pipeline over two; each also checks the captured sampled choices against the same choices run eagerly.
