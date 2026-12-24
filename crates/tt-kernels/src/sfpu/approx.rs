@@ -44,7 +44,7 @@
 //! (a `REPLAY` counts its body). `step145_approx_math` prints the table; the
 //! silicon-only `approx_per_tile_saving` in `silicon_perf` measures the time.
 
-use super::kernel::{A_ROW, OUT_ROW};
+use super::kernel::{A_ROW, B_ROW, OUT_ROW};
 use super::ops::kind_sfpu;
 use super::{Cond, ConfigLReg, Format, LReg, Program};
 use crate::code::Code;
@@ -77,9 +77,12 @@ pub mod kind {
     pub const TANH: u32 = 0x1d4;
     /// `0.5 a (1 + erf(a / sqrt 2))`, within [`super::gelu_approx_bound`].
     pub const GELU: u32 = 0x1d5;
+    /// `a sigmoid(a) b`, [`super::SILU_MUL_APPROX_BOUND`]. No mode picks it (it is not of
+    /// [`super::TWINS`]): the caller of an op whose result is rounded to BF16 names it.
+    pub const SILU_MUL: u32 = 0x1d6;
     /// The first and last Approx kind.
     pub const FIRST: u32 = EXP;
-    pub const LAST: u32 = GELU;
+    pub const LAST: u32 = SILU_MUL;
 }
 
 /// Whether `kind` is one of this module's programs.
@@ -281,6 +284,11 @@ pub const RECIP_RANGE_BITS: u32 = 0x7680_0000;
 /// (`x < 0`): `8.05e-5 + 3.15e-5 + 3u (1.8e-7) = 1.12e-4`.
 /// `±inf` give `1` and `0`, a NaN stays one; from `x = -87` the result is `0`.
 pub const SIGMOID_APPROX_BOUND: f64 = 1.13e-4;
+
+/// [`silu_mul_code`]'s derived bound, relative to `x sigmoid(x) y`: the logistic's and the two
+/// products' roundings, `1.13e-4 + 2u (1.2e-7)`. A BF16 result's own rounding is `2^-9 = 1.95e-3`.
+/// Special values are the products': a NaN operand gives one, and so does `-inf` (`-inf * 0`).
+pub const SILU_MUL_APPROX_BOUND: f64 = 1.132e-4;
 
 /// [`tanh_body`]'s derived bound, relative.
 ///
@@ -504,6 +512,26 @@ fn sigmoid_code() -> Code {
     )
 }
 
+/// `x sigmoid(x) y`, the products in `ops::kind_sfpu::SILU_MUL`'s order.
+fn silu_mul_code() -> Code {
+    use LReg as R;
+    let mut p = Program::new();
+    p.constant(C0, bits(EXP_COEFFS[3]));
+    p.constant(C1, bits(EXP_COEFFS[2]));
+    p.for_each_row_group(64, |p, o| {
+        p.load(R::L0, Format::Fp32, A_ROW + o);
+        p.abs(R::L0, R::L1);
+        p.neg(R::L1, R::L1);
+        let scratch = [R::L3, R::L4, R::L5, R::L6, R::L7];
+        logistic(p, R::L0, R::L1, R::L2, scratch, R::L7);
+        p.mul(R::L0, R::L7, R::L2);
+        p.load(R::L1, Format::Fp32, B_ROW + o);
+        p.mul(R::L2, R::L1, R::L2);
+        p.store(R::L2, Format::Fp32, OUT_ROW + o);
+    });
+    p.finish_code()
+}
+
 /// `tanh x` of `x` (`L0`) into `L7`; `LReg[13]`, `LReg[14]` hold `b3`, `b2`.
 fn tanh_body(p: &mut Program) {
     use LReg as R;
@@ -586,7 +614,7 @@ fn gelu_code() -> Code {
     )
 }
 
-/// The Approx program for `kind`, if it is one of [`TWINS`]' second column.
+/// The Approx program for `kind`, if it is one of this module's.
 pub fn code(kind: u32) -> Option<Code> {
     Some(match kind {
         kind::EXP => exp_code(),
@@ -595,6 +623,7 @@ pub fn code(kind: u32) -> Option<Code> {
         kind::SIGMOID => sigmoid_code(),
         kind::TANH => tanh_code(),
         kind::GELU => gelu_code(),
+        kind::SILU_MUL => silu_mul_code(),
         _ => return None,
     })
 }
@@ -927,6 +956,64 @@ mod tests {
         }
     }
 
+    /// Against f64, with its special values, and in well under half `SILU_MUL`'s instructions.
+    #[test]
+    fn silu_mul_is_within_its_bound_and_shorter() {
+        let mut x = linspace(-86.0, 86.0, 80_000);
+        x.extend(linspace(-1.0, 1.0, 20_000));
+        let y: Vec<f32> = (0..x.len()).map(|i| (i % 37) as f32 * 0.31 - 5.0).collect();
+        let (rows, cols) = (x.len().div_ceil(256), 256);
+        let whole = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.resize(rows * cols, 1.0);
+            v
+        };
+        let run = |x: &[f32], y: &[f32], rows, cols| {
+            reference(kind::SILU_MUL, 0.0, x, Some(y), rows, cols)
+        };
+        let got = run(&whole(&x), &whole(&y), rows, cols);
+        let mut worst = 0.0f64;
+        for ((&x, &y), &got) in x.iter().zip(&y).zip(&got) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let want = x / (1.0 + (-x).exp()) * y;
+            if want.abs() > f64::from(f32::MIN_POSITIVE) {
+                worst = worst.max(((f64::from(got) - want) / want).abs());
+            } else {
+                assert!(got.abs() <= f32::MIN_POSITIVE, "{x} {y}: {got}");
+            }
+        }
+        assert!(worst <= SILU_MUL_APPROX_BOUND, "{worst:e}");
+        assert!(worst > SILU_MUL_APPROX_BOUND / 4.0, "{worst:e}");
+
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let xs = [0.0, -0.0, inf, -inf, nan, -nan, 1.0, 1.0, -100.0, 1e-40];
+        let ys = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, nan, -inf, 3.0, 1.0];
+        let at = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.resize(32 * 32, 1.0);
+            v
+        };
+        let approx = run(&at(&xs), &at(&ys), 32, 32);
+        let precise = reference(kind_sfpu::SILU_MUL, 0.0, &at(&xs), Some(&at(&ys)), 32, 32);
+        for i in 0..xs.len() {
+            let (a, p) = (approx[i], precise[i]);
+            assert!(
+                a == p || a.is_nan() && p.is_nan(),
+                "{} {}: {a} {p}",
+                xs[i],
+                ys[i]
+            );
+        }
+
+        let count = |kind| {
+            let (_, code) = ops::code_for(kind, [0.0; 2], ops::Broadcast::None).unwrap();
+            instructions_per_tile(&code.expand())
+        };
+        let [precise, approx] = [kind_sfpu::SILU_MUL, kind::SILU_MUL].map(count);
+        println!("silu_mul: {precise} instructions a tile, {approx} within the bound");
+        assert!(2 * approx < precise, "{precise} {approx}");
+    }
+
     #[test]
     fn sigmoid_is_within_its_bound() {
         let mut xs = linspace(-87.0, 87.0, 80_000);
@@ -981,7 +1068,7 @@ mod tests {
         let denorm = f32::from_bits(0x0000_1234);
         let is = |kind: u32, x: f32| run(kind, &[x])[0];
         let bits = |kind: u32, x: f32| is(kind, x).to_bits();
-        for k in kind::FIRST..=kind::LAST {
+        for (_, k) in TWINS {
             for n in nans {
                 assert!(is(k, f32::from_bits(n)).is_nan(), "kind {k:#x}({n:#x})");
             }

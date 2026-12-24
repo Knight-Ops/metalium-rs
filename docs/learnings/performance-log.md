@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: 12.64 -> 7.22 ms over 66,240 keys, 27.86 over 263,040 (the old kernel's time there in doubt: 40.65 or 49.11); a race in the sharing found and gated; BFP8 keys and values measured, not built |
 | [Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept](#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards, a step 56.67 -> 53.08 ms (-6.3%), prefill unchanged, a text predicted as well |
 | [Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept](#qwen4-35b-a3b-a-prompt-chunk-reads-its-chosen-blocks-alone-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 8,192 tokens through four layers at 131,072 positions 2,952 -> 1,026 ms; caches under 16,384 positions keep the mask; the whole model's likelihood unchanged within its error |
@@ -329,6 +330,31 @@ The chronology is the [Change log](#change-log).
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept (2026-12-24, cards 0 and 1)
+
+The whole model over two cards, tensor parallel, performance contract (BF16 activations, BFP8 weights, HiFi2), 263,040 positions a slot, four
+slots, traced (`silicon_glimmer_long::glimmer_reads_a_prompt_that_fills_its_caches`, new). The prompt is this log with three facts put
+into it at 10%, 50% and 90%; both replies hold all three. One run an arm:
+
+| | before, `1798077606` | after, `1798115367` | |
+|---|--:|--:|--:|
+| the prompt read | 261,770 tokens, 250.4 s | 262,028 tokens, **207.6 s** | -17% |
+| a chunk of 960 from below 17,280 | 526.1 ms | **507.3** | -3.6% |
+| from 17,280 to 66,240 (three parts) | 623.3-629.6 | **570.0-570.4** | -9% |
+| past 66,240 (twelve parts) | 1,021.9-1,027.6 | **829.3-832.3** | -19% |
+| a step, every slot full | 76.73 | **73.70** | -3.9% |
+| a commit of the prompt | 1,359.7 | 1,352.2 | |
+| GDDR left a card | 1.890 GB | 1.200 | |
+
+After has both the attention's shared reads (next section) and the shorter `silu_mul`; the two were not run apart at this size. Four layers
+of both cards still match burn-flex past the window: correlation 0.999902 the least of seven rows.
+
+**`silu_mul`** (`y = silu(a) b`, BF16 out, performance contract only) ran `silu`'s F32 program. Its own (`sfpu::approx::kind::SILU_MUL`)
+takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relative) of the exact value before the result is rounded
+(`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
+`1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
+(`1798093708`) -> **33.52 ms** (`1798109292`).
+
 ## Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept (2026-12-24, card 0)
 
 `attention_bounded` alone (`silicon_bench_attention_bounded`, new), 16 heads of 128, 120 units, traced. Performance contract: BF16 keys
@@ -399,7 +425,7 @@ results were not checked whole:
 - Limits: the kernel and burn-tt take one dtype an op, so a BF16 chunk beside a BFP8 cache does not run; `attention_bounded_rows` takes F32 and
   BF16 only; a transposed gather refuses BFP. The kernel change was taken out again.
 
-Not run: the whole model, on one card or two.
+The whole model: the section above.
 
 ## Change log
 
