@@ -3,7 +3,8 @@
 //! tokenised here gives the same ids; a reply's ids stream into the same text `transformers`
 //! decodes, by field. Qwen4's ids are its own chat encoder's (`qwen4_chat_ids.json`, written by
 //! `reference/qwen4_chat.py`), Muse Glimmer's `transformers`' (`glimmer_chat_ids.json`, written by
-//! `reference/glimmer_chat.py`).
+//! `reference/glimmer_chat.py`), as are the prompts and replies that hold tool calls
+//! (`tool_chat_ids.json`, by `reference/tool_chat.py`) of every model but Qwen4.
 //!
 //! Reads the pinned tokenizers: `cargo xtask fetch-weights --model <name>`, then
 //! `cargo test -p tt-serve --features weights`.
@@ -11,7 +12,8 @@
 use serde_json::{json, Map, Value};
 use tt_models::prompt_sets::{inkling_2_mini, smollm2_1_7b};
 use tt_serve::models::Model;
-use tt_serve::text::{Delta, Family, Text};
+use tt_serve::text::{Delta, Family, Reply, Text};
+use tt_serve::tools::ToolCall;
 
 fn open(m: Model) -> Text {
     Text::open(&m.dir(), m.family())
@@ -33,17 +35,22 @@ fn ids(text: &Text, chat: &str, vars: &Map<String, Value>) -> Vec<i32> {
 
 /// A reply's ids streamed through `text`'s parser, the fields joined.
 fn streamed(text: &Text, prompt: &[u32], reply: &[u32]) -> Delta {
-    let mut r = text.reply(prompt);
+    replied(&mut text.reply(prompt), reply)
+}
+
+/// The reply `ids` pushed one at a time through `r`, the fields joined.
+fn replied(r: &mut Reply<'_>, ids: &[u32]) -> Delta {
     let mut all = Delta::default();
-    for &id in reply {
-        let d = r.push(id).unwrap();
+    let mut add = |d: Delta| {
         assert!(!d.content.contains('\u{FFFD}') && !d.reasoning.contains('\u{FFFD}'));
         all.content.push_str(&d.content);
         all.reasoning.push_str(&d.reasoning);
+        all.calls.extend(d.calls);
+    };
+    for &id in ids {
+        add(r.push(id).unwrap());
     }
-    let d = r.finish().unwrap();
-    all.content.push_str(&d.content);
-    all.reasoning.push_str(&d.reasoning);
+    add(r.finish().unwrap());
     all
 }
 
@@ -211,14 +218,18 @@ fn qwen_s_template_refuses_what_it_refuses() {
 fn qwen4_s_prompts_are_its_own_encoder_s_ids() {
     let text = open(Model::Qwen4_35bA3b);
     let cases: Vec<Value> = serde_json::from_str(include_str!("qwen4_chat_ids.json")).unwrap();
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 18);
     let mut flat_differs = Vec::new();
     for c in &cases {
         let messages = c["messages"].as_array().unwrap();
         let vars = c["vars"].as_object().unwrap();
         let want: Vec<u32> = serde_json::from_value(c["ids"].clone()).unwrap();
-        let got = text.chat_ids(messages, vars).unwrap();
+        let tools = c["tools"].as_array().cloned().unwrap_or_default();
+        let got = text.chat_ids_with(messages, &tools, vars).unwrap();
         assert_eq!(got, want, "{}", c["name"]);
+        if messages.iter().any(|m| m["tool_calls"].is_array()) || !tools.is_empty() {
+            continue;
+        }
         // The control: the template's one string, tokenised whole.
         let flat = text.chat_prompt(messages, None, vars).unwrap();
         if text.encode(&flat).unwrap() != want {
@@ -347,8 +358,8 @@ fn glimmer_refuses_by_name_what_its_template_would_take_wrongly() {
             "content",
         ),
         (
-            json!({"role": "assistant", "tool_calls": [{"function": {"name": "f"}}]}),
-            "tool_calls",
+            json!({"role": "assistant", "tool_calls": [{"function": {"arguments": "{}"}}]}),
+            "name",
         ),
         (json!({"role": "tool", "content": "x"}), "tool"),
     ] {
@@ -424,4 +435,138 @@ fn a_raw_prompt_starts_as_the_model_s_tokenizer_starts_it() {
         glimmer().raw_ids("The capital of France is").unwrap(),
         [200_000, 954, 7963, 323, 11698, 373]
     );
+}
+
+/// The JSON OpenAI's API gives for a reply's calls, their arguments read.
+fn calls(d: &Delta) -> Value {
+    let one = |c: &ToolCall| {
+        let arguments: Value = serde_json::from_str(&c.arguments).unwrap();
+        json!({"type": "function", "function": {"name": c.name, "arguments": arguments}})
+    };
+    d.calls.iter().map(one).collect()
+}
+
+/// Every model's prompts that declare and call tools are HuggingFace's ids, and its reply with two
+/// calls HuggingFace's message.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/{qwen3.5-4b,inkling-2-mini,muse-glimmer-1.5}"
+)]
+fn tool_calls_are_huggingface_s() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("tool_chat_ids.json")).unwrap();
+    let mut replies = 0;
+    for (name, family) in [
+        ("qwen3.5-4b", Family::Think),
+        ("inkling-2-mini", Family::Channels),
+        ("muse-glimmer-1.5", Family::Recipients),
+    ] {
+        let file = tt_models::load::weights_path(name);
+        let text = Text::open(file.parent().unwrap(), family).unwrap();
+        let cases: Vec<&Value> = cases.iter().filter(|c| c["model"] == name).collect();
+        assert_eq!(cases.len(), 6, "{name}");
+        for c in &cases {
+            let ids: Vec<u32> = serde_json::from_value(c["ids"].clone()).unwrap();
+            let tools = c["tools"].as_array().unwrap();
+            let Some(messages) = c["messages"].as_array() else {
+                // The reply, to the prompt of the case before it.
+                let prompt: Vec<u32> = serde_json::from_value(cases[4]["ids"].clone()).unwrap();
+                let got = replied(&mut text.reply_with(&prompt, tools), &ids);
+                assert_eq!(got.reasoning.trim_end(), "I read it.", "{name}");
+                assert_eq!(got.content.trim_end(), "I'll look.", "{name}");
+                let want = match name {
+                    // Its checkpoint does not say how a reply is read: Inkling's says the same.
+                    "qwen3.5-4b" => &json!([
+                        {"type": "function", "function": {"name": "read_file",
+                            "arguments": {"path": "x.rs", "lines": [1, 2]}}},
+                        {"type": "function", "function": {"name": "bash",
+                            "arguments": {"command": "ls \"$HOME\"\n | wc"}}},
+                    ]),
+                    _ => &c["message"]["tool_calls"],
+                };
+                assert_eq!(&calls(&got), want, "{name}");
+                assert_eq!(
+                    got.calls.iter().map(|c| c.index).collect::<Vec<_>>(),
+                    [0, 1]
+                );
+                // With no tools declared nothing is a call.
+                assert!(replied(&mut text.reply(&prompt), &ids).calls.is_empty());
+                replies += 1;
+                continue;
+            };
+            let vars = c["vars"].as_object().unwrap();
+            let got = text.chat_ids_with(messages, tools, vars).unwrap();
+            assert!(
+                got == ids,
+                "{name}, {}: not HuggingFace's\n{}\nagainst\n{}",
+                c["name"],
+                text.decode(&got).unwrap(),
+                text.decode(&ids).unwrap()
+            );
+            // OpenAI's arguments are JSON in a string: the same prompt.
+            let mut written = messages.clone();
+            for m in &mut written {
+                for call in m["tool_calls"].as_array_mut().into_iter().flatten() {
+                    let a = call["function"]["arguments"].to_string();
+                    call["function"]["arguments"] = a.into();
+                }
+            }
+            assert_eq!(text.chat_ids_with(&written, tools, vars).unwrap(), ids);
+        }
+    }
+    assert_eq!(replies, 3);
+}
+
+/// Qwen4's reply: calls are read by the tools' schemas, what is no call is text, and the call's own ids
+/// go back into the next prompt as they were.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/qwen4-35b-a3b"
+)]
+fn qwen4_s_calls_are_read_and_written_back() {
+    let text = open(Model::Qwen4_35bA3b);
+    let parameters = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+    let tools =
+        [json!({"type": "function", "function": {"name": "read", "parameters": parameters}})];
+    let vars = Map::new();
+    let prompt = text.chat_ids_with(&user("Read 7"), &tools, &vars).unwrap();
+    let markup = "<tool_call>\n<function=read>\n<parameter=path>\n7\n</parameter>\n</function>\n</tool_call>";
+    let said = format!("Maybe <tool_call>?</think>I look.{markup}{markup}");
+    let ids = text.encode(&said).unwrap();
+    let got = replied(&mut text.reply_with(&prompt, &tools), &ids);
+    assert_eq!(got.content, "I look.");
+    assert_eq!(got.reasoning, "Maybe ?");
+    let call =
+        json!({"type": "function", "function": {"name": "read", "arguments": {"path": "7"}}});
+    assert_eq!(calls(&got), json!([call, call]));
+
+    // The next turn's prompt begins with this one and its reply, id for id.
+    let clean = format!("I think.</think>I look.{markup}");
+    let ids = text.encode(&clean).unwrap();
+    let got = replied(&mut text.reply_with(&prompt, &tools), &ids);
+    let call = json!({"id": "1", "type": "function",
+        "function": {"name": "read", "arguments": got.calls[0].arguments}});
+    let mut messages = user("Read 7");
+    messages.push(json!({"role": "assistant", "content": got.content,
+        "reasoning_content": got.reasoning, "tool_calls": [call]}));
+    messages.push(json!({"role": "tool", "tool_call_id": "1", "content": "seven"}));
+    let next = text.chat_ids_with(&messages, &tools, &vars).unwrap();
+    assert!(next.starts_with(&[prompt.clone(), ids].concat()));
+
+    // Markup that is no call, and a call cut short, are what was said.
+    for (said, content) in [
+        (
+            "</think><tool_call>\nread(7)\n</tool_call>ok",
+            "<tool_call>\nread(7)\n</tool_call>ok",
+        ),
+        (
+            "</think>a<tool_call>\n<function=read>\n<par",
+            "a<tool_call>\n<function=read>\n<par",
+        ),
+    ] {
+        let ids = text.encode(said).unwrap();
+        let got = replied(&mut text.reply_with(&prompt, &tools), &ids);
+        assert_eq!((got.content.as_str(), got.calls.len()), (content, 0));
+    }
 }

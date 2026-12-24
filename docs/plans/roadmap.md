@@ -248,8 +248,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
 - [x] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md)): on two cards, tensor parallel, BFP8,
   served by `tt-serve` to four users of 262,144 positions each (2026-12-23). GQA attends without copying K/V, sliding
-  layers keep a ring. Conversations taking turns go on from their slots. Open: its speed against the floors
-  (the plan's "Next: speed"), long prompts near 262,144 tokens, drafting.
+  layers keep a ring. Conversations taking turns go on from their slots. A prompt of 262,028 tokens is read in 207.6 s and
+  asked about (2026-12-24). Open: its speed against the floors (the plan's "Next: speed"), accuracy at long context, drafting.
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
@@ -302,6 +302,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 - [ ] **`TracedTrainingStep` for any Burn training loop** (auto-capture, W6) and trace segmentation for steps that overflow the 240 KiB program cache ([traced-execution.md](traced-execution.md) §8.1; one tile overflowed it on 2026-10-21).
 - [ ] **The first traced step costs 0.5-23 s** (MNIST 3.4 s, BF16 23 s): the measured block choice (`9977ad8`) times each product's candidates at capture. Since 2026-11-14 it times more candidates: three climbs, and near ties three times, which adds ~65 s to the 1.7B bench's captures. Build time is not a target, but a fine-tuning run's first step should not dominate a short run.
   - [x] The choices kept across processes (2026-12-07, [startup-cache.md](startup-cache.md) Phase 1): block and one-row-tile choices in `blocks/<fingerprint>.tsv` under the cache root, read back at `Session::enable_dram`. Qwen4's first four layers: build 120.3 -> 55.7 s warm, the same logits' distance.
+  - [ ] And a product's fastest candidates across builds of the kernels (2026-12-24, [startup-cache.md](startup-cache.md) Phase 1a): another build times those alone while each takes the time it took, and searches in full otherwise. Built and gated on ttsim; not timed on cards.
   - [ ] Measure the first traced step cold and warm (MNIST, BF16, the 1.7B bench).
   - [ ] The choice is timed by the host's clock, so a loaded host can change it: take it from the card's stamps, or repeat it when the host is loaded.
 - [ ] **`tt-mnist --fusion` panics** in burn-fusion (`Should have handle for tensor`, `ordering.rs:65` index out of bounds), on one tile and eager too, at `3e4cefd`; no gate runs it. Bisect, fix, and add a smoke entry.

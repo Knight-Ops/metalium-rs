@@ -6255,6 +6255,68 @@ pub fn forget_measured() {
         d.blocks.clear();
         d.thin.clear();
     }
+    crate::shortlist::forget();
+}
+
+/// The candidates an earlier build's search of `q` among `candidates` kept, with their times, us
+/// ([`crate::shortlist`]).
+pub(crate) fn shortlisted(
+    q: &BlockQuestion,
+    candidates: &[BlockChoice],
+) -> Option<Vec<(BlockChoice, f64)>> {
+    crate::shortlist::kept(&format!("B {q:?}"), among_blocks(candidates))?
+        .iter()
+        .map(|(c, us)| Some((decode_choice(c)??, *us)))
+        .collect()
+}
+
+/// Keep the fastest of `timed`, a full search of `q` among `candidates` ([`shortlisted`]).
+pub(crate) fn note_shortlist(
+    q: &BlockQuestion,
+    candidates: &[BlockChoice],
+    timed: &[(BlockChoice, f64)],
+) {
+    let best = crate::shortlist::best(timed, |c| std::mem::discriminant(&c.reuse));
+    crate::shortlist::keep(
+        format!("B {q:?}"),
+        among_blocks(candidates),
+        best.iter()
+            .map(|&(c, us)| (encode_choice(Some(c)), us))
+            .collect(),
+    );
+}
+
+fn among_blocks(candidates: &[BlockChoice]) -> u64 {
+    crate::shortlist::among(candidates.iter().map(|&c| encode_choice(Some(c))))
+}
+
+/// [`shortlisted`], of a one-tile-row product.
+pub(crate) fn thin_shortlisted(
+    q: &ThinQuestion,
+    candidates: &[Option<ThinChoice>],
+) -> Option<ThinTrials> {
+    crate::shortlist::kept(&format!("T {q:?}"), among_thin(candidates))?
+        .iter()
+        .map(|(c, us)| Some((decode_thin(c)?, *us)))
+        .collect()
+}
+
+/// [`note_shortlist`], of a one-tile-row product.
+pub(crate) fn note_thin_shortlist(
+    q: &ThinQuestion,
+    candidates: &[Option<ThinChoice>],
+    timed: &ThinTrials,
+) {
+    let best = crate::shortlist::best(timed, |c| c.map(|c| std::mem::discriminant(&c)));
+    crate::shortlist::keep(
+        format!("T {q:?}"),
+        among_thin(candidates),
+        best.iter().map(|&(c, us)| (encode_thin(c), us)).collect(),
+    );
+}
+
+fn among_thin(candidates: &[Option<ThinChoice>]) -> u64 {
+    crate::shortlist::among(candidates.iter().map(|&c| encode_thin(c)))
 }
 
 /// The measured choices kept on disk across processes ([`use_block_cache`]), keyed by each
@@ -13056,7 +13118,7 @@ impl Eltwise {
             GELU_BACKWARD | SIGMOID_BACKWARD | LOG_SIGMOID_BACKWARD => b_zero,
             // `0 * 0.5`, then times `y`.
             SILU => true,
-            SILU_MUL => b_zero,
+            SILU_MUL | crate::sfpu::approx::kind::SILU_MUL => b_zero,
             // `atan2(+0, +0) = +0`.
             ATAN2 => b_zero,
             // `((0 % s) + s) % s` is a zero (the sign of `s`) for a

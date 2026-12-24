@@ -1433,7 +1433,8 @@ pub(crate) fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
 
 /// Greedy decoding with `model`'s fixed-shape steps, eagerly: the prompt fed as
 /// [`schedule`] says, then a step a token, in `shapes`. What a [`TracedGenerator`] with the same
-/// shapes computes, op for op.
+/// shapes computes, op for op, and so under the contract its traces are captured under: the model's
+/// ([`FixedShapeDecoder::numerics`]), else what is in force.
 pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     model: &M,
     prompt: &[i32],
@@ -1446,6 +1447,20 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
 
 /// [`generate_fixed`], and the cache it leaves.
 pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    prompt: &[i32],
+    steps: usize,
+    shapes: &Shapes,
+    device: &B::Device,
+) -> Result<(Generation, M::Cache), GenerateError> {
+    let run = || run_fixed(model, prompt, steps, shapes, device);
+    match model.numerics() {
+        Some(numerics) => burn_tt::with_numerics(numerics, run),
+        None => run(),
+    }
+}
+
+fn run_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     model: &M,
     prompt: &[i32],
     steps: usize,

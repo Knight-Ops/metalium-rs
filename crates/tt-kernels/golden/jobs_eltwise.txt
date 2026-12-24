@@ -796,6 +796,12 @@ case 0x1d5 s 0.5/2.0 [[37, 70]] units 3 Fresh twin false
 case 0x1d5 s 0.5/2.0 [[64, 128]] units 1 Off twin false
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
   jobs fb4ffc37
+case 0x1d6 s 0.5/2.0 [[37, 70], [37, 70]] units 3 Fresh twin false
+  out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
+  jobs 85426c91 456b41b7 d7361253
+case 0x1d6 s 0.5/2.0 [[64, 128], [64, 128]] units 1 Off twin false
+  out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 1
+  jobs 01a2edf4
 case 0x1f0 s 0.5/2.0 [[37, 70], [37, 70]] units 3 Fresh twin false
   out 37x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
   jobs fb8f73af ecae343e d6d2a5bc

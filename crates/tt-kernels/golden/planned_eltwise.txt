@@ -530,6 +530,10 @@ case 0x1d5 s 0.5/2.0 [[37, 70]] units 3 Fresh twin false
   planned top 0x24100 need 0x24100
 case 0x1d5 s 0.5/2.0 [[64, 128]] units 1 Off twin false
   planned top 0x30400 need 0x30400
+case 0x1d6 s 0.5/2.0 [[37, 70], [37, 70]] units 3 Fresh twin false
+  planned top 0x26180 need 0x26180
+case 0x1d6 s 0.5/2.0 [[64, 128], [64, 128]] units 1 Off twin false
+  planned top 0x38600 need 0x38600
 case 0x1f0 s 0.5/2.0 [[37, 70], [37, 70]] units 3 Fresh twin false
   planned top 0x26180 need 0x26180
 case 0x1f0 s 0.5/2.0 [[64, 128], [64, 128]] units 1 Off twin false

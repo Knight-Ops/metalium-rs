@@ -2216,7 +2216,7 @@ pub(crate) fn block_stream_kernel_subblocked(
 /// fraction of the words.
 ///
 /// [`datapath::tile_unpack_config`]: crate::datapath::tile_unpack_config
-fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
+pub(crate) fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
     let mut prior_words = ConfigWords::new();
     crate::datapath::tile_unpack_config(&mut prior_words, prior);
     let value = |w: &ConfigWords, a: u16| w.words().iter().find(|&&(x, _)| x == a).map(|&(_, v)| v);
@@ -2247,12 +2247,12 @@ fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) 
 ///
 /// [`datapath::src_thread_config`]: crate::datapath::src_thread_config
 /// [`datapath::thread_config`]: crate::datapath::thread_config
-fn src_set_ovrd(on: bool) -> Instruction {
+pub(crate) fn src_set_ovrd(on: bool) -> Instruction {
     crate::datapath::thread_entry(thread::SRCA_SET_SetOvrdWithAddr, u16::from(on))
 }
 
 /// `ZEROACC` sixteen-row blocks an FP32 tile's 64 rows take (eight FP32 rows each).
-const fn dst_tile_blocks() -> u32 {
+pub(crate) const fn dst_tile_blocks() -> u32 {
     TILE_DST_ROWS / 8
 }
 
@@ -3634,8 +3634,8 @@ pub fn tilize_into(
 /// bits) packed in `format` as the card's packer packs them (`tt_layout::bfp::pack_tiles`) into
 /// `out`, one every `stride` bytes:
 /// [`tilize_into`]'s threads, straight into the pinned buffer a packed upload sends from.
-pub fn pack_bfp_into(
-    get: &(impl Fn(usize) -> u32 + Sync),
+pub fn pack_bfp_into<'a>(
+    row: &(impl Fn(usize) -> &'a [f32] + Sync),
     rows: usize,
     cols: usize,
     tiles: std::ops::Range<usize>,
@@ -3646,7 +3646,7 @@ pub fn pack_bfp_into(
     let n = tiles.len();
     let threads = host_threads(n);
     if threads <= 1 {
-        return tt_layout::bfp::pack_tiles(get, rows, cols, tiles, format, out, stride);
+        return tt_layout::bfp::pack_tiles(row, rows, cols, tiles, format, out, stride);
     }
     let per = n.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -3659,7 +3659,7 @@ pub fn pack_bfp_into(
             let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
             scope.spawn(move || {
-                tt_layout::bfp::pack_tiles(get, rows, cols, run, format, chunk, stride)
+                tt_layout::bfp::pack_tiles(row, rows, cols, run, format, chunk, stride)
             });
             first += per;
         }
