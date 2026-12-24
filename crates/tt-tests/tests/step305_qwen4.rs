@@ -314,16 +314,17 @@ fn what_a_round_refuses_leaves_no_trace() {
             .collect();
         assert_eq!(same, [true, false, false, false], "a kept token changed");
 
-        let chosen = {
-            g.prefill(&fed[..PRIMED]).unwrap();
-            g.round(&fed[PRIMED..PRIMED + T], PRIMED).unwrap()
-        };
         let largest = run(&fed, &[3], 1);
         let largest: Vec<i32> = largest[..T]
             .iter()
             .map(|r| ladder_support::argmax(r) as i32)
             .collect();
+        let chosen = {
+            g.prefill(&fed[..PRIMED]).unwrap();
+            g.round(&fed[PRIMED..PRIMED + T], PRIMED).unwrap()
+        };
         assert_eq!(chosen, largest, "the card's choices");
+        // With that round pending: past its tokens, past the cache, too few tokens.
         let refused = |tokens: &[i32], at: usize| g.round(tokens, at).unwrap_err().to_string();
         println!("{}", refused(&fed[..T], PRIMED + T + 1));
         println!("{}", refused(&fed[..T], 62));

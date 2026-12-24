@@ -33,6 +33,7 @@ use burn_tt::Zeros;
 
 use super::experts::ExpertBank;
 use super::hyper::{write, HyperConnection};
+use super::mtp::Mtp;
 use super::ple::{NgramContext, NgramHash, NgramRows, NgramTable, PleLayer, SyntheticTable};
 use super::qsa::QsaIndexer;
 use super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
@@ -122,6 +123,10 @@ pub struct Qwen4<B: Backend> {
     /// The tokens a pass of guesses takes ([`Qwen4::set_held_rows`]); 0: the caches hold none.
     #[module(skip)]
     held_rows: usize,
+    /// What guesses the tokens after one, beside the last layers: an [`Mtp`] of this backend
+    /// ([`Qwen4::set_guesser`]), its type erased because the derive skips no field that names `B`.
+    #[module(skip)]
+    guesser: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// The shortest cache whose prompt chunks read each query's chosen blocks alone
@@ -317,6 +322,7 @@ impl<B: Backend> Qwen4<B> {
             delta_blocks: false,
             blocks_from: BLOCKS_FROM,
             held_rows: 0,
+            guesser: None,
         }
     }
 
@@ -572,6 +578,20 @@ impl<B: Backend> Qwen4<B> {
             self.config.indexer_compress
         );
         self.held_rows = t;
+    }
+
+    /// Have `mtp` guess the tokens a pass of [`Self::set_held_rows`] takes after the last chosen one:
+    /// for a model with its last layers. Its keys are kept in this model's caches, a row a position,
+    /// and written by every prompt chunk.
+    pub fn set_guesser(&mut self, mtp: Mtp<B>) {
+        assert!(self.lm_head.is_some(), "a guesser beside the last layers");
+        assert!(self.held_rows > 1, "a pass of guesses to guess for");
+        self.guesser = Some(Arc::new(mtp));
+    }
+
+    fn guesser(&self) -> Option<&Mtp<B>> {
+        let guesser = self.guesser.as_ref()?;
+        Some(guesser.downcast_ref().expect("a guesser of this backend"))
     }
 
     /// The host reference of [`Qwen4::pretrained_for_inference`]: the same values in F32, every
@@ -961,16 +981,24 @@ pub struct Qwen4Cache<B: Backend> {
     /// convolution inputs (`[1, 1, held_rows, streams * hidden]`), F32. Empty without
     /// [`Qwen4::set_held_rows`].
     held: Vec<Tensor<B, 4>>,
+    /// With a guesser ([`Qwen4::set_guesser`]).
+    guessing: Option<Box<Guessing<B>>>,
 }
 
-impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
-    fn max_len(&self) -> usize {
-        self.hybrid.max_len()
-    }
+/// What a guesser keeps between passes.
+#[derive(Clone, Debug)]
+struct Guessing<B: Backend> {
+    /// Its own keys and values, a row a position.
+    cache: Qwen4Cache<B>,
+    /// The streams the last pass left (`[1, 1, held_rows, streams * hidden]`, F32): a pass of guesses'
+    /// rows, or a chunk's last token's and a step's one row in each.
+    seen: Tensor<B, 4>,
+}
 
-    /// The hybrid cache's state, the indexers' keys and group keys, the n-gram layer's
-    /// convolution inputs, then the held updates.
-    fn state(&self) -> Vec<Tensor<B, 4>> {
+impl<B: Backend> Qwen4Cache<B> {
+    /// The model's own state, a guesser's apart: the hybrid cache's, the indexers' keys and group
+    /// keys, the n-gram layer's convolution inputs, then the held updates.
+    fn own_state(&self) -> Vec<Tensor<B, 4>> {
         let mut state = self.hybrid.state();
         state.extend(self.index_keys.iter().flat_map(|c| c.state()));
         state.extend(self.pooled.iter().cloned());
@@ -979,7 +1007,7 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
         state
     }
 
-    fn set_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
+    fn set_own_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
         let at = state.len().checked_sub(self.held.len());
         let held = state.split_off(at.expect("the held updates"));
         for (new, old) in held.into_iter().zip(&mut self.held) {
@@ -1006,15 +1034,49 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
         }
         self.hybrid.set_state(state);
     }
+}
+
+impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
+    fn max_len(&self) -> usize {
+        self.hybrid.max_len()
+    }
+
+    /// The model's own state, then its guesser's keys and the streams it is to guess from.
+    fn state(&self) -> Vec<Tensor<B, 4>> {
+        let mut state = self.own_state();
+        if let Some(g) = &self.guessing {
+            state.extend(g.cache.state());
+            state.push(g.seen.clone());
+        }
+        state
+    }
+
+    fn set_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
+        let own = self.own_state().len();
+        if let Some(g) = &mut self.guessing {
+            let seen = state.pop().expect("the streams a guess is made from");
+            assert_eq!(seen.dims(), g.seen.dims(), "the guesser's streams' shape");
+            g.seen = seen;
+            g.cache.set_state(state.split_off(own));
+        }
+        self.set_own_state(state);
+    }
 
     /// The DeltaNets' and the n-gram layer's. The indexers' keys and group keys hold a row a
     /// position and a group, and the held updates are no part of a sequence that has none pending
     /// ([`Qwen4::settle_held`]).
     fn running(&self) -> Vec<usize> {
         let mut running = self.hybrid.running();
-        let ple = self.state().len() - self.held.len();
+        let ple = self.own_state().len() - self.held.len();
         running.extend(self.ple.iter().map(|_| ple - 1));
         running
+    }
+
+    /// The held updates and the streams a guess is made from.
+    fn passing(&self) -> Vec<usize> {
+        let own = self.own_state().len();
+        let seen = self.guessing.iter().map(|_| self.state().len() - 1);
+        (own - self.held.len()..own).chain(seen).collect()
     }
 }
 
@@ -1081,6 +1143,13 @@ impl<B: Backend> Qwen4<B> {
                     .collect()
             }
         };
+        let guessing = self.guesser().map(|mtp| {
+            let seen = [1, 1, self.held_rows, self.config.streams()];
+            Box::new(Guessing {
+                cache: mtp.layer().fixed_cache(max_len, kv, device),
+                seen: Tensor::zeros(seen, (device, DType::F32)),
+            })
+        });
         Qwen4Cache {
             hybrid,
             index_keys,
@@ -1088,6 +1157,7 @@ impl<B: Backend> Qwen4<B> {
             pooled,
             ple,
             held,
+            guessing,
         }
     }
 
@@ -1104,13 +1174,98 @@ impl<B: Backend> Qwen4<B> {
     /// (`[1, t, ple_dim]`), attending to the cache's first `len` positions. The logits `[1, vocab]`
     /// of the step's token or the chunk's row `last` (a held pass's, `[t, vocab]`, of every token), or before the last layers the streams
     /// `[t, streams]`, and the new state. Each row's arithmetic is [`Self::streams`]'.
+    ///
+    /// `next`: the token after each row (`[1, t]`), a chunk's for the guesser, whose keys it writes.
     fn fixed(
+        &self,
+        enter: Enter<B>,
+        rows: Option<Tensor<B, 3>>,
+        at: At<B>,
+        next: Option<Tensor<B, 2, Int>>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> Passed<B> {
+        let mut pass = self.layers_pass(enter, rows, at.clone(), len, cache, false);
+        let (Some(mtp), Some(g)) = (self.guesser(), &cache.guessing) else {
+            return pass;
+        };
+        let _s = section::<B>(&g.seen.device(), "guesser");
+        let streams = pass.streams.clone().expect("the last layers' streams");
+        let row = match &at {
+            At::Held { .. } => streams.clone(),
+            At::Step(_) => streams.clone().repeat_dim(0, self.held_rows),
+            At::Chunk { last, .. } => {
+                let row = streams.clone().select(0, last.clone());
+                row.repeat_dim(0, self.held_rows)
+            }
+        };
+        pass.state.extend(match (at, next) {
+            (At::Chunk { start, .. }, Some(next)) => {
+                let x = Enter::Streams(mtp.fused(streams, next));
+                let at = At::Held { start };
+                (mtp.layer().layers_pass(x, None, at, len, &g.cache, true)).state
+            }
+            _ => g.cache.state(),
+        });
+        pass.state.push(row.reshape(g.seen.dims()));
+        pass
+    }
+
+    /// The guesser's tokens after `chosen[last]`, the model's greedy choice for each by the guesser's
+    /// layer, each `[1, 1]`; and the new state. `chosen` (`[1, held_rows]`) are the tokens after each
+    /// row of the last pass, the first at position `start` (`[1]`); past `last` (`[1]`) they are
+    /// anything: what those rows write is written again before anything reads it.
+    fn guesses_after(
+        &self,
+        chosen: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 4>>) {
+        let mtp = self.guesser().expect("a guesser");
+        let mut g = *cache.guessing.clone().expect("a cache with a guesser's");
+        let mut x = mtp.fused(
+            g.seen
+                .clone()
+                .reshape([self.held_rows, self.config.streams()]),
+            chosen,
+        );
+        let mut at = start.clone();
+        let mut guesses = Vec::new();
+        for i in 1..self.held_rows {
+            let held = At::Held { start: at };
+            let pass =
+                (mtp.layer()).layers_pass(Enter::Streams(x), None, held, len, &g.cache, false);
+            g.cache.set_state(pass.state);
+            let (mut out, mut own) = (pass.out, pass.streams.expect("the layer's streams"));
+            if i == 1 {
+                (out, own) = (out.select(0, last.clone()), own.select(0, last.clone()));
+            }
+            let guess = crate::generate::greedy(out);
+            guesses.push(guess.clone());
+            at = start.clone() + last.clone() + i as i64;
+            x = match i + 1 < self.held_rows {
+                true => mtp.fused(own, guess),
+                false => break,
+            };
+        }
+        let mut state = cache.own_state();
+        state.extend(g.cache.state());
+        state.push(g.seen);
+        (guesses, state)
+    }
+
+    /// The layers' pass. With `keys_only` an attention layer's keys and values alone: the state of
+    /// the one layer of a guesser that nothing is asked of yet.
+    fn layers_pass(
         &self,
         enter: Enter<B>,
         rows: Option<Tensor<B, 3>>,
         at: At<B>,
         len: usize,
         cache: &Qwen4Cache<B>,
+        keys_only: bool,
     ) -> Passed<B> {
         let cfg = &self.config;
         let m = &cfg.mixer;
@@ -1156,6 +1311,8 @@ impl<B: Backend> Qwen4<B> {
             && len % c == 0
             && max_len % c == 0
             && (matches!(at, At::Step(_)) || by_row());
+        // No query, so no mask either.
+        let gathers = gathers || keys_only;
         let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len, !gathers);
         let holds = matches!(at, At::Held { .. });
         let mut held_new = Vec::new();
@@ -1207,7 +1364,7 @@ impl<B: Backend> Qwen4<B> {
         // Each query's visible positions, those its causal mask leaves: its own and every one
         // before it, at most `len` (a padding row at or past `len` sees them all). Once a pass,
         // only where the pass selects.
-        let visible = index.as_ref().filter(|_| sparse).map(|_| {
+        let visible = index.as_ref().filter(|_| sparse && !keys_only).map(|_| {
             let own = match &at {
                 At::Step(position) => position.clone(),
                 At::Chunk { start, .. } | At::Held { start } => {
@@ -1250,7 +1407,7 @@ impl<B: Backend> Qwen4<B> {
         let mut pooled_new = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
         let mut pending_mlp: Option<(Tensor<B, 3>, Tensor<B, 3>)> = None;
-        for (i, layer) in self.layers.iter().enumerate() {
+        'layers: for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
                 let state = ple_state.as_mut().expect("an n-gram state");
                 let rows = rows.clone().expect("the host's n-gram rows");
@@ -1318,7 +1475,10 @@ impl<B: Backend> Qwen4<B> {
                         let (mut ids, mut mask) = (None, None);
                         if let (Some(indexer), Some((index_write, keys))) = (&layer.indexer, &index)
                         {
-                            let (new, q) = indexer.project(cfg, h.clone(), &at_all.rope, sparse);
+                            let (new, q) = {
+                                let queries = sparse && !keys_only;
+                                indexer.project(cfg, h.clone(), &at_all.rope, queries)
+                            };
                             let new = index_write.write(keys[index_new.len()].clone(), new);
                             // The touched groups' keys, written over the cache's where the pass
                             // selects; the cache's as they are where it does not.
@@ -1354,6 +1514,12 @@ impl<B: Backend> Qwen4<B> {
                                 }
                             }
                         }
+                        if keys_only {
+                            drop(index_section);
+                            let (k, v) = attn.keys_fixed(m, h, &at_all.rope, a, b, write);
+                            kv_new.extend([k, v]);
+                            continue 'layers;
+                        }
                         let mask = match &ids {
                             Some(_) => None,
                             None => Some(mask.unwrap_or_else(|| write.later())),
@@ -1386,6 +1552,7 @@ impl<B: Backend> Qwen4<B> {
         let hidden = m.hidden;
         let mut streams = None;
         let out = match self.lm_head {
+            _ if keys_only => x.reshape([t, cfg.streams()]),
             Some(_) => {
                 let last_section = section::<B>(&dev, "final");
                 let mixed = match pending_mlp.take() {
@@ -1498,7 +1665,7 @@ impl<B: Backend> Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> Passed<B> {
-        self.fixed(enter, rows, At::Held { start }, len, cache)
+        self.fixed(enter, rows, At::Held { start }, None, len, cache)
     }
 }
 
@@ -1525,7 +1692,7 @@ impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
             last,
             mask: true,
         };
-        self.fixed(enter, rows, at, len, cache).outputs()
+        self.fixed(enter, rows, at, None, len, cache).outputs()
     }
 
     fn step_from(
@@ -1536,8 +1703,55 @@ impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        self.fixed(enter, rows, At::Step(position), len, cache)
+        self.fixed(enter, rows, At::Step(position), None, len, cache)
             .outputs()
+    }
+
+    fn guesses(&self) -> usize {
+        self.guesser().map_or(0, |_| self.held_rows - 1)
+    }
+
+    fn chunk_before(
+        &self,
+        enter: Enter<B>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        next: Tensor<B, 2, Int>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let at = At::Chunk {
+            start,
+            last,
+            mask: true,
+        };
+        self.fixed(enter, None, at, Some(next), len, cache)
+            .outputs()
+    }
+
+    fn round_from(
+        &self,
+        enter: Enter<B>,
+        start: Tensor<B, 1, Int>,
+        kept: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let mut settled = cache.clone();
+        settled.set_state(self.settle_held(kept, cache));
+        self.held_pass(enter, start, rows, len, &settled).outputs()
+    }
+
+    fn guess(
+        &self,
+        chosen: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 4>>) {
+        self.guesses_after(chosen, start, last, len, cache)
     }
 }
 
@@ -1623,9 +1837,13 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
             cache.pooled.len(),
             "a group key state a layer"
         );
-        let mut state = cache.state();
+        let mut state = cache.own_state();
         let end = state.len() - cache.held.len() - usize::from(cache.ple.is_some());
         state.splice(end - pooled.len()..end, pooled);
+        if let (Some(mtp), Some(g)) = (self.guesser(), &cache.guessing) {
+            state.extend(mtp.layer().caught_up(&g.cache));
+            state.push(g.seen.clone());
+        }
         state
     }
 
@@ -1642,10 +1860,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let mut settled = cache.clone();
-        settled.set_state(self.settle_held(kept, cache));
-        self.held_pass(Enter::Tokens(tokens), start, rows, len, &settled)
-            .outputs()
+        self.round_from(Enter::Tokens(tokens), start, kept, rows, len, cache)
     }
 
     fn settled(&self, kept: Tensor<B, 1, Int>, cache: &Qwen4Cache<B>) -> Vec<Tensor<B, 4>> {
@@ -2272,6 +2487,142 @@ mod tests {
         let moved = run(&[2, 3, 1], Some(0));
         eprintln!("a kept token not settled: {moved:e}");
         assert!(moved > 1e-3, "{moved}");
+    }
+
+    /// A guesser kept up by prompt chunks, steps and rounds guesses what it does given the whole
+    /// sequence at once: its layer over every position's streams and the token after each, then once
+    /// more on its own. Past the dense range too (`SPARSE_TOY` selects there). The model's own logits
+    /// are bit for bit those of the model without it. The control: a guess from the row before.
+    #[test]
+    fn a_guesser_kept_up_by_passes_guesses_as_from_the_whole_sequence() {
+        const T: usize = 3;
+        let dev = FlexDevice;
+        let cfg = &SPARSE_TOY;
+        let mut plain = Qwen4::<Flex>::random(cfg, &dev);
+        plain.set_held_rows(T);
+        // A random parameter is made when it is first read: read here, the indexers' past the dense
+        // range, so the clone has the same.
+        logits(&plain, &mut plain.state(48, DType::F32, &dev), &prompt(48));
+        let mut model = plain.clone();
+        model.set_guesser(Mtp::random(cfg, &dev));
+        let model_mtp = model.guesser().unwrap();
+        let (len, c) = (64, 16);
+        let fed: Vec<i32> = prompt(48).into_iter().map(|x| x as i32).collect();
+        let at = |p: usize| Tensor::<Flex, 1, Int>::from_ints([p as i32], &dev);
+        let ids = |t: &[i32]| Tensor::<Flex, 1, Int>::from_ints(t, &dev).reshape([1, t.len()]);
+        let rows = |history: &[i32], t: &[i32], n: usize| {
+            let v = crate::generate::host_rows(&model, history, t, n).unwrap();
+            Tensor::<Flex, 1>::from_floats(&v[..], &dev).reshape([1, n, cfg.ple_dim])
+        };
+        let values = |t: Tensor<Flex, 2>| t.into_data().to_vec::<f32>().unwrap();
+        let one = |t: &Tensor<Flex, 2, Int>| t.clone().into_scalar();
+
+        // Every position's streams, from the plain model's rounds over the right tokens.
+        let whole = |n: usize| -> Vec<i32> {
+            let mut cache = model.fixed_cache(len, DType::F32, &dev);
+            let mut streams = Vec::new();
+            for p in 0..n {
+                let host = rows(&fed[..p], &fed[p..p + 1], 1);
+                let step = model.step_with(ids(&fed[p..p + 1]), at(p), Some(host), len, &cache);
+                cache.set_state(step.1);
+                let seen = cache.guessing.as_ref().unwrap().seen.clone();
+                streams.push(seen.reshape([T, cfg.streams()]).narrow(0, 0, 1));
+            }
+            let layer = model_mtp.layer();
+            let mut own = layer.fixed_cache(len, DType::F32, &dev);
+            let mut x = model_mtp.fused(Tensor::cat(streams, 0), ids(&fed[1..n + 1]));
+            let (mut p, mut out) = (0, Vec::new());
+            for _ in 1..T {
+                let t = x.dims()[0];
+                let pass = layer.held_pass(Enter::Streams(x), at(p), None, len, &own);
+                own.set_state(pass.state);
+                let guess = crate::generate::greedy(pass.out.narrow(0, t - 1, 1));
+                out.push(one(&guess));
+                p += t;
+                x = model_mtp.fused(pass.streams.unwrap().narrow(0, t - 1, 1), guess);
+            }
+            out
+        };
+
+        // A prompt of 21 in chunks of 16, a step, then rounds that keep 1 to 3 tokens. `fed[n]` is
+        // the token chosen after `n`.
+        let run = |off: usize| -> (usize, usize) {
+            let mut caches = [&model, &plain].map(|m| m.fixed_cache(len, DType::F32, &dev));
+            let (mut right, mut all) = (0, 0);
+            // The guesses after `n` tokens are fed, the last pass's rows from `start`.
+            let mut check = |cache: &mut Qwen4Cache<Flex>, start: usize, n: usize| {
+                let last = n - 1 - start;
+                let mut chosen = fed[start + 1..start + 1 + T].to_vec();
+                chosen[last + 1..].fill(7);
+                let last = at(last.saturating_sub(off));
+                let (got, state) = model.guess(ids(&chosen), at(start), last, len, cache);
+                cache.set_state(state);
+                let got: Vec<i32> = got.iter().map(&one).collect();
+                (right, all) = (right + usize::from(got == whole(n)), all + 1);
+            };
+            let same = |a: Tensor<Flex, 2>, b: Tensor<Flex, 2>, what: &str| {
+                let bits = |t| values(t).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                assert!(
+                    bits(a) == bits(b),
+                    "{what}: the guesser moved the model's logits"
+                );
+            };
+            let mut n = 0;
+            for k in [16usize, 5] {
+                let mut chunk = fed[n..n + k].to_vec();
+                chunk.resize(c, 0);
+                let mut next = fed[n + 1..n + k].to_vec();
+                next.resize(c, 0);
+                if k == c {
+                    next[c - 1] = fed[n + c];
+                }
+                let host = || Some(rows(&fed[..n], &fed[n..n + k], c));
+                let guessing = At::Chunk {
+                    start: at(n),
+                    last: at(k - 1),
+                    mask: true,
+                };
+                let enter = || Enter::Tokens(ids(&chunk));
+                let pass =
+                    model.fixed(enter(), host(), guessing, Some(ids(&next)), len, &caches[0]);
+                let (y, state) = pass.outputs();
+                caches[0].set_state(state);
+                let (z, state) =
+                    plain.chunk_from(enter(), at(n), at(k - 1), host(), len, &caches[1]);
+                caches[1].set_state(state);
+                same(y, z, "a chunk");
+                n += k;
+            }
+            check(&mut caches[0], n - 1, n);
+            let round =
+                |n: usize, kept_before: usize, kept: usize, caches: &mut [Qwen4Cache<Flex>; 2]| {
+                    let mut tokens = fed[n..n + T].to_vec();
+                    tokens[kept..]
+                        .iter_mut()
+                        .for_each(|t| *t = (*t + 1) % cfg.mixer.vocab as i32);
+                    let host = || Some(rows(&fed[..n], &tokens, T));
+                    let mut out = Vec::new();
+                    for (m, cache) in [&model, &plain].into_iter().zip(caches) {
+                        let (y, state) =
+                            m.round_with(ids(&tokens), at(n), at(kept_before), host(), len, cache);
+                        cache.set_state(state);
+                        out.push(y);
+                    }
+                    let z = out.pop().unwrap();
+                    same(out.pop().unwrap(), z, "a round");
+                };
+            let mut before = 0;
+            for kept in [1usize, 3, 2, 3, 1, 2] {
+                round(n, before, kept, &mut caches);
+                check(&mut caches[0], n, n + kept);
+                (n, before) = (n + kept, kept);
+            }
+            (right, all)
+        };
+        let (right, all) = run(0);
+        assert_eq!(right, all, "guesses as from the whole sequence");
+        let (wrong, _) = run(1);
+        assert!(wrong < all, "{wrong} of {all} right from the row before");
     }
 
     /// Q3: with the DeltaNets' rule chunkwise from 32 rows (`qwen35::delta_rule_blocks`: every

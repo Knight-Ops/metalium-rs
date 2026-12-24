@@ -141,6 +141,107 @@ fn four_layers_in_two_stages_are_one_cards_bit_for_bit() {
     });
 }
 
+/// A pipeline that guesses with the model's multi-token-prediction layer chooses, a round at a time, the
+/// tokens its own steps do over the same sequence: `new` tokens after each prompt, by rounds; then a
+/// step a token over them, whose greedy choice each must be. A round's three rows are rounded as a
+/// chunk's are, not as a step's: where a choice differs, the step's two logits must be within twice what
+/// that rounding moves a logit, measured here as the same sequence read in chunks against in steps. Sampled, the same draws give the same tokens twice.
+/// The control is the count of tokens a round: over one on the whole model, whose guesses are good.
+fn rounds_choose_as_steps(layers: usize, shapes: &Shapes, prompts: &[Vec<i32>], new: usize) {
+    use tt_models::generate::{Draws, Sampler};
+    with_mesh_pair(config(), |d| {
+        let mut stages = stages(layers, d);
+        let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+        let cfg = QWEN4_35B_A3B.with_layers(layers);
+        tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &cfg, weights, files, &d[1]).unwrap();
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], shapes, d).unwrap();
+        for (d, card) in d.iter().zip(0..) {
+            let (channel, all) = burn_tt::gddr_free_bytes(*d).unwrap();
+            eprintln!("card {card}: {channel} bytes free on the fullest channel, {all} on all");
+        }
+        let by_rounds = |p: &[i32], sampler: &Sampler| {
+            let mut draws = Draws::new(11);
+            let mut out = vec![g.prefill_token_with(p, sampler, &mut draws).unwrap()];
+            for i in 0..new - 1 {
+                let (fed, at) = (out[i], p.len() + i);
+                out.push(g.decode_token_with(fed, at, sampler, &mut draws).unwrap());
+            }
+            out
+        };
+        let (mut same, mut all) = (0, 0);
+        // How far a logit of several rows' pass is from the one-row pass's, and the margins of the
+        // choices that differ.
+        let (mut moved, mut parted) = (0f32, Vec::new());
+        for p in prompts {
+            let before = g.rounds();
+            let got = by_rounds(p, &Sampler::Greedy);
+            let (rounds, chosen) = (g.rounds().0 - before.0, g.rounds().1 - before.1);
+            let mut steps = vec![g.prefill(p).unwrap()];
+            for (i, &token) in got[..got.len() - 1].iter().enumerate() {
+                steps.push(g.decode(token, p.len() + i).unwrap());
+            }
+            for (i, (logits, &token)) in steps.iter().zip(&got).enumerate() {
+                let top = ladder_support::argmax(logits);
+                all += 1;
+                same += usize::from(top == token as usize);
+                if top != token as usize {
+                    let apart = logits[top] - logits[token as usize];
+                    println!(
+                        "MEASURE prompt {}, token {i}: rounds chose {token}, steps {top}, {apart} apart",
+                        p.len()
+                    );
+                    parted.push(apart);
+                }
+            }
+            for i in (1..got.len()).step_by(new / 4) {
+                let whole = g.prefill(&[p, &got[..i]].concat()).unwrap();
+                let apart = whole.iter().zip(&steps[i]).map(|(a, b)| (a - b).abs());
+                moved = apart.fold(moved, f32::max);
+            }
+            println!(
+                "MEASURE {layers} layers, a prompt of {}: {chosen} tokens in {rounds} rounds; {got:?}",
+                p.len()
+            );
+            assert!(rounds > 0, "no round ran");
+            if layers == QWEN4_35B_A3B.mixer.layers {
+                assert!(chosen > rounds, "no guess was right");
+            }
+            assert_eq!(by_rounds(p, &Sampler::Greedy), got, "a second run's tokens");
+            let drawn = Sampler::Sample {
+                temperature: 0.8,
+                top_k: Some(20),
+                top_p: Some(0.95),
+                seed: 11,
+            };
+            let sampled = by_rounds(p, &drawn);
+            assert_eq!(
+                by_rounds(p, &drawn),
+                sampled,
+                "a second run's sampled tokens"
+            );
+        }
+        println!(
+            "MEASURE {layers} layers: {same} of {all} tokens are the steps' own choice; a logit of \
+             several rows' pass is up to {moved} from one row's; the other choices' margins {parted:?}"
+        );
+        // Two logits, each moved at most so far, change places only from within twice it.
+        assert!(
+            parted.iter().all(|&m| m <= 2.0 * moved),
+            "{parted:?} against {moved}"
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_pipeline_qwen4"
+)]
+fn four_layers_rounds_choose_as_their_steps() {
+    rounds_choose_as_steps(LAYERS, &shapes(), &prompts(), 16);
+}
+
 fn bits(g: &Generation) -> Vec<u32> {
     g.logits.iter().flatten().map(|v| v.to_bits()).collect()
 }

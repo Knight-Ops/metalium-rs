@@ -585,6 +585,44 @@ impl<B: Backend> GatedAttention<B> {
         project(context * sigmoid(gate), &self.o_proj)
     }
 
+    /// The layer's new keys and values with the projections `k` and `v` (`[n, t, kv_heads d]`)
+    /// written: in the cache's dtype, rounded once here, after RoPE, where the cache is narrower than
+    /// the stream (a BF16 cache, `Qwen35::for_inference`).
+    fn written(
+        &self,
+        cfg: &Qwen35Config,
+        [k, v]: [Tensor<B, 3>; 2],
+        rope: &Rope<B>,
+        [cache_k, cache_v]: [Tensor<B, 4>; 2],
+        write: &FixedWrite<B>,
+    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let [n, t, _] = k.dims();
+        let k = k.reshape([n, t, cfg.kv_heads, cfg.head_dim]);
+        let v = v.reshape([n, t, cfg.kv_heads, cfg.head_dim]);
+        let kv_dtype = cache_k.dtype();
+        let in_cache = |t: Tensor<B, 4>| match t.dtype() == kv_dtype {
+            true => t,
+            false => t.cast(kv_dtype),
+        };
+        let k = Self::rotate(cfg, self.k_norm.forward(k).swap_dims(1, 2), rope);
+        let (k, v) = (in_cache(k), in_cache(v.swap_dims(1, 2)));
+        (write.write(cache_k, k), write.write(cache_v, v))
+    }
+
+    /// [`Self::forward_fixed`]'s keys and values without its output.
+    pub(crate) fn keys_fixed(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        rope: &Rope<B>,
+        cache_k: Tensor<B, 4>,
+        cache_v: Tensor<B, 4>,
+        write: &FixedWrite<B>,
+    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let [_, k, v] = self.project_in(cfg, x);
+        self.written(cfg, [k, v], rope, [cache_k, cache_v], write)
+    }
+
     /// [`Self::forward`] over a [`FixedCache`] layer (`cache_k`, `cache_v`, as it stores them):
     /// the keys and values written where `write` says, each query attending to the positions
     /// `reads` says, with each group of query heads folded into the rows, as
@@ -610,25 +648,8 @@ impl<B: Backend> GatedAttention<B> {
         let gate = qg
             .slice([0..n, 0..t, 0..heads, d..2 * d])
             .reshape([n, t, heads * d]);
-        let k = k.reshape([n, t, kv_heads, d]);
-        let v = v.reshape([n, t, kv_heads, d]);
         let q = Self::rotate(cfg, self.q_norm.forward(q).swap_dims(1, 2), rope);
-        // The keys and values in the cache's dtype: rounded once here, after RoPE, where the
-        // cache is narrower than the stream (a BF16 cache, `Qwen35::for_inference`).
-        let kv_dtype = cache_k.dtype();
-        let in_cache = |t: Tensor<B, 4>| match t.dtype() == kv_dtype {
-            true => t,
-            false => t.cast(kv_dtype),
-        };
-        let k = in_cache(Self::rotate(
-            cfg,
-            self.k_norm.forward(k).swap_dims(1, 2),
-            rope,
-        ));
-        let v = in_cache(v.swap_dims(1, 2));
-
-        let new_k = write.write(cache_k, k);
-        let new_v = write.write(cache_v, v);
+        let (new_k, new_v) = self.written(cfg, [k, v], rope, [cache_k, cache_v], write);
         let q = q.reshape([n, kv_heads, groups * t, d]);
         let out_of = |out: Tensor<B, 4>, gate: Tensor<B, 3>| {
             let context = out
@@ -2540,6 +2561,7 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
 }
 
 /// Where a fixed-shape pass's tokens are.
+#[derive(Clone)]
 pub(crate) enum At<B: Backend> {
     /// One token at this position (`[1]`).
     Step(Tensor<B, 1, Int>),

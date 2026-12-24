@@ -65,6 +65,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         slots: 1,
         policy: Default::default(),
         keep: None,
+        guess: model.guesses(),
     }
 }
 

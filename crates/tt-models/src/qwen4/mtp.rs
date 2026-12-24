@@ -44,6 +44,10 @@ pub struct Mtp<B: Backend> {
     pub(crate) layer: Qwen4<B>,
 }
 
+/// The tokens guessed a round. Measured over real chats (`docs/plans/qwen4-mtp.md`): two give 2.26 tokens
+/// a round greedily and 2.12 sampled; a third guess, made from two guesses, costs more than it adds.
+pub const GUESSES: usize = 2;
+
 /// The rows from which a stream is a column slice, not a row of a reshape (`hyper::SLICED_ROWS`).
 const SLICED_ROWS: usize = 32;
 
@@ -112,10 +116,16 @@ fn name(path: &str) -> String {
 }
 
 impl<B: Backend> Mtp<B> {
-    fn new(cfg: &Qwen4Config, head: bool, device: &B::Device) -> Self {
+    /// A layer with random weights, its experts dense, for gates at toy shapes
+    /// ([`Qwen4::random`]).
+    pub fn random(cfg: &Qwen4Config, device: &B::Device) -> Self {
+        Self::new(cfg, (true, true), device)
+    }
+
+    fn new(cfg: &Qwen4Config, (head, experts): (bool, bool), device: &B::Device) -> Self {
         let m = &cfg.mixer;
         let (one, at) = layer_config(cfg);
-        let mut layer = Qwen4::skeleton(&one, at, false, device);
+        let mut layer = Qwen4::skeleton(&one, at, experts, device);
         if !head {
             layer.lm_head = None;
         }
@@ -150,7 +160,7 @@ impl<B: Backend> Mtp<B> {
             !mine || name.contains(".mlp.experts.")
         };
         let (mtp, loaded) =
-            load_mapped_shards(Self::new(cfg, head, device), paths, &name, &ignore)?;
+            load_mapped_shards(Self::new(cfg, (head, false), device), paths, &name, &ignore)?;
         let mut mtp = match matrices_f32 {
             true => mtp.map(&mut ToF32),
             false => mtp.map(&mut VectorsToF32),
@@ -185,6 +195,21 @@ impl<B: Backend> Mtp<B> {
 }
 
 impl<B: burn_tt::storage::StorageBackend> Mtp<B> {
+    /// Have the two `stages` of a pipeline of `cfg` run rounds of [`GUESSES`] guesses and the token
+    /// before them: this layer loaded beside the last one, on its card.
+    pub fn guess_for(
+        stages: &mut [Qwen4<B>; 2],
+        cfg: &Qwen4Config,
+        weights: &str,
+        files: &[&str],
+        device: &B::Device,
+    ) -> Result<Loaded, LoadError> {
+        let (mtp, loaded) = Self::for_inference(cfg, weights, files, &stages[1], device)?;
+        stages.iter_mut().for_each(|s| s.set_held_rows(GUESSES + 1));
+        stages[1].set_guesser(mtp);
+        Ok(loaded)
+    }
+
     /// The pretrained layer for the card, beside `model`, the stage with the model's last layers:
     /// stored as `model`'s are, with `model`'s own head.
     pub fn for_inference(
