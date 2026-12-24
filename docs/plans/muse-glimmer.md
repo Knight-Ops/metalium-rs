@@ -297,8 +297,23 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
 
 These are 116 short positions. Past the sliding window (2,048), four layers of both cards read a prompt of 4,797 tokens
 and match burn-flex: correlation 0.999894 the least of seven rows, below it with earlier tokens altered
-(`step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s`, `1798038561`). No whole-model run has been
-checked against the base model at long context yet.
+(`step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s`, `1798038561`).
+
+**The whole model after a long text** (`silicon_glimmer_agreement`, card run `1798154124`, one slot, weights streamed;
+the reference is this model's own F32 on the host, `examples/glimmer_long_reference.rs`): 32,736 tokens of prose, its
+last 96 fed a step each.
+
+| positions | top-1 | top-5 | PCC mean (least) |
+|---|--:|--:|--:|
+| the last row of each of 34 chunks | 100% | 100% | 0.999396 (0.990479) |
+| 96 steps after the text | 97.92% (94) | 100% | 0.999683 (0.998996) |
+| the same 96 after only its last 1,920 tokens | 96.88% (93) | 100% | 0.999466 (0.996417) |
+
+Length costs nothing seen here: the steps agree at least as well after the whole text as after its end. Top-1 on this
+text is a little under the prompt set's 0.98 in both, with two and three misses. The reference's own first two tokens
+lie within 0.1 of a logit of each other at 9 of the 96 positions (8 after the short text), so near-ties could be all of
+them; the probe prints each miss's margin since, and has not been run again. It holds the correlation alone. Nothing has been checked between 32,736
+tokens and 262,144 but facts recalled.
 
 **Time**, 52 layers, two cards, four slots, 8,192 positions (`silicon_bench_glimmer::glimmer_on_cards`):
 

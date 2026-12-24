@@ -26,11 +26,20 @@ fn against(name: &str, got: &[Vec<f32>], want: &[Vec<f32>]) -> [f64; 4] {
     assert_eq!(got.len(), want.len());
     let best = |r: &[f32]| (0..r.len()).max_by(|&a, &b| r[a].total_cmp(&r[b])).unwrap();
     let (mut top1, mut top5, mut sum, mut least) = (0, 0, 0.0, f64::INFINITY);
-    for (got, want) in got.iter().zip(want) {
+    for (row, (got, want)) in got.iter().zip(want).enumerate() {
         let to = best(want);
         let above = got.iter().filter(|&&x| x > got[to]).count();
         top1 += usize::from(above == 0);
         top5 += usize::from(above < 5);
+        if above > 0 {
+            // By how much the reference preferred its token to the one taken here.
+            let took = best(got);
+            println!(
+                "MISS {name}, row {row}: took {took} for {to}, which the reference has {:.3} above it and the cards {:.3} below",
+                want[to] - want[took],
+                got[took] - got[to]
+            );
+        }
         let r = pearson(got, want);
         assert!(r.is_finite(), "{name}: a row that is not finite");
         sum += r;
