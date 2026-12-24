@@ -473,7 +473,7 @@ fn spearman(x: &[f64], y: &[f64]) -> Option<f64> {
     let cov: f64 = rx.iter().zip(&ry).map(|(a, b)| (a - m) * (b - m)).sum();
     let var = |r: &[f64]| r.iter().map(|a| (a - m).powi(2)).sum::<f64>();
     let d = (var(&rx) * var(&ry)).sqrt();
-    (d > 0.0).then(|| cov / d)
+    (d > 0.0).then_some(cov / d)
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
