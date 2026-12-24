@@ -85,6 +85,9 @@ pub trait PairOps {
     /// Open a capture on both cards as `begin` says; `false`, opening nothing, where it applies a
     /// residency plan and neither card has one.
     fn begin_trace(&mut self, begin: Begin) -> Result<bool, TtError>;
+    /// Each card's plan captured under `key` kept for later processes as `name`
+    /// (`Mesh::keep_plan_as`).
+    fn keep_plan_as(&mut self, key: u64, name: &str);
     /// Whether either card's last plan pass made a plan (`Mesh::has_pending_plan`).
     fn has_pending_plan(&mut self) -> bool;
     /// Both cards' program caches cleared of what no trace holds, and their next captures' small
@@ -296,6 +299,10 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
             Begin::Cached(key) => mesh.begin_trace_cached(key),
         }
         .map_err(mesh_err)
+    }
+
+    fn keep_plan_as(&mut self, key: u64, name: &str) {
+        self.pair().mesh.keep_plan_as(key, name);
     }
 
     fn has_pending_plan(&mut self) -> bool {
@@ -1159,6 +1166,8 @@ pub struct PairStateTraces<K: Ord + Copy + std::fmt::Debug> {
     devices: [TtDevice; 2],
     state: [Vec<TtTensor>; 2],
     traces: std::collections::BTreeMap<K, PairTrace>,
+    /// [`PairStateTraces::set_plan_name`].
+    plan_name: Option<String>,
 }
 
 /// Each card's outputs, and each card's new state in the order of its state.
@@ -1182,11 +1191,18 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
             devices,
             state,
             traces: Default::default(),
+            plan_name: None,
         })
     }
 
     pub fn state(&self) -> &[Vec<TtTensor>; 2] {
         &self.state
+    }
+
+    /// Keep these steps' residency plans for later processes, each card its own
+    /// (`crate::SharedStateTraces::set_plan_name`).
+    pub fn set_plan_name(&mut self, name: impl Into<String>) {
+        self.plan_name = Some(name.into());
     }
 
     pub fn get(&self, key: K) -> Option<&PairTrace> {
@@ -1249,6 +1265,18 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
             }
             h.finish()
         };
+        if let Some(name) = &self.plan_name {
+            let tensors = inputs
+                .into_iter()
+                .flatten()
+                .chain(self.state.iter().flatten());
+            let numerics = crate::numerics(self.devices[0])?;
+            let named = crate::trace::kept_plan_name(name, &key, numerics, tensors);
+            self.on_pair(move |p| {
+                p.keep_plan_as(plan, &named);
+                Ok(())
+            })?;
+        }
         let taken = self.capture_passes(plan, inputs, &mut f);
         let unspread = self.on_pair(|p| {
             p.set_spread_capture(false);

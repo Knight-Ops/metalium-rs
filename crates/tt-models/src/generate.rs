@@ -2160,6 +2160,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         for cache in &caches {
             let mut set = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
             set.set_plan_scope(scope);
+            // Whether a prompt has a cache of its own is part of the name: the two builds' first
+            // traces find the arena and the units' program caches as differently.
+            set.set_plan_name(format!("{}, private {private}", std::any::type_name::<M>()));
             sets.push(set);
         }
 

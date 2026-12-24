@@ -202,6 +202,8 @@ fn run(args: Args) -> Result<(), String> {
         "tt-serve: loaded in {:.1} s, traces built in {:.1} s, {} positions",
         engine.ready.load_secs, engine.ready.build_secs, engine.ready.max_len
     );
+    // Where that went, stage by stage and trace by trace.
+    eprintln!("{}", burn_tt::startup::report());
     if engine.ready.kept > 0 {
         eprintln!(
             "tt-serve: room for {} tokens of earlier conversations on the cards",

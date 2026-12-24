@@ -196,6 +196,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
                 .hash(&mut h);
             h.finish()
         });
+        traces.set_plan_name(format!("{}, batch {batch}", std::any::type_name::<M>()));
         for &len in &shapes.steps {
             let tokens = column::<B>(&zeros, device);
             let position = index::<B>(0, device);

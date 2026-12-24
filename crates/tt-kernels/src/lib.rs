@@ -47,6 +47,7 @@ pub mod matrix_eltwise;
 pub mod mesh;
 pub mod mesh_trace;
 pub mod moe_fused;
+pub mod plan_store;
 pub mod prng;
 pub mod profile;
 pub mod profile_mode;

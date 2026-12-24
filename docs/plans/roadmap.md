@@ -280,7 +280,9 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
   62.8 s, from 251). The build was measured by sub-stage in [trace-build.md](trace-build.md), and four items landed
   with every trace word unchanged: both cards end a capture at once, streams are stored by the card's DMA, a plan
   pass's trace is no longer analysed or stored, and barrier analysis is linear and parallel (Qwen4's four layers 56.5
-  -> 36.3 s). Fewer warm-ups was measured and killed (they change trace words). Next: trace snapshots (Phase 4 (e)),
+  -> 36.3 s). Fewer warm-ups was measured and killed (they change trace words). Residency plans are kept
+  across processes (2026-12-24, Phase 1b): a warm start captures each trace once, not twice (Qwen4's four layers on a
+  dummy card 43.9 -> 27.3 s; not yet timed on cards). Next: trace snapshots (Phase 4 (e)),
   for the warm-ups and the captures' own run that remain.
 - [ ] **Auto-capture of a repeated graph** under `Fusion<TtBackend>`.
 - [ ] **The eager host-build cost.** An eager product's host build is 10.8 of its 19.7 ms; eager slows after a pulled capture (+85 MB live).

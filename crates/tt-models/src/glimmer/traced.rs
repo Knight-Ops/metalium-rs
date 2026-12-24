@@ -177,6 +177,14 @@ impl Set {
         })
     }
 
+    /// Keep its passes' residency plans for later processes (`SharedStateTraces::set_plan_name`).
+    fn set_plan_name(&mut self, name: String) {
+        match self {
+            Set::One(set) => set.set_plan_name(name),
+            Set::Pair(set) => set.set_plan_name(name),
+        }
+    }
+
     fn capture(
         &mut self,
         key: Key,
@@ -354,8 +362,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             _ => native_state(caches[1].rings_apart()),
         };
         let mut sets = Vec::new();
-        for cache in &caches {
-            sets.push(Set::new(&devices, cache)?);
+        for (i, cache) in caches.iter().enumerate() {
+            let mut set = Set::new(&devices, cache)?;
+            let model = std::any::type_name::<ShardedGlimmer<B>>();
+            set.set_plan_name(format!("{model}, set {i} of {}", caches.len()));
+            sets.push(set);
         }
         let last = sets.len() - 1;
         for &len in &plan.lens {

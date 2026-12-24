@@ -5341,8 +5341,12 @@ where
         }
         self.begin_mesh_trace(Begin::Planned(key))
     }
+    fn keep_plan_as(&mut self, key: u64, name: &str) -> Result<(), TtError> {
+        self.mesh.keep_plan_as(key, name);
+        Ok(())
+    }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
-        if !(0..2).any(|c| self.mesh.card(c).has_plan(key)) {
+        if !self.mesh.has_plan(key) {
             return Ok(false);
         }
         self.begin_mesh_trace(Begin::Cached(key))
