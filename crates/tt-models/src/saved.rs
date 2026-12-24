@@ -85,14 +85,21 @@ impl PageShapes {
         [pages, marks]: [usize; 2],
         device: &TtDevice,
     ) -> Pages {
-        let made = |of: &[([usize; 4], burn::tensor::DType)]| -> Vec<TtTensor> {
-            of.iter()
-                .map(|&(d, t)| float_input(&burn::tensor::Tensor::<B, 4>::zeros(d, (device, t))))
-                .collect()
+        // One of each shape is uploaded and the rest made from it on the card: nothing of them is held on
+        // the host, where `zeros` leaves its values.
+        let made = |of: &[([usize; 4], burn::tensor::DType)], n: usize| {
+            let mut all: Vec<Vec<TtTensor>> = (0..n).map(|_| Vec::new()).collect();
+            for &(d, t) in of {
+                let zeros = burn::tensor::Tensor::<B, 4>::zeros(d, (device, t));
+                for one in &mut all {
+                    one.push(float_input(&(zeros.clone() + zeros.clone())));
+                }
+            }
+            all
         };
         Pages {
-            pages: (0..pages).map(|_| made(&self.page)).collect(),
-            marks: (0..marks).map(|_| made(&self.mark)).collect(),
+            pages: made(&self.page, pages),
+            marks: made(&self.mark, marks),
             lies: self.lies,
         }
     }
