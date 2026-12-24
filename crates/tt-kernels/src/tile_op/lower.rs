@@ -227,8 +227,10 @@ fn run_record(first: usize, count: usize, at: u64, flags: u32, ct: usize, rt: u3
 
 fn tiles_of(a: &Access) -> Result<tt_isa::dm::record::TensorRef> {
     match &a.layout {
-        Layout::Tiles(r) | Layout::Packed { tiles: r, .. } => Ok(*r),
-        Layout::PackedRow(_) => Err(TensorError::Shape(
+        Layout::Tiles(r) | Layout::Packed { tiles: r, .. } | Layout::Stacked { tiles: r, .. } => {
+            Ok(*r)
+        }
+        Layout::PackedRow(_) | Layout::StackedRows { .. } => Err(TensorError::Shape(
             "an operand read packed one row is not a tile edge".into(),
         )),
     }
@@ -382,7 +384,7 @@ fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) ->
 /// A result's tiles for one run, from the slots at `at`.
 fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 8]>) {
     match &r.layout {
-        Layout::Tiles(t) | Layout::Packed { tiles: t, .. } => {
+        Layout::Tiles(t) | Layout::Packed { tiles: t, .. } | Layout::Stacked { tiles: t, .. } => {
             let t = t.encode();
             out.extend([
                 [
@@ -402,6 +404,13 @@ fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 
         Layout::PackedRow(twin) => {
             out.extend(tensor::packed_twin_writes(twin, run.start, run.len(), at))
         }
+        Layout::StackedRows { stack, rows } => out.extend(tensor::stack_writes(
+            stack,
+            *rows,
+            run.clone(),
+            at + tt_isa::dm::TILE_DATA,
+            tt_isa::dm::TILE_SLOT,
+        )),
     }
 }
 
@@ -537,9 +546,10 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
     let weight = op.weight();
     let (a, b) = (&op.operands[pair.a], &op.operands[pair.b]);
     let (ra, rb) = (tiles_of(a)?, tiles_of(b)?);
-    let row = match a.layout {
-        Layout::Packed { row, .. } => Some(row),
-        _ => None,
+    let (row, stacked) = match a.layout {
+        Layout::Packed { row, .. } => (Some(row), None),
+        Layout::Stacked { rows, stack, .. } => (None, Some((stack, 32 / rows))),
+        _ => (None, None),
     };
     let result = op
         .results
@@ -593,7 +603,7 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
         let last_row = rows.end == rt && ragged != 0;
         let live = if last_row { ragged as u32 } else { 32 };
         // `A` read to its live rows: one row of each tile for a one-row product.
-        let thin = match last_row && a.live_rows && !ta && row.is_none() {
+        let thin = match last_row && a.live_rows && !ta && row.is_none() && stacked.is_none() {
             true if ragged <= 16 => ragged as u32,
             _ => 0,
         };
@@ -670,6 +680,15 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                     row[1],
                 ]);
             }
+            // The tiles of a stacked `A` that hold a chunk's terms.
+            if let Some((stack, each)) = stacked {
+                let r = stack.encode();
+                let first = k0 / each;
+                let tiles = (k0 + count).div_ceil(each) - first;
+                let ct = stack.ct;
+                let run = [record::READ_RUN, first as u32, tiles as u32, at as u32];
+                gather.extend([[run[0], run[1], run[2], run[3], 0, ct, 0, 0], r[0], r[1]]);
+            }
             // The record names `A` from the first term its slots hold, `B` from the chunk's.
             let (mut ar, mut br) = (ra, rb);
             let a0 = terms.start;
@@ -679,7 +698,7 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                 | u32::from(tb) << 1
                 | record::gather_rows(thin)
                 | (count as u32) << 8
-                | if skip_a || resident || row.is_some() {
+                | if skip_a || resident || row.is_some() || stacked.is_some() {
                     record::GATHER_A_RESIDENT
                 } else {
                     0

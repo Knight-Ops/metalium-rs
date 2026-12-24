@@ -26,15 +26,18 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dataflow::Action;
+use tt_isa::dm::{self, credit_word, op, record, TILE_SLOT};
 use tt_isa::isa::Instruction;
 
 use crate::code::Code;
+use crate::l1::{Placed, Requirements};
 use crate::sfpu::kernel::{self as sk, Formats, Operands, Out, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
-use crate::sfpu::reduce::row_offsets;
+use crate::sfpu::reduce::{self, row_offsets};
 use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
+use crate::tile_op::multicast::transfer;
 
 /// `Dst` rows of a run's sum of squares and of the tile it keeps: no operand is unpacked there.
 const SQUARES: u32 = 320;
@@ -44,14 +47,20 @@ const HELD: u32 = 384;
 /// part of the result.
 const UNITS: usize = 120;
 
-/// The tiles of a row one job squares and sums, for `rows` rows of `cols` columns: the parts that
-/// leave the busiest of [`UNITS`] units least to do, a run costing two tiles more than it has, and a
-/// part half a tile in the sum over parts.
+/// The tiles of a row one job squares and sums, for `rows` rows of `cols` columns: of the parts one
+/// op of [`UNITS`] units can take ([`linked`]), those that leave a unit least to do, a tile costing
+/// some 2.5 us in its three passes and a part 0.4 in the hub's two sums of them. Where none can, the
+/// parts that leave the busiest unit least to do in a pass, a run costing two tiles more than it
+/// has, and a part half a tile in the sum over parts.
 pub fn part_tiles(rows: usize, cols: usize) -> usize {
     let (rt, ct) = (rows.div_ceil(32), cols.div_ceil(32));
     let cost = |n: usize| {
         let parts = ct.div_ceil(n);
-        2 * (rt * parts).div_ceil(UNITS) * (n + 2) + rt.div_ceil(UNITS) * parts
+        if let Some(groups) = deal(rt, parts, UNITS) {
+            return (0, 25 * n * rt.div_ceil(groups.len()) + 4 * parts);
+        }
+        let passes = 2 * (rt * parts).div_ceil(UNITS) * (n + 2) + rt.div_ceil(UNITS) * parts;
+        (1, passes)
     };
     (1..=norm::PART_TILES)
         .filter(|n| ct.div_ceil(*n) <= norm::MAX_TILES)
@@ -241,6 +250,12 @@ pub fn squares_cols(rows: usize, cols: usize) -> usize {
     32 * (cols / 32).div_ceil(part_tiles(rows, cols))
 }
 
+/// A pass's role programs and their repeats, as a kernel step holds them.
+type Made = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
+
+/// A list's entries.
+type Entries = Vec<[u32; 8]>;
+
 /// `pass` over the stream's parts, a job each: `a`, `b` and `c` its operands (`b` a scale's one tile
 /// row where it is a `scale`), `held` the statistic, `out` and `squares` its results.
 struct Over<'a> {
@@ -252,6 +267,9 @@ struct Over<'a> {
     held: Option<&'a DramTensor>,
     squares: Option<&'a DramTensor>,
     out: Elem,
+    /// Where a BF16 result of a few rows is written again stacked, for the product that reads it
+    /// (`tensor::stack_rows`).
+    stack: Option<&'a DramTensor>,
 }
 
 fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
@@ -299,7 +317,6 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
     let (runs, parts) = runs(rows, cols);
     let rt = rows.div_ceil(32);
     // A program a length of run and rows held: four at most.
-    type Made = (Arc<[Vec<Instruction>; 3]>, Arc<[Vec<crate::code::Loop>; 3]>);
     let mut made: std::collections::BTreeMap<(usize, u32), (Made, sk::Layout)> = Default::default();
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
     let result = (|| {
@@ -360,6 +377,11 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
                 tiles,
                 slot(layout.out_at, head),
             ));
+            if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(rows)) {
+                let at = slot(layout.out_at, head) + tt_isa::dm::TILE_DATA;
+                let tiles = first..first + tiles;
+                writes.extend(tensor::stack_writes(stack, height, tiles, at, TILE_SLOT));
+            }
             if let Some(s) = x.squares {
                 let from = slot(layout.out_at, head + tiles);
                 writes.extend(run(s, record::WRITE_RUN, j, 1, from));
@@ -393,7 +415,8 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
         }
     };
     let reads = [Some(x.a), Some(x.b), x.c, x.held].into_iter().flatten();
-    let desc = crate::graph::OpDesc::new(x.what, reads, std::iter::once(&out).chain(x.squares));
+    let writes = [Some(&out), x.squares, x.stack].into_iter().flatten();
+    let desc = crate::graph::OpDesc::new(x.what, reads, writes);
     Ok(Work { out, jobs, desc })
 }
 
@@ -410,6 +433,7 @@ pub fn sum(alloc: &mut DramAlloc, [a, b]: [&DramTensor; 2], squares: &DramTensor
             held: None,
             squares: Some(squares),
             out: Elem::F32,
+            stack: None,
         },
     )
 }
@@ -436,17 +460,19 @@ pub fn scaled_add(
             held: Some(inverse),
             squares,
             out: Elem::F32,
+            stack: None,
         },
     )
 }
 
-/// `(y inverse) scale` in `out`.
+/// `(y inverse) scale` in `out`, and in `stack` where given.
 pub fn scaled(
     alloc: &mut DramAlloc,
     y: &DramTensor,
     inverse: &DramTensor,
     scale: &DramTensor,
     out: Elem,
+    stack: Option<&DramTensor>,
 ) -> Result<Work> {
     over(
         alloc,
@@ -461,6 +487,7 @@ pub fn scaled(
             held: Some(inverse),
             squares: None,
             out,
+            stack,
         },
     )
 }
@@ -490,6 +517,534 @@ pub fn inverse(alloc: &mut DramAlloc, squares: &DramTensor, cols: usize, eps: f3
     };
     let desc = crate::graph::OpDesc::new("stream inverse rms", [squares], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// Tile rows a unit's parts of a linked op take, at most: one of [`ready_word`]'s credit words each.
+const ROWS_A_UNIT: usize = 4;
+
+/// The credit word tile row `i` of a unit's counts its inverses in.
+fn ready_word(i: usize) -> u32 {
+    use crate::tile_op::reuse::{FREED, READY, READY_B};
+    credit_word([READY, FREED[0], FREED[1], READY_B][i])
+}
+
+/// The credit word a unit of one row learns in that its hub has started the op.
+const OPEN: u32 = credit_word(crate::tile_op::reuse::FREED[0]);
+
+/// A rectangle of tiles by its corners ([`crate::residency::rectangles`]).
+type Rect = ((u8, u8), (u8, u8));
+
+/// `len` bytes of this unit's L1 at `from` to `to` on every tile of `rects`.
+fn multicast(rects: &[Rect], to: u32, from: u32, len: u32, acks: u32) -> Vec<[u32; 8]> {
+    let one = |&(s, e): &Rect| {
+        let corners = dm::mcast_corners(s, e);
+        [op::WRITE_L1_MCAST, corners, 0, to, from, len, acks, 0]
+    };
+    rects.iter().map(one).collect()
+}
+
+/// The credit words a row's hub counts its parts' sums of squares in, the first norm's and the
+/// second's.
+fn squares_word(norm: usize) -> u32 {
+    credit_word(crate::tile_op::reuse::FREED_B[norm])
+}
+
+/// The tile rows each group of `parts` units takes, where `units` make a group at least: as many
+/// groups as they make, their rows even. Unit `g parts + p` runs part `p` of group `g`'s rows.
+fn deal(rows: usize, parts: usize, units: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    let groups = (units / parts.max(1)).min(rows);
+    if parts < 2 || groups == 0 {
+        return None;
+    }
+    let (each, over) = (rows / groups, rows % groups);
+    let most = rows.div_ceil(groups);
+    (most <= ROWS_A_UNIT.min(parts)).then(|| {
+        let at = |g: usize| g * each + g.min(over);
+        (0..groups).map(|g| at(g)..at(g + 1)).collect()
+    })
+}
+
+/// The stream's sum and norms as one op ([`linked`]) to run on `units` units: its first result with
+/// its jobs, and its second.
+pub(crate) struct Linked {
+    pub work: Work,
+    pub normed: Option<DramTensor>,
+    pub units: usize,
+}
+
+/// What [`linked`] reads: the parts, the first norm's scale and epsilon, the stream, and the second
+/// norm's scale, epsilon and result.
+pub(crate) struct Stream<'a> {
+    pub parts: [&'a DramTensor; 2],
+    pub scale: (&'a DramTensor, f32),
+    pub x: &'a DramTensor,
+    pub then: Option<(&'a DramTensor, f32, Elem)>,
+    /// Where a BF16 second result of a few rows is written again stacked (`tensor::stack_rows`).
+    pub stack: Option<&'a DramTensor>,
+}
+
+/// `y = x + norm(a + b) g`, and `n = norm(y) h`, as one op whose units hand each other the sums of
+/// squares and the inverses: the five passes' programs over the same parts, so their bits, with what
+/// stays on a unit left in its L1. `None` where a row's parts outnumber the units of `tiles`, a unit
+/// would take more rows than [`ROWS_A_UNIT`], or L1 or a unit's list has no room: the passes, an op
+/// each, run then.
+///
+/// A unit runs part `p` of each tile row `i` of its group: every row's sum, then every row's `y`,
+/// then every row's `n`. A row's **hub** for a norm is one of the group's units, another each row
+/// and norm:
+///
+/// - A part's sum of squares is packed past its tiles; RISCV NC credits the hub's
+///   [`squares_word`]. The hub, once it has counted every part, copies their sums
+///   ([`op::READ_L1`]), and makes the inverse. A part does not finish before that inverse reaches
+///   it, so its sum is there until it is read.
+/// - The hub's NC multicasts the inverse to the slot before each part's next operand, then raises
+///   the row's [`ready_word`] on each: to 1 for the first norm's and 2 for the second's. Every
+///   unit it writes to has started the op and is done with that slot, having sent the sum the
+///   inverse is of.
+///
+/// A sum waits for nothing, a row's inverse for its sums, and its next pass for that inverse, in the
+/// order each unit runs them, so the waits cannot cycle. Each unit leaves its words at zero.
+///
+/// **In L1**, a run of `n` tiles has two strips of `n + 2` slots. The first is the inverse, `a` and
+/// then `s` in its place, and the sum of squares; then `n`. The second the inverse, `x` and then
+/// `y`, and its sum of squares.
+pub(crate) fn linked(
+    alloc: &mut DramAlloc,
+    stream: &Stream<'_>,
+    tiles: &[(u8, u8)],
+) -> Result<Option<Linked>> {
+    let Stream {
+        parts: [a, b],
+        scale: (scale, eps),
+        x,
+        then,
+        stack,
+    } = *stream;
+    let (rows, cols) = (x.rows, x.cols);
+    let shape = |t: &DramTensor| [t.rows, t.cols];
+    let scales = [Some(scale), then.map(|t| t.0)];
+    let sound = takes(cols)
+        && rows > 0
+        && [a, b].iter().all(|t| shape(t) == [rows, cols])
+        && scales.iter().flatten().all(|g| shape(g) == [32, cols]);
+    if !sound {
+        return Err(error(format!(
+            "[{rows}, {cols}] with parts {:?} and scales {:?}",
+            [a, b].map(shape),
+            scales.map(|g| g.map(shape))
+        )));
+    }
+    let bf16_in = a.elem == Elem::BF16;
+    for t in [a, b] {
+        t.expect(
+            "a stream's part",
+            if bf16_in { Elem::BF16 } else { Elem::F32 },
+        )?;
+    }
+    for t in scales.into_iter().flatten().chain([x]) {
+        t.expect("a stream", Elem::F32)?;
+    }
+    let (rt, ct, widest) = (rows.div_ceil(32), cols / 32, part_tiles(rows, cols));
+    let parts = ct.div_ceil(widest);
+    let Some(groups) = deal(rt, parts, tiles.len()) else {
+        return Ok(None);
+    };
+    let most = groups.iter().map(|g| g.len()).max().unwrap_or(0);
+    let norms = 1 + usize::from(then.is_some());
+    // Each row's hubs, by the row's place in its group: one unit twice only where the rows'
+    // hubs outnumber the units, their two norms' sums then in slots of their own. A row alone in its
+    // group has two hubs as well: with both on one unit, its slots reached into where the product
+    // after it reads its weights ahead (Muse Glimmer's step, card 0, `1798053059`: `gate|up` 351 us,
+    // its units under this op reading nothing ahead).
+    let hub = |norm: usize, i: usize| (norm * most + i) % parts;
+    let sent = most == 1;
+    let hub_strips = if norms * most > parts { norms } else { 1 };
+
+    let strip = widest + 2;
+    let align = tt_isa::dram::ALIGN;
+    let mut req = Requirements::new(1);
+    let mut scratch = |name, slots: usize| {
+        req.scratch(name, slots as u64 * TILE_SLOT, align, 0..1);
+    };
+    scratch("stream sums", most * strip);
+    scratch("stream results", most * strip);
+    scratch("stream scale", strip);
+    if then.is_some() {
+        scratch("stream next scale", strip);
+    }
+    // The second part waits where the row's stream comes later. A unit reads its first row's stream
+    // once its last but one sum is done (two chunks deep): a unit of one row reads it under that
+    // row's sum, so where any unit has one row, the first's second part is apart.
+    let apart = groups.iter().any(|g| g.len() == 1);
+    if apart {
+        scratch("stream second part", strip);
+    }
+    scratch("stream squares", hub_strips * parts);
+    req.semaphore("stream unpacked", 0, 0..1);
+    req.semaphore("stream free", 1, 0..1);
+    req.semaphore("stream computed", 0, 0..1);
+    req.semaphore("stream packed", 1, 0..1);
+    let req = Arc::new(req);
+    let Ok(plan) = req.plan(crate::l1::arena()) else {
+        return Ok(None);
+    };
+    let l1 = Placed::new(req, plan, 0);
+    let init = l1.semaphore_init();
+    let sems = sk::SfpuSemaphores {
+        unpacked: l1.semaphore("stream unpacked"),
+        computed: l1.semaphore("stream computed"),
+        free: l1.semaphore("stream free"),
+    };
+    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
+    let sums_at = |i: usize| slot(l1.addr("stream sums"), i * strip);
+    let results_at = |i: usize| slot(l1.addr("stream results"), i * strip);
+    let scale_at = l1.addr("stream scale");
+    let second_at = |i: usize| match i {
+        0 if apart => l1.addr("stream second part"),
+        _ => results_at(i),
+    };
+    let squares_at = |norm: usize| {
+        slot(
+            l1.addr("stream squares"),
+            if hub_strips > 1 { norm * parts } else { 0 },
+        )
+    };
+
+    let out = then.map(|t| t.2);
+    let formats = |pass: Pass| -> Result<Formats> {
+        Ok(Formats {
+            bf16_in: bf16_in && pass == Pass::Sum,
+            out: match (pass, out) {
+                (Pass::Scale { bf16: true }, _) => match tensor::bf16_result() {
+                    Out::Bf16 | Out::Bf16Unrounded => Out::Bf16Unrounded,
+                    as_fp32 => as_fp32,
+                },
+                (Pass::Scale { .. }, Some(e)) if e != Elem::F32 => {
+                    return Err(error("a result neither F32 nor BF16"))
+                }
+                _ => Out::Fp32,
+            },
+        })
+    };
+    let last = Pass::Scale {
+        bf16: out == Some(Elem::BF16),
+    };
+    let normed_elem = match formats(last)?.out {
+        Out::Bf16Unrounded => Elem::BF16,
+        _ => Elem::F32,
+    };
+    let add = Pass::Add {
+        squares: then.is_some(),
+    };
+    // A program a pass, a row of a unit's, a length of run and rows held.
+    let mut made: std::collections::BTreeMap<(usize, usize, usize, u32), Made> = Default::default();
+    let mut pass = |which: usize, i: usize, n: usize, live: u32| -> Result<Made> {
+        if let Some(m) = made.get(&(which, i, n, live)) {
+            return Ok(m.clone());
+        }
+        let (pass, a_at, b_at, c_at, out_at) = match which {
+            0 => {
+                let at = slot(sums_at(i), 1);
+                (Pass::Sum, at, slot(second_at(i), 1), None, at)
+            }
+            1 => {
+                let at = results_at(i);
+                (add, sums_at(i), scale_at, Some(at), at)
+            }
+            _ => {
+                let h = l1.addr("stream next scale");
+                (last, results_at(i), h, None, sums_at(i))
+            }
+        };
+        let [head, tail] = pass.ends().map(usize::from);
+        let layout = sk::Layout {
+            tiles: head + n + tail,
+            a_at,
+            b_at: Some(b_at),
+            b_once: false,
+            b_per: None,
+            c_at,
+            out_at,
+            sems,
+            init: init.clone(),
+        };
+        let formats = formats(pass)?;
+        let (roles, loops) = [live, 32]
+            .into_iter()
+            .find_map(|r| sk::roles_staged(&layout, pass.operands(), &pass.math(n, r), formats))
+            .ok_or_else(|| error(format!("a pass over {n} tiles has no program")))?;
+        let m: Made = (Arc::new(roles), Arc::new(loops));
+        made.insert((which, i, n, live), m.clone());
+        Ok(m)
+    };
+    let mut inverses: std::collections::BTreeMap<(usize, usize, u32), Made> = Default::default();
+    let mut inverse = |norm: usize, i: usize, live: u32| -> Made {
+        let eps = [Some(eps), then.map(|t| t.1)][norm].expect("a norm's epsilon");
+        let make = || {
+            let layout = reduce::Layout {
+                outputs: 1,
+                per: parts,
+                in_at: squares_at(norm),
+                out_at: [sums_at(i), results_at(i)][norm],
+                sems: reduce::ReduceSemaphores {
+                    unpacked: sems.unpacked,
+                    consumed: sems.free,
+                    computed: sems.computed,
+                    packed: l1.semaphore("stream packed"),
+                },
+                init: init.clone(),
+            };
+            let of = |rows: u32| {
+                let (sums, fin) = inverse_code(parts, cols, eps, rows);
+                reduce::roles_code(&layout, &sums, &fin)
+            };
+            // Written out over a few rows' groups, a program can outgrow its slot
+            // ([`tensor::statistic_jobs`]).
+            let max = tt_isa::mailbox::PROGRAM_MAX as usize;
+            let limited = of(live);
+            let (roles, loops) = match limited.0.iter().all(|p| p.len() <= max) {
+                true => limited,
+                false => of(32),
+            };
+            (Arc::new(roles), Arc::new(loops))
+        };
+        let made = inverses.entry((norm, i, live)).or_insert_with(make);
+        made.clone()
+    };
+
+    let y = DramTensor::alloc_elem(alloc, rows, cols, Elem::F32)?;
+    let normed = match then.map(|_| DramTensor::alloc_elem(alloc, rows, cols, normed_elem)) {
+        Some(Err(e)) => {
+            alloc.free(&y.placement);
+            return Err(e);
+        }
+        Some(Ok(n)) => Some(n),
+        None => None,
+    };
+    let run = |t: &DramTensor, op: u32, at: usize, n: usize, slot: u64| {
+        let r = t.tensor_ref().encode();
+        let ct = if op == record::READ_RUN { ct as u32 } else { 0 };
+        let head = [op, at as u32, n as u32, slot as u32, 0, ct, 0, 0];
+        [head, r[0], r[1]]
+    };
+    let credit = |to: usize, word: u32, by: u32| {
+        let (x, y) = tiles[to];
+        [op::CREDIT, x as u32, y as u32, word, by, 0, 0, 0]
+    };
+    let wait = |word: u32, count: usize| [op::WAIT_CREDIT, word, count as u32, 0, 0, 0, 0, 0];
+    let jobs = (|| -> Result<Vec<Job>> {
+        let mut jobs = Vec::with_capacity(groups.len() * parts);
+        for (g, group) in groups.iter().enumerate() {
+            let unit = |p: usize| g * parts + p;
+            let live = |i: usize| (rows - 32 * (group.start + i)).min(32) as u32;
+            // Tiles of part `p`.
+            let long = |p: usize| widest.min(ct - p * widest);
+            for p in 0..parts {
+                let (u, n, first) = (unit(p), long(p), p * widest);
+                let mut job: Job = Vec::new();
+                let mut chunk = |reads, (roles, loops): Made, writes| {
+                    let half = Some((job.len() / 3 % 2) as u8);
+                    job.extend([
+                        Step::List {
+                            what: "stream gather",
+                            entries: reads,
+                        },
+                        Step::Kernel {
+                            roles,
+                            init: init.clone(),
+                            mop: Box::new([None; 3]),
+                            loops,
+                            half,
+                        },
+                        Step::List {
+                            what: "stream scatter",
+                            entries: writes,
+                        },
+                    ]);
+                };
+                // The group's other units, as rectangles.
+                let others = || {
+                    let others = (0..parts).filter(|&q| q != p).map(|q| tiles[unit(q)]);
+                    crate::residency::rectangles(&others.collect::<Vec<_>>())
+                };
+                // The inverse of row `i` for a norm, where this unit makes it, and what it reads
+                // `ahead` of waiting for it.
+                let mut invert =
+                    |norm: usize,
+                     ahead: &mut Entries,
+                     chunk: &mut dyn FnMut(Entries, Made, Entries)| {
+                        for i in (0..group.len()).filter(|&i| hub(norm, i) == p) {
+                            let from = [sums_at(i), results_at(i)][norm];
+                            let mut reads = std::mem::take(ahead);
+                            reads.push(wait(squares_word(norm), parts));
+                            reads.extend((0..parts).filter(|_| !sent).map(|q| {
+                                let (x, y) = tiles[unit(q)];
+                                let from = slot(from, 1 + long(q)) as u32;
+                                let to = slot(squares_at(norm), q) as u32;
+                                let len = TILE_SLOT as u32;
+                                [op::READ_L1, x as u32, y as u32, from, to, len, 0, 0]
+                            }));
+                            let (others, ready) = (others(), ready_word(i));
+                            let (at, len) = (from as u32, TILE_SLOT as u32);
+                            let mut writes =
+                                multicast(&others, at + skew(), at, len, dm::MCAST_RUN_ACKS);
+                            writes.push(credit(u, ready, 1));
+                            writes.extend(multicast(&others, ready, ready, 16, 0));
+                            chunk(reads, inverse(norm, i, live(i)), writes);
+                        }
+                    };
+                let at = |i: usize| (group.start + i) * ct + first;
+                // Row `i`'s sum of squares to its hub, before a credit of it.
+                let send = |norm: usize, i: usize| -> Entries {
+                    let to = unit(hub(norm, i));
+                    let mut writes = Vec::new();
+                    if sent {
+                        if norm == 0 && u != to {
+                            writes.push(wait(OPEN, 1));
+                        }
+                        let from = slot([sums_at(i), results_at(i)][norm], 1 + n) as u32;
+                        let at = slot(squares_at(norm), p) as u32;
+                        let ((x, y), len) = (tiles[to], TILE_SLOT as u32);
+                        writes.push([op::WRITE_L1, x as u32, y as u32, at, from, len, 0, 0]);
+                    }
+                    writes.push(credit(to, squares_word(norm), 1));
+                    writes
+                };
+                for i in 0..group.len() {
+                    let mut reads = Vec::new();
+                    reads.extend(run(a, record::READ_RUN, at(i), n, slot(sums_at(i), 1)));
+                    reads.extend(run(b, record::READ_RUN, at(i), n, slot(second_at(i), 1)));
+                    let mut writes = send(0, i);
+                    if sent && hub(0, i) == p {
+                        // The group told that this unit's slots are the op's, ahead of the
+                        // chunk's results (`multicast::writer_list`).
+                        reads.splice(0..0, [Action::Reserve, Action::Push].map(transfer));
+                        let mut open = vec![transfer(Action::Wait), credit(u, OPEN, 1)];
+                        open.extend(multicast(&others(), OPEN, OPEN, 16, 0));
+                        open.push(transfer(Action::Pop));
+                        writes.splice(0..0, open);
+                    }
+                    chunk(reads, pass(0, i, n, live(i))?, writes);
+                }
+                // The first row's stream and the scale, read before this unit waits for anything.
+                let mut ahead = Vec::new();
+                ahead.extend(run(x, record::READ_RUN, at(0), n, slot(results_at(0), 1)));
+                ahead.extend(run(scale, record::READ_RUN, first, n, slot(scale_at, 1)));
+                invert(0, &mut ahead, &mut chunk);
+                for i in 0..group.len() {
+                    let mut reads = std::mem::take(&mut ahead);
+                    if i > 0 {
+                        reads.extend(run(x, record::READ_RUN, at(i), n, slot(results_at(i), 1)));
+                    }
+                    reads.push(wait(ready_word(i), 1));
+                    let mut writes = Vec::new();
+                    if then.is_some() {
+                        writes = send(1, i);
+                    }
+                    writes.extend(run(&y, record::WRITE_RUN, at(i), n, slot(results_at(i), 1)));
+                    chunk(reads, pass(1, i, n, live(i))?, writes);
+                }
+                if let (Some((h, ..)), Some(normed)) = (then, normed.as_ref()) {
+                    let to = slot(l1.addr("stream next scale"), 1);
+                    ahead.extend(run(h, record::READ_RUN, first, n, to));
+                    invert(1, &mut ahead, &mut chunk);
+                    for i in 0..group.len() {
+                        let mut reads = std::mem::take(&mut ahead);
+                        reads.push(wait(ready_word(i), 2));
+                        let from = slot(sums_at(i), 1);
+                        let mut writes = run(normed, record::WRITE_RUN, at(i), n, from).to_vec();
+                        if let (Some(stack), Some(height)) = (stack, tensor::stack_height(rows)) {
+                            let from = from + tt_isa::dm::TILE_DATA;
+                            let tiles = first..first + n;
+                            writes.extend(tensor::stack_writes(
+                                stack, height, tiles, from, TILE_SLOT,
+                            ));
+                        }
+                        chunk(reads, pass(2, i, n, live(i))?, writes);
+                    }
+                }
+                // Its words back at zero, each after its last wait on it.
+                let mut restore: Vec<[u32; 8]> = (0..group.len())
+                    .map(|i| credit(u, ready_word(i), (norms as u32).wrapping_neg()))
+                    .collect();
+                for norm in 0..norms {
+                    if (0..group.len()).any(|i| hub(norm, i) == p) {
+                        let counted = (parts as u32).wrapping_neg();
+                        restore.push(credit(u, squares_word(norm), counted));
+                    }
+                }
+                if sent {
+                    restore.push(credit(u, OPEN, 1u32.wrapping_neg()));
+                }
+                let Some(Step::List { entries, .. }) = job.last_mut() else {
+                    unreachable!("a chunk ends with its writes")
+                };
+                entries.extend(restore);
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
+    })();
+    let jobs = match jobs {
+        Ok(jobs) if jobs.iter().all(one_list) => jobs,
+        made => {
+            for t in [Some(&y), normed.as_ref()].into_iter().flatten() {
+                alloc.free(&t.placement);
+            }
+            return made.map(|_| None);
+        }
+    };
+    let reads = [a, b, x].into_iter().chain(scales.into_iter().flatten());
+    let writes = std::iter::once(&y).chain(&normed).chain(stack);
+    let desc = crate::graph::OpDesc::new("stream sum norms", reads, writes);
+    let units = jobs.len();
+    LINKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(Linked {
+        work: Work { out: y, jobs, desc },
+        normed,
+        units,
+    }))
+}
+
+/// Whether `job` is one list whatever a planned capture makes of it, as jobs of different chunk
+/// counts must be (`session::linked_groups`): a run whose tensor is resident an entry a tile.
+fn one_list(job: &Job) -> bool {
+    let mut most = crate::session::LINKED_LIST + job.len() / 3 * crate::session::LINKED_CHUNK;
+    for step in job {
+        let Step::List { entries, .. } = step else {
+            continue;
+        };
+        let mut i = 0;
+        while let Some(e) = entries.get(i) {
+            let len = record::len(e[0]).max(1);
+            let moves = if record::is_record(e[0]) { e[2] } else { 1 };
+            most += len.max(moves as usize);
+            i += len;
+        }
+    }
+    most <= dm::LIST_MAX as usize && job.len() / 3 <= crate::session::GROUP_MAX
+}
+
+/// Ops made by [`linked`] in this process: what a gate reads to know which way a stream went.
+static LINKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many streams this process has summed and normed as one op.
+pub fn linked_ops() -> u64 {
+    LINKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A gate's negative control: each inverse is sent 16 bytes past where its readers take it.
+static MISROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`linked`]'s inverses land 16 bytes past their slots on every unit but the one that made
+/// them (a gate's negative control: the results must then differ). Read as an op is built.
+#[doc(hidden)]
+pub fn probe_misroute(on: bool) {
+    MISROUTE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn skew() -> u32 {
+    16 * u32::from(MISROUTE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// What the device computes, by the interpreter over the same programs.
@@ -628,7 +1183,67 @@ mod tests {
             }
             assert_eq!(next, rows.div_ceil(32) * cols / 32);
         }
-        // Thirty tile rows of sixteen parts: four runs a unit of a whole card.
-        assert_eq!(part_tiles(960, 6656), 13);
+        // Thirty tile rows of fifteen parts: eight groups of four rows at most, a whole card.
+        assert_eq!(part_tiles(960, 6656), 14);
+    }
+
+    #[test]
+    fn a_deal_gives_every_row_to_one_group_and_no_unit_too_many() {
+        for units in [2, 8, 40, 110, 120] {
+            for parts in 1..=20 {
+                for rows in 1..=64 {
+                    let Some(groups) = deal(rows, parts, units) else {
+                        let groups = (units / parts).min(rows);
+                        let most = rows.checked_div(groups).map(|_| rows.div_ceil(groups));
+                        assert!(parts < 2 || most.is_none_or(|m| m > ROWS_A_UNIT.min(parts)));
+                        continue;
+                    };
+                    assert!(groups.len() * parts <= units);
+                    assert!(groups.iter().all(|g| (1..=ROWS_A_UNIT).contains(&g.len())));
+                    let dealt: Vec<usize> = groups.into_iter().flatten().collect();
+                    assert_eq!(dealt, (0..rows).collect::<Vec<_>>());
+                }
+            }
+        }
+        // A chunk's rows on a whole card: three or four a unit.
+        let chunk = deal(30, 15, 120).unwrap();
+        assert_eq!(chunk.iter().map(|g| g.len()).max(), Some(4));
+        assert_eq!(chunk.len(), 8);
+    }
+
+    /// A step's rows leave the L1 their next product reads its weights ahead into alone: two halves
+    /// of `[1, 64, 4]` BFP8 tiles against `DATA`'s end (`tile_op::lower`).
+    #[test]
+    fn a_step_s_stream_stays_below_the_next_product_s_weights() {
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let cols = 6656;
+        let mut of = |rows, elem| DramTensor::alloc_elem(&mut alloc, rows, cols, elem).unwrap();
+        let (a, b) = (of(4, Elem::BF16), of(4, Elem::BF16));
+        let (x, g, h) = (of(4, Elem::F32), of(32, Elem::F32), of(32, Elem::F32));
+        let stream = Stream {
+            parts: [&a, &b],
+            scale: (&g, 1e-6),
+            x: &x,
+            then: Some((&h, 1e-6, Elem::BF16)),
+            stack: None,
+        };
+        let tiles: Vec<(u8, u8)> = (0..120).map(|u| (1 + u % 12, 2 + u / 12)).collect();
+        let _ = crate::l1::take_planned();
+        assert!(linked(&mut alloc, &stream, &tiles).unwrap().is_some());
+        let top = crate::l1::take_planned().top;
+        let weights = 2 * 64 * 4 * tt_isa::format::TileFormat::BFP8.slot_bytes();
+        assert!(top > 0 && top + weights <= tt_isa::l1::DATA.end, "{top:#x}");
+    }
+
+    #[test]
+    fn a_linked_op_s_credit_words_are_distinct() {
+        let mut words: Vec<u32> = (0..ROWS_A_UNIT).map(ready_word).collect();
+        words.extend([0, 1].map(squares_word));
+        words.sort();
+        words.dedup();
+        assert_eq!(words.len(), ROWS_A_UNIT + 2);
+        // A unit of one row counts its inverses in the first alone.
+        assert_ne!(OPEN, ready_word(0));
+        assert!([0, 1].iter().all(|&n| squares_word(n) != OPEN));
     }
 }

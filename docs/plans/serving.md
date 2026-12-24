@@ -31,6 +31,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     and then the next turn runs, so a prompt takes about `1 / (1 - share)` of its time alone;
   - first come, first served. A request is passed only by one that fits a free staging cache where it does not. A second
     staging cache, which may be short, is optional: with one, a short prompt waits for the whole of a long one.
+  - A prompt goes on from whichever holds most of it: a free staging cache's last prompt, or a slot's sequence, prompt
+    and reply, kept past the reply's end (`SlotDecoder::keeps_slots`, `reload`). Only the tokens after the last whole
+    chunk they share are read. A free slot that is gone on from is used again, any other prompt takes the free slot
+    unused longest, so up to as many conversations as slots can take turns without one reading its past again.
   - A failed chunk or commit fails its request; a failed step fails every live reply (none got a token, and nothing says
     which caches it wrote), not the waiting ones.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
@@ -126,8 +130,12 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     the same beside a long prompt, a repeated prompt goes on from its last chunk (13.57 s, then 10.82), a seed repeats.
   - [x] A prompt goes on from the one its staging cache read last (`SlotDecoder::resumes`): only the tokens after the last
     whole chunk they share are read.
-  - [ ] The same from a slot, so that several conversations taking turns do not each start over: what it needs is in
-    `slots.rs`' documentation.
+  - [x] The same from a slot, so that conversations taking turns do not each start over. An idle slot's dummy token is
+    written at the position after what it holds, which neither a global layer's rows nor a ring's window miss. A reply's
+    steps write round the sliding layers' rings, and the chat template drops a past turn's reasoning, so the next turn may
+    share only the prompt: each slot's rings are kept as its prompt left them as well (`Traced::rings`, 61 MB a slot a
+    card). Limits: at most one conversation a slot; one that shares less than its last prompt, by more than about a chunk
+    (960 tokens), starts over (`Plan::resumes`).
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's

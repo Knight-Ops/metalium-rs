@@ -68,7 +68,7 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
         let mut got: Vec<Vec<Vec<f32>>> = Vec::new();
         for (slot, case) in CASES.iter().enumerate() {
             got.push(vec![g.chunk_logits(case.prompt, 0).unwrap()]);
-            g.commit(slot).unwrap();
+            g.commit(slot, case.prompt.len()).unwrap();
         }
         let longest = CASES.iter().map(|c| c.continuation.len()).max().unwrap();
         for i in 0..longest - 1 {
@@ -313,5 +313,68 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
             assert!(own > before && own > edge, "row {i}");
         }
         assert!(least >= PCC, "{least}");
+        goes_on_from_a_slot(&model, &plan, &prompt, &want);
     });
+}
+
+/// `prompt` and [`FORCED`] left in a slot, by a chunk's commit and by steps, and gone on from after
+/// other slots have been stepped and the staging cache has held another prompt: the slot copied back
+/// and only what is past its last whole chunk read again, for `want`'s last row. The control: another
+/// slot copied back.
+fn goes_on_from_a_slot(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32], want: &[Vec<f32>]) {
+    let slots = 3;
+    let plan = Plan {
+        slots,
+        ..plan.clone()
+    };
+    let g = Traced::new(model, &plan).unwrap();
+    let read = |prompt: &[i32]| {
+        for (i, chunk) in prompt.chunks(CHUNK).enumerate() {
+            g.chunk_logits(chunk, i * CHUNK).unwrap();
+        }
+    };
+    let mut other = prompt.to_vec();
+    other.reverse();
+    read(&other);
+    g.commit(2, other.len()).unwrap();
+    read(prompt);
+    g.commit(1, prompt.len()).unwrap();
+    for (i, &token) in FORCED.iter().enumerate() {
+        g.step_logits(&[0, token, 0], &[0, prompt.len() + i, prompt.len()])
+            .unwrap();
+    }
+    // The slot idle, its dummy fed after what it holds; and the staging cache another's.
+    let whole = [prompt, &FORCED].concat();
+    for i in 0..3 {
+        g.step_logits(&[1, 0, 1], &[i, whole.len(), prompt.len() + i])
+            .unwrap();
+    }
+    read(&other[..CHUNK + 1]);
+    let at = g.resumes(1, whole.len(), whole.len());
+    assert_eq!(at, whole.len() / CHUNK * CHUNK);
+    let from = |slot: usize, at: usize| {
+        g.reload(slot, whole.len(), at).unwrap();
+        let got = g.chunk_logits(&whole[at..], at).unwrap();
+        pearson(&got, want.last().unwrap())
+    };
+    let [own, control] = [1, 2].map(|slot| from(slot, at));
+    println!("gone on from slot 1 at {at}: {own:.6}; from another {control:.6}");
+    assert!(own >= PCC && control < own, "{own} {control}");
+    // A reply that went round the rings, then dropped: only the rings the prompt left hold the window
+    // before its last whole chunk. The control: the slot's own.
+    let long = 4 * CHUNK;
+    for i in FORCED.len()..long {
+        g.step_logits(&[0, 7, 0], &[0, prompt.len() + i, 0])
+            .unwrap();
+    }
+    let held = prompt.len() + long;
+    let at = g.resumes(1, held, prompt.len());
+    assert_eq!(at, prompt.len() / CHUNK * CHUNK);
+    let again = |held: usize| {
+        g.reload(1, held, at).unwrap();
+        g.chunk_logits(&prompt[at..], at).unwrap()
+    };
+    let [dropped, control] = [held, prompt.len()].map(|h| pearson(&again(h), &want[0]));
+    println!("gone on from its prompt alone at {at}: {dropped:.6}; by its own rings {control:.6}");
+    assert!(dropped >= PCC && control < dropped, "{dropped} {control}");
 }

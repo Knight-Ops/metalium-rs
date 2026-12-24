@@ -12,6 +12,7 @@ use super::*;
 const CHUNK: Duration = Duration::from_millis(500);
 const COMMIT: Duration = Duration::from_millis(100);
 const STEP: Duration = Duration::from_millis(60);
+const RELOAD: Duration = Duration::from_millis(100);
 /// Token ids are below this; `STOP` ends a reply.
 const VOCAB: u64 = 60;
 const STOP: u32 = 7;
@@ -47,6 +48,10 @@ enum Bug {
     CommitKeepsARow,
     /// Every sampled slot draws from the first live one's draws.
     SharedDraws,
+    /// An idle slot's dummy is written at the first position, whatever it holds.
+    DummyInAKeptSlot,
+    /// A slot is copied back into a staging cache from the one after it.
+    ReloadElsewhere,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +67,11 @@ enum Call {
         slot: usize,
         len: usize,
     },
+    Reload {
+        slot: usize,
+        staging: usize,
+        at: usize,
+    },
     /// The position each live slot was fed at.
     Step(Vec<Option<usize>>),
 }
@@ -75,6 +85,8 @@ struct Script {
     slots: RefCell<Vec<Vec<i32>>>,
     /// A prompt goes on from the last chunk boundary it shares with the one its staging cache holds.
     resumes: bool,
+    /// A slot can be copied back into a staging cache.
+    keeps: bool,
     /// The one slot's cache is the staging cache, as `glimmer::traced::Traced` has it.
     one_cache: bool,
     clock: Cell<Duration>,
@@ -94,6 +106,7 @@ impl Script {
             staging: RefCell::new(stagings.iter().map(|&n| vec![UNWRITTEN; n]).collect()),
             slots: RefCell::new(vec![vec![UNWRITTEN; max_len]; slots]),
             resumes: true,
+            keeps: false,
             one_cache: false,
             clock: Cell::new(Duration::ZERO),
             calls: RefCell::default(),
@@ -149,6 +162,31 @@ impl SlotDecoder for Script {
             true => common / self.chunk_rows * self.chunk_rows,
             false => 0,
         }
+    }
+
+    fn keeps_slots(&self) -> bool {
+        self.keeps
+    }
+
+    fn reload(
+        &self,
+        slot: usize,
+        held: usize,
+        staging: usize,
+        at: usize,
+    ) -> Result<(), GenerateError> {
+        assert!(at > 0 && at <= held && held <= self.staging.borrow()[staging].len());
+        let failed = self.call(Call::Reload { slot, staging, at }, RELOAD);
+        let slots = self.slots.borrow();
+        let slot = match self.bug {
+            Some(Bug::ReloadElsewhere) => (slot + 1) % slots.len(),
+            _ => slot,
+        };
+        let mut caches = self.staging.borrow_mut();
+        caches[staging].fill(UNWRITTEN);
+        failed?;
+        caches[staging][..at].copy_from_slice(&slots[slot][..at]);
+        Ok(())
     }
 
     fn chunk(
@@ -210,9 +248,10 @@ impl SlotDecoder for Script {
         let mut slots = self.slots.borrow_mut();
         let n = slots.len();
         assert!(tokens.len() == n && positions.len() == n && live.contains(&true));
-        // An idle slot does not make the step attend further than a live one does.
+        // An idle slot does not make the step attend further than a live one does, unless it is told
+        // where the idle one's sequence ends.
         let furthest = (0..n).filter(|&s| live[s]).map(|s| positions[s]).max();
-        assert_eq!(positions.iter().copied().max(), furthest);
+        assert!(self.keeps || positions.iter().copied().max() == furthest);
         if failed.is_err() {
             // Nothing is known of the slots after a step that failed.
             slots.iter_mut().for_each(|s| s.fill(UNWRITTEN));
@@ -231,6 +270,9 @@ impl SlotDecoder for Script {
                 Some(Bug::PositionOff) => at = (at + 1) % self.max_len,
                 Some(Bug::DummyInANeighbour) if !live[s] => to = (s + 1) % n,
                 _ => {}
+            }
+            if self.bug == Some(Bug::DummyInAKeptSlot) && !live[s] {
+                at = 0;
             }
             caches[to][at] = tokens[s];
         }
@@ -503,6 +545,100 @@ fn a_prompt_that_goes_on_from_the_last_one_reads_only_what_is_new() {
     }
     // Of 16 tokens all shared the last is still read, for the reply's first token.
     assert_eq!(starts(&d.calls.take()), [0, 16, 16, 16, 8, 0]);
+}
+
+/// Talks of 20 tokens or so, a turn each in the order `turns` over two slots that keep what they hold:
+/// how many replies were not [`alone`]'s, and each turn's calls. A turn goes on from its talk's reply.
+fn talk(turns: &[usize], bug: Option<Bug>, fail: Vec<usize>) -> (usize, Vec<Vec<Call>>) {
+    let mut d = Script::new(2, 8, &[256], 256);
+    (d.keeps, d.bug, d.fail) = (true, bug, fail);
+    let now = || d.clock.get();
+    let mut s = Scheduler::new(&d, Policy::default(), &now);
+    let mut talks: Vec<Ask> = (0..3)
+        .map(|i| talker(1000 * i, 20 + i as usize, 9, 256))
+        .collect();
+    let (mut wrong, mut calls) = (0, Vec::new());
+    for &t in turns {
+        let a = &mut talks[t];
+        let before = d.calls.borrow().len();
+        let (job, mut rx) = a.job();
+        s.arrive(job);
+        loop {
+            s.admit();
+            match s.turn() {
+                Turn::Prefill { staging } => s.prefill(staging),
+                Turn::Step => s.step(),
+                Turn::Nothing => break,
+            }
+        }
+        let got = drain(&mut rx);
+        wrong += usize::from(got != alone(a, 256));
+        a.prompt.extend(got.iter().filter_map(|e| match e {
+            Event::Token(id) => Some(*id),
+            _ => None,
+        }));
+        a.prompt.extend([90 + t as u32; 3]);
+        calls.push(d.calls.borrow()[before..].to_vec());
+    }
+    (wrong, calls)
+}
+
+/// Conversations that take turns, over a decoder that keeps its slots: each goes on from its own slot,
+/// reads only what is new, and is answered as if it had read all of it. One more than there are slots
+/// takes the one unused longest.
+#[test]
+fn conversations_taking_turns_go_on_from_their_slots() {
+    let (wrong, calls) = talk(&[0, 1, 0, 1, 1, 2, 1, 0], None, Vec::new());
+    assert_eq!(wrong, 0);
+    let read = |calls: &[Call]| (starts(calls)[0], commits(calls)[0]);
+    let read: Vec<_> = calls.iter().map(|c| read(c)).collect();
+    // Talk 0 holds 28 tokens fed after its first turn, then goes on; talk 2 takes its slot.
+    assert_eq!(
+        read,
+        [
+            (0, 0),
+            (0, 1),
+            (24, 0),
+            (24, 1),
+            (40, 1),
+            (0, 0),
+            (48, 1),
+            (0, 0)
+        ]
+    );
+    let reloads = |calls: &[Call]| {
+        let of = |c: &&Call| matches!(c, Call::Reload { .. });
+        calls.iter().filter(of).count()
+    };
+    // The turn after its own finds the staging cache holding its prompt, but not the reply.
+    let reloads: Vec<usize> = calls.iter().map(|c| reloads(c)).collect();
+    assert_eq!(reloads, [0, 0, 1, 1, 1, 0, 1, 0]);
+
+    // The controls: a slot not kept, and another copied back.
+    for bug in [Bug::DummyInAKeptSlot, Bug::ReloadElsewhere] {
+        let (wrong, _) = talk(&[0, 1, 0, 1], Some(bug), Vec::new());
+        assert!(wrong > 0, "{bug:?} was not seen");
+    }
+}
+
+/// The slots of `calls`' commits, in order.
+fn commits(calls: &[Call]) -> Vec<usize> {
+    let slot = |c: &Call| match c {
+        Call::Commit { slot, .. } => Some(*slot),
+        _ => None,
+    };
+    calls.iter().filter_map(slot).collect()
+}
+
+/// A slot that cannot be copied back is not gone on from: the prompt is read whole.
+#[test]
+fn a_failed_reload_reads_the_whole_prompt() {
+    let (_, calls) = talk(&[0, 1, 0], None, Vec::new());
+    assert!(matches!(calls[2][0], Call::Reload { .. }));
+    let reload = calls[..2].iter().flatten().count();
+    let (wrong, calls) = talk(&[0, 1, 0], None, vec![reload]);
+    assert!(matches!(calls[2][0], Call::Reload { .. }));
+    assert_eq!((wrong, starts(&calls[2])[0]), (0, 0));
 }
 
 /// What a failed chunk left is not gone on from, and what the chunks before a leaver's end left is.
@@ -857,8 +993,10 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         let stagings = [&[128][..], &[128, 32], &[128, 128], &[32, 128, 64]][rand(4)];
         let share = [0.0, 0.3, 0.5, 0.9][rand(4)];
         let mut d = Script::new(slots, chunk, stagings, 128);
-        // In half the rounds prompts are often one another's beginnings, and go on from them.
+        // In half the rounds prompts are often one another's beginnings, and go on from them; in half
+        // of those, from what the slots hold as well.
         d.resumes = round % 2 == 0;
+        d.keeps = round % 4 == 0;
         let (tx, jobs) = mpsc::channel();
         // A request arrives during a call that is sure to be made: one of the chunks of those before
         // it that do not leave.
@@ -909,7 +1047,7 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         let (chunks, steps) = waits(&d.calls.take());
         assert!(chunks <= 1, "round {round}: a stall of {chunks} chunks");
         // Between two chunks of a prompt every staging cache has at most one turn.
-        let owed = (CHUNK + COMMIT).mul_f64(share / (1.0 - share));
+        let owed = (RELOAD + CHUNK + COMMIT).mul_f64(share / (1.0 - share));
         let a_turn = (owed.as_nanos().div_ceil(STEP.as_nanos()) as usize).max(1);
         let most = a_turn * stagings.len();
         assert!(steps <= most, "round {round}: {steps} steps, not {most}");

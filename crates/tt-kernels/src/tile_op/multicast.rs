@@ -113,7 +113,7 @@ pub fn probe_overwait(on: bool) {
 
 /// The transfer stream's credit `action`, two deep: a block-stream product's packet's capacity
 /// (`session::streaming_segments`; its kernels are staged in halves).
-fn transfer(action: Action) -> [u32; 8] {
+pub(crate) fn transfer(action: Action) -> [u32; 8] {
     Channel::local(0, Stream::Transfer, 2).credit(action)
 }
 
@@ -450,6 +450,7 @@ mod tests {
             resident_a: true,
             unpack_b: true,
             packed_a: None,
+            stacked_a: None,
             stream_k: true,
             stream_prefetch: true,
             prefetch_units: [crate::session::PREFETCH_UNITS; 2],

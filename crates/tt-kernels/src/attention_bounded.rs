@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::thcon;
-use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -349,11 +349,15 @@ const KEY_TILE_CYCLES: u64 = 810;
 /// 450 GB/s. The same fit's.
 const READ_BYTES_A_CYCLE: u64 = 606;
 
+/// The keys a block may hold.
+const BLOCKS: [usize; 8] = [288, 256, 224, 192, 160, 128, 64, 32];
+
 /// The `(g, lb)` expected to take least: `groups` query heads a key/value head, `rows` tile rows of
 /// positions over all key/value heads, each against `segments` keys, on `units` units.
 ///
 /// More heads a chain read the keys fewer times; more keys a block read the partials back fewer
-/// times. Both take L1, and which binds depends on the units there are for the chains.
+/// times. Both take L1, and which binds depends on the units there are for the chains. Where a chain
+/// is cut among units, the length that divides its keys evenly among them wins ([`BLOCKS`]).
 pub fn shape(
     [d, dv]: [usize; 2],
     groups: usize,
@@ -380,7 +384,7 @@ pub fn shape(
     (1..=groups)
         .rev()
         .filter(|g| groups % g == 0)
-        .flat_map(|g| [256, 128, 64, 32].map(|lb| (g, lb)))
+        .flat_map(|g| BLOCKS.map(|lb| (g, lb)))
         .filter(|&(g, lb)| fits([d, lb, dv], g, kv))
         .min_by_key(|&(g, lb)| cycles(g, lb))
 }
@@ -705,56 +709,27 @@ fn row_run(
     Ok([head, r[0], r[1]])
 }
 
-/// The constant tiles: ones in column `col` as `A`, ones as `B`, and with `eye` the identity as `A`.
-fn constants(at: &Slots, kv: Elem, eye: bool, col: usize) -> Vec<[u32; 8]> {
-    let one = 1.0f32.to_bits();
-    let data = |slot: u64| (slot + TILE_DATA) as u32;
-    // Everything but the first datum, then that from its neighbour.
-    let ones = |slot: u64, fill_op: u32, copy: u32, value: u32, width: u32| {
-        [
-            [fill_op, value, fill::param(1, 1), slot as u32, 0, 0, 0, 0],
-            [copy, data(slot) + width, data(slot), 1, width, width, 0, 0],
-        ]
-    };
-    let mut v = ones(at.first, op::FILL, op::COPY_WORDS, one, 4).to_vec();
-    v.extend(match kv {
-        Elem::BF16 => ones(
-            at.ones_b,
-            op::FILL_HALFWORDS,
-            op::COPY_HALFWORDS,
-            one >> 16,
-            2,
-        ),
-        _ => ones(at.ones_b, op::FILL, op::COPY_WORDS, one, 4),
-    });
-    if eye {
-        v.push([op::FILL, 0, fill::param(1, 1), at.eye as u32, 0, 0, 0, 0]);
-        // The diagonal of faces 0 and 3: a datum every 17.
-        for face in [0, 3 * 256 * 4] {
-            v.push([
-                op::COPY_WORDS,
-                data(at.first),
-                data(at.eye) + face,
-                16,
-                4,
-                17 * 4,
-                0,
-                0,
-            ]);
-        }
+/// The constant tiles every chain reads, in GDDR ([`fixed_columns`], and ones in the keys' and values'
+/// dtype): made in L1 instead by each unit's mover, a datum at a time, they held its reads up 30 us an
+/// op, of a decode step's 66-110 (card 0, `1798056599`).
+#[derive(Clone, Copy, Debug)]
+pub struct Fixed<'a> {
+    pub columns: &'a DramTensor,
+    pub ones: &'a DramTensor,
+}
+
+/// Tiles of [`fixed_columns`].
+const FIXED_TILES: usize = 33;
+
+/// [`Fixed::columns`], row-major, and its dims: tile `c < 32` holds ones in its column `c`, the last is
+/// the identity.
+pub fn fixed_columns() -> (Vec<f32>, [usize; 2]) {
+    let mut v = vec![0.0; 32 * 32 * FIXED_TILES];
+    for (row, v) in v.chunks_mut(32 * FIXED_TILES).enumerate() {
+        (0..32).for_each(|c| v[32 * c + c] = 1.0);
+        v[32 * (FIXED_TILES - 1) + row] = 1.0;
     }
-    // Column 0 of the ones, last: what is above copies from its first datum.
-    v.push([op::FILL, 0, fill::param(32, 1), at.first as u32, 0, 0, 0, 0]);
-    if col > 0 {
-        // Column 0 of both its faces to `col` of theirs, then a column of zeros over it.
-        let column = |c: usize| data(at.first) + (c / 16 * 1024 + c % 16 * 4) as u32;
-        let zeros = column(if col == 1 { 2 } else { 1 });
-        for (from, to) in [(column(0), column(col)), (zeros, column(0))] {
-            let reps = tt_isa::dm::op::copy_rep_strides(2048, 2048);
-            v.push([op::COPY_WORDS, from, to, 16, 64, 64, 2, reps]);
-        }
-    }
-    v
+    (v, [32, 32 * FIXED_TILES])
 }
 
 /// The jobs of chain or merge `n` dealt to unit `n % units`, in rounds.
@@ -787,6 +762,7 @@ pub fn attention_bounded(
     q: &DramTensor,
     segments: &[Segment<'_>],
     chains: &[Chain],
+    fixed: Fixed<'_>,
     partials: Option<Partials<'_>>,
     [d, lb, dv]: [usize; 3],
     out_dims: [usize; 2],
@@ -809,6 +785,12 @@ pub fn attention_bounded(
                 return Err(error("a bias of no columns"));
             }
         }
+    }
+    fixed.columns.expect("the constant columns", Elem::F32)?;
+    fixed.ones.expect("the constant ones", kv)?;
+    let dims = [fixed.columns, fixed.ones].map(|t| [t.rows, t.cols]);
+    if dims != [[32, 32 * FIXED_TILES], [32, 32]] {
+        return Err(error(format!("constants of {dims:?}")));
     }
     let g = chains.first().map_or(0, |c| c.q.len());
     if !fits([d, lb, dv], g, kv) || !(scale.is_normal() && scale > 0.0) {
@@ -918,7 +900,13 @@ pub fn attention_bounded(
                 let nt = block.keys / 32;
                 let mut reads = Vec::new();
                 if b == 0 {
-                    reads.extend(constants(&at, kv, eye, col));
+                    let column =
+                        |c: usize, slot| row_run(fixed.columns, [0, 32 * c], 1, slot, false);
+                    reads.extend(column(col, at.first)?);
+                    if eye {
+                        reads.extend(column(FIXED_TILES - 1, at.eye)?);
+                    }
+                    reads.extend(gather(fixed.ones, [0, 0], [1, 1], at.ones_b, 0)?);
                     for (i, &r) in chain.q.iter().enumerate() {
                         let slot = at.q + (i * kt) as u64 * TILE_SLOT;
                         reads.extend(row_run(q, r, kt, slot, false)?);
@@ -965,7 +953,7 @@ pub fn attention_bounded(
             return Err(e);
         }
     };
-    let mut reads = vec![q];
+    let mut reads = vec![q, fixed.columns, fixed.ones];
     for s in segments {
         reads.extend([s.k, s.v]);
         reads.extend(s.bias.map(|(b, _)| b));
@@ -1077,7 +1065,8 @@ pub fn attention_bounded_merge(
 }
 
 /// `O / L` of `sums` (`[items (dv + 32), 32]`: [`Partials::Beside`]'s tile rows, each summed over its
-/// pieces) written at the merges' items' rows of `out`: a job an item.
+/// pieces) written at the merges' items' rows of `out`, on up to `units`: a job a tile where there are
+/// as many units, each reading its item's weights, else a job an item.
 pub fn attention_bounded_divide(
     sums: &DramTensor,
     out: &DramTensor,
@@ -1093,19 +1082,21 @@ pub fn attention_bounded_divide(
         return Err(error(format!("{} items' sums", items.len())));
     }
     let dvt = dv / 32;
+    let n = if items.len() * dvt <= units { 1 } else { dvt };
     let mut req = Requirements::new(1);
-    let [o, l, y] = [("sum", dvt), ("weight", 1), ("quotient", dvt)]
+    let [o, l, y] = [("sum", n), ("weight", 1), ("quotient", n)]
         .map(|(n, t)| req.scratch(n, t as u64 * TILE_SLOT, tt_isa::dram::ALIGN, 0..1));
     let plan = req
         .plan(crate::l1::arena())
         .map_err(|e| error(format!("{e:?}")))?;
     let [o, l, y] = [o, l, y].map(|r| plan.addr(r));
-    let divide = binary(kind_sfpu::DIV, dvt, [o, l, y], Some(dvt))?;
-    let mut lists = Vec::with_capacity(items.len());
-    for (i, &to) in items.iter().enumerate() {
+    let divide = binary(kind_sfpu::DIV, n, [o, l, y], Some(n))?;
+    let mut lists = Vec::with_capacity(items.len() * dvt / n);
+    let parts = (0..items.len()).flat_map(|i| (0..dvt).step_by(n).map(move |first| (i, first)));
+    for (i, first) in parts {
         let mut reads = Vec::new();
-        let slots = (0..dvt).map(|j| o + j as u64 * TILE_SLOT).chain([l]);
-        for (j, slot) in slots.enumerate() {
+        let tiles = (0..n).map(|j| (first + j, o + j as u64 * TILE_SLOT));
+        for (j, slot) in tiles.chain([(dvt, l)]) {
             reads.extend(row_run(
                 sums,
                 [(i * (dvt + 1) + j) * 32, 0],
@@ -1114,7 +1105,8 @@ pub fn attention_bounded_divide(
                 false,
             )?);
         }
-        let writes = row_run(out, to, dvt, y, true)?.to_vec();
+        let [row, col] = items[i];
+        let writes = row_run(out, [row, col + 32 * first], n, y, true)?.to_vec();
         lists.push(vec![job(reads, vec![divide.clone()], writes)]);
     }
     let desc = crate::graph::OpDesc::new("attention_bounded divide", [sums, out], [out]);
@@ -1240,10 +1232,16 @@ mod tests {
     #[test]
     fn the_shape_is_the_fastest_timed() {
         let of = |rows, keys: &[usize]| shape([128, 128], 16, rows, keys, Elem::BF16, 120);
-        assert_eq!(of(30, &[8192]), Some((8, 256)));
-        assert_eq!(of(30, &[65536]), Some((8, 256)));
+        // 288 keys a block and 256 timed alike (a half-model chunk 34.37 ms both ways, `1798056157`).
+        for keys in [8192, 65536] {
+            let (g, lb) = of(30, &[keys]).unwrap();
+            assert!(g == 8 && lb >= 256, "{keys}: {g} heads, {lb} keys");
+        }
         let (g, lb) = of(1, &[8192, 32]).unwrap();
-        assert!(g <= 8 && lb == 256, "{g} heads, {lb} keys");
+        assert!(g <= 8 && lb >= 256, "{g} heads, {lb} keys");
+        // One query head's four sequences: 30 units each, and a block for each.
+        let step = shape([128, 128], 1, 4, &[8192, 32], Elem::BF16, 120);
+        assert_eq!(step, Some((1, 288)));
         assert_eq!(shape([100, 128], 16, 1, &[64], Elem::BF16, 120), None);
     }
 
