@@ -280,6 +280,12 @@ fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
         }
         (ids, read)
     };
+    let needed = prompt.len() + STEPS + message.len() + STEPS;
+    assert!(
+        needed <= g.max_len(),
+        "{label}: two turns of {needed} tokens in {} positions",
+        g.max_len()
+    );
     let (first, _) = reply(prompt, 0);
     let second = [prompt, &first, message].concat();
     let start = g.resumes(prompt.len());
@@ -376,7 +382,8 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
                 &Map::new(),
             );
             let cases = &smollm2_1_7b::CASES;
-            let prompt = cases[..4].iter().flat_map(|c| c.prompt).copied();
+            // Three of the prompts: past the 64-token chunk, both turns in the 256 positions.
+            let prompt = cases[..3].iter().flat_map(|c| c.prompt).copied();
             second_turn(
                 g,
                 "smollm2 one card",
