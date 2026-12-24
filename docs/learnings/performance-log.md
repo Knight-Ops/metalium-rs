@@ -346,6 +346,10 @@ into it at 10%, 50% and 90%; both replies hold all three. One run an arm:
 | a commit of the prompt | 1,359.7 | 1,352.2 | |
 | GDDR left a card | 1.890 GB | 1.200 | |
 
+At 8,192 positions a chunk of 960 takes 508.3 -> **496.6 ms** (`1798073538`, `1798118228`; the second with one slot, which a chunk does not depend on).
+Against the base model (116 teacher-forced positions, `1798117409`): top-1 99.14%, top-5 100%, PCC 0.999774 mean and 0.995729 least; before, 100%,
+100%, 0.999819 and 0.998817 (`1798072436`). Thresholds: 0.98, 0.98 and 0.995 for the mean.
+
 After has both the attention's shared reads (next section) and the shorter `silu_mul`; the two were not run apart at this size. Four layers
 of both cards still match burn-flex past the window: correlation 0.999902 the least of seven rows.
 

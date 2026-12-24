@@ -292,6 +292,7 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
 | HiFi2, fused sandwich, `q\|k\|v\|gate` | 99.14% | 100% | 0.999806 (0.998226) | `1798025677` |
 | the same, attention in longer blocks, weights read ahead | 100% | 100% | 0.999807 (0.998339) | `1798035252` |
 | the sandwich norm linked, rows stacked, attention's constants in GDDR | 100% | 100% | 0.999819 (0.998817) | `1798072436` |
+| attention's reads shared, a shorter `silu_mul` | 99.14% | 100% | 0.999774 (0.995729) | `1798117409` |
 
 These are 116 short positions. Past the sliding window (2,048), four layers of both cards read a prompt of 4,797 tokens
 and match burn-flex: correlation 0.999894 the least of seven rows, below it with earlier tokens altered
@@ -306,7 +307,8 @@ checked against the base model at long context yet.
 | HiFi2, BF16 short reads | 709.7 ms | 76.14 ms | `1798024120` |
 | fused sandwich, `q\|k\|v\|gate`, blocks timed for one-row products | 582.4 ms | 66.73 ms | `1798026454` |
 | attention in longer blocks, the head by column, weights read ahead | 553.6 ms | 63.29 ms | `1798036530` |
-| the sandwich norm linked, rows stacked, attention's constants in GDDR | **508.3 ms** | **54.14 ms** (56.24 with every slot sampled) | `1798073538` |
+| the sandwich norm linked, rows stacked, attention's constants in GDDR | 508.3 ms | **54.14 ms** (56.24 with every slot sampled) | `1798073538` |
+| attention's reads shared, a shorter `silu_mul` | **496.6 ms** | not timed with four slots (one: 53.84) | `1798118228` |
 
 What each change gave on half the model at 4 layers: [log](../learnings/performance-log.md#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1).
 
