@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept](#qwen4-35b-a3b-a-prompt-chunk-reads-its-chosen-blocks-alone-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 8,192 tokens through four layers at 131,072 positions 2,952 -> 1,026 ms; caches under 16,384 positions keep the mask; the whole model's likelihood unchanged within its error |
 | [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
 | [Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept](#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the WY rule's wide part an op over 120 units, its recurrence a second on 64: 2.81 -> 1.17 ms a layer; streamed norms, extra jobs' ends dealt over all units; the chunk replay 88.9 -> 81.6 ms (-8.2%) on the card clock, decode flat, bit for bit |
 | [Qwen4-35B-A3B: the fused MoE's pages dealt from the last unit, four layers, kept](#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the round's left-over pages go to the bottom rows, which GDDR serves fastest, not the top ones: the 1,024-row chunk replay 88.92 -> 87.02 ms (-2.1%), real text -1.5%, 2,048 rows -1.3%, decode unmoved |
@@ -627,6 +628,39 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept (2026-12-23, cards 0 and 1)
+
+Performance contract, 1,024-row chunks. A chunk's rows each choose their blocks and one op reads them from a cache laid by block
+(`burn_tt::attention_chosen`, `CacheLayout::Blocks`; [ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md)). Before,
+a chunk sorted every group and read the whole cache under a mask.
+
+**An 8,192-token prompt through four layers, one of them attention** (`silicon_bench_models::qwen4_traced_generation`, card 1, host
+clock, no profile; runs `1798057787`, `1798057983`, `1798058174`, `1798058238`, `1798058299`, `1798058524`):
+
+| Positions | Before | After | |
+|---|---|---|---|
+| 9,216 | 769 / 777 ms | 931 / 848 ms | slower: masked again since, below |
+| 131,072 | 2,952 ms | **1,026 ms** | -65% |
+
+**A chunk's replay, card clock** (`--profile`): the table is in [sparse-attention.md](sparse-attention.md#measured). Reading chosen
+blocks costs 99 to 100 ms from 9,216 to 32,768 positions and 118 at 131,072; the mask costs 91, 101, 114 and 374 at 9,216,
+16,384, 24,576 and 131,072.
+
+**The whole model over HTTP at 131,072 positions**, both cards, one request each: the first text after 1,048, 20,448 and 100,048 tokens
+comes at 3.43, 12.84 and **53.49 s**, 5.82, 37.30 and 174.52 before. At 262,144 positions, not run before, it comes 151.29 s after a
+240,048-token prompt, then 63.1 ms a token ([serving.md](../plans/serving.md)).
+
+**First regressed, then switched by the cache's length:** the new form lost 9% at 9,216 positions. Qwen4 now lays a cache by block from
+16,384 positions on, where the two are level, and masks a shorter one as before.
+
+**Its predictions are not worse.** One 6,144-token prompt read both ways by the whole model on both cards, then 2,048 positions
+scored (`silicon_pipeline_qwen4::a_prompt_read_by_chosen_blocks_predicts_a_text_as_one_read_under_a_mask_does`, `1798061078`): mean
+negative log-likelihood 2.23793 nats against 2.23596, +0.0020, standard error 0.0032, against the line of 0.01. The right token
+came first at 1,070 positions against 1,075 (21 lost, 16 won).
+
+**Firmware.** The new records did not fit the profile build. The indexed records now share one loop: `dm_b` 57,484 of 58,368
+bytes, `dm_nc` 24,396 of 24,576.
+
 ## Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept (2026-12-23, cards 0 and 1)
 
 The two sections below in one branch, against main (`259fc34a`, with lever 2). Performance contract, `burn_tt::Tt`, release, matmul blocks the
@@ -807,7 +841,7 @@ with whole ones in every one of 8,194,560 logits.
 **First regressed, then fixed:** a gather gave each unit a tile row, so 65 rows of tiles left 55 of 120 units idle and the
 9,216-position step lost 1.2%. Its tiles are now dealt evenly (`index::select_width`).
 
-Not addressed here: a prompt chunk still sorts and masks the whole cache (374 ms for four layers' 1,024 rows at 131,072
+Not addressed here (done since, the section above): a prompt chunk still sorted and masked the whole cache (374 ms for four layers' 1,024 rows at 131,072
 positions, `1798040040`, against 89 at 9,216).
 
 ## Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots (2026-12-23, cards 0 and 1)

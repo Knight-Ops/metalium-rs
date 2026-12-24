@@ -366,7 +366,7 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Op
 /// The route of a job over keys and values of `kv` (F32 or BF16) and its `kv_slot`: TF32 for F32
 /// ones, a BF16 `B` moved as is otherwise (`SrcRoute::Edges`; its product the widened `B`'s, bit
 /// for bit, gate `step270`).
-fn kv_route(kv: Elem) -> Option<SrcRoute> {
+pub(crate) fn kv_route(kv: Elem) -> Option<SrcRoute> {
     match kv {
         Elem::F32 => Some(SrcRoute::Tf32FromFp32),
         Elem::BF16 => SrcRoute::edges(TileFormat::FP32, TileFormat::BF16),

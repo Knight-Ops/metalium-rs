@@ -1582,20 +1582,47 @@ pub fn pack_face_order_config(
     tiles: u32,
     tile_stride_bytes: u32,
 ) -> Result<(), PackRowsError> {
+    pack_face_order_config_as(
+        words,
+        l1_dest,
+        dst_row,
+        tiles,
+        tile_stride_bytes,
+        L1Format::Fp32,
+    )
+}
+
+/// [`pack_face_order_config`] writing tiles of `out`: FP32, or BF16 (2,048 B each, the high half of
+/// each `Dst` datum, which the caller has made exact: BF16 datums widened by `MOVA2D` are). ttsim
+/// refuses the BF16 pack (`PACR` mode 0x105).
+pub fn pack_face_order_config_as(
+    words: &mut ConfigWords,
+    l1_dest: u64,
+    dst_row: u32,
+    tiles: u32,
+    tile_stride_bytes: u32,
+    out: L1Format,
+) -> Result<(), PackRowsError> {
     pack_dst_rows(dst_row, tiles)?;
     pack_out_stride(tile_stride_bytes)?;
-    if tile_stride_bytes < TILE_BYTES {
+    let bytes = match out {
+        L1Format::Bf16 => TILE_BYTES / 2,
+        _ => TILE_BYTES,
+    };
+    if tile_stride_bytes < bytes {
         return Err(PackRowsError::Overlap {
             stride: tile_stride_bytes,
-            needs: TILE_BYTES,
+            needs: bytes,
         });
     }
     pack_out_span(
         l1_dest,
-        u64::from(tiles - 1) * u64::from(tile_stride_bytes) + u64::from(TILE_BYTES),
+        u64::from(tiles - 1) * u64::from(tile_stride_bytes) + u64::from(bytes),
     )?;
     pack_config(words, l1_dest);
     words
+        .set(thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out))
+        .unwrap()
         .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row)
         .unwrap()
         .set(pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 32 * DST_ROW_BYTES)

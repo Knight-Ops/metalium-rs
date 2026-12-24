@@ -440,14 +440,31 @@ pub const SELECT_ROWS_BF16: u32 = 1;
 /// flags from [`SELECT_ROWS_ASIDE_SHIFT`] up the first of its `cols` columns of 32 datums
 /// (`at + cols <= 32`); index `r`'s are one read of `cols x 128` bytes to `stage_at + r x cols x
 /// 128`, a row-major block for [`op::TILIZE`] (`stage_at` its first datum, `TILE_DATA` mod 64 as
-/// the slots' datums are). No other flag bit goes with it. The host works out the slot, which
-/// keeps the mover's code small (`dm_b` with the profile's stamps has little room).
+/// the slots' datums are). The host works out the slot, which keeps the mover's code small (`dm_b`
+/// with the profile's stamps has little room).
+///
+/// With [`SELECT_ROWS_BF16`] the table's slots are BF16 ones and every length above is half: a whole
+/// slot is one read of 2,048 bytes. No other flag bit goes with it, and neither form has an aside
+/// region: a dense row's place mod 64 is its column's, not its index's.
 pub const SELECT_ROWS_DENSE: u32 = 2;
 
 /// Whether a [`SELECT_ROWS`] record's flags are [`SELECT_ROWS_DENSE`]'s (its upper bits a
 /// column, not an aside region).
 pub const fn select_rows_dense(flags: u32) -> bool {
-    flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) == SELECT_ROWS_DENSE
+    flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) & !SELECT_ROWS_BF16 == SELECT_ROWS_DENSE
+}
+
+/// The indices whose rows lie in one tile row of the tensor of an indexed record (`head`
+/// [`SELECT_ROWS`] or [`SCATTER_ROWS`]) with these flags: 32 rows in face order, or as many as a
+/// slot holds dense. (A [`select_rows_block`] index is counted as its rows are.)
+pub const fn indices_a_tile_row(head: u32, flags: u32) -> u32 {
+    if head == SELECT_ROWS && select_rows_dense(flags) {
+        1
+    } else if head == SCATTER_ROWS && flags & SCATTER_ROWS_DENSE != 0 {
+        1 << (flags >> SCATTER_ROWS_DENSE_SHIFT)
+    } else {
+        32
+    }
 }
 /// [`SELECT_ROWS`]'s flags bits from which the aside region's address, in 64-byte units, is held
 /// (with [`SELECT_ROWS_BF16`]; no other bit is defined).
@@ -635,6 +652,21 @@ pub fn indexed_gather(
 pub const SCATTER_ROWS_COLUMN: u32 = 1 << 1;
 /// [`SCATTER_ROWS`]'s flag for a tensor of BF16 slots (a BF16 KV cache): 32-byte face-rows.
 pub const SCATTER_ROWS_BF16: u32 = 1;
+/// [`SCATTER_ROWS`]'s flag for a tensor whose slots hold rows laid dense, `2^k` rows of
+/// `1,024 / 2^k` datums each ([`scatter_rows_dense`]; `tt_kernels::blocks`, a cache of blocks of
+/// positions): index `v` names row `v % 2^k` of the slots of tile row `v / 2^k`. Row `r`'s part for
+/// slot `j0 + j` is staged at `stage_at + (r x cols + j) x len`, `len` a part's bytes (4,096 / 2^k,
+/// or half with [`SCATTER_ROWS_BF16`]), and is one write. Ranges and repeated indices are as in face
+/// order.
+pub const SCATTER_ROWS_DENSE: u32 = 1 << 2;
+/// [`SCATTER_ROWS`]'s flags bits from which a dense tensor's `k` is held.
+const SCATTER_ROWS_DENSE_SHIFT: u32 = 24;
+
+/// [`SCATTER_ROWS`]'s flags for a tensor of `rows` rows a slot laid dense: 1, 2, 4, 8 or 16.
+pub const fn scatter_rows_dense(rows: u32) -> u32 {
+    assert!(rows.is_power_of_two() && rows <= 16);
+    SCATTER_ROWS_DENSE | rows.trailing_zeros() << SCATTER_ROWS_DENSE_SHIFT
+}
 /// The bits of a [`SCATTER_ROWS`] index range ([`scatter_rows_range`]).
 const SCATTER_ROWS_RANGE: u32 = 0x3f << 8 | 0x3f << 16;
 
@@ -890,13 +922,6 @@ impl TensorRef {
 }
 
 impl Cursor<'_> {
-    /// The tile [`TensorRef::tile`] would give for this position, and on to
-    /// the next.
-    #[inline(always)]
-    fn next(&mut self) -> Result<(u32, u32), u32> {
-        self.next_with_slot(TILE_SLOT)
-    }
-
     /// The next tile's channel and offset, tiles `stride` bytes apart in a channel.
     #[inline(always)]
     pub fn next_with_slot(&mut self, stride: u64) -> Result<(u32, u32), u32> {
@@ -1191,54 +1216,25 @@ fn select_bf16_rows(
     Ok(())
 }
 
-/// [`SELECT_ROWS`] of blocks of rows ([`select_rows_block`]), checks and reads: every index before
-/// any read. Out of line and called through trait objects, as [`select_bf16_rows`]: the one-row
-/// loop is the hot one.
-#[inline(never)]
-fn select_row_blocks(
-    rec: &[[u32; 8]],
-    index: &mut dyn FnMut(u32) -> u32,
-    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
-    let [_, idx_at, count, bound, j0, cols, stage_at, flags] = rec[0];
-    let half = flags & SELECT_ROWS_BF16;
-    let log = flags >> SELECT_ROWS_BLOCK_SHIFT;
-    // Nothing else goes with a block: `log` is the flags' last field.
-    if log > 4 || flags != half | log << SELECT_ROWS_BLOCK_SHIFT {
-        return Err(super::error::RANGE);
+/// The indices a [`SCATTER_ROWS`] with these flags writes: a range of them, or (none given) all.
+#[inline(always)]
+fn scattered_range(flags: u32) -> Result<(u32, u32), u32> {
+    match (flags >> 8 & 0x3f, flags >> 16 & 0x3f) {
+        (0, 0) => Ok((0, 32)),
+        (first, end) if first < end && end <= 32 => Ok((first, end)),
+        _ => Err(super::error::RANGE),
     }
-    if count == 0 || bound > i32::MAX as u32 >> log {
-        return Err(super::error::LENGTH);
+}
+
+/// Index `r`'s byte within the datums of a [`SCATTER_ROWS`]' index slot: along row 0, or down
+/// column 0 ([`SCATTER_ROWS_COLUMN`]).
+#[inline(always)]
+fn scattered_index(flags: u32, r: u32) -> u32 {
+    if flags & SCATTER_ROWS_COLUMN != 0 {
+        (r / 16 * 512 + r % 16 * 16) * 4
+    } else {
+        (r / 16 * 256 + r % 16) * 4
     }
-    let (table, cols) = indexed_rows(rec, count << log, bound << log, j0, cols)?;
-    if (half != 0) != (table.slot != 0) {
-        return Err(super::error::RANGE);
-    }
-    const DATA: u32 = TILE_DATA as u32;
-    let word = |r: u32| idx_at + DATA + (r / 16 * 256 + r % 16) * 4;
-    for r in 0..count {
-        if index(word(r)) >= bound {
-            return Err(super::error::DOMAIN);
-        }
-    }
-    let row_bytes = 64 >> half;
-    let slot = table.slot_bytes();
-    let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * row_bytes;
-    let mut port = 0;
-    for r in 0..count {
-        let v = index(word(r)) << log;
-        let mut row = table.cursor(v / 32, j0)?;
-        for j in 0..cols {
-            let (ch, off) = row.next_with_slot(slot)?;
-            for h in 0..2 {
-                let from = off + face_row(v % 32) + h * 16 * row_bytes;
-                let to = stage_at + j * TILE_SLOT as u32 + face_row(r << log) + h * 16 * row_bytes;
-                emit([super::op::READ, ch, port, from, to, row_bytes << log, 0, 0])?;
-                port = if port + 1 == PORTS { 0 } else { port + 1 };
-            }
-        }
-    }
-    Ok(())
 }
 
 /// [`ColumnWalk`]'s reads of `x`, in a record [`gather_by_column`] took out of line, as every
@@ -1783,45 +1779,38 @@ fn expand_for<const READS: bool, const WRITES: bool>(
         }
         SELECT_ROWS => {
             let [_, idx_at, count, bound, j0, cols, stage_at, flags] = h;
-            // A BF16 table names its slots; an FP32 one, and any other flag, none.
-            let half = flags & SELECT_ROWS_BF16 != 0;
-            if flags & SELECT_ROWS_BLOCK != 0 {
-                return select_row_blocks(rec, index, &mut |e| sink.entry(e));
-            }
+            // A BF16 table names its slots; an FP32 one none.
+            let half = flags & SELECT_ROWS_BF16;
             let dense = select_rows_dense(flags);
-            if !dense
-                && (flags & ((1 << SELECT_ROWS_ASIDE_SHIFT) - 1) & !SELECT_ROWS_BF16 != 0
-                    || (!half && flags != 0))
-            {
+            // An index names a block of `2^block` rows; `block` is then the flags' last field.
+            let blocks = flags & SELECT_ROWS_BLOCK != 0;
+            let block = if blocks {
+                flags >> SELECT_ROWS_BLOCK_SHIFT
+            } else {
+                0
+            };
+            // Its low bits then, or a table's without a block, are none but the datums' size (an
+            // F32 one has no aside region either).
+            let low = match (blocks, half) {
+                (true, _) => (1 << SELECT_ROWS_BLOCK_SHIFT) - 1,
+                (_, 0) => u32::MAX,
+                _ => (1 << SELECT_ROWS_ASIDE_SHIFT) - 1,
+            };
+            if block > 4 || (!dense && flags & low != half) {
                 return Err(super::error::RANGE);
             }
-            if count == 0 || count > 32 || bound == 0 || bound > i32::MAX as u32 {
+            if count > 32 || bound > i32::MAX as u32 >> block {
                 return Err(super::error::LENGTH);
             }
-            let cols = extent(cols)?;
-            let table = tensor_slotted(rec, 1)?;
-            if half != (table.slot != 0) {
-                return Err(super::error::RANGE);
-            }
-            // Every tile number a checked index can name fits a `u32` (the
-            // cursor adds without checking: an index comes from L1).
             // A dense table's row is a tile row of its own, and its columns lie in slot `j0`
             // from column `at`.
             let at = flags >> SELECT_ROWS_ASIDE_SHIFT;
-            let (tile_rows, span) = match dense {
-                true => (bound, 1),
-                false => (bound.div_ceil(32), cols),
-            };
-            let tiles = tile_rows
-                .checked_mul(table.ct)
-                .and_then(|t| t.checked_add(table.first));
-            if table.ct == 0
-                || tiles.is_none()
-                || j0.checked_add(span).is_none_or(|end| end > table.ct)
-                || (dense && at + cols > 32)
-            {
+            if dense && at + extent(cols)? > 32 {
                 return Err(super::error::RANGE);
             }
+            let (log, span) = if dense { (0, 1) } else { (5, cols) };
+            let (rows, all) = (count << block, bound << block);
+            let table = indexed_rows(rec, rows, [all, log], [j0, span], half != 0)?;
             // Every index is read, and checked, before any read is issued; each
             // is read again where it is used, which keeps the mover's image
             // free of a copy of them.
@@ -1834,7 +1823,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     return Err(super::error::DOMAIN);
                 }
             }
-            if half {
+            if half != 0 && !dense && !blocks {
                 return select_bf16_rows(
                     &table,
                     index,
@@ -1842,29 +1831,31 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     &mut |e| sink.entry(e),
                 );
             }
-            // A tile row's face-row `h` of row `r`: two 64-byte reads a row a tile column, each
-            // congruent to `TILE_DATA` mod 64 in every slot, face row 1 1,024 bytes past face row 0.
-            // A dense table's row is one read of `cols x 128` bytes from its one slot to its block
-            // row. One loop for both: `dense` picks values, not code (the mover has little room).
-            let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * 64;
-            let (tile_cols, halves, len) = match dense {
-                true => (1, 1, cols * 128),
-                false => (cols, 2, 64),
+            // Row `r`'s face-row of face column `h`: two reads a row a tile column (64 bytes, or a
+            // BF16 table's 32), or two a block of rows, a piece of a face; each congruent to
+            // `TILE_DATA` mod 64 in every slot, face column 1 a face past face column 0. A dense
+            // table's row is one read, `cols` columns of 32 datums from its one slot to its block
+            // row. One loop for all: the flags pick values, not code (the mover has little room).
+            let (row_bytes, slot) = (64 >> half, table.slot_bytes());
+            let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * row_bytes;
+            let (halves, len) = match dense {
+                true => (1, cols * 2 * row_bytes),
+                false => (2, row_bytes << block),
             };
             let mut port = 0;
             for r in 0..count {
-                let v = index(word(r));
+                let v = index(word(r)) << block;
                 let (i, from, to) = match dense {
-                    true => (v, DATA + at * 128, r * len),
-                    false => (v / 32, face_row(v % 32), face_row(r)),
+                    true => (v, DATA + at * 2 * row_bytes, r * len),
+                    false => (v / 32, face_row(v % 32), face_row(r << block)),
                 };
                 let mut row = table.cursor(i, j0)?;
-                for j in 0..tile_cols {
-                    let (ch, off) = row.next()?;
+                for j in 0..span {
+                    let (ch, off) = row.next_with_slot(slot)?;
                     for half in 0..core::hint::black_box(halves) {
-                        let at = j * TILE_SLOT as u32 + half * 1024;
-                        let to = stage_at + to + at;
-                        sink.entry([op::READ, ch, port, off + from + half * 1024, to, len, 0, 0])?;
+                        let at = half * 16 * row_bytes;
+                        let to = stage_at + j * TILE_SLOT as u32 + to + at;
+                        sink.entry([op::READ, ch, port, off + from + at, to, len, 0, 0])?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     }
                 }
@@ -1872,41 +1863,29 @@ fn expand_for<const READS: bool, const WRITES: bool>(
         }
         SCATTER_ROWS if WRITES => {
             let [_, idx_at, count, bound, j0, cols, stage_at, flags] = h;
-            if flags & !(SCATTER_ROWS_BF16 | SCATTER_ROWS_COLUMN | SCATTER_ROWS_RANGE) != 0 {
+            // Rows laid dense are `2^log` a slot, each one piece; in face order 32, in two halves.
+            // One loop for both, as `SELECT_ROWS`.
+            let dense = flags & SCATTER_ROWS_DENSE != 0;
+            let mut known = SCATTER_ROWS_BF16 | SCATTER_ROWS_COLUMN | SCATTER_ROWS_RANGE;
+            let mut log = 5;
+            if dense {
+                log = flags >> SCATTER_ROWS_DENSE_SHIFT;
+                known |= SCATTER_ROWS_DENSE | 7 << SCATTER_ROWS_DENSE_SHIFT;
+            }
+            if flags & !known != 0 || (dense && log > 4) {
                 return Err(super::error::RANGE);
             }
-            // The indices written: a range of them, or (none given) all.
-            let (first, end) = (flags >> 8 & 0x3f, flags >> 16 & 0x3f);
-            let (first, end) = if (first, end) == (0, 0) {
-                (0, 32)
-            } else if first < end && end <= 32 {
-                (first, end)
-            } else {
-                return Err(super::error::RANGE);
-            };
-            let (x, cols) = indexed_rows(rec, count, bound, j0, cols)?;
+            let (first, mut end) = scattered_range(flags)?;
             // A BF16 tensor names its slots, and only a BF16 one does.
-            let half = flags & SCATTER_ROWS_BF16 != 0;
-            if half != (x.slot != 0) {
-                return Err(super::error::RANGE);
-            }
-            // A face-row's bytes: 64 for FP32, 32 for BF16; a tile's slot in `X` likewise.
-            let (row_bytes, slot) = match half {
-                true => (32, x.slot_bytes()),
-                false => (64, TILE_SLOT),
-            };
+            let half = flags & SCATTER_ROWS_BF16;
+            let x = indexed_rows(rec, count, [bound, log], [j0, cols], half != 0)?;
+            // One write's bytes (a face-row's: 64 for FP32, 32 for BF16); a tile's slot in `X`.
+            let mut halves = if dense { 1 } else { 2 };
+            let (mut len, slot) = ((4096 >> half >> log) / halves, x.slot_bytes());
             // As `SELECT_ROWS`: every index checked before any write, each
             // read again where it is used, 32-bit arithmetic throughout.
             const DATA: u32 = TILE_DATA as u32;
-            let word = |r: u32| {
-                idx_at
-                    + DATA
-                    + if flags & SCATTER_ROWS_COLUMN != 0 {
-                        (r / 16 * 512 + r % 16 * 16) * 4
-                    } else {
-                        (r / 16 * 256 + r % 16) * 4
-                    }
-            };
+            let word = |r: u32| idx_at + DATA + scattered_index(flags, r);
             for r in 0..count {
                 if index(word(r)) >= bound {
                     return Err(super::error::DOMAIN);
@@ -1916,25 +1895,18 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // A whole tile row: 32 consecutive indices from a multiple of 32, each written by
             // this record (a prefill chunk's keys or values into a position-major cache). The
             // staged tile is then the destination tile's data, row for row, so each tile column
-            // is one write of it, decided here from the indices the card holds.
-            if count == 32 && (first, end) == (0, 32) {
+            // is one write of it (row 0's, as long as a tile), decided here from the indices the card holds.
+            if !dense && count == 32 && (first, end) == (0, 32) {
                 let v0 = index(word(0));
                 let mut r = 1;
                 while r < 32 && index(word(r)) == v0 + r {
                     r += 1;
                 }
                 if r == 32 && v0 % 32 == 0 {
-                    let mut row = x.cursor(v0 / 32, j0)?;
-                    for j in 0..cols {
-                        let (ch, off) = row.next_with_slot(slot)?;
-                        let from = stage_at + j * TILE_SLOT as u32 + DATA;
-                        sink.entry([op::WRITE, ch, port, off + DATA, from, x.data_bytes(), 0, 0])?;
-                        port = if port + 1 == PORTS { 0 } else { port + 1 };
-                    }
-                    return Ok(());
+                    (end, halves, len) = (1, 1, x.data_bytes());
                 }
             }
-            let face_row = |r: u32, h: u32| DATA + ((r / 16 * 2 + h) * 16 + r % 16) * row_bytes;
+            let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * len;
             for r in first..end.min(count) {
                 let v = index(word(r));
                 // A later index naming the same row is the one written.
@@ -1945,13 +1917,17 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 if later < count {
                     continue;
                 }
-                let mut row = x.cursor(v / 32, j0)?;
+                let (to, from, step) = match dense {
+                    true => (DATA + v % (1 << log) * len, r * cols * len, len),
+                    false => (face_row(v % 32), face_row(r), TILE_SLOT as u32),
+                };
+                let mut row = x.cursor(v >> log, j0)?;
                 for j in 0..cols {
                     let (ch, off) = row.next_with_slot(slot)?;
-                    for half in 0..core::hint::black_box(2) {
-                        let to = off + face_row(v % 32, half);
-                        let from = stage_at + j * TILE_SLOT as u32 + face_row(r, half);
-                        sink.entry([op::WRITE, ch, port, to, from, row_bytes, 0, 0])?;
+                    for half in 0..core::hint::black_box(halves) {
+                        let at = half * 16 * len;
+                        let (to, from) = (off + to + at, stage_at + from + j * step + at);
+                        sink.entry([op::WRITE, ch, port, to, from, len, 0, 0])?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     }
                 }
@@ -1987,17 +1963,17 @@ fn expand_for<const READS: bool, const WRITES: bool>(
     Ok(())
 }
 
-/// [`SELECT_ROWS`]'s and [`SCATTER_ROWS`]'s shared header checks: `count`
-/// indices of a tensor of `bound` rows, tile columns `j0..j0 + cols` of the
-/// record's tensor, which this returns with the checked `cols`.
-#[inline(always)]
+/// [`SELECT_ROWS`]'s and [`SCATTER_ROWS`]'s shared header checks: `count` indices of a tensor of
+/// `bound` rows, `2^log` a tile row, tile columns `j0..j0 + cols` of the record's tensor, whose
+/// slots are BF16's where `half` says so. Out of line: one copy an image.
+#[inline(never)]
 fn indexed_rows(
     rec: &[[u32; 8]],
     count: u32,
-    bound: u32,
-    j0: u32,
-    cols: u32,
-) -> Result<(TensorRef, u32), u32> {
+    [bound, log]: [u32; 2],
+    [j0, cols]: [u32; 2],
+    half: bool,
+) -> Result<TensorRef, u32> {
     if count == 0 || count > 32 || bound == 0 || bound > i32::MAX as u32 {
         return Err(super::error::LENGTH);
     }
@@ -2006,13 +1982,17 @@ fn indexed_rows(
     // Every tile number a checked index can name fits a `u32` (the cursor
     // adds without checking: an index comes from L1).
     let tiles = bound
-        .div_ceil(32)
+        .div_ceil(1 << log)
         .checked_mul(x.ct)
         .and_then(|t| t.checked_add(x.first));
-    if x.ct == 0 || tiles.is_none() || j0.checked_add(cols).is_none_or(|end| end > x.ct) {
+    if x.ct == 0
+        || tiles.is_none()
+        || j0.checked_add(cols).is_none_or(|end| end > x.ct)
+        || half != (x.slot != 0)
+    {
         return Err(super::error::RANGE);
     }
-    Ok((x, cols))
+    Ok(x)
 }
 
 /// [`FILL_PAD`]'s edge tiles (`WRITE` false: each read into its slot and
@@ -2869,13 +2849,21 @@ mod tests {
     /// Refused: a group over two slots, one past the row, an index at the bound.
     #[test]
     fn select_rows_reads_a_dense_row_in_one_piece() {
+        for half in [0, SELECT_ROWS_BF16] {
+            dense_rows_read_in_one_piece(half);
+        }
+    }
+
+    fn dense_rows_read_in_one_piece(half: u32) {
         let mut table = t(3, 2); // rows of 2 slots, 64 columns of 32 datums
         table.first = 5;
+        table.slot = half * BF16_TILE_SLOT as u32;
+        let (column, slot) = (128 >> half, table.slot_bytes());
         let values = [0u32, 99, 7, 7, 98];
         let rec = |bound, j0, cols| {
             let mut rec = select(table, bound, values.len() as u32, j0, cols);
             rec[0][4] = j0 / 32;
-            rec[0][7] = SELECT_ROWS_DENSE | (j0 % 32) << SELECT_ROWS_ASIDE_SHIFT;
+            rec[0][7] = half | SELECT_ROWS_DENSE | (j0 % 32) << SELECT_ROWS_ASIDE_SHIFT;
             rec
         };
         for (j0, cols) in [(0u32, 16u32), (16, 16), (48, 16), (33, 4), (32, 32)] {
@@ -2887,10 +2875,19 @@ mod tests {
             .unwrap();
             let want: Vec<[u32; 8]> = (values.iter().enumerate())
                 .map(|(r, &v)| {
-                    let (ch, off) = table.tile(v, j0 / 32).unwrap();
-                    let from = off + TILE_DATA as u32 + j0 % 32 * 128;
-                    let to = STAGE + r as u32 * cols * 128;
-                    [op::READ, ch, r as u32 % PORTS, from, to, cols * 128, 0, 0]
+                    let (ch, off) = table.tile_in(v, j0 / 32, slot).unwrap();
+                    let from = off + TILE_DATA as u32 + j0 % 32 * column;
+                    let to = STAGE + r as u32 * cols * column;
+                    [
+                        op::READ,
+                        ch,
+                        r as u32 % PORTS,
+                        from,
+                        to,
+                        cols * column,
+                        0,
+                        0,
+                    ]
                 })
                 .collect();
             assert_eq!(got, want, "{j0} + {cols}");
@@ -2901,6 +2898,69 @@ mod tests {
             assert_eq!(r, Err(crate::dm::error::RANGE), "{j0} + {cols}");
         }
         assert_eq!(refused(&rec(99, 0, 16)), Err(crate::dm::error::DOMAIN));
+        // The flag and the table's slots agree.
+        let mut other = rec(100, 0, 16);
+        other[0][7] ^= SELECT_ROWS_BF16;
+        assert_eq!(refused(&other), Err(crate::dm::error::RANGE));
+    }
+
+    /// Rows laid dense, `2^k` a slot ([`scatter_rows_dense`]): each index's row is one write a slot,
+    /// at the place its row has among its slot's datums in memory order, from the staged rows' own
+    /// dense places; ranges and repeated indices as in face order. Refused: more than 16 rows a slot,
+    /// a slot past the row, an index at the bound, a datum size the tensor does not have.
+    #[test]
+    fn scatter_rows_writes_dense_rows_in_one_piece() {
+        for (half, log) in [0, SCATTER_ROWS_BF16]
+            .into_iter()
+            .flat_map(|h| (0..=4).map(move |l| (h, l)))
+        {
+            let mut x = t(3, 5);
+            x.first = 2;
+            x.slot = half * BF16_TILE_SLOT as u32;
+            let (per, len, slot) = (1u32 << log, (4096 >> half) >> log, x.slot_bytes());
+            let values = [0u32, 99, 7, 6, 7, 98];
+            let (j0, cols, count) = (1u32, 3u32, values.len() as u32);
+            let flags = half | scatter_rows_dense(per);
+            let writes = |rec: [[u32; 8]; 3], values: &[u32]| {
+                let mut got = Vec::new();
+                expand_writes(&rec, l1_of(values), |e| {
+                    got.push((e[1], e[3], e[4], e[5]));
+                    Ok(())
+                })
+                .map(|()| got)
+            };
+            let row = |r: usize| {
+                (0..cols).map(move |j| {
+                    let (ch, off) = x.tile_in(values[r] / per, j0 + j, slot).unwrap();
+                    let to = off + TILE_DATA as u32 + values[r] % per * len;
+                    (ch, to, STAGE + (r as u32 * cols + j) * len, len)
+                })
+            };
+            // Index 2 names index 4's row: the later one's is written.
+            let want: Vec<_> = [0, 1, 3, 4, 5].into_iter().flat_map(row).collect();
+            let rec = |bound, flags| scatter(x, bound, count, j0, cols, flags);
+            assert_eq!(
+                writes(rec(100, flags), &values).unwrap(),
+                want,
+                "{half} {log}"
+            );
+            let mut split = writes(rec(100, flags | scatter_rows_range(0..3)), &values).unwrap();
+            split.extend(writes(rec(100, flags | scatter_rows_range(3..6)), &values).unwrap());
+            assert_eq!(split, want, "{half} {log}: two ranges");
+            use crate::dm::error::{DOMAIN, RANGE};
+            assert_eq!(writes(rec(99, flags), &values), Err(DOMAIN));
+            assert_eq!(
+                writes(rec(100, flags ^ SCATTER_ROWS_BF16), &values),
+                Err(RANGE)
+            );
+            assert_eq!(writes(rec(100, flags | 1 << 3), &values), Err(RANGE));
+            let five = half | SCATTER_ROWS_DENSE | 5 << 24;
+            assert_eq!(writes(rec(100, five), &values), Err(RANGE));
+            assert_eq!(
+                writes(scatter(x, 100, count, 3, 3, flags), &values),
+                Err(RANGE)
+            );
+        }
     }
 
     /// A BF16 table's rows (roadmap W1, the BF16 lookup): what the expansion's reads and copies
@@ -3005,7 +3065,7 @@ mod tests {
         for (flags, refs) in [
             (SELECT_ROWS_BF16, [f0, f1]),
             (0, [m0, m1]),
-            (SELECT_ROWS_BF16 | SELECT_ROWS_DENSE, [m0, m1]),
+            (SELECT_ROWS_BF16 | SELECT_ROWS_DENSE, [f0, f1]),
             (SELECT_ROWS_DENSE, [m0, m1]),
             (SELECT_ROWS_DENSE | 4, [f0, f1]),
             (aside << 2, [f0, f1]),
@@ -3156,7 +3216,7 @@ mod tests {
             (4, 2, RANGE),        // columns 2..5 of 4
             (5, 4, RANGE),        // columns 1..5 of 4
             (7, 1, RANGE),        // packed BF16 is not implemented
-            (7, 4, RANGE),        // an unknown flag
+            (7, 8, RANGE),        // an unknown flag
         ] {
             let mut bad = ok;
             bad[0][word] = value;
@@ -3605,7 +3665,7 @@ mod tests {
             (4, 2, RANGE),        // columns 2..5 of 4
             (5, 4, RANGE),        // columns 1..5 of 4
             (7, 1, RANGE),        // 16-bit datums are not implemented
-            (7, 4, RANGE),        // an unknown flag
+            (7, 8, RANGE),        // an unknown flag
         ] {
             let mut bad = ok;
             bad[0][word] = value;

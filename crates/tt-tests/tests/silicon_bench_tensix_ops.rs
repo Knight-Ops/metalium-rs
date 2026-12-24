@@ -968,6 +968,66 @@ fn matmul_throughput() {
     );
 }
 
+/// Screen: Qwen4's masked attention of a 1,024-row chunk as one op (`burn_tt::attention_online`) by
+/// the cache's length, us a replay: what a chunk pays for keys it does not choose.
+#[test]
+#[ignore = "benchmark"]
+fn qwen4_masked_attention_by_length() {
+    use burn::tensor::{Bool, DType, Distribution, TensorPrimitive};
+    use burn_tt::{InputPayload, TracedInference};
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    with_device(config, |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let (kv, m, t, dd) = (2usize, 8192usize, 1024usize, 256usize);
+            let random = |shape: [usize; 4]| {
+                Tensor::<TtBackend, 4>::random(shape, Distribution::Uniform(-0.5, 0.5), &d)
+            };
+            let q = random([1, kv, m, dd]);
+            let qv = q.clone().into_data().to_vec::<f32>().unwrap();
+            let q =
+                Tensor::<TtBackend, 4>::from_data(TensorData::new(qv.clone(), [1, kv, m, dd]), &d);
+            let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
+                TensorPrimitive::Float(x) => x,
+                _ => unreachable!("a float tensor"),
+            };
+            let qp = prim(q.clone());
+            qp.ensure_resident();
+            for l in [9216usize, 32_768, 131_072] {
+                let [k, v] = [(); 2].map(|_| random([1, kv, l, dd]).cast(DType::BF16));
+                let own = Tensor::<TtBackend, 1, Int>::arange((l - t) as i64..l as i64, &d);
+                let later: Tensor<TtBackend, 4, Bool> =
+                    Tensor::<TtBackend, 1, Int>::arange(0..l as i64, &d)
+                        .reshape([1, l])
+                        .expand([t, l])
+                        .greater(own.reshape([t, 1]).expand([t, l]))
+                        .reshape([1, 1, t, l]);
+                let (trace, _) = TracedInference::capture(&[&qp], || {
+                    let scale = 1.0 / (dd as f64).sqrt();
+                    let y = burn_tt::attention_online(&q, &k, &v, &later, scale, 256, t);
+                    vec![prim(y.expect("one op").slice([0..1, 0..1, 0..32, 0..32]))]
+                })
+                .unwrap();
+                let us = (0..6).map(|_| {
+                    let run = trace
+                        .run_timed(vec![InputPayload::F32(qv.clone())])
+                        .unwrap();
+                    run.replay.as_secs_f64() * 1e6
+                });
+                let us: Vec<f64> = us.skip(1).collect();
+                report(
+                    &format!("qwen4/attention/online[2,8192,256]x{l}"),
+                    "us",
+                    "host",
+                    Stats::of(us),
+                );
+            }
+        })
+    })
+}
+
 /// Screen (docs/plans/qwen4-flash-attention.md §2.2): Qwen4's full-attention core at a 1,024-row
 /// chunk of an 8,192-token prompt, cache 9,216 (36 key blocks of 256), as the flash op's block part
 /// (`burn_tt::attention_partials`) against today's composition (Burn's `attention` with the mask
