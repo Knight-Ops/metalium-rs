@@ -814,6 +814,39 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.wide_top_k_ids(&mut self.session, a, limits, k)
         }
+        fn attention_chosen(
+            &mut self,
+            buffers: [burn_tt::BufferId; 5],
+            shape: tt_kernels::chosen_attention::Shape,
+            t: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.attention_chosen(
+                &mut self.session,
+                buffers,
+                shape,
+                t,
+                self.config.fidelity,
+                self.config.budget,
+            )
+        }
+        fn write_blocks(
+            &mut self,
+            buffers: [burn_tt::BufferId; 3],
+            heads: &[[usize; 2]],
+            d: usize,
+            into: bool,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .write_blocks(&mut self.session, buffers, heads, d, into)
+        }
+        fn take_blocks(
+            &mut self,
+            cache: burn_tt::BufferId,
+            ids: burn_tt::BufferId,
+            d: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.take_blocks(&mut self.session, cache, ids, d)
+        }
         fn matmul_routed(
             &mut self,
             a: burn_tt::BufferId,

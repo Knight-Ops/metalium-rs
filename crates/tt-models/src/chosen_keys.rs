@@ -1,15 +1,16 @@
-//! One query's attention to the best few blocks of a long cache: the chosen blocks' rows gathered
-//! into a short cache of their own, which any attention then reads
+//! Attention to the best few blocks of a long cache, each query its own: a step's chosen blocks
+//! gathered into a short cache any attention then reads, a chunk's read by one op that gathers each
+//! row's on the unit that attends them (`burn_tt::attention_chosen`)
 //! (`docs/adr/0009-sparse-attention-gathers-its-chosen-keys.md`; how a model takes it up,
 //! `docs/learnings/sparse-attention.md`).
 //!
 //! A model that attends sparsely scores its cache's blocks (of 2, 4, 8 or 16 positions) in its own
 //! way. The rest is here, and the same for all of them:
-//! - [`ChosenKeys::new`], once a step: what the step's position fixes for every layer;
-//! - [`ChosenKeys::choose`], a layer: the ids of the `k` best-scored of the blocks the query sees
+//! - [`ChosenKeys::new`], once a pass: what its positions fix for every layer;
+//! - [`ChosenKeys::choose`], a layer: the ids of the `k` best-scored of the blocks each query sees
 //!   whole, and of the block it stands in;
-//! - [`ChosenKeys::gather`], a cache: those blocks' rows, `[1, kv_heads, rows, head_dim]`;
-//! - [`ChosenKeys::skip`]: which of those rows the query does not attend to.
+//! - [`ChosenKeys::skips`]: which of those blocks' rows each query does not attend to;
+//! - [`ChosenKeys::gather`], a step's cache: those rows, `[1, kv_heads, rows, head_dim]`.
 //!
 //! Only the scores grow with the cache. What the attention reads is [`ChosenKeys::rows`] rows,
 //! whatever the cache's length, and nothing here has a longest cache.
@@ -18,9 +19,12 @@
 //! comes last, so the attention sums the keys a mask over the whole cache would leave it, in the
 //! order it would.
 //!
-//! **One query.** A prompt chunk's rows each choose their own blocks: `t` queries would gather `t`
-//! short caches, more than the one long cache they share once `t` rows exceed its length over
-//! [`ChosenKeys::rows`]. A chunk masks the cache instead ([`chosen`], or `burn_tt::leave_out`).
+//! **A chunk.** `t` rows' short caches would together be `t` times a step's, so they are never all
+//! held: the attention op reads each row's blocks as it needs them. That wants a chosen block to be
+//! one read, so the cache is laid by block ([`CacheLayout::Blocks`]), and a contract that lets a sum
+//! be taken in runs. Where either is missing (`burn_tt::attention_chosen_runs`) a chunk masks the
+//! whole cache ([`chosen`], or `burn_tt::leave_out`), which gives the same attention and costs the
+//! cache's length.
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, Int, Tensor};
@@ -34,99 +38,126 @@ const TILE: usize = 32;
 /// (`tt_kernels::sfpu::sort::MAX_AXIS`).
 const SORT_AXIS: usize = 1024;
 
-/// What one step's query fixes of its choice in every layer ([module](self)).
+/// What a pass's queries fix of their choices in every layer ([module](self)): a step's one, or a
+/// chunk's, a position a row.
 #[derive(Clone, Debug)]
 pub struct ChosenKeys<B: Backend> {
     /// The positions of a block.
     block: usize,
-    /// The blocks of the cache's prefix the query may see.
+    /// The blocks of the cache's prefix the queries may see.
     blocks: usize,
-    /// How many of those it sees whole it keeps.
+    /// How many of those it sees whole a query keeps.
     k: usize,
-    /// How many it sees whole, `[1, 1]`.
+    /// How many each sees whole, `[t, 1]`.
     whole: Tensor<B, 2, Int>,
-    /// The block it stands in, `[tails]`: once, then again to a whole tile of rows, all skipped.
-    tail: Tensor<B, 1, Int>,
-    skip: Tensor<B, 4, Bool>,
+    /// The block each stands in, `[t, tails]`: once, then again to a whole tile of rows, all skipped.
+    tail: Tensor<B, 2, Int>,
+    /// `[t, rows]`.
+    skip: Tensor<B, 2, Bool>,
 }
 
 impl<B: Backend> ChosenKeys<B> {
-    /// For a query that sees a cache's first `visible` positions (`[1]`, 1 to `len`): the `k` best of
-    /// its whole blocks of `block` positions, `len` a multiple of `block` and more than `k` of them.
+    /// For queries that see a cache's first `visible[i]` positions (`[t]`, each 1 to `len`): the `k`
+    /// best of each one's whole blocks of `block` positions, `len` a multiple of `block` and more than
+    /// `k` of them.
     pub fn new(visible: Tensor<B, 1, Int>, len: usize, block: usize, k: usize) -> Self {
-        assert_eq!(visible.dims(), [1], "one query");
         assert!(
             TILE % block == 0 && len % block == 0 && len / block > k && k > 0,
             "{k} blocks of {block} of {len} positions"
         );
+        let [t] = visible.dims();
         let blocks = len / block;
         let device = visible.device();
+        let visible = visible.reshape([t, 1]);
         let whole = visible.clone().div_scalar(block as i64);
         // The query's own block, and as many more as end a tile.
-        let (chosen, rows) = (k * block, ((k + 1) * block).next_multiple_of(TILE));
+        let (chosen, rows) = (k * block, Self::rows_of(block, k));
         let tails = rows / block - k;
         // A place past the whole blocks holds block 0; the query's own block may be past the last,
         // where it has just filled one: then none of its rows are seen either.
-        let tail = whole.clone().clamp_max(blocks as i64 - 1).expand([tails]);
+        let tail = whole
+            .clone()
+            .clamp_max(blocks as i64 - 1)
+            .expand([t, tails]);
         let seen = whole.clone().mul_scalar(block as i64);
         let partial = visible - seen.clone();
         let bound = Tensor::cat(
-            vec![seen.expand([chosen]), partial.expand([rows - chosen])],
-            0,
+            vec![seen.expand([t, chosen]), partial.expand([t, rows - chosen])],
+            1,
         );
         let at: Vec<i32> = (0..chosen)
             .chain(0..rows - chosen)
             .map(|i| i as i32)
             .collect();
-        let skip = Tensor::<B, 1, Int>::from_ints(at.as_slice(), &device).greater_equal(bound);
+        let at = Tensor::<B, 1, Int>::from_ints(at.as_slice(), &device);
+        let skip = at.reshape([1, rows]).expand([t, rows]).greater_equal(bound);
         Self {
             block,
             blocks,
             k,
-            whole: whole.reshape([1, 1]),
+            whole,
             tail,
-            skip: skip.reshape([1, 1, 1, rows]),
+            skip,
         }
     }
 
-    /// The rows a gather makes: `k` blocks and the query's own, to a whole tile.
-    pub fn rows(&self) -> usize {
-        self.skip.dims()[3]
+    /// The rows a query attends to or skips where it keeps `k` blocks of `block`: those and its own
+    /// block's, to a whole tile.
+    pub fn rows_of(block: usize, k: usize) -> usize {
+        ((k + 1) * block).next_multiple_of(TILE)
     }
 
-    /// The gathered rows the query does not attend to, `[1, 1, 1, rows]` (`true`: skipped): the
-    /// places of a query with fewer than `k` whole blocks, its own block's later positions, and the
-    /// rows that end the tile.
-    pub fn skip(&self) -> &Tensor<B, 4, Bool> {
+    /// [`Self::rows_of`] these queries.
+    pub fn rows(&self) -> usize {
+        self.skip.dims()[1]
+    }
+
+    /// The rows each query does not attend to, `[t, rows]` (`true`: skipped): the places of a query
+    /// with fewer than `k` whole blocks, its own block's later positions, and the rows that end the
+    /// tile.
+    pub fn skips(&self) -> &Tensor<B, 2, Bool> {
         &self.skip
     }
 
-    /// The blocks a query with `scores` (`[1, blocks]`, higher is better) attends to, `[rows /
-    /// block]`: the `k` best of its whole blocks, of equals the earliest, in the cache's order, then
-    /// its own. Scores of the blocks it does not see whole are not read.
-    pub fn choose(&self, scores: Tensor<B, 2>) -> Tensor<B, 1, Int> {
-        assert_eq!(scores.dims(), [1, self.blocks], "a score a block");
-        let ids = burn_tt::wide_top_k_ids(&scores, &self.whole, self.k)
-            .unwrap_or_else(|| best_ids(scores, self.whole.clone(), self.k));
-        Tensor::cat(vec![ids.reshape([self.k]), self.tail.clone()], 0)
+    /// One query's [`Self::skips`] as an attention mask, `[1, 1, 1, rows]`.
+    pub fn skip(&self) -> Tensor<B, 4, Bool> {
+        assert_eq!(self.skip.dims()[0], 1, "one query");
+        self.skip.clone().reshape([1, 1, 1, self.rows()])
     }
 
-    /// The rows of `cache` (a layer's keys or values, `[1, kv_heads, max_len, head_dim]` or
-    /// `[1, 1, max_len, kv_heads head_dim]` as `layout` says) in the blocks `ids`
-    /// ([`Self::choose`]), as attention reads them: `[1, kv_heads, rows, head_dim]`.
+    /// The blocks each query with `scores` (`[t, blocks]`, higher is better) attends to, `[t, rows /
+    /// block]`: the `k` best of its whole blocks, of equals the earliest, in the cache's order, then
+    /// its own. Scores of the blocks it does not see whole are not read.
+    pub fn choose(&self, scores: Tensor<B, 2>) -> Tensor<B, 2, Int> {
+        let [t, _] = self.whole.dims();
+        assert_eq!(scores.dims(), [t, self.blocks], "a score a block");
+        let ids = burn_tt::wide_top_k_ids(&scores, &self.whole, self.k)
+            .unwrap_or_else(|| best_ids(scores, self.whole.clone(), self.k));
+        Tensor::cat(vec![ids, self.tail.clone()], 1)
+    }
+
+    /// The rows of `cache` (a layer's keys or values, laid out as `layout` says) in the blocks `ids`
+    /// one query chose ([`Self::choose`], `[1, rows / block]`), as attention reads them:
+    /// `[1, kv_heads, rows, head_dim]`.
     pub fn gather(
         &self,
         layout: CacheLayout,
         cache: Tensor<B, 4>,
-        ids: &Tensor<B, 1, Int>,
+        ids: &Tensor<B, 2, Int>,
     ) -> Tensor<B, 4> {
         let ([n, _, max_len, _], (kv, d)) = (cache.dims(), layout.heads());
+        let rows = self.rows();
+        let ids = ids.clone().reshape([rows / self.block]);
+        if let CacheLayout::Blocks { block, .. } = layout {
+            assert_eq!(block, self.block, "the block a cache is laid by");
+            return burn_tt::take_blocks(cache, &ids, d);
+        }
         assert!(
             n == 1 && max_len % self.block == 0,
             "one sequence, whole blocks"
         );
-        let rows = self.rows();
         match layout {
+            CacheLayout::Blocks { .. } => unreachable!("taken above"),
             CacheLayout::PositionMajor { .. } => self
                 .select(cache.reshape([max_len, kv * d]), ids.clone())
                 .reshape([1, rows, kv, d])
@@ -244,19 +275,20 @@ mod tests {
         order
     }
 
-    /// For both cache layouts, block sizes and every kind of position -- fewer whole blocks than are
+    /// For every cache layout, block sizes and every kind of position -- fewer whole blocks than are
     /// kept, exactly as many, more, a block just filled, the cache full -- the rows a query attends
     /// to are the chosen blocks' and its own block's up to itself, in the cache's order.
     #[test]
     fn the_rows_attended_to_are_the_chosen_blocks_and_the_query_s_own() {
-        let (kv, d, max_len) = (2usize, 32usize, 192usize);
+        let (kv, max_len) = (2usize, 192usize);
         for (block, k, len) in [
             (4usize, 6usize, 128usize),
             (8, 3, 192),
             (4, 7, 64),
             (16, 2, 192),
         ] {
-            let blocks = len / block;
+            // Heads whose blocks are one tile.
+            let (blocks, d) = (len / block, 1024 / block);
             // Scores of both signs that tie often.
             let scores: Vec<f32> = (0..blocks).map(|i| (i * 7 % 5) as f32 - 2.0).collect();
             for visible in [1, block - 1, block, k * block, k * block + 1, len - 1, len] {
@@ -276,7 +308,7 @@ mod tests {
                     .flat_map(|b| b * block..(b + 1) * block)
                     .collect();
                 want.extend(whole * block..visible);
-                let skip = step.skip().clone().into_data().to_vec::<bool>().unwrap();
+                let skip = step.skip().into_data().to_vec::<bool>().unwrap();
                 for layout in [
                     CacheLayout::PositionMajor {
                         kv_heads: kv,
@@ -286,6 +318,7 @@ mod tests {
                         kv_heads: kv,
                         head_dim: d,
                     },
+                    CacheLayout::for_chosen_blocks(kv, d, block),
                 ] {
                     // Every datum names its head and position.
                     let cache = Tensor::<F, 1, Int>::arange(0..(kv * max_len) as i64, &D)
@@ -294,6 +327,11 @@ mod tests {
                         .expand([1, kv, max_len, d]);
                     let cache = match layout {
                         CacheLayout::HeadMajor { .. } => cache,
+                        CacheLayout::Blocks { .. } => {
+                            let at = Tensor::<F, 1, Int>::arange(0..max_len as i64, &D);
+                            let empty = Tensor::zeros(layout.shape(max_len), &D);
+                            burn_tt::write_block_cache(empty, &at.reshape([max_len, 1]), cache)
+                        }
                         _ => cache.swap_dims(1, 2).reshape([1, 1, max_len, kv * d]),
                     };
                     let got = step.gather(layout, cache, &ids);
@@ -354,7 +392,7 @@ mod tests {
             let scores = TensorData::new(scores, [1, len / block]);
             let ids = step.choose(Tensor::<F, 2>::from_data(scores, &D));
             let [a, b] = [&keys, &values].map(|c| step.gather(layout, c.clone(), &ids));
-            attend(a, b, step.skip().clone())
+            attend(a, b, step.skip())
         };
         // A softmax-weighted mean of values within 1, its weights and its sum each some 40 terms:
         // 64 roundings of at most 2^-24 of terms that add up to at most 1, twice over.
@@ -366,6 +404,58 @@ mod tests {
         assert!(far(&gathered(scores.clone())) <= bound);
         let other = scores.iter().map(|s| -s).collect();
         assert!(far(&gathered(other)) > 1000.0 * bound, "the control");
+    }
+
+    /// A chunk's rows, each over the blocks it chose (`burn_tt::attention_chosen`), attend as a mask
+    /// over the whole cache has them, to F32 rounding: rows with fewer whole blocks than are kept,
+    /// rows with more, and rows that end a block. Control: the row before's choice does not.
+    #[test]
+    fn a_chunk_s_chosen_attention_is_the_masked_attention() {
+        let (kv, per, len, block, k, t) = (2usize, 3usize, 256usize, 8usize, 5usize, 40usize);
+        let (d, blocks) = (1024 / block, len / block);
+        let random =
+            |shape: [usize; 4]| Tensor::<F, 4>::random(shape, Distribution::Uniform(-1.0, 1.0), &D);
+        let q = random([1, kv, per * t, d]);
+        let (keys, values) = (random([1, kv, len, d]), random([1, kv, len, d]));
+        let start = 21usize;
+        let visible = Tensor::<F, 1, Int>::arange((start + 1) as i64..(start + 1 + t) as i64, &D);
+        let scores = Tensor::<F, 2>::random([t, blocks], Distribution::Uniform(-1.0, 1.0), &D);
+        let score = scores.clone().into_data().to_vec::<f32>().unwrap();
+        let mut skip = vec![true; t * len];
+        for (r, skip) in skip.chunks_mut(len).enumerate() {
+            let seen = start + 1 + r;
+            for b in best(&score[r * blocks..][..blocks], seen / block, k) {
+                skip[b * block..(b + 1) * block].fill(false);
+            }
+            skip[seen / block * block..seen].fill(false);
+        }
+        let mask = Tensor::<F, 4, Bool>::from_data(TensorData::new(skip, [1, 1, t, len]), &D);
+        let scale = (d as f64).powf(-0.5);
+        let s = q
+            .clone()
+            .matmul(keys.clone().swap_dims(2, 3))
+            .mul_scalar(scale)
+            .mask_fill(
+                mask.repeat_dim(2, per).expand([1, kv, per * t, len]),
+                f32::NEG_INFINITY,
+            );
+        let whole = softmax(s, 3).matmul(values.clone());
+        let laid = |x: Tensor<F, 4>| {
+            let at = Tensor::<F, 1, Int>::arange(0..len as i64, &D).reshape([len, 1]);
+            let shape = CacheLayout::for_chosen_blocks(kv, d, block).shape(len);
+            burn_tt::write_block_cache(Tensor::zeros(shape, &D), &at, x)
+        };
+        let chunk = ChosenKeys::new(visible, len, block, k);
+        let ids = chunk.choose(scores);
+        let far = |ids: &Tensor<F, 2, Int>| {
+            let kv = [laid(keys.clone()), laid(values.clone())];
+            let y = burn_tt::attention_chosen(q.clone(), kv, ids, chunk.skips(), scale);
+            (y - whole.clone()).abs().max().into_scalar()
+        };
+        // As the gathered rows' bound above: some 50 terms.
+        let bound = 2.0 * 64.0 * 2f32.powi(-24) * 2.0;
+        assert!(far(&ids) <= bound, "{}", far(&ids));
+        assert!(far(&ids.roll(&[1], &[0])) > 1000.0 * bound, "the control");
     }
 
     /// The choice against a plain one: complete groups ordered by score, then by index, the first

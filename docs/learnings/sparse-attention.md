@@ -5,7 +5,7 @@ are [ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md). The cod
 
 ## What a model supplies
 
-A score for each block of the cache, `[1, blocks]`, F32, higher is better. A block is 2, 4, 8 or 16 positions that start at a
+A score for each block of the cache and query, `[t, blocks]`, F32, higher is better. A block is 2, 4, 8 or 16 positions that start at a
 multiple of its size. How the scores are made is the model's own; in Qwen4 it is a product of the query with a cached key a
 group (`QsaIndexer::scores`).
 
@@ -19,10 +19,10 @@ let step = ChosenKeys::new(visible, len, block, k);
 let write = cache.step_write_rows(position, len);         // a write with no mask as long as the cache
 let keys = write.write(cache_k, new_k);                    // first, so the query's own block holds its key
 let values = write.write(cache_v, new_v);
-let ids = step.choose(scores);                             // the k best blocks, and the query's own
+let ids = step.choose(scores);                             // [1, _]: the k best blocks, and the query's own
 let k = step.gather(write.layout(), keys.clone(), &ids);   // [1, kv_heads, step.rows(), head_dim]
 let v = step.gather(write.layout(), values.clone(), &ids);
-attention(q, k, v, Some(step.skip().clone()), ..)
+attention(q, k, v, Some(step.skip()), ..)
 ```
 
 `GatedAttention::forward_fixed` does the last part for the Qwen family: pass it `Reads::Chosen(&step, ids)`.
@@ -30,15 +30,45 @@ attention(q, k, v, Some(step.skip().clone()), ..)
 Everything stays on the card, so it traces, and a replay chooses anew at every position. `step.skip()` and the ids of the
 query's own block come from the position alone and are made once for all layers.
 
+## A prompt chunk
+
+The same choice, a row a query, and one op that reads each row's blocks as it attends them:
+
+```rust
+// A cache laid by block, chosen when the cache is made.
+let layout = CacheLayout::for_chosen_blocks(kv_heads, head_dim, block);
+// Once a chunk, if `burn_tt::attention_chosen_runs(device, shape, dtype)`; else mask the cache as below.
+let chunk = ChosenKeys::new(visible, len, block, k);       // `visible`: `[t]`
+let (write, _) = cache.chunk_write_rows(start, t, len);    // no `t x len` mask
+// In each layer, after the writes:
+let ids = chunk.choose(scores);                            // [t, _]
+let y = burn_tt::attention_chosen(q, [keys, values], &ids, chunk.skips(), scale);
+```
+
+`GatedAttention::forward_fixed` takes `Reads::Chosen` for a chunk as for a step.
+
+**Ask `attention_chosen_runs` first.** Off the card, under the reference contract and for a shape that does not fit a unit, the
+op composes a gather of every row's keys, `t` times a step's memory. There the masked form is the right one
+(`burn_tt::leave_out`, `chosen_keys::chosen`, `Reads::Prefix`), as `Qwen4::fixed` shows.
+
+**Short caches keep the mask.** Reading each row's own keys costs about the same at any context, and more than one dense pass
+over a short cache. The two cross near 16,384 positions for Qwen4 (below), so it lays a cache by block, and reads its chunks so,
+from there on (`qwen4::model::BLOCKS_FROM`; `Qwen4::set_blocks_from` moves it, for gates that compare the two ways). Another
+model has its own crossing: measure it.
+
+**The layout.** `CacheLayout::Blocks` puts `block` positions of a head in one tile, position by position. Nothing reads that
+tensor as it lies: `FixedWrite::write` and `FixedWrite::attended` translate, so a decoder's dense path does not change, but for
+one copy of the prefix a pass. It holds one sequence.
+
 ## What it needs
 
 | | |
 |---|---|
 | `len` and the cache's length | multiples of `block`, `len / block` more than `k` |
 | `k` | 1 to 2,047 |
-| cache | position-major or head-major, F32 or BF16 |
+| cache | a step: any layout, F32 or BF16; a chunk: laid by block, `block x head_dim` = 1,024 |
 | scores | F32, `blocks` a multiple of 32 for the card's op; any other width composes from sorts |
-| queries | one; a prompt chunk masks the cache instead (`burn_tt::leave_out`, `chosen_keys::chosen`) |
+| queries | a step's one, or a chunk's rows; query heads a key/value head 1, 2, 4, 8 or 16 |
 
 Below about `k block` positions every block is chosen: run the attention densely there, as Qwen4 does up to
 `dense_limit()`.
@@ -76,6 +106,16 @@ prompt of 8,192 tokens, traced, median (`qwen4_traced_generation`, 1,024-row chu
 | 131,072 | 34.79 ms (`1798043725`) | 8.55 ms (`1798046035`) |
 
 The 24,576 and 32,768 rows were taken before a gather shared its tiles evenly over the units (below).
+
+**A prompt chunk**, the same four layers, 1,024 rows, card clock (`--profile`), median:
+
+| Context | Masked, whole cache | Chosen blocks read |
+|---|---|---|
+| 9,216 | 90.67 ms (`1798058916`) | 99.36 ms (`1798056944`) |
+| 16,384 | 101.44 ms (`1798059158`) | |
+| 24,576 | 113.50 ms (`1798059441`) | |
+| 32,768 | | 99.95 ms (`1798056689`) |
+| 131,072 | 374 ms (`1798040040`) | 117.63 ms (`1798056400`) |
 
 The operations alone, one row, `k` = 512 (`step434_wide_top_k`, `step435_select_blocks`, a trace of eight calls less one of
 four, over four):

@@ -19,13 +19,13 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 prompt and its reply. It is rounded up to whole prompt chunks, and refused past what the model was
 trained for (8,192 tokens for SmolLM2, 262,144 for Qwen3.5-4B, 1,048,576 for Qwen4, Inkling 2 Mini and Muse Glimmer 1.5).
 The cards hold less than that: the server says so when its traces do not fit. On most models every
-token pays for the whole context, used or not, so set what you need. Qwen4 reads only the keys it chooses: on two cards, 61 ms
-a token at 131,072, the longest it has been run at. Its prompts still pay for the context: 175 s to the first text after
-100,048 tokens ([measurements](../../docs/plans/serving.md)).
+token pays for the whole context, used or not, so set what you need. Qwen4 reads only the keys it chooses: on two cards, 61
+to 65 ms a token at 131,072 and at 262,144, the longest it has been run at. The first text takes 53 s after 100,048 tokens and 151 s
+after 240,048 ([measurements](../../docs/plans/serving.md)).
 
 `--help` lists the options (`--context`, `--chunks`, `--slots`, `--experts`, `--bind`). The server builds its
 traces before it listens: about 2 minutes for SmolLM2-1.7B, about 15 for Inkling 2 Mini on two cards,
-about 12 for Qwen4-35B-A3B (28 with `--context 128k`), about 25 for Muse Glimmer 1.5 at its default 256k (it is much
+about 9 to 12 for Qwen4-35B-A3B, about 25 for Muse Glimmer 1.5 at its default 256k (it is much
 less at a shorter `--context`).
 
 ## What it serves

@@ -272,6 +272,7 @@ fn past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex() {
 /// chunks of 16 (chunks attending to 64 positions compute no selection, to 128 they do; decode
 /// steps attend to 128), the 100-token prompt teacher-forced through 8 steps with burn-flex's
 /// greedy tokens, top-1 equal at every position to burn-flex's model holding the stored values.
+/// Both ways a chunk reads its chosen keys: their blocks alone, and the cache under a mask.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -318,7 +319,7 @@ fn selection_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
         ..Config::default()
     };
     tt_tests::burn_device::with_device(config_tiles, |d| {
-        let (model, _) = Qwen4::<B>::pretrained_for_inference(
+        let (mut model, _) = Qwen4::<B>::pretrained_for_inference(
             &config,
             tt_models::qwen4::QWEN4_35B_A3B_MODEL,
             &tt_models::qwen4::QWEN4_35B_A3B_FILES,
@@ -327,35 +328,38 @@ fn selection_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
             &d,
         )
         .unwrap();
-        let t0 = std::time::Instant::now();
-        let g = TracedGenerator::<_, B>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
-        eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
-        let mut got = Generation {
-            times: Vec::new(),
-            tokens: want.tokens.clone(),
-            logits: Vec::new(),
-        };
-        let t0 = std::time::Instant::now();
-        got.logits.push(g.prefill(&prompt).unwrap());
-        got.times.push(t0.elapsed());
-        for (i, &token) in want.tokens[..STEPS - 1].iter().enumerate() {
+        for (way, from) in [("by block", 0), ("under a mask", usize::MAX)] {
+            model.set_blocks_from(from);
             let t0 = std::time::Instant::now();
-            got.logits.push(g.decode(token, prompt.len() + i).unwrap());
+            let g = TracedGenerator::<_, B>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
+            eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+            let mut got = Generation {
+                times: Vec::new(),
+                tokens: want.tokens.clone(),
+                logits: Vec::new(),
+            };
+            let t0 = std::time::Instant::now();
+            got.logits.push(g.prefill(&prompt).unwrap());
             got.times.push(t0.elapsed());
+            for (i, &token) in want.tokens[..STEPS - 1].iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                got.logits.push(g.decode(token, prompt.len() + i).unwrap());
+                got.times.push(t0.elapsed());
+            }
+            eprintln!(
+                "traced, teacher-forced: prompt {:.1} ms, then {:.1?} ms",
+                got.times[0].as_secs_f64() * 1e3,
+                got.times[1..]
+                    .iter()
+                    .map(|t| t.as_secs_f64() * 1e3)
+                    .collect::<Vec<_>>()
+            );
+            ladder_support::compare(
+                &format!("performance contract, traced, selecting {way}, {backend}"),
+                &want,
+                &got,
+            );
         }
-        eprintln!(
-            "traced, teacher-forced: prompt {:.1} ms, then {:.1?} ms",
-            got.times[0].as_secs_f64() * 1e3,
-            got.times[1..]
-                .iter()
-                .map(|t| t.as_secs_f64() * 1e3)
-                .collect::<Vec<_>>()
-        );
-        ladder_support::compare(
-            &format!("performance contract, traced, selecting, {backend}"),
-            &want,
-            &got,
-        );
     });
 }
 
