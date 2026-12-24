@@ -10,19 +10,27 @@
 //!
 //! Cases: two segments of keys (a cache with a mask row, its first keys masked; the chunk's own,
 //! causal), three query heads of one key/value head by two tile rows of positions; whole chains and
-//! chains cut in pieces; keys and values in BF16 and in F32.
+//! chains cut in pieces; keys and values in BF16 and in F32. The same with
+//! chains of one head, on units that share their reads in fours; and in a trace whose plan keeps the
+//! queries in L1.
 //!
 //! On `Tt` (`burn_tt::attention_bounded`), as a model writes it: two key/value heads of three query
 //! heads each, queries a projection's columns, keys and values a cache's rows with the heads side by
 //! side, whole and narrowed. One op, nothing refused, within the products' fidelity of the exact
 //! softmax and of the op's own composition; refused, and named, for rows that are not whole tiles.
 //!
-//! **Negative controls:** every result is nearer the exact softmax in `f64` than the one of a key
+//! The units that read the same blocks share them (`copies` counts them).
+//!
+//! **Negative controls:** copies taken from a unit that holds other keys, or before the holder has
+//! read them, give other bits (and copies taken late do not); every result is nearer the exact softmax in `f64` than the one of a key
 //! fewer, and goes over to that one where the op is told the key is masked.
 
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::Tt;
-use tt_kernels::attention_bounded::{cut, reference, Bias, Block, Chain, Segment, MASKED};
+use tt_device::tlb::WindowKind;
+use tt_kernels::attention_bounded::{
+    copies, cut, probe_copies, reference, Bias, Block, Chain, CopyFault, Segment, MASKED,
+};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
@@ -159,6 +167,26 @@ fn put<T: tt_device::Transport>(
 /// The op over `x`, whose chains (one a tile row of positions, of every head) the session cuts
 /// into `pieces`.
 fn run<T: tt_device::Transport>(s: &mut Session<T>, x: &Operands, kv: Elem, lb: usize) -> Vec<f32> {
+    with_op(s, x, kv, [HEADS, lb], |s, q, op| {
+        let y = op(s, q);
+        let got = s.download(&y).unwrap();
+        s.free(y).unwrap();
+        got
+    })
+}
+
+/// `with` the queries and the op over them, its chains of `g` heads, the rest of `x` uploaded.
+fn with_op<T: tt_device::Transport, R>(
+    s: &mut Session<T>,
+    x: &Operands,
+    kv: Elem,
+    [g, lb]: [usize; 2],
+    with: impl FnOnce(
+        &mut Session<T>,
+        &DramTensor,
+        &dyn Fn(&mut Session<T>, &DramTensor) -> DramTensor,
+    ) -> R,
+) -> R {
     let bias = |keys: std::ops::Range<usize>, t: usize| -> Vec<f32> {
         keys.flat_map(|k| (0..t).map(move |t| (k, t)))
             .map(|(k, t)| {
@@ -201,8 +229,11 @@ fn run<T: tt_device::Transport>(s: &mut Session<T>, x: &Operands, kv: Elem, lb: 
         },
     ];
     let chains: Vec<Chain> = (0..crate::T / 32)
-        .map(|r| {
-            let rows: Vec<[usize; 2]> = (0..HEADS).map(|h| [h * crate::T + 32 * r, 0]).collect();
+        .flat_map(|r| (0..HEADS).step_by(g).map(move |first| (r, first)))
+        .map(|(r, first)| {
+            let rows: Vec<[usize; 2]> = (first..first + g)
+                .map(|h| [h * crate::T + 32 * r, 0])
+                .collect();
             let block = |segment, key: usize, col| Block {
                 segment,
                 keys: lb.min([CACHE, OWN][segment] - key),
@@ -220,9 +251,9 @@ fn run<T: tt_device::Transport>(s: &mut Session<T>, x: &Operands, kv: Elem, lb: 
             }
         })
         .collect();
-    let y = s
-        .attention_bounded(
-            &q,
+    let op = |s: &mut Session<T>, q: &DramTensor| {
+        s.attention_bounded(
+            q,
             &segments,
             &chains,
             [D, lb, DV],
@@ -231,12 +262,118 @@ fn run<T: tt_device::Transport>(s: &mut Session<T>, x: &Operands, kv: Elem, lb: 
             Fidelity::HiFi2,
             BUDGET,
         )
-        .unwrap();
-    let got = s.download(&y).unwrap();
-    for t in [y, q, ck, cv, cb, ok, ov, ob] {
+        .unwrap()
+    };
+    let out = with(s, &q, &op);
+    for t in [q, ck, cv, cb, ok, ov, ob] {
         s.free(t).unwrap();
     }
-    got
+    out
+}
+
+/// Every unit's credit words.
+fn credits<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u32> {
+    s.sync().unwrap();
+    let tiles = s.tiles();
+    let d = s.device();
+    let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+    let words = tiles
+        .iter()
+        .flat_map(|&t| (0..tt_isa::dm::CREDIT_WORDS).map(move |i| (t, i)))
+        .map(|(t, i)| d.read32(&w, t, tt_isa::dm::credit_word(i) as u64).unwrap())
+        .collect();
+    d.free_window(w);
+    words
+}
+
+/// Six chains of a head each, cut in two, on twelve units: a piece's six units read the same keys, a
+/// group of four and one of two.
+fn check_groups<T: tt_device::Transport>(s: &mut Session<T>) {
+    const LB: usize = 128;
+    let x = operands();
+    let want = bits(&model(s, &x, Elem::BF16, [2, LB]));
+    let run = |s: &mut Session<T>| {
+        with_op(s, &x, Elem::BF16, [1, LB], |s, q, op| {
+            let y = op(s, q);
+            let got = bits(&s.download(&y).unwrap());
+            s.free(y).unwrap();
+            got
+        })
+    };
+    let before = copies();
+    assert!(run(s) == want, "units in groups of four are off the model");
+    // Four copies of each of a piece's three blocks.
+    assert_eq!(copies() - before, 2 * 4 * 3);
+    assert!(credits(s).iter().all(|&w| w == 0), "a credit left counted");
+    for fault in [CopyFault::WrongHolder, CopyFault::BeforeReady] {
+        probe_copies(Some(fault));
+        let got = run(s);
+        probe_copies(None);
+        assert!(got != want, "{fault:?} went unseen");
+        assert!(
+            credits(s).iter().all(|&w| w == 0),
+            "{fault:?}: a credit left"
+        );
+        assert!(run(s) == want, "after {fault:?}");
+    }
+    // The second pieces' blocks are of 128, 64 and 64 keys: the third's bias lies where the first's
+    // last keys did, and a holder that read it before the copies of those were taken was seen on the
+    // card alone (`1798096130`). Late copies show it wherever it is.
+    probe_copies(Some(CopyFault::Late));
+    let got = run(s);
+    probe_copies(None);
+    assert!(got == want, "a late copy found its holder's next reads");
+}
+
+/// The op between two others in a trace whose plan keeps tensors in L1: every replay is the eager
+/// result, units sharing as without a plan, and follows the trace's input.
+fn check_planned<T: tt_device::Transport>(s: &mut Session<T>, g: usize) {
+    const LB: usize = 128;
+    let x = operands();
+    let negated: Vec<f32> = x.q.iter().map(|q| -q).collect();
+    let neg = tt_kernels::tensor::Eltwise {
+        kind: tt_kernels::sfpu::ops::kind_sfpu::NEG,
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    with_op(s, &x, Elem::BF16, [g, LB], |s, q, op| {
+        let chain = |s: &mut Session<T>| {
+            let n = s.eltwise(neg, q, None).unwrap();
+            let y = op(s, &n);
+            s.free(n).unwrap();
+            let z = s.eltwise(neg, &y, None).unwrap();
+            s.free(y).unwrap();
+            z
+        };
+        let eager = |s: &mut Session<T>, values: &[f32]| {
+            s.write(q, values).unwrap();
+            let z = chain(s);
+            let got = bits(&s.download(&z).unwrap());
+            s.free(z).unwrap();
+            got
+        };
+        let want = [&negated, &x.q].map(|q| eager(s, q));
+        assert_ne!(want[0], want[1], "the replay's inputs are others");
+        s.begin_trace_plan_pass().unwrap();
+        let z = chain(s);
+        let id = s.end_trace().unwrap();
+        s.free(z).unwrap();
+        s.release_trace(id).unwrap();
+        assert!(s.begin_trace_planned().unwrap(), "nothing was planned");
+        let before = copies();
+        let z = chain(s);
+        let id = s.end_trace().unwrap();
+        assert!(copies() > before, "the planned capture shared nothing");
+        for (i, values) in [&negated, &x.q, &negated].into_iter().enumerate() {
+            s.write(q, values).unwrap();
+            s.replay(id).unwrap();
+            let got = bits(&s.download(&z).unwrap());
+            assert!(got == want[i % 2], "planned replay {i}");
+        }
+        assert!(credits(s).iter().all(|&w| w == 0), "a credit left counted");
+        s.free(z).unwrap();
+        s.release_trace(id).unwrap();
+    });
 }
 
 /// The model of [`run`] with each chain's blocks in `pieces`.
@@ -331,7 +468,9 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) 
     let (x, masked) = (operands(), without_heaviest());
     let [want, other] = [&x, &masked].map(exact);
     for kv in [Elem::BF16, Elem::F32] {
+        let before = copies();
         let got = run(s, &x, kv, lb);
+        assert!(copies() > before, "no unit shared its reads");
         let model = model(s, &x, kv, [pieces, lb]);
         let off = bits(&got)
             .iter()
@@ -353,7 +492,12 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) 
 }
 
 #[cfg(not(feature = "silicon"))]
-fn on(units: usize, cut: [usize; 2]) {
+type Card<'a> = Session<tt_ttsim::LibTtsim<'a>>;
+#[cfg(feature = "silicon")]
+type Card = Session<tt_kmd::Kmd>;
+
+#[cfg(not(feature = "silicon"))]
+fn on(units: usize, check: impl FnOnce(&mut Card)) {
     if let Err(e) = fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let dev = tt_device::Device::open(sim.transport()).unwrap();
@@ -366,14 +510,14 @@ fn on(units: usize, cut: [usize; 2]) {
         .unwrap();
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
-        check(&mut s, cut);
+        check(&mut s);
     }) {
         panic!("{e}");
     }
 }
 
 #[cfg(feature = "silicon")]
-fn on(units: usize, cut: [usize; 2]) {
+fn on(units: usize, check: impl FnOnce(&mut Card)) {
     if let Err(e) = fork_scope(|| {
         let mut s = Session::open_card(
             tt_tests::backend::device_index(),
@@ -383,7 +527,7 @@ fn on(units: usize, cut: [usize; 2]) {
         .unwrap();
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
-        check(&mut s, cut);
+        check(&mut s);
     }) {
         panic!("{e}");
     }
@@ -391,21 +535,35 @@ fn on(units: usize, cut: [usize; 2]) {
 
 #[test]
 fn whole_chains_are_their_model_bit_for_bit() {
-    on(2, [1, 128]);
+    on(2, |s| check(s, [1, 128]));
 }
 
 #[test]
 fn chains_in_pieces_are_their_model_bit_for_bit() {
-    on(6, [3, 128]);
+    on(6, |s| check(s, [3, 128]));
     // The longest block a caller's shape takes, no power of two.
-    on(6, [3, 288]);
+    on(6, |s| check(s, [3, 288]));
 }
 
 /// More pieces than are added in turn: side by side and accumulated, in one level and in two.
 #[test]
 fn chains_in_many_pieces_are_their_model_bit_for_bit() {
-    on(12, [6, 128]);
-    on(40, [20, 32]);
+    on(12, |s| check(s, [6, 128]));
+    on(40, |s| check(s, [20, 32]));
+}
+
+#[test]
+fn units_in_groups_of_four_are_the_model_and_a_bad_copy_is_not() {
+    // The function itself is not general over the simulator's lifetime, as `on` asks.
+    #[allow(clippy::redundant_closure)]
+    on(12, |s| check_groups(s));
+}
+
+#[test]
+fn a_planned_trace_shares_and_replays_the_eager_bits() {
+    // Whole chains, the quotient in their lists; pieces and their merge, in groups of four.
+    on(2, |s| check_planned(s, HEADS));
+    on(12, |s| check_planned(s, 1));
 }
 
 /// `[n, l, kv d]` as each key/value head's rows, `[n, kv, l, d]`.

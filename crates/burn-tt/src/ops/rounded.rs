@@ -27,7 +27,9 @@ use crate::TtTensor;
 
 /// [`silu_mul_as`] on `TtBackend`: one SFPU pass (`SILU_MUL`) whose F32 result is rounded once to
 /// `out` before its pack, where the F32 op runs as one SFPU pass on plain F32 operands of one
-/// shape; else the F32 op (or its composition) then `cast_native`.
+/// shape; else the F32 op (or its composition) then `cast_native`. Under the performance contract a
+/// BF16 result comes from the shorter program (`sfpu::approx::kind::SILU_MUL`), whose error is a
+/// seventeenth of the rounding's.
 pub(crate) fn silu_mul_tt_as(x: TtTensor, y: TtTensor, out: DType) -> TtTensor {
     use tt_kernels::sfpu::ops::kind_sfpu;
     let _op = crate::report::enter("tt_silu_mul", true);
@@ -43,8 +45,13 @@ pub(crate) fn silu_mul_tt_as(x: TtTensor, y: TtTensor, out: DType) -> TtTensor {
             crate::ElementwiseMode::Matrix { .. }
         ))
     .then(|| {
+        let short = out == DType::BF16
+            && crate::numerics(x.device).is_ok_and(|n| n == crate::Numerics::Performance);
         let op = tt_kernels::tensor::Eltwise {
-            kind: kind_sfpu::SILU_MUL,
+            kind: match short {
+                true => tt_kernels::sfpu::approx::kind::SILU_MUL,
+                false => kind_sfpu::SILU_MUL,
+            },
             scalar: 0.0,
             scalar2: 0.0,
         };
@@ -275,7 +282,9 @@ pub fn rms_norm_as<B: burn_backend::Backend, const D: usize>(
 }
 
 /// `silu(gate) * up` on F32 operands of one shape, its F32 result rounded once to `dtype`: bit
-/// for bit `(silu(gate) * up).cast(dtype)`, as one op on `TtBackend` and `Tt`. `None` for other
+/// for bit `(silu(gate) * up).cast(dtype)`, as one op on `TtBackend` and `Tt` (a BF16 result under
+/// the performance contract: within `tt_kernels::sfpu::approx::SILU_MUL_APPROX_BOUND` of it before
+/// the rounding). `None` for other
 /// operands, and on any other backend.
 pub fn silu_mul_as<B: burn_backend::Backend, const D: usize>(
     gate: &burn_tensor::Tensor<B, D>,

@@ -211,11 +211,18 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_bench_glimmer::glimmer_half_layers", 3600),
     // The whole of it on both (59.6 GB of weights read and narrowed, two traces a card).
     ("silicon_bench_glimmer::glimmer_on_cards", 7200),
+    // As served at 262,144 positions, a prompt that fills them read: 1,700 s (`1798115367`).
+    ("silicon_glimmer_long::glimmer_reads_a_prompt_that_fills_its_caches", 7200),
     // Its first layers against burn-flex's, on one card (125 s) and on both (210 s), and the whole of
     // it against its reference's four sequences (810 s), 2026-12-23.
     (
         "step398_glimmer::the_first_layers_on_one_card_are_burn_flex_s",
         240,
+    ),
+    // Two loads and builds of four layers' traces, one card.
+    (
+        "step398_glimmer::a_chunk_s_streamed_products_keep_every_logit",
+        1200,
     ),
     (
         "step398_glimmer::four_layers_on_two_cards_are_burn_flex_s",
@@ -628,6 +635,10 @@ pub const SMOKE: &[&str] = &[
     // credited both ways (a ready word), bit for bit the unshared product, eager and replayed,
     // misroutes caught, a stall recovered, every credit word back at zero.
     "step274_operand_multicast::",
+    // Weight streams: a chunk's product over resident strips of `A`, its partials kept in `Dst`, one
+    // unit a rectangle reading and multicasting `B`; bit for bit the blocked product, eager, chosen
+    // in a capture and replayed, among ops without barriers; misroutes caught.
+    "step445_weight_stream::",
     // F4b.2: a measured block choice; the chosen candidate runs bit for bit, a question is
     // timed once, and a capture paused to measure records what it would unpaused.
     "step245_measured_block::",
@@ -747,6 +758,8 @@ pub const SMOKE: &[&str] = &[
     "step397_attention_bounded::",
     // Muse Glimmer 1.5: its first layers against burn-flex, both halves on one card.
     "step398_glimmer::the_first_layers_on_one_card",
+    // Its traced chunk with the products streaming their weights and without: the same logits.
+    "step398_glimmer::a_chunk_s_streamed",
     "step399_sum_norm_add::",
     // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
     "step406_stacked_rows::",

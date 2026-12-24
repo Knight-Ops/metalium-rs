@@ -199,7 +199,9 @@ A block of 8 wins on every one. Replies drawn as served, and long contexts, are 
 `1798101776`): six are the same for their 256 tokens; tides parts at its token 54 and story at 29, where the step's two likeliest
 tokens lie 0.079 and 0.007 apart in logits. Up to there 1,613 tokens can be compared, 14 of them with a runner-up within 0.079,
 and 1,611 agree. A pass of eight rows and one of one row round differently (other splits of the products), which ADR 0008 allows;
-whether it is as near the base model is `step398_glimmer::four_sequences_on_two_cards_agree_with_transformers`'s to say.
+a pass of eight is as near the base model: over the prompt set's 116 positions top-1 and top-5 100%, PCC 0.999822 mean and 0.998894
+least, a token a step 100%, 100%, 0.999819, 0.998817 (`step398_glimmer::four_sequences_on_two_cards_agree_with_transformers`,
+`1798110088`).
 
 **Cost** (card 0, one card's half, 4 layers, four slots, 8,192 positions, performance contract):
 
@@ -226,4 +228,6 @@ pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argm
 - [x] The round: check, commit, and `tt-serve`'s slots keeping different counts (`--draft <n>`, off by default).
 - [x] The whole model on two cards: tokens a round, ms a round, and the replies against the ones written a token a step
   (`silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`). Blocks of 8.
-- [ ] At 262,144 positions: 1.89 GB a card is left there with four slots, against 1.52 GB of the draft's weights and its rings and traces.
+- [ ] At 262,144 positions: refused for GDDR with four slots (`1798106066`) and with three (`1798110901`), the last while capturing its
+  tenth trace. A chunk's trace held 232 MB of lists at 12 layers of half the model, long ones of the pulled blocks the card timed
+  (`1798120150`); streamed weights replace those blocks. To rerun with three.

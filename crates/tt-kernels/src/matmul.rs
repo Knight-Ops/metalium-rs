@@ -240,6 +240,8 @@ use tt_isa::matrix::{Banks, Loaded};
 use tt_isa::sync::{self, Semaphore, Unit};
 use tt_isa::tile::TileDescriptor;
 
+pub mod weight_stream;
+
 /// The matmul's names for the two semaphores its math and pack roles hand
 /// `Dst` over with, as its plan assigned them. The semaphores themselves are
 /// ordinary `crate::l1` declarations, as any kernel's are -- a starting value
@@ -2216,7 +2218,7 @@ pub(crate) fn block_stream_kernel_subblocked(
 /// fraction of the words.
 ///
 /// [`datapath::tile_unpack_config`]: crate::datapath::tile_unpack_config
-fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
+pub(crate) fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
     let mut prior_words = ConfigWords::new();
     crate::datapath::tile_unpack_config(&mut prior_words, prior);
     let value = |w: &ConfigWords, a: u16| w.words().iter().find(|&&(x, _)| x == a).map(|&(_, v)| v);
@@ -2247,12 +2249,12 @@ fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) 
 ///
 /// [`datapath::src_thread_config`]: crate::datapath::src_thread_config
 /// [`datapath::thread_config`]: crate::datapath::thread_config
-fn src_set_ovrd(on: bool) -> Instruction {
+pub(crate) fn src_set_ovrd(on: bool) -> Instruction {
     crate::datapath::thread_entry(thread::SRCA_SET_SetOvrdWithAddr, u16::from(on))
 }
 
 /// `ZEROACC` sixteen-row blocks an FP32 tile's 64 rows take (eight FP32 rows each).
-const fn dst_tile_blocks() -> u32 {
+pub(crate) const fn dst_tile_blocks() -> u32 {
     TILE_DST_ROWS / 8
 }
 
