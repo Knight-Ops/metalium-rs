@@ -576,12 +576,13 @@ fn chunk_replay_host_stages() {
 }
 
 /// `silicon_bench_glimmer::glimmer_half_layers`'s traces: `TT_GEN_LAYERS` (1), `TT_GEN_MAX_LEN`
-/// (1024), `TT_GEN_SLOTS` (1) and `TT_GEN_CHUNKS` (`960`). Every capture must be its plan's: one that is
+/// (1024), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (`960`) and `TT_GEN_ROUNDS` (none). Every capture must be its plan's: one that is
 /// not runs without L1 residency.
 #[test]
 #[ignore = "a plan: cargo xtask plan --filter glimmer_half_layers"]
 fn glimmer_half_layers() {
     use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
     use tt_models::glimmer::sharded::ShardedGlimmer;
     use tt_models::glimmer::traced::{card_storage, Plan, Traced};
     use tt_models::glimmer::MUSE_GLIMMER_1_5;
@@ -595,13 +596,31 @@ fn glimmer_half_layers() {
         let config = &MUSE_GLIMMER_1_5;
         let model =
             ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2);
-        let plan = Plan::for_context(
+        // With `TT_GEN_ROUNDS`, the draft too, as `silicon_bench_glimmer` gives it to few layers.
+        let rounds: Vec<usize> = std::env::var("TT_GEN_ROUNDS").map_or(Vec::new(), |v| {
+            v.split(',').map(|r| r.trim().parse().unwrap()).collect()
+        });
+        let model = match rounds.is_empty() {
+            true => model,
+            false => {
+                let taps = MUSE_GLIMMER_1_5_DFLASH.taps.iter();
+                let taps: Vec<usize> = taps.map(|&l| l.min(depth - 1)).collect();
+                let config = DFlashConfig {
+                    taps: taps.leak(),
+                    ..MUSE_GLIMMER_1_5_DFLASH
+                };
+                let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
+                model.with_draft(&config, &weights, &card_storage())
+            }
+        };
+        let mut plan = Plan::for_context(
             number("TT_GEN_MAX_LEN", 1024),
             number("TT_GEN_SLOTS", 1),
             &std::env::var("TT_GEN_CHUNKS").map_or(vec![960], |v| {
                 v.split(',').map(|c| c.parse().unwrap()).collect()
             }),
         );
+        plan.rounds = rounds;
         let t0 = Instant::now();
         Traced::new(&model, &plan).unwrap();
         eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());

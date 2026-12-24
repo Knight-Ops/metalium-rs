@@ -386,9 +386,7 @@ impl<B: TracedBackend> ShardedCache<B> {
                 float_input(t);
             }
             if let Some(draft) = &ix.draft {
-                let (ints, others) = draft.tables();
-                ints.iter().for_each(|t| drop(input(t)));
-                others.iter().for_each(|t| drop(float_input(t)));
+                draft.upload();
             }
         }
     }

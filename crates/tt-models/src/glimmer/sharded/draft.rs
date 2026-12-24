@@ -23,6 +23,7 @@ use super::{
     bounded, cast, product, product_as, share, split, swiglu, Index, Pass, ScaledNorm,
     ShardedCache, ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
 };
+use crate::generate::{float_input, input, TracedBackend};
 use crate::rope::Rope;
 
 /// A shard's storage of the matrices named, side by side, of the input rows given.
@@ -156,21 +157,24 @@ impl<B: Backend> DraftIndex<B> {
         }
     }
 
-    /// The tables: whole numbers, then the others.
-    pub(super) fn tables(&self) -> (Vec<Tensor<B, 1, Int>>, Vec<Tensor<B, 4>>) {
-        let flat = |t: Tensor<B, 2, Int>| {
-            let [a, b] = t.dims();
-            t.reshape([a * b])
-        };
-        let [n, h, _] = self.first.dims();
-        let mut ints = vec![self.first.clone().reshape([n * h])];
-        let mut others = Vec::new();
+    /// Every table put on its card as a round reads it. A table reshaped is another tensor, so one
+    /// uploaded in another shape would still be uploaded, and laid out, by the first capture.
+    pub(super) fn upload(&self)
+    where
+        B: TracedBackend,
+    {
+        input(&self.first);
         for b in &self.blocks {
-            ints.extend([b.before.clone(), flat(b.masks.clone()), b.second.clone()]);
-            others.push(b.follows.clone().unsqueeze());
-            others.extend(b.fill.clone());
+            input(&b.before);
+            input(&b.masks);
+            input(&b.second);
+            float_input(&b.follows);
+            b.fill.iter().for_each(|f| drop(float_input(f)));
+            // A mask has no upload of its own: the op that reads it, once.
+            let zeros = Tensor::<B, 2, Int>::zeros(b.first.dims(), &b.first.device());
+            let read = zeros.clone().mask_where(b.first.clone(), zeros);
+            let _ = read.into_data();
         }
-        (ints, others)
     }
 }
 
