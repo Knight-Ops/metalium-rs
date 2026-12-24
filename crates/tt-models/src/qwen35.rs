@@ -965,17 +965,13 @@ impl<B: Backend> GatedDeltaNet<B> {
         // rule takes the log decay, a padding row's 0 (its decay `exp(0)`, its update zeros all
         // the same).
         let chunkwise = blocks && n * t >= DELTA_BLOCK_ROWS;
-        let (rate, beta) = match (padding, chunkwise) {
-            (None, true) => (g, beta),
-            (None, false) => (g.exp(), beta),
-            (Some(p), true) => (
-                g.mask_fill(p.rows.clone(), 0.0),
-                beta.mask_fill(p.rows.clone(), 0.0),
-            ),
-            (Some(p), false) => (
-                g.exp().mask_fill(p.rows.clone(), 1.0),
-                beta.mask_fill(p.rows.clone(), 0.0),
-            ),
+        let log_decay = |g: Tensor<B, 3>| match padding {
+            Some(p) => g.mask_fill(p.rows.clone(), 0.0),
+            None => g,
+        };
+        let beta = match padding {
+            Some(p) => beta.mask_fill(p.rows.clone(), 0.0),
+            None => beta,
         };
 
         let split = |from: usize, to: usize, heads: usize, width: usize| {
@@ -1015,36 +1011,15 @@ impl<B: Backend> GatedDeltaNet<B> {
             .cast(DType::F32);
         drop(prep);
         let rule = section("deltanet.rule");
-        // Prefer the fused L1-resident raw WY block stage when `chunkwise` (zero `wy_wide`
-        // intermediates, token-major output fed straight into grouped norm); otherwise fall back
-        // to `delta_rule_blocks` (or the token-at-a-time op for decode).
-        let raw_out = if chunkwise && n == 1 {
-            let tp = t.div_ceil(DELTA_BLOCK_ROWS) * DELTA_BLOCK_ROWS;
-            let pad3 = |x: Tensor<B, 3>| {
-                if tp == t {
-                    return x;
-                }
-                let cols = x.dims()[2];
-                let dev = x.device();
-                Tensor::cat(
-                    vec![x, Tensor::zeros([1, tp - t, cols], (&dev, DType::F32))],
-                    1,
-                )
-            };
-            let (q_in, k_in, v_in, g_in, b_in) = (
-                pad3(q_flat.clone()),
-                pad3(k_flat.clone()),
-                pad3(v_flat.clone()),
-                pad3(rate.clone()),
-                pad3(beta.clone()),
-            );
-            burn_tt::delta_wy_raw(s, &q_in, &k_in, &v_in, &g_in, &b_in).map(|(out_tok, next_s)| {
-                *s = next_s;
-                if tp == t {
-                    out_tok
-                } else {
-                    out_tok.slice([0..1, 0..t, 0..value_dim])
-                }
+        // Under `blocks`, one sequence's rows go through the fused raw WY block op, which takes any
+        // number of them (a decode step's row alone too: 0.10 ms a layer against the token-at-a-time
+        // op's 0.24, Qwen4 on card 1): no `wy_wide` intermediates, a token-major output fed straight
+        // into the grouped norm. Where it does not run, `delta_rule_blocks` or the token-at-a-time op.
+        let raw_out = if blocks && n == 1 {
+            let g = log_decay(g.clone());
+            burn_tt::delta_wy_raw(s, &q_flat, &k_flat, &v_flat, &g, &beta).map(|(out, next)| {
+                *s = next;
+                out
             })
         } else {
             None
@@ -1059,9 +1034,12 @@ impl<B: Backend> GatedDeltaNet<B> {
         let k = k_flat.reshape([n, t, kh, kd]);
         let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
         let out = if chunkwise {
-            delta_rule_blocks(s, q, k, v, rate, beta)
+            delta_rule_blocks(s, q, k, v, log_decay(g), beta)
         } else {
-            let decay = rate;
+            let decay = match padding {
+                Some(p) => g.exp().mask_fill(p.rows.clone(), 1.0),
+                None => g.exp(),
+            };
             match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
                 Some((out, next)) => {
                     *s = next;

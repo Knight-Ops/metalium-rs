@@ -657,13 +657,13 @@ impl<B: Backend> Qwen4<B> {
         let flat = x.clone().reshape([n * t, h]).cast(DType::F32);
         // `[hidden, experts]`.
         let weight = moe.gate.weight.val().cast(DType::F32);
-        // A prompt chunk's logits under the performance contract: one matmul on the Matrix Unit
+        // The logits under the performance contract: one matmul on the Matrix Unit
         // (TF32 operands, `MatmulMode::Fast`, HiFi4), where the SFPU's F32 products took ~2.4 ms a
         // layer a 1,024-row chunk (profile `1797911835`; 4L 8k prefill -6.3%, 0.29% of rows'
-        // expert sets changed, all near ties). Otherwise (the reference contract, a decode step)
-        // every row's logits as one op on the card where it takes them (`burn_tt::row_products`,
+        // expert sets changed, all near ties), and a decode step's 36 us a layer fell to 25. Under the
+        // reference contract every row's logits as one op on the card where it takes them (`burn_tt::row_products`,
         // bit for bit this composition), else a row at a time.
-        let matrix = self.numerics == Some(burn_tt::Numerics::Performance) && n * t >= 32;
+        let matrix = self.numerics == Some(burn_tt::Numerics::Performance);
         let logits = match matrix {
             true => flat.clone().matmul(weight.clone()),
             false => burn_tt::row_products(&flat, &weight).unwrap_or_else(|| {
