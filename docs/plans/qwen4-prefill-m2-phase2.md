@@ -6,14 +6,17 @@
 
 ## 0. Status (2026-12-23)
 
+**The whole model is at 3,171 ms** (2,048-row chunks; 3,196 in 1,024) with levers 2 and 3A-3C, from 3,558 / 3,620; decode 56.6 ms, 58.7 / 57.8 before
+([log](../learnings/performance-log.md#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1)). 171 ms are left to the goal.
+
 Audited against the code at `60f83930`, then built or bounded lever by lever. What the measurements say overrides the sections below.
 
 | Lever | State | Evidence |
 |---|---|---|
 | 1 `PARAMED` emitters | **Killed before building.** All of a four-layer chunk's copy-back costs 0.2-0.3 ms of 88.9; an 8k prefill's ~11-14 ms (extrapolated), not 200-300 | [log](../learnings/performance-log.md#qwen4-35b-a3b-paramed-programs-for-t0t2-bounded-out-four-layers-not-built-2026-12-23-card-1), [failed-approaches](../learnings/failed-approaches.md) |
-| 2 `Tt` against `TtBackend` | **Done at four layers.** Chunk replay 88.90 -> 86.69 ms (`TtBackend` 87.26). The cause was `rms_norm_heads`, not `derived`. The 40-layer run is open | [log](../learnings/performance-log.md), gate `step422_heads_read_in_place` |
-| 3A `delta_blocks` split, 3C norm balance | In progress, branch `perf/m2-norm-delta-balance` | |
-| 3B expert pages | In progress, branch `perf/m2-moe-balance` | |
+| 2 `Tt` against `TtBackend` | **Done at four layers.** Chunk replay 88.90 -> 86.69 ms (`TtBackend` 87.26). The cause was `rms_norm_heads`, not `derived`. At 40 layers `Tt` was run alone (3,473 / 3,551 ms); against `TtBackend` on one commit it is open | [log](../learnings/performance-log.md), gate `step422_heads_read_in_place` |
+| 3A `delta_blocks` split, 3C norm balance | **Done at four layers.** Chunk replay 88.9 -> 81.6 ms (-8.2%): 3C -2.3 ms (one run), 3A -5.0 ms by difference | [log](../learnings/performance-log.md#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0), gates `step427_hyper_fused`, `step428_delta_wy_raw` |
+| 3B expert pages | **Done at four layers: the deal.** Chunk replay 88.92 -> 87.02 ms (-2.1%), real text -1.5%: the pages left over of a round go to the units GDDR serves fastest. Skipping unused pages on the card (~1.0-2.3 ms more a chunk, by probes) needs firmware and is open | [log](../learnings/performance-log.md#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0), gate `step426_moe_fused` |
 | 3D conv epilogue | **SiLU was already there** (`causal_conv::Epilogue::Silu`), so its gain is in the baseline. The scalar gate as one op is open | `crates/tt-kernels/src/causal_conv.rs` |
 | 3E | Open | |
 
@@ -143,9 +146,10 @@ Ranked by expected impact on 40L `C = 1,024 / 2,048` prefill using Pass A3 4L Ca
   2. **Lean sequential Phase B recurrence (64 or 120 units):** reads only `W`, `U`, `K_dec`, `Q_dec` per block and runs `v_new = U - W @ S`, `O_b = O_intra + Q_dec @ S`, `S = decay * S + K_dec^T @ v_new` (no SFPU `exp` or triangular solve on the sequential critical path).
   - *Trade-off to measure:* ~64 MB/layer intermediate GDDR traffic at 400 GB/s ≈ `160 us` vs saving `~1,000–1,400 us` of 64-unit compute.
 - **Checklist:**
-  - [ ] Micro-benchmark Phase A/B split on 4L Qwen4 shape (`T=1024, kh=16, vh=32, kd=128, vd=128`).
-  - [ ] Gate numerical accuracy vs unfused TF32 and `step428_delta_wy_raw` (`skip_decay` negative control) on ttsim + Card 0.
-  - [ ] Measure 4L `--profile` and 40L 2-card `C=1k`/`C=2k` net win.
+  - [x] Timed at Qwen4's shape, `T=1024`: 2,674.0 -> 1,242.8 us; one block 134.4 -> 138.8, so one block keeps the single stage.
+  - [x] Bit for bit the one-stage op (`step428_delta_wy_raw`, with the control without decay masks), ttsim and card 0.
+  - [x] Measured at 4L with `--profile`, `C=1k` (section 0).
+  - [x] Measured at 40L on two cards with the other two (section 0).
 - **Expected gain:** `~0.9–1.3 ms` / DeltaNet layer → `~13–19 ms` / 20L card → **`~110–160 ms` / 8k prefill**.
 
 ### 3B. `moe_grouped_fused` — Balance Expert Pages & Trim L1 Slot Stalls (`crates/tt-kernels/src/moe_fused.rs`)
@@ -155,9 +159,12 @@ Ranked by expected impact on 40L `C = 1,024 / 2,048` prefill using Pass A3 4L Ca
   2. Rebalance expert-page assignment across 120 units (even active-page count / round-robin across `pages`, channel-aware staggering of BFP8 weight reads) to bring the slowest unit down toward the `3,854 us` mean.
   3. Investigate `room 1,644.6 us` — test whether deeper `B` prefetch buffering or earlier credit releases between `gate` / `up` / `down` remove L1 slot stalls.
 - **Checklist:**
-  - [ ] Confirm skew source (page count vs active-expert weight bytes vs channel contention).
-  - [ ] Implement balanced deal + credit/prefetch tuning; verify bit-exact output against existing `moe_grouped_fused` gate.
-  - [ ] Measure 4L `--profile` and 40L 2-card `C=1k`/`C=2k`.
+  - [x] Skew source: the round's left-over pages sat on units 0-30, the rows GDDR serves slowest. Used pages were already even by count.
+  - [x] The deal, from the last unit (`moe_fused::page_unit`), bit for bit (`step426_moe_fused`).
+  - [ ] Credit and prefetch tuning (`room` stalls): not tried.
+  - [ ] Skip unused pages on the card: ~1.0-2.3 ms a four-layer chunk by probes; needs firmware (`SKIP_IF` over `PAIR_CALL` and `TILIZE`).
+  - [x] Measured at 4L with `--profile`: `C=1k` 88.92 -> 87.02 ms, `C=2k` 155.15 -> 153.20 ms, about 0.47 ms a layer at `C=1k`.
+  - [x] Measured at 40L on two cards with the other two (section 0).
 - **Expected gain:** `~0.6–1.0 ms` / MoE layer → `~12–20 ms` / 20L card → **`~100–160 ms` / 8k prefill**.
 
 ### 3C. `hyper_write_norm` & `rms_norm_grouped` — Eliminate the `128 mod 120 = 8` Wave Tail
@@ -167,9 +174,10 @@ Ranked by expected impact on 40L `C = 1,024 / 2,048` prefill using Pass A3 4L Ca
 - **Root cause:** At `C = 1,024`, `32 tile_rows × 4 streams = 128 jobs` on `120 units` → 8 units execute **2 full jobs** while 112 units execute **1 job** (nearly 2× wall time). At `C = 2,048`, `64 × 4 = 256 jobs` → 16 units execute **3 jobs** while 104 execute **2 jobs** (1.5× wall time).
 - **Design:** Split each `(tile_row, stream)` norm job across `k = 2` (or tile-granular) cooperating units along `H = 2,048` (64 tiles → 32 tiles per half-job, one `~1.5 us` peer-L1 `sum_sq` reduction hop, then parallel scale/apply). Yields `256` half-jobs (`C = 1k`) / `512` half-jobs (`C = 2k`) so max/mean drops from `1.95×` (`C = 1k`) / `1.50×` (`C = 2k`) to **`≤ 1.15×`**.
 - **Checklist:**
-  - [ ] Implement 2-way `H`-split reduction for `hyper_write_norm` and `rms_norm_grouped` (keeping exact tile order / deterministic FP32 reduction).
-  - [ ] Gate on `step427_hyper_fused` + `rms_norm_grouped` tests (ttsim + Card 0).
-  - [ ] Measure 4L `--profile` and 40L 2-card `C=1k`/`C=2k`.
+  - [x] Built another way: strips double-buffered, and the units with a job more leave their last strips to a second op over all units. No split reduction, so every sum keeps its order.
+  - [x] `step427_hyper_fused` and `step370`, ttsim and card 0.
+  - [x] Measured at 4L with `--profile`, `C=1k` (section 0).
+  - [x] Measured at 40L on two cards with the other two (section 0).
 - **Expected gain:** `~250–300 us` / boundary on `hyper_write_norm` + `~130 us` on `rms_norm_grouped` → `~8–14 ms` / 20L card → **`~60–110 ms` / 8k prefill**.
 
 ### 3D. DeltaNet Conv + Activation + Gate Chain Fusion (`crates/tt-kernels/src/causal_conv.rs`)

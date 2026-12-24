@@ -523,9 +523,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   [how](../learnings/sparse-attention.md)):
   - [x] A decode step gathers its chosen keys (`tt_models::chosen_keys`), its cost all but level from 9,216 to 131,072
     positions.
-  - [ ] **A prompt chunk still sorts and masks the whole cache.** Four layers' chunk of 1,024 rows at 131,072 positions
-    replays in 374 ms (`1798040040`), 89 at 9,216 (`1798044979`). `burn_tt::leave_out` ends at 24,576 positions, where the
-    tournament of sorts takes over. Gathering does not fit a chunk (the ADR says why); the choice without the sorts does.
+  - [x] A prompt chunk reads its rows' chosen blocks (`burn_tt::attention_chosen` over `CacheLayout::Blocks`, 2026-12-23): four
+    layers' chunk of 1,024 rows at 131,072 positions replays in 118 ms (`1798056400`), 374 before. Caches under 16,384
+    positions keep the mask, which is faster there.
+  - [ ] **The chunk still grows a little with the context**, 100 ms at 32,768 positions to 118 at 131,072: every row scores every
+    group and chooses among them.
   - [ ] **Short traces stall at random.** Replays of traces of 1.5 to 3.5 ms take 2 to 3 ms more, often every other one, plain
     sums' as well as these ops' (card 1, `1798042740`, `step434_wide_top_k`'s probe); not seen under 1.5 ms. The cause
     is not known. A median can land on it: time short traces by their fastest replay.
@@ -739,6 +741,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   prefill 12.8% faster on card 0 (2026-12-19); on two cards the whole model's agreement in 32-row chunks passes and an 8k
   prefill takes 41.88 s against 47.76, main's other changes included (2026-12-20). The knob `TT_DELTA_WY` and the
   products' route are deleted.
+- [x] **The raw delta rule on every unit, the norms' uneven jobs dealt evenly** (M2 levers 3A and 3C, 2026-12-23): Qwen4 4L
+  chunk replay -8.2% on the card clock, decode flat, bit for bit
+  ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0)).
 - [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`. **Make it predict time** (owner, 2026-12-17; after Qwen4's 6.13a runs at blocks of 64 and of 4 are in; on 6.13a the
   dummy counted +17% entries for WY where the card ran 11% faster, because the token-at-a-time op's cost is its in-L1
   loop, which entries do not price):

@@ -902,7 +902,7 @@ pub(crate) fn moe_grouped_fused(
     let c_ref = c.tensor_ref();
 
     for p in 0..pages {
-        let u = tensor::page_unit(p, pages, units);
+        let u = page_unit(p, units);
         let job = &mut per_unit[u];
         let page_skip = skip.filter(|&s| p + 1 < pages || s == bound);
 
@@ -1154,11 +1154,41 @@ pub(crate) fn moe_grouped_fused(
     })
 }
 
+/// The unit that runs page `p` of `units`: the pages in turn from the last unit to the first.
+///
+/// Every page costs its unit a gather, its kernels and its writes, used or not, so what is left over
+/// of a round falls on some units as one page more. With every unit reading, GDDR serves the units
+/// by position: a page takes ~1,000 us in the grid's top row, where unit 0 is, and ~740 in the
+/// bottom one (`docs/learnings/silicon-operating-notes.md`, "Units reading GDDR together are served
+/// unevenly"). So the last units take the pages left over. The used pages come first, so a unit gets
+/// at most one more of them than another, however many there are.
+fn page_unit(p: usize, units: usize) -> usize {
+    units - 1 - p % units
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sfpu::interp::Vector;
     use crate::sfpu::ops::kind_sfpu;
+
+    /// [`page_unit`]: every page on a unit there is, no unit more than one page ahead of another at
+    /// any number of used pages (a prefix), and a page left over never on an earlier unit than one
+    /// without.
+    #[test]
+    fn the_pages_left_over_go_to_the_last_units() {
+        for units in [1usize, 2, 7, 8, 64, 120] {
+            let mut dealt = vec![0usize; units];
+            for p in 0..3 * units + 2 {
+                dealt[page_unit(p, units)] += 1;
+                assert!(dealt.is_sorted(), "{p} on {units}: {dealt:?}");
+                assert!(
+                    dealt[units - 1] - dealt[0] <= 1,
+                    "{p} on {units}: {dealt:?}"
+                );
+            }
+        }
+    }
 
     /// `swiglu_mul_col_math` equals `SILU_MUL` followed by `MUL` with column 0 broadcast, bit for
     /// bit, across normals, signed zeros, infinities, NaNs and subnormals.
