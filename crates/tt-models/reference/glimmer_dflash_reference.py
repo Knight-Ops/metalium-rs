@@ -187,10 +187,6 @@ def main():
     ints = r"&\[([\d,\s]+)\]"
     cases = [tuple([int(x) for x in g.split(",") if x.strip()] for g in m.groups())
              for m in re.finditer(rf"prompt: {ints},\s*continuation: {ints}", source)]
-    # 2,201 tokens, past the draft's window (`glimmer_host.rs`'s FOX): its last token is the anchor.
-    once = [954, 7202, 27756, 92637, 67072, 1278, 290, 37463, 10877, 26, 220]
-    fox = [200000] + once * 200
-    cases.append((fox[:-1], fox[-1:]))
 
     text = AutoConfig.from_pretrained(a.repo, revision=a.revision).text_config
     text._attn_implementation = "eager"
@@ -217,6 +213,15 @@ def main():
             kept[f"next.{n}"] = torch.cat([streamed.logits(r).argmax(-1) for r in rows])
         if path:
             save_file(kept, path)
+
+    # Past the draft's window: the features of the four transcripts one after another, three times over,
+    # cut to 2,200 rows, the next token the anchor. (Not one long text through the target: the only one
+    # at hand is a sentence repeated, whose deep features a rounding of the input moves by percents.)
+    n = len(cases)
+    ids = (sum((prompt + continuation for prompt, continuation in cases), []) * 3)[:2201]
+    cases.append((ids[:-1], ids[-1:]))
+    kept[f"taps.{n}"] = torch.cat([kept[f"taps.{i}"] for i in range(n)] * 3)[:2201]
+    kept[f"next.{n}"] = torch.tensor(ids[1:] + [0])
 
     draft = Draft(a.draft_weights, config, streamed.embed.weight, streamed.head)
     for n, (prompt, continuation) in enumerate(cases):
