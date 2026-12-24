@@ -674,27 +674,51 @@ fn glimmer_serves_four_users_on_two_cards() {
                     let mut mixed = greedy();
                     mixed[0] = ask(&needle(250), json!({}));
                     let long = together(mixed).await;
-                    // Another prompt read last, so that the next starts over: then alone, and again,
-                    // which reads only its last chunk.
+                    // Another prompt read last, so that the next goes on from the slot that answered it;
+                    // and again, from the staging cache.
                     let _ = together(vec![ask(muse_glimmer_1_5::CASES[0].chat, json!({}))]).await;
-                    let whole = together(vec![ask(&needle(250), json!({}))]).await;
+                    let from_slot = together(vec![ask(&needle(250), json!({}))]).await;
                     let resumed = together(vec![ask(&needle(250), json!({}))]).await;
+                    // Two long conversations nobody has read, a turn each and then another: the second
+                    // turns go on from their slots.
+                    let talk = |who: &str, reply: Option<&str>| {
+                        let first = format!("I am {who}. {}", needle(250));
+                        let mut messages = vec![json!({"role": "user", "content": first})];
+                        if let Some(reply) = reply {
+                            messages.push(json!({"role": "assistant", "content": reply}));
+                            let more = "Write that password backwards, then as it was.";
+                            messages.push(json!({"role": "user", "content": more}));
+                        }
+                        ask("", json!({ "messages": messages }))
+                    };
+                    let mut turns = Vec::new();
+                    for who in ["Ada", "Grace"] {
+                        turns.push(together(vec![talk(who, None)]).await);
+                    }
+                    for (i, who) in ["Ada", "Grace"].into_iter().enumerate() {
+                        let reply = turns[i].0[0].reply.content.clone();
+                        turns.push(together(vec![talk(who, Some(&reply))]).await);
+                    }
                     let sampled = |seed: u64| {
                         let more =
                             json!({"temperature": 1.0, "top_p": 0.95, "top_k": 64, "seed": seed});
                         ask(muse_glimmer_1_5::CASES[3].chat, more)
                     };
                     let drawn = together(vec![sampled(7), sampled(7), sampled(8)]).await;
-                    (alone, beside, long, whole, resumed, drawn)
+                    (alone, beside, long, from_slot, resumed, turns, drawn)
                 })
             });
             slots::run(g, rx, config.policy);
-            let (alone, beside, long, whole, resumed, drawn) = client.join().unwrap();
+            let (alone, beside, long, from_slot, resumed, turns, drawn) = client.join().unwrap();
             for (what, (served, secs)) in [
                 ("four greedy", &beside),
                 ("a long prompt beside three", &long),
-                ("the long prompt alone", &whole),
+                ("the long prompt from its slot", &from_slot),
                 ("the long prompt again", &resumed),
+                ("a long conversation's first turn", &turns[0]),
+                ("another's", &turns[1]),
+                ("the first's second turn", &turns[2]),
+                ("the other's", &turns[3]),
                 ("three sampled", &drawn),
             ] {
                 let tokens: u64 = served.iter().map(|s| s.tokens).sum();
@@ -717,16 +741,26 @@ fn glimmer_serves_four_users_on_two_cards() {
             let found = &long.0[0].reply.content;
             assert!(found.contains("cobalt-4417"), "{:?}", long.0[0]);
             assert_eq!(
-                whole.0[0], long.0[0],
-                "a long prompt alone and beside three"
+                from_slot.0[0], long.0[0],
+                "a long prompt gone on from its slot and read whole beside three"
             );
-            assert_eq!(resumed.0, whole.0, "a prompt gone on from its own chunks");
-            assert!(
-                resumed.1 < whole.1,
-                "the same prompt again took {:.2} s, not less than {:.2}",
-                resumed.1,
-                whole.1
-            );
+            assert_eq!(resumed.0, from_slot.0, "gone on from the staging cache");
+            for t in &turns {
+                assert!(t.0[0].reply.content.contains("cobalt-4417"), "{t:?}");
+            }
+            // The time to a reply's first tokens is a prompt's, most of it: a turn that starts over
+            // takes longer than its first did.
+            for (first, second) in [(0, 2), (1, 3)] {
+                let [first, second] = [first, second].map(|t| &turns[t]);
+                let per_token = beside.1 / beside.0.iter().map(|s| s.tokens).max().unwrap() as f64;
+                let reading = |t: &(Vec<Served>, f64)| t.1 - per_token * t.0[0].tokens as f64;
+                assert!(
+                    reading(second) < reading(first) / 2.0,
+                    "a second turn read its prompt in {:.2} s, the first in {:.2}",
+                    reading(second),
+                    reading(first)
+                );
+            }
             assert_eq!(drawn.0[0], drawn.0[1], "a seeded reply twice");
             assert_ne!(drawn.0[0], drawn.0[2], "another seed, the same reply");
         })

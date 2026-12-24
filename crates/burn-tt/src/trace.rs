@@ -1090,6 +1090,21 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
     /// write (`Session::scatter_rows_into`), its rows' indices uploaded. Each value must own its
     /// buffer (not a view or a transposed one).
     pub fn write_state_block(&self, index: usize, values: &[TtTensor]) -> Result<(), TtError> {
+        self.move_state_block(index, values, true)
+    }
+
+    /// [`Self::write_state_block`]'s reverse: `values` overwritten with block `index` of the state,
+    /// which is left as it is. Only of a block of whole tile rows.
+    pub fn read_state_block(&self, index: usize, values: &[TtTensor]) -> Result<(), TtError> {
+        self.move_state_block(index, values, false)
+    }
+
+    fn move_state_block(
+        &self,
+        index: usize,
+        values: &[TtTensor],
+        write: bool,
+    ) -> Result<(), TtError> {
         if values.len() != self.state.len() {
             return Err(TtError::Device(format!(
                 "{} values for {} state tensors",
@@ -1132,12 +1147,21 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             }
             if rows % 32 == 0 {
                 let (view, _) = server::slice_rows(self.device, s.buffer.id, index * rows, rows);
-                let copied = server::copy_into(self.device, d.buffer.id, view);
+                let copied = match write {
+                    true => server::copy_into(self.device, d.buffer.id, view),
+                    false => server::copy_into(self.device, view, d.buffer.id),
+                };
                 server::free(self.device, view);
-                // What is kept on the host from the state (a plain transpose, derived tensors) is
-                // stale: the view's write is its parent's.
-                server::written_in_place(s.buffer.id);
+                if write {
+                    // What is kept on the host from the state (a plain transpose, derived tensors)
+                    // is stale: the view's write is its parent's.
+                    server::written_in_place(s.buffer.id);
+                }
                 copied?;
+            } else if !write {
+                return Err(TtError::Device(format!(
+                    "state {i}: a block of {rows} rows read back, not whole tile rows"
+                )));
             } else {
                 let at: Vec<i32> = (index * rows..(index + 1) * rows)
                     .map(|r| r as i32)

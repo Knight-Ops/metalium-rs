@@ -7,11 +7,13 @@
 //! - Those programs give the values within the bound derived in [`bound`] of the same formula in
 //!   f64: the oracle that owes the programs nothing.
 //! - An infinity in a row leaves that row's results not finite and no other's.
-//! - Negative controls: a datum of the last part of a row moved changes that row and no other; two
+//! - The same whether it runs as one op whose units hand each other the rows' sums or, on too few
+//!   units, as its passes, an op each.
+//! - Negative controls: the inverses sent 16 bytes past their slots change every row; a datum of the last part of a row moved changes that row and no other; two
 //!   parts swapped with a scale differing between them changes the result.
 //! - Shapes and dtypes it does not take are refused.
 
-use tt_kernels::sandwich::reference;
+use tt_kernels::sandwich::{linked_ops, reference};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
@@ -184,16 +186,19 @@ fn the_programs_give_the_formula_within_its_rounding() {
     }
 }
 
-fn check<T: tt_device::Transport>(s: &mut Session<T>) {
+/// `cases` with whether each goes as one linked op, or as the passes, an op each.
+fn check<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], bool)]) {
     // The simulator refuses the BF16 pack: there the rounded result is packed as FP32.
     if cfg!(not(feature = "silicon")) {
         tensor::probe_bf16_result(Out::Bf16AsFp32);
     }
-    for (rows, cols) in [(4, 6656), (37, 6656), (96, 2048), (1, 64)] {
+    for &([rows, cols], one_op) in cases {
         let case = Case::new(rows, cols);
         for (elem, then) in [(Elem::BF16, true), (Elem::F32, true), (Elem::BF16, false)] {
             let what = format!("[{rows}, {cols}] of {elem:?} parts, then: {then}");
+            let before = linked_ops();
             let (y, n) = case.run(s, elem, then);
+            assert_eq!(linked_ops() - before, u64::from(one_op), "{what}: one op");
             let (want_y, want_n) = case.predicted(then);
             assert_eq!(bits(&y), bits(&want_y), "{what}: the stream");
             assert_eq!(
@@ -227,6 +232,14 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>) {
     let inn = inn.unwrap();
     assert_eq!(rows_of(&y, &iy), [2]);
     assert!(!iy[2 * 6656 + 5].is_finite() && !inn[2 * 6656 + 5].is_finite());
+    // An inverse sent past where the parts take it is not the row's: only the one-op way sends any.
+    tt_kernels::sandwich::probe_misroute(true);
+    let before = linked_ops();
+    let (sent, _) = base.run(s, Elem::BF16, true);
+    tt_kernels::sandwich::probe_misroute(false);
+    let differ = rows_of(&y, &sent).len();
+    let want = if linked_ops() > before { 37 } else { 0 };
+    assert_eq!(differ, want, "inverses sent 16 bytes on");
     // The scale read a column over is not the scale.
     let mut turned = Case::new(37, 6656);
     turned.scales[0].rotate_left(32);
@@ -250,25 +263,49 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>) {
     assert!(refused(s, [4, 90], [32, 90], [4, 90], Elem::F32), "columns");
 }
 
+/// On `n` simulated tiles.
 #[cfg(not(feature = "silicon"))]
-#[test]
-fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
+fn simulated(n: usize, cases: &[([usize; 2], bool)]) {
     if let Err(e) = fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let dev = tt_device::Device::open(sim.transport()).unwrap();
         let mut s = Session::open(
             dev,
             tt_firmware_images::ROLES,
-            TileChoice::Count(8),
+            TileChoice::Count(n),
             |_, _| Ok(None),
         )
         .unwrap();
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
-        check(&mut s);
+        check(&mut s, cases);
     }) {
         panic!("{e}");
     }
+}
+
+/// Too few units for a wide row's parts, so the passes; and a narrow stream's rows, two a unit,
+/// whose hubs are two rows' or norms' at once.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn on_a_few_units_it_is_its_programs_bit_for_bit() {
+    let cases = [
+        ([4, 6656], false),
+        ([37, 6656], false),
+        ([250, 64], true),
+        // Five tile rows of four pairs of units: two rows on one pair, one on the others.
+        ([150, 64], true),
+    ];
+    simulated(8, &cases);
+}
+
+/// One op whose units hand each other the sums: a row a unit, three rows a unit, the last ragged,
+/// and a single row.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
+    let one = [[4, 6656], [75, 6656], [96, 2048], [1, 64]];
+    simulated(40, &one.map(|shape| (shape, true)));
 }
 
 #[cfg(feature = "silicon")]
@@ -283,7 +320,17 @@ fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
         .unwrap();
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
-        check(&mut s);
+        // A step's rows, two tile rows, ten (some units two rows, some one) and a chunk's, four rows
+        // a unit.
+        let one = [
+            [4, 6656],
+            [37, 6656],
+            [290, 6656],
+            [960, 6656],
+            [96, 2048],
+            [1, 64],
+        ];
+        check(&mut s, &one.map(|shape| (shape, true)));
     }) {
         panic!("{e}");
     }

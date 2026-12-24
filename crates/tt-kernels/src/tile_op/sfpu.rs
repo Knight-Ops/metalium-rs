@@ -177,7 +177,11 @@ pub fn eltwise_spread(
         )));
     }
     if let Some(twin) = twin {
-        if (out_rows, twin.rows, twin.cols) != (1, ct, 32) {
+        // One row packed, or a few stacked (`tensor::stack_rows`).
+        let stacked = tensor::stack_height(out_rows)
+            .filter(|_| tensor::twin_stacks(twin))
+            .is_some_and(|rows| [twin.rows, twin.cols] == [32, 32 * (ct * rows).div_ceil(32)]);
+        if !stacked && (out_rows, twin.rows, twin.cols) != (1, ct, 32) {
             return Err(TensorError::Shape(format!(
                 "a packed twin [{}, {}] for a [{}, {}] result",
                 twin.rows, twin.cols, a.rows, a.cols
@@ -245,7 +249,15 @@ pub fn eltwise_spread(
     }];
     if let Some(twin) = twin {
         results.push(Access {
-            layout: Layout::PackedRow(twin.clone()),
+            layout: match tensor::twin_stacks(twin) {
+                true => Layout::StackedRows {
+                    stack: twin.clone(),
+                    rows: tensor::stack_height(a.rows).ok_or_else(|| {
+                        TensorError::Shape(format!("a stack of a result's {} rows", a.rows))
+                    })?,
+                },
+                false => Layout::PackedRow(twin.clone()),
+            },
             map: same,
             elem: out_elem,
             live_rows: false,

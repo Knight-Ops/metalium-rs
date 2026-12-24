@@ -137,15 +137,79 @@ impl Sampler {
     }
 }
 
-/// The token `sampler` draws from `logits` on the host, `u` its uniform in `[0, 1)`
-/// ([`Draws::uniform`]); [`argmax`]'s where it is greedy. The distribution is [`Sampler::Sample`]'s,
-/// its cut-offs exact and what lies more than [`REACH`] below the largest left out; the draw is
-/// by the kept tokens' cumulative probability, not the card's Gumbel, so a seed gives another
-/// token here than there. For a decoder whose logits lie on several cards, or several sequences'
-/// at once.
-pub fn choose_on_host(logits: &[f32], sampler: &Sampler, u: f64) -> usize {
+/// The largest of `block`, NaNs passed over: lanes of their own, so it runs as vectors.
+fn block_max(block: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let mut most = [f32::NEG_INFINITY; LANES];
+    let whole = block.chunks_exact(LANES);
+    let rest = whole.remainder();
+    for lanes in whole {
+        for (m, &x) in most.iter_mut().zip(lanes) {
+            *m = if x > *m { x } else { *m };
+        }
+    }
+    let larger = |m: f32, &x: &f32| if x > m { x } else { m };
+    most.iter().chain(rest).fold(f32::NEG_INFINITY, larger)
+}
+
+/// The values of a [`block_max`] taken at once: a cut-off passes over most of a vocabulary's blocks.
+const BLOCK: usize = 512;
+
+/// [`argmax`] of `parts` side by side.
+fn argmax_of(parts: &[&[f32]]) -> usize {
+    let nan = |p: &&[f32]| p.iter().fold(false, |any, x| any | x.is_nan());
+    if parts.iter().any(nan) {
+        return argmax(&parts.concat());
+    }
+    let most = parts.iter().map(|p| block_max(p));
+    let most = most.fold(f32::NEG_INFINITY, f32::max);
+    let mut before = 0;
+    for part in parts {
+        for block in part.chunks(BLOCK) {
+            if let Some(i) = block.iter().position(|&x| x == most) {
+                return before + i;
+            }
+            before += block.len();
+        }
+    }
+    0
+}
+
+/// The `k`-th largest number of `parts` (NaNs passed over), `-inf` where they hold fewer than `k`.
+fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
+    let (k, mut edge) = (k.max(1), f32::NEG_INFINITY);
+    let mut held: Vec<f32> = Vec::new();
+    let cut = |held: &mut Vec<f32>| {
+        let edge = *held.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a)).1;
+        held.truncate(k);
+        edge
+    };
+    for block in parts.iter().flat_map(|p| p.chunks(BLOCK)) {
+        if block_max(block) <= edge {
+            continue;
+        }
+        held.extend(block.iter().filter(|&&x| x > edge));
+        if held.len() >= 2 * k + BLOCK {
+            edge = cut(&mut held);
+        }
+    }
+    match held.len() >= k {
+        true => cut(&mut held),
+        false => f32::NEG_INFINITY,
+    }
+}
+
+/// The token `sampler` draws on the host from the logits `parts` hold side by side (each card's),
+/// `u` its uniform in `[0, 1)` ([`Draws::uniform`]); [`argmax`]'s where it is greedy. The distribution
+/// is [`Sampler::Sample`]'s, its cut-offs exact and what lies more than [`REACH`] below the largest left
+/// out; the draw is by the kept tokens' cumulative probability, not the card's Gumbel, so a seed gives
+/// another token here than there. For a decoder whose logits lie on several cards, or several
+/// sequences' at once.
+///
+/// With `top_k`, only its logits are weighed: one pass finds the `k`-th largest.
+pub fn choose_on_host(parts: &[&[f32]], sampler: &Sampler, u: f64) -> usize {
     use rayon::prelude::*;
-    let best = argmax(logits);
+    let best = argmax_of(parts);
     let Sampler::Sample {
         temperature,
         top_k,
@@ -156,15 +220,36 @@ pub fn choose_on_host(logits: &[f32], sampler: &Sampler, u: f64) -> usize {
         return best;
     };
     let score = |x: f32| f64::from(x) / f64::from(temperature);
-    let top = score(logits[best]);
-    // `(token, its weight)`, the largest's 1.
-    let mut kept: Vec<(usize, f64)> = logits
-        .par_iter()
-        .enumerate()
-        .with_min_len(8192)
-        .filter(|(_, &x)| score(x) >= top - f64::from(REACH))
-        .map(|(i, &x)| (i, (score(x) - top).exp()))
+    let from = |i: usize| parts[..i].iter().map(|p| p.len()).sum::<usize>();
+    let parts_at: Vec<(usize, &[f32])> = (parts.iter().enumerate())
+        .map(|(i, &p)| (from(i), p))
         .collect();
+    let largest = parts_at.iter().rev().find(|(at, _)| *at <= best);
+    let top = score(largest.map_or(f32::NAN, |(at, p)| p[best - at]));
+    let weigh = |(i, x): (usize, f32)| {
+        (score(x) >= top - f64::from(REACH)).then(|| (i, (score(x) - top).exp()))
+    };
+    // `(token, its weight)`, the largest's 1.
+    let mut kept: Vec<(usize, f64)> = Vec::new();
+    match top_k {
+        Some(k) => {
+            let edge = kth_of_parts(parts, k);
+            for (at, part) in parts_at {
+                for (b, block) in part.chunks(BLOCK).enumerate() {
+                    if block_max(block) >= edge {
+                        let of = block.iter().enumerate().filter(|(_, &x)| x >= edge);
+                        kept.extend(of.filter_map(|(i, &x)| weigh((at + b * BLOCK + i, x))));
+                    }
+                }
+            }
+        }
+        None => {
+            for (at, part) in parts_at {
+                let of = part.par_iter().enumerate().with_min_len(8192);
+                kept.par_extend(of.filter_map(|(i, &x)| weigh((at + i, x))));
+            }
+        }
+    }
     if let Some(k) = top_k.filter(|&k| k < kept.len()) {
         let mut weights: Vec<f64> = kept.iter().map(|w| w.1).collect();
         let (_, &mut edge, _) = weights.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
@@ -2623,7 +2708,7 @@ mod tests {
             };
             let mut n = [0usize; 7];
             for i in 0..100_000 {
-                n[super::choose_on_host(&logits, &sampler, (i as f64 + 0.5) / 1e5)] += 1;
+                n[super::choose_on_host(&[&logits], &sampler, (i as f64 + 0.5) / 1e5)] += 1;
             }
             n.map(|n| n as f64 / 1e5)
         };
@@ -2647,9 +2732,100 @@ mod tests {
         check(shares(None, Some(0.6), 1.0), of(&[1, 3, 4], 1.0));
         check(shares(Some(1), Some(0.9), 1.0), of(&[1], 1.0));
         assert_eq!(
-            super::choose_on_host(&logits, &super::Sampler::Greedy, 0.9),
+            super::choose_on_host(&[&logits], &super::Sampler::Greedy, 0.9),
             1
         );
+    }
+
+    /// The rule by itself: every token weighed, then sorted.
+    fn chosen_plainly(logits: &[f32], sampler: &super::Sampler, u: f64) -> usize {
+        let best = super::argmax(logits);
+        let super::Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } = *sampler
+        else {
+            return best;
+        };
+        let score = |x: f32| f64::from(x) / f64::from(temperature);
+        let top = score(logits[best]);
+        let mut kept: Vec<(usize, f64)> = (0..logits.len())
+            .filter(|&i| score(logits[i]) >= top - f64::from(super::REACH))
+            .map(|i| (i, (score(logits[i]) - top).exp()))
+            .collect();
+        let sorted = |kept: &[(usize, f64)]| {
+            let mut w: Vec<f64> = kept.iter().map(|w| w.1).collect();
+            w.sort_by(|a, b| b.total_cmp(a));
+            w
+        };
+        if let Some(k) = top_k.filter(|&k| k < kept.len()) {
+            let edge = sorted(&kept)[k - 1];
+            kept.retain(|w| w.1 >= edge);
+        }
+        if let Some(p) = top_p.filter(|&p| p < 1.0) {
+            let w = sorted(&kept);
+            let mut left = f64::from(p) * w.iter().sum::<f64>();
+            let edge = w.iter().find(|w| {
+                left -= *w;
+                left <= 0.0
+            });
+            let edge = edge.copied().unwrap_or(0.0);
+            kept.retain(|w| w.1 >= edge);
+        }
+        let mut left = u * kept.iter().map(|w| w.1).sum::<f64>();
+        let drawn = kept.iter().find(|w| {
+            left -= w.1;
+            left < 0.0
+        });
+        drawn.or(kept.last()).map_or(best, |w| w.0)
+    }
+
+    #[test]
+    fn a_choice_on_the_host_is_the_rule_whatever_the_logits_and_their_parts() {
+        use super::{Draws, Sampler};
+        let mut d = Draws::new(11);
+        let mut differ = 0;
+        for case in 0..400 {
+            let n = [1, 5, 511, 1024, 3000][case % 5];
+            // Few values, so ties at a cut-off are common, over a spread past `REACH` at times.
+            let (levels, spread) = ([4.0, 64.0, 1e6][case % 3], [1.0, 12.0, 80.0][case / 3 % 3]);
+            let mut v: Vec<f32> = (0..n)
+                .map(|_| (d.draw() * levels).floor() / levels * spread - spread / 2.0)
+                .collect();
+            match case % 7 {
+                1 => v[n / 2] = f32::NAN,
+                2 => v[n / 3] = f32::NEG_INFINITY,
+                3 => v.fill(-0.0),
+                4 => v[..n - 1].fill(f32::NEG_INFINITY),
+                _ => {}
+            }
+            let at = (d.draw() * n as f32) as usize;
+            let parts = [&v[..at], &v[at..], &[]];
+            let u = f64::from(d.draw());
+            for (top_k, top_p) in [
+                (None, None),
+                (Some(1), None),
+                (Some(40), Some(0.9)),
+                (Some(700), Some(0.5)),
+                (None, Some(0.3)),
+                (Some(9000), None),
+            ] {
+                let s = Sampler::Sample {
+                    temperature: [1.0, 0.3, 2.0][case % 3],
+                    top_k,
+                    top_p,
+                    seed: 0,
+                };
+                let got = super::choose_on_host(&parts, &s, u);
+                assert_eq!(got, chosen_plainly(&v, &s, u), "case {case}, {s:?}");
+                differ += usize::from(got != super::argmax(&v));
+            }
+            let greedy = super::choose_on_host(&parts, &Sampler::Greedy, u);
+            assert_eq!(greedy, super::argmax(&v), "case {case}, greedy");
+        }
+        assert!(differ > 400, "{differ} draws off the largest");
     }
 
     #[test]

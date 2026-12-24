@@ -28,8 +28,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     `FixedShapeCache::running`) is copied on the card at a prompt's last two boundaries and put back
     (`generate::Kept`, `SharedStateTraces::save_state`). Two, because a next turn often parts from the last prompt a few
     tokens before its end.
-  - One conversation: another's prompt in between starts it over.
-  - Muse Glimmer 1.5 goes on from its staging cache; with one slot, whose cache that is, it does not.
+  - A model of one slot keeps one conversation: another's prompt in between starts it over.
+  - Muse Glimmer 1.5 goes on from its staging cache, or from a slot (below); with one slot, whose cache the staging
+    cache is, it does not.
 - **Several requests at once:** Muse Glimmer 1.5, four slots by default.
   `slots::run` serves any `SlotDecoder`: prompts go a chunk at a time through a staging cache, are committed
   into a slot, and one step feeds every slot its own token at its own position, each sampled from its own
@@ -40,6 +41,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     and then the next turn runs, so a prompt takes about `1 / (1 - share)` of its time alone;
   - first come, first served. A request is passed only by one that fits a free staging cache where it does not. A second
     staging cache, which may be short, is optional: with one, a short prompt waits for the whole of a long one.
+  - A prompt goes on from whichever holds most of it: a free staging cache's last prompt, or a slot's sequence, prompt
+    and reply, kept past the reply's end (`SlotDecoder::keeps_slots`, `reload`). Only the tokens after the last whole
+    chunk they share are read. A free slot that is gone on from is used again, any other prompt takes the free slot
+    unused longest, so up to as many conversations as slots can take turns without one reading its past again.
   - A failed chunk or commit fails its request; a failed step fails every live reply (none got a token, and nothing says
     which caches it wrote), not the waiting ones.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
@@ -148,13 +153,19 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     | 100,039 / 100,068 / 100,086 | 49.55 s | 1.23 s | 1.23 s | 49.51 s |
 
     The server's first two prompts were each about a second slower than the same work later; why was not looked into.
+  - [x] The same from a slot, so that conversations taking turns do not each start over. An idle slot's dummy token is
+    written at the position after what it holds, which neither a global layer's rows nor a ring's window miss. A reply's
+    steps write round the sliding layers' rings, and the chat template drops a past turn's reasoning, so the next turn may
+    share only the prompt: each slot's rings are kept as its prompt left them as well (`Traced::rings`, 61 MB a slot a
+    card). Limits: at most one conversation a slot; one that shares less than its last prompt, by more than about a chunk
+    (960 tokens), starts over (`Plan::resumes`).
   - [ ] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
-    users served; before Qwen4's slots, in the loop, for every model). The intent: a conversation is saved by the
-    positions it uses, not the context configured; the limit is memory, not a count, and a server that could not keep one
-    whole context a user refuses to start; a prompt goes on from the saved one it shares most with. By the shapes, Qwen4 takes
-    14 KB a position a card, and 31 MB a kept boundary: 0.2 GB at 8,192 tokens, 1.9 at 131,072. Not measured: what a copy
-    out and back costs, and whether one from host memory beats reading the prompt again. What going on from a slot
-    needs besides is in `slots.rs`' documentation.
+    users served; before Qwen4's slots, in the loop, for every model). A decoder of several slots that can go on from one keeps
+    one a slot (above); a model of one slot keeps one in all, and nobody keeps more than its slots. The intent: a
+    conversation is saved by the positions it uses, not the context configured; the limit is memory, not a count, and a server
+    that could not keep one whole context a user refuses to start; a prompt goes on from the saved one it shares most with. By
+    the shapes, Qwen4 takes 14 KB a position a card, and 31 MB a kept boundary: 0.2 GB at 8,192 tokens, 1.9 at 131,072. Not
+    measured: what a copy out and back costs, and whether one from host memory beats reading the prompt again.
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's
