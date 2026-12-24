@@ -19,6 +19,7 @@ pub mod load;
 pub mod moe;
 pub mod moss_image;
 pub mod pipeline;
+pub mod prefix_store;
 pub mod prompt_sets;
 pub mod quant;
 pub mod qwen35;
