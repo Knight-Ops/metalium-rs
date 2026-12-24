@@ -397,6 +397,8 @@ fn whole_chains_are_their_model_bit_for_bit() {
 #[test]
 fn chains_in_pieces_are_their_model_bit_for_bit() {
     on(6, [3, 128]);
+    // The longest block a caller's shape takes, no power of two.
+    on(6, [3, 288]);
 }
 
 /// More pieces than are added in turn: side by side and accumulated, in one level and in two.
