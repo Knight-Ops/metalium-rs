@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Traces share their scratch, kept](#traces-share-their-scratch-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | half of Muse Glimmer, 4 layers, 262,144 positions, nine traces: 0.78 GB more GDDR free a card, chunks and steps flat |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: 12.64 -> 7.22 ms over 66,240 keys, 27.86 over 263,040 (the old kernel's time there in doubt: 40.65 or 49.11); a race in the sharing found and gated; BFP8 keys and values measured, not built |
@@ -732,6 +733,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Traces share their scratch, kept (2026-12-24, cards 0 and 1)
+
+Bit for bit the traces without it. Release, branch `glimmer/shared-scratch`; on by default for planned captures that reuse their
+GDDR, `TT_SHARED_SCRATCH=0` off. Why it is safe: [traced-execution.md](../plans/traced-execution.md), "Traces share their scratch".
+
+Each trace kept what its capture had freed, for its own replays only, though one trace runs at a time. A later planned capture now
+lays there the tensors its plan pass saw die inside the capture.
+
+**Half of Muse Glimmer 1.5, 4 layers, three slots of 263,040 positions** (performance contract; chunks of 128 and 960 at four
+lengths and the step, nine traces; the block shapes pinned to one file; card 1, `silicon_bench_glimmer::glimmer_half_layers`):
+
+| sharing | GDDR free | chunk of 960 | of 128 | step (3 rows) | run |
+|---|--:|--:|--:|--:|---|
+| on | **29.02 GB** | 28.20 ms | 11.13 | 6.38 | `1798138735` |
+| off | 28.24 | 28.16 | 11.13 | 6.39 | `1798138786` |
+| off | 28.24 | 28.20 | 11.11 | 6.39 | `1798138826` |
+| on | **29.02** | 28.24 | 11.12 | 6.40 | `1798138866` |
+
+A plan on a dummy card says the same, 0.78 GB. Scratch is what is alive at once, so it does not grow with the layers. **Not run:** two
+cards, where each trace keeps its landing slots to itself and so saves less than its whole scratch, the whole model, and the draft.
+
+An earlier pair without the shapes pinned (`1798132365`, `1798132651`) had the chunk of 128 at 11.34 ms against 11.14: each run timed its own
+shapes, and the two took different ones for `gate|up`.
+
+**Validated:** `step446_shared_scratch` on ttsim and card 0 (`1798132358`): three traces replayed in every order and released in three,
+a capture whose tensor does not die refused, and outputs laid in shared slots as the control, which are written over; again on
+card 1 (`1798141237`). `step187_traced_generation` passes with sharing on (`1798141203`), but 11 of its 12 tests run on one unit, which never
+shares. SmolLM2-135M on the grid does: with `TT_CAPTURE_REUSE=1`, so that its steps reuse too, two of its captures each lay 1.36 MB in another
+trace's scratch, and it generates as eagerly (`1798145132`, a temporary print of what each capture used). `step228_capture_reuse` and
+`step12_mnist` reduced pass on card 0.
 
 ## Weight streaming: a chunk's products over resident strips of `A`, kept (2026-12-24, card 0)
 

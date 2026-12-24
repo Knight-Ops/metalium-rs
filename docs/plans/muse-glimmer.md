@@ -378,8 +378,9 @@ ops would give; below that only fewer passes a token help (drafting, last item).
   16 heads; 2026-12-24, `1798098157`), ~0.36 s of a chunk's 0.74 over 13 global layers. Units share their reads in fours
   ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0)). Next: longer
   blocks, longer lists, a shorter exponential.
-- [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card. Each trace keeps its working tensors to itself though one
-  runs at a time.
+- [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card, measured before traces shared their scratch.
+  They do since 2026-12-24: 0.78 GB more is free with nine traces of half the model on one card
+  ([performance-log.md](../learnings/performance-log.md#traces-share-their-scratch-kept-2026-12-24-cards-0-and-1)). Open: the whole model on two cards.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions. (Three facts asked for
   from a prompt of 262,028 tokens are recalled.)
 - [x] **Conversations taking turns** go on from their slots ([serving.md](serving.md)). One that goes back to

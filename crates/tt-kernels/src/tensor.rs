@@ -34,6 +34,7 @@ use tt_isa::isa::Instruction;
 use crate::dm::DmError;
 use crate::matmul::{self, Fidelity, SrcRoute, Staging};
 use crate::runtime::RunError;
+use crate::shared_scratch::Shared;
 
 /// Why a DRAM tensor operation failed.
 #[derive(Debug)]
@@ -388,6 +389,8 @@ pub struct DramAlloc {
     /// The channel the next narrow weight laid by column starts on ([`DramAlloc::alloc_laid`]):
     /// each starts where the last ended, so narrow weights spread over every channel.
     narrow_next: usize,
+    /// What live traces keep only as scratch (`crate::shared_scratch`).
+    shared: Shared,
 }
 
 /// A paused capture's log and pool ([`DramAlloc::suspend`]).
@@ -414,6 +417,34 @@ struct Pool {
     /// at once, ahead of the queued ops that may still read them.
     bypass: bool,
     exchanges: Exchanges,
+    lent: Lent,
+}
+
+/// The scratch of earlier live traces a capture may use ([`DramAlloc::share_scratch`]).
+#[derive(Debug, Default)]
+struct Lent {
+    /// Per tensor of the capture, in order: whether it dies in it, so that no other trace's replay
+    /// can write over what it leaves. One past the end does not count as dying.
+    dies: Vec<bool>,
+    /// Per channel, as [`DramAlloc::free`]: what of it no tensor of the capture has now.
+    free: Vec<BTreeMap<u64, u64>>,
+    /// What its tensors have used.
+    used: Shared,
+    /// The tensors in it now, by serial.
+    tensors: std::collections::HashSet<u64>,
+}
+
+/// What a capture's pool leaves as it ends ([`DramAlloc::take_pool`]).
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// The slots the trace keeps until it is released ([`DramAlloc::free_ranges`]).
+    pub ranges: Vec<(usize, u64, u64)>,
+    /// The tensors it freed that the other card may still be reading, by serial: to any other
+    /// trace they outlive the capture.
+    pub held: Vec<u64>,
+    /// Whether a tensor that outlives the capture is in another trace's scratch, whose replay
+    /// would write over it: the capture is not to be kept.
+    pub outlived: bool,
 }
 
 /// What a capture's pool keeps of its card's exchanges with another card
@@ -441,8 +472,8 @@ struct Exchanges {
     landed: Vec<(u64, Vec<u64>, u64)>,
     /// The count when each tensor was last sent, by its serial.
     sent: std::collections::HashMap<u64, u64>,
-    /// Sent tensors given back too early to reuse: from which count, and as `landed`.
-    held: Vec<(u64, Vec<u64>, u64)>,
+    /// Sent tensors given back too early to reuse: from which count, and which.
+    held: Vec<(u64, Placement)>,
 }
 
 impl DramAlloc {
@@ -461,6 +492,7 @@ impl DramAlloc {
             serial: 0,
             pool: None,
             narrow_next: 0,
+            shared: Shared::new(dram.channels().count()),
         }
     }
 
@@ -473,7 +505,43 @@ impl DramAlloc {
             uploads: Default::default(),
             bypass: false,
             exchanges: Exchanges::default(),
+            lent: Lent {
+                free: vec![BTreeMap::new(); self.channels.len()],
+                used: Shared::new(self.channels.len()),
+                ..Lent::default()
+            },
         });
+    }
+
+    /// Let the capture whose pool was just started use what earlier live traces keep as scratch,
+    /// for the tensors `dies` says die in it (per tensor, in the order it makes them).
+    pub(crate) fn share_scratch(&mut self, dies: Vec<bool>) {
+        let Some(pool) = self.pool.as_mut() else {
+            return;
+        };
+        let ranges: Vec<_> = self.shared.all().collect();
+        for (i, at, len) in ranges {
+            self.shared.hold(i, at, len);
+            release(&mut pool.lent.free[i], at, len);
+        }
+        pool.lent.dies = dies;
+    }
+
+    /// The bytes live traces keep as scratch for each other.
+    pub(crate) fn shared_bytes(&self) -> u64 {
+        self.shared.bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_ranges(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        self.shared.all()
+    }
+
+    /// Slots a tensor, or a trace, no longer has: free if nothing else has them.
+    fn give_up(&mut self, i: usize, at: u64, len: u64) {
+        for (at, len) in self.shared.give_up(i, at, len) {
+            release(&mut self.free[i], at, len);
+        }
     }
 
     /// `f`'s allocations are uploads, written by the host: never from the pool, and never given
@@ -524,10 +592,8 @@ impl DramAlloc {
             .into_iter()
             .partition::<Vec<_>, _>(|h| h.0 <= made);
         x.held = held;
-        for (_, base, bytes) in due {
-            for (f, at) in pool.free.iter_mut().zip(base) {
-                release(f, at, bytes);
-            }
+        for (_, p) in due {
+            pool.give_back(&p);
         }
     }
 
@@ -569,9 +635,13 @@ impl DramAlloc {
                 return false;
             }
             if x.made < at + 2 {
-                x.held.push((at + 2, p.base.clone(), bytes));
+                x.held.push((at + 2, p.clone()));
                 return true;
             }
+        }
+        if every {
+            pool.give_back(p);
+            return true;
         }
         for (c, &b) in p.channels.iter().zip(&p.base) {
             let i = self
@@ -585,23 +655,46 @@ impl DramAlloc {
     }
 
     /// Stop pooling: the slots the pool still holds, `(channel index, offset, bytes)`, which the
-    /// trace keeps until it is released ([`DramAlloc::free_ranges`]).
-    pub(crate) fn take_pool(&mut self) -> Vec<(usize, u64, u64)> {
+    /// trace keeps until it is released ([`DramAlloc::free_ranges`]). With `share`, those nothing
+    /// outside this card's ops touches are later captures' to use ([`DramAlloc::share_scratch`]).
+    pub(crate) fn take_pool(&mut self, share: bool) -> Kept {
         let Some(pool) = self.pool.take() else {
-            return Vec::new();
+            return Kept::default();
         };
-        let x = pool.exchanges;
-        let kept = x.landed.into_iter().chain(x.held);
-        let kept = kept.flat_map(|(_, base, bytes)| {
+        let (x, lent) = (pool.exchanges, pool.lent);
+        let mut ranges = Vec::new();
+        for (i, f) in pool.free.into_iter().enumerate() {
+            for (at, len) in f {
+                if share {
+                    self.shared.adopt(i, at, len);
+                }
+                ranges.push((i, at, len));
+            }
+        }
+        // Of what it was lent: the trace has what its tensors used and gave back, a tensor still
+        // in it has its own, and the rest is given up.
+        for (i, f) in lent.free.into_iter().enumerate() {
+            for (at, len) in f {
+                for (at, len) in lent.used.within(i, at, len) {
+                    self.shared.hold(i, at, len);
+                    ranges.push((i, at, len));
+                }
+                self.give_up(i, at, len);
+            }
+        }
+        let held = x.held.iter().map(|(_, p)| p.serial).collect();
+        let landed = x.landed.into_iter().map(|(_, base, bytes)| (base, bytes));
+        let sent = x.held.into_iter();
+        let sent = sent.map(|(_, p)| (p.base, p.slots * p.slot_bytes));
+        for (base, bytes) in landed.chain(sent) {
             let base = base.into_iter().enumerate();
-            base.map(move |(i, at)| (i, at, bytes))
-        });
-        pool.free
-            .into_iter()
-            .enumerate()
-            .flat_map(|(i, f)| f.into_iter().map(move |(at, len)| (i, at, len)))
-            .chain(kept)
-            .collect()
+            ranges.extend(base.map(|(i, at)| (i, at, bytes)));
+        }
+        Kept {
+            ranges,
+            held,
+            outlived: !lent.tensors.is_empty(),
+        }
     }
 
     /// The chip's channel indices, by the channel numbers [`DramAlloc::take_pool`] gives.
@@ -612,7 +705,7 @@ impl DramAlloc {
     /// Give back ranges [`DramAlloc::take_pool`] returned.
     pub(crate) fn free_ranges(&mut self, ranges: &[(usize, u64, u64)]) {
         for &(i, at, len) in ranges {
-            release(&mut self.free[i], at, len);
+            self.give_up(i, at, len);
         }
     }
 
@@ -820,20 +913,20 @@ impl DramAlloc {
                 return Ok(self.placed(base, slots, slot_bytes, tiles));
             }
         } else if let Some(pool) = self.pool.as_mut().filter(|p| !p.bypass) {
-            let found: Vec<Option<u64>> = pool
-                .free
-                .iter()
-                .map(|f| f.iter().find(|(_, &len)| len >= bytes).map(|(&at, _)| at))
-                .collect();
-            if found.iter().all(Option::is_some) {
-                let base: Vec<u64> = found.into_iter().flatten().collect();
-                for (f, &at) in pool.free.iter_mut().zip(&base) {
-                    let len = f.remove(&at).expect("found above");
-                    if len > bytes {
-                        f.insert(at + bytes, len - bytes);
-                    }
-                }
+            if let Some(base) = take_on_every(&mut pool.free, bytes) {
                 return Ok(self.placed(base, slots, slot_bytes, tiles));
+            }
+            // Then other traces' scratch, for a tensor that dies in the capture.
+            let lent = &mut pool.lent;
+            let tensor = self.log.as_ref().map(Vec::len);
+            if tensor.is_some_and(|t| lent.dies.get(t) == Some(&true)) {
+                if let Some(base) = take_on_every(&mut lent.free, bytes) {
+                    for (i, &at) in base.iter().enumerate() {
+                        lent.used.adopt(i, at, bytes);
+                    }
+                    lent.tensors.insert(self.serial);
+                    return Ok(self.placed(base, slots, slot_bytes, tiles));
+                }
             }
         }
         let mut base = Vec::with_capacity(n);
@@ -892,7 +985,7 @@ impl DramAlloc {
                 .iter()
                 .position(|k| k == c)
                 .expect("a placement's channel is the allocator's");
-            release(&mut self.free[i], b, p.slots * p.slot_bytes);
+            self.give_up(i, b, p.slots * p.slot_bytes);
         }
     }
 
@@ -923,6 +1016,34 @@ impl DramAlloc {
             .min()
             .unwrap_or(0)
     }
+}
+
+impl Pool {
+    /// The slots of `p`, on every channel, are the capture's to use again: where they came from.
+    fn give_back(&mut self, p: &Placement) {
+        let to = match self.lent.tensors.remove(&p.serial) {
+            true => &mut self.lent.free,
+            false => &mut self.free,
+        };
+        for (f, &at) in to.iter_mut().zip(&p.base) {
+            release(f, at, p.slots * p.slot_bytes);
+        }
+    }
+}
+
+/// `bytes` of every channel's first run that has them, or nothing where one has none.
+fn take_on_every(free: &mut [BTreeMap<u64, u64>], bytes: u64) -> Option<Vec<u64>> {
+    let base: Vec<u64> = free
+        .iter()
+        .map(|f| f.iter().find(|(_, &len)| len >= bytes).map(|(&at, _)| at))
+        .collect::<Option<_>>()?;
+    for (f, &at) in free.iter_mut().zip(&base) {
+        let len = f.remove(&at).expect("found above");
+        if len > bytes {
+            f.insert(at + bytes, len - bytes);
+        }
+    }
+    Some(base)
 }
 
 fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {

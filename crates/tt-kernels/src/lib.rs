@@ -68,6 +68,7 @@ pub mod trace;
 pub mod wide_top_k;
 
 mod local_movement;
+mod shared_scratch;
 
 #[cfg(test)]
 mod hazard_corpus;

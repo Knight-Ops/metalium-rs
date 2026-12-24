@@ -5443,7 +5443,12 @@ mod tests {
             "{parts:?} {lands:?}"
         );
         // The trace keeps every slot it took.
-        let kept: u64 = alloc.take_pool().iter().map(|&(_, _, len)| len).sum();
+        let kept: u64 = alloc
+            .take_pool(true)
+            .ranges
+            .iter()
+            .map(|&(_, _, len)| len)
+            .sum();
         assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
     }
 

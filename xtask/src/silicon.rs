@@ -639,6 +639,8 @@ pub const SMOKE: &[&str] = &[
     // unit a rectangle reading and multicasting `B`; bit for bit the blocked product, eager, chosen
     // in a capture and replayed, among ops without barriers; misroutes caught.
     "step445_weight_stream::",
+    // Traces that lay their scratch in each other's: replayed in any order, released in any order.
+    "step446_shared_scratch::",
     // F4b.2: a measured block choice; the chosen candidate runs bit for bit, a question is
     // timed once, and a capture paused to measure records what it would unpaused.
     "step245_measured_block::",

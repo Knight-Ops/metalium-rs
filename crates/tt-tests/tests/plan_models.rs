@@ -603,8 +603,10 @@ fn glimmer_half_layers() {
             }),
         );
         let t0 = Instant::now();
-        Traced::new(&model, &plan).unwrap();
+        let _traced = Traced::new(&model, &plan).unwrap();
         eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+        let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
+        eprintln!("FIT: GDDR free {all} B, {fullest} B on the fullest channel");
         let report = burn_tt::startup::report().to_string();
         eprintln!("{report}");
         assert!(
