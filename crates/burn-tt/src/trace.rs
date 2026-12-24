@@ -257,6 +257,25 @@ fn crowded_graphs() -> std::sync::MutexGuard<'static, std::collections::HashSet<
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The name later processes find the residency plan of `name`'s step `key` under
+/// ([`SharedStateTraces::set_plan_name`]): with it the contract, and the shape and dtype of each of
+/// `tensors`, the step's inputs and state.
+pub(crate) fn kept_plan_name<'a>(
+    name: &str,
+    key: &impl std::fmt::Debug,
+    numerics: crate::Numerics,
+    tensors: impl Iterator<Item = &'a TtTensor>,
+) -> String {
+    let named = tt_kernels::cache::Fingerprint::new("graph", 1)
+        .with_str(name)
+        .with_str(&format!("{key:?} {numerics:?}"));
+    tensors
+        .fold(named, |n, t| {
+            n.with_str(&format!("{:?} {:?}", t.shape(), t.dtype()))
+        })
+        .hex()
+}
+
 /// Which capture [`TracedInference::capture_pass`] begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
@@ -935,6 +954,8 @@ pub struct SharedStateTraces<K: Ord + Copy + std::fmt::Debug = usize> {
     traces: std::collections::BTreeMap<K, TracedInference>,
     /// [`SharedStateTraces::set_plan_scope`].
     plan_scope: u64,
+    /// [`SharedStateTraces::set_plan_name`].
+    plan_name: Option<String>,
 }
 
 impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
@@ -971,6 +992,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             state,
             traces: Default::default(),
             plan_scope: 0,
+            plan_name: None,
         })
     }
 
@@ -982,6 +1004,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
     /// scope spares that.
     pub fn set_plan_scope(&mut self, scope: u64) {
         self.plan_scope = scope;
+    }
+
+    /// Keep these steps' residency plans for later processes, and capture under an earlier one's
+    /// where there is one: a restart then runs each step's capture once, not twice
+    /// (`tt_kernels::plan_store`). `name` says whose steps they are, the same in every process: the
+    /// model's code and which part of it. With it go the step's key, the contract and every input's
+    /// and state's shape and dtype. Two graphs of one name cost each other a refused capture, never
+    /// a result.
+    pub fn set_plan_name(&mut self, name: impl Into<String>) {
+        self.plan_name = Some(name.into());
     }
 
     /// The state every trace reads and writes back, in the order given to [`Self::new`].
@@ -1002,31 +1034,131 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             )));
         }
         for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
-            if value.device != self.device
-                || value.shape() != state.shape()
-                || value.dtype() != state.dtype()
-                || !value.is_storable()
-                || value.storage_format() != state.storage_format()
-            {
-                return Err(TtError::Device(format!(
-                    "state value {i}: {:?} {:?} on {:?} for a state of {:?} {:?}",
-                    value.shape(),
-                    value.dtype(),
-                    value.device,
-                    state.shape(),
-                    state.dtype()
-                )));
-            }
-            value.ensure_resident();
-            let d = value.to_dram();
-            if d.transposed || d.buffer.parent.is_some() {
-                return Err(TtError::Device(format!(
-                    "state value {i} must own its buffer: not a transposed or row view"
-                )));
-            }
-            server::copy_into(self.device, d.buffer.id, state.to_dram().buffer.id)?;
+            let [from, to] = self.owned_alike(i, value, state)?;
+            server::copy_into(self.device, from, to)?;
         }
         Ok(())
+    }
+
+    /// Copy the state tensors `which` (indices in the state's order) into `copies`, one of each one's
+    /// shape and dtype, on the card: what [`Self::restore_state`] puts back.
+    pub fn save_state(&self, which: &[usize], copies: &[TtTensor]) -> Result<(), TtError> {
+        for (i, copy, state) in self.chosen(which, copies)? {
+            let [copy, state] = self.owned_alike(i, copy, state)?;
+            server::copy_into(self.device, state, copy)?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite the state tensors `which` with the `copies` [`Self::save_state`] made of them, in
+    /// place: every later replay reads them.
+    pub fn restore_state(&self, which: &[usize], copies: &[TtTensor]) -> Result<(), TtError> {
+        for (i, copy, state) in self.chosen(which, copies)? {
+            let [copy, state] = self.owned_alike(i, copy, state)?;
+            server::copy_into(self.device, copy, state)?;
+        }
+        Ok(())
+    }
+
+    /// Each of the state tensors `which`, with its index and its copy.
+    fn chosen<'a>(
+        &'a self,
+        which: &'a [usize],
+        copies: &'a [TtTensor],
+    ) -> Result<impl Iterator<Item = (usize, &'a TtTensor, &'a TtTensor)>, TtError> {
+        if which.len() != copies.len() || which.iter().any(|&i| i >= self.state.len()) {
+            return Err(TtError::Device(format!(
+                "{} copies for the state tensors {which:?} of {}",
+                copies.len(),
+                self.state.len()
+            )));
+        }
+        let each = which.iter().zip(copies);
+        Ok(each.map(|(&i, copy)| (i, copy, &self.state[i])))
+    }
+
+    /// The buffers of `value` and of `state`, state tensor `i`: alike, on this set's device, and
+    /// `value` owning its own.
+    fn owned_alike(
+        &self,
+        i: usize,
+        value: &TtTensor,
+        state: &TtTensor,
+    ) -> Result<[server::BufferId; 2], TtError> {
+        if value.device != self.device
+            || value.shape() != state.shape()
+            || value.dtype() != state.dtype()
+            || !value.is_storable()
+            || value.storage_format() != state.storage_format()
+        {
+            return Err(TtError::Device(format!(
+                "state value {i}: {:?} {:?} on {:?} for a state of {:?} {:?}",
+                value.shape(),
+                value.dtype(),
+                value.device,
+                state.shape(),
+                state.dtype()
+            )));
+        }
+        value.ensure_resident();
+        let d = value.to_dram();
+        if d.transposed || d.buffer.parent.is_some() {
+            return Err(TtError::Device(format!(
+                "state value {i} must own its buffer: not a transposed or row view"
+            )));
+        }
+        Ok([d.buffer.id, state.to_dram().buffer.id])
+    }
+
+    /// `rows` rows of state tensor `i`'s matrix (its dimensions but the last, in order), from row `at`
+    /// on, copied on the card to or from `page` at row `page_at`: whole tile rows, of its columns,
+    /// dtype and storage. `out`: from the state. Every other row of both is left as it is.
+    pub fn copy_state_rows(
+        &self,
+        i: usize,
+        at: usize,
+        page: &TtTensor,
+        page_at: usize,
+        rows: usize,
+        out: bool,
+    ) -> Result<(), TtError> {
+        let state = self
+            .state
+            .get(i)
+            .ok_or_else(|| TtError::Device(format!("no state tensor {i}")))?;
+        page.ensure_resident();
+        let (p, s) = (page.to_dram(), state.to_dram());
+        if page.device != self.device
+            || page.dtype() != state.dtype()
+            || !page.is_storable()
+            || page.storage_format() != state.storage_format()
+            || p.transposed
+            || s.transposed
+            || p.buffer.cols != s.buffer.cols
+            || [at, page_at, rows].iter().any(|r| r % 32 != 0)
+            || rows == 0
+            || at + rows > s.buffer.rows
+            || page_at + rows > p.buffer.rows
+        {
+            return Err(TtError::Device(format!(
+                "{rows} rows of state {i} from {at} ({:?} {:?}) and of a page from {page_at} ({:?} {:?})",
+                state.shape(),
+                state.dtype(),
+                page.shape(),
+                page.dtype()
+            )));
+        }
+        let (state_rows, _) = server::slice_rows(self.device, s.buffer.id, at, rows);
+        let (page_rows, _) = server::slice_rows(self.device, p.buffer.id, page_at, rows);
+        let copied = match out {
+            true => server::copy_into(self.device, state_rows, page_rows),
+            false => server::copy_into(self.device, page_rows, state_rows),
+        };
+        server::free(self.device, state_rows);
+        server::free(self.device, page_rows);
+        // What is kept on the host from what was written is stale.
+        server::written_in_place(if out { p.buffer.id } else { s.buffer.id });
+        copied
     }
 
     /// Overwrite block `index` of each state tensor along its first dimension with `values`, one
@@ -1168,6 +1300,11 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             }
             h.finish()
         };
+        if let Some(name) = &self.plan_name {
+            let tensors = inputs.iter().copied().chain(&self.state);
+            let named = kept_plan_name(name, &key, crate::numerics(self.device)?, tensors);
+            server::run(self.device, move |e, _| e.keep_plan_as(plan_key, &named))?;
+        }
         let held: Vec<K> = self.traces.keys().copied().collect();
         let (trace, first) =
             TracedInference::capture_donating_planned(inputs, &donated, plan_key, || {

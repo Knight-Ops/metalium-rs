@@ -1177,6 +1177,11 @@ pub trait Engine {
     fn begin_trace_planned(&mut self, _key: u64) -> Result<bool, TtError> {
         Ok(false)
     }
+    /// Keep the residency plan captured under `key` for later processes as `name`, and look for one
+    /// there (`Session::keep_plan_as`). Nothing where the engine keeps no plans.
+    fn keep_plan_as(&mut self, _key: u64, _name: &str) -> Result<(), TtError> {
+        Ok(())
+    }
     /// Start capturing a trace that applies the residency plan kept under `key`
     /// (`Session::begin_trace_cached`): `false`, starting nothing, without one.
     fn begin_trace_cached(&mut self, _key: u64) -> Result<bool, TtError> {
@@ -8323,6 +8328,10 @@ where
     fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.begin_trace_planned(&mut *self.session, key)
+    }
+    fn keep_plan_as(&mut self, key: u64, name: &str) -> Result<(), TtError> {
+        self.session.keep_plan_as(key, name);
+        Ok(())
     }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;

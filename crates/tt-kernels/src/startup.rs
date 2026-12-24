@@ -85,6 +85,10 @@ pub enum Stage {
     StreamWrite,
     /// A unit's program store written to GDDR.
     ProgramWrite,
+    /// A residency plan read from an earlier process's file ([`crate::plan_store`]).
+    PlanRead,
+    /// A residency plan written for later processes.
+    PlanWrite,
     /// The trace digest (`TT_PROBE_TRACE_DIGEST=1`).
     Digest,
 }

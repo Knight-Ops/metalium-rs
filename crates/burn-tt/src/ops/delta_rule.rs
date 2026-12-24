@@ -476,7 +476,6 @@ pub fn delta_wy<B: burn_backend::Backend>(
 }
 
 fn raw_dims_of(shapes: &[Vec<usize>], dtypes: &[DType]) -> Option<[usize; 5]> {
-    const C: usize = tt_kernels::delta_blocks::BLOCK;
     if dtypes.iter().any(|&d| d != DType::F32) || shapes[0].len() != 4 {
         return None;
     }
@@ -486,7 +485,7 @@ fn raw_dims_of(shapes: &[Vec<usize>], dtypes: &[DType]) -> Option<[usize; 5]> {
     }
     let t = shapes[1][1];
     let key_dim = shapes[1][2];
-    if t == 0 || t % C != 0 || kd == 0 || key_dim % kd != 0 {
+    if t == 0 || kd == 0 || key_dim % kd != 0 {
         return None;
     }
     let kh = key_dim / kd;
@@ -566,7 +565,7 @@ pub(crate) fn delta_wy_raw_tt(
 
 /// Fused L1-resident chunkwise delta rule starting directly from token-major F32 tensors
 /// (`s: [1, vh, kd, vd]`, `q/k: [1, T, kh * kd]`, `v: [1, T, vh * vd]`, `g/beta: [1, T, vh]`) and
-/// returning token-major `[1, T, vh * vd]` + next state `[1, vh, kd, vd]`.
+/// returning token-major `[1, T, vh * vd]` + next state `[1, vh, kd, vd]`, for any `T >= 1`.
 /// `None` on non-TT backends, when `set_delta_rule_one_op(false)`, or for unsupported shapes/dtypes.
 pub fn delta_wy_raw<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,

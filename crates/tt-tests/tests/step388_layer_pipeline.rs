@@ -11,6 +11,10 @@
 //! on the last stage's card, burn-flex's token from the same logits and the same noise, the choices
 //! captured after each trace and run eagerly alike.
 //!
+//! A prompt that goes on from the last one (`TracedPipeline::prefill_on`, `TracedGenerator::prefill_on`),
+//! over a decoder whose state every token moves, leaves the state and gives the logits the whole of it
+//! read from 0 does, bit for bit, whatever was decoded in between.
+//!
 //! Negative controls: a hop into the buffers in another order, a hop left out, and two chunks'
 //! slots exchanged each give other bits; other noise gives other tokens.
 
@@ -18,10 +22,12 @@ use burn::tensor::{Tensor, TensorData};
 use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use tt_models::generate::{
-    choose, gumbel_tensor, Draws, FixedShapeCache, FixedShapeDecoder, Sampler, Shapes,
+    choose, gumbel_tensor, Draws, FixedShapeCache, FixedShapeDecoder, GenerateError, Sampler,
+    Shapes, TracedGenerator,
 };
+use tt_models::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use tt_models::pipeline::{Enter, Schedule, StagedDecoder, TracedPipeline};
-use tt_tests::burn_device::{with_mesh_pair, Config};
+use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
 type T2 = Tensor<TtBackend, 2>;
 
@@ -246,6 +252,9 @@ impl FixedShapeCache<TtBackend> for ToyCache {
     fn set_state(&mut self, state: Vec<Tensor<TtBackend, 4>>) {
         self.1 = state;
     }
+    fn running(&self) -> Vec<usize> {
+        (0..self.1.len()).collect()
+    }
 }
 
 impl Toy {
@@ -386,6 +395,414 @@ fn a_pipeline_samples_burn_flex_s_tokens_on_its_last_card() {
         };
         let refused = g.prefill_token_with(&prompts[0], &nothing, &mut Draws::new(1));
         assert!(refused.is_err(), "a sampler that chooses nothing");
+    });
+}
+
+/// A decoder with a recurrence: a chunk halves the state and adds its tokens' rows, a step its one,
+/// and the logits are of the state. The whole of it (`s` `None`) or one of two stages, each with a
+/// recurrence of its own.
+struct Running {
+    s: Option<usize>,
+    table: T2,
+    head: T2,
+}
+
+impl Running {
+    fn new(s: Option<usize>, d: &TtDevice) -> Self {
+        Self {
+            s,
+            table: on(&values(VOCAB * WIDTH, 95), [VOCAB, WIDTH], d),
+            head: on(&values(VOCAB * WIDTH, 96), [WIDTH, VOCAB], d),
+        }
+    }
+
+    fn enter(&self, enter: Enter<TtBackend>) -> T2 {
+        match enter {
+            Enter::Tokens(t) => {
+                let n = t.dims()[1];
+                self.table.clone().select(0, t.reshape([n]))
+            }
+            Enter::Streams(x) => x,
+        }
+    }
+
+    /// The rows after the state, and the state: `at` a chunk's start and last row.
+    fn recur(x: T2, at: Option<[Ids<1>; 2]>, state: Tensor<TtBackend, 4>) -> Out {
+        let [n, _] = x.dims();
+        let state = state.reshape([1, WIDTH]);
+        let (state, rows) = match at {
+            None => (state, x.clone()),
+            Some([start, last]) => {
+                let fresh = start.equal_elem(0).reshape([1, 1]).expand([1, WIDTH]);
+                let row = Ids::<1>::arange(0..n as i64, &x.device());
+                let past = row.greater(last.expand([n])).reshape([n, 1]);
+                let rows = x.clone().mask_fill(past.expand([n, WIDTH]), 0.0);
+                (state.mask_fill(fresh, 0.0), rows.sum_dim(0))
+            }
+        };
+        let state = state.mul_scalar(0.5) + rows;
+        let y = x + state.clone().expand([n, WIDTH]);
+        (y, vec![state.reshape([1, 1, 1, WIDTH])])
+    }
+
+    fn pass(&self, x: Enter<TtBackend>, at: Option<[Ids<1>; 2]>, cache: &ToyCache) -> Out {
+        let last = at.as_ref().map(|[_, last]| last.clone());
+        let mut y = self.enter(x);
+        let mut new = Vec::new();
+        for state in &cache.1 {
+            let (out, state) = Self::recur(y, at.clone(), state.clone());
+            y = out;
+            new.extend(state);
+        }
+        if self.s != Some(0) {
+            let y_last = match last {
+                Some(last) => y.select(0, last),
+                None => y,
+            };
+            y = y_last.matmul(self.head.clone());
+        }
+        (y, new)
+    }
+}
+
+impl FixedShapeDecoder<TtBackend> for Running {
+    type Cache = ToyCache;
+
+    fn new_cache(&self, max_len: usize, d: &TtDevice) -> ToyCache {
+        let state = || Tensor::<TtBackend, 4>::zeros([1, 1, 1, WIDTH], d).to_device(d);
+        let n = if self.s.is_some() { 1 } else { 2 };
+        ToyCache(max_len, (0..n).map(|_| state().mul_scalar(1.0)).collect())
+    }
+    fn chunk(&self, t: Ids<2>, start: Ids<1>, last: Ids<1>, _: usize, cache: &ToyCache) -> Out {
+        self.pass(Enter::Tokens(t), Some([start, last]), cache)
+    }
+    fn step(&self, t: Ids<2>, _: Ids<1>, _: usize, cache: &ToyCache) -> Out {
+        self.pass(Enter::Tokens(t), None, cache)
+    }
+}
+
+impl StagedDecoder<TtBackend> for Running {
+    fn ends(&self) -> [bool; 2] {
+        [self.s == Some(0), self.s == Some(1)]
+    }
+    fn width(&self) -> usize {
+        WIDTH
+    }
+    fn chunk_from(
+        &self,
+        enter: Enter<TtBackend>,
+        start: Ids<1>,
+        last: Ids<1>,
+        _: Option<Tensor<TtBackend, 3>>,
+        _: usize,
+        cache: &ToyCache,
+    ) -> Out {
+        self.pass(enter, Some([start, last]), cache)
+    }
+    fn step_from(
+        &self,
+        enter: Enter<TtBackend>,
+        _: Ids<1>,
+        _: Option<Tensor<TtBackend, 3>>,
+        _: usize,
+        cache: &ToyCache,
+    ) -> Out {
+        self.pass(enter, None, cache)
+    }
+}
+
+/// The two generators, as the test drives them.
+trait Reads {
+    fn keep(&self, bytes: u64) -> usize;
+    fn recalls(&self, prompt: &[i32]) -> usize;
+    fn recall(&self, prompt: &[i32]) -> usize;
+    fn whole(&self, prompt: &[i32]) -> Vec<f32>;
+    fn on(&self, tokens: &[i32], start: usize) -> Result<Option<i32>, GenerateError>;
+    fn from(&self, common: usize) -> usize;
+    fn fed(&self, token: i32, position: usize) -> Vec<f32>;
+}
+
+macro_rules! reads {
+    ($g:ident, $m:ident) => {
+        impl Reads for $g<'_, $m, TtBackend> {
+            fn keep(&self, bytes: u64) -> usize {
+                self.keep_sequences(bytes).unwrap()
+            }
+            fn recalls(&self, prompt: &[i32]) -> usize {
+                $g::recalls(self, prompt, prompt.len() - 1)
+            }
+            fn recall(&self, prompt: &[i32]) -> usize {
+                $g::recall(self, prompt, prompt.len() - 1).unwrap()
+            }
+            fn whole(&self, prompt: &[i32]) -> Vec<f32> {
+                self.prefill(prompt).unwrap()
+            }
+            fn on(&self, tokens: &[i32], start: usize) -> Result<Option<i32>, GenerateError> {
+                self.prefill_on(tokens, start, Some((&Sampler::Greedy, &mut Draws::new(0))))
+            }
+            fn from(&self, common: usize) -> usize {
+                self.resumes(common)
+            }
+            fn fed(&self, token: i32, position: usize) -> Vec<f32> {
+                self.decode(token, position).unwrap()
+            }
+        }
+    };
+}
+reads!(TracedPipeline, Running);
+reads!(TracedGenerator, Running);
+reads!(TracedPipeline, Attending);
+reads!(TracedGenerator, Attending);
+
+/// Chunks of 4 and 8 over 64 positions.
+fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
+    let greedy = |l: &[f32]| (0..VOCAB).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as i32;
+    let ids = |n: usize, seed: usize| -> Vec<i32> {
+        (0..n)
+            .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
+            .collect()
+    };
+    let first = ids(19, 1);
+    // The next turn: the prompt, three tokens of a reply, and a message of six.
+    let second = [&first[..], &[4, 40, 17], &ids(6, 5)].concat();
+    let third = [&second[..], &ids(9, 30)].concat();
+    // What each prompt read from 0 gives, and a step after it, which reads the state left.
+    let alone = |p: &[i32]| {
+        let logits = g.whole(p);
+        (greedy(&logits), word(&g.fed(33, p.len())))
+    };
+    let want = [&second, &third].map(|p| alone(p));
+    // The control: the same new tokens after another beginning.
+    let other = [&ids(16, 2)[..], &second[16..]].concat();
+    assert_ne!(
+        alone(&other).1,
+        want[0].1,
+        "the state holds nothing of the first 16"
+    );
+
+    g.whole(&first);
+    assert_eq!([7, 8, 15, 16, 19].map(|n| g.from(n)), [0, 8, 8, 16, 16]);
+    for (i, &t) in second[19..22].iter().enumerate() {
+        g.fed(t, 19 + i);
+    }
+    let start = g.from(19);
+    assert_eq!(g.on(&second[start..], start).unwrap(), Some(want[0].0));
+    assert_eq!(word(&g.fed(33, second.len())), want[0].1, "the second turn");
+    // Now the boundaries at 16 and 24 are kept, and the one at 8 is not.
+    assert_eq!([15, 16, 28].map(|n| g.from(n)), [0, 16, 24]);
+    assert!(g.on(&third[8..], 8).is_err(), "a state that is not kept");
+    // In two calls, the second from where the first ended.
+    let start = g.from(28);
+    g.on(&third[start..32], start).unwrap();
+    assert_eq!(g.on(&third[32..], 32).unwrap(), Some(want[1].0));
+    assert_eq!(word(&g.fed(33, third.len())), want[1].1, "the third turn");
+    // A prompt from 0 forgets them all but its own.
+    g.whole(&first[..5]);
+    assert_eq!(g.from(5), 0);
+}
+
+fn resume_shapes() -> Shapes {
+    Shapes::new(64, &[4, 8]).with_prefixes(&[]).with_steps(&[])
+}
+
+#[test]
+fn a_pipeline_s_prompt_goes_on_from_the_last_one_bit_for_bit() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Running::new(Some(s), &d[s]));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &resume_shapes(), d).unwrap();
+        goes_on_as_the_whole_prompt(&g);
+    });
+}
+
+#[test]
+fn a_generator_s_prompt_goes_on_from_the_last_one_bit_for_bit() {
+    with_device(Config::default(), |d| {
+        let m = Running::new(None, &d);
+        let g = TracedGenerator::<_, TtBackend>::new(&m, &resume_shapes(), &d).unwrap();
+        goes_on_as_the_whole_prompt(&g);
+    });
+}
+
+/// [`Running`]'s recurrence after a sum over every position so far, read from a cache of a row a
+/// position: the two kinds of state a hybrid model has. Its caches lie either way
+/// ([`CacheLayout`]), a stage each.
+struct Attending(Running);
+
+struct Both(FixedCache<TtBackend>, ToyCache);
+
+impl FixedShapeCache<TtBackend> for Both {
+    fn max_len(&self) -> usize {
+        self.0.max_len()
+    }
+    fn state(&self) -> Vec<Tensor<TtBackend, 4>> {
+        [self.0.state(), self.1.state()].concat()
+    }
+    fn set_state(&mut self, mut state: Vec<Tensor<TtBackend, 4>>) {
+        self.1.set_state(state.split_off(self.0.state().len()));
+        self.0.set_state(state);
+    }
+    fn running(&self) -> Vec<usize> {
+        let rows = self.0.state().len();
+        self.1.running().iter().map(|i| rows + i).collect()
+    }
+}
+
+impl Attending {
+    fn pass(
+        &self,
+        x: Enter<TtBackend>,
+        (write, at): (FixedWrite<TtBackend>, Option<[Ids<1>; 2]>),
+        cache: &Both,
+    ) -> Out {
+        let x = self.0.enter(x);
+        let [n, _] = x.dims();
+        let (kv, d) = write.layout().heads();
+        let new = x.clone().reshape([1, n, kv, d]).swap_dims(1, 2);
+        let (k, v) = cache.0.layer(0);
+        let k = write.write(k, new.clone());
+        let v = write.write(v, new.mul_scalar(0.5));
+        let sees = write.later().bool_not().float();
+        let read = sees
+            .clone()
+            .expand([1, kv, n, sees.dims()[3]])
+            .matmul(write.attended(k.clone()) + write.attended(v.clone()));
+        let y = x + read.swap_dims(1, 2).reshape([n, WIDTH]).mul_scalar(0.125);
+        let (y, running) = self.0.pass(Enter::Streams(y), at, &cache.1);
+        (y, [vec![k, v], running].concat())
+    }
+}
+
+impl FixedShapeDecoder<TtBackend> for Attending {
+    type Cache = Both;
+
+    fn new_cache(&self, max_len: usize, d: &TtDevice) -> Both {
+        let (kv_heads, head_dim) = (2, WIDTH / 2);
+        let layout = match self.0.s {
+            Some(1) => CacheLayout::HeadMajor { kv_heads, head_dim },
+            _ => CacheLayout::PositionMajor { kv_heads, head_dim },
+        };
+        Both(
+            FixedCache::zeros_in(1, layout, max_len, burn::tensor::DType::F32, d),
+            self.0.new_cache(max_len, d),
+        )
+    }
+    fn chunk(&self, t: Ids<2>, start: Ids<1>, last: Ids<1>, len: usize, cache: &Both) -> Out {
+        self.chunk_from(Enter::Tokens(t), start, last, None, len, cache)
+    }
+    fn step(&self, t: Ids<2>, at: Ids<1>, len: usize, cache: &Both) -> Out {
+        self.step_from(Enter::Tokens(t), at, None, len, cache)
+    }
+}
+
+impl StagedDecoder<TtBackend> for Attending {
+    fn ends(&self) -> [bool; 2] {
+        self.0.ends()
+    }
+    fn width(&self) -> usize {
+        WIDTH
+    }
+    fn chunk_from(
+        &self,
+        enter: Enter<TtBackend>,
+        start: Ids<1>,
+        last: Ids<1>,
+        _: Option<Tensor<TtBackend, 3>>,
+        len: usize,
+        cache: &Both,
+    ) -> Out {
+        let c = match &enter {
+            Enter::Tokens(t) => t.dims()[1],
+            Enter::Streams(x) => x.dims()[0],
+        };
+        let write = cache.0.chunk_write_within(start.clone(), c, len).0;
+        self.pass(enter, (write, Some([start, last])), cache)
+    }
+    fn step_from(
+        &self,
+        enter: Enter<TtBackend>,
+        at: Ids<1>,
+        _: Option<Tensor<TtBackend, 3>>,
+        len: usize,
+        cache: &Both,
+    ) -> Out {
+        self.pass(enter, (cache.0.step_write_within(at, len), None), cache)
+    }
+}
+
+/// Chunks of 32 over 256 positions: three conversations taking turns, each going on from what was kept
+/// of its own last turn.
+fn turns_go_on_from_their_own(g: &dyn Reads) {
+    let ids = |n: usize, seed: usize| -> Vec<i32> {
+        (0..n)
+            .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
+            .collect()
+    };
+    // The last two begin alike, for two chunks.
+    let shared = ids(70, 3);
+    let first = [
+        ids(140, 1),
+        [&shared[..], &ids(50, 9)].concat(),
+        [&shared[..], &ids(31, 20)].concat(),
+    ];
+    let second = [0, 1, 2].map(|i| [&first[i][..], &ids(9 + 20 * i, 40 + i)].concat());
+    let greedy = |l: &[f32]| (0..VOCAB).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as i32;
+    let want: Vec<(i32, Vec<u32>)> = second
+        .iter()
+        .map(|p| (greedy(&g.whole(p)), word(&g.fed(33, p.len()))))
+        .collect();
+    assert_eq!(g.recalls(&second[0]), 0, "nothing is kept unasked");
+    // A page is 32 rows of two tensors in F32, twice that where a head's half tile is padded.
+    let page = (2 * 32 * WIDTH * 4) as u64;
+    assert_eq!(g.keep(3 * page), 0, "less than a whole cache");
+    // Marks for all: each conversation comes to have three, and the control below two of its own.
+    assert!(g.keep(256 * page) >= 256);
+    for p in &first {
+        g.on(p, 0).unwrap();
+    }
+    assert_eq!(
+        [0, 1, 2].map(|i| g.recalls(&second[i])),
+        [128, 96, 96],
+        "each one's last boundary"
+    );
+    let other = [&shared[..], &ids(40, 50)].concat();
+    assert_eq!(g.recalls(&other), 64, "what the last two share");
+    // The control: the first's new tokens, over what the third left.
+    let read = |i: usize, at: usize| {
+        let picked = g.on(&second[i][at..], at).unwrap().unwrap();
+        (picked, word(&g.fed(33, second[i].len())))
+    };
+    assert_ne!(read(0, 96).1, want[0].1, "the third's rows and state");
+    for turn in 0..2 {
+        for i in [0, 2, 1] {
+            let at = g.recall(&second[i]);
+            assert_eq!(at, if turn > 0 { 128 } else { [128, 96, 96][i] });
+            assert!(
+                read(i, at) == want[i],
+                "conversation {i}, turn {turn}, from {at}"
+            );
+        }
+    }
+}
+
+fn kept_shapes() -> Shapes {
+    Shapes::new(256, &[32]).with_prefixes(&[]).with_steps(&[])
+}
+
+#[test]
+fn a_pipeline_s_conversations_taking_turns_go_on_from_their_own() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        turns_go_on_from_their_own(&g);
+    });
+}
+
+#[test]
+fn a_generator_s_conversations_taking_turns_go_on_from_their_own() {
+    with_device(Config::default(), |d| {
+        let m = Attending(Running::new(None, &d));
+        let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
+        turns_go_on_from_their_own(&g);
     });
 }
 

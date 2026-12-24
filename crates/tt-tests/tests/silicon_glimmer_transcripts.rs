@@ -135,6 +135,7 @@ fn glimmer_writes_transcripts() {
             experts: tt_models::quant::Format::Bfp8,
             slots: m.default_slots(),
             draft: None,
+            keep: None,
             policy: Default::default(),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
@@ -185,9 +186,24 @@ fn glimmer_writes_transcripts() {
     }
 }
 
+/// The tokens of the two largest of `logits` with them, the first of equals first.
+fn first_two(logits: &[f32]) -> [(i32, f32); 2] {
+    let mut two = [(-1, f32::NEG_INFINITY); 2];
+    for (i, &l) in logits.iter().enumerate() {
+        if l > two[0].1 {
+            two = [(i as i32, l), two[0]];
+        } else if l > two[1].1 {
+            two[1] = (i as i32, l);
+        }
+    }
+    two
+}
+
 /// The greedy transcripts of `TT_TRANSCRIPTS` written again by rounds of `TT_GEN_ROUNDS` (8) tokens,
 /// drafted and checked on the cards, `TT_GEN_SLOTS` (4) at a time: how many tokens a round keeps, what
-/// it costs, and where a reply first differs from the one written a token a step.
+/// it costs, and where a reply first differs from the one in the file. By rounds of 0 tokens a step
+/// writes each token, and `TT_TRANSCRIPTS_OUT` gets the replies with each token's runner-up and how
+/// far its logit is behind, which a later run prints where it differs.
 #[test]
 #[ignore = "a benchmark; run with cargo xtask bench"]
 fn glimmer_drafts_its_transcripts() {
@@ -200,6 +216,11 @@ fn glimmer_drafts_its_transcripts() {
         let ids = t[key].as_array().unwrap().iter();
         ids.map(|i| i.as_i64().unwrap() as i32).collect()
     };
+    let seconds: Vec<Value> = all
+        .iter()
+        .filter(|t| t["sampled"] == false)
+        .map(|t| t["seconds"].clone())
+        .collect();
     let all: Vec<(String, Vec<i32>, Vec<i32>)> = all
         .iter()
         .filter(|t| t["sampled"] == false)
@@ -233,7 +254,7 @@ fn glimmer_drafts_its_transcripts() {
         let draft = Checkpoint::muse_glimmer_1_5_draft().unwrap();
         let model = model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &draft, &storage);
         let plan = Plan {
-            rounds: vec![rows],
+            rounds: Vec::from_iter((rows > 0).then_some(rows)),
             ..Plan::for_context(4_800, slots, &[960])
         };
         let t = Instant::now();
@@ -246,7 +267,9 @@ fn glimmer_drafts_its_transcripts() {
             println!("FIT {d}: GDDR free {all:.3} GB, {fullest:.3} GB on the fullest channel");
         }
         let (mut times, mut written, mut passes) = (Vec::new(), 0, 0);
-        for group in all.chunks(slots) {
+        let mut fresh = Vec::new();
+        for (group, seconds) in all.chunks(slots).zip(seconds.chunks(slots)) {
+            let mut behind: Vec<Vec<(i32, f32)>> = vec![vec![(-1, 0.0)]; group.len()];
             let mut draws = Draws::new(0);
             let mut out: Vec<Vec<i32>> = Vec::new();
             for (slot, (_, prompt, _)) in group.iter().enumerate() {
@@ -279,14 +302,29 @@ fn glimmer_drafts_its_transcripts() {
                     .map(|(d, live)| live.then_some((&Sampler::Greedy, d)))
                     .collect();
                 let t = Instant::now();
-                let kept = g.round(rows, &last, &positions, &mut picks).unwrap();
+                let kept = if rows > 0 {
+                    g.round(rows, &last, &positions, &mut picks).unwrap()
+                } else {
+                    let logits = g.step_logits(&last, &positions).unwrap();
+                    let ends = logits.iter().map(|l| first_two(l));
+                    ends.enumerate()
+                        .map(|(s, [best, second])| {
+                            if live[s] {
+                                behind[s].push((second.0, best.1 - second.1));
+                            }
+                            vec![best.0]
+                        })
+                        .collect()
+                };
                 times.push(t.elapsed().as_secs_f64() * 1e3);
                 for (s, o) in out.iter_mut().enumerate().filter(|(s, _)| live[*s]) {
                     o.extend(&kept[s]);
                     rounds[s] += 1;
                 }
             }
-            for (((name, _, want), got), rounds) in group.iter().zip(&out).zip(rounds) {
+            for (s, (((name, prompt, want), got), rounds)) in
+                group.iter().zip(&out).zip(rounds).enumerate()
+            {
                 let same = got.iter().zip(want).take_while(|(a, b)| a == b).count();
                 println!(
                     "ROUNDS {name}: {:.2} tokens a round of {rows} ({} in {rounds}), \
@@ -295,9 +333,24 @@ fn glimmer_drafts_its_transcripts() {
                     got.len() - 1,
                     want.len()
                 );
+                if let (Some(g), Some(w)) = (got.get(same), want.get(same)) {
+                    println!(
+                        "PARTS {name} at {same}: {g} for {w}, whose runner-up and its distance \
+                         are {}; here {:?}",
+                        seconds[s][same],
+                        behind[s].get(same)
+                    );
+                }
+                fresh.push(json!({
+                    "name": name, "prompt": prompt, "continuation": got, "sampled": false,
+                    "seconds": behind[s],
+                }));
                 written += got.len() - 1;
                 passes += rounds;
             }
+        }
+        if let (0, Ok(path)) = (rows, std::env::var("TT_TRANSCRIPTS_OUT")) {
+            std::fs::write(path, Value::from(fresh).to_string()).unwrap();
         }
         let kept = written as f64 / passes as f64;
         println!("ROUNDS all: {kept:.2} tokens a round of {rows}");

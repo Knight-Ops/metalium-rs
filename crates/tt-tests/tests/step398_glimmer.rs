@@ -43,7 +43,8 @@ fn teacher() -> Vec<Vec<Vec<f32>>> {
 /// The whole model under the performance contract (BFP8 matrices, BF16 activations, table, keys and
 /// values), teacher-forced over HuggingFace's prompt set: each case's prompt a chunk into the
 /// staging cache and a slot of its own, then the four continuations decoded **at once**, a token of
-/// each a step.
+/// each a step; then again by passes of eight tokens a slot, as a round checks its drafts
+/// (docs/plans/muse-glimmer-dflash2.md).
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -64,7 +65,12 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
             &devices,
             std::sync::Arc::new(Ethernet),
         );
-        let g = Traced::new(&model, &Plan::for_context(3840, CASES.len(), &[960])).unwrap();
+        const ROWS: usize = 8;
+        let plan = Plan {
+            checks: vec![ROWS],
+            ..Plan::for_context(3840, CASES.len(), &[960])
+        };
+        let g = Traced::new(&model, &plan).unwrap();
         let mut got: Vec<Vec<Vec<f32>>> = Vec::new();
         for (slot, case) in CASES.iter().enumerate() {
             got.push(vec![g.chunk_logits(case.prompt, 0).unwrap()]);
@@ -86,10 +92,38 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
                 }
             }
         }
-        let a = agreement(&CASES, &got, &flex);
-        println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots: {a}");
-        assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{a}");
-        assert!(a.pcc_mean >= PCC, "{a}");
+        // The same positions again: each pass writes the keys and values the steps left there.
+        let mut checked: Vec<Vec<Vec<f32>>> = got.iter().map(|g| vec![g[0].clone()]).collect();
+        for i in (0..longest - 1).step_by(ROWS) {
+            let (mut tokens, mut positions) = (Vec::new(), Vec::new());
+            let fed = |c: &tt_models::prompt_sets::Case| {
+                let fed = &c.continuation[..c.continuation.len() - 1];
+                fed.get(i..fed.len().min(i + ROWS)).unwrap_or(&[]).to_vec()
+            };
+            for c in &CASES {
+                let mut row = fed(c);
+                positions.push(if row.is_empty() {
+                    0
+                } else {
+                    c.prompt.len() + i
+                });
+                row.resize(ROWS, 0);
+                tokens.extend(row);
+            }
+            let rows = g.check_logits(&tokens, &positions).unwrap();
+            for ((checked, rows), c) in checked.iter_mut().zip(rows.chunks(ROWS)).zip(&CASES) {
+                checked.extend_from_slice(&rows[..fed(c).len()]);
+            }
+        }
+        for (how, got) in [
+            ("a token a step", got),
+            ("checked eight at a time", checked),
+        ] {
+            let a = agreement(&CASES, &got, &flex);
+            println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots, {how}: {a}");
+            assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{how}: {a}");
+            assert!(a.pcc_mean >= PCC, "{how}: {a}");
+        }
     });
 }
 

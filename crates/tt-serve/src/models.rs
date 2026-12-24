@@ -196,10 +196,41 @@ pub struct EngineConfig {
     /// Requests decoded at once, each with a cache of `max_len` positions.
     pub slots: usize,
     /// The tokens of a request a decode step checks, its last one and those the model's draft
-    /// proposes after it (`tt_models::glimmer::dflash`); `None` for no draft. The replies are the same.
+    /// proposes after it (`tt_models::glimmer::dflash`); `None` for no draft. The replies are as much the
+    /// model's, though not token for token those written without (`Traced::round`).
     pub draft: Option<usize>,
     /// How prompts and replies share the cards where there are several slots.
     pub policy: Policy,
+    /// Bytes of each card's GDDR to keep earlier conversations in; `None` for what is free once the
+    /// model is ready, less [`SPARE`]. Not where two cards compute as one, nor for several slots.
+    pub keep: Option<u64>,
+}
+
+/// GDDR left on each card beside the conversations kept: for the sampled choices captured at their
+/// first use, and what an eager op holds.
+const SPARE: u64 = 2 << 30;
+
+/// Have `g` keep earlier conversations on `devices`, as `config` says: the positions there is room for.
+fn keep_sequences(
+    g: &dyn Decoder,
+    config: &EngineConfig,
+    devices: &[TtDevice],
+) -> Result<usize, String> {
+    let failed = |e: String| format!("making room for earlier conversations: {e}");
+    let bytes = match config.keep {
+        Some(bytes) => bytes,
+        None => {
+            let mut free = u64::MAX;
+            for &d in devices {
+                // Tiles go round the eight channels, so the fullest one says what fits.
+                let (fullest, _) =
+                    burn_tt::gddr_free_bytes(d).map_err(|e| failed(e.to_string()))?;
+                free = free.min(8 * fullest);
+            }
+            free.saturating_sub(SPARE)
+        }
+    };
+    g.keep_sequences(bytes).map_err(|e| failed(e.to_string()))
 }
 
 impl EngineConfig {
@@ -314,6 +345,8 @@ pub struct Ready {
     pub max_len: usize,
     pub load_secs: f64,
     pub build_secs: f64,
+    /// Positions there is room for of earlier conversations, beside the caches.
+    pub kept: usize,
 }
 
 /// A running engine: its queue (requests go in, each is run to its end in turn), what it
@@ -335,10 +368,16 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     let t0 = Instant::now();
     let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &config.shapes(), device)
         .map_err(|e| format!("building the traces: {e}"))?;
+    let build_secs = t0.elapsed().as_secs_f64();
+    let kept = match &config.cards {
+        Cards::Device(Topology::TensorParallel { .. }) => 0,
+        _ => keep_sequences(&g, config, &[*device])?,
+    };
     let ready = Ready {
         max_len: g.max_len(),
         load_secs,
-        build_secs: t0.elapsed().as_secs_f64(),
+        build_secs,
+        kept,
     };
     Ok(f(&g, ready))
 }
@@ -378,10 +417,13 @@ fn qwen4_pipeline<R>(
     let g =
         TracedPipeline::<_, burn_tt::Tt>::new([&stages[0], &stages[1]], &config.shapes(), devices)
             .map_err(|e| format!("building the traces: {e}"))?;
+    let build_secs = t0.elapsed().as_secs_f64();
+    let kept = keep_sequences(&g, config, &devices)?;
     let ready = Ready {
         max_len: g.max_len(),
         load_secs,
-        build_secs: t0.elapsed().as_secs_f64(),
+        build_secs,
+        kept,
     };
     Ok(f(&g, ready))
 }
@@ -589,6 +631,7 @@ pub fn with_slots<R>(
         max_len: plan.max_len,
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
+        kept: 0,
     };
     Ok(f(&Glimmer(g), ready))
 }
@@ -650,6 +693,7 @@ mod tests {
             slots: 1,
             draft: None,
             policy: Policy::default(),
+            keep: None,
         };
         assert!(config.check().unwrap_err().contains("two cards"));
         let two = EngineConfig {
@@ -672,6 +716,7 @@ mod tests {
                 slots: model.default_slots(),
                 draft: None,
                 policy: Policy::default(),
+                keep: None,
             }
             .with_whole_chunks()
         };
@@ -728,6 +773,7 @@ mod tests {
                 slots: model.default_slots(),
                 draft: None,
                 policy: Policy::default(),
+                keep: None,
             };
             let staged = model == Model::Qwen4_35bA3b;
             assert_eq!(config(pipeline.clone()).check().is_ok(), staged);

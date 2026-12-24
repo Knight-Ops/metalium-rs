@@ -286,7 +286,9 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
   62.8 s, from 251). The build was measured by sub-stage in [trace-build.md](trace-build.md), and four items landed
   with every trace word unchanged: both cards end a capture at once, streams are stored by the card's DMA, a plan
   pass's trace is no longer analysed or stored, and barrier analysis is linear and parallel (Qwen4's four layers 56.5
-  -> 36.3 s). Fewer warm-ups was measured and killed (they change trace words). Next: trace snapshots (Phase 4 (e)),
+  -> 36.3 s). Fewer warm-ups was measured and killed (they change trace words). Residency plans are kept
+  across processes (2026-12-24, Phase 1b): a warm start captures each trace once, not twice (Qwen4's four layers on a
+  dummy card 43.9 -> 27.3 s; not yet timed on cards). Next: trace snapshots (Phase 4 (e)),
   for the warm-ups and the captures' own run that remain.
 - [ ] **Auto-capture of a repeated graph** under `Fusion<TtBackend>`.
 - [ ] **The eager host-build cost.** An eager product's host build is 10.8 of its 19.7 ms; eager slows after a pulled capture (+85 MB live).
@@ -560,6 +562,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   **The key selection is one op (2026-12-20):** four layers at an 8,704 cache, decode 10.76 -> 8.92 ms a step, 8k
   prefill -4.2% ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-key-groups-a-query-leaves-out-chosen-by-one-op-four-layers-kept-2026-12-20-card-0)). Open: the whole
   model's time and its agreement with transformers.
+  **A step's delta rule and router go the way a chunk's do (2026-12-24):** 56.67 -> **53.08 ms** a step over two cards
+  ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1)). Open: the padding's fill beside the rule, 72-76 us a layer.
   **A short causal convolution is one op (2026-12-22):** the DeltaNet's and the PLE layer's convolutions
   (`tt_kernels::causal_conv`, taps shifted by unpacker 0's input counters, the window never built), bit for bit the
   composition; four layers' 8k prefill -9.9% at 1,024-row chunks ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-short-causal-convolution-as-one-op-four-layers-kept-2026-12-22-card-0)).

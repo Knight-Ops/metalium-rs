@@ -190,6 +190,14 @@ impl Set {
         })
     }
 
+    /// Keep its passes' residency plans for later processes (`SharedStateTraces::set_plan_name`).
+    fn set_plan_name(&mut self, name: String) {
+        match self {
+            Set::One(set) => set.set_plan_name(name),
+            Set::Pair(set) => set.set_plan_name(name),
+        }
+    }
+
     fn capture(
         &mut self,
         key: Key,
@@ -386,8 +394,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             _ => native_state(caches[1].rings_apart()),
         };
         let mut sets = Vec::new();
-        for cache in &caches {
-            sets.push(Set::new(&devices, cache)?);
+        for (i, cache) in caches.iter().enumerate() {
+            let mut set = Set::new(&devices, cache)?;
+            let model = std::any::type_name::<ShardedGlimmer<B>>();
+            set.set_plan_name(format!("{model}, set {i} of {}", caches.len()));
+            sets.push(set);
         }
         let last = sets.len() - 1;
         // Before each capture: one whose programs would lie scattered between others' is refused, and
@@ -708,8 +719,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
 
     /// A round of `rows` ([`Plan::rounds`]) tokens a slot after its `last` token, which goes at its
     /// position: what each writes, by its pick, the greedy tokens where none has any. Each slot's
-    /// tokens are the ones [`Self::step`] would give it one at a time, a draw a token: its drafts as
-    /// far as the model chooses the same, and the model's own choice after them. A slot without a
+    /// tokens are the model's own choices, a draw a token: its drafts as far as the model chooses the
+    /// same, and its choice after them. The logits are a pass of `rows` rows', which round otherwise
+    /// than [`Self::step`]'s one: tokens a few hundredths apart may fall the other way. A slot without a
     /// pick, where some have one, is idle as a step's is, and writes nothing.
     ///
     /// A slot's next round takes the last of its tokens, at the position after the others.

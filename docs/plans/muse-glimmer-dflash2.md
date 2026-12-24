@@ -178,6 +178,29 @@ and target, greedy; tokens a round, the free one included):
 Eight prompts, half of them easy to predict: read the prose rows for ordinary chat. Drawn as served (temperature 1, top-p 0.95,
 top-k 64), four of them at block 8: tides 2.55, story 2.19, lru 2.80, bug 4.42. The rest of block 16 was not run on the host.
 
+**The whole model on two cards** (greedy, four slots of 4,800 positions, performance contract; a plain step is 54.14 ms,
+`1798073538`). A round of 8 takes **83.6 ms** (`1798098992`, again `1798101776`), of 16 126.3 (`1798099839`):
+
+| transcript | tokens a round of 8 | against steps | tokens a round of 16 | against steps |
+|---|--:|--:|--:|--:|
+| tides (prose) | 2.32 | 1.50x | 2.46 | 1.05x |
+| story (prose) | 2.30 | 1.49x | 2.36 | 1.01x |
+| lru (code) | 2.60 | 1.68x | 3.00 | 1.29x |
+| translate | 3.36 | 2.18x | 3.87 | 1.66x |
+| trains (word problem) | 5.63 | 3.65x | 6.87 | 2.95x |
+| bug (code repair) | 5.93 | 3.84x | 8.23 | 3.53x |
+| count | 6.38 | 4.13x | 8.19 | 3.51x |
+| extract (JSON) | 6.38 | 4.13x | 9.07 | 3.89x |
+| all, tokens over rounds | 3.62 | **2.35x** | 4.18 | 1.79x |
+
+A block of 8 wins on every one. Replies drawn as served, and long contexts, are not timed on two cards yet.
+
+**The replies are not token for token those of plain steps.** The same build wrote all eight both ways (`1798100999`,
+`1798101776`): six are the same for their 256 tokens; tides parts at its token 54 and story at 29, where the step's two likeliest
+tokens lie 0.079 and 0.007 apart in logits. Up to there 1,613 tokens can be compared, 14 of them with a runner-up within 0.079,
+and 1,611 agree. A pass of eight rows and one of one row round differently (other splits of the products), which ADR 0008 allows;
+whether it is as near the base model is `step398_glimmer::four_sequences_on_two_cards_agree_with_transformers`'s to say.
+
 **Cost** (card 0, one card's half, 4 layers, four slots, 8,192 positions, performance contract):
 
 | | first (`1798081532`) | now (`1798090147`) |
@@ -201,6 +224,6 @@ pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argm
 - [x] The cost of a pass of 8 and 16 rows a slot against a step's one.
 - [x] The draft on the card: placement, its ring, the filters, the selector.
 - [x] The round: check, commit, and `tt-serve`'s slots keeping different counts (`--draft <n>`, off by default).
-- [ ] The whole model on two cards: tokens a round, ms a round, and the replies against the ones written a token a step
-  (`silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`). It decides the block, and whether drafting is a default.
+- [x] The whole model on two cards: tokens a round, ms a round, and the replies against the ones written a token a step
+  (`silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`). Blocks of 8.
 - [ ] At 262,144 positions: 1.89 GB a card is left there with four slots, against 1.52 GB of the draft's weights and its rings and traces.

@@ -17,11 +17,22 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 
 ## Current contract
 
-- **One request at a time.** A request is prefilled from position 0 by the model's
-  `TracedGenerator` (no cache kept between requests), then decoded a token a step until an end
-  id, `max_tokens`, the cache's last position, a `stop` string, or the client leaving. Requests
-  queue behind it. Every model but Muse Glimmer 1.5; several at once needs a decoder with slots (next).
-- **Several requests at once** (`crates/tt-serve/src/slots.rs`): Muse Glimmer 1.5, four slots by default.
+- **One loop for every model** (`slots::run`, `crates/tt-serve/src/slots.rs`): a prompt is read, then decoded a token a
+  step until an end id, `max_tokens`, the cache's last position, a `stop` string, or the client leaving. A model
+  that computes one sequence (`engine::Decoder`: `TracedGenerator`, `TracedPipeline`) is a decoder of one slot
+  (`engine::OneSlot`), and requests queue behind it: every model but Muse Glimmer 1.5.
+- **A prompt goes on from the last one read** (`resumes`): it starts at the last boundary of the largest chunk the two
+  share, not at 0, so a conversation's next turn reads the rest of that chunk, the last reply and the new message.
+  The reply is the whole prompt's, bit for bit: every chunk before the boundary was the same tokens at the same positions.
+  - Keys and values stay where they are. A state every token moves (a recurrence, a convolution's last inputs:
+    `FixedShapeCache::running`) is copied on the card at a prompt's last two boundaries and put back
+    (`generate::Kept`, `SharedStateTraces::save_state`). Two, because a next turn often parts from the last prompt a few
+    tokens before its end.
+  - A model of one slot keeps the last conversation in its cache, and earlier ones beside it where there is room
+    (`SlotDecoder::recalls`, below); without, another's prompt in between starts it over.
+  - Muse Glimmer 1.5 goes on from its staging cache, or from a slot (below); with one slot, whose cache the staging
+    cache is, it does not.
+- **Several requests at once:** Muse Glimmer 1.5, four slots by default.
   `slots::run` serves any `SlotDecoder`: prompts go a chunk at a time through a staging cache, are committed
   into a slot, and one step feeds every slot its own token at its own position, each sampled from its own
   request's draws. The policy (`slots::Policy`, stated in the module's documentation):
@@ -102,7 +113,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - [x] Templates and tokenizers against HuggingFace's ids (SmolLM2's 8 and Inkling's 4 prompt-set
   messages); replies streamed by field; Qwen's thinking switch (`text_against_huggingface`).
 - [x] A sampler per call on `TracedGenerator`, checked by name (`check_sampler`).
-- [x] The engine loop (positions, end ids, `max_tokens`, the cache's end, a receiver that leaves)
+- [x] The engine loop (positions, end ids, `max_tokens`, the cache's end, a receiver that leaves; one loop with
+  Tier 2's scheduler since 2026-12-23)
   and the HTTP API over a canned decoder (`crates/tt-serve/tests/http_api.rs`, no card).
 - [x] Silicon, card 0: `silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card` (`SMOKE`):
   passed 2026-12-04 (`1796347636`, below).
@@ -129,18 +141,55 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     `silicon_serve`'s Glimmer test. It passes (`1798039220`, 8,640 positions a slot): greedy replies are
     the same beside a long prompt, a repeated prompt goes on from its last chunk (13.57 s, then 10.82), a seed repeats.
   - [x] A prompt goes on from the one its staging cache read last (`SlotDecoder::resumes`): only the tokens after the last
-    whole chunk they share are read.
+    whole chunk they share are read. Every model that serves one request at a time does so too (2026-12-23; gates
+    `step388_layer_pipeline`'s `.._goes_on_from_the_last_one_bit_for_bit`, `silicon_serve`'s second turns).
+    On the cards, at 9,216 positions or fewer: Qwen4's second turn of 1,398 tokens has its first token after 0.84 s, read
+    from position 1,024, against 2.48 s from 0 (`1798075476`); SmolLM2-1.7B's of 202 tokens, 0.08 s from 64 against 0.11.
+    Served live at 131,072 positions (chunks of 1,024, performance contract, greedy; one run, 2026-12-24), the first text of
+    three turns and of the third read again from 0 after another conversation, whose reply was the same:
+
+    | Tokens sent | Turn 1 | Turn 2 | Turn 3 | Turn 3 from 0 |
+    |---|--:|--:|--:|--:|
+    | 8,039 / 8,068 / 8,087 | 6.57 s | 2.08 s | 1.06 s | 5.68 s |
+    | 100,039 / 100,068 / 100,086 | 49.55 s | 1.23 s | 1.23 s | 49.51 s |
+
+    The server's first two prompts were each about a second slower than the same work later; why was not looked into.
   - [x] The same from a slot, so that conversations taking turns do not each start over. An idle slot's dummy token is
     written at the position after what it holds, which neither a global layer's rows nor a ring's window miss. A reply's
     steps write round the sliding layers' rings, and the chat template drops a past turn's reasoning, so the next turn may
     share only the prompt: each slot's rings are kept as its prompt left them as well (`Traced::rings`, 61 MB a slot a
     card). Limits: at most one conversation a slot; one that shares less than its last prompt, by more than about a chunk
     (960 tokens), starts over (`Plan::resumes`).
+  - [x] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
+    users served). For every generator of one sequence on a card or a layer pipeline (2026-12-24; gates: `prefix_store`'s, `slots`',
+    `step388_layer_pipeline`'s `.._taking_turns_go_on_from_their_own` on ttsim; on the cards `silicon_serve`'s of SmolLM2-1.7B
+    `1798092056` and Qwen4 `1798092257`).
+    - After a prompt is read, its chunks not yet kept are copied out of the cache on the card, a page each, and the running
+      state at its last two boundaries (`tt_models::saved`). A prompt is given back what it shares with any of them, and goes
+      on there: the same bits as reading it whole. Prompts that begin alike share those pages.
+    - `tt_models::prefix_store` says which go: the chunk unused longest that no other follows, so a long conversation
+      goes from its end and what several share goes last.
+    - Room is `--keep` GB a card, by default what is free once the traces are built, less 2 GB; less than one whole context
+      keeps none. By the shapes, Qwen4 takes 14 KB a position a card and 31 MB a boundary's state.
+    - Qwen4 served live at 131,072 positions with two conversations taking turns (chunks of 1,024, performance contract,
+      greedy; one run), the first text of each turn; every reply the one the conversation got alone. There was room for 286,720
+      positions, two whole contexts:
+
+      | tokens sent | turn 1 | turn 2 | turn 3 |
+      |---|--:|--:|--:|
+      | 100,039 / 100,068 / 100,086 | 53.72 s | 2.75 s | 2.72 s |
+      | 8,039 / 8,068 / 8,087 | 6.41 s | 1.16 s | 1.15 s |
+
+    - Keeping 97 pages takes about 1 s a card, once, and putting them back the same, one card after the other
+      (`copy_state_rows` waits for each head's rows). The first form uploaded every page's zeros and called the server ready
+      with them queued: the first prompt took 95 s. The card makes them now, and the start waits for them.
+    - Open: the two cards' copies at once; two cards computing as one; Glimmer's four slots, which keep a conversation each; a refusal to start
+      where there is less than a whole context a user, once a model here serves several; host memory behind it.
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's
   `<|content_invoke_tool_json|>` parts are dropped today; Qwen's `<tool_call>` text is content),
-  JSON modes (a logit mask a step), a prefix cache for the other models, authentication, metrics.
+  JSON modes (a logit mask a step), authentication, metrics.
 
 ## Results
 

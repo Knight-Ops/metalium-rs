@@ -13,7 +13,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use tt_models::generate::{Draws, GenerateError, Sampler};
+use tt_models::generate::GenerateError;
 use tt_models::prompt_sets::smollm2_1_7b::CASES;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Finish, Job};
@@ -37,17 +37,20 @@ impl Decoder for Canned {
     fn max_len(&self) -> usize {
         self.max_len
     }
-    fn first(&self, prompt: &[i32], _: &Sampler, _: &mut Draws) -> Result<i32, GenerateError> {
-        self.prompt.set(prompt.len());
-        Ok(self.reply[0])
+    fn chunk_rows(&self) -> usize {
+        self.max_len
     }
-    fn next(
+    fn read(
         &self,
-        token: i32,
-        position: usize,
-        _: &Sampler,
-        _: &mut Draws,
-    ) -> Result<i32, GenerateError> {
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        assert_eq!(start, 0);
+        self.prompt.set(tokens.len());
+        Ok(last.map(|_| self.reply[0]))
+    }
+    fn next(&self, token: i32, position: usize, _: Pick<'_>) -> Result<i32, GenerateError> {
         let i = position + 1 - self.prompt.get();
         assert_eq!(
             token,
