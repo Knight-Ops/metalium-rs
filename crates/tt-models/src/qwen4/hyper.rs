@@ -15,7 +15,7 @@ use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::{DType, Int, Tensor};
 
 /// An RMSNorm over groups of `group` features (`Qwen4MoeTextRMSNorm` with `group_size`), its scale
 /// `1 + weight` per feature, in F32.
@@ -168,7 +168,7 @@ impl<B: Backend> HyperConnection<B> {
         // product reads `xn` while the mean's graph is still open, so Burn's composed sigmoid
         // after it would run as its eight ops, with other bits (`step425_tt_native_sigmoid`).
         let w = self.block_inject_weight.as_ref().map(|inject| {
-            burn_tt::sigmoid(inject.forward(xn).div_scalar(s as f64)).mul_scalar(2.0)
+            burn_tt::sigmoid(row_by_row(inject, xn).div_scalar(s as f64)).mul_scalar(2.0)
         });
         (mixed, w)
     }
@@ -196,6 +196,29 @@ impl<B: Backend> HyperConnection<B> {
         let (mixed, w_next) = self.read(x_next.clone());
         (x_next, mixed, w_next)
     }
+}
+
+/// `layer` of a few rows (2 to `SLICED_ROWS`), each row its own product of its packed row: a routed
+/// product that chooses every block in order. The plain product of a few rows reads two faces of every
+/// tile of `K` on one unit (159 us at `[3, 8192] @ [8192, 4]` against 74 so, 2026-12-24). `layer`'s
+/// own forward where the backend has no routed product.
+fn row_by_row<B: Backend>(layer: &Linear<B>, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    const BLOCK: usize = 32;
+    let [n, t, k] = x.dims();
+    let blocks = k / (32 * BLOCK);
+    if (2..SLICED_ROWS).contains(&(n * t)) && layer.bias.is_none() && blocks * 32 * BLOCK == k {
+        let ids = Tensor::<B, 1, Int>::arange(0..blocks as i64, &x.device())
+            .reshape([1, blocks])
+            .expand([n * t, blocks]);
+        let w = layer.weight.val();
+        let cols = w.dims()[1];
+        let flat = x.clone().reshape([n * t, k]);
+        let rows = burn_tt::Routed::Rows;
+        if let Some(y) = burn_tt::matmul_routed(&flat, &w, &ids, [0, blocks], BLOCK, rows) {
+            return y.reshape([n, t, cols]);
+        }
+    }
+    layer.forward(x)
 }
 
 /// The streams `x` (`[n, t, streams * hidden]`) after a block's output `y` (`[n, t, hidden]`) is
