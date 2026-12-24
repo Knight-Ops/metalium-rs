@@ -253,3 +253,27 @@ fn how_long_a_choice_takes() {
         }
     });
 }
+
+/// A prompt chunk's choice, 512 of each of 1,024 rows, us, by the rows' length.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "a timing: the simulator's clock says nothing"
+)]
+fn how_long_a_chunk_s_choice_takes() {
+    open(TileChoice::Count(110), |s| {
+        for n in [9216 / 4, 32_768 / 4, 131_072 / 4] {
+            let rows = 1024;
+            let x: Vec<f32> = (0..rows as u64).flat_map(|r| scores(r, n)).collect();
+            let limits: Vec<u32> = (0..rows).map(|r| (n - rows + r + 1) as u32).collect();
+            let x = s.upload(&x, rows, n).unwrap();
+            let l = s.upload_bits(&limits, rows, 1, Elem::I32).unwrap();
+            let mut call = |s: &mut Session<_>| s.wide_top_k_ids(&x, &l, 512, 0).unwrap();
+            let us = traced_us(s, 1, &mut call);
+            println!("MEASURE [host] the 512 best of {n} in each of {rows} rows: {us:.1} us");
+            for t in [x, l] {
+                s.free(t).unwrap();
+            }
+        }
+    });
+}

@@ -62,6 +62,10 @@ mod views;
 pub use error::TtError;
 pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMode};
 pub use numerics::{numerics, with_numerics, Numerics};
+pub use ops::block_cache::{
+    attention_chosen, attention_chosen_runs, block_cache_shape, blocks_fit, take_blocks,
+    write_block_cache, ChosenShape,
+};
 pub use ops::chosen::{block_rows, select_blocks, wide_top_k_ids};
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw};
 #[doc(hidden)]

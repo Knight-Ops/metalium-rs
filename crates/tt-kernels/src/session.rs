@@ -16339,6 +16339,56 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Attention of rows that each chose their keys ([`crate::chosen_attention::attention_chosen`]).
+    pub fn attention_chosen(
+        &mut self,
+        of: crate::chosen_attention::Operands<'_>,
+        shape: &crate::chosen_attention::Shape,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(of.ids.rows).min(of.ids.rows).max(1);
+        let work = self.dram_state().and_then(|s| {
+            crate::chosen_attention::attention_chosen(&mut s.alloc, of, shape, fidelity, units)
+        })?;
+        let out = self.execute_on(work, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// Positions' keys or values written into a cache laid by block, in place
+    /// ([`crate::block_cache::write_blocks`]).
+    pub fn write_blocks(
+        &mut self,
+        cache: &DramTensor,
+        positions: &DramTensor,
+        values: &DramTensor,
+        heads: &[[usize; 2]],
+        d: usize,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(cache)?;
+        let jobs = crate::block_cache::write_blocks(cache, positions, values, heads, d)?;
+        let units = self.spread_for(jobs.len()).clamp(1, jobs.len());
+        // In place, but the cache's slots are only written, never read.
+        let desc = crate::graph::OpDesc::new("write_blocks", [positions, values], [cache]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)
+    }
+
+    /// Chosen blocks of a cache laid by block, as rows ([`crate::block_cache::take_blocks`]).
+    pub fn take_blocks(
+        &mut self,
+        cache: &DramTensor,
+        ids: &DramTensor,
+        d: usize,
+    ) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for((cache.grid()[1] * ids.cols * 32 / d.max(1)).max(1));
+        let work = self
+            .dram_state()
+            .and_then(|s| crate::block_cache::take_blocks(&mut s.alloc, cache, ids, d, units))?;
+        let units = units.min(work.jobs.len()).max(1);
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
     /// A flash-style attention's whole rows as one op (`attention::attention_online`): each chain's
     /// heads against its blocks in order on one unit, the running state in L1, `O / L` written.
     #[allow(clippy::too_many_arguments)]
