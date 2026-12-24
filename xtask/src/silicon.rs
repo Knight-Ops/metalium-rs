@@ -297,6 +297,7 @@ const LONG: &[(&str, u64)] = &[
         "step305_qwen4::the_first_four_layers_trace_on_tt_as_flex_emulates_them",
         1200,
     ),
+    ("step305_qwen4::what_a_round_refuses_leaves_no_trace", 1200),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (

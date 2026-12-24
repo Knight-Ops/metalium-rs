@@ -3073,13 +3073,19 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
         let mut screened = String::new();
         for layers in screen.prefixes() {
             let t0 = Instant::now();
-            let (model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
+            let (mut model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
                 layers,
                 burn_tt::Numerics::Performance,
                 tp,
                 &d,
             )
             .unwrap();
+            // `TT_GEN_ROUNDS=n`: `n` rounds of three tokens after a short prompt, two of them kept
+            // (`TracedGenerator::round`: what speculative decoding of two guesses runs).
+            let rounds: usize = std::env::var("TT_GEN_ROUNDS").map_or(0, |v| v.parse().unwrap());
+            if rounds > 0 {
+                model.set_held_rows(3);
+            }
             report(
                 &format!("qwen4-35b-a3b, {layers} layers, load"),
                 "ms",
@@ -3177,6 +3183,23 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
             }
             put_back = restored(put_back, &format!("{samples} generations of 32 tokens"));
+            if rounds > 0 {
+                let prompt = CASES[0].prompt;
+                g.prefill(prompt).unwrap();
+                let mut took = Vec::new();
+                for i in 0..rounds {
+                    let tokens = [prompt[i % prompt.len()]; 3];
+                    let t0 = Instant::now();
+                    g.round(&tokens, prompt.len() + 2 * i).unwrap();
+                    took.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                report(
+                    &format!("{name}, a round of 3"),
+                    "ms",
+                    "host",
+                    Stats::of(took),
+                );
+            }
             let steps = Stats::of(steps);
             screen.took("decode step", layers, steps.median);
             report(&format!("{name}, decode step, traced"), "ms", "host", steps);

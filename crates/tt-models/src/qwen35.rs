@@ -46,6 +46,7 @@ use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use crate::llama::{project, repeat_kv, Precision};
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
 use crate::rope::Rope;
+use crate::short_conv::After;
 
 /// The shape of a Qwen3.5 text model.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -769,15 +770,14 @@ impl<B: Backend> GatedDeltaNet<B> {
     }
 
     /// The depthwise causal convolution of `x` (`[1, t, conv_dim]`) after the `conv_kernel - 1`
-    /// inputs in `state`, then SiLU; `state` becomes the last `conv_kernel - 1` inputs, or, for a
-    /// padded chunk ([`Padding`]), the last `conv_kernel - 1` before its padding rows.
+    /// inputs in `state`, then SiLU; `state` becomes what `after` says.
     fn convolve(
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        padding: Option<&Padding<B>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
-        crate::short_conv::silu(x, state, self.taps(), padding.map(|p| &p.conv_rows))
+        crate::short_conv::silu(x, state, self.taps(), after)
     }
 
     /// The taps as rows, `[1, conv_kernel, conv_dim]`.
@@ -945,6 +945,85 @@ impl<B: Backend> GatedDeltaNet<B> {
         padding: Option<&Padding<B>>,
         blocks: bool,
     ) -> Tensor<B, 3> {
+        let rows = padding.map_or(Rows::Tokens, Rows::Padded);
+        self.pass(cfg, x, conv, s, rows, blocks).0
+    }
+
+    /// [`Self::forward`] of tokens that may yet be refused: `conv` and `s` are left as they are
+    /// (never written over, on the card either), and what the tokens would do to them is
+    /// returned, `[1, t, held_width]`, for [`Self::settle`].
+    pub(crate) fn forward_held(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &Tensor<B, 3>,
+        s: &Tensor<B, 4>,
+        blocks: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let (mut conv, mut s) = (conv.clone(), s.clone());
+        let (y, held) = self.pass(cfg, x, &mut conv, &mut s, Rows::Held, blocks);
+        (y, held.expect("a held pass's updates"))
+    }
+
+    /// The columns of a held token ([`Self::forward_held`]): its convolution inputs, key, value,
+    /// log decay and write strength.
+    pub(crate) fn held_width(cfg: &Qwen35Config) -> usize {
+        cfg.conv_dim() + cfg.key_dim() + cfg.value_dim() + 2 * cfg.linear_v_heads
+    }
+
+    /// `conv` and `s` past the first tokens of `held` ([`Self::forward_held`]), the others given as
+    /// padding in `refused`: their decay is 1 and their write strength 0.
+    pub(crate) fn settle(
+        &self,
+        cfg: &Qwen35Config,
+        held: Tensor<B, 3>,
+        refused: &Padding<B>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        blocks: bool,
+    ) {
+        let [n, t, _] = held.dims();
+        let (c, kw, vw) = (cfg.conv_dim(), cfg.key_dim(), cfg.value_dim());
+        let vh = cfg.linear_v_heads;
+        let at = [0, c, c + kw, c + kw + vw, c + kw + vw + vh];
+        let [x, k, v, g, beta] = split_columns(held, at);
+        let inputs = x.cast(conv.dtype());
+        After::Ending(refused.conv_rows.clone()).advance(conv, inputs);
+        let g = g.mask_fill(refused.rows.clone(), 0.0);
+        let beta = beta.mask_fill(refused.rows.clone(), 0.0);
+        // The rule's outputs are not read, so any queries do.
+        if blocks && n == 1 {
+            if let Some((_, next)) = burn_tt::delta_wy_raw(s, &k, &k, &v, &g, &beta) {
+                *s = next;
+                return;
+            }
+        }
+        let k = k.reshape([n, t, cfg.linear_k_heads, cfg.linear_k_dim]);
+        let v = v.reshape([n, t, vh, cfg.linear_v_dim]);
+        let decay = g.exp().mask_fill(refused.rows.clone(), 1.0);
+        match burn_tt::delta_rule(s, &k, &k, &v, &decay, &beta) {
+            Some((_, next)) => *s = next,
+            None => {
+                delta_rule_composed(s, k.clone(), k, v, decay, beta);
+            }
+        }
+    }
+
+    /// [`Self::forward`] and [`Self::forward_held`]: the output, and a held pass's updates.
+    fn pass(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        rows: Rows<'_, B>,
+        blocks: bool,
+    ) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
+        let padding = match rows {
+            Rows::Padded(p) => Some(p),
+            Rows::Tokens | Rows::Held => None,
+        };
+        let holds = matches!(rows, Rows::Held);
         let [n, t, _] = x.dims();
         let stream = x.dtype();
         let (kh, kd, vh, vd) = (
@@ -961,7 +1040,12 @@ impl<B: Backend> GatedDeltaNet<B> {
         let [qkv, z, b, a] = self.project_in(cfg, x);
         drop(in_section);
         let conv_section = section("deltanet.conv");
-        let mixed = self.convolve(qkv, conv, padding);
+        let after = match rows {
+            Rows::Tokens => After::Advanced,
+            Rows::Padded(p) => After::Ending(p.conv_rows.clone()),
+            Rows::Held => After::Inputs,
+        };
+        let mixed = self.convolve(qkv, conv, &after);
         drop(conv_section);
         let prep = section("deltanet.prep");
         let beta = sigmoid(b).cast(DType::F32);
@@ -1024,6 +1108,17 @@ impl<B: Backend> GatedDeltaNet<B> {
             .clone()
             .slice([0..n, 0..t, 2 * key_dim..2 * key_dim + value_dim])
             .cast(DType::F32);
+        let held = holds.then(|| {
+            let inputs = conv.clone().cast(DType::F32);
+            let of = [
+                inputs,
+                k_flat.clone(),
+                v_flat.clone(),
+                g.clone(),
+                beta.clone(),
+            ];
+            Tensor::cat(of.to_vec(), 2)
+        });
         drop(prep);
         let rule = section("deltanet.rule");
         // Under `blocks`, one sequence's rows go through the fused raw WY block op, which takes any
@@ -1032,10 +1127,15 @@ impl<B: Backend> GatedDeltaNet<B> {
         // into the grouped norm. Where it does not run, `delta_rule_blocks` or the token-at-a-time op.
         let raw_out = if blocks && n == 1 {
             let g = log_decay(g.clone());
-            burn_tt::delta_wy_raw(s, &q_flat, &k_flat, &v_flat, &g, &beta).map(|(out, next)| {
-                *s = next;
-                out
-            })
+            match holds {
+                true => burn_tt::delta_wy_raw_from(s, &q_flat, &k_flat, &v_flat, &g, &beta),
+                false => burn_tt::delta_wy_raw(s, &q_flat, &k_flat, &v_flat, &g, &beta).map(
+                    |(out, next)| {
+                        *s = next;
+                        out
+                    },
+                ),
+            }
         } else {
             None
         };
@@ -1043,12 +1143,15 @@ impl<B: Backend> GatedDeltaNet<B> {
             drop(rule);
             let _out = section("deltanet.out");
             let out = self.norm.forward_grouped(out_tok.cast(stream), z, vh);
-            return project(out, &self.out_proj);
+            return (project(out, &self.out_proj), held);
         }
         let q = q_flat.reshape([n, t, kh, kd]);
         let k = k_flat.reshape([n, t, kh, kd]);
         let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
-        let out = if chunkwise {
+        let out = if holds {
+            // The other forms write the next state over `s` where a capture owns it.
+            delta_rule_composed(s, q, k, v, g.exp(), beta)
+        } else if chunkwise {
             delta_rule_blocks(s, q, k, v, log_decay(g), beta)
         } else {
             let decay = match padding {
@@ -1090,7 +1193,7 @@ impl<B: Backend> GatedDeltaNet<B> {
                 .forward(out.cast(stream), z)
                 .reshape([n, t, value_dim])
         };
-        project(out, &self.out_proj)
+        (project(out, &self.out_proj), held)
     }
 }
 
@@ -1820,6 +1923,17 @@ impl<B: Backend> Layer<B> {
     }
 }
 
+/// What a DeltaNet's pass leaves in its state ([`GatedDeltaNet::pass`]).
+#[derive(Clone, Copy)]
+enum Rows<'a, B: Backend> {
+    /// Every row a token.
+    Tokens,
+    /// Padding after the tokens.
+    Padded(&'a Padding<B>),
+    /// Tokens that may yet be refused: the state stays, the updates are returned.
+    Held,
+}
+
 /// A padded chunk's rows past the prompt, for a DeltaNet ([`GatedDeltaNet::forward`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Padding<B: Backend> {
@@ -2311,7 +2425,7 @@ impl<B: Backend> HybridCache<B> {
                     false => kv.step_write_rows(position.clone(), len),
                 }),
             ),
-            At::Chunk { start, .. } => match &self.kv {
+            At::Chunk { start, .. } | At::Held { start } => match &self.kv {
                 Some(kv) => {
                     let (write, own) = match masked {
                         true => kv.chunk_write_within(start.clone(), t, len),
@@ -2328,7 +2442,7 @@ impl<B: Backend> HybridCache<B> {
 
         let mut recurrent = self.recurrent.clone();
         let padding = match at {
-            At::Step(_) => None,
+            At::Step(_) | At::Held { .. } => None,
             At::Chunk { start, last, mask } => {
                 // A prompt's first chunk starts from zeros, whatever the state held.
                 let fresh = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
@@ -2336,17 +2450,7 @@ impl<B: Backend> HybridCache<B> {
                     let shape = s.dims();
                     *s = s.clone().mask_fill(fresh.clone().expand(shape), 0.0);
                 }
-                mask.then(|| {
-                    let vh = cfg.linear_v_heads;
-                    let past = cfg.conv_kernel - 1;
-                    Padding {
-                        rows: rows()
-                            .greater(last.clone().expand([t]))
-                            .reshape([1, t, 1])
-                            .expand([1, t, vh]),
-                        conv_rows: crate::short_conv::carry(&self.positions, last, past),
-                    }
-                })
+                mask.then(|| self.padding_after(cfg, last, t))
             }
         };
         let at_all = FixedAt {
@@ -2356,6 +2460,23 @@ impl<B: Backend> HybridCache<B> {
         };
 
         (at_all, recurrent)
+    }
+
+    /// The rows of `t` after row `last` (`[1]`; -1: all of them) as padding.
+    pub(crate) fn padding_after(
+        &self,
+        cfg: &Qwen35Config,
+        last: &Tensor<B, 1, Int>,
+        t: usize,
+    ) -> Padding<B> {
+        let rows = self.positions.clone().narrow(0, 0, t);
+        Padding {
+            rows: rows
+                .greater(last.clone().expand([t]))
+                .reshape([1, t, 1])
+                .expand([1, t, cfg.linear_v_heads]),
+            conv_rows: crate::short_conv::carry(&self.positions, last, cfg.conv_kernel - 1),
+        }
     }
 
     /// The rotary table every position's rows are selected from.
@@ -2430,6 +2551,8 @@ pub(crate) enum At<B: Backend> {
         last: Tensor<B, 1, Int>,
         mask: bool,
     },
+    /// Tokens from `start` (`[1]`, not 0) that may yet be refused ([`GatedDeltaNet::forward_held`]).
+    Held { start: Tensor<B, 1, Int> },
 }
 
 impl<B: Backend> Qwen35<B> {
@@ -2510,6 +2633,7 @@ impl<B: Backend> Qwen35<B> {
         }
         let normed = self.norm.forward(x);
         let row = match at {
+            At::Held { .. } => unreachable!("Qwen3.5 runs no pass of guesses"),
             At::Step(_) => normed.reshape([1, hidden]),
             At::Chunk { last, .. } => normed
                 .reshape([t, hidden])

@@ -224,6 +224,113 @@ fn four_layers_traced<B: tt_models::generate::TracedBackend>(backend: &str) {
     });
 }
 
+/// Rounds of three tokens of which some are refused, traced on `Tt` over the first four layers under
+/// the performance contract.
+///
+/// - **What a refused token was changes nothing**, bit for bit: the same rounds with other guesses in
+///   the refused places give the same logits after every kept token and after the plain step that
+///   follows (which settles the last round). The control: another *kept* token changes them.
+/// - The logits after the kept tokens are the one-token steps' of the same sequence, as two
+///   computations of one model are held to each other (`ladder_support::compare`: a round's sums are
+///   grouped otherwise than a step's).
+/// - The choices made on the card are the logits' largest, and a round that does not follow the last
+///   one or does not fit the cache is refused by name.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn what_a_round_refuses_leaves_no_trace() {
+    use tt_models::generate::{Generation, Shapes, TracedGenerator};
+    const T: usize = 3;
+    const PRIMED: usize = 9;
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let numerics = burn_tt::Numerics::Performance;
+        let (mut model, _) =
+            Qwen4::<burn_tt::Tt>::qwen4_35b_a3b_for_inference(4, numerics, false, &d).unwrap();
+        model.set_held_rows(T);
+        let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+        let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, &shapes, &d).unwrap();
+        let fed = long_prompt(40);
+        let of = |fed: &[i32], logits: Vec<Vec<f32>>| Generation {
+            times: Vec::new(),
+            tokens: fed[PRIMED + 1..PRIMED + 1 + logits.len()].to_vec(),
+            logits,
+        };
+        g.prefill(&fed[..PRIMED]).unwrap();
+        let steps: Vec<Vec<f32>> = (PRIMED..fed.len() - 1)
+            .map(|p| g.decode(fed[p], p).unwrap())
+            .collect();
+        // Every kept token's logits, and those of a plain step after the rounds, the refused places
+        // holding the sequence's own tokens moved by `other`.
+        let run = |fed: &[i32], rounds: &[usize], other: i32| -> Vec<Vec<f32>> {
+            g.prefill(&fed[..PRIMED]).unwrap();
+            let (mut p, mut got) = (PRIMED, Vec::new());
+            for &kept in rounds {
+                let mut tokens = fed[p..p + T].to_vec();
+                let vocab = QWEN4_35B_A3B.mixer.vocab as i32;
+                tokens[kept..]
+                    .iter_mut()
+                    .for_each(|t| *t = (*t + other) % vocab);
+                let mut rows = g.round_logits(&tokens, p).unwrap();
+                assert_eq!(rows.len(), T);
+                rows.truncate(kept);
+                got.extend(rows);
+                p += kept;
+            }
+            got.push(g.decode(fed[p], p).unwrap());
+            got
+        };
+        let all_bits = |g: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            g.iter().map(|v| ladder_support::bits(v)).collect()
+        };
+        for rounds in [
+            vec![1, 1, 1, 1, 1],
+            vec![3, 3, 3, 3],
+            vec![2, 1, 3, 2, 3, 1],
+        ] {
+            let got = run(&fed, &rounds, 1);
+            let again = run(&fed, &rounds, 1234);
+            for (i, (a, b)) in all_bits(&got).iter().zip(all_bits(&again)).enumerate() {
+                assert!(*a == b, "{rounds:?}: kept token {i} by what was refused");
+            }
+            let n = got.len();
+            ladder_support::compare(
+                &format!("rounds {rounds:?} against steps"),
+                &of(&fed, steps[..n].to_vec()),
+                &of(&fed, got),
+            );
+        }
+        // Control: the second token of the first round, kept, is another.
+        let mut moved = fed.clone();
+        moved[PRIMED + 1] += 1;
+        let (a, b) = (run(&fed, &[2, 1], 1), run(&moved, &[2, 1], 1));
+        let same: Vec<bool> = (all_bits(&a).iter().zip(all_bits(&b)))
+            .map(|(a, b)| *a == b)
+            .collect();
+        assert_eq!(same, [true, false, false, false], "a kept token changed");
+
+        let chosen = {
+            g.prefill(&fed[..PRIMED]).unwrap();
+            g.round(&fed[PRIMED..PRIMED + T], PRIMED).unwrap()
+        };
+        let largest = run(&fed, &[3], 1);
+        let largest: Vec<i32> = largest[..T]
+            .iter()
+            .map(|r| ladder_support::argmax(r) as i32)
+            .collect();
+        assert_eq!(chosen, largest, "the card's choices");
+        let refused = |tokens: &[i32], at: usize| g.round(tokens, at).unwrap_err().to_string();
+        println!("{}", refused(&fed[..T], PRIMED + T + 1));
+        println!("{}", refused(&fed[..T], 62));
+        println!("{}", refused(&fed[..2], PRIMED));
+    });
+}
+
 /// QSA past the dense range on the card (`docs/plans/qwen4-35b-a3b.md` phase 6): the checkpoint's
 /// first four layers with the indexer's budget cut to 64 tokens (dense up to 67), so a prompt of
 /// 100 makes the attention layer (3) choose each query's 16 best groups of 4. The prompt is the
