@@ -137,13 +137,20 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   - [x] A prompt goes on from the one its staging cache read last (`SlotDecoder::resumes`): only the tokens after the last
     whole chunk they share are read. Every model that serves one request at a time does so too (2026-12-23; gates
     `step388_layer_pipeline`'s `.._goes_on_from_the_last_one_bit_for_bit`, `silicon_serve`'s second turns).
-  - [ ] The same from a slot, so that several conversations taking turns do not each start over: what it needs is in
-    `slots.rs`' documentation.
+    On the cards, at 9,216 positions or fewer: Qwen4's second turn of 1,398 tokens has its first token after 0.84 s, read
+    from position 1,024, against 2.48 s from 0 (`1798075476`); SmolLM2-1.7B's of 202 tokens, 0.08 s from 64 against 0.11.
+  - [ ] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
+    users served; before Qwen4's slots, in the loop, for every model). The intent: a conversation is saved by the
+    positions it uses, not the context configured; the limit is memory, not a count, and a server that could not keep one
+    whole context a user refuses to start; a prompt goes on from the saved one it shares most with. By the shapes, Qwen4 takes
+    14 KB a position a card, and 31 MB a kept boundary: 0.2 GB at 8,192 tokens, 1.9 at 131,072. Not measured: what a copy
+    out and back costs, and whether one from host memory beats reading the prompt again. What going on from a slot
+    needs besides is in `slots.rs`' documentation.
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's
   `<|content_invoke_tool_json|>` parts are dropped today; Qwen's `<tool_call>` text is content),
-  JSON modes (a logit mask a step), several conversations kept at once, authentication, metrics.
+  JSON modes (a logit mask a step), authentication, metrics.
 
 ## Results
 
