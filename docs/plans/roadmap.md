@@ -523,9 +523,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   [how](../learnings/sparse-attention.md)):
   - [x] A decode step gathers its chosen keys (`tt_models::chosen_keys`), its cost all but level from 9,216 to 131,072
     positions.
-  - [ ] **A prompt chunk still sorts and masks the whole cache.** Four layers' chunk of 1,024 rows at 131,072 positions
-    replays in 374 ms (`1798040040`), 89 at 9,216 (`1798044979`). `burn_tt::leave_out` ends at 24,576 positions, where the
-    tournament of sorts takes over. Gathering does not fit a chunk (the ADR says why); the choice without the sorts does.
+  - [x] A prompt chunk reads its rows' chosen blocks (`burn_tt::attention_chosen` over `CacheLayout::Blocks`, 2026-12-23): four
+    layers' chunk of 1,024 rows at 131,072 positions replays in 118 ms (`1798056400`), 374 before. Caches under 16,384
+    positions keep the mask, which is faster there.
+  - [ ] **The chunk still grows a little with the context**, 100 ms at 32,768 positions to 118 at 131,072: every row scores every
+    group and chooses among them.
   - [ ] **Short traces stall at random.** Replays of traces of 1.5 to 3.5 ms take 2 to 3 ms more, often every other one, plain
     sums' as well as these ops' (card 1, `1798042740`, `step434_wide_top_k`'s probe); not seen under 1.5 ms. The cause
     is not known. A median can land on it: time short traces by their fastest replay.

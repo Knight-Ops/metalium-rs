@@ -324,9 +324,8 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
-    // A dense table's row is a tile row of its own: each sampled one is an index.
-    let dense = rec[0][0] == record::SELECT_ROWS && record::select_rows_dense(rec[0][7]);
-    let a_row = if dense { 1 } else { 32 };
+    // A dense table's tile row holds fewer indices than 32: as many as its slots do rows.
+    let a_row = record::indices_a_tile_row(rec[0][0], rec[0][7]);
     let tile_rows = bound.div_ceil(a_row);
     let edge = EDGE_TILE_ROWS;
     let sampled = match rec[0][0] {
@@ -3559,6 +3558,8 @@ mod tests {
                             (record::SELECT_ROWS, 0),
                             (record::SELECT_ROWS, record::SELECT_ROWS_DENSE),
                             (record::SCATTER_ROWS, 0),
+                            (record::SCATTER_ROWS, record::scatter_rows_dense(1)),
+                            (record::SCATTER_ROWS, record::scatter_rows_dense(4)),
                         ] {
                             let rec = [
                                 [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, flags],

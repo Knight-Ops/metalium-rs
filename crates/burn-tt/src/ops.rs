@@ -4746,6 +4746,7 @@ pub mod float {
 }
 
 mod accurate_matmul;
+pub(crate) mod block_cache;
 pub(crate) mod chosen;
 mod conv;
 mod ctc;
