@@ -2434,7 +2434,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             return Ok(0);
         };
         let caches = shapes.into_iter().flatten();
-        let caches = caches.map(|s| s.make::<B>(room, &device)).collect();
+        let caches = caches
+            .map(|s| s.make::<B>(room, &device))
+            .collect::<Result<_, _>>()?;
         *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
         Ok(room[0] * chunk)
     }

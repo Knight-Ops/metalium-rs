@@ -463,7 +463,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             return Ok(0);
         };
         let caches = shapes.into_iter().flatten().zip(&self.devices);
-        let caches = caches.map(|(s, d)| s.make::<B>(room, d)).collect();
+        let caches = caches
+            .map(|(s, d)| s.make::<B>(room, d))
+            .collect::<Result<_, _>>()?;
         *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
         Ok(room[0] * chunk)
     }

@@ -79,12 +79,13 @@ impl PageShapes {
         })
     }
 
-    /// `pages` pages and `marks` marks on `device`.
+    /// `pages` pages and `marks` marks on `device`, there once this returns: a request does not wait for
+    /// them, and a card without room for them says so now.
     pub(crate) fn make<B: TracedBackend>(
         self,
         [pages, marks]: [usize; 2],
         device: &TtDevice,
-    ) -> Pages {
+    ) -> Result<Pages, GenerateError> {
         // One of each shape is uploaded and the rest made from it on the card: nothing of them is held on
         // the host, where `zeros` leaves its values.
         let made = |of: &[([usize; 4], burn::tensor::DType)], n: usize| {
@@ -97,11 +98,13 @@ impl PageShapes {
             }
             all
         };
-        Pages {
+        let made = Pages {
             pages: made(&self.page, pages),
             marks: made(&self.mark, marks),
             lies: self.lies,
-        }
+        };
+        B::sync(device).map_err(|e| GenerateError::Refused(e.to_string()))?;
+        Ok(made)
     }
 }
 
