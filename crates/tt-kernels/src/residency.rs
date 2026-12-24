@@ -490,6 +490,16 @@ impl Graph {
     }
 }
 
+/// The serials of the tensors `c` made and freed before it ended ([`Tensor::internal`]).
+fn freed_inside(c: &Capture) -> std::collections::HashSet<u64> {
+    c.freed
+        .iter()
+        .chain(&c.pooled)
+        .filter(|f| f.owned())
+        .map(Placement::serial)
+        .collect()
+}
+
 /// Each op's signature: its label, its first list's name and its entries on each unit, sections
 /// included -- equal for the same op of two layers ([`period`]).
 pub(crate) fn signatures(c: &Capture) -> Vec<String> {
@@ -1072,13 +1082,7 @@ impl Graph {
         } else {
             Vec::new()
         };
-        let internal_serials: std::collections::HashSet<u64> = c
-            .freed
-            .iter()
-            .chain(&c.pooled)
-            .filter(|f| f.owned())
-            .map(Placement::serial)
-            .collect();
+        let internal_serials = freed_inside(c);
         let mut tensors: Vec<Tensor> = allocs
             .iter()
             .map(|p| Tensor {
@@ -2542,8 +2546,11 @@ impl Applied {
     }
 
     /// Whether capture `c`, ending, with `allocs` its tensors, is the plan applied: the plan pass's
-    /// ops laid out alike, the same tensors allocated in order, nothing stopped the rewrite, and no
-    /// resident tensor moved through GDDR (its graph, read off the streams as the plan pass's was).
+    /// ops laid out alike, the same tensors allocated in order, nothing stopped the rewrite, no
+    /// resident tensor moved through GDDR (its graph, read off the streams as the plan pass's was),
+    /// and none, resident or dropped, wanted there by what the streams do not show: whoever reads it
+    /// after the capture, or the other card's E1. A graph alike in every move can differ in those (a
+    /// later build's step that also returns a tensor its plan keeps in L1).
     pub(crate) fn verify(&self, c: &Capture, allocs: &[Placement]) -> Result<(), String> {
         self.verify_threads(c, allocs, worker_threads(c.ops.len()))
     }
@@ -2589,9 +2596,37 @@ impl Applied {
         if !tracked.iter().any(|&b| b) {
             return Ok(());
         }
+        let internal = freed_inside(c);
+        if let Some(t) =
+            (0..allocs.len()).find(|&t| tracked[t] && !internal.contains(&allocs[t].serial()))
+        {
+            return Err(format!(
+                "tensor {t}, never in GDDR by the plan, outlives the capture"
+            ));
+        }
         let op_allocs = op_alloc_prefixes(c, allocs.len());
         let max_allocs = op_allocs.last().copied().unwrap_or(0);
         let timed = TimedIndex::build(&allocs[..max_allocs]);
+        for (k, rec) in c.ops.iter().enumerate() {
+            let Some(agent) = rec.desc.agent else {
+                continue;
+            };
+            let index = timed.snapshot_at(op_allocs[k]);
+            let mut cache = [None; 16];
+            let moved = rec.desc.reads.iter().chain(&rec.desc.writes);
+            for &(channel, base, _) in moved.flat_map(|d| &d.gddr) {
+                let at = u32::try_from(base).ok();
+                if let Some((t, _)) =
+                    at.and_then(|o| index.find_cached(channel.into(), o, &mut cache))
+                {
+                    if tracked[t] {
+                        return Err(format!(
+                            "tensor {t}, never in GDDR by the plan, is moved by {agent} at op {k}"
+                        ));
+                    }
+                }
+            }
+        }
         // Birth/death events for resident and dropped extents only; their `died` steps were
         // computed against every allocation so reuse by non-resident tensors kills them at the
         // exact allocation index where `Index::extend` would drop them.
@@ -5859,6 +5894,50 @@ mod tests {
         assert_eq!(applied.verify_threads(&clean, &log, 1), Ok(()));
         assert_eq!(applied.verify_threads(&clean, &log, 4), Ok(()));
         assert_eq!(reference_verify(&clean), Ok(()));
+
+        // The same moves, and `t0` (resident) or `t1` (dropped) kept past the capture: its reader
+        // would find what GDDR held before.
+        let again = |freed: Vec<Placement>, pooled: Vec<Placement>, agent: Option<&Placement>| {
+            let mut ops = vec![
+                make_test_op_one("a", "w", 0..1, 2, 10),
+                make_test_op_one("b", "r", 1..2, 2, 20),
+                make_test_op_one("c", "w", 2..3, 3, 30),
+                make_test_op_one("d", "r", 3..4, 3, 40),
+            ];
+            if let Some(p) = agent {
+                let mut desc = crate::graph::OpDesc::test();
+                desc.agent = Some("e1");
+                desc.reads.push(crate::graph::Declared::of(p));
+                ops[1].desc = std::sync::Arc::new(desc);
+            }
+            let unit = UnitCapture {
+                stream: vec![l1_op, l1_op, write(c2, o2), read(c2, o2)],
+                ..Default::default()
+            };
+            let c = make_test_capture(vec![unit], ops, freed, pooled);
+            applied.verify_threads(&c, &log, 1)
+        };
+        let (f, p) = (vec![t1.clone()], vec![t0.clone()]);
+        assert_eq!(
+            again(f.clone(), p.clone(), None),
+            Ok(()),
+            "as the clean one"
+        );
+        let outlives = |t: usize| {
+            Err(format!(
+                "tensor {t}, never in GDDR by the plan, outlives the capture"
+            ))
+        };
+        assert_eq!(again(f.clone(), vec![], None), outlives(0));
+        assert_eq!(again(vec![], p.clone(), None), outlives(1));
+        // Or read by the other card's E1 while the capture runs.
+        let sent = |t: usize| {
+            Err(format!(
+                "tensor {t}, never in GDDR by the plan, is moved by e1 at op 1"
+            ))
+        };
+        assert_eq!(again(f.clone(), p.clone(), Some(&t0)), sent(0));
+        assert_eq!(again(f, p, Some(&t1)), sent(1));
 
         // 2) Dropped tensor t1 leaks at op 0, resident tensor t0 leaks at op 1 via PAIR_CALL:
         //    resident() comes before dropped, so t0 at op 1 must be reported.
