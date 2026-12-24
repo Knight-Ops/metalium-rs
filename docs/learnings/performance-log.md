@@ -12,6 +12,9 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
+| [Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept](#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the WY rule's wide part an op over 120 units, its recurrence a second on 64: 2.81 -> 1.17 ms a layer; streamed norms, extra jobs' ends dealt over all units; the chunk replay 88.9 -> 81.6 ms (-8.2%) on the card clock, decode flat, bit for bit |
+| [Qwen4-35B-A3B: the fused MoE's pages dealt from the last unit, four layers, kept](#qwen4-35b-a3b-the-fused-moes-pages-dealt-from-the-last-unit-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the round's left-over pages go to the bottom rows, which GDDR serves fastest, not the top ones: the 1,024-row chunk replay 88.92 -> 87.02 ms (-2.1%), real text -1.5%, 2,048 rows -1.3%, decode unmoved |
 | [Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1) | 2026-12-23 | `rms_norm_heads` ran on `TtBackend` only, so on `Tt` q / k were copied and `rope` composed: the chunk replay 88.90 -> 86.69 ms (-2.5%), `TtBackend`'s 87.26; decode flat |
 | [Qwen4-35B-A3B: a decode step reads its chosen keys alone at any context, kept](#qwen4-35b-a3b-a-decode-step-reads-its-chosen-keys-alone-at-any-context-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | four layers' step at 131,072 positions 34.79 -> 8.55 ms, level at 9,216; the whole model's likelihood unchanged within its error |
 | [Muse Glimmer 1.5 on two cards: tensor parallel, traced, four slots](#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | 2026-12-23 | 52 layers: a chunk of 960 733 -> 508 ms, a step 82.7 -> 54.1 ms; the global attention's block shape |
@@ -623,6 +626,125 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept (2026-12-23, cards 0 and 1)
+
+The two sections below in one branch, against main (`259fc34a`, with lever 2). Performance contract, `burn_tt::Tt`, release, matmul blocks the
+same in both arms, one run an arm.
+
+**The whole model, 40 layers over two cards**, 8,192 tokens (`silicon_bench_models::qwen4_pipeline_generation_on_cards`, host clock,
+no profile, median of 5):
+
+| Chunks, cache | Main | Branch | |
+|---|--:|--:|--:|
+| 1,024 rows, 9,216 | 3,551.0 ms (`1798065047`) | **3,195.8 ms** (`1798065436`) | -10.0% |
+| 2,048 rows, 10,240 | 3,473.5 ms (`1798065785`) | **3,170.7 ms** (`1798066413`) | -8.7% |
+| a chunk of 1,024 rows, a card's 20 layers | 387-392 ms | 347-351 ms | |
+| a chunk of 2,048 rows, a card's 20 layers | 673-682 ms | 614-623 ms | |
+| a decode step (first pair / second pair) | 56.70 / 56.58 ms | 56.70 / 56.57 ms | level |
+
+The four runs wrote the same tokens. The first of each run's five prefills is slower (5.1 to 6.8 s) and is in the median's five.
+
+**Four layers on card 0**, 1,024-row chunks, card clock (`--profile`): the chunk's replay 86.31 -> **77.05 ms** (-10.7%), a decode step 8.57 ms in
+both (`1798063846`, `1798064019`).
+
+**Left to 3,000 ms:** 171 ms with 2,048-row chunks, 196 with 1,024. With 2,048 the pipeline runs five slots of ~620 ms for four chunks' work, with 1,024 nine
+of ~350 for eight, so the smaller chunk loses less to the ends and more to its own time.
+
+Gates on the joined branch: host 583 (`tt-kernels`) and 68 (`burn-tt`) unit tests; ttsim `step370`, `422`, `426`, `427`, `428`; conformance 2,975 passed, 50 expected failures, none
+unexpected; card 0, 43 of 43 (`step426`, `427`, `428`, `370`, `step305_qwen4`, the single-card `step12_mnist` tests).
+
+## Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept (2026-12-23, card 0)
+
+Levers 3A and 3C of the M2 prefill plan. Both keep every bit; only the deal and the buffering change.
+
+- **3A (`delta_blocks::delta_blocks_split`).** `delta_blocks_raw` is one job a (value head, column slice): 64 of 120
+  units for Qwen4, 32 blocks in a row on each. Only the recurrence reads the state, so the scan, decay masks, products
+  and solve are now an op of their own, an item a (value head, block) over every unit, and the recurrence a second op.
+  The tensor between them (18 tiles a block and head) is written once, 75.5 MB with a layer's 1,024 rows, and mostly read
+  by both column slices (the recurrence reads 138.4 MB). Taken from two blocks where units would stand idle; the one-stage op stays for one block and as the gate's oracle.
+- **3C (`hyper_fused::stream_norm`, `NormTail`).** `hyper_write_norm` and the grouped RMSNorm (groups of 16 tiles or
+  more) double-buffer their strips. A row's sum of squares is a left fold in tile order, so it stays on one unit; the
+  units with one job more than the others leave their last divide-and-scale strips to a second op over all units.
+
+Four layers, cache 9,216, 8,192-token prompt in 1,024-row chunks, performance contract, card 0, `--profile`, matmul
+blocks pinned and the same in every arm; base is 60f83930, order base, new, new, base:
+
+| | base (`1798058102`, `1798058434`) | new (`1798058213`, `1798058326`) | change |
+|---|---|---|---|
+| chunk replay, card clock, ms | 88.95, 88.84 | **81.65, 81.62** | **-7.26 (-8.2%)** |
+| of it, the norms alone (3C only, one run, `1798060879`) | | 86.60 | -2.30 (-2.6%) |
+| of it, the split (3A, by difference) | | | -4.97 (-5.6%) |
+| `Step(9216)` replay, card clock, ms | 8.56, 8.56 | 8.54, 8.55 | flat |
+| ops a chunk | 304 | 319 | +15 |
+| trace entries, GDDR | 4.59 M, 149.4 MB | 4.73 M, 153.9 MB | +3.1% |
+| programs copied back a replay, MB | 58.9 | 63.7 | +8.0% |
+| `delta rule WY raw`, a layer, us | 2,807 | 621 + 553 | -58% |
+| `rms_norm_grouped`, 128 jobs, us | 537 | 280 + tail | |
+
+The same 32 tokens in all five arms. The host's 8k prefill under `--profile` took 2,028 and 1,912 ms for
+base and 1,993 and 1,963 for new, one sample an arm: it spreads by more than the change, so it settles nothing. No unprofiled prefill was run.
+
+One op at a time (host clock over replayed traces, performance contract, card 0): the rule at T = 32 / 64 / 256 / 1,024 /
+2,048, one stage 134.4 / 208.3 / 699.9 / 2,674.0 / 5,291.0 us, two 138.8 / 159.9 / 434.5 / 1,242.8 / 2,375.8
+(`1798053482`). The grouped norm at [1024, 8192] in groups of 2,048: 539.9 us whole, 427.3 streamed, 353.1 with its tail
+(`1798054928`). A tail loses where no unit has a whole job (T = 512 with the write: 248.9 us
+without, 309.7 at best with), so it is not taken there.
+
+The first A/B (`1798055056`, `1798055138`) was refused at capture: an op's L1 note is taken when it is submitted, so the
+second of two ops built together had none. Both now note it after the first is submitted; the two new
+`..._below_a_region` gates failed before that and pass now.
+
+Gates: ttsim `step427_hyper_fused` 7/7, `step428_delta_wy_raw` 6/6, `step370_grouped_rms_norm` 7/7; card 0 the same three
+23/23 (`1798058059`, Qwen4's shapes included) and `step305_qwen4` 8/8 (`1798058541`). Negative controls: the tail with a
+wrong statistic, the split without its decay masks. **Kept.**
+
+## Qwen4-35B-A3B: the fused MoE's pages dealt from the last unit, four layers, kept (2026-12-23, card 0)
+
+M2 plan, lever 3B. **What was wrong:** `moe_grouped_fused` deals `ceil(t k / 32) + E` = 512 pages to 120 units in turn, so units 0-30 (and
+119, the last page's) held five and the rest four. Units are numbered from the grid's top row, and with every unit reading GDDR serves the top
+rows slowest ([operating notes](silicon-operating-notes.md#units-reading-gddr-together-are-served-unevenly-two-in-flight-evens-them-2026-10-22-cards-0-and-1)):
+over seven earlier card 0 profiles (`1797967378` to `1797993618`) a page took ~1,000 us in row 0 and ~740 in row 9. The fifth page sat on the
+slowest units. An unused page reads no weights but still gathers and tilizes its rows, runs its kernels and writes, so it costs time too.
+
+**Kept:** page `p` goes to unit `n - 1 - p % n` (`moe_fused::page_unit`). Only who does which page changes; the used pages, a prefix, stay as
+even by count as before. No tuning constant.
+
+Performance contract, four layers, `--profile`, card clock, card 0, matmul blocks pinned (the arms' choices the same), one binary a pair, one
+run an arm; median of 9 chunk replays (5 at 2,048 rows):
+
+| | In turn | From the last unit | Change |
+|---|--:|--:|--:|
+| 1,024-row chunk, cache 9,216, ms (`1798055354` / `1798055469`) | 88.92 | **87.02** | **-1.90 (-2.1%)** |
+| the same, a second pair (`1798056952` / `1798057065`) | 88.89 | 86.99 | -1.90 (-2.1%) |
+| the same, 8,192 tokens of real text (`1798055701` / `1798055818`) | 89.38 | 88.06 | -1.32 (-1.5%) |
+| the same, a second pair (`1798057413` / `1798057529`) | 89.35 | 88.01 | -1.34 (-1.5%) |
+| 2,048-row chunk, cache 10,240, ms (`1798057644` / `1798057925`) | 155.15 | 153.20 | -1.95 (-1.3%) |
+| `Step(9216)`, us (first pair) | 8,571.7 | 8,548.6 | within noise |
+| the op, one layer, us (second pair) | 4,833 | 4,474 | -359 |
+| its units' idle time (second pair) | 23.7% | 13.8% | |
+
+- **Real text has the bench prompt's skew.** Bench prompt / real text (this repository's `dataflow-compiler.md`, tokenised): the layer profiled read
+  1,302.8 / 1,302.6 MB, idle 23.7 / 23.3%, slowest unit 4,833 / 4,827 us. The skew is the grid's, not the routing's.
+- **The model said more.** A page's cost by position, held fixed, gave ~-0.85 ms a layer; the card gave about -0.47. Units contend, so moving work
+  moves the rates. The top row still ends last (4,473 us against 3,383-3,825 in rows 6-9). A deal weighted by position is worth at most
+  another ~0.17 ms a layer by the same model, under 1%, and needs constants of one grid: not built (position weights also lost at decode: H18 / X10,
+  [failed-approaches](failed-approaches.md)).
+
+**What is left needs a decision on the card (not built).** How many pages are used is known only there. Two probes, second pair's setup:
+
+| Probe | Chunk, ms | Against 86.99 |
+|---|--:|--:|
+| Pages from 384 on not dealt at all (`1798057178`; `1798055582` 84.64) | 84.71 | -2.29 (-2.6%) |
+| Pages from 384 on without their gather and tilize (`1798057292`) | 85.98 | -1.01 (-1.2%) |
+
+Both are timing probes with wrong results where more than 384 pages are used. They size the gain, not bound it: a skipped page would keep its
+credits and launches (less gain), and a layer that uses fewer than 384 pages would skip more (the one profiled used ~319, estimated from its bytes). On this commit `SKIP_IF` cannot do either. A dead skip ends only at a `CB` and refuses the `PAIR_CALL` after a page's gather list,
+`TILIZE` is not `dm::skippable`, and no compute role reads `dataflow::gate`. `perf/skip-if` (`e335d791`) has the roles' half but refuses a batch
+whose scatter writes, as `down`'s does.
+
+Gates: `the_pages_left_over_go_to_the_last_units` (host); `step426_moe_fused` 5/5 on ttsim, with its negative controls; card 0 `1798060320`, 19/19: `step426` 6/6 (120 units, bit for bit the
+unfused oracle), `step305_qwen4` 8/8, five single-card `step12_mnist` tests.
 
 ## Qwen4-35B-A3B on `Tt`: heads normed where they lie there too, four layers, kept (2026-12-23, card 1)
 
