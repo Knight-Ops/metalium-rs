@@ -8,7 +8,8 @@ use burn_tt::mesh_pair::{self, PairConfig};
 use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, Zeros};
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenerator};
 use tt_models::glimmer::checkpoint::Checkpoint;
-use tt_models::glimmer::sharded::ShardedGlimmer;
+use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
+use tt_models::glimmer::sharded::{ShardedGlimmer, STEP_ROWS};
 use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
@@ -194,6 +195,10 @@ pub struct EngineConfig {
     pub experts: Format,
     /// Requests decoded at once, each with a cache of `max_len` positions.
     pub slots: usize,
+    /// The tokens of a request a decode step checks, its last one and those the model's draft
+    /// proposes after it (`tt_models::glimmer::dflash`); `None` for no draft. The replies are as much the
+    /// model's, though not token for token those written without (`Traced::round`).
+    pub draft: Option<usize>,
     /// How prompts and replies share the cards where there are several slots.
     pub policy: Policy,
     /// Bytes of each card's GDDR to keep earlier conversations in; `None` for what is free once the
@@ -281,6 +286,17 @@ impl EngineConfig {
                     _ => "one request at a time",
                 }
             ));
+        }
+        if let Some(rows) = self.draft {
+            let most = MUSE_GLIMMER_1_5_DFLASH.block;
+            if self.model != Model::MuseGlimmer1_5 {
+                return Err(format!("{} has no draft here", self.model.name()));
+            }
+            if rows < 2 || rows > most || !STEP_ROWS.contains(&rows) {
+                return Err(format!(
+                    "a draft block of {rows} tokens: 4, 8 or {most}, the request's last one included"
+                ));
+            }
         }
         match (self.model, &self.cards) {
             (Model::MuseGlimmer1_5, Cards::Device(Topology::TensorParallel { .. })) => {}
@@ -477,13 +493,21 @@ pub fn with_decoder<R>(
 /// Muse Glimmer's traces as the scheduler drives them: one staging cache, and a cache a slot.
 struct Glimmer<'m>(Traced<'m, burn_tt::Tt>);
 
+impl Glimmer<'_> {
+    /// The tokens of a slot a round checks, where the model drafts.
+    fn block(&self) -> Option<usize> {
+        self.0.plan().rounds.first().copied()
+    }
+}
+
 impl SlotDecoder for Glimmer<'_> {
     fn slots(&self) -> usize {
         self.0.plan().slots
     }
 
     fn max_len(&self) -> usize {
-        self.0.plan().max_len
+        // A round's last draft has a row too.
+        self.0.plan().max_len - self.block().map_or(0, |r| r - 1)
     }
 
     fn chunk_rows(&self) -> usize {
@@ -536,12 +560,16 @@ impl SlotDecoder for Glimmer<'_> {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let mut picks: Vec<_> = picks
             .iter_mut()
             .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
             .collect();
-        self.0.step(tokens, positions, &mut picks)
+        if let Some(rows) = self.block() {
+            return self.0.round(rows, tokens, positions, &mut picks);
+        }
+        let next = self.0.step(tokens, positions, &mut picks)?;
+        Ok(next.into_iter().map(|t| vec![t]).collect())
     }
 }
 
@@ -583,18 +611,30 @@ pub fn with_slots<R>(
         &devices,
         std::sync::Arc::new(Ethernet),
     );
+    let model = match config.draft {
+        None => model,
+        Some(_) => {
+            let weights = Checkpoint::muse_glimmer_1_5_draft()
+                .map_err(|e| format!("loading {}'s draft: {e}", config.model.name()))?;
+            model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &weights, &card_storage())
+        }
+    };
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let chunks = config.chunks.as_deref().unwrap_or(&[960]);
-    let plan = Plan::for_context(config.max_len, config.slots, chunks);
+    let plan = Plan {
+        rounds: config.draft.into_iter().collect(),
+        ..Plan::for_context(config.max_len, config.slots, chunks)
+    };
     let g = Traced::new(&model, &plan).map_err(|e| format!("building the traces: {e}"))?;
+    let g = Glimmer(g);
     let ready = Ready {
-        max_len: plan.max_len,
+        max_len: g.max_len(),
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
         kept: 0,
     };
-    Ok(f(&Glimmer(g), ready))
+    Ok(f(&g, ready))
 }
 
 /// Start the engine on its own thread, and wait until its traces are built.
@@ -652,6 +692,7 @@ mod tests {
             chunks: None,
             experts: Format::Bfp8,
             slots: 1,
+            draft: None,
             policy: Policy::default(),
             keep: None,
         };
@@ -674,6 +715,7 @@ mod tests {
                 chunks,
                 experts: Format::Bfp4,
                 slots: model.default_slots(),
+                draft: None,
                 policy: Policy::default(),
                 keep: None,
             }
@@ -730,6 +772,7 @@ mod tests {
                 max_len: model.default_max_len(),
                 experts: Format::Bfp8,
                 slots: model.default_slots(),
+                draft: None,
                 policy: Policy::default(),
                 keep: None,
             };

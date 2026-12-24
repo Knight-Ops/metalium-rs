@@ -220,8 +220,8 @@ two-card time**, then ~20 min a run. `step12_mnist` is not needed unless backend
 2. **Phase 2 is scoped to 128k context.** 1M waits for G2 (the ring KV cache) and G3 (long chunked
    traces). *Superseded 2026-12-23: the owner asked for at least 256k, several users, `tt-serve`.*
 3. **The DFlash-2 drafter** (`meta-models/Muse-Glimmer-1.5-30B-assistant`, a 5-layer
-   Qwen3-architecture model, BF16 5.5 GB) **is a later, separate lane**, as Inkling's DSpark. It is
-   noted here only.
+   Qwen3-architecture model, BF16 5.5 GB) **is a later, separate lane**, as Inkling's DSpark. *Its
+   host side is done, 2026-12-23: [muse-glimmer-dflash2.md](muse-glimmer-dflash2.md).*
 4. **The agreement record uses the other models' prompt set** (`PROMPT_SET` of the reference
    scripts, `prompt_sets/*.rs`: the capital of France, a Fibonacci function, 17 x 24, a hash table
    for a beginner) with `reasoning_effort="low"`.

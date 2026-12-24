@@ -855,7 +855,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
                     model.chunk_from(enter, start, last, rows.clone(), len, cache)
                 }
                 Key::Step(len) => model.step_from(enter, start, rows.clone(), len, cache),
-                Key::Fresh | Key::CatchUp => unreachable!("not a pass"),
+                Key::Check { .. } | Key::Round { .. } | Key::Fresh | Key::CatchUp => {
+                    unreachable!("not a pass of a pipeline")
+                }
             }
         };
         for &key in &keys {

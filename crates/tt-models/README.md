@@ -17,6 +17,8 @@ cargo xtask fetch-weights --model qwen3.5-4b   # rungs 5-7 only by name (on_requ
 cargo xtask fetch-weights --model qwen4-35b-a3b  # rung 8, 60.2 GB (on_request)
 cargo xtask fetch-weights --model muse-glimmer-1.5  # 59.6 GB (on_request; two cards,
                                                  # docs/plans/muse-glimmer.md)
+cargo xtask fetch-weights --model muse-glimmer-1.5-assistant  # 5.5 GB (on_request; its drafter,
+                                                 # docs/plans/muse-glimmer-dflash2.md)
 ```
 
 Every file is pinned in `PINS.toml` (`[weights]`) by Hugging Face commit, length and SHA-256, and

@@ -3,7 +3,7 @@
 //! (docs/plans/muse-glimmer.md).
 //!
 //! `cargo xtask bench --release --filter glimmer_reads_a_prompt_that_fills_its_caches`, on both cards.
-//! `TT_GEN_MAX_LEN` (262144) positions, `TT_GEN_SLOTS` (4). The filler is this repository's performance log.
+//! `TT_GEN_MAX_LEN` (262144) positions, `TT_GEN_SLOTS` (4), `TT_GEN_DRAFT` (none) tokens a drafted round. The filler is this repository's performance log.
 
 #![cfg(feature = "silicon")]
 
@@ -81,8 +81,11 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             chunks: Some(vec![128, 960]),
             experts: tt_models::quant::Format::Bfp8,
             slots: env("TT_GEN_SLOTS", m.default_slots()),
-            policy: Default::default(),
+            draft: std::env::var("TT_GEN_DRAFT")
+                .ok()
+                .map(|v| v.parse().unwrap()),
             keep: None,
+            policy: Default::default(),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
         with_slots(&config, |g, ready| {
@@ -143,7 +146,9 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             // Every slot goes on from the whole prompt, so a step reads four full caches.
             let mut reply = vec![first.unwrap()];
             let mut times = Vec::new();
-            while reply.len() < REPLY && !text.stops().contains(&(*reply.last().unwrap() as u32)) {
+            let ended = |r: &[i32]| r.iter().position(|&t| text.stops().contains(&(t as u32)));
+            // A pass may write several tokens, and past the last one it drafts.
+            while reply.len() + 16 < REPLY && ended(&reply).is_none() {
                 let at = prompt.len() + reply.len() - 1;
                 let mut draws = vec![Draws::new(0); g.slots()];
                 let mut picks: Vec<_> = draws
@@ -165,18 +170,21 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                     .unwrap();
                 times.push(t.elapsed().as_secs_f64() * 1e3);
                 assert!(
-                    next.iter().all(|&t| t == next[0]),
+                    next.iter().all(|t| *t == next[0]),
                     "slots that hold the same go on alike: {next:?}"
                 );
-                reply.push(next[0]);
+                reply.extend(&next[0]);
             }
+            let passes = times.len();
             report(
                 &format!("{name}, decode step, every slot full"),
                 "ms",
                 "host",
                 Stats::of(times),
             );
-            let ids: Vec<u32> = reply.iter().map(|&t| t as u32).collect();
+            println!("WROTE {} tokens in {passes} passes", reply.len() - 1);
+            let end = ended(&reply).map_or(reply.len(), |i| i + 1);
+            let ids: Vec<u32> = reply[..end].iter().map(|&t| t as u32).collect();
             let answer = text.decode(&ids).unwrap();
             println!("ANSWER {answer:?}");
             for (at, _, word) in FACTS {

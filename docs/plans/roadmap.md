@@ -246,6 +246,12 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         reference's tokens; acceptance measured on burn-flex (no cards).
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
+  - [x] **Muse Glimmer 1.5's DFlash-2 draft on the host** ([muse-glimmer-dflash2.md](muse-glimmer-dflash2.md), 2026-12-23):
+        pinned, `tt_models::glimmer::dflash`, equal to the authors' code on real features, and `glimmer-acceptance`, which
+        replays a transcript's rounds from one target pass. 4.5 tokens a pass at block 16 over 112 tokens: too few to
+        decide on.
+  - [ ] **Glimmer's acceptance over long transcripts from the cards, and the cost of a 16-row step.** The two decide
+        whether its card side is built.
 - [x] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md)): on two cards, tensor parallel, BFP8,
   served by `tt-serve` to four users of 262,144 positions each (2026-12-23). GQA attends without copying K/V, sliding
   layers keep a ring. Conversations taking turns go on from their slots. A prompt of 261,603 tokens is read in 181.5 s and

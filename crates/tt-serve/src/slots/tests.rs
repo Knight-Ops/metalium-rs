@@ -102,6 +102,8 @@ struct Script {
     /// Calls that fail.
     fail: Vec<usize>,
     bug: Option<Bug>,
+    /// The tokens of a slot a step checks: the one fed and those drafted after it, some of them wrong.
+    block: usize,
 }
 
 impl Script {
@@ -120,6 +122,7 @@ impl Script {
             acts: RefCell::default(),
             fail: Vec::new(),
             bug: None,
+            block: 1,
         }
     }
 
@@ -153,7 +156,8 @@ impl SlotDecoder for Script {
         self.slots.borrow().len()
     }
     fn max_len(&self) -> usize {
-        self.max_len
+        // A step's last draft has a row too.
+        self.max_len - (self.block - 1)
     }
     fn chunk_rows(&self) -> usize {
         self.chunk_rows
@@ -274,7 +278,7 @@ impl SlotDecoder for Script {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let live: Vec<bool> = picks.iter().map(Option::is_some).collect();
         let fed = live.iter().zip(positions).map(|(&l, &p)| l.then_some(p));
         let failed = self.call(Call::Step(fed.collect()), STEP);
@@ -313,13 +317,41 @@ impl SlotDecoder for Script {
             for s in (0..n).filter(|&s| !live[s]) {
                 one[0][positions[s]] = tokens[s];
             }
-            return self.choose(&slots, positions, picks);
+            let next = self.choose(&slots, positions, picks)?;
+            return Ok(next.into_iter().map(|t| vec![t]).collect());
         }
-        self.choose(caches, positions, picks)
+        let first = self.choose(caches, positions, picks)?;
+        let slots = first.into_iter().zip(picks).enumerate();
+        Ok(slots
+            .map(|(s, (first, pick))| self.drafted(&mut caches[s], positions[s], first, pick))
+            .collect())
     }
 }
 
 impl Script {
+    /// What a slot whose token at `at` is followed by `first` goes on with: as many of the drafts as
+    /// are right, each written after it, and the token after them. A wrong draft and the rows after it
+    /// stay in the cache.
+    fn drafted(
+        &self,
+        rows: &mut [i32],
+        at: usize,
+        first: i32,
+        pick: &mut Option<Pick<'_>>,
+    ) -> Vec<i32> {
+        let mut next = vec![first];
+        let mut right = true;
+        for at in at + 1..at + self.block {
+            let last = next[next.len() - 1];
+            right &= at % 5 != 0;
+            rows[at] = if right { last } else { last + 1 };
+            if let (true, Some(pick)) = (right, pick.as_mut()) {
+                next.push(next_token(&rows[..=at], pick));
+            }
+        }
+        next
+    }
+
     fn choose(
         &self,
         caches: &[Vec<i32>],
@@ -495,6 +527,22 @@ fn many_requests_at_once_get_the_replies_each_gets_alone() {
                 for (a, got) in asks.iter().zip(got) {
                     assert_eq!(got, alone(a, 128), "{slots} slots, {stagings:?}: {a:?}");
                 }
+                // And from a decoder that drafts, in fewer steps.
+                let mut drafts = Script::new(slots, 8, stagings, 128);
+                drafts.block = 4;
+                let got = serve(&drafts, &asks, Policy::new(share).unwrap());
+                for (a, got) in asks.iter().zip(got) {
+                    assert_eq!(got, alone(a, 125), "{slots} slots, drafting: {a:?}");
+                }
+                let steps = |d: &Script| {
+                    let calls = d.calls.borrow();
+                    calls.iter().filter(|c| matches!(c, Call::Step(_))).count()
+                };
+                // Every fifth position's draft is wrong, so a reply's five tokens between two of them take
+                // two steps, and its two ends at most one more each: with replies of 20 tokens and more,
+                // at most three steps for what took five.
+                let (drafted, plain) = (steps(&drafts), steps(&d));
+                assert!(5 * drafted <= 3 * plain, "{drafted} steps against {plain}");
                 let most = d.calls.borrow().iter().fold(0, |m, c| match c {
                     Call::Step(fed) => m.max(fed.iter().flatten().count()),
                     _ => m,
@@ -624,8 +672,18 @@ fn conversations_taking_turns_go_on_from_the_prompts_kept() {
 /// Talks of 20 tokens or so, a turn each in the order `turns` over two slots that keep what they hold:
 /// how many replies were not [`alone`]'s, and each turn's calls. A turn goes on from its talk's reply.
 fn talk(turns: &[usize], bug: Option<Bug>, fail: Vec<usize>) -> (usize, Vec<Vec<Call>>) {
+    talk_by(1, turns, bug, fail)
+}
+
+/// [`talk`] with a decoder whose steps check `block` tokens a slot.
+fn talk_by(
+    block: usize,
+    turns: &[usize],
+    bug: Option<Bug>,
+    fail: Vec<usize>,
+) -> (usize, Vec<Vec<Call>>) {
     let mut d = Script::new(2, 8, &[256], 256);
-    (d.keeps, d.bug, d.fail) = (true, bug, fail);
+    (d.keeps, d.bug, d.fail, d.block) = (true, bug, fail, block);
     let now = || d.clock.get();
     let mut s = Scheduler::new(&d, Policy::default(), &now);
     let mut talks: Vec<Ask> = (0..3)
@@ -688,10 +746,17 @@ fn conversations_taking_turns_go_on_from_their_slots() {
     let reloads: Vec<usize> = calls.iter().map(|c| reloads(c)).collect();
     assert_eq!(reloads, [0, 0, 1, 1, 1, 0, 1, 0]);
 
+    // Drafting, whose steps leave refused tokens in the slots, live and idle: the same turns.
+    let (wrong, drafted) = talk_by(4, &[0, 1, 0, 1, 1, 2, 1, 0], None, Vec::new());
+    assert_eq!(wrong, 0);
+    assert!(starts(&drafted[2])[0] >= 24 && starts(&drafted[4])[0] >= 40);
+
     // The controls: a slot not kept, and another copied back.
     for bug in [Bug::DummyInAKeptSlot, Bug::ReloadElsewhere] {
-        let (wrong, _) = talk(&[0, 1, 0, 1], Some(bug), Vec::new());
-        assert!(wrong > 0, "{bug:?} was not seen");
+        for block in [1, 4] {
+            let (wrong, _) = talk_by(block, &[0, 1, 0, 1], Some(bug), Vec::new());
+            assert!(wrong > 0, "{bug:?} was not seen, {block} tokens a step");
+        }
     }
 }
 

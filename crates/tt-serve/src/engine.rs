@@ -246,7 +246,7 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let [Some(pick)] = picks else {
             return Err(GenerateError::Refused("a step of no sequence".into()));
         };
@@ -254,7 +254,7 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
             sampler: pick.sampler,
             draws: &mut *pick.draws,
         };
-        Ok(vec![self.0.next(tokens[0], positions[0], pick)?])
+        Ok(vec![vec![self.0.next(tokens[0], positions[0], pick)?]])
     }
 }
 
