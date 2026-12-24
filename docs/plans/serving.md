@@ -139,6 +139,15 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     `step388_layer_pipeline`'s `.._goes_on_from_the_last_one_bit_for_bit`, `silicon_serve`'s second turns).
     On the cards, at 9,216 positions or fewer: Qwen4's second turn of 1,398 tokens has its first token after 0.84 s, read
     from position 1,024, against 2.48 s from 0 (`1798075476`); SmolLM2-1.7B's of 202 tokens, 0.08 s from 64 against 0.11.
+    Served live at 131,072 positions (chunks of 1,024, performance contract, greedy; one run, 2026-12-24), the first text of
+    three turns and of the third read again from 0 after another conversation, whose reply was the same:
+
+    | Tokens sent | Turn 1 | Turn 2 | Turn 3 | Turn 3 from 0 |
+    |---|--:|--:|--:|--:|
+    | 8,039 / 8,068 / 8,087 | 6.57 s | 2.08 s | 1.06 s | 5.68 s |
+    | 100,039 / 100,068 / 100,086 | 49.55 s | 1.23 s | 1.23 s | 49.51 s |
+
+    The server's first two prompts were each about a second slower than the same work later; why was not looked into.
   - [ ] **Several conversations kept, the least recently used dropped first** (owner, 2026-12-24: at least as many as the
     users served; before Qwen4's slots, in the loop, for every model). The intent: a conversation is saved by the
     positions it uses, not the context configured; the limit is memory, not a count, and a server that could not keep one
