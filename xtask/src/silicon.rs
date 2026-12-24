@@ -756,6 +756,8 @@ pub const SMOKE: &[&str] = &[
     "step397_attention_bounded::",
     // Muse Glimmer 1.5: its first layers against burn-flex, both halves on one card.
     "step398_glimmer::the_first_layers_on_one_card",
+    // Its traced chunk with the products streaming their weights and without: the same logits.
+    "step398_glimmer::a_chunk_s_streamed",
     "step399_sum_norm_add::",
     // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
     "step406_stacked_rows::",
