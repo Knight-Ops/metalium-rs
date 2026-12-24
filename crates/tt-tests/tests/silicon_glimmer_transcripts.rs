@@ -113,7 +113,7 @@ fn replies(
         let next = g.step(&tokens, &positions, &mut picks).unwrap();
         for (o, t) in out.iter_mut().zip(next) {
             if live(o) {
-                o.push(t);
+                o.extend(t);
             }
         }
     }
@@ -134,6 +134,7 @@ fn glimmer_writes_transcripts() {
             chunks: Some(vec![128, 960]),
             experts: tt_models::quant::Format::Bfp8,
             slots: m.default_slots(),
+            draft: None,
             policy: Default::default(),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();

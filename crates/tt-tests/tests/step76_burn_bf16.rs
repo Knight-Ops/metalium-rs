@@ -829,6 +829,17 @@ fn ops_with_a_named_result_are_their_compositions_bit_for_bit() {
                 jobs.push((rows, "silu_mul_as", a, b));
             }
 
+            // Of BF16 operands (a product's BF16 `gate | up`): the F32 op of them widened.
+            let half = [&gate, &up].map(|t| t.clone().cast(FloatDType::BF16));
+            let named = burn_tt::silu_mul_as(&half[0], &half[1], DType::BF16).unwrap();
+            let [g, u] = half.map(|t| t.cast(FloatDType::F32));
+            let composed = (silu(g) * u).cast(FloatDType::BF16);
+            assert_eq!(
+                bits(named.into_data()),
+                bits(composed.into_data()),
+                "silu_mul_as of BF16, {rows} rows"
+            );
+
             let h = burn_tt::rms_norm_as(&x, &gamma, 1e-5, DType::BF16).unwrap();
             let named = burn_tt::matmul_as(&h, &w, DType::F32).unwrap();
             let composed = h

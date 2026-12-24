@@ -39,6 +39,9 @@ OPTIONS:
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
   --slots <n>          requests decoded at once, each with the whole context (muse-glimmer: 4;
                        the other models serve one at a time)
+  --draft <n>          muse-glimmer's replies by its draft model, n (4, 8 or 16) tokens a request a
+                       decode step, the ones it proposes checked by the model: the same replies in
+                       fewer steps (needs `fetch-weights --model muse-glimmer-1.5-assistant`)
   --decode-share <x>   the share of the cards' time replies keep while a prompt is read, 0 to 0.9
                        (0.5; with several slots)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
@@ -70,6 +73,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut chunks = None;
     let mut experts = Format::Bfp8;
     let mut slots = None;
+    let mut draft = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let list = |v: &str| -> Result<Vec<usize>, String> {
@@ -110,6 +114,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 let v = value()?;
                 slots = Some(v.parse().map_err(|_| format!("--slots {v}: a count"))?);
             }
+            "--draft" => {
+                let v = value()?;
+                draft = Some(v.parse().map_err(|_| format!("--draft {v}: a count"))?);
+            }
             "--decode-share" => {
                 let v = value()?;
                 let share = v
@@ -138,6 +146,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         chunks,
         experts,
         slots: slots.unwrap_or(model.default_slots()),
+        draft,
         policy,
     }
     .with_whole_chunks();

@@ -147,16 +147,17 @@ pub trait SlotDecoder {
     /// With one slot, the staging cache may be the slot's own cache and this do nothing: a prompt
     /// holds its slot from its first chunk, so the slot is then never live during a chunk.
     fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError>;
-    /// Feed `tokens[s]` at `positions[s]` to every slot `s`, and return each slot's next token,
-    /// chosen by `picks[s]`. A slot whose pick is `None` is idle: its cache may be written at the
-    /// position given, and its returned token is ignored. A step writes to no
-    /// staging cache (but see [`Self::commit`] for one slot).
+    /// Feed `tokens[s]` at `positions[s]` to every slot `s`, and return the tokens that follow it in
+    /// each, at least one, chosen by `picks[s]`, a draw a token. Where there are several (a decoder that
+    /// drafts), the slot has been fed all of them but the last. A slot whose pick is `None` is idle: its
+    /// cache may be written from the position given on, and what is returned for it is ignored. A step
+    /// writes to no staging cache (but see [`Self::commit`] for one slot).
     fn step(
         &self,
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError>;
+    ) -> Result<Vec<Vec<i32>>, GenerateError>;
 }
 
 /// Where an idle slot's dummy token is written. An idle slot is retired, or reserved for a prompt
@@ -523,7 +524,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         });
     }
 
-    /// One token of every live request.
+    /// One step of every live request: a token, or as many as the decoder drafted right.
     fn step(&mut self) {
         let t0 = (self.now)();
         let n = self.live.len();
@@ -542,17 +543,25 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             .collect();
         let next = self.decoder.step(&tokens, &positions, &mut picks);
         drop(picks);
-        let next = next.and_then(|v| match v.len() {
-            got if got == n => Ok(v),
-            got => Err(GenerateError::Refused(format!(
-                "a step of {n} slots gave {got} tokens"
-            ))),
+        let next = next.and_then(|v| {
+            let each = v.iter().zip(&self.live);
+            let none = each.filter(|(v, l)| l.is_some() && v.is_empty()).count();
+            match v.len() {
+                got if got == n && none == 0 => Ok(v),
+                got => Err(GenerateError::Refused(format!(
+                    "a step of {n} slots gave {got} slots' tokens, {none} of them none"
+                ))),
+            }
         });
         self.turns += 1;
         for s in (0..n).filter(|&s| self.live[s].is_some()) {
             self.used[s] = self.turns;
             match &next {
-                Ok(_) if self.decoder.keeps_slots() => self.kept[s].push(tokens[s]),
+                Ok(next) if self.decoder.keeps_slots() => {
+                    self.kept[s].push(tokens[s]);
+                    // Those after the reply's end too: they were fed.
+                    self.kept[s].extend(&next[s][..next[s].len() - 1]);
+                }
                 // Nothing says what a failed step wrote.
                 _ => self.kept[s].clear(),
             }
@@ -563,12 +572,12 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         }
         match next {
             Ok(next) => {
-                for (l, token) in self.live.iter_mut().zip(next) {
-                    // Those that end here leave their slots.
-                    l.take_if(|l| !l.request.take(token));
+                for (l, next) in self.live.iter_mut().zip(next) {
+                    // Those that end here leave their slots, and what was chosen after their end.
+                    l.take_if(|l| !next.iter().all(|&token| l.request.take(token)));
                     if let Some(l) = l {
-                        l.token = token;
-                        l.position += 1;
+                        l.token = next[next.len() - 1];
+                        l.position += next.len();
                     }
                 }
             }

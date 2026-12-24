@@ -58,6 +58,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         chunks: Some(chunks.to_vec()),
         experts: Format::Bfp8,
         slots: 1,
+        draft: None,
         policy: Default::default(),
     }
 }
@@ -528,6 +529,8 @@ fn glimmer_serves_four_users_on_two_cards() {
         let m = Model::MuseGlimmer1_5;
         let config = EngineConfig {
             slots: m.default_slots(),
+            // `TT_DRAFT`: the tokens a slot of a step that drafts.
+            draft: std::env::var("TT_DRAFT").ok().map(|v| v.parse().unwrap()),
             ..config(m, m.default_cards(), 8640, &[128, 960])
         };
         let users = config.slots;

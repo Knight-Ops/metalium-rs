@@ -14,15 +14,14 @@
 
 use std::ops::Range;
 
-use burn::tensor::activation::silu;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
 use burn_tt::{BoundedBias, BoundedKeys};
 
 use super::super::dflash::DFlashConfig;
 use super::{
-    bounded, cast, product, product_as, share, split, Index, Pass, ScaledNorm, ShardedCache,
-    ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
+    bounded, cast, product, product_as, share, split, swiglu, Index, Pass, ScaledNorm,
+    ShardedCache, ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
 };
 use crate::rope::Rope;
 
@@ -46,6 +45,7 @@ struct DraftLayer<B: Backend> {
     /// `k | v`, of the block's rows and of the context's.
     kv: Tensor<B, 2>,
     o: Tensor<B, 2>,
+    /// Its gains with the scores' `1 / sqrt(head_dim)`.
     q_norm: ScaledNorm<B>,
     k_norm: ScaledNorm<B>,
     mlp_norm: ScaledNorm<B>,
@@ -65,6 +65,9 @@ struct DraftShard<B: Backend> {
     spread: Tensor<B, 2>,
     /// The selector's projection, `[hidden, rank]`, and its codebooks, `[vocab, rank]`.
     selector: Tensor<B, 2>,
+    /// What makes the places [`largest`] gives in the shard's part of the vocabulary places in the
+    /// whole: zeros for the values, the part's first token for the places, `[1, 2 candidates]`.
+    starts: Tensor<B, 2>,
     before: Tensor<B, 2>,
     after: Tensor<B, 2>,
 }
@@ -245,6 +248,12 @@ impl<B: Backend> DraftShard<B> {
             (storage.matrix)(joined(parts, inputs))
         };
         let norm = |name: &str| ScaledNorm::new(weights.vector(name), cfg.eps, device);
+        // The scores' `1 / sqrt(d)` lies in the queries' gains: attention then scales by 1, as the
+        // target's does, and the card's op takes its mask.
+        let scaled = |name: &str| {
+            let gains = weights.vector(name).into_iter();
+            gains.map(|g| g * (d as f32).powf(-0.5)).collect()
+        };
         let (q, kv) = (share(cfg.heads * d, i, n), share(cfg.kv_heads * d, i, n));
         let ff = share(cfg.ff, i, n);
         let layers = (0..cfg.layers).map(|l| {
@@ -262,7 +271,7 @@ impl<B: Backend> DraftShard<B> {
                     0..h,
                 ),
                 o: matrix(&[(&at("self_attn.o_proj"), 0..h)], q.clone()),
-                q_norm: norm(&at("self_attn.q_norm")),
+                q_norm: ScaledNorm::new(scaled(&at("self_attn.q_norm")), cfg.eps, device),
                 k_norm: norm(&at("self_attn.k_norm")),
                 mlp_norm: norm(&at("post_attention_layernorm")),
                 mlp_conv: conv("mlp_conv"),
@@ -293,16 +302,39 @@ impl<B: Backend> DraftShard<B> {
                 &[("candidate_selector.hidden_projection", 0..cfg.rank)],
                 0..h,
             ),
+            starts: {
+                let first = (i * cfg.vocab / n) as f32;
+                let row = [0.0, first].map(|x| vec![x; cfg.candidates]).concat();
+                let row = TensorData::new(row, [1, 2 * cfg.candidates]);
+                Tensor::from_data(row, (device, DType::F32))
+            },
             before: book("predecessor_codebook"),
             after: book("successor_codebook"),
         }
     }
 }
 
-/// Each row's `k` largest of `y`: their values and places, in no order a caller may rely on.
-fn largest<B: Backend>(y: Tensor<B, 2>, k: usize) -> (Tensor<B, 2>, Tensor<B, 2, Int>) {
-    let at = burn_tt::top_k_ids(&y, k).unwrap_or_else(|| y.clone().topk_with_indices(k, 1).1);
-    (y.gather(1, at.clone()), at)
+/// Each row's `k` largest of `y`, best first, and after them their places as numbers: `[rows, 2 k]`.
+fn largest<B: Backend>(y: Tensor<B, 2>, k: usize) -> Tensor<B, 2> {
+    let one = (k == burn_tt::TOP_PAIRS).then(|| burn_tt::top_k_pairs(&y));
+    one.flatten().unwrap_or_else(|| {
+        let (values, at) = y.topk_with_indices(k, 1);
+        Tensor::cat(vec![values, at.float().cast(DType::F32)], 1)
+    })
+}
+
+/// The `k` largest of all of `parts`' ([`largest`]'s results side by side), in its form.
+fn largest_of<B: Backend>(parts: Tensor<B, 2>, k: usize) -> Tensor<B, 2> {
+    let n = parts.dims()[1] / (2 * k);
+    let one = (k == burn_tt::TOP_PAIRS).then(|| burn_tt::top_k_of_pairs(&parts));
+    one.flatten().unwrap_or_else(|| {
+        let pick = |from: usize| {
+            let each = (0..n).map(|c| parts.clone().narrow(1, 2 * k * c + from, k));
+            Tensor::cat(each.collect(), 1)
+        };
+        let (values, at) = pick(0).topk_with_indices(k, 1);
+        Tensor::cat(vec![values, pick(k).gather(1, at)], 1)
+    })
 }
 
 impl<B: Backend> ShardedDraft<B> {
@@ -365,7 +397,7 @@ impl<B: Backend> ShardedCache<B> {
         let rows = ix.column.clone().narrow(0, 0, ring).expand([ring, m]);
         // How long before the block's last row a ring's was written: since the sequence began, and
         // less than a window before the row that asks.
-        let age = (last.clone().expand([ring, m]) - rows).remainder_scalar(ring as i64);
+        let age = self.ages(last.clone(), rows);
         let within = last.clone() - own + (window as i64 - 1);
         let oldest = last.clone().mask_where(within.clone().lower(last), within);
         BoundedBias::Tile(self.bias(age.greater(oldest.expand([ring, m]))))
@@ -548,7 +580,7 @@ impl<B: Backend> ShardedGlimmer<B> {
                     None => q,
                 };
                 let bias = Some(bias.clone());
-                let y = bounded(q, &[BoundedKeys { k, v, bias }], (d as f32).powf(-0.5));
+                let y = bounded(q, &[BoundedKeys { k, v, bias }], 1.0);
                 let y = y.narrow(2, 0, groups * r);
                 let y = y.reshape([n, draft.q, r, d]).swap_dims(1, 2);
                 let y = cast(y.reshape([1, m, draft.q * d]), self.operand);
@@ -568,11 +600,8 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let conv = &layer.mlp_conv;
                 let c = product(cast(x.clone(), self.operand), &conv.projection);
                 let x = conv.filter(&shard.spread, blocks[s], x, &c, 0);
-                let gate_up = product(cast(x, self.operand), &layer.gate_up);
-                let ff = gate_up.dims()[2] / 2;
-                let [gate, up] = split(gate_up, [ff, ff]);
-                let y = cast(silu(gate) * up, self.operand);
-                parts.push(product_as(y, &layer.down, self.operand));
+                let x = cast(x, self.operand);
+                parts.push(swiglu(x, &layer.gate_up, &layer.down, self.operand));
                 coefficients.push(c);
             }
             for (s, y) in summed(parts).into_iter().enumerate() {
@@ -590,9 +619,13 @@ impl<B: Backend> ShardedGlimmer<B> {
             let y = product(x.clone(), &self.shards[s].head);
             hidden.push(product(x, &draft.shards[s].selector));
             let part = y.dims()[2];
-            let (values, ids) = largest(y.reshape([m, part]), k);
-            let ids = ids.float().cast(DType::F32) + (s * part) as f32;
-            Tensor::cat(vec![values, ids], 1).reshape([1, m, 2 * k])
+            let best = largest(y.reshape([m, part]), k);
+            // Places in the whole vocabulary: the first shard's are already.
+            let best = match self.of {
+                1 => best,
+                _ => best + draft.shards[s].starts.clone(),
+            };
+            best.reshape([1, m, 2 * k])
         });
         let parts = parts.collect();
         let all = match self.of {
@@ -605,18 +638,11 @@ impl<B: Backend> ShardedGlimmer<B> {
             .enumerate()
             .map(|(s, (all, h))| {
                 let all = all.reshape([m, 2 * k * self.of]);
-                let pick = |from: usize| {
-                    let each = (0..self.of).map(|c| all.clone().narrow(1, 2 * k * c + from, k));
-                    Tensor::cat(each.collect(), 1)
+                let best = match self.of {
+                    1 => all,
+                    _ => largest_of(all, k),
                 };
-                let (values, ids) = (pick(0), pick(k));
-                let (values, ids) = match self.of {
-                    1 => (values, ids),
-                    _ => {
-                        let (values, at) = largest(values, k);
-                        (values, ids.gather(1, at))
-                    }
-                };
+                let (values, ids) = (best.clone().narrow(1, 0, k), best.narrow(1, k, k));
                 draft.shards[s].walk(cfg, blocks[s], last[s].clone(), values, ids.int(), h)
             });
         let tokens = tokens.collect();

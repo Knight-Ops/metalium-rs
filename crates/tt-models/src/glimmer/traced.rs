@@ -601,6 +601,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(())
     }
 
+    /// The positions a slot's pass writes: a step's one, or a round's.
+    fn step_rows(&self) -> usize {
+        self.plan.rounds.iter().copied().max().unwrap_or(1)
+    }
+
     /// Where a prompt may start that shares its first `common` tokens with the `held` of `slot`, whose
     /// idle steps were given the position after them: where the slot's own rings allow
     /// ([`Plan::resumes`]), or those its prompt left.
@@ -610,7 +615,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             self.plan.resumes(config, written, common)
         };
         let prompt = self.prompts[slot].get();
-        of(held + 1, common).max(of(prompt, common.min(prompt)))
+        of(held + self.step_rows(), common).max(of(prompt, common.min(prompt)))
     }
 
     /// `slot`'s sequence of `held` tokens copied into the staging cache for a prompt that starts at
@@ -618,7 +623,10 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     pub fn reload(&self, slot: usize, held: usize, at: usize) -> Result<(), GenerateError> {
         if self.sets.len() > 1 {
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
-            let own = self.plan.resumes(self.model.config(), held + 1, at) == at;
+            let own = self
+                .plan
+                .resumes(self.model.config(), held + self.step_rows(), at)
+                == at;
             let from_own = |i: usize| own || !self.slides(i);
             copy_block(&slots, slot, &staged, from_own, Way::Out)?;
             if !own {

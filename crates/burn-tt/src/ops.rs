@@ -2645,11 +2645,17 @@ pub mod float {
             );
         }
         // Up to a tile row of rows along their last dimension (a decode step's logits, or a
-        // batch's, `[n <= 32, vocab]`): one native op (`Session::argmax_row`), each row's choice
+        // batch's, `[n <= 32, vocab]`), or any number of short ones: one native op
+        // (`Session::argmax_row`), each row's choice
         // the composition's below. An argmin is the argmax of the negation, which keeps both the
         // ties and the NaNs where they were.
-        let row =
-            (shape.len() == 1 || (shape.len() == 2 && shape[0] <= 32)) && dim + 1 == shape.len();
+        let row = match shape[..] {
+            [_] => true,
+            [rows, cols] => {
+                dim == 1 && (rows <= 32 || cols <= 32 * tt_kernels::tensor::ARGMAX_RUN_MAX)
+            }
+            _ => false,
+        };
         if row && ARGMAX_ROW.load(std::sync::atomic::Ordering::Relaxed) {
             let device = tensor.device;
             let tensor = if minimum { float_neg(tensor) } else { tensor };
@@ -2666,6 +2672,17 @@ pub mod float {
                 burn_backend::Shape::from(output),
                 DType::I32,
             );
+        }
+        // More long rows than a tile row: a tile row at a time, each read where it lies.
+        if ARGMAX_ROW.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(shape[..], [rows, _] if rows > 32 && dim == 1)
+        {
+            let parts = (0..shape[0]).step_by(32).map(|first| {
+                let end = shape[0].min(first + 32);
+                let rows = [(first..end).into(), (0..shape[1]).into()];
+                argextreme(float_slice(tensor.clone(), &rows), 1, out_dtype, minimum)
+            });
+            return super::int::int_cat(parts.collect(), 0);
         }
         if shape.len() > 2 {
             let packed = pack_axis(&tensor, dim).unwrap_or_else(|| fail(op, context(&tensor)));

@@ -553,6 +553,16 @@ impl<B: Backend> ShardedCache<B> {
         held.mask_fill(unwritten, i32::MAX as i64)
     }
 
+    /// `(last - row) mod ring` for the ring's rows `rows` (`[ring, m]`) and positions `last`
+    /// (`[1, m]`): how long before each the row was written. A remainder of the positions alone, then
+    /// a turn of the ring where the row comes after: a remainder of every element is a slow op.
+    fn ages(&self, last: Tensor<B, 2, Int>, rows: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
+        let ring = self.ring as i64;
+        let apart = last.remainder_scalar(ring).expand(rows.dims()) - rows;
+        let after = apart.clone().lower_elem(0);
+        apart.clone().mask_where(after, apart.add_scalar(ring))
+    }
+
     /// [`BOUNDED_MASKED`] where `hidden`, zero elsewhere.
     fn bias(&self, hidden: Tensor<B, 2, Bool>) -> Tensor<B, 2> {
         let dims = hidden.dims();
@@ -579,7 +589,7 @@ impl<B: Backend> ShardedCache<B> {
         // sequence began. What the step's later rows wrote is a ring less a few rows old, which no
         // window reaches ([`ShardedGlimmer::step`]'s check).
         let ring = self.ring;
-        let age = (own.clone().expand([ring, m]) - rows(ring)).remainder_scalar(ring as i64);
+        let age = self.ages(own.clone(), rows(ring));
         let oldest = own.clamp_max(self.window as i64 - 1).expand([ring, m]);
         let fill = ix.fills.iter().find(|f| f.0 == r).map(|f| f.1.clone());
         let seen = |hidden| Seen::Stepped {
@@ -829,15 +839,26 @@ impl<B: Backend> ShardLayer<B> {
 
     /// The shard's part of the MLP's output for the normed stream `h`.
     fn mlp_part(&self, h: Tensor<B, 3>, operand: DType) -> Tensor<B, 3> {
-        let gate_up = product(h, &self.gate_up);
-        let ff = gate_up.dims()[2] / 2;
-        let [gate, up] = split(gate_up, [ff, ff]);
-        let hidden = (operand != DType::F32)
-            .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
-            .flatten()
-            .unwrap_or_else(|| cast(silu(gate) * up, operand));
-        product_as(hidden, &self.down, operand)
+        swiglu(h, &self.gate_up, &self.down, operand)
     }
+}
+
+/// `(silu(h gate) * h up) down`, every product's result `operand`: of `gate | up`, the widest result
+/// of a layer, BF16 is half the bytes written and read back.
+fn swiglu<B: Backend>(
+    h: Tensor<B, 3>,
+    gate_up: &Tensor<B, 2>,
+    down: &Tensor<B, 2>,
+    operand: DType,
+) -> Tensor<B, 3> {
+    let gate_up = product_as(h, gate_up, operand);
+    let ff = gate_up.dims()[2] / 2;
+    let [gate, up] = split(gate_up, [ff, ff]);
+    let hidden = (operand != DType::F32)
+        .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
+        .flatten()
+        .unwrap_or_else(|| cast(silu(cast(gate, DType::F32)) * cast(up, DType::F32), operand));
+    product_as(hidden, down, operand)
 }
 
 /// Attention over bounded scores: the card's op, or its composition.

@@ -34,9 +34,11 @@ pub(crate) fn silu_mul_tt_as(x: TtTensor, y: TtTensor, out: DType) -> TtTensor {
     let plain = |t: &TtTensor| {
         t.dtype() == DType::F32 && t.storage_format() == crate::storage::StorageFormat::F32
     };
+    // BF16 operands: the kernel widens them and rounds its result once, its own dtype.
+    let half = [&x, &y].iter().all(|t| t.dtype() == DType::BF16) && out == DType::BF16;
+    let as_dtype = (!half).then_some(out);
     let native = (out != DType::F32
-        && plain(&x)
-        && plain(&y)
+        && (half || plain(&x) && plain(&y))
         && x.shape() == y.shape()
         && !matches!(
             crate::server::elementwise_mode(x.device),
@@ -48,10 +50,14 @@ pub(crate) fn silu_mul_tt_as(x: TtTensor, y: TtTensor, out: DType) -> TtTensor {
             scalar: 0.0,
             scalar2: 0.0,
         };
-        device_op_as(op, &x, Some(&y), None, Some(out))
+        device_op_as(op, &x, Some(&y), None, as_dtype)
     })
     .flatten();
     let made = native.unwrap_or_else(|| {
+        let [x, y] = [x, y].map(|t| match half {
+            true => cast_native(t, DType::F32),
+            false => t,
+        });
         let wide = float::float_silu_mul(&x, Some(&y)).unwrap_or_else(|| {
             use burn_backend::ops::{ActivationOps, FloatTensorOps};
             let s = TtBackend::sigmoid(x.clone());
@@ -274,15 +280,20 @@ pub fn rms_norm_as<B: burn_backend::Backend, const D: usize>(
     dispatch(Kind::Norm(eps as f32), x, gamma, shape, dtype)
 }
 
-/// `silu(gate) * up` on F32 operands of one shape, its F32 result rounded once to `dtype`: bit
-/// for bit `(silu(gate) * up).cast(dtype)`, as one op on `TtBackend` and `Tt`. `None` for other
-/// operands, and on any other backend.
+/// `silu(gate) * up` on operands of one shape, computed in F32 and rounded once to `dtype`, as one
+/// op on `TtBackend` and `Tt`: bit for bit `(silu(gate) * up).cast(dtype)` of F32 operands, or, for
+/// a BF16 `dtype`, of BF16 ones widened. `None` for other operands, and on any other backend.
 pub fn silu_mul_as<B: burn_backend::Backend, const D: usize>(
     gate: &burn_tensor::Tensor<B, D>,
     up: &burn_tensor::Tensor<B, D>,
     dtype: DType,
 ) -> Option<burn_tensor::Tensor<B, D>> {
-    if (gate.dtype(), up.dtype()) != (DType::F32, DType::F32) || gate.shape() != up.shape() {
+    let taken = match (gate.dtype(), up.dtype()) {
+        (DType::F32, DType::F32) => true,
+        (DType::BF16, DType::BF16) => dtype == DType::BF16,
+        _ => false,
+    };
+    if !taken || gate.shape() != up.shape() {
         return None;
     }
     let shape = gate.shape();
