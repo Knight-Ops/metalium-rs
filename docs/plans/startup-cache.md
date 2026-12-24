@@ -68,6 +68,31 @@ Everything here lives in the shared layers (`tt-layout`, `tt-kernels`, `burn-tt`
     baseline's three digests (run `1796695804`).
 - [ ] The 1.7B bench's captures and the batch-32 build (44 min, roadmap) measured cold and warm.
 
+## Phase 1a: a measured product's fastest candidates kept across builds (2026-12-24)
+
+A choice is kept for its own build of the kernels, so any change to their source searched again for every product.
+
+- [x] `tt_kernels::shortlist`: a full search also keeps its five fastest candidates, and the best of each kind (unshared,
+  pulled, blocked), with their times, in `shortlists/<fingerprint>.tsv`. Its fingerprint is the firmware's, the knobs'
+  and that of `tt-isa` and the files that make a product's programs and jobs (`build.rs`, `PRODUCT`). Of the 195 commits
+  to the kernels, `tt-isa` and the firmware from 2026-12-08 to 12-24, 151 leave those alone.
+- [x] Another build times the list alone, and a multi-row product climbs from its fastest. If every candidate takes the
+  time it took, within 10%, the fastest is the choice. If one does not, the code under the product changed: it is
+  searched in full, and the new times kept. An answered list keeps its first times, so drifts do not add up.
+- [x] Why the list is checked and not trusted, and why its choice is not kept as it was (searches of one product by two
+  runs, read from the logs of the card runs of 2026-12-24, 01:21 on): the earlier choice is not among the later one's
+  five fastest in 15 of 241 multi-row pairs. The earlier five hold the later choice in 95 of 100, and one within 5.8% of
+  it in 98; what is left is products whose full search ends on another peak from run to run. Before that date a
+  candidate could be timed far too fast (a 30 x 312 x 208 product at 3.56 us for ~1,150), and a list trusted would have
+  kept such a choice for good.
+- [x] What it can miss: a change outside the fingerprint (`session.rs`, `tensor.rs`) that makes a candidate off the list
+  faster and moves none on it. An empty `TT_CACHE_DIR` searches in full.
+- [x] The startup report counts the products a shortlist answered beside those measured.
+- [x] Gate (ttsim, the gate's own scores for times): `step245_measured_block::another_build_times_an_earlier_one_s_fastest_alone`,
+  a multi-row and a one-tile-row product, each build its own process: fewer candidates, the full search's choice, the
+  same bits. Controls: one candidate off its time, and another fingerprint, each searched in full.
+- [ ] On cards: a new build's trace build with and without the list, and its step and chunk medians.
+
 ## Phase 1b: residency plans kept across processes (2026-12-24)
 
 Every step a build captures runs its graph twice after the warm-up: a plan pass, which decides what lives in L1, and

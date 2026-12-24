@@ -59,6 +59,7 @@ pub mod sandwich;
 pub mod session;
 pub mod sfpu;
 pub mod shard;
+pub mod shortlist;
 pub mod softmax;
 pub mod source_banks;
 pub mod startup;
