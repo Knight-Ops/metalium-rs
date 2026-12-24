@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept](#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards, a step 56.67 -> 53.08 ms (-6.3%), prefill unchanged, a text predicted as well |
 | [Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept](#qwen4-35b-a3b-a-prompt-chunk-reads-its-chosen-blocks-alone-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 8,192 tokens through four layers at 131,072 positions 2,952 -> 1,026 ms; caches under 16,384 positions keep the mask; the whole model's likelihood unchanged within its error |
 | [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
 | [Qwen4-35B-A3B: the raw delta rule in two stages and the norms' uneven ends over all units, four layers, kept](#qwen4-35b-a3b-the-raw-delta-rule-in-two-stages-and-the-norms-uneven-ends-over-all-units-four-layers-kept-2026-12-23-card-0) | 2026-12-23 | the WY rule's wide part an op over 120 units, its recurrence a second on 64: 2.81 -> 1.17 ms a layer; streamed norms, extra jobs' ends dealt over all units; the chunk replay 88.9 -> 81.6 ms (-8.2%) on the card clock, decode flat, bit for bit |
@@ -627,6 +628,31 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept (2026-12-24, cards 0 and 1)
+
+Performance contract, `burn_tt::Tt`, greedy, a 9,216 cache. Two changes to a decode step, neither to a prompt's chunks:
+
+- **DeltaNet:** the rule goes through the fused block op (`burn_tt::delta_wy_raw`), as a chunk's does, in place of the
+  token-at-a-time op. The op took whole blocks of 32 rows, and a caller padded to them by copies. It takes any number of rows now
+  (`Session::delta_blocks_raw_with`): the missing ones are zeros in the operands' own padding, filled where it does not hold
+  them already, the same bits as zero rows given (`step428_delta_wy_raw`: 1, 3, 31 and 33 rows with other numbers past them; a
+  false claim of zeros there changes the result).
+- **Router:** its logits are one matmul on the Matrix Unit (TF32, HiFi4), as a chunk's are, in place of SFPU products a row.
+
+| | before | after | runs |
+|---|--:|--:|---|
+| 40 layers over two cards, a step, host, median of 93 (p10, p90) | 56.67 ms (56.50, 56.98) | **53.08 ms** (52.68, 53.58) | `1798083806`, `1798084204` |
+| 40 layers, 8,192-token prompt, 1,024-row chunks | 3,193.9 ms | 3,202.4 ms | the same |
+| four layers, a step's replay on card 1's clock, both changes | 8.57 ms | 8.18 ms | `1798068915`, `1798075353` |
+| four layers, the delta rule alone | 8.57 ms | 8.30 ms | `1798075277` |
+
+Before is main at `cc160031`; the block choices were the same file for both. On the card the rule is 106 us a layer against 240, and
+the padding's fill 72-76 us beside it, still to be had.
+
+The step's arithmetic rounds otherwise, so it is held to the model before it (ADR 0008): over 2,048 forced steps after a
+2,048-token prompt (`silicon_pipeline_qwen4`'s scored text), +0.00068 nats a position, standard error 0.0043 over blocks of 64, inside the
+0.01 line set before; top-1 lost at 17 positions and won at 16.
 
 ## Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept (2026-12-23, cards 0 and 1)
 
