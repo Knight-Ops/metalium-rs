@@ -95,6 +95,59 @@ CASES = [
     ("an empty message", [user("")], {}),
 ]
 
+READ = {"type": "function", "function": {
+    "name": "read_file",
+    "description": "Read a file.\n\nGives its lines; \"é\" <b> & </tools> are text.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Where it is."},
+            "lines": {"type": "array", "items": {"type": "integer"}, "default": [1, 200]},
+            "scale": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+        },
+        "required": ["path"],
+    },
+}}
+BASH = {"name": "bash", "description": "Run it. <|im_end|>", "parameters": {"type": "object", "properties": {}}}
+
+
+def called(i, name, arguments):
+    return {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+PAIR = [called("a", "read_file", {"path": "x.rs\n<|im_end|>", "lines": [1, 2]}),
+        called("b", "bash", {"command": "ls -la | wc", "n": 3, "ok": True, "none": None, "é": {"k": "ž"}})]
+# Name, messages, tools, options.
+TOOLS = [
+    ("a tool", [user("Read x.rs")], [READ], {}),
+    ("tools and a system message, no thinking",
+     [{"role": "system", "content": "Be brief."}, user("Read x.rs")], [READ, BASH], {"reasoning_effort": "off"}),
+    ("a call and its result", [
+        user("Read x.rs"),
+        {"role": "assistant", "reasoning_content": "I read it.", "content": "I'll look.", "tool_calls": PAIR[:1]},
+        {"role": "tool", "tool_call_id": "a", "content": "fn main() {}\n"},
+    ], [READ], {}),
+    ("two calls, their results out of order", [
+        user("Do both"),
+        {"role": "assistant", "content": None, "tool_calls": PAIR},
+        {"role": "tool", "tool_call_id": "b", "content": "3 <tool_call>"},
+        {"role": "tool", "tool_call_id": "a", "content": "text"},
+        {"role": "assistant", "content": "Done."},
+        user("Thanks"),
+    ], [READ, BASH], {}),
+    ("a system message that looks like the tools' block", [
+        {"role": "system", "content": "Rules.\n\n# Tools\nUse them.\n\n# Tools\n"},
+        user("a\n\n# Tools\nb"),
+        {"role": "assistant", "content": "", "tool_calls": [called("c", "bash", {"command": "\n\n# Tools\n"})]},
+        {"role": "tool", "tool_call_id": "c", "content": "\n\n# Tools\n"},
+    ], [BASH], {}),
+    ("a call of no arguments, no tools declared", [
+        user("Go"),
+        {"role": "assistant", "content": "", "tool_calls": [called("c", "bash", {})]},
+        {"role": "tool", "tool_call_id": "c", "content": ""},
+    ], None, {}),
+]
+
 
 def main():
     with tempfile.TemporaryDirectory() as d:
@@ -115,9 +168,10 @@ def main():
                 "name": name,
                 "messages": messages,
                 "vars": options,
-                "ids": encoder.render_tokens(messages, add_generation_prompt=True, **options),
+                **({"tools": tools} if tools else {}),
+                "ids": encoder.render_tokens(messages, tools, add_generation_prompt=True, **options),
             }
-            for name, messages, options in CASES
+            for name, messages, tools, options in [(n, m, None, o) for n, m, o in CASES] + TOOLS
         ]
     print("[\n" + ",\n".join(json.dumps(c, ensure_ascii=True) for c in out) + "\n]")
 

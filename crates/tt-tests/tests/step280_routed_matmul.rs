@@ -569,8 +569,20 @@ fn routed_layer<T: tt_device::Transport>(
 /// fresh on them. The routed op is one op of the trace a product, not one a row.
 #[test]
 fn a_planned_trace_of_several_rows_replays_new_ids_as_fresh_runs() {
-    with_session(|s| {
-        let (hidden, block, experts, t) = (64usize, 2usize, 8usize, 8usize);
+    planned_rows([64, 2, 8], false);
+}
+
+/// The same of three rows that six of the eight units compute each: a unit reads two of `down`'s packed
+/// rows or all, from a holder that reads the same (`residency::Rows::Held`), and no piece is multicast.
+#[test]
+fn a_planned_trace_holds_each_row_s_packed_row_among_its_own_units() {
+    planned_rows([192, 4, 3], true);
+}
+
+/// `[hidden, block, rows]`; `grouped` where the plan is to hold a row by group.
+fn planned_rows([hidden, block, t]: [usize; 3], grouped: bool) {
+    with_session(move |s| {
+        let experts = 8usize;
         let w = 32 * block;
         let gate = rows_weight(
             s,
@@ -658,6 +670,12 @@ fn a_planned_trace_of_several_rows_replays_new_ids_as_fresh_runs() {
         assert_eq!(replays(s, plain, &out), fresh, "the plain trace");
         s.write(&x, &inputs[0].0).unwrap();
         s.write_bits(&di, &inputs[0].1).unwrap();
+        // One group's row has at most `HOLDERS` holders.
+        let applied = s.probe_last_plan().expect("the plan");
+        let by_group = (applied.plan.held.values())
+            .filter(|h| h.holders.len() > tt_kernels::residency::HOLDERS)
+            .count();
+        assert_eq!(by_group > 0, grouped, "{by_group} tensors held by group");
         assert!(
             s.begin_trace_planned().unwrap(),
             "a plan with something resident"

@@ -572,3 +572,136 @@ async fn glimmer_s_chat_is_its_ids_in_and_its_fields_out() {
     assert_eq!(prompt, want);
     assert_eq!(stops, [200_001, 200_008]);
 }
+
+/// Tool calls over HTTP, each model's own markup in OpenAI's shapes: whole, streamed, and one at a time.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/{qwen3.5-4b,inkling-2-mini,muse-glimmer-1.5}"
+)]
+async fn tool_calls_are_openai_s_whatever_the_model_writes() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("tool_chat_ids.json")).unwrap();
+    for (name, family) in [
+        ("qwen3.5-4b", Family::Think),
+        ("inkling-2-mini", Family::Channels),
+        ("muse-glimmer-1.5", Family::Recipients),
+    ] {
+        let of = |case: &str| {
+            let c = cases
+                .iter()
+                .find(|c| c["model"] == name && c["name"] == case);
+            c.unwrap().clone()
+        };
+        let (asked, said) = (of("two calls"), of("a reply"));
+        let reply: Vec<u32> = serde_json::from_value(said["ids"].clone()).unwrap();
+        let want: Vec<u32> = serde_json::from_value(asked["ids"].clone()).unwrap();
+        let file = tt_models::load::weights_path(name);
+        let text = Text::open(file.parent().unwrap(), family).unwrap();
+        let (app, jobs) = app(name, text, 2048);
+        let engine = std::thread::spawn(move || {
+            for job in jobs {
+                assert_eq!(job.prompt, want);
+                // A client that has its one call leaves.
+                let sent = reply
+                    .iter()
+                    .all(|&t| job.events.send(Event::Token(t)).is_ok());
+                if sent {
+                    let _ = job.events.send(Event::End(Finish::Stop));
+                }
+            }
+        });
+        let ask = |extra: Value| {
+            let mut body = json!({
+                "model": name,
+                "messages": asked["messages"],
+                "tools": asked["tools"],
+                "chat_template_kwargs": asked["vars"],
+            });
+            let more = extra.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(more);
+            body
+        };
+        // Each call's name and arguments; every call has an id of its own.
+        let read = |calls: &Value| -> Vec<(String, Value)> {
+            let calls = calls.as_array().unwrap();
+            assert!(calls.iter().all(|c| c["type"] == "function"));
+            let ids: Vec<&str> = calls.iter().map(|c| c["id"].as_str().unwrap()).collect();
+            assert!(ids
+                .iter()
+                .all(|i| i.starts_with("call") && ids.iter().filter(|j| i == *j).count() == 1));
+            let one = |c: &Value| {
+                let f = &c["function"];
+                let arguments = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+                (f["name"].as_str().unwrap().to_owned(), arguments)
+            };
+            calls.iter().map(one).collect()
+        };
+        let both = [
+            (
+                "read_file".to_owned(),
+                json!({"path": "x.rs", "lines": [1, 2]}),
+            ),
+            ("bash".to_owned(), json!({"command": "ls \"$HOME\"\n | wc"})),
+        ];
+        for (extra, want) in [
+            (json!({}), &both[..]),
+            (
+                json!({"tool_choice": "auto", "parallel_tool_calls": true}),
+                &both[..],
+            ),
+            (json!({"parallel_tool_calls": false}), &both[..1]),
+        ] {
+            let (status, body) = post(&app, "/v1/chat/completions", ask(extra.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let choice = &v["choices"][0];
+            assert_eq!(choice["finish_reason"], "tool_calls", "{name}");
+            assert_eq!(read(&choice["message"]["tool_calls"]), want, "{name}");
+            let content = choice["message"]["content"].as_str().unwrap();
+            assert_eq!(content.trim_end(), "I'll look.", "{name}");
+
+            let mut streamed = extra;
+            streamed["stream"] = true.into();
+            let (status, body) = post(&app, "/v1/chat/completions", ask(streamed)).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            let events = events(&body);
+            let deltas = events
+                .iter()
+                .map(|e| &e["choices"][0]["delta"]["tool_calls"]);
+            let calls: Value = deltas
+                .filter_map(Value::as_array)
+                .flatten()
+                .cloned()
+                .collect();
+            assert_eq!(read(&calls), want, "{name}, streamed");
+            let indices: Vec<_> = calls
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| &c["index"])
+                .collect();
+            assert_eq!(indices, (0..want.len()).collect::<Vec<_>>());
+            let ends: Vec<_> = events
+                .iter()
+                .map(|e| &e["choices"][0]["finish_reason"])
+                .filter(|r| r.is_string())
+                .collect();
+            assert_eq!(ends, ["tool_calls"], "{name}, streamed");
+        }
+        // A call that must be made cannot be promised.
+        for choice in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "bash"}}),
+        ] {
+            let body = ask(json!({"tool_choice": choice}));
+            let (status, body) = post(&app, "/v1/chat/completions", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.contains("tool_choice") && body.contains("unsupported_parameter"),
+                "{body}"
+            );
+        }
+        drop(app);
+        engine.join().unwrap();
+    }
+}

@@ -1110,6 +1110,57 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         Ok([d.buffer.id, state.to_dram().buffer.id])
     }
 
+    /// `rows` rows of state tensor `i`'s matrix (its dimensions but the last, in order), from row `at`
+    /// on, copied on the card to or from `page` at row `page_at`: whole tile rows, of its columns,
+    /// dtype and storage. `out`: from the state. Every other row of both is left as it is.
+    pub fn copy_state_rows(
+        &self,
+        i: usize,
+        at: usize,
+        page: &TtTensor,
+        page_at: usize,
+        rows: usize,
+        out: bool,
+    ) -> Result<(), TtError> {
+        let state = self
+            .state
+            .get(i)
+            .ok_or_else(|| TtError::Device(format!("no state tensor {i}")))?;
+        page.ensure_resident();
+        let (p, s) = (page.to_dram(), state.to_dram());
+        if page.device != self.device
+            || page.dtype() != state.dtype()
+            || !page.is_storable()
+            || page.storage_format() != state.storage_format()
+            || p.transposed
+            || s.transposed
+            || p.buffer.cols != s.buffer.cols
+            || [at, page_at, rows].iter().any(|r| r % 32 != 0)
+            || rows == 0
+            || at + rows > s.buffer.rows
+            || page_at + rows > p.buffer.rows
+        {
+            return Err(TtError::Device(format!(
+                "{rows} rows of state {i} from {at} ({:?} {:?}) and of a page from {page_at} ({:?} {:?})",
+                state.shape(),
+                state.dtype(),
+                page.shape(),
+                page.dtype()
+            )));
+        }
+        let (state_rows, _) = server::slice_rows(self.device, s.buffer.id, at, rows);
+        let (page_rows, _) = server::slice_rows(self.device, p.buffer.id, page_at, rows);
+        let copied = match out {
+            true => server::copy_into(self.device, state_rows, page_rows),
+            false => server::copy_into(self.device, page_rows, state_rows),
+        };
+        server::free(self.device, state_rows);
+        server::free(self.device, page_rows);
+        // What is kept on the host from what was written is stale.
+        server::written_in_place(if out { p.buffer.id } else { s.buffer.id });
+        copied
+    }
+
     /// Overwrite block `index` of each state tensor along its first dimension with `values`, one
     /// for each state tensor in its order: of its shape with a first dimension of 1, its dtype and
     /// its storage. Each value is copied on the card into a row view of the state's own buffer,

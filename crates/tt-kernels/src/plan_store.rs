@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use crate::residency::{Applied, Graph, Held, Op, Period, Place, Plan, Reason, Tensor, Use};
 
 /// The format of a plan file: raise it whenever its bytes, or what they mean, change.
-pub const PLANS_VERSION: u32 = 1;
+pub const PLANS_VERSION: u32 = 2;
 
 const MAGIC: &[u8; 8] = b"ttplan\0\x01";
 
