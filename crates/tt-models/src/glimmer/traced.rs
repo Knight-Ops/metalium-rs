@@ -390,8 +390,12 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             sets.push(Set::new(&devices, cache)?);
         }
         let last = sets.len() - 1;
+        // Before each capture: one whose programs would lie scattered between others' is refused, and
+        // only a lone card's is taken again by itself.
+        let room = || devices.iter().try_for_each(clear_unprotected_programs);
         for &len in &plan.lens {
             if plan.rounds.is_empty() {
+                room()?;
                 let (tokens, t) = on_each::<B, 2>(vec![0; slots], [slots, 1], &devices);
                 let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
                 sets[last].capture(Key::Step(len), &by_card([t, p]), || {
@@ -399,6 +403,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 })?;
             }
             for &rows in &plan.rounds {
+                room()?;
                 let (tokens, t) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
                 let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
                 sets[last].capture(Key::Round { rows, len }, &by_card([t, p]), || {
@@ -411,6 +416,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 })?;
             }
             for &rows in &plan.checks {
+                room()?;
                 let (tokens, t) = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], &devices);
                 let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
                 sets[last].capture(Key::Check { rows, len }, &by_card([t, p]), || {
@@ -420,9 +426,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         }
         let mut capture_chunks = || {
             for (c, len) in plan.chunk_keys() {
-                for d in &devices {
-                    clear_unprotected_programs(d)?;
-                }
+                room()?;
                 let (tokens, t) = on_each::<B, 2>(vec![0; c], [1, c], &devices);
                 let (start, s) = on_each::<B, 1>(vec![0], [1], &devices);
                 let (end, e) = on_each::<B, 1>(vec![0], [1], &devices);

@@ -125,8 +125,8 @@ features by such a text; the pretrained gate does not use one.
 At 487 GB/s a card the draft's floor is 4.4 ms beside the target's 28.9 ms: a round reads 1.15 times a plain step. By bytes
 alone, `n` tokens a round make decoding **0.87 n** times as fast, and break even at 1.15. That assumes a verify pass
 of 16 rows costs what a step of one row a user does. It reads the same weights, but the rest of a step is not reads:
-the measured step is 63.3 ms (four slots, one row each) against that 28.9 ms floor. **The cost of a 16-row step has not been
-measured, and decides the gain as much as the acceptance does.** Nor has the draft's: its small ops (two filters, two norms
+the measured step is 63.3 ms (four slots, one row each) against that 28.9 ms floor. **The cost of a
+16-row step decides the gain as much as the acceptance does** ([measured](#on-the-cards-2026-12-24)). So does the draft's: its small ops (two filters, two norms
 and an attention a layer) are the kind that make up nearly half of a target step.
 
 **Memory.** 1.52 GB a card: the layers, `fc` and the projection in BFP8 split over the cards, the two codebooks (rows
@@ -158,7 +158,49 @@ With both on the host a round costs two round trips, and the draft and the verif
 the drafts can feed the verify pass without leaving it, and one trace covers a round with one read at its end. Neither has
 been timed.
 
-- [ ] Acceptance over long transcripts from the cards (thousands of tokens; greedy, and sampled as served).
-- [ ] The cost of a 16-row step against a one-row step, on the cards. With the acceptance this decides whether to go on.
-- [ ] The draft on two cards: placement, its ring, the filters, the selector.
-- [ ] The round: verify trace, commit, and the slots of `tt-serve` accepting different counts.
+## On the cards (2026-12-24)
+
+**One trace is a round** (`Key::Round { rows, len }`, `tt_models::glimmer::sharded::draft`): it drafts a block from each slot's
+last token, checks it as a pass of `rows` tokens a slot, and commits the target's features to the draft's rings. Both cards hold
+half of the draft (tensor parallel, as the target). The walk is on the card; the accept test and the draws are on the host, from the
+checked rows' logits.
+
+**Acceptance on the cards' own replies** (`glimmer-acceptance` over 256-token transcripts written by the served model, F32 host draft
+and target, greedy; tokens a round, the free one included):
+
+| transcript | block 8 | block 16 | | transcript | block 8 |
+|---|--:|--:|---|---|--:|
+| tides (prose) | 2.39 | 2.59 | | count | 6.38 |
+| story (prose) | 2.31 | 2.36 | | trains (word problem) | 5.58 |
+| lru (code) | 2.74 | 3.10 | | extract (JSON) | 5.12 |
+| bug (code repair) | 6.38 | | | translate | 3.36 |
+
+Eight prompts, half of them easy to predict: read the prose rows for ordinary chat. Drawn as served (temperature 1, top-p 0.95,
+top-k 64), four of them at block 8: tides 2.55, story 2.19, lru 2.80, bug 4.42. The rest of block 16 was not run on the host.
+
+**Cost** (card 0, one card's half, 4 layers, four slots, 8,192 positions, performance contract):
+
+| | first (`1798081532`) | now (`1798090147`) |
+|---|--:|--:|
+| a round of 8 | 33.83 ms | **25.13 ms** |
+| of 8, every slot sampled | 38.03 | 29.80 |
+| a round of 16 | 81.53 | **35.08** |
+| of 16, every slot sampled | 87.94 | 42.16 |
+| a chunk of 960 that also feeds the draft | 45.67 | 46.38 |
+
+Beside them a plain step is 6.49 ms, a check of 8 rows alone 8.54, of 16 43.96 with a composed argmax since replaced (`1798082603`),
+and a chunk without the draft 34.11. What changed: the draft's attention is `burn_tt::attention_bounded` (its scores' scale moved into
+the query norm's gains); the likeliest tokens come with their values (`burn_tt::top_k_pairs`), not gathered from a restacked table;
+a ring's rows are written a batch an op; the native argmax takes any number of rows; the tables are uploaded as a round reads them, so
+both captures keep their L1 plan (refused before: `xtask plan --filter glimmer_half_layers` with `TT_GEN_ROUNDS` shows it with no card).
+
+Where a round of 8 goes at 4 layers (profile `1798090705`, 24.1 ms): masks and indices 1.3 ms, the draft's five layers 10.8, its head,
+pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argmax 2.0.
+
+- [x] Acceptance over transcripts from the cards, greedy; sampled for four of eight.
+- [x] The cost of a pass of 8 and 16 rows a slot against a step's one.
+- [x] The draft on the card: placement, its ring, the filters, the selector.
+- [x] The round: check, commit, and `tt-serve`'s slots keeping different counts (`--draft <n>`, off by default).
+- [ ] The whole model on two cards: tokens a round, ms a round, and the replies against the ones written a token a step
+  (`silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`). It decides the block, and whether drafting is a default.
+- [ ] At 262,144 positions: 1.89 GB a card is left there with four slots, against 1.52 GB of the draft's weights and its rings and traces.

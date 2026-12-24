@@ -841,21 +841,20 @@ impl<B: Backend> ShardLayer<B> {
     }
 }
 
-/// `(silu(h gate) * h up) down`, every product's result `operand`: of `gate | up`, the widest result
-/// of a layer, BF16 is half the bytes written and read back.
+/// `(silu(h gate) * h up) down`, the products' operand and the last one's result `operand`.
 fn swiglu<B: Backend>(
     h: Tensor<B, 3>,
     gate_up: &Tensor<B, 2>,
     down: &Tensor<B, 2>,
     operand: DType,
 ) -> Tensor<B, 3> {
-    let gate_up = product_as(h, gate_up, operand);
+    let gate_up = product(h, gate_up);
     let ff = gate_up.dims()[2] / 2;
     let [gate, up] = split(gate_up, [ff, ff]);
     let hidden = (operand != DType::F32)
         .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
         .flatten()
-        .unwrap_or_else(|| cast(silu(cast(gate, DType::F32)) * cast(up, DType::F32), operand));
+        .unwrap_or_else(|| cast(silu(gate) * up, operand));
     product_as(hidden, down, operand)
 }
 
