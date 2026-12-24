@@ -5405,7 +5405,11 @@ fn routed_checks(
     ids.expect("a routed matmul's indices", Elem::I32)?;
     let [br, bc] = b.grid();
     let refuse = |why: String| Err(TensorError::Shape(format!("a routed matmul: {why}")));
-    if a.rows > ROUTED_ROWS_MAX || a.cols % 32 != 0 || b.rows % 32 != 0 || b.cols % 32 != 0 {
+    if a.rows > ROUTED_ROWS_MAX
+        || a.cols % 32 != 0
+        || b.rows % 32 != 0
+        || (b.cols % 32 != 0 && mode == Routed::Columns)
+    {
         return refuse(format!(
             "[{}, {}] @ [{}, {}]: one tile row, whole tiles",
             a.rows, a.cols, b.rows, b.cols
