@@ -1942,9 +1942,9 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
 }
 
 /// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
-/// life), the row of them and the cut-offs.
+/// life) and the cut-offs.
 type SamplerTraces =
-    std::collections::HashMap<(usize, usize, bool, bool), Option<burn_tt::TracedInference>>;
+    std::collections::HashMap<(usize, bool, bool), Option<burn_tt::TracedInference>>;
 
 /// The sampled choices ([`choose_with`]) made on the card from the logits a trace left in its first
 /// output: [`TracedGenerator`]'s, and a [`crate::pipeline::TracedPipeline`]'s last stage's.
@@ -1985,28 +1985,13 @@ impl SampledChoices {
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        self.choose_row(trace, 0, sampler, draws)
-    }
-
-    /// [`Self::choose`] from row `row` of the logits, of a trace that leaves several.
-    pub(crate) fn choose_row(
-        &self,
-        trace: &burn_tt::TracedInference,
-        row: usize,
-        sampler: &Sampler,
-        draws: &mut Draws,
-    ) -> Result<i32, GenerateError> {
         // On two cards a column-parallel head leaves its logits split by columns: the captured
         // choice holds their join, each of its replays joining this replay's columns.
         let logits = trace.output_tensor(0)?;
         let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
-        let [rows, vocab] = x.dims();
-        let of_row = |x: Tensor<TtBackend, 2>| match rows {
-            1 => x,
-            _ => x.narrow(0, row, 1),
-        };
+        let vocab = x.dims()[1];
         let (k, p) = cut_offs(sampler, vocab);
-        let key = (trace as *const burn_tt::TracedInference as usize, row, k, p);
+        let key = (trace as *const burn_tt::TracedInference as usize, k, p);
         let (noise, layout) = gumbel_values(draws, vocab, sampler);
         let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
         // A replay of the choice captured after this trace: the noise and the parameters written,
@@ -2033,7 +2018,7 @@ impl SampledChoices {
             held.extend(params.top_p.iter().map(native));
             let refs: Vec<&burn_tt::TtTensor> = held.iter().collect();
             let captured = burn_tt::TracedInference::capture(&refs, || {
-                vec![choose_with(of_row(x.clone()), &params, g.clone()).into_primitive()]
+                vec![choose_with(x.clone(), &params, g.clone()).into_primitive()]
             });
             match captured {
                 Ok((chosen, out)) => {
@@ -2048,7 +2033,7 @@ impl SampledChoices {
                 }
             }
         }
-        let next = choose_with(of_row(x), &params, g);
+        let next = choose_with(x, &params, g);
         Ok(next
             .into_data()
             .to_vec::<i32>()

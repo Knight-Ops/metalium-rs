@@ -40,7 +40,7 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
 
-use crate::chosen_keys::ChosenKeys;
+use crate::chosen_keys::{ChosenKeys, BY_ROW};
 use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use crate::llama::{project, repeat_kv, Precision};
@@ -674,6 +674,10 @@ impl<B: Backend> GatedAttention<B> {
                     &one,
                 )
             }
+            Reads::Chosen(chosen, ids) if t <= BY_ROW => {
+                let out = chosen.attend_by_row(write.layout(), q, [&new_k, &new_v], ids);
+                return (out_of(out, gate), new_k, new_v);
+            }
             Reads::Chosen(chosen, ids) => {
                 let kv = [new_k.clone(), new_v.clone()];
                 let scale = (d as f64).powf(-0.5);
@@ -694,30 +698,12 @@ impl<B: Backend> GatedAttention<B> {
             })
             .flatten();
         let out = fast.unwrap_or_else(|| {
-            // A narrower cache is read as it lies where the backend's attention takes it
-            // (`burn_tt::attention_wide`), else widened.
-            let (keys, values) = if keys.dtype() == q.dtype() || burn_tt::attention_wide::<B>() {
-                (keys, values)
-            } else {
-                (keys.cast(q.dtype()), values.cast(q.dtype()))
-            };
             // The mask over every folded row: a query head's `t` rows each, the same for each head.
             let mask = match mask.dims()[2] {
                 rows if rows == t && groups > 1 && t > 1 => mask.clone().repeat_dim(2, groups),
                 _ => mask.clone(),
             };
-            attention(
-                q,
-                keys,
-                values,
-                Some(mask),
-                None,
-                AttentionModuleOptions {
-                    scale: None,
-                    softcap: None,
-                    is_causal: false,
-                },
-            )
+            crate::chosen_keys::composed(q, keys, values, mask)
         });
         (out_of(out, gate), new_k, new_v)
     }

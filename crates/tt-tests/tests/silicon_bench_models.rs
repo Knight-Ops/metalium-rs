@@ -2851,8 +2851,9 @@ fn inkling_traced_generation() {
 /// [`qwen4_traced_generation`] times with `TT_TOPOLOGY=tp:0,1`, by the same variables
 /// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, `TT_GEN_SAMPLES`,
 /// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison.
-/// `TT_GEN_GUESS=1` loads the multi-token-prediction layer too, and after the steps times rounds over
-/// every prompt of the set (`TT_GEN_NEW` tokens each, default 64). Every slot
+/// `TT_GEN_GUESS=1` loads the multi-token-prediction layer too. With it or with `TT_GEN_GUESS=0`,
+/// greedy and sampled tokens over every prompt of the set are timed after the steps (`TT_GEN_NEW`
+/// tokens each, default 64), by rounds of guesses or by steps. Every slot
 /// of each prefill length's last run is printed first: each card's replay, how much the two
 /// overlapped, how long one waited for the other, and the hop.
 #[test]
@@ -3017,7 +3018,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
         }
         let key = format!("{name}, decode step, traced");
         report(&key, "ms", "host", Stats::of(steps));
-        if g.guesses() > 0 {
+        if std::env::var_os("TT_GEN_GUESS").is_some() {
             guessed_generation(&g, &name, number("TT_GEN_NEW", 64));
         }
     });
@@ -3047,7 +3048,7 @@ fn guessed_generation<B: tt_models::generate::TracedBackend>(
             let mut draws = Draws::new(7);
             let new = new.min(g.max_len() - case.prompt.len());
             let mut next = (g.prefill_token_with(case.prompt, &sampler, &mut draws)).unwrap();
-            // The first round captures the sampled choices: not timed.
+            // The first case warms up: not timed.
             let mut timed = Vec::new();
             for step in 0..new - 1 {
                 let (t0, r0) = (Instant::now(), g.rounds().0);
@@ -3068,8 +3069,17 @@ fn guessed_generation<B: tt_models::generate::TracedBackend>(
                     .for_each(|s| slots[s].push(ms(three[s].host + three[s].wall + three[s].hop)));
             }
         }
+        report(
+            &format!("{name}, {how}, a token"),
+            "ms",
+            "host",
+            Stats::of(a_token),
+        );
         let (n, chosen) = g.rounds();
         let (n, chosen) = (n - before.0, chosen - before.1);
+        if n == 0 {
+            continue;
+        }
         println!(
             "MEASURE {name}, {how}: {chosen} tokens in {n} rounds, {:.3} a round",
             chosen as f64 / n as f64
@@ -3087,12 +3097,6 @@ fn guessed_generation<B: tt_models::generate::TracedBackend>(
             "ms",
             "host",
             Stats::of(rounds),
-        );
-        report(
-            &format!("{name}, {how}, a token by rounds"),
-            "ms",
-            "host",
-            Stats::of(a_token),
         );
     }
 }
