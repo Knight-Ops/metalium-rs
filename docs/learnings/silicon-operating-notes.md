@@ -1809,6 +1809,20 @@ from NC's L1 into a peer Tensix tile's L1 (gate `step218_l1_write_records`; card
   receiver of two: every product bit for bit, no hang, and the multicasts do not bind the product (a sender's own GDDR
   reads do). A 16-byte multicast from one op-level credit word to the same word in a rectangle (a ready count) lands as
   a plain write; the words are L1 like any other to the NoC.
+- **Where a multicast is sent from decides what it blocks** (2026-12-24, card 0, `silicon_probe_weight_stream`). NoC #1
+  moves data to lower columns and rows, and a multicast enters its rectangle at the highest column and row. From that
+  corner its tree stays in the rectangle. From any other tile of the rectangle it goes round the grid first, over other
+  rectangles' rows and columns, and with the path reserved each waits for theirs: eight disjoint rectangles of 15 tiles
+  with rotating senders took ~14.4 us a 60 KB chunk, whatever the readers' buffers (`1798089045`); one sender a
+  rectangle, at its corner, ~5.4 (`1798091828`). A sender's own cost there is ~4 us a chunk and ~0.1 us a further
+  4.6 KB, so long chunks pay (the same product 1,850 us at 60 KB a chunk, 1,380 at 120 KB, `1798091884`).
+- **A rectangle may hold its sender** (`step218`, 2026-12-24, card 0): the NIU leaves its own tile out
+  (`NOC_CMD_BRCST_SRC_INCLUDE` clear) and one acknowledgement fewer comes back, which `op::WRITE_L1_MCAST` now counts;
+  only a rectangle of the sender alone is refused.
+- **One count of all readers' frees does not guard a ring of slots** (2026-12-24, card 0, `1798094525`): a fast reader
+  frees slots ahead, and its surplus stood for a slow reader still using this one. 12,288 values of a product were wrong
+  on its third replay, none on its eager run. A credit word a slot fixes it (`matmul::weight_stream`, whose random
+  interleaving test shows the first form failing); ttsim cannot show it. Check a replay's output, not only the eager op's.
 
 ## A region at the top of L1 costs a product only past its plan's floor (2026-10-21, card 0)
 

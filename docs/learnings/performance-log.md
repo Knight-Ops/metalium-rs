@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: over 263,040 keys 40.7-49.2 -> 27.5-27.8 ms by where the keys lie in GDDR (1.48-1.78x), over 66,240 10.6-12.7 -> 7.2; a race in the sharing found and gated; BFP8 keys and values measured, not built |
 | [Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept](#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards, a step 56.67 -> 53.08 ms (-6.3%), prefill unchanged, a text predicted as well |
@@ -345,6 +346,10 @@ into it at 10%, 50% and 90%; both replies hold all three. One run an arm:
 | a step, every slot full | 76.73 | **73.70** | -3.9% |
 | a commit of the prompt | 1,359.7 | 1,352.2 | |
 | GDDR left a card | 1.890 GB | 1.200 | |
+
+At 8,192 positions a chunk of 960 takes 508.3 -> **496.6 ms** (`1798073538`, `1798118228`; the second with one slot, which a chunk does not depend on).
+Against the base model (116 teacher-forced positions, `1798117409`): top-1 99.14%, top-5 100%, PCC 0.999774 mean and 0.995729 least; before, 100%,
+100%, 0.999819 and 0.998817 (`1798072436`). Thresholds: 0.98, 0.98 and 0.995 for the mean.
 
 After has both the attention's shared reads (next section) and the shorter `silu_mul`; the two were not run apart at this size. Four layers
 of both cards still match burn-flex past the window: correlation 0.999902 the least of seven rows.
@@ -740,6 +745,87 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Weight streaming: a chunk's products over resident strips of `A`, kept (2026-12-24, card 0)
+
+Contract: performance's formats (BF16 `A`, BFP8 `B`, HiFi2), and **the blocked product's bits**: `K` is still taken in ascending
+order on the FP32 accumulator. Release, branch `glimmer/weight-stream`. Code: `tt_kernels::matmul::weight_stream`; on by default
+in a capture, `TT_WEIGHT_STREAM=0` or `Session::set_weight_stream(false)` off.
+
+**What bound the blocked product.** At Muse Glimmer 1.5's chunk shapes (960 rows, half the model a card) it reaches 91-111 TFLOPS.
+Every unit reads its own copy of the weight's columns, and every `K` block reloads and repacks its FP32 partials. Without the
+reads `gate|up` took 1,758 us of 2,334, without the reloads too 1,344.
+
+**The product.** A unit keeps two tile rows of `A` in L1 for the whole op. A subblock of 2 x 4 result tiles takes all of its `K` in
+`Dst` and is packed once. `B` passes by in chunks of about 26 `K` tiles: one unit of each rectangle reads a chunk and multicasts it to
+the rest, over a ring of three slots. Where `A`'s strip does not fit L1, `K` is cut over 2 to 4 units, each handing its FP32
+partial to the next.
+
+| product, tiles `[M, K, N]` | blocked | streamed | | cut (`kq`, parts, groups) |
+|---|--:|--:|--:|---|
+| `gate\|up` `[30, 208, 624]` | 2,346 us | **1,370 us** | -42% | 26, 2, 4 |
+| `down` `[30, 312, 208]` | 1,144 | **837** | -27% | 26, 4, 2 |
+| `q\|k\|v\|gate` `[30, 208, 136]` | 575 | **427** | -26% | 26, 2, 4 |
+| `o` `[30, 64, 208]` | 291 | **214** | -26% | 32, 1, 8 |
+| a layer | 4,356 | **2,848** | -35% | |
+
+(`silicon_probe_weight_stream`, `1798096133`: traced, F32 result, each eager and replayed output equal to the blocked product's.)
+
+**Half the model, 4 layers, four slots of 8,192 positions** (`silicon_bench_glimmer::glimmer_half_layers`, one run an arm):
+
+| | chunk of 960 | step (4 rows) | run |
+|---|--:|--:|---|
+| `TT_WEIGHT_STREAM=0` | 34.43 ms (p10-p90 34.42-34.48) | 6.52 ms | `1798102888` |
+| on | **28.50** (28.45-28.52) | 6.48 | `1798103218` |
+
+1.48 ms a layer, against 1.51 from the products alone.
+
+**The whole model over two cards, four slots** (one run an arm; before is the branch below it, `glimmer/prefill`, with attention's shared
+reads and the shorter `silu_mul`):
+
+| | before | streamed | runs |
+|---|--:|--:|---|
+| chunk of 960, 8,192 positions | 496.6 ms | **403.3** (p10-p90 378-405) | `1798118228`, `1798122222` |
+| step, 8,192 positions | 54.14 | 54.05 | `1798073538`, `1798122222` |
+| a prompt that fills 262,144 positions | 262,028 tokens, 207.6 s | 261,603 tokens, **181.5 s** | `1798115367`, `1798122665` |
+| its chunks, below 17,280 / to 66,240 / past it | 507 / 570 / 829-832 | **401 / 458-482 / 734-743** | the same |
+| GDDR left a card there | 1.20 GB | 2.16 | the same |
+
+More than half the model's 4 layers said (~77 ms of a chunk); why is not measured. The agreement with the base model is the same to every
+digit reported (top-1 99.14%, top-5 100%, PCC 0.999774 mean, 0.995729 least; `1798117409`, `1798121179`), as the same bits should give. The GDDR is the traces'
+lists: a pulled block's are long (12 layers of half the model: 232 MB a chunk's trace with the blocks the card timed, 98 with the untimed choices, `1798120150`).
+
+**Other shapes**, as the session chooses, no model of theirs run:
+
+| tiles `[M, K, N]` | blocked | chosen, all streams | |
+|---|--:|--:|--:|
+| `[16, 64, 624]` | 478 us | 354 | -26% |
+| `[32, 64, 208]` | 307 us | 242 | -21% |
+| `[32, 208, 208]` | 807 us | 681 | -16% |
+| `[23, 129, 208]` | 465 us | 333 | -28% |
+| `[64, 64, 136]` | 374 us | 302 | -19% |
+| `[64, 400, 208]` | 3199 us | 2642 | -17% |
+| `[30, 400, 136]` | 1052 us | 751 | -29% |
+| `[32, 129, 624]` | 1586 us | 1069 | -33% |
+
+(`1798117192`, BF16 x BFP8, HiFi2, F32 result, a replay of each equal to the blocked product.)
+
+**The choice** (`weight_stream::choose`): BF16 `A`, BFP8 `B` stored by column, HiFi2, 15 tile rows or more, in a capture with measured
+blocks. A model fitted to cuts of Glimmer's four products picks the cut, and it is taken where that is 10% under a blocked product at 110
+TFLOPS. It is within 8% of 14 of the 17 products timed and 9%, 15% and 19% under the rest, so a shape near the line could lose; none timed did. It is asked before
+any block is measured, so these products no longer cost a trace build their candidates.
+
+**Validated.** On card 0, each against the blocked product, bit for bit: the four products above, eager and replayed (`1798096133`);
+`step445_weight_stream` (`1798116967`): eight cuts on eight units, the planner's own choice with BF16 and F32 results over 20 replays,
+three streams among ops whose barriers the capture drops, and a multicast sent one tile off its slot as the control; every logit of
+shard 0 of Glimmer's first four layers after a traced chunk and six steps
+(`step398_glimmer::a_chunk_s_streamed_products_keep_every_logit`, `1798117040`). The write records and multicast products that share
+the changed mover: `step218` (`1798102700`), `step274` (`1798102727`); training: `step12_mnist`'s reduced run (`1798117190`). On ttsim:
+`step445`'s eight cuts and control, `step172`, `step173`, `step218`, `step274`. On both cards `step398_glimmer`'s four layers against
+burn-flex, short and past the window (`1798120273`, `1798120382`). **Not run:** any other model end to end.
+
+**What did not work on the way:** [failed-approaches.md](failed-approaches.md), "Weight streaming"; why the sender's place matters, and a race
+only a replay showed: [silicon-operating-notes.md](silicon-operating-notes.md), "Where a multicast is sent from".
 
 ## Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept (2026-12-24, cards 0 and 1)
 
