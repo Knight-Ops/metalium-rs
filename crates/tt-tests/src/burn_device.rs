@@ -408,6 +408,9 @@ fn sim_chips_factory(
         buffers: burn_tt::DramBuffers,
     }
     impl Engine for Sim<'_> {
+        fn claim_thread(&mut self) {
+            self.session.claim_thread();
+        }
         fn elementwise_mode(&self) -> burn_tt::ElementwiseMode {
             self.config.elementwise
         }

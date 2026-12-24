@@ -111,6 +111,18 @@ one `CALL` per unit on B, which starts both directions with `PAIR_CALL`.
   trace captured before is `Stale`, and releasing it returns its GDDR and holds
   only in the cache generation it took them in.
 
+- **Two cards on one thread.** Where a capture's ops plan (`l1::ARENA_END`, a ring's end) and which op of its
+  residency plan comes next are the *thread's*. A mesh pair serves both cards from one thread, so with a capture open on
+  each, one card's `end_trace` widened the arena under the other's: its products then planned to `DATA`'s top, into the
+  region its plan keeps. The end of the capture refused that, but the op had already run over what was resident there,
+  and a later row select read its indices from it (`DOMAIN`, `1798119300`); in other runs the build was refused
+  ("into the persistent region", `1798112760`, `1798118581`). It needs a region inside `DATA`, so Qwen4's builds, whose
+  regions lie above it, did not show it until a small trace joined them (since the pipeline builds its stages at once,
+  #238). A thread that serves several sessions now claims itself for each before its work (`Session::claim_thread`,
+  called by `Serve::serve_together`), and a planned op that reaches into its region is refused before it is queued. Gate:
+  `step219_residency_decode::a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was`. A mesh served as
+  one device (`MeshEngine`, `TpEngine`) still runs both cards' ops under the arena of the card begun last.
+
 Fresh and traced compute use the same schedule; a capture chooses its overlap by
 the `Captured` rule (see Overlap thresholds), and a replay never replans.
 

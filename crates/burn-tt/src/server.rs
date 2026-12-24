@@ -46,6 +46,10 @@ pub trait Engine {
     fn failure_context(&mut self) -> Option<String> {
         None
     }
+    /// Before a job of this engine's on a thread that serves other engines too
+    /// ([`Serve::serve_together`]): what the thread holds for a session is made this one's
+    /// (`Session::claim_thread`).
+    fn claim_thread(&mut self) {}
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
@@ -4269,7 +4273,10 @@ impl Serve {
             if poison.get().is_some() {
                 continue;
             }
-            let _ = guarded(poison, *device, || job(&mut **engine, ids));
+            let _ = guarded(poison, *device, || {
+                engine.claim_thread();
+                job(&mut **engine, ids)
+            });
         }
         for f in forwarders {
             let _ = f.join();
@@ -7204,6 +7211,9 @@ where
     T: tt_device::Transport,
     S: std::ops::DerefMut<Target = Session<T>> + SessionSlot,
 {
+    fn claim_thread(&mut self) {
+        self.session.claim_thread();
+    }
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         self.session.mesh_pair()
     }

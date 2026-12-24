@@ -236,6 +236,18 @@ fn residency_rows_from_env() -> crate::residency::Rows {
     }
 }
 
+/// The next session's [`Session::claim_thread`] number; zero is no session's.
+fn next_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+std::thread_local! {
+    /// The session whose open capture this thread's layouts are planned for
+    /// ([`Session::claim_thread`]); zero: none yet.
+    static CLAIMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a persistent region based at `base` ends: the top of the trace arena for a region above
 /// `DATA` ([`Session::set_trace_arena`]), else the top of `DATA`.
 fn region_top_of(base: u64) -> u64 {
@@ -1231,6 +1243,8 @@ pub struct Session<T: Transport> {
     /// Where the region of the last planned capture that held begins: later plan passes keep it
     /// ([`Session::begin_trace_plan_pass`]).
     planned_base: Option<u64>,
+    /// This session's number, unique in the process ([`Session::claim_thread`]).
+    serial: u64,
     /// [`Session::set_residency_rows`].
     residency_rows: crate::residency::Rows,
     /// [`Session::set_residency_drop`].
@@ -4080,6 +4094,7 @@ impl<T: Transport> Session<T> {
             moved_replays: 0,
             probe_planned_region: None,
             planned_base: None,
+            serial: next_serial(),
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
             last_plan: None,
@@ -8432,6 +8447,35 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Make this thread's layouts this session's. Where an open capture's ops plan (the arena's
+    /// end, a ring's) and which op of its plan comes next are the thread's, not the session's, so a
+    /// thread that serves two sessions calls this before each one's work: otherwise a capture
+    /// opened or ended on one card moves the arena under the other's, whose ops then plan into
+    /// their own persistent region, or unlike their plan. Where the session has it already,
+    /// nothing changes. Between two ops only.
+    pub fn claim_thread(&mut self) {
+        if CLAIMED.with(|c| c.replace(self.serial)) == self.serial {
+            return;
+        }
+        crate::l1::take_planned();
+        crate::l1::set_ring_end(None);
+        crate::graph::leave_planned();
+        let data = tt_isa::l1::DATA.end;
+        let capture = self.capture.as_ref();
+        crate::l1::set_arena_end(
+            capture
+                .and_then(|c| c.region_base)
+                .unwrap_or(data)
+                .min(data),
+        );
+        if let Some(c) = capture.filter(|c| c.planned) {
+            if let Some(applied) = &c.applied {
+                crate::graph::enter_planned(applied.decisions.clone());
+                crate::graph::op_queued(c.ops.len());
+            }
+        }
+    }
+
     /// Begin a capture whose ops plan below `region_base` (none: the whole arena).
     fn begin_capture(
         &mut self,
@@ -8444,6 +8488,7 @@ impl<T: Transport> Session<T> {
         if !self.batching {
             return Err(TraceError::NotBatching.into());
         }
+        self.claim_thread();
         self.dram_state()?;
         // A constant's twin written since is its operand's again before the capture reads it.
         self.refresh_twins()?;
@@ -8798,6 +8843,7 @@ impl<T: Transport> Session<T> {
     }
 
     fn end_trace_inner(&mut self) -> Result<TraceId, TensorError> {
+        self.claim_thread();
         crate::graph::leave_planned();
         let Some(mut capture) = self.capture.take() else {
             return Err(TraceError::NotCapturing.into());
@@ -19548,6 +19594,15 @@ impl<T: Transport> Session<T> {
         let result = (|| -> Result<(), String> {
             if applied.shapes.get(k) != Some(&self.pending_shape) {
                 return Err(format!("op {k} is laid out unlike the plan pass's"));
+            }
+            // Before it is queued: run, it would write over what the plan keeps there, and a later
+            // op would read that (a row select's indices, on the card: `DOMAIN`, 1798119300).
+            // `end_trace` refuses a trace with such an op too (`TraceError::IntoRegion`).
+            let (top, base) = (crate::l1::planned().top, applied.region_base);
+            if top > base {
+                return Err(format!(
+                    "op {k} plans L1 up to {top:#x}, into the persistent region at {base:#x}"
+                ));
             }
             let allocs = self.dram.as_ref().map_or(&[][..], |d| d.alloc.logged());
             applied.check_op(&index, allocs, k, queues)?;
