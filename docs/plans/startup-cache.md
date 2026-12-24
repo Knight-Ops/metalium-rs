@@ -160,6 +160,9 @@ the capture that applies the plan. The plan pass is about half of a warm build's
   32x32 values at a time. Qwen4's first four layers on a dummy card, two runs each, alternated: load 18.8-20.4 ->
   **13.7-14.8 s**, packing 5.6-6.5 -> 1.9-2.0 s, decode 7.4-8.4 -> 4.8-5.2 s, every trace's digest the same. Not timed
   on cards. Walking the transpose in squares without the arithmetic decode gained nothing at Qwen4's expert shapes.
+- [x] An F32, BF16 or F16 host tensor's upload shares its buffer with the device's server thread (2026-12-24); it was
+  copied twice first, 3.9 GB in 4.2-5.1 s of the same four layers' load, now none. Load 13.0 -> **10.3 s** and, on a
+  busier host, 23.8 -> 19.0 s (dummy card, alternated), every trace's digest the same.
 - [ ] Further: dequantised straight into the packer's tiles, without the whole F32 matrices (`ExpertLayout::lay_out`
   and the halves' column copy remain).
 - [ ] BF16 tables and by-column BF16 weights through the DMA (zero-copy H1/H4), and `widened_on_host`'s upload

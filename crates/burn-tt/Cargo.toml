@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 burn-backend.workspace = true
 burn-tensor.workspace = true
+# A host tensor's bytes read as its values, not copied (what `burn-backend` reads them with).
+bytemuck = "1"
 burn-autodiff = { version = "=0.21.0", default-features = false, features = ["std"] }
 burn-std = { workspace = true, optional = true }
 burn-ir = { workspace = true, optional = true }
