@@ -463,8 +463,8 @@ impl<B: Backend> Layer<B> {
             ],
         };
         let hidden = match operand {
-            // Rounded once where it is made (`burn_tt::silu_mul_as`): bit for bit the F32
-            // product then the cast.
+            // Rounded once where it is made (`burn_tt::silu_mul_as`): the F32 product then the cast,
+            // bit for bit but under the performance contract, whose BF16 one has a shorter exponential.
             Some(dtype) if dtype != gate.dtype() => burn_tt::silu_mul_as(&gate, &up, dtype)
                 .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
             _ => silu(gate) * up,

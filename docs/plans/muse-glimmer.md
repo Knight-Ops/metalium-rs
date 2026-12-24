@@ -270,7 +270,7 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
   prompt and reply: the slot is copied back into the staging cache first (`TracedGlimmer::reload`), so four conversations
   can take turns.
 - **Caches (G2, closed).** Sliding layers keep a ring of the window and a chunk; global layers keep every position.
-  At 262,144 positions and four slots: 1.20 GB of GDDR a card is left (below).
+  At 262,144 positions and four slots: 2.16 GB of GDDR a card is left (below).
 - **Global attention (G1, closed)** is `burn_tt::attention_bounded` (`tt_kernels::attention_bounded`). Unit-RMS
   queries and keys bound the scores (`3.87 sqrt(128) = 43.8`), so the softmax needs no running maximum: blocks of keys
   sum `e^s V` and `e^s` by addition alone, on as many units as there are.
@@ -292,6 +292,8 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
 | HiFi2, fused sandwich, `q\|k\|v\|gate` | 99.14% | 100% | 0.999806 (0.998226) | `1798025677` |
 | the same, attention in longer blocks, weights read ahead | 100% | 100% | 0.999807 (0.998339) | `1798035252` |
 | the sandwich norm linked, rows stacked, attention's constants in GDDR | 100% | 100% | 0.999819 (0.998817) | `1798072436` |
+| attention's reads shared, a shorter `silu_mul` | 99.14% | 100% | 0.999774 (0.995729) | `1798117409` |
+| a chunk's weights streamed | 99.14% | 100% | 0.999774 (0.995729) | `1798121179` |
 
 These are 116 short positions. Past the sliding window (2,048), four layers of both cards read a prompt of 4,797 tokens
 and match burn-flex: correlation 0.999894 the least of seven rows, below it with earlier tokens altered
@@ -306,7 +308,9 @@ checked against the base model at long context yet.
 | HiFi2, BF16 short reads | 709.7 ms | 76.14 ms | `1798024120` |
 | fused sandwich, `q\|k\|v\|gate`, blocks timed for one-row products | 582.4 ms | 66.73 ms | `1798026454` |
 | attention in longer blocks, the head by column, weights read ahead | 553.6 ms | 63.29 ms | `1798036530` |
-| the sandwich norm linked, rows stacked, attention's constants in GDDR | **508.3 ms** | **54.14 ms** (56.24 with every slot sampled) | `1798073538` |
+| the sandwich norm linked, rows stacked, attention's constants in GDDR | 508.3 ms | **54.14 ms** (56.24 with every slot sampled) | `1798073538` |
+| attention's reads shared, a shorter `silu_mul` | 496.6 ms | not timed with four slots (one: 53.84) | `1798118228` |
+| a chunk's weights streamed | **403.3 ms** | **54.05 ms** (55.96) | `1798122222` |
 
 What each change gave on half the model at 4 layers: [log](../learnings/performance-log.md#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1).
 
@@ -322,18 +326,18 @@ build above): loaded in 74.7 s, traces built in 1,504 s, 0.47 GB of GDDR a card 
 | a 27,353-token prompt beside three users | 51.5 s | 12.5; the others 6.6 each while it is read |
 
 **A prompt that fills the caches** (`silicon_glimmer_long`, both cards, 263,040 positions a slot, four slots, performance
-contract, 2026-12-24): 262,028 tokens read in **207.6 s**, and three facts put into it at 10%, 50% and 90% all recalled in the
-reply (`1798115367`). Before attention's units shared their reads and `silu_mul` was shortened: 261,770 tokens in 250.4 s
-(`1798077606`).
+contract, 2026-12-24): 261,603 tokens read in **181.5 s**, and three facts put into it at 10%, 50% and 90% all recalled in the
+reply (`1798122665`). Before a chunk's weights were streamed 262,028 in 207.6 s (`1798115367`); before attention's units shared
+their reads and `silu_mul` was shortened 261,770 in 250.4 s (`1798077606`).
 
-| the chunk of 960 starts | global layers attend to | ms a chunk | before |
-|---|--:|--:|--:|
-| below 17,280 | 4,800 to 17,280 | **507** | 526 |
-| 17,280 to 66,240 | 66,240 | **570** | 623-630 |
-| past 66,240 | 263,040 | **829-832** | 1,022-1,028 |
+| the chunk of 960 starts | global layers attend to | ms a chunk | no streaming | nor shared reads |
+|---|--:|--:|--:|--:|
+| below 17,280 | 4,800 to 17,280 | **401** | 507 | 526 |
+| 17,280 to 66,240 | 66,240 | **458-482** | 570 | 623-630 |
+| past 66,240 | 263,040 | **734-743** | 829-832 | 1,022-1,028 |
 
-A step with every slot full is **73.7 ms** (76.7 before); a commit of a full prompt 1.35 s. 1.20 GB of GDDR a card is left
-(1.89 before: the traces are larger). The traces' build was timed at 1,289 s, block choices measured in it; a warm start at this
+A step with every slot full is **73.7 ms** (76.7 before); a commit of a full prompt 1.35 s. 2.16 GB of GDDR a card is left.
+The traces' build was timed at 943 s, block choices measured in it; a warm start at this
 size has not been timed. A chunk past 66,240 attends to all 263,040 positions wherever it starts, so more lengths would
 save time from 66,240 to about 200,000; the traces' GDDR is what they would cost.
 
@@ -364,16 +368,17 @@ ops would give; below that only fewer passes a token help (drafting, last item).
 - [x] **A chunk's four dense products** (2026-12-24): their weights streamed past resident strips of `A`, the same bits. 4.36 ->
   2.85 ms a layer; half the model at 4 layers 34.43 -> 28.50 ms a chunk
   ([log](../learnings/performance-log.md#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0)).
-- [ ] **The whole model with it on two cards**: the chunk should come to ~431 ms from 508; not run, nor has card 1 run the product.
+- [x] **The whole model with it on two cards**: a chunk 496.6 -> 403.3 ms, a prompt that fills 262,144 positions 207.6 -> 181.5 s
+  (`1798122222`, `1798122665`), the agreement unchanged (`1798121179`).
 - [ ] **Exchanges**: ~4 ms a step and ~70 ms a chunk of 960 over 104 exchanges. BFP8 parts would halve the bytes; it needs
   the agreement run again.
 - [x] **`silu_mul`** on a chunk (2026-12-24): an exponential of its own for BF16 results, 3,879 -> 1,261 instructions a tile, within
   1.132e-4 of the exact value before the result's rounding: 423 -> 331 us a layer (profiles `1798094025`, `1798109615`). Its reads bind now.
 - [ ] **Global attention at 262,144 positions**: a chunk of 960 over 263,040 keys takes 27.9 ms in the op alone (one card's
-  16 heads; 2026-12-24, `1798098157`), ~0.36 s of a chunk's 0.83 over 13 global layers. Units share their reads in fours
+  16 heads; 2026-12-24, `1798098157`), ~0.36 s of a chunk's 0.74 over 13 global layers. Units share their reads in fours
   ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0)). Next: longer
   blocks, longer lists, a shorter exponential.
-- [ ] **GDDR margin** at 262,144 positions and four slots: 1.20 GB a card. Each trace keeps its working tensors to itself though one
+- [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card. Each trace keeps its working tensors to itself though one
   runs at a time.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions. (Three facts asked for
   from a prompt of 262,028 tokens are recalled.)
