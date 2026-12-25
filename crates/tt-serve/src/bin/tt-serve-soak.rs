@@ -9,7 +9,12 @@
 //! * **a sampled reply**, twice with one seed: the same reply twice;
 //! * **a prompt the context cannot hold**: refused with a 400, and nobody else notices.
 //!
-//! A reply that is wrong, fails, or stops coming is a failure. So is `/health` not answering. Times are
+//! With `--same-to N` the two that repeat need only do so while no request of more than `N` tokens is
+//! under way: a server that runs every slot at the length the furthest one needs sums longer rows in
+//! another order, and a near tie may fall the other way (Muse Glimmer: 4800, its shortest length).
+//! Those that differ beside a longer one are counted and printed.
+//!
+//! No reply may hold another conversation's password. A reply that is wrong, fails, or stops coming is a failure. So is `/health` not answering. Times are
 //! printed by window, so that a server that slows down over hours shows it; the server's memory too,
 //! where `--pid` names it. Exits with 1 if anything failed.
 
@@ -24,6 +29,7 @@ use tokio::net::TcpStream;
 const USAGE: &str = "\
 usage: tt-serve-soak --model NAME [--at HOST:PORT] [--minutes N] [--users N] [--long TOKENS]
                      [--window MINUTES] [--seed N] [--pid PID] [--silence SECONDS]
+                     [--same-to TOKENS]
   --at       the server                                                (127.0.0.1:8000)
   --minutes  how long new requests are started                         (10)
   --users    clients at once; more than the server's slots, so some wait (6)
@@ -31,6 +37,7 @@ usage: tt-serve-soak --model NAME [--at HOST:PORT] [--minutes N] [--users N] [--
   --window   minutes a line of times covers                            (10)
   --silence  seconds without a byte after which a reply has stopped    (900)
   --pid      the server's process: its memory is printed by window
+  --same-to  a reply asked for twice may differ beside a request longer than this (never)
 ";
 
 /// Short prompts whose greedy replies are compared with themselves.
@@ -52,6 +59,7 @@ struct Args {
     seed: u64,
     silence: u64,
     pid: Option<u32>,
+    same_to: usize,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -65,6 +73,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         seed: 1,
         silence: 900,
         pid: None,
+        same_to: usize::MAX,
     };
     fn read<T: std::str::FromStr>(name: &str, v: &str) -> Result<T, String> {
         v.parse().map_err(|_| format!("{name} {v}: a number"))
@@ -81,6 +90,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--seed" => a.seed = read(&name, &v)?,
             "--silence" => a.silence = read(&name, &v)?,
             "--pid" => a.pid = Some(read(&name, &v)?),
+            "--same-to" => a.same_to = read(&name, &v)?,
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
@@ -275,6 +285,8 @@ struct Tally {
     tokens: u64,
     done: BTreeMap<&'static str, u64>,
     longest_prompt: u64,
+    /// Repeated replies that differed where they may.
+    differed: u64,
 }
 
 impl Tally {
@@ -296,11 +308,12 @@ impl Tally {
             }
         };
         println!(
-            "SOAK {what}: {} tokens, {:.1} a second; done {:?}; longest prompt {}; between tokens \
-             (median / p95 / most, ms) {}",
+            "SOAK {what}: {} tokens, {:.1} a second; done {:?}; {} differed beside a longer request; \
+             longest prompt {}; between tokens (median / p95 / most, ms) {}",
             self.tokens,
             self.tokens as f64 / over.as_secs_f64(),
             self.done,
+            self.differed,
             self.longest_prompt,
             of(&mut self.gaps)
         );
@@ -319,6 +332,10 @@ struct Shared {
     window: Tally,
     all: Tally,
     failures: Vec<String>,
+    /// Every conversation's password so far.
+    codes: Vec<u64>,
+    /// The requests under way that may pass [`Args::same_to`], and how many ever began.
+    long: [u64; 2],
 }
 
 struct Soak {
@@ -370,11 +387,29 @@ impl Soak {
         }
     }
 
-    /// The reply to `body`, or a failure recorded.
-    async fn reply(&self, kind: &'static str, body: &Value) -> Option<Reply> {
-        match self.client.chat(body, None).await {
+    /// The reply to `body`, asked in a conversation whose password is `own`, or a failure recorded.
+    async fn reply(&self, kind: &'static str, body: &Value, own: Option<u64>) -> Option<Reply> {
+        // Two bytes a token are fewer than any prompt here has, and a reply has 400 tokens at most.
+        let long = body["messages"].to_string().len() / 2 + 400 > self.args.same_to;
+        if long {
+            let mut s = self.shared.lock().unwrap();
+            s.long = s.long.map(|n| n + 1);
+        }
+        let got = self.client.chat(body, None).await;
+        if long {
+            self.shared.lock().unwrap().long[0] -= 1;
+        }
+        match got {
             Ok(t) => {
                 self.done(kind, Some(&t));
+                let text = format!("{} {}", t.reply.reasoning, t.reply.content);
+                let codes = self.shared.lock().unwrap().codes.clone();
+                if let Some(code) = codes.iter().find(|&&c| Some(c) != own && names(&text, c)) {
+                    self.fail(format!(
+                        "{kind}: another conversation's {code} in {:?}",
+                        t.reply
+                    ));
+                }
                 Some(t.reply)
             }
             Err(e) => {
@@ -384,15 +419,33 @@ impl Soak {
         }
     }
 
+    /// How many long requests have begun, where none is under way.
+    fn no_long(&self) -> Option<u64> {
+        let [now, ever] = self.shared.lock().unwrap().long;
+        (now == 0).then_some(ever)
+    }
+
+    /// Two replies that should be one, asked for since `before` ([`Self::no_long`]).
+    fn differs(&self, before: Option<u64>, what: String) {
+        if before.is_some() && self.no_long() == before {
+            return self.fail(what);
+        }
+        let mut s = self.shared.lock().unwrap();
+        s.window.differed += 1;
+        s.all.differed += 1;
+    }
+
     async fn repeated(&self, i: usize) {
         let body = self.ask(REPEATED[i], json!({}));
-        if let Some(r) = self.reply("a repeated prompt", &body).await {
+        let before = self.no_long();
+        if let Some(r) = self.reply("a repeated prompt", &body, None).await {
             // How much of the prompt was read again is the server's business; the reply is not.
             if r != self.alone[i] {
-                self.fail(format!(
-                    "prompt {i} was answered {r:?}, alone {:?}",
-                    self.alone[i]
-                ));
+                let alone = &self.alone[i];
+                self.differs(
+                    before,
+                    format!("prompt {i} was answered {r:?}, alone {alone:?}"),
+                );
             }
         }
     }
@@ -400,11 +453,12 @@ impl Soak {
     async fn sampled(&self, seed: u64) {
         let more = json!({"temperature": 1.0, "top_p": 0.95, "seed": seed, "max_tokens": 60});
         let body = self.ask(REPEATED[2], more);
-        let a = self.reply("a sampled prompt", &body).await;
-        let b = self.reply("a sampled prompt", &body).await;
+        let before = self.no_long();
+        let a = self.reply("a sampled prompt", &body, None).await;
+        let b = self.reply("a sampled prompt", &body, None).await;
         if let (Some(a), Some(b)) = (a, b) {
             if a != b {
-                self.fail(format!("seed {seed} drew {a:?}, then {b:?}"));
+                self.differs(before, format!("seed {seed} drew {a:?}, then {b:?}"));
             }
         }
     }
@@ -442,6 +496,7 @@ impl Soak {
                 .collect::<String>()
         };
         let secret = format!("cobalt-{code}");
+        self.shared.lock().unwrap().codes.push(code);
         let mut messages = vec![json!({"role": "user", "content": format!(
             "The password of the lighthouse is {secret}. {}\n\nWhat is the password of the lighthouse? \
              Answer in one short sentence.", filler(0)
@@ -452,9 +507,14 @@ impl Soak {
                 _ => "a conversation's next turn",
             };
             let body = self.body(json!(messages), json!({}));
-            let Some(r) = self.reply(kind, &body).await else {
+            let Some(r) = self.reply(kind, &body, Some(code)).await else {
                 return;
             };
+            // A model that thought until its tokens ran out has answered nothing yet.
+            let thinking = r.finish == "length" && r.content.is_empty();
+            if thinking && names(&r.reasoning, code) {
+                return;
+            }
             if !names(&r.content, code) {
                 return self.fail(format!(
                     "turn {turn} of {who}, {} tokens: no {code} in {r:?}",
@@ -639,8 +699,10 @@ mod tests {
         None,
         /// Every hundredth reply has another word in it.
         AnotherWord,
-        /// The password asked for is another conversation's.
+        /// The password asked for is not the one given.
         AnotherPassword,
+        /// Some replies hold the last conversation's password besides their own.
+        Leaks,
         /// Every fiftieth stream stops without its end.
         CutShort,
         /// A prompt past the context is a server error.
@@ -654,8 +716,10 @@ mod tests {
     /// A server that answers a prompt by a rule: the password in it, or its own length.
     async fn server(fault: Fault) -> String {
         let calls = Arc::new(AtomicU64::new(0));
+        let last = Arc::new(Mutex::new(String::new()));
         let chat = move |Json(b): Json<Value>| {
             let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            let last = last.clone();
             async move {
                 let all = b["messages"].to_string();
                 if all.matches("word ").count() > CONTEXT {
@@ -674,6 +738,13 @@ mod tests {
                 };
                 if fault == Fault::AnotherWord && n % 100 == 0 {
                     words += " Oh";
+                }
+                if let Some(at) = all.find("cobalt-") {
+                    let before =
+                        std::mem::replace(&mut *last.lock().unwrap(), all[at..at + 12].into());
+                    if fault == Fault::Leaks && n % 10 == 0 {
+                        words += &format!(" and {before}");
+                    }
                 }
                 let mut out = String::new();
                 for w in words.split_inclusive(' ') {
@@ -733,6 +804,7 @@ mod tests {
             Fault::None,
             Fault::AnotherWord,
             Fault::AnotherPassword,
+            Fault::Leaks,
             Fault::CutShort,
             Fault::LongIsAnError,
             Fault::Unwell,
@@ -743,5 +815,42 @@ mod tests {
             let failures = soak(parse(args).unwrap()).await.unwrap();
             assert_eq!(failures > 0, fault != Fault::None, "{fault:?}: {failures}");
         }
+    }
+
+    /// Another word is a failure where no longer request is under way, and only then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reply_may_differ_only_beside_a_longer_request() {
+        let at = server(Fault::None).await;
+        let args = "--model m --same-to 1000 --at".split(' ').map(String::from);
+        let args = parse(args.chain([at.clone()])).unwrap();
+        let client = Client {
+            at,
+            silence: Duration::from_secs(5),
+        };
+        let s = Soak {
+            args,
+            client,
+            max_len: CONTEXT,
+            alone: vec![Reply::default(); REPEATED.len()],
+            shared: Mutex::default(),
+        };
+        let counts = |s: &Soak| {
+            let s = s.shared.lock().unwrap();
+            (s.failures.len() as u64, s.all.differed)
+        };
+        s.repeated(0).await;
+        assert_eq!(counts(&s), (1, 0), "no long request");
+        s.shared.lock().unwrap().long = [1, 1];
+        s.repeated(0).await;
+        assert_eq!(counts(&s), (1, 1), "beside one");
+        // One that came and went while the reply was made.
+        s.shared.lock().unwrap().long = [0, 1];
+        let before = s.no_long();
+        s.reply("a long one", &s.ask(&"x".repeat(3000), json!({})), None)
+            .await;
+        s.differs(before, String::new());
+        assert_eq!(counts(&s), (1, 2), "one came and went");
+        s.repeated(0).await;
+        assert_eq!(counts(&s), (2, 2), "none any more");
     }
 }

@@ -127,11 +127,12 @@ protocol: `cargo run -p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3
 ## A soak test
 
 `tt-serve-soak` sends mixed traffic to a running server and checks every reply: repeated prompts, growing
-conversations, seeded samples, prompts that are too long, clients that leave part-way, more of them than slots. Times are
+conversations, seeded samples, prompts that are too long, clients that leave part-way, more of them than slots. Two
+conversations never see each other's passwords. `--same-to 4800` is Muse Glimmer's: past it a reply asked for twice may differ. Times are
 printed by window. It exits with 1 if anything failed.
 
 ```bash
-cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 --minutes 240 --long 100000
+cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 --minutes 240 --long 100000 --same-to 4800
 ```
 
 ## What it serves
