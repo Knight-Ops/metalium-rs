@@ -402,6 +402,61 @@ pub fn shape(
         .min_by_key(|&(g, lb)| cycles(g, lb))
 }
 
+/// Keys a block of [`shape_of_rows`]'s chains where each has blocks enough for its units.
+const SHORT_BLOCK: usize = 96;
+/// Pieces a chain, and keys over all chains' rows, from which and up to which tile rows are left a
+/// chain each ([`shape_of_rows`]).
+const APART_PIECES: usize = 12;
+const APART_KEYS: usize = 2 * 17_280;
+
+/// How `rows` stacks of `deep` tile rows, a stack's all behind the same columns of every mask, are
+/// made chains: `(tile rows a chain, items a chain, lb)`, an item a query head's tile row.
+///
+/// One chain a stack reads its keys once. A chain a tile row leaves them to be read by a unit in
+/// [`SHARED`] of those that want them, but cuts a short cache into fewer pieces to add up. Rounds of
+/// five tile rows of one head, `d = dv = 128`, BF16, 120 units, performance contract (card 0,
+/// 2026-12-25, us, one run a shape; `1798166917`, `1798168649`..`1798169111`):
+///
+/// | keys, stacks | a chain a tile row | one a stack, 384 keys a block | 96 |
+/// |---|--:|--:|--:|
+/// | 4,800 x 2, x 3 | 102, 170 | 117, 123 | |
+/// | 17,280 x 1, x 2, x 3 | 144, 185, 417 | 142, 193, 278 | 190, 205, 244 |
+/// | 66,240 x 1, x 3 | 304, 1,374 | 305, 520 | 268, 433 |
+/// | 263,040 x 1, x 3 | 890, 5,266 | 607, 1,523 | 524, 1,198 |
+///
+/// So a chain a stack, but where a chain a row has [`APART_PIECES`] and the keys are few. Its blocks
+/// are the longest where those leave it units without one, for there are fewer pieces then;
+/// where every unit has several, short ones, whose reads and arithmetic overlap sooner.
+/// Where L1 does not hold a stack's items at once, [`shape`]'s chains of one tile row.
+pub fn shape_of_rows(
+    [d, dv]: [usize; 2],
+    [groups, deep]: [usize; 2],
+    rows: usize,
+    segments: &[usize],
+    kv: Elem,
+    units: usize,
+) -> Option<(usize, usize, usize)> {
+    let (g, lb) = shape([d, dv], groups, rows * deep, segments, kv, units)?;
+    let apart = Some((1, g, lb));
+    let chains = rows * deep * (groups / g);
+    let keys: usize = segments.iter().sum();
+    let few = units / chains.max(1) >= APART_PIECES && rows * keys <= APART_KEYS;
+    if deep == 1 || few || rows > units {
+        return apart;
+    }
+    let items = groups * deep;
+    let holds = |lb: &usize| fits([d, *lb, dv], items, kv);
+    let Some(longest) = BLOCKS.into_iter().find(holds) else {
+        return apart;
+    };
+    let blocks: usize = segments.iter().map(|l| l.div_ceil(longest)).sum();
+    let lb = match blocks < units / rows.max(1) {
+        true => longest,
+        false => longest.min(SHORT_BLOCK),
+    };
+    Some((deep, items, lb))
+}
+
 const A_BASE: u32 = matmul::A_BASE_GPR;
 const B_BASE: u32 = matmul::B_BASE_GPR;
 const A_STRIDE: u32 = matmul::A_STRIDE_GPR;
@@ -838,6 +893,11 @@ fn binary_with(
     })
 }
 
+/// A job's gather lists, by which `session::linked_groups` cuts a chain's blocks into lists: as many as the
+/// fullest unit's entries leave room for. The first block reads the queries too, and by the widest
+/// block a list would hold a third as many.
+pub(crate) const GATHER: &str = "bounded attention gather";
+
 /// A job of `kernels` in order, the first after `gather` and the last before `writes`.
 fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job {
     let list = |what, entries| Step::List { what, entries };
@@ -847,7 +907,7 @@ fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job 
     for (i, kernel) in kernels.into_iter().enumerate() {
         let read = gather.take().unwrap_or_default();
         let write = (i == last).then(|| writes.take()).flatten();
-        job.push(list("bounded attention gather", read));
+        job.push(list(GATHER, read));
         job.push(kernel);
         job.push(list("bounded attention scatter", write.unwrap_or_default()));
     }
@@ -1040,11 +1100,20 @@ fn halves_of(chains: &[Chain], units: usize, pipelined: bool) -> Vec<Vec<usize>>
     halves
 }
 
-/// What each unit reads of the keys and values. The bias is each unit's own to read.
-fn reads_of(chains: &[Chain], halves: &[Vec<usize>], units: usize) -> Vec<Reads> {
+/// What each unit reads of the keys and values, and of a bias where it is `shared`: any other is the
+/// unit's own to read.
+fn reads_of(
+    chains: &[Chain],
+    halves: &[Vec<usize>],
+    units: usize,
+    shared: impl Fn(&Block) -> Option<[usize; 2]>,
+) -> Vec<Reads> {
     let mut reads: Vec<Reads> = vec![Vec::new(); units.min(chains.len())];
     for (n, (chain, halves)) in chains.iter().zip(halves).enumerate() {
-        let same = |b: &Block| Block { bias: [0; 2], ..*b };
+        let same = |b: &Block| Block {
+            bias: shared(b).unwrap_or_default(),
+            ..*b
+        };
         reads[n % units].extend(chain.blocks.iter().map(same).zip(halves.iter().copied()));
     }
     reads
@@ -1320,8 +1389,17 @@ pub fn attention_bounded(
         let units = units.max(1);
         // Units that share are one linked op, whose jobs are all of as many kernels
         // (`session::linked_groups`): chains that are not are cut so, or nobody shares.
+        // The bias's tile where every row takes one column of it: read, and shared, with the keys it
+        // lies behind. One laid by column is on one GDDR channel, whoever reads it. Where
+        // chains take columns of different tiles it is each unit's own, or fewer would share the keys.
+        let tile = |b: &Block| b.bias[1] / 32 * 32;
+        let is_one = |b: &Block| bias_of(&segments[b.segment]) == Bias::One;
+        let mut masks = chains.iter().flat_map(|c| &c.blocks).filter(|b| is_one(b));
+        let first = masks.next().map(tile);
+        let one_tile = masks.all(|b| Some(tile(b)) == first);
+        let one_column = |b: &Block| (one_tile && is_one(b)).then_some([b.bias[0], tile(b)]);
         let mut halves = halves_of(chains, units, pipelined);
-        let mut parts = parts(&reads_of(chains, &halves, units), tiles, SHARED);
+        let mut parts = parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
         let evened;
         let mut chains = chains;
         if parts.iter().any(|p| *p != Part::Alone) {
@@ -1330,7 +1408,8 @@ pub fn attention_bounded(
                     evened = cut;
                     chains = &evened;
                     halves = halves_of(chains, units, pipelined);
-                    parts = self::parts(&reads_of(chains, &halves, units), tiles, SHARED);
+                    parts =
+                        self::parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
                 }
                 None => parts.fill(Part::Alone),
             }
@@ -1368,17 +1447,22 @@ pub fn attention_bounded(
                     }
                 }
                 let mut own = Vec::new();
+                let mut keyed = Vec::new();
+                let with_keys = one_column(block).is_some();
                 if let Some((bias, _)) = s.bias {
                     let slot = at.k[half] + (kt * nt) as u64 * route.b_slot();
                     let [row, col] = block.bias;
                     let tile = [row, col / 32 * 32];
-                    own.extend(gather(bias, tile, [nt, 1], slot)?);
+                    let to = if with_keys { &mut keyed } else { &mut own };
+                    to.extend(gather(bias, tile, [nt, 1], slot)?);
                 }
-                let mut keyed = Vec::new();
                 keyed.extend(gather(s.k, block.k, [nt, kt], at.k[half])?);
                 keyed.extend(gather(s.v, block.v, [nt, dvt], at.v[half])?);
                 let bytes = |t: usize| (t * nt) as u64 * route.b_slot();
-                let slots = [(at.k[half], bytes(kt)), (at.v[half], bytes(dvt))];
+                let slots = [
+                    (at.k[half], bytes(kt + usize::from(with_keys))),
+                    (at.v[half], bytes(dvt)),
+                ];
                 let count = &mut counts[unit];
                 reads.extend(shared_reads(&parts[unit], count, half, own, keyed, &slots));
                 let mut steps = vec![kernel(nt, b == 0, bias_of(s), half)?];
@@ -1817,6 +1901,34 @@ mod tests {
         let step = shape([128, 128], 1, 4, &[8192, 32], Elem::BF16, 120);
         assert_eq!(step, Some((1, 288)));
         assert_eq!(shape([100, 128], 16, 1, &[64], Elem::BF16, 120), None);
+    }
+
+    /// A round's tile rows are one chain where that was timed faster ([`shape_of_rows`]), and otherwise,
+    /// as a single tile row always, exactly [`shape`]'s chains.
+    #[test]
+    fn a_round_s_rows_are_one_chain_where_that_is_faster() {
+        let of = |stacks, deep, keys: usize| {
+            shape_of_rows([128, 128], [1, deep], stacks, &[keys], Elem::BF16, 120).unwrap()
+        };
+        for (stacks, keys, lb) in [
+            (3, 4800, 384),
+            (4, 4800, 384),
+            (3, 17280, 96),
+            (4, 17280, 96),
+            (1, 66240, 96),
+            (4, 263040, 96),
+        ] {
+            assert_eq!(of(stacks, 5, keys), (5, 5, lb), "{stacks} over {keys}");
+        }
+        let shapes = [(1, 5, 4800), (2, 5, 4800), (1, 5, 17280), (2, 5, 17280)];
+        let single = [4800, 17280, 66240, 263040].map(|keys| (4, 1, keys));
+        for (stacks, deep, keys) in shapes.into_iter().chain(single) {
+            let (g, lb) = shape([128, 128], 1, stacks * deep, &[keys], Elem::BF16, 120).unwrap();
+            assert_eq!(of(stacks, deep, keys), (1, g, lb), "{stacks} over {keys}");
+        }
+        // Sixteen heads by thirty rows do not fit L1 together.
+        let many = shape_of_rows([128, 128], [16, 30], 1, &[65536], Elem::BF16, 120).unwrap();
+        assert_eq!((many.0, many.1), (1, 8));
     }
 
     #[test]

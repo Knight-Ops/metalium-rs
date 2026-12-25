@@ -3457,7 +3457,11 @@ pub(crate) fn linked_groups(
         })
     };
     let mut cuts: Vec<usize> = (0..chunks).step_by(k).collect();
-    if (0..chunks).any(held) {
+    // Nor by the widest chunk where a job's first is far wider than the rest.
+    let summed = jobs.iter().flatten().any(
+        |step| matches!(step, Step::List { what, .. } if *what == crate::attention_bounded::GATHER),
+    );
+    if summed || (0..chunks).any(held) {
         let entries = |job: &tensor::Job, c: usize| -> usize {
             let lists = job[3 * c..3 * c + 3].iter().map(|step| match step {
                 Step::List { entries, .. } => entries.len(),

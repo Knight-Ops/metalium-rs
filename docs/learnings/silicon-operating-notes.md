@@ -2602,3 +2602,24 @@ came late cleared part of a loaded tile, and that part was packed as zeros.
 - **The gates** delay the math role by hand (`matmul::probe_late_math`), up to 7,000 instructions, on ttsim and card 0:
   `step94_bfp_storage::a_math_thread_that_starts_late_loses_no_datum`, and its control with the clear in place,
   `a_late_clear_erases_what_was_unpacked`.
+
+## A tensor of few columns lies on few channels, and which moves its readers (2026-12-24, card 0)
+
+A weight of fewer tile columns than the card has channels is laid by column on one channel a column (`Layout::for_weight`), and the
+allocator starts it on the channel after the last allocation's. Muse Glimmer's keys and values (4 columns each) so lie on four channels each,
+and which four depends on everything allocated before.
+
+The bounded attention of 120 units that each read the same keys and values from GDDR (960 rows over 263,040 keys, ms, one run each):
+
+| keys from channel | 0 | 2 | 3 | 4 | 6 |
+|---|--:|--:|--:|--:|--:|
+| every unit reads (`4754d1c7`) | 40.7 | 45.0 | 48.8 | 40.7 | 43.9 |
+| one unit in four reads (`853bd689`) | 27.5 | 27.8 | 27.7 | 28.0 | 28.3 |
+
+Runs `1798117335`, `1798117373`; `1798120191`, `1798120234`. The values take the next four channels. Padding of 8 to 65,536 tiles before the tensors changed the
+time only by the channel it moved them to, not by the address within it (66,240 keys, ten placements each).
+
+**The cause is not measured.** Which of a channel's ports, or which columns of units, are slower to the crossed sets was not looked at.
+
+**What to do:** time an op bound by such reads at more than one start (`silicon_bench_attention_bounded` does, at 0, 2 and 3). A pair of single
+runs with different allocations before them can differ by 20% with the same code.
