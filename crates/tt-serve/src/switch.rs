@@ -249,7 +249,7 @@ impl Keeper {
 
     fn spawn(&self, model: &str) -> Result<Child, String> {
         let c = &self.config;
-        // It listens only after minutes of loading: whether it can is known now.
+        // An address in use is told here by name, not by a server that ends at once.
         std::net::TcpListener::bind(c.inner).map_err(|e| format!("{}: {e}", c.inner))?;
         let file = c.models.get(model).ok_or("no such model")?;
         Command::new(&c.server)

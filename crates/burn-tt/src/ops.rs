@@ -3128,14 +3128,14 @@ pub mod float {
     /// `ops::ATAN2_BOUND`, a denormal operand read as a zero of its sign; else
     /// Flex's. Operands of one shape only: a broadcast is refused, not sent to
     /// the host -- the device has no program for it (its row form would not
-    /// fit a slot, `hardware-coverage.md` 10.2f), and burn-flex is not to be
+    /// fit a slot, `isa-coverage.md` 10.2f), and burn-flex is not to be
     /// relied on.
     pub fn float_atan2(
         lhs: FloatTensor<TtBackend>,
         rhs: FloatTensor<TtBackend>,
     ) -> FloatTensor<TtBackend> {
         if lhs.shape() != rhs.shape() {
-            fail("float_atan2", format_args!("lhs=({}), rhs=({}); expand operands to one shape first (hardware-coverage.md 10.2f)", context(&lhs), context(&rhs)));
+            fail("float_atan2", format_args!("lhs=({}), rhs=({}); expand operands to one shape first (isa-coverage.md 10.2f)", context(&lhs), context(&rhs)));
         }
         let kind = tt_kernels::sfpu::ops::kind_sfpu::ATAN2;
         if let Some(t) = device_eltwise(kind, 0.0, &lhs, Some(&rhs)) {
@@ -4782,7 +4782,7 @@ pub fn set_argmax_row(on: bool) {
 /// `[rows, k]` I32, chosen on the card as one op (`Session::top_k_ids`): argmax's order (any NaN
 /// above every number, `-0` and `+0` equal, of equal values the first), so they are a stable
 /// descending sort's first `k`, sorted. A mixture-of-experts router's choice, which the routed
-/// products read where it is (`docs/completed-plans/sparse-moe.md`), and sampling's top-k over a vocabulary
+/// products read where it is (`docs/guide/mixture-of-experts.md`), and sampling's top-k over a vocabulary
 /// (partials over units, then levels, then a choice). `None` on another backend or for `k` past
 /// `tt_kernels::sfpu::topk::MAX_K`: the caller composes it (a descending sort's first `k`, sorted).
 ///
@@ -4939,7 +4939,7 @@ pub fn leave_out<B: burn_backend::Backend>(
 /// Burn's `source.gather(1, ids)`, `sum_dim(1)`, `add_scalar(eps)`, the division and
 /// `mul_scalar(scale)` on `Tt` (`fusion::chain::PICK_NORMALIZE`), on one unit, the pick reading the
 /// top-k's indices and `source` from its L1 (`Session::top_k_pick_normalize`,
-/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L3). `select` a sigmoid router's scores
+/// `docs/guide/mixture-of-experts.md`). `select` a sigmoid router's scores
 /// plus its selection bias, `source` its scores; or both a softmax router's probabilities. `None`
 /// on another backend or where the one op does not take the shape (more than four rows, wider
 /// than the top-k or the pick takes, not F32), for the caller to compose; on `Tt` the stream's
@@ -5164,7 +5164,7 @@ pub fn routed_rows_max<B: burn_backend::Backend, const D: usize>(
     }
 }
 
-/// A routed product on the card as one op (`Session::matmul_routed`; `docs/completed-plans/sparse-moe.md`):
+/// A routed product on the card as one op (`Session::matmul_routed`; `docs/guide/mixture-of-experts.md`):
 /// `a` (one row, F32) against the blocks of the whole matrix `b` (`block` tiles each, columns or
 /// rows, `mode`) that row `row` of `ids` (I32) names, its first `k` -- a mixture-of-experts
 /// layer's `gate`/`up` (`[1, k block 32]`) or `down` (`[1, N]`), reading only the chosen experts'
@@ -5174,9 +5174,9 @@ pub fn routed_rows_max<B: burn_backend::Backend, const D: usize>(
 ///
 /// `a` of `t` rows (at most `tt_kernels::tensor::ROUTED_ROWS_MAX`, a prompt chunk's or a batch's
 /// tokens): row `i` of the `[t, n]` result is row `i` of `a` against the blocks of `ids`' row
-/// `row + i`, bit for bit the one-row product of that row, in one op (`docs/plans/inkling-loop.md`
-/// C3). On two cards with the experts dealt by expert, `down`'s halves of the `t` rows cross as one
-/// exchange.
+/// `row + i`, bit for bit the one-row product of that row, in one op
+/// (`docs/guide/mixture-of-experts.md`). On two cards with the experts dealt by expert,
+/// `down`'s halves of the `t` rows cross as one exchange.
 pub fn matmul_routed<B: burn_backend::Backend>(
     a: &burn_tensor::Tensor<B, 2>,
     b: &burn_tensor::Tensor<B, 2>,
@@ -5284,7 +5284,7 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
-/// A chunk's route table on the card (slice 9, `Session::route_pages`): the pages of up to 32
+/// A chunk's route table on the card (`Session::route_pages`): the pages of up to 32
 /// picks each, every page one expert's, that [`matmul_grouped`] reads.
 #[derive(Clone, Debug)]
 pub struct Pages<B: burn_backend::Backend> {
@@ -5410,7 +5410,7 @@ pub fn route_pages<B: burn_backend::Backend>(
     wrap(v)
 }
 
-/// Each card's own partial `t` (a tensor local to each card: slice 9's experts' combine on
+/// Each card's own partial `t` (a tensor local to each card: the grouped experts' combine on
 /// experts dealt by expert) summed over the cards, card 0's first, replicated after. On one card,
 /// `t` itself. `None` where the backend is not the card's.
 pub fn sum_cards<B: burn_backend::Backend>(
@@ -5472,14 +5472,14 @@ pub fn sum_cards<B: burn_backend::Backend>(
     ))
 }
 
-/// A grouped product on the card as one op (`Session::matmul_grouped`; slice 9,
-/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `a`'s tile rows are pages of up
+/// A grouped product on the card as one op (`Session::matmul_grouped`;
+/// `docs/guide/mixture-of-experts.md`): `a`'s tile rows are pages of up
 /// to 32 tokens routed to one expert, and page `p` is multiplied by the block of
 /// `b` that row `p` of `pid` (I32 `[pages, 1]`) names on the card: `Columns`, `[pages 32, K] @
 /// [K, block 32]` (a mixture-of-experts layer's `gate`/`up`); `Rows`, `[pages 32, block 32] @
 /// [block 32, N]` (its `down`). Each page streams its expert's block once. Pages naming `skip`
 /// ([`Pages::unused`]) hold no tokens: they read nothing and their rows are undefined, but the last
-/// page's, which are computed (`docs/plans/operand-reuse.md` R1). Under the performance contract
+/// page's, which are computed (`docs/guide/mixture-of-experts.md`). Under the performance contract
 /// (ADR 0008).
 /// `None` where the card does not take it (another backend, `a` not F32, shapes not whole pages
 /// and blocks).
@@ -5587,7 +5587,7 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
 }
 
 /// A grouped product's result with its **rows laid dense** ([`matmul_grouped_dense`]; the
-/// row layout's Phase 2, `docs/plans/row-layout.md`): storage that [`select_dense`] picks rows
+/// "Dense rows" of `docs/guide/storage-formats.md`): storage that [`select_dense`] picks rows
 /// from, one read of up to 2 KB a pick, not a matrix. Its rows and columns are the product's.
 #[derive(Clone, Debug)]
 pub struct DenseRows<B: burn_backend::Backend> {
@@ -6263,8 +6263,8 @@ pub fn select_dense<B: burn_backend::Backend>(
     ))
 }
 
-/// The MoE combine as **one op** (`Session::combine_dense`; the row layout's Phase 2, stage 3,
-/// `docs/plans/row-layout.md`): `out[i]` the sum, in pick order from the first, of the rows
+/// The MoE combine as **one op** (`Session::combine_dense`;
+/// `docs/guide/mixture-of-experts.md`): `out[i]` the sum, in pick order from the first, of the rows
 /// `picks[i][0..k]` (I32 `[t, k]`, on the card) of a product laid dense
 /// ([`matmul_grouped_dense`]), `[t, cols]`. Bit for bit [`select_dense`] of each pick column
 /// added in order from the first (`float_add(sum, pick)`, F32), with no pick written out. An
@@ -6352,7 +6352,7 @@ pub fn combine_dense<B: burn_backend::Backend>(
 
 /// [`matmul_routed`] of one `a` against two matrices of one shape (a mixture-of-experts layer's
 /// `gate` and `up`) as **one joined op** (`Session::matmul_routed_many`;
-/// `docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own, so each
+/// `docs/guide/mixture-of-experts.md`): `a` packed once, each product's jobs its own, so each
 /// result is bit for bit [`matmul_routed`]'s alone; the two share one launch and one barrier. On
 /// two cards with the experts dealt by expert, each card runs its half of both as one op, its ids
 /// remapped once. `None` where [`matmul_routed`] would be, or the matrices differ in shape.
@@ -6610,7 +6610,7 @@ pub fn attention_sinks_folded<B: burn_backend::Backend>(
 pub const ATTENTION_MAX_BLOCKS: usize = 32;
 
 /// The report's, a capture's and the profile's name for the jobs of [`attention_partials`]'
-/// composition run in its place on `Tt` (`docs/plans/operand-reuse.md` R0): every op of the
+/// composition run in its place on `Tt` (`docs/guide/attention.md`): every op of the
 /// composed path is charged to it, not to its own Burn op.
 pub const ATTENTION_COMPOSED: &str = "attention/partials composed";
 
@@ -7273,8 +7273,8 @@ impl SoftmaxRows {
 /// too long for one reduction run, where the composition's maximum and sum each stream the row
 /// through GDDR again on a unit a tile row (`tensor::reduce_chunked`); `TT_SOFTMAX_ROWS=1` on
 /// every row it takes, `0` never. On short rows the composition's own reductions read each row
-/// once on every unit, and the one op measured slower there (`docs/plans/long-context.md`,
-/// "Long-prompt softmax passes").
+/// once on every unit, and the one op measured slower there
+/// (`docs/guide/attention.md`).
 static SOFTMAX_ROWS: std::sync::LazyLock<std::sync::atomic::AtomicU8> =
     std::sync::LazyLock::new(|| {
         let when = match std::env::var("TT_SOFTMAX_ROWS").as_deref() {
@@ -7307,8 +7307,8 @@ pub fn set_softmax_rows_auto() {
 /// Whether Burn's plain softmax over rows of at most `32 tt_kernels::tensor::SOFTMAX_SHORT_TILES`
 /// columns runs as one op (`Session::softmax_short`: the maximum, `SUB_EXP`, the sum and `DIV` in
 /// one job a tile row, its padding zeroed), eagerly ([`activation::softmax`]) and on `Tt`'s
-/// fusion stream (`fusion::chain::SOFTMAX`): `docs/plans/inkling-loop.md` C2r, kept 2026-12-10
-/// (-3.19% one card, -3.0% two). On; off only for gates' comparisons ([`set_softmax_short`]).
+/// fusion stream (`fusion::chain::SOFTMAX`): `docs/guide/kernel-fusion.md`.
+/// Inkling 2 Mini -3.19% one card, -3.0% two. On; off only for gates ([`set_softmax_short`]).
 static SOFTMAX_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// [`SOFTMAX_SHORT`]: whether a short-row plain softmax runs as one op.
@@ -7327,7 +7327,7 @@ pub fn set_softmax_short(on: bool) {
 /// optional `add_scalar(eps)`, the division by that column and an optional `mul_scalar(scale)` --
 /// run as one op on `Tt`'s fusion stream (`fusion::chain::PICK_NORMALIZE`,
 /// `Session::pick_normalize`: the picks and the four kernels in one job a tile row):
-/// `docs/plans/inkling-loop.md` C2u, kept 2026-12-10. On; off only for gates' comparisons
+/// `docs/guide/mixture-of-experts.md`. On; off only for gates' comparisons
 /// ([`set_pick_normalize`]).
 static PICK_NORMALIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -7399,8 +7399,8 @@ pub(crate) fn pick_normalize_native(
     ))
 }
 
-/// Whether a router runs joined (`docs/plans/inkling-codesign-loop/slice-1-router.md`, Inkling
-/// loop 2's slice 1, landed 2026-12-11): its scores -- `(x * w).sum_dim(0)`, `x` a column -- as one
+/// Whether a router runs joined (`docs/guide/mixture-of-experts.md`,
+/// "The router"): its scores -- `(x * w).sum_dim(0)`, `x` a column -- as one
 /// op on `Tt`'s fusion stream (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`), and
 /// its top-k with the pick normalised as one ([`top_k_pick_normalize`]). On; off only for gates'
 /// comparisons ([`set_route_joined`]).
@@ -7466,7 +7466,7 @@ pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor
 
 /// Each row of `x` (`[t, h]`, F32) times `w` (`[h, e]`, F32), summed over `h`, `[t, e]` F32: a
 /// router's logits, `(x.narrow(0, i, 1).reshape([h, 1]) * w).sum_dim(0)` for every row `i` as
-/// one op on the card (`Session::sum_products_columns`, `docs/plans/qwen4-loop.md` Q4) where that
+/// one op on the card (`Session::sum_products_columns`, `docs/guide/mixture-of-experts.md`) where that
 /// composition runs as `float_mul` then `float_sum_dim(0)` on plain F32: each sum bit for bit the
 /// composition's (each product rounded once, the rows added in order from `+0.0`), the products
 /// never written. `x` is transposed once (its rows the op's columns), the `t` rows' sums are rows

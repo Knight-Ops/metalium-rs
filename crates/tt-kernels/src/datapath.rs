@@ -1237,7 +1237,7 @@ pub fn unpack_src_transposed_config(
 
 // ---- tileize blocks: tiles from row-major rows on the core (row layout, Phase 0) ----
 //
-// `docs/plans/row-layout.md` §3 and §5.4; the gate is `step367_unpack_tilize`. One
+// `docs/guide/storage-formats.md`; the gate is `step367_unpack_tilize`. One
 // `UNPACR` reads a 32x32 block of a row-major matrix staged in L1 -- 32 datums from
 // each of 32 input rows, `row_stride_bytes` apart (`Tileize_mode`, the page's
 // `DiscontiguousInputRows`) -- and writes its 1,024 datums contiguously: input row
@@ -1379,7 +1379,7 @@ pub fn unpack_tileize_block_to_srca(
 
 // ---- rows out of `Dst`: face order from a tileized block, and untilize (row layout) ----
 //
-// `docs/plans/row-layout.md` §5.4; the gate is `step369_pack_rows`. Both builders read `Dst`
+// `docs/guide/storage-formats.md`; the gate is `step369_pack_rows`. Both builders read `Dst`
 // through `PACR.md`'s read interfaces -- interface `i` reads `Dst` row `(StartRow & ~3) | i`,
 // the enabled ones appended to L1 in increasing order -- and both keep `StartRow` a multiple
 // of four, so the page's mask-relative-to-`StartRow` wording and its `(StartRow & ~3) | i`
@@ -1865,7 +1865,7 @@ pub fn pack_rows_untilized_body(tiles: u32) -> Vec<Instruction> {
 /// **Packer untilize**: pack `tiles` face-order FP32 tiles from `Dst` row `dst_row` on to
 /// L1 as the 32 rows of a row-major `[32, 32 * tiles]` block, row `r` at `l1_first_row + r *
 /// row_pitch_bytes`, after whatever pack came before. The rows a product's writer wants
-/// (`docs/plans/row-layout.md` §5.4: rows out of a product). [`pack_rows_untilized_config`]
+/// (`docs/guide/storage-formats.md`: rows out of a product). [`pack_rows_untilized_config`]
 /// and [`pack_rows_untilized_body`].
 pub fn pack_rows_untilized(
     l1_first_row: u64,

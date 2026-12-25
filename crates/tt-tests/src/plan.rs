@@ -90,8 +90,8 @@ pub fn with_dummy_device(config: Config, f: impl FnOnce(TtDevice)) {
 /// - its **arithmetic** at the card's peak.
 ///
 /// Outside products the entries bind: time follows entries, not bytes
-/// (`docs/learnings/profiling.md`, "Why did the plan predict a gain the card did not give?"). The
-/// prior's coefficients are fitted to a profile (its table there).
+/// (`docs/learnings/profiling.md`, "Plans: counting without a card"). The prior's coefficients are
+/// fitted to a profile ([`CostModel::prior`]).
 ///
 /// A class is an op's first list's name ([`op_class`]): one kind of kernel, whose cost an entry,
 /// a byte or a FLOP sets as it does across traces (a 16-row chunk's entry moves more rows than a
@@ -184,7 +184,7 @@ pub fn op_class(what: &str) -> &str {
 
 /// The prior's price of core B's work value by value ([`CostModel::soft_us`], in [`Soft::ALL`]'s
 /// order), us on the unit with the most, measured by the mover's own stamps (profile `1797911835`,
-/// each op's slowest unit; `docs/learnings/profiling.md`):
+/// each op's slowest unit):
 /// - a tile rearranged, 7.68 us (10,370 cycles): its read into the scratch slot, waited for, then
 ///   1,024 values moved one at a time;
 /// - a word copied, 0.0056 us, but priced at nothing: the writer's credits already wait for the
@@ -203,7 +203,7 @@ impl CostModel {
         // 0.160 us and 0.149 waiting for room, an L1 move 0.293, a copy's check 0.183, a credit
         // 0.179, a record's step 0.168 (a face row) to 0.285 (a fill), 0.20 here (a fit gives
         // 0.197); and its work value by value (`SOFT_US`). The rest fitted to that profile's
-        // chunk, less the meter (149 of 156 ms), and its decode step: `docs/learnings/profiling.md`.
+        // chunk, less the meter (149 of 156 ms), and its decode step.
         set(Core::B, Kind::Read, 0.309);
         set(Core::B, Kind::L1, 0.293);
         set(Core::B, Kind::Copy, 0.183);

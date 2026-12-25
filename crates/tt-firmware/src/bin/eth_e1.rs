@@ -531,7 +531,7 @@ fn receive(me: Nic, seq: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Ring mode (`tt_isa::eth::mover::ring`, `docs/proposals/zero-copy.md` Z1).
+// Ring mode (`tt_isa::eth::mover::ring`, `docs/guide/multi-card.md`).
 // ---------------------------------------------------------------------------
 
 /// Whether TXQ `DATA_QUEUE` would take a command now (BH-55: `CMD` read

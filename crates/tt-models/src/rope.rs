@@ -121,7 +121,7 @@ impl<B: Backend> Rope<B> {
 
     /// The rows of a [`Rope::table`] at `positions` (`[n]`, on the device), one a sequence:
     /// `[n, 1, 1, head_dim]`, sequence `b`'s at `positions[b]`, for `x` of `[n, heads, 1,
-    /// head_dim]` (a batched decode step, `docs/plans/batched-decode.md`). Each row is
+    /// head_dim]` (a batched decode step, `crates/tt-models/README.md`). Each row is
     /// [`Rope::at`]'s for its position. Laid out as `x`'s heads are, sequence `b`'s table is `x`'s
     /// row `b`, so the backend's native op takes the batch (`burn_tt::rope`) where one row
     /// broadcast down `n` would be composed.

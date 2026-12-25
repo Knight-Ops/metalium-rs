@@ -1,4 +1,4 @@
-//! A layer pipeline's two parts on a mesh pair (`docs/plans/layer-pipeline.md`): the one-way hop of a
+//! A layer pipeline's two parts on a mesh pair (`docs/guide/multi-card.md`): the one-way hop of a
 //! stage's results to the next stage's card (`burn_tt::mesh_pair::send_into`), and a slot, each card
 //! replaying its own trace of its own chunk at once (`run_slot`), in the order
 //! `tt_models::pipeline::Schedule` gives.
@@ -26,7 +26,7 @@ use tt_models::generate::{
     Shapes, TracedGenerator,
 };
 use tt_models::kv_cache::{CacheLayout, FixedCache, FixedWrite};
-use tt_models::pipeline::{Enter, Schedule, StagedDecoder, TracedPipeline};
+use tt_models::pipeline::{Enter, Prompted, Schedule, StagedDecoder, TracedPipeline};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
 type T2 = Tensor<TtBackend, 2>;
@@ -514,6 +514,7 @@ impl StagedDecoder<TtBackend> for Running {
 /// The two generators, as the test drives them.
 trait Reads {
     fn keep(&self, bytes: u64) -> usize;
+    fn keep_on_host(&self, bytes: u64) -> usize;
     fn recalls(&self, prompt: &[i32]) -> usize;
     fn recall(&self, prompt: &[i32]) -> usize;
     fn whole(&self, prompt: &[i32]) -> Vec<f32>;
@@ -527,6 +528,9 @@ macro_rules! reads {
         impl Reads for $g<'_, $m, TtBackend> {
             fn keep(&self, bytes: u64) -> usize {
                 self.keep_sequences(bytes).unwrap()
+            }
+            fn keep_on_host(&self, bytes: u64) -> usize {
+                $g::keep_on_host(self, bytes).unwrap()
             }
             fn recalls(&self, prompt: &[i32]) -> usize {
                 $g::recalls(self, prompt, prompt.len() - 1)
@@ -730,8 +734,8 @@ impl StagedDecoder<TtBackend> for Attending {
 }
 
 /// Chunks of 32 over 256 positions: three conversations taking turns, each going on from what was kept
-/// of its own last turn.
-fn turns_go_on_from_their_own(g: &dyn Reads) {
+/// of its own last turn. `keep` has bytes of a card, or of the host's memory, hold them.
+fn turns_go_on_from_their_own(g: &dyn Reads, keep: &dyn Fn(u64) -> usize) {
     let ids = |n: usize, seed: usize| -> Vec<i32> {
         (0..n)
             .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
@@ -753,9 +757,9 @@ fn turns_go_on_from_their_own(g: &dyn Reads) {
     assert_eq!(g.recalls(&second[0]), 0, "nothing is kept unasked");
     // A page is 32 rows of two tensors in F32, twice that where a head's half tile is padded.
     let page = (2 * 32 * WIDTH * 4) as u64;
-    assert_eq!(g.keep(3 * page), 0, "less than a whole cache");
+    assert_eq!(keep(3 * page), 0, "less than a whole cache");
     // Marks for all: each conversation comes to have three, and the control below two of its own.
-    assert!(g.keep(256 * page) >= 256);
+    assert!(keep(256 * page) >= 256);
     for p in &first {
         g.on(p, 0).unwrap();
     }
@@ -793,7 +797,7 @@ fn a_pipeline_s_conversations_taking_turns_go_on_from_their_own() {
     with_mesh_pair(Config::default(), |d| {
         let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
         let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
-        turns_go_on_from_their_own(&g);
+        turns_go_on_from_their_own(&g, &|bytes| g.keep(bytes));
     });
 }
 
@@ -802,7 +806,118 @@ fn a_generator_s_conversations_taking_turns_go_on_from_their_own() {
     with_device(Config::default(), |d| {
         let m = Attending(Running::new(None, &d));
         let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
-        turns_go_on_from_their_own(&g);
+        turns_go_on_from_their_own(&g, &|bytes| g.keep(bytes));
+    });
+}
+
+/// The same from the host's memory alone. A pipeline's holds both cards' there.
+#[test]
+fn a_pipeline_s_conversations_go_on_from_the_host_s_memory() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        turns_go_on_from_their_own(&g, &|bytes| Reads::keep_on_host(&g, 2 * bytes));
+    });
+}
+
+#[test]
+fn a_generator_s_conversations_go_on_from_the_host_s_memory() {
+    with_device(Config::default(), |d| {
+        let m = Attending(Running::new(None, &d));
+        let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
+        turns_go_on_from_their_own(&g, &|bytes| Reads::keep_on_host(&g, bytes));
+    });
+}
+
+/// Three conversations of four chunks, and a card with room for eight: the first is given up there, and
+/// comes back from the host's memory, after which the card holds it again.
+#[test]
+fn what_a_pipeline_s_cards_give_up_comes_back_from_the_host_s_memory() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        let ids = |n: usize, seed: usize| -> Vec<i32> {
+            (0..n)
+                .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
+                .collect()
+        };
+        let first = [1, 2, 3].map(|seed| ids(140, seed));
+        let next = [&first[0][..], &ids(9, 40)].concat();
+        let read = |p: &[i32], at: usize| {
+            let picked = g.on(&p[at..], at).unwrap().unwrap();
+            (picked, word(&g.fed(33, p.len())))
+        };
+        let want = read(&next, 0);
+        let page = (2 * 32 * WIDTH * 4) as u64;
+        let small = |g: &dyn Reads| (1..64).find(|k| g.keep(k * page) > 0).unwrap();
+        small(&g);
+        first.iter().for_each(|p| drop(read(p, 0)));
+        assert!(Reads::recalls(&g, &next) < 128, "the card gave it up");
+        small(&g);
+        assert!(Reads::keep_on_host(&g, 256 * page) >= 256);
+        first.iter().for_each(|p| drop(read(p, 0)));
+        assert_eq!(Reads::recalls(&g, &next), 128);
+        assert_eq!(Reads::recall(&g, &next), 128);
+        assert_eq!(read(&next, 128), want, "from the host's memory");
+        // Without the host's memory: what the card has of it now.
+        Reads::keep_on_host(&g, 0);
+        read(&first[2], 0);
+        assert_eq!(Reads::recall(&g, &next), 128);
+        assert_eq!(read(&next, 128), want, "from the card again");
+    });
+}
+
+/// A prompt that nobody wants the rest of after `asked` more chunks: whole chunks of it are read, by both
+/// stages alike, and the same prompt gone on from there gives what it gives read whole; from the caches,
+/// and from what is kept beside them once another was read over it.
+#[test]
+fn a_pipeline_s_prompt_that_is_left_is_gone_on_from_where_it_was_left() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        let prompt: Vec<i32> = (0..140).map(|i| ((i * i * 7 + i) % VOCAB) as i32).collect();
+        let over: Vec<i32> = (0..130).map(|i| ((i * 5 + 2) % VOCAB) as i32).collect();
+        let greedy = |tokens: &[i32], start: usize| {
+            let next = g.prefill_on(tokens, start, Some((&Sampler::Greedy, &mut Draws::new(0))));
+            (next.unwrap(), word(&g.decode(33, prompt.len()).unwrap()))
+        };
+        let want = greedy(&prompt, 0);
+        assert_ne!(greedy(&[&over[..], &prompt[130..]].concat(), 0).1, want.1);
+        for kept in [false, true] {
+            // As `turns_go_on_from_their_own`'s, and empty each time.
+            let keep = || g.keep_sequences((256 * 2 * 32 * WIDTH * 4) as u64).unwrap();
+            for asked in 0..=5 {
+                if kept {
+                    assert!(keep() >= 256);
+                }
+                g.prefill(&over).unwrap();
+                let left = std::cell::Cell::new(asked);
+                let go_on = || {
+                    let more = left.get() > 0;
+                    left.set(left.get().max(1) - 1);
+                    more
+                };
+                let pick = Some((&Sampler::Greedy, &mut Draws::new(0)));
+                let fed = g.prefill_while(0, &prompt, 0, pick, &go_on).unwrap();
+                // Five chunks of 32, the last begun once it was asked for 5 times.
+                if asked == 5 {
+                    assert_eq!(fed, Prompted::All(want.0));
+                    continue;
+                }
+                let n = 32 * asked;
+                assert_eq!(fed, Prompted::Part(n), "after {asked} chunks");
+                let start = match kept {
+                    false => g.resumes(n),
+                    true => {
+                        g.prefill(&over).unwrap();
+                        g.recall(&prompt, prompt.len() - 1).unwrap()
+                    }
+                };
+                assert_eq!(start, n, "kept {kept}, after {asked} chunks");
+                let got = greedy(&prompt[start..], start);
+                assert_eq!(got, want, "kept {kept}, gone on from {start}");
+            }
+        }
     });
 }
 
@@ -960,4 +1075,150 @@ fn qwen4_four_layers_build_as_two_stages_on_dummy_cards() {
         eprintln!("slot {i}: {s:?}");
     }
     g.decode_token(7, prompt.len()).unwrap();
+}
+
+/// Three conversations in slots, two of them in the pipeline at once, against each decoded alone where it
+/// was read: the same drawn tokens, whoever shares the pipeline,
+/// leaves it between its two stages or takes a slot another left.
+#[test]
+fn a_pipeline_s_slots_decode_as_each_alone() {
+    use tt_models::generate::choose_on_host;
+    let ids = |n: usize, seed: usize| -> Vec<i32> {
+        (0..n)
+            .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
+            .collect()
+    };
+    let mut prompts = vec![ids(70, 1), ids(33, 9), ids(5, 20), ids(64, 31)];
+    const NEW: usize = 7;
+    let mut want: Vec<Vec<i32>> = Vec::new();
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let drawn;
+        {
+            let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+            // The same draws for every conversation, so that only what a slot holds tells them apart, at a
+            // temperature where the draws still move the choice.
+            let logits = g.prefill(&prompts[0]).unwrap();
+            let mean = logits.iter().sum::<f32>() / VOCAB as f32;
+            let var = logits.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / VOCAB as f32;
+            drawn = Sampler::Sample {
+                temperature: var.sqrt() / 4.0,
+                top_k: None,
+                top_p: None,
+                seed: 0,
+            };
+            let alone = |p: &[i32]| {
+                let mut draws = Draws::new(0);
+                let mut out = vec![g.prefill_token(p).unwrap()];
+                for n in 0..NEW {
+                    let logits = g.decode(out[n], p.len() + n).unwrap();
+                    out.push(choose_on_host(&[&logits], &drawn, draws.uniform()) as i32);
+                }
+                out
+            };
+            want.extend(prompts.iter().map(|p| alone(p)));
+            // The first conversation's next turn: its prompt, three tokens of its reply and more.
+            prompts.push([&prompts[0][..], &want[0][..3], &ids(40, 44)].concat());
+            want.push(alone(&prompts[4]));
+        }
+        // Each reply says whose it is, and which of its tokens each is.
+        for (i, out) in want.iter().enumerate() {
+            let kinds: std::collections::BTreeSet<_> = out.iter().collect();
+            assert!(kinds.len() >= 3 && !want[..i].contains(out), "{want:?}");
+        }
+        let g = TracedPipeline::<_, TtBackend>::with_slots([&m[0], &m[1]], &kept_shapes(), d, 3);
+        let g = g.unwrap();
+        // Which prompt each slot holds, and its tokens.
+        let mut held: [Option<(usize, Vec<i32>, Draws)>; 3] = [None, None, None];
+        let take = |slot: usize, i: usize| {
+            let first = Some((&Sampler::Greedy, &mut Draws::new(0)));
+            let first = g.prefill_slot(slot, &prompts[i], 0, first);
+            Some((i, vec![first.unwrap().unwrap()], Draws::new(0)))
+        };
+        let step = |held: &mut [Option<(usize, Vec<i32>, Draws)>; 3]| {
+            let fed = held.each_ref().map(|h| {
+                let (i, out, _) = h.as_ref()?;
+                Some((out[out.len() - 1], prompts[*i].len() + out.len() - 1))
+            });
+            let mut picks: Vec<_> = held
+                .iter_mut()
+                .map(|h| h.as_mut().map(|(_, _, draws)| (&drawn, draws)))
+                .collect();
+            let next = g.step_slots(&fed, &mut picks).unwrap();
+            drop(picks);
+            assert!(next.iter().filter(|n| !n.is_empty()).count() <= 1);
+            for (h, next) in held.iter_mut().zip(next) {
+                if let Some((_, out, _)) = h {
+                    out.extend(next);
+                }
+            }
+        };
+        let right = |held: &[Option<(usize, Vec<i32>, Draws)>; 3]| {
+            held.iter()
+                .flatten()
+                .all(|(i, out, _)| out.iter().zip(&want[*i]).all(|(a, b)| a == b))
+        };
+        // One alone takes two calls a token.
+        held[0] = take(0, 0);
+        step(&mut held);
+        assert_eq!(held[0].as_ref().unwrap().1.len(), 1, "between its stages");
+        step(&mut held);
+        assert_eq!(held[0].as_ref().unwrap().1.len(), 2);
+        // The others join while it is under way, and read their prompts beside it.
+        step(&mut held);
+        held[2] = take(2, 2);
+        held[1] = take(1, 1);
+        for _ in 0..7 {
+            step(&mut held);
+        }
+        assert!(right(&held), "{held:?} for {want:?}");
+        // Whichever is between the stages leaves, and another conversation takes its slot.
+        for _ in 0..3 {
+            let slot = (0..3).find(|&s| g.is_under_way(s)).expect("one is");
+            held[slot] = None;
+            held[slot] = take(slot, 3);
+            for _ in 0..4 {
+                step(&mut held);
+            }
+            assert!(right(&held), "{held:?} for {want:?}");
+        }
+        // To the end of the longest: every call ends one slot's token.
+        while held.iter().flatten().any(|(_, out, _)| out.len() <= NEW) {
+            for h in &mut held {
+                h.take_if(|(_, out, _)| out.len() > NEW);
+            }
+            step(&mut held);
+        }
+        assert!(right(&held), "{held:?} for {want:?}");
+        // A next turn goes on from what its slot was left with, though other prompts were read since.
+        held = [take(0, 0), take(1, 3), None];
+        for _ in 0..8 {
+            step(&mut held);
+        }
+        assert_eq!([63, 64, 73].map(|n| g.resumes_slot(0, n)), [32, 64, 64]);
+        // Part of it, the other's steps between, and the rest.
+        g.prefill_slot(0, &prompts[4][64..96], 64, None).unwrap();
+        held[0] = None;
+        for _ in 0..3 {
+            step(&mut held);
+        }
+        let first = (&Sampler::Greedy, &mut Draws::new(0));
+        let first = g.prefill_slot(0, &prompts[4][96..], 96, Some(first));
+        held[0] = Some((4, vec![first.unwrap().unwrap()], Draws::new(0)));
+        for _ in 0..8 {
+            step(&mut held);
+        }
+        assert!(right(&held), "{held:?} for {want:?}");
+        println!("{want:?}");
+        // The control: a slot that is not given its prompt goes on from the one before it.
+        g.prefill_slot(1, &prompts[1], 0, None).unwrap();
+        let mut wrong = [None, None, Some((1, vec![want[1][0]], Draws::new(0)))];
+        for _ in 0..2 * NEW {
+            step(&mut wrong);
+        }
+        assert!(
+            !right(&wrong),
+            "a slot left with another's prompt: {wrong:?}"
+        );
+    });
 }

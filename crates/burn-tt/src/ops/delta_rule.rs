@@ -1,5 +1,5 @@
 //! The Gated DeltaNet's delta rule for a token or a chunk's tokens as one op (`tt_kernels::delta_rule`,
-//! `docs/plans/qwen4-loop.md` section 6.4): each value head's recurrent state through L1 once
+//! `crates/tt-models/src/qwen4/README.md`): each value head's recurrent state through L1 once
 //! instead of the composition's ~13 ops (decay, `k S`, `v - k S`, the write strength, `S + k^T d`,
 //! `q S`, a token) and the key heads' widening; a chunk's tokens run in order inside it. The bits are the composition's (the module documentation
 //! of `tt_kernels::delta_rule` says why). The state is written over its own buffer where the open
@@ -10,8 +10,8 @@ use burn_backend::{DType, Shape, TensorMetadata};
 
 use crate::tensor::{DramRef, TtTensor};
 
-/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on (qwen4-loop slice A,
-/// kept 2026-12-15: Qwen4 two cards -13.57% decode, -8.9% prefill; Qwen3.5-4B -8.8% decode, -22%
+/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on (measured
+/// 2026-12-15: Qwen4 two cards -13.57% decode, -8.9% prefill; Qwen3.5-4B -8.8% decode, -22%
 /// prefill); off only for gates' comparisons.
 fn knob() -> &'static std::sync::atomic::AtomicBool {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -374,7 +374,7 @@ pub(crate) fn delta_wy_tt(all: &[&TtTensor; 8]) -> Option<(TtTensor, TtTensor)> 
 }
 
 /// The chunkwise delta rule as one fused op a chunk (the WY form's `T` and its products in F32,
-/// `docs/plans/compute-bound-prefill.md` Q3), on `TtBackend` and `Tt`: for each value head and each
+/// `docs/learnings/prefill-prior-art.md` section 1), on `TtBackend` and `Tt`: for each value head and each
 /// block of [`tt_kernels::delta_blocks::BLOCK`] rows in order, `(I + A) [W | U] = [beta K exp(G) |
 /// beta V]` solved by forward substitution on the SFPU (`tt_kernels::sfpu::solve`), then
 /// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the WY form's wide part
@@ -582,7 +582,7 @@ pub fn delta_wy_raw<B: burn_backend::Backend>(
 
 /// [`delta_wy_raw`]'s output with `s` left as it is, also where a capture owns `s`'s buffer and
 /// [`delta_wy_raw`] would write the next state over it: what tokens that may yet be refused would
-/// say from `s` (a speculative pass, `docs/plans/qwen4-mtp.md`).
+/// say from `s` (a speculative pass, `crates/tt-models/src/qwen4/README.md`).
 pub fn delta_wy_raw_from<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
     q: &burn_tensor::Tensor<B, 3>,

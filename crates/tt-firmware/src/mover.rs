@@ -173,7 +173,7 @@ fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> bool {
 /// waiting on `PREFETCH_TXN` waited for B's reads. B, pumping more of them while it waited for NC
 /// to finish a pair, kept the count above zero, and NC's `DONE` came only when the count
 /// happened to reach it: ~46 us a residual add under busy-unit prefetch
-/// (`docs/completed-plans/planned-l1-residency.md`, Phase 3's finding).
+/// (`docs/guide/l1-residency.md`).
 fn finish_prefetch() -> Result<(), u32> {
     if IS_NC {
         return Ok(());
@@ -473,7 +473,7 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
 /// An Ethernet tile (its translated coordinate, which the decode admits only
 /// into its ring) is written and credited by NC alone, on NoC #1 alone, with
 /// its writes not alternating: E1 issues on NoC #1, and base firmware on E0
-/// uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d). Anything else is
+/// uses NoC #0 (`docs/guide/multi-card.md`). Anything else is
 /// [`dm::error::DIRECTION`], before any request.
 #[inline(always)]
 fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
@@ -523,8 +523,7 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
 /// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
 /// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
 /// decoded and checked once, not a request at a time) and linked, one reservation of the tree for
-/// all of them, then their acknowledgements
-/// counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
+/// all of them, then their acknowledgements counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
 /// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
 /// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
 /// and does not wait for them; the run's first still waits for NC's earlier writes, and a later

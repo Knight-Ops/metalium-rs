@@ -1,4 +1,4 @@
-//! `tt-serve` on silicon (`docs/plans/serving.md`): OpenAI's chat API served by the model's
+//! `tt-serve` on silicon (`crates/tt-serve/README.md`): OpenAI's chat API served by the model's
 //! traced generator on the card, end to end.
 //!
 //! The claims:
@@ -17,6 +17,8 @@
 //! * Muse Glimmer 1.5 serves several requests at once over two cards: a greedy reply beside three
 //!   others is the reply its prompt gets alone, a fact in the middle of a long prompt is found, a
 //!   seeded sampled reply is the same twice and another seed's is not;
+//! * a token chosen again after any fed token, from the logits its pass left on the card, is the one chosen
+//!   there first, and with that one refused is another; so Qwen4 makes the calls it is asked for;
 //! * Qwen4's one most likely token, sampled (`top_k` 1), is its greedy one, and other noise gives other
 //!   tokens.
 //!
@@ -34,12 +36,13 @@ use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use tt_models::generate::{Draws, Sampler};
+use tt_models::pipeline::Prompted;
 use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
 use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
-use tt_serve::slots::{self, Pick};
+use tt_serve::slots::{self, Pick, SlotDecoder};
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Delta, Text};
 use tt_serve::watch::Watch;
@@ -67,6 +70,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         slots: 1,
         policy: Default::default(),
         keep: None,
+        keep_host: None,
         guess: model.guesses(),
     }
 }
@@ -221,6 +225,7 @@ fn serve_cases(
         text: text(model),
         jobs,
         max_len,
+        chooses_again: true,
         created: 0,
         stop: Stop::never(),
         watch: Watch::default(),
@@ -294,6 +299,52 @@ fn serve_cases(
     );
 }
 
+/// [`STEPS`] tokens and more of a greedy reply to each of `prompts`, one a slot: the token chosen again after
+/// each fed one, none refused, is the one chosen first, and with that one refused another. Of a round of
+/// guesses that is said of each of its tokens, by the row of the logits that is its own.
+fn chosen_again(label: &str, g: &dyn SlotDecoder, prompts: &[&[i32]]) {
+    let n = g.slots();
+    let mut draws: Vec<Draws> = (0..n).map(|_| Draws::new(0)).collect();
+    let mut spare = Draws::new(0);
+    let (mut held, mut most, mut secs) = (0, 0, 0.0);
+    let mut hold = |slot: usize, position: usize, token: i32| {
+        let t0 = std::time::Instant::now();
+        let same = g.choose_again(slot, position, &|_| true, greedy(&mut spare));
+        secs += t0.elapsed().as_secs_f64();
+        assert_eq!(same.unwrap(), token, "{label}: slot {slot} at {position}");
+        let but = |t: usize| t as i32 != token;
+        let other = g.choose_again(slot, position, &but, greedy(&mut spare));
+        assert_ne!(other.unwrap(), token, "{label}: slot {slot} at {position}");
+        held += 1;
+    };
+    let mut fed: Vec<(i32, usize)> = Vec::new();
+    for (s, prompt) in prompts.iter().enumerate() {
+        let staging = if g.in_place() { s } else { 0 };
+        let last = Some(greedy(&mut draws[s]));
+        let first = g.chunk(staging, prompt, 0, last).unwrap().unwrap();
+        hold(s, prompt.len() - 1, first);
+        g.commit(staging, s, prompt.len()).unwrap();
+        fed.push((first, prompt.len()));
+    }
+    while fed.iter().zip(prompts).any(|(f, p)| f.1 < p.len() + STEPS) {
+        let (tokens, positions): (Vec<_>, Vec<_>) = fed.iter().copied().unzip();
+        let mut picks: Vec<_> = draws.iter_mut().map(|d| Some(greedy(d))).collect();
+        let next = g.step(&tokens, &positions, &mut picks).unwrap();
+        for (s, next) in next.iter().enumerate() {
+            most = most.max(next.len());
+            for &token in next {
+                hold(s, fed[s].1, token);
+                fed[s] = (token, fed[s].1 + 1);
+            }
+        }
+    }
+    println!(
+        "MEASURE serve {label}: {held} tokens chosen again as they were first, up to {most} of one pass, \
+         {:.2} ms each",
+        1e3 * secs / held as f64
+    );
+}
+
 /// A conversation's second turn as the server reads it: its prompt is the first's, the reply and a new
 /// message, and only what comes after the last chunk boundary of the first's is read. Its greedy reply
 /// is the one the whole prompt, read from 0, gets, and so it is once another conversation has been read
@@ -337,6 +388,20 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
         second.len()
     );
     assert_eq!(got, want, "{label}: the second turn");
+    // A client that leaves after one chunk, where the decoder can be told between two: what was read is
+    // gone on from.
+    let asked = std::cell::Cell::new(0);
+    let go_on = || asked.replace(asked.get() + 1) == 0;
+    reply(message, 0);
+    let mut draws = Draws::new(0);
+    let left = g.read_while(&second, 0, Some(greedy(&mut draws)), &go_on);
+    if let Prompted::Part(n) = left.unwrap() {
+        assert!(n > 0 && n < second.len(), "{label}: {n} positions read");
+        assert_eq!(g.resumes(n), n, "{label}: where a prompt was left");
+        let (again, _) = reply(&second, n);
+        assert_eq!(again, want, "{label}: gone on from where it was left");
+        println!("MEASURE serve {label}: a prompt left at {n} was gone on from there");
+    }
     // Another conversation is read in between, and this one put back from what was kept of it.
     let (other, _) = reply(message, 0);
     let common = second.len() - 1;
@@ -361,6 +426,22 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
         other, want,
         "{label}: two conversations of one reply tell nothing"
     );
+    // And once more where the cards keep nothing: from the host's memory.
+    g.keep_sequences(0).unwrap();
+    reply(message, 0);
+    let t0 = std::time::Instant::now();
+    let at = g.recall(&second, common).unwrap();
+    let put_back = t0.elapsed().as_secs_f64();
+    assert!(at >= start, "{label}: {at} positions kept by the host");
+    let (again, on) = reply(&second, at);
+    println!(
+        "MEASURE serve {label}: {at} positions back from the host's memory in {put_back:.2} s and the \
+         first token {on:.2} s later"
+    );
+    assert_eq!(
+        again, want,
+        "{label}: the second turn from the host's memory"
+    );
     assert_eq!(
         want,
         alone(g, guesses, &second),
@@ -380,6 +461,8 @@ fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32
                 max_tokens: STEPS,
                 sampler,
                 stops: Vec::new(),
+                rules: None,
+                cached: Default::default(),
                 events: tx,
             };
             jobs.send(job).unwrap();
@@ -450,6 +533,8 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
                 &prompt.collect::<Vec<_>>(),
                 cases[1].prompt,
             );
+            let prompt = cases[0].prompt;
+            chosen_again("smollm2 one card", &engine::OneSlot(g), &[prompt]);
         })
         .unwrap();
     }) {
@@ -659,17 +744,227 @@ fn needle(entries: usize) -> String {
               --filter silicon_serve::glimmer_serves_four_users_on_two_cards"
 )]
 fn glimmer_serves_four_users_on_two_cards() {
+    let m = Model::MuseGlimmer1_5;
+    let config = EngineConfig {
+        slots: m.default_slots(),
+        ..config(m, m.default_cards(), 8640, &[128, 960])
+    };
+    assert_eq!(config.slots, 4, "the model's slots");
+    serves_users("glimmer", config, &muse_glimmer_1_5::CASES, "low");
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
+              --filter silicon_serve::qwen4_serves_two_users_on_two_cards"
+)]
+fn qwen4_serves_two_users_on_two_cards() {
+    let m = Model::Qwen4_35bA3b;
+    let cards = m.default_cards();
+    let chunks = m.default_chunks(&cards, m.default_max_len());
+    let config = EngineConfig {
+        slots: 2,
+        ..config(m, cards, m.default_max_len(), &chunks.unwrap())
+    };
+    serves_users("qwen4", config, &qwen4_35b_a3b::CASES, "off");
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --timeout-secs 3600 \
+              --filter silicon_serve::qwen4_makes_the_calls_it_is_asked_for"
+)]
+fn qwen4_makes_the_calls_it_is_asked_for() {
+    let m = Model::Qwen4_35bA3b;
+    let cards = m.default_cards();
+    let chunks = m.default_chunks(&cards, m.default_max_len());
+    let config = EngineConfig {
+        slots: 2,
+        ..config(m, cards, m.default_max_len(), &chunks.unwrap())
+    };
+    makes_calls(
+        "qwen4",
+        config,
+        &[0, 2].map(|i| qwen4_35b_a3b::CASES[i].chat),
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
+              --filter silicon_serve::glimmer_makes_the_calls_it_is_asked_for"
+)]
+fn glimmer_makes_the_calls_it_is_asked_for() {
+    let m = Model::MuseGlimmer1_5;
+    let config = EngineConfig {
+        slots: m.default_slots(),
+        ..config(m, m.default_cards(), 8640, &[128, 960])
+    };
+    let cases = &muse_glimmer_1_5::CASES;
+    makes_calls("glimmer", config, &[0, 1, 2, 3].map(|i| cases[i].chat));
+}
+
+/// The server in `config`'s slots: tokens [chosen again](chosen_again) after a prompt a slot, then
+/// [`calls_asked_for`].
+fn makes_calls(label: &'static str, config: EngineConfig, chats: &[&str]) {
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let m = Model::MuseGlimmer1_5;
-        let config = EngineConfig {
-            slots: m.default_slots(),
-            ..config(m, m.default_cards(), 8640, &[128, 960])
-        };
+        let m = config.model;
+        with_slots(&config, |g, ready| {
+            assert_eq!(chats.len(), g.slots(), "{label}: a prompt a slot");
+            let of = |chat: &&str| {
+                let user = json!({"role": "user", "content": *chat});
+                let ids = text(m).chat_ids(&[user], &Map::new()).unwrap();
+                ids.into_iter().map(|t| t as i32).collect::<Vec<_>>()
+            };
+            let prompts: Vec<_> = chats.iter().map(of).collect();
+            let prompts: Vec<_> = prompts.iter().map(|p| &p[..]).collect();
+            chosen_again(label, g, &prompts);
+            let (jobs, rx) = mpsc::channel();
+            let app = router(Arc::new(AppState {
+                model: m.name().into(),
+                text: text(m),
+                jobs,
+                max_len: ready.max_len,
+                chooses_again: ready.chooses_again,
+                created: 0,
+                stop: Stop::never(),
+                watch: Watch::default(),
+            }));
+            let client = std::thread::spawn(move || calls_asked_for(label, m, app));
+            slots::run(g, rx, config.policy, &|_| None).unwrap();
+            client.join().unwrap();
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// Requests that a model left to itself would answer in words, each made to call or to write JSON, two at
+/// a time; and one that need not.
+#[tokio::main(flavor = "current_thread")]
+async fn calls_asked_for(label: &'static str, m: Model, app: axum::Router) {
+    let tool = |name: &str, parameters: Value| {
+        json!({"type": "function", "function": {
+            "name": name, "description": "", "parameters": parameters}})
+    };
+    let tools = json!([
+        tool(
+            "weather",
+            json!({"type": "object", "properties": {
+                "city": {"type": "string"}, "unit": {"enum": ["C", "F"]}},
+                "required": ["city", "unit"], "additionalProperties": false}),
+        ),
+        tool(
+            "remember",
+            json!({"type": "object", "properties": {
+                "note": {"type": "string"}, "weight": {"type": "integer"}},
+                "required": ["note", "weight"], "additionalProperties": false}),
+        ),
+    ]);
+    let by_name = |n: &str| json!({"type": "function", "function": {"name": n}});
+    let ask = |say: &str, more: Value| {
+        let app = app.clone();
+        let mut body = json!({
+            "model": m.name(),
+            "messages": [{"role": "user", "content": say}],
+            "tools": tools,
+            "max_tokens": 1500,
+        });
+        for (k, v) in more.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        async move {
+            let r = Request::post("/v1/chat/completions");
+            let r = r.header("content-type", "application/json");
+            let r = r.body(Body::from(body.to_string())).unwrap();
+            let t0 = std::time::Instant::now();
+            let r = app.oneshot(r).await.unwrap();
+            let bytes = r.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            let of = v["choices"][0].clone();
+            println!(
+                "MEASURE serve {label} held to its tools: {} tokens in {:.2} s: {}",
+                v["usage"]["completion_tokens"],
+                t0.elapsed().as_secs_f64(),
+                of
+            );
+            assert!(of["message"].is_object(), "{v}");
+            of
+        }
+    };
+    let calls = |c: &Value| -> Vec<(String, Value)> {
+        let of = c["message"]["tool_calls"].as_array().into_iter().flatten();
+        of.map(|c| {
+            let f = &c["function"];
+            let a = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+            (f["name"].as_str().unwrap().to_owned(), a)
+        })
+        .collect()
+    };
+    let one = json!({"tool_choice": "required", "parallel_tool_calls": false, "temperature": 0});
+    let quiet = json!({"tool_choice": "required", "parallel_tool_calls": false,
+        "temperature": 0, "reasoning_effort": "none"});
+    let (a, b) = tokio::join!(
+        ask("What is 2 + 2? Answer in one word.", one),
+        ask("Say hello, and nothing else.", quiet),
+    );
+    for c in [&a, &b] {
+        let made = calls(c);
+        assert_eq!(
+            (made.len(), &c["finish_reason"]),
+            (1, &json!("tool_calls")),
+            "{c}"
+        );
+        let (name, arguments) = &made[0];
+        match name.as_str() {
+            "weather" => assert!(["C", "F"].contains(&arguments["unit"].as_str().unwrap())),
+            _ => assert!(arguments["weight"].is_i64() && arguments["note"].is_string()),
+        }
+    }
+    let answer = json!({"type": "json_schema", "json_schema": {"name": "a", "strict": true, "schema": {
+        "type": "object", "properties": {"capital": {"type": "string"}, "letters": {"type": "integer"}},
+        "required": ["capital", "letters"], "additionalProperties": false}}});
+    let (named, json) = tokio::join!(
+        ask(
+            "How warm is it in Oslo, in Celsius? You may not use a tool.",
+            json!({"tool_choice": by_name("weather"), "seed": 5}),
+        ),
+        ask(
+            "What is the capital of France, and how many letters has it?",
+            json!({"response_format": answer, "tools": [], "seed": 6}),
+        ),
+    );
+    assert_eq!(
+        calls(&named),
+        [("weather".to_owned(), json!({"city": "Oslo", "unit": "C"}))]
+    );
+    let said: Value = serde_json::from_str(json["message"]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(said, json!({"capital": "Paris", "letters": 5}));
+    // Left to choose, it talks where there is nothing to call.
+    let free = ask("Say hello, and nothing else.", json!({"temperature": 0})).await;
+    assert!(
+        calls(&free).is_empty() && free["finish_reason"] == "stop",
+        "{free}"
+    );
+}
+
+/// The server in `config`'s slots: `cases` (the capital of France first, 17 times 24 third) answered
+/// beside each other and beside a long prompt as they are alone; a long prompt and a conversation's next
+/// turn gone on from; seeded draws.
+fn serves_users(label: &str, config: EngineConfig, cases: &'static [Case], effort: &'static str) {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = config.model;
         let users = config.slots;
-        assert_eq!(users, 4, "the model's slots");
         with_slots(&config, |g, ready| {
             println!(
-                "MEASURE serve glimmer: loaded in {:.1} s, traces built in {:.1} s, {users} slots \
+                "MEASURE serve {label}: loaded in {:.1} s, traces built in {:.1} s, {users} slots \
                  of {} positions",
                 ready.load_secs, ready.build_secs, ready.max_len
             );
@@ -679,6 +974,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                 text: text(m),
                 jobs,
                 max_len: ready.max_len,
+                chooses_again: ready.chooses_again,
                 created: 0,
                 stop: Stop::never(),
                 watch: Watch::default(),
@@ -687,7 +983,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                 let mut body = json!({
                     "model": m.name(),
                     "messages": [{"role": "user", "content": content}],
-                    "reasoning_effort": "low",
+                    "reasoning_effort": effort,
                     "temperature": 0,
                     "max_tokens": 400,
                     "stream": true,
@@ -726,7 +1022,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                         }
                     };
                     let greedy = || {
-                        let cases = muse_glimmer_1_5::CASES.iter();
+                        let cases = cases.iter();
                         cases.map(|c| ask(c.chat, json!({}))).collect::<Vec<_>>()
                     };
                     let mut alone = Vec::new();
@@ -739,7 +1035,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                     let long = together(mixed).await;
                     // Another prompt read last, so that the next goes on from the slot that answered it;
                     // and again, from the staging cache.
-                    let _ = together(vec![ask(muse_glimmer_1_5::CASES[0].chat, json!({}))]).await;
+                    let _ = together(vec![ask(cases[0].chat, json!({}))]).await;
                     let from_slot = together(vec![ask(&needle(250), json!({}))]).await;
                     let resumed = together(vec![ask(&needle(250), json!({}))]).await;
                     // Two long conversations nobody has read, a turn each and then another: the second
@@ -765,7 +1061,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                     let sampled = |seed: u64| {
                         let more =
                             json!({"temperature": 1.0, "top_p": 0.95, "top_k": 64, "seed": seed});
-                        ask(muse_glimmer_1_5::CASES[3].chat, more)
+                        ask(cases[3].chat, more)
                     };
                     let drawn = together(vec![sampled(7), sampled(7), sampled(8)]).await;
                     (alone, beside, long, from_slot, resumed, turns, drawn)
@@ -774,8 +1070,8 @@ fn glimmer_serves_four_users_on_two_cards() {
             slots::run(g, rx, config.policy, &|_| None).unwrap();
             let (alone, beside, long, from_slot, resumed, turns, drawn) = client.join().unwrap();
             for (what, (served, secs)) in [
-                ("four greedy", &beside),
-                ("a long prompt beside three", &long),
+                ("each greedy, all asked at once", &beside),
+                ("a long prompt beside the others", &long),
                 ("the long prompt from its slot", &from_slot),
                 ("the long prompt again", &resumed),
                 ("a long conversation's first turn", &turns[0]),
@@ -786,7 +1082,7 @@ fn glimmer_serves_four_users_on_two_cards() {
             ] {
                 let tokens: u64 = served.iter().map(|s| s.tokens).sum();
                 println!(
-                    "MEASURE serve glimmer: {what}: {tokens} tokens in {secs:.2} s, {:.1} a second \
+                    "MEASURE serve {label}: {what}: {tokens} tokens in {secs:.2} s, {:.1} a second \
                      together",
                     tokens as f64 / secs
                 );
@@ -805,7 +1101,7 @@ fn glimmer_serves_four_users_on_two_cards() {
             assert!(found.contains("cobalt-4417"), "{:?}", long.0[0]);
             assert_eq!(
                 from_slot.0[0], long.0[0],
-                "a long prompt gone on from its slot and read whole beside three"
+                "a long prompt gone on from its slot and read whole beside the others"
             );
             assert_eq!(resumed.0, from_slot.0, "gone on from the staging cache");
             for t in &turns {

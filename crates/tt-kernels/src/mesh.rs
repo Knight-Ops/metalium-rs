@@ -1,7 +1,7 @@
 //! Two cards as one tensor-parallel mesh: a session on each card, on as many
 //! tiles as the caller opened it with (every tile, for a model), joined by
 //! card-to-card transfers the devices start themselves
-//! (`docs/plans/tensor-parallelism.md`, T2 and T3).
+//! (`docs/guide/multi-card.md`).
 //!
 //! **What joins the cards.** Each direction has its own Ethernet link and its
 //! E1 mover in queue mode ([`crate::link`], `tt_isa::eth::mover::queue`): card
@@ -815,7 +815,7 @@ impl<T: Transport> Mesh<T> {
 
     /// Refused once the senders stopped at a failed streamed replay
     /// ([`MeshError::Stopped`]).
-    fn usable(&self) -> Result<()> {
+    pub fn usable(&self) -> Result<()> {
         match &self.stopped {
             Some(why) => Err(MeshError::Stopped { why: why.clone() }),
             None => Ok(()),
@@ -1254,8 +1254,8 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// Fold the exchanges until [`Mesh::fold_end`] into one op a card (Z0's
-    /// cheap prototype, `docs/proposals/zero-copy.md`): each exchange's
+    /// Fold the exchanges until [`Mesh::fold_end`] into one op a card
+    /// (`docs/guide/multi-card.md`): each exchange's
     /// transfers and entries are kept, in order, and `fold_end` loads each
     /// sender's list once and submits one list a card with every exchange's
     /// entries -- no op and no barrier an exchange. Exchange `i + 1`'s ring
@@ -1413,7 +1413,7 @@ where
     /// Close the capture: each card's end of trace (its barrier analysis, pruning and store) on
     /// its own thread at once ([`Mesh::each_card`]), as a replay is issued. Each touches only its
     /// card's session; the two halves are the same size, so one after the other half the time
-    /// was serial for nothing (two-card Qwen4: ~98 s of a 389-s build, trace-build.md (m)). A
+    /// was serial for nothing (two-card Qwen4: ~98 s of a 389-s build). A
     /// card that fails gives back the other's trace.
     pub fn end_trace(&mut self) -> Result<MeshTrace> {
         let captured = self
@@ -1814,8 +1814,8 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// The exchange's op with no transfer, on each card (Z0 of
-    /// `docs/proposals/zero-copy.md`): the same three entries on unit 0,
+    /// The exchange's op with no transfer, on each card
+    /// (`docs/guide/multi-card.md`): the same three entries on unit 0,
     /// `CREDIT` [`ARRIVED`] by one, `WAIT_CREDIT` for it, `CREDIT` it back
     /// down, so the wait is met at once and no E1 is involved. A trace of
     /// these times the op and its barrier alone.

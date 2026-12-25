@@ -2,20 +2,20 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, penalties and `min_p` other than their neutral values, a `tool_choice` that
-//! forces a call, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
-//! strings.
+//! log probabilities, penalties and `min_p` other than their neutral values, `echo`, `suffix`,
+//! `best_of`, a prompt of several strings; and, for a model whose replies cannot be held to a
+//! grammar, a `tool_choice` that forces a call and JSON modes.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -26,9 +26,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use tower::ServiceExt;
 use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
+use crate::grammar::{Choice, Rules};
 use crate::stop::{Phase, Stop};
 use crate::stuck::{circle, Circle};
 use crate::text::{Delta, Reply, StopStrings, Text};
@@ -62,16 +64,34 @@ pub fn serve(
     engine: JoinHandle<Result<(), String>>,
     stop: Stop,
 ) -> Result<(), String> {
+    match open(bind, stop, "") {
+        Ok(open) => open.serve(routes, engine),
+        Err(e) => {
+            // The engine ends with its queue.
+            drop(routes);
+            let _ = engine.join();
+            Err(e)
+        }
+    }
+}
+
+/// An address that answers before there is an engine: every request is told that `model` is loading
+/// ([`loading`]), until [`Open::serve`].
+pub struct Open {
+    rt: tokio::runtime::Runtime,
+    bind: SocketAddr,
+    routes: Arc<OnceLock<Router>>,
+    ended: tokio::sync::watch::Sender<bool>,
+    serving: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+/// Listen at `bind` until `stop`, as [`serve`] does.
+pub fn open(bind: SocketAddr, stop: Stop, model: &str) -> Result<Open, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("starting the runtime: {e}"))?;
     let (ended_tx, mut ended) = tokio::sync::watch::channel(false);
-    let engine = std::thread::spawn(move || {
-        let r = engine.join();
-        ended_tx.send_replace(true);
-        r
-    });
     let (mut over, cut) = (ended.clone(), stop.clone());
     let stop = async move {
         tokio::select! {
@@ -88,24 +108,84 @@ pub fn serve(
         }
         tokio::time::sleep(LAST_WORDS).await;
     };
-    let served = rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(bind)
-            .await
-            .map_err(|e| format!("binding {bind}: {e}"))?;
-        eprintln!("tt-serve: listening on http://{bind}/v1");
-        let serving = axum::serve(listener, routes).with_graceful_shutdown(stop);
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind(bind))
+        .map_err(|e| format!("binding {bind}: {e}"))?;
+    let routes = Arc::new(OnceLock::<Router>::new());
+    let (inside, model, since) = (routes.clone(), model.to_owned(), Instant::now());
+    let front = Router::new().fallback(move |r: Request| {
+        let to = inside
+            .get()
+            .cloned()
+            .ok_or_else(|| loading(&r, &model, since));
+        async move {
+            match to {
+                Ok(routes) => routes.oneshot(r).await.unwrap_or_else(|e| match e {}),
+                Err(answer) => answer,
+            }
+        }
+    });
+    let serving = rt.spawn(async move {
+        let serving = axum::serve(listener, front).with_graceful_shutdown(stop);
         tokio::select! {
             r = serving => r.map_err(|e| format!("serving: {e}")),
             () = late => Ok(()),
         }
     });
-    // What the runtime's tasks still hold of the queue goes with it.
-    drop(rt);
-    let ended = engine
-        .join()
-        .expect("joining a thread does not panic")
-        .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
-    served.and(ended?)
+    Ok(Open {
+        rt,
+        bind,
+        routes,
+        ended: ended_tx,
+        serving,
+    })
+}
+
+/// What a request gets while the model loads: 503, and when to come again. Clients that try again on such
+/// an answer need not be started after the server.
+fn loading(r: &Request, model: &str, since: Instant) -> Response {
+    let secs = since.elapsed().as_secs();
+    let body = match r.uri().path() {
+        "/health" => json!({"status": "loading", "model": model, "seconds": secs}),
+        // As both OpenAI's API and Anthropic's say an error.
+        _ => json!({"type": "error", "error": {
+            "message": format!("{model} is loading, for {secs} s now: try again later"),
+            "type": "server_error",
+            "param": null,
+            "code": "model_loading",
+        }}),
+    };
+    let after = [(RETRY_AFTER, RETRY_AFTER_SECS)];
+    (StatusCode::SERVICE_UNAVAILABLE, after, Json(body)).into_response()
+}
+
+impl Open {
+    /// `routes` from here on: [`serve`].
+    pub fn serve(
+        self,
+        routes: Router,
+        engine: JoinHandle<Result<(), String>>,
+    ) -> Result<(), String> {
+        let ended = self.ended;
+        let engine = std::thread::spawn(move || {
+            let r = engine.join();
+            ended.send_replace(true);
+            r
+        });
+        let _ = self.routes.set(routes);
+        drop(self.routes);
+        eprintln!("tt-serve: listening on http://{}/v1", self.bind);
+        let served = self.rt.block_on(self.serving);
+        // What the runtime's tasks still hold of the queue goes with it.
+        drop(self.rt);
+        let ended = engine
+            .join()
+            .expect("joining a thread does not panic")
+            .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
+        served
+            .unwrap_or_else(|e| Err(format!("serving: {e}")))
+            .and(ended?)
+    }
 }
 
 /// What the handlers share.
@@ -117,6 +197,8 @@ pub struct AppState {
     pub jobs: mpsc::Sender<Job>,
     /// The engine's cache positions: a prompt and its reply fit in them.
     pub max_len: usize,
+    /// The engine can hold a reply to its tools' schemas, or to one of its own ([`Rules`]).
+    pub chooses_again: bool,
     pub created: u64,
     pub watch: Watch,
     /// The server's end: no request is taken from [`Phase::Stopping`] on, and none goes on past
@@ -360,6 +442,10 @@ struct Settings {
     include_usage: bool,
     /// The tools declared to the model, whose calls are read.
     tools: Vec<Value>,
+    /// Whether the reply has to call.
+    choice: Choice,
+    /// The JSON schema of the reply's text.
+    format: Option<Value>,
     /// The reply ends at its first call.
     one_call: bool,
     /// The calls the conversation ends in, made again and again.
@@ -457,13 +543,107 @@ impl Common {
                 .as_ref()
                 .is_some_and(|o| o.include_usage),
             tools: Vec::new(),
+            choice: Choice::Auto,
+            format: None,
             one_call: false,
             circle: None,
         })
     }
 }
 
+/// OpenAI's `tool_choice`, `None` where no tool may be called; `named` reads a function's name in it.
+fn tool_choice(
+    given: Option<&Value>,
+    named: impl Fn(&Value) -> Option<String>,
+) -> Result<Option<Choice>, ApiError> {
+    let Some(c) = given.filter(|c| !c.is_null()) else {
+        return Ok(Some(Choice::Auto));
+    };
+    match c.as_str() {
+        Some("auto") => Ok(Some(Choice::Auto)),
+        Some("none") => Ok(None),
+        Some("required") => Ok(Some(Choice::Required)),
+        _ if c["type"] == "function" => named(c)
+            .map(|n| Some(Choice::Named(n)))
+            .ok_or_else(|| ApiError::invalid("a tool_choice of a function has its name")),
+        _ => Err(ApiError::unsupported(
+            "tool_choice",
+            format!("tool_choice {c}: \"auto\", \"none\", \"required\" or a function by name"),
+        )),
+    }
+}
+
+/// The JSON schema that an output's format asks for, `schema` being where it has one.
+fn json_format(
+    param: &'static str,
+    format: Option<&Value>,
+    schema: impl Fn(&Value) -> &Value,
+) -> Result<Option<Value>, ApiError> {
+    let Some(f) = format.filter(|f| !f.is_null()) else {
+        return Ok(None);
+    };
+    match f["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(json!({"type": "object"}))),
+        Some("json_schema") if schema(f).is_object() => Ok(Some(schema(f).clone())),
+        Some("json_schema") => Err(ApiError::invalid(format!(
+            "{param} of type json_schema has a schema"
+        ))),
+        _ => Err(ApiError::unsupported(
+            param,
+            format!(
+                "a {param} of type {}: text, json_object or json_schema",
+                f["type"]
+            ),
+        )),
+    }
+}
+
 impl Settings {
+    /// What the reply after `prompt` is held to: valid calls where it has tools, a call where it must make
+    /// one, JSON where that was asked for. `None` where nothing was asked that the engine cannot promise.
+    fn rules(&self, state: &AppState, prompt: &[u32]) -> Result<Option<Rules>, ApiError> {
+        let must = self.choice != Choice::Auto;
+        let param = match must {
+            true => "tool_choice",
+            false => "response_format",
+        };
+        let asked = must || self.format.is_some();
+        if self.tools.is_empty() && !asked {
+            return Ok(None);
+        }
+        let made = state.text.grammars().filter(|_| state.chooses_again);
+        let made = match made {
+            None if asked => {
+                return Err(ApiError::unsupported(
+                    param,
+                    "a reply of this model cannot be held to a call or a format",
+                ))
+            }
+            None => return Ok(None),
+            Some(g) => g.map_err(|e| ApiError::server(e.to_string()))?,
+        };
+        // One function by name is one call of it.
+        let one = self.one_call || matches!(self.choice, Choice::Named(_));
+        let reasoning = state.text.reply(prompt).in_reasoning();
+        let format = self.format.as_ref();
+        match made.rules(&self.tools, &self.choice, one, reasoning, format) {
+            Ok(rules) => Ok(Some(rules)),
+            Err(e) if asked || self.strict() => Err(ApiError {
+                param: Some(if asked { param } else { "tools" }),
+                ..ApiError::invalid(e.to_string())
+            }),
+            Err(e) => {
+                eprintln!("tt-serve: a reply's calls are not held to its tools: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    fn strict(&self) -> bool {
+        self.tools.iter().any(|t| t["function"]["strict"] == true)
+    }
+
     /// What the request does not say of its sampler as the model's makers suggest it for `prompt`.
     fn suggest(&mut self, state: &AppState, prompt: &[u32]) {
         let s = state.text.suggested(prompt);
@@ -637,6 +817,7 @@ fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Runni
             });
         }
     }
+    let rules = settings.rules(state, prompt)?;
     let (tx, rx) = unbounded_channel();
     let running = state.watch.enter(prompt.len(), rx);
     let running = running.ok_or_else(|| ApiError::busy(state.watch.limits().waiting))?;
@@ -647,15 +828,18 @@ fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Runni
             max_tokens: settings.max_tokens,
             sampler: settings.sampler,
             stops: state.text.stops().to_vec(),
+            rules,
+            cached: running.told(),
             events: tx,
         })
         .map_err(|_| ApiError::server("the engine stopped"))?;
     Ok(running)
 }
 
-fn usage(prompt: usize, completion: usize) -> Value {
+fn usage(prompt: usize, cached: usize, completion: usize) -> Value {
     json!({
         "prompt_tokens": prompt,
+        "prompt_tokens_details": {"cached_tokens": cached},
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
     })
@@ -784,6 +968,7 @@ async fn whole(
             Step::Failed(e) => return Err(ApiError::server(e)),
         }
     };
+    let cached = rx.cached();
     // Dropping the receiver ends the engine's run where a stop string ended the reply.
     drop(rx);
     Ok(Json(json!({
@@ -792,7 +977,7 @@ async fn whole(
         "created": unix_now(),
         "model": state.model,
         "choices": [shape.choice(&all, finish)],
-        "usage": usage(prompt.len(), p.completion_tokens),
+        "usage": usage(prompt.len(), cached, p.completion_tokens),
     }))
     .into_response())
 }
@@ -870,11 +1055,12 @@ fn streamed(
                 }
             }
         }
+        let cached = rx.cached();
         drop(rx);
         if settings.include_usage {
             let _ = tx.send(chunk(
                 json!([]),
-                Some(usage(prompt.len(), p.completion_tokens)),
+                Some(usage(prompt.len(), cached, p.completion_tokens)),
             ));
         }
         let _ = tx.send(Ok(SseEvent::default().data("[DONE]")));
@@ -898,26 +1084,15 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Res
                 "tool calls are not served for this model",
             ));
         }
-        match r.tool_choice.as_ref().map(|c| (c, c.as_str())) {
-            None | Some((Value::Null, _) | (_, Some("auto"))) => settings.tools = tools,
-            // A tool that is not declared is not called.
-            Some((_, Some("none"))) => {}
-            Some((c, _)) => {
-                return Err(ApiError::unsupported(
-                    "tool_choice",
-                    format!("tool_choice {c}: only \"auto\" and \"none\", a call cannot be forced"),
-                ))
-            }
+        // A tool that is not declared is not called.
+        let named = |c: &Value| c["function"]["name"].as_str().map(str::to_owned);
+        if let Some(choice) = tool_choice(r.tool_choice.as_ref(), named)? {
+            (settings.tools, settings.choice) = (tools, choice);
         }
         settings.one_call = r.parallel_tool_calls == Some(false);
-        if let Some(f) = &r.response_format {
-            if f.get("type").and_then(Value::as_str) != Some("text") {
-                return Err(ApiError::unsupported(
-                    "response_format",
-                    "only response_format {\"type\": \"text\"} is served",
-                ));
-            }
-        }
+        settings.format = json_format("response_format", r.response_format.as_ref(), |f| {
+            &f["json_schema"]["schema"]
+        })?;
         let mut vars = Map::new();
         if let Some(e) = r.reasoning_effort.filter(|e| !e.is_null()) {
             state.text.set_effort(&e, &mut vars);
@@ -1019,6 +1194,48 @@ mod tests {
             stopped(Phase::Stopping),
         )
         .unwrap();
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
+    }
+
+    /// The status and body of a `GET` of `path`, and when it says to come again.
+    fn got(at: SocketAddr, path: &str) -> (u16, String, bool) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(at).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap();
+        let (head, body) = all.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_owned(), head.contains("retry-after"))
+    }
+
+    #[test]
+    fn a_server_says_that_it_is_loading_until_it_serves() {
+        let at = free_address();
+        let (end, stop) = Stop::channel();
+        let open = open(at, stop, "a-model").unwrap();
+        let (status, body, again) = got(at, "/health");
+        assert_eq!((status, again), (503, true));
+        assert!(
+            body.contains("loading") && body.contains("a-model"),
+            "{body}"
+        );
+        let (status, body, again) = got(at, "/v1/models");
+        assert_eq!((status, again), (503, true));
+        assert!(body.contains("model_loading"), "{body}");
+        let (routes, engine, closed) = slow_to_close();
+        let routes = routes.route("/there", get(|| async { "served" }));
+        let server = std::thread::spawn(move || open.serve(routes, engine));
+        let t0 = Instant::now();
+        while got(at, "/there").0 != 200 {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+        }
+        end.send_replace(Phase::Stopping);
+        server.join().unwrap().unwrap();
         assert!(closed.load(Ordering::SeqCst), "left before its cards");
     }
 

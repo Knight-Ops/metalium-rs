@@ -1,5 +1,5 @@
-//! A trace whose programs outgrow a unit's program cache (`docs/plans/compute-bound-prefill.md`
-//! Q2, `Session::set_program_segments`): the capture begins a program segment where its own
+//! A trace whose programs outgrow a unit's program cache (`docs/guide/traced-execution.md`,
+//! `Session::set_program_segments`): the capture begins a program segment where its own
 //! programs fill the unit, instead of being refused, and the trace's stream copies back, by the
 //! unit's B mover from the trace's program store in GDDR, each program it runs from there on that
 //! a replay will not have left in the cache.
@@ -618,8 +618,8 @@ fn without_the_copies_a_replay_runs_an_earlier_segment_s_programs() {
     }
 }
 
-/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`, trace-records.md
-/// T-S): each copy's `READ` names its program's piece, each piece of the stream its own `CALL`.
+/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`): each copy's
+/// `READ` names its program's piece, each piece of the stream its own `CALL`.
 /// The replays are still the eager ops, bit for bit.
 #[test]
 fn in_pieces_the_trace_still_replays_as_the_eager_ops() {
@@ -769,6 +769,116 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
                 "kept"
             }
         );
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A capture refused as scattered on one unit is taken again with that unit alone cleared
+/// (`Session::clear_scattered_programs`): on the other, which had room, the program it shares with
+/// a live trace stays where that trace holds it, so the two replayed in turn put nothing back
+/// there. The control: every unit cleared (`Session::clear_unprotected_programs`), it is packed over
+/// the live trace's, and each puts its own back at every replay. Both ways the replays are the
+/// eager ops.
+#[test]
+fn a_scattered_capture_moves_no_program_on_a_unit_that_had_room() {
+    use tt_kernels::program_cache::{Event, Outcome};
+    const FILLER: usize = 128;
+    let put_back = |e: &Event| match e {
+        Event::Restore { result, .. } | Event::RestoreQueued { result, .. } => {
+            matches!(result, Outcome::Upload(_))
+        }
+        _ => false,
+    };
+    open_on(TileChoice::Count(2), |s| {
+        // The live trace: two programs a unit, on both units.
+        let live = |s: &mut Session<_>, x: &DramTensor| {
+            s.set_spread(Spread::Fixed(2));
+            let a = s.eltwise(op(kind_sfpu::LOG), x, None).unwrap();
+            let y = s.eltwise(op(kind_sfpu::ATAN), x, None).unwrap();
+            vec![a, y]
+        };
+        // The other: the second of them on both units, then a chain on the first alone.
+        let other = |s: &mut Session<_>, x: &DramTensor, kinds: &[u32], filler: usize| {
+            s.set_spread(Spread::Fixed(2));
+            let y = s.eltwise(op(kind_sfpu::ATAN), x, None)?;
+            s.set_spread(Spread::Fixed(1));
+            Ok::<_, TensorError>(vec![y, spread(s, x, kinds, filler)?])
+        };
+        // Its programs are the live trace's in nothing but the one they share.
+        let chain = &SPREAD.map(|k| {
+            if k == kind_sfpu::ATAN {
+                kind_sfpu::RECIP
+            } else {
+                k
+            }
+        });
+        let x = s.upload(&values(1, N), 1, N).unwrap();
+        let y = live(s, &x);
+        let want_live = outputs(s, &y);
+        let y = other(s, &x, chain, 0).unwrap();
+        let want_other = outputs(s, &y);
+        let bytes = |s: &mut Session<_>, kinds: &[u32]| {
+            s.begin_trace().unwrap();
+            other(s, &x, kinds, 0).unwrap();
+            let id = s.end_trace().unwrap();
+            let f = s.trace_footprint(id).unwrap()[0].clone().unwrap();
+            s.release_trace(id).unwrap();
+            f.program_bytes
+        };
+        // Room for all of it only where it packs: what the last op needs lies in pieces.
+        let room = bytes(s, chain) + 64;
+
+        // The bytes the two traces put back, replayed in turn, once they have settled.
+        let round = |s: &mut Session<_>, alone: bool| {
+            s.limit_program_cache(room.next_multiple_of(16)).unwrap();
+            s.begin_trace().unwrap();
+            let ya = live(s, &x);
+            let a = s.end_trace().unwrap();
+            assert!(!s.clear_scattered_programs().unwrap(), "none was refused");
+            s.begin_trace().unwrap();
+            let _ = other(s, &x, chain, FILLER);
+            let refused = s.end_trace();
+            assert!(
+                matches!(
+                    refused,
+                    Err(TensorError::Trace(TraceError::ProgramsScattered(_)))
+                ),
+                "not scattered: {:?}",
+                refused.map(|id| id.raw())
+            );
+            match alone {
+                true => assert!(s.clear_scattered_programs().unwrap(), "no unit was named"),
+                false => s.clear_unprotected_programs().unwrap(),
+            }
+            s.begin_trace().unwrap();
+            let yb = other(s, &x, chain, FILLER).unwrap();
+            let b = s.end_trace().unwrap();
+            assert!(!s.clear_scattered_programs().unwrap(), "it was kept since");
+            // How many programs each unit puts back a round.
+            let mut each = Vec::new();
+            for i in 0..4 {
+                s.set_program_log(true);
+                s.replay(a).unwrap();
+                s.replay(b).unwrap();
+                let back = |log: &Vec<Event>| log.iter().filter(|e| put_back(e)).count();
+                each.push(s.take_program_log().iter().map(back).collect());
+                assert!(outputs(s, &ya) == want_live, "the live trace, round {i}");
+                assert!(outputs(s, &yb) == want_other, "the other, round {i}");
+            }
+            for id in [a, b] {
+                s.release_trace(id).unwrap();
+            }
+            eprintln!("cleared alone {alone}: programs put back, a unit each round: {each:?}");
+            each
+        };
+        let alone: Vec<Vec<usize>> = round(s, true);
+        assert!(alone.iter().all(|r| r[1] == 0), "{alone:?}");
+        assert!(
+            alone.iter().all(|r| r[0] > 0),
+            "the first had room: {alone:?}"
+        );
+        let all = round(s, false);
+        assert!(all.iter().all(|r| r[1] > 0), "the control: {all:?}");
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }

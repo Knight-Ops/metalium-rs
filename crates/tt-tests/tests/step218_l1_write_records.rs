@@ -1,5 +1,5 @@
 //! `op::WRITE_L1`: RISCV NC writes its own L1 into another tile's L1
-//! (`docs/completed-plans/planned-l1-residency.md` Phase 2b, the first record of the hang class: a write to
+//! (`docs/guide/l1-residency.md`, the first record of the hang class: a write to
 //! a tile the chip does not have is a NoC access nothing answers).
 //!
 //! The claims:
@@ -20,7 +20,7 @@
 //!   a tile not the session's; the tile refuses one holding itself, a reversed one, one across the
 //!   non-memory column, and any through NoC #0, whose acknowledgement counter B's barrier release
 //!   moves.
-//! - **A run of multicasts counted once lands as lone ones do** (`dm::MCAST_RUN_ACKS`, 2f (c)):
+//! - **A run of multicasts counted once lands as lone ones do** (`dm::MCAST_RUN_ACKS`):
 //!   multicasts marked as one run, between unicasts, two runs split by an unmarked multicast, and a
 //!   run ending the list, each leave every tile of the rectangle holding the bytes when the list
 //!   ends, and the unicasts after a run land too.
@@ -32,7 +32,7 @@
 //!   word clear lands in every tile (the negative control: the abort word alone ends it). An
 //!   acknowledgement that never comes no longer leaves NC spinning where nothing names it. Silicon
 //!   only: ttsim counts the acknowledgements before NC looks (ttsim-divergence row 109).
-//! - **B reads a peer's L1** (`op::READ_L1`, 2f): 64 B to 16 KiB from two peers' windows and the
+//! - **B reads a peer's L1** (`op::READ_L1`): 64 B to 16 KiB from two peers' windows and the
 //!   gate tile's own, at three skews, land byte for byte in the gate tile's L1 and nothing past them.
 //!   The host refuses a read from a tile not the session's, a harvested column's, outside the window
 //!   (the remote side), before any tile is named, and on NC; the tile refuses the decode's cases
@@ -42,8 +42,8 @@
 //!   request, an address below `DATA` or in the mailboxes, addresses not congruent mod 16, and the
 //!   entry on B. It writes nothing for any of them.
 //! - **The tile takes a write into the trace arena** (`l1::TRACE_ARENA`, where a capture plans:
-//!   `DATA`, the capture-only arena and the program slots; `docs/completed-plans/decode-to-bandwidth.md`
-//!   Phase 8, P1): sent raw, as the host keeps its own lists to `DATA` until a capture asks, writes
+//!   `DATA`, the capture-only arena and the program slots; `docs/guide/l1-residency.md`):
+//!   sent raw, as the host keeps its own lists to `DATA` until a capture asks, writes
 //!   into a peer's capture-only arena and its last program slot land byte for byte. Only what the card's decode refuses is sent raw: a
 //!   geometry-valid tile the chip may not have is never sent past the host.
 

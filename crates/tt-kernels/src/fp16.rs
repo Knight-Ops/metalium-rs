@@ -321,7 +321,7 @@ fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(mode != Mode::Widen(Widening::SrcRaw));
     if mode == Mode::Widen(Widening::SrcRaw) {
         // Eight 128-datum chunks through SrcA and MOVA2D, as BF16 does.
         unpack = datapath::src_thread_config();
@@ -748,6 +748,23 @@ pub mod host {
 mod tests {
     use super::host::{f16_to_f32, f32_to_f16};
     use super::*;
+
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        for mode in [
+            Mode::Narrow(Narrowing::Integer),
+            Mode::Narrow(Narrowing::Rounded),
+            Mode::Narrow(Narrowing::RawPacker),
+            Mode::Widen(Widening::Integer),
+        ] {
+            assert!(!roles(&layout, mode)[1].contains(&clear));
+        }
+    }
 
     fn run(program: &[Instruction], values: &[u32]) -> Vec<u32> {
         let mut model = crate::sfpu::interp::Vector::new();

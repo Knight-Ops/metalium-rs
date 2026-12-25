@@ -226,8 +226,8 @@ pub const TXN_NC: u8 = 4;
 /// The NoC transaction ID of RISCV B's prefetch reads ([`record::GATHER_PREFETCH`]): apart from
 /// [`TXN_B`], so the entries that drain B's moves -- a kernel's launch, a barrier, a chunk's end
 /// -- leave them in flight. Only an [`op::WAIT`] with [`WAIT_PREFETCH`] drains them, which the
-/// op that reads what they bring puts before its kernel (`docs/completed-plans/decode-to-bandwidth.md`
-/// Phase 8). Its cap is [`TILE_IN_FLIGHT_CAP`], set once when the mover starts.
+/// op that reads what they bring puts before its kernel (`docs/guide/matmul.md`).
+/// Its cap is [`TILE_IN_FLIGHT_CAP`], set once when the mover starts.
 pub const TXN_PREFETCH: u8 = 6;
 /// The NoC transaction ID of RISCV NC's multicasts ([`op::WRITE_L1_MCAST`]): apart from
 /// [`TXN_NC`], whose counter a broadcast would leave meaningless. Nothing waits on it: a multicast
@@ -246,7 +246,7 @@ pub const TXN_FETCH: u8 = 8;
 /// waits for its own credit's response.
 pub const TXN_CREDIT_B: u8 = 9;
 pub const TXN_CREDIT_NC: u8 = 10;
-/// Word 6 of an [`op::WRITE_L1_MCAST`]: counted with the run it belongs to, not on its own.
+/// Word 6 of an [`op::WRITE_L1_MCAST`]: its acknowledgements are waited for by the entry after it.
 pub const MCAST_RUN_ACKS: u32 = 1;
 /// The most bytes one [`op::WRITE_L1_MCAST`] moves: NC issues it as requests of at most
 /// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
@@ -375,7 +375,7 @@ pub const fn credit_addr(addr: u32) -> bool {
             || (addr as u64 >= CREDITS && addr as u64 + 4 <= CREDITS_END))
 }
 
-/// The mover's list queue (`hardware-coverage.md` X4a): the host writes a
+/// The mover's list queue (`isa-coverage.md` X4a): the host writes a
 /// list into the ring of entries at [`LIST`] (never across its end), a slot
 /// `(first entry, entries)` into [`QUEUE_SLOTS`], and then bumps
 /// [`QUEUE_HEAD`]; the mover runs queued lists in order, bumping
@@ -426,8 +426,8 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= READ_FAST);
 pub const CAPS: u64 = MAILBOX_BASE + 0xEC;
 const _: () = assert!(READ_FAST + 4 <= CAPS);
 
-/// Host -> RISCV B: 1 splits each barrier in two (on by default, kept 2026-12-09,
-/// `docs/plans/inkling-loop.md` P0): B arrives at an `op::BARRIER` at once and waits for it only
+/// Host -> RISCV B: 1 splits each barrier in two (on by default;
+/// `docs/learnings/streaming-dataflow-architecture.md`): B arrives at an `op::BARRIER` at once and waits for it only
 /// before the first later entry that is not its own control ([`split_early`]), so the next op's
 /// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
 /// runs under the barrier's release. The coordinator checks its counter between those entries and
@@ -472,11 +472,11 @@ const _: () = assert!(MAILBOX_BASE + 0xF0 + 4 <= TRACE_WINDOW);
 /// Host -> RISCV B: [`TXN_PREFETCH`]'s in-flight cap, applied as each list starts (nothing is then
 /// in flight on it: the last list's end drained it); 0 is [`TILE_IN_FLIGHT_CAP`]. Prefetch reads
 /// share GDDR with the ops they run under, whose latency-bound reads queue behind them
-/// (`docs/completed-plans/decode-to-bandwidth.md` Phase 8).
+/// (`docs/guide/matmul.md`).
 pub const PREFETCH_CAP: u64 = MAILBOX_BASE + 0xF8;
 /// The [`PREFETCH_CAP`] a host sets unless told otherwise (`tt_kernels::dm::DataMover::start`,
 /// `TT_PREFETCH_CAP`): two reads in flight, where busy-unit prefetch measured best on a 1.7B decode
-/// step (18.40 ms against 18.73 at 4 and 19.08 at 8, `docs/completed-plans/planned-l1-residency.md` 3b).
+/// step (18.40 ms against 18.73 at 4 and 19.08 at 8, `docs/learnings/performance-log.md`).
 pub const PREFETCH_CAP_DEFAULT: u32 = 2;
 /// Host -> RISCV B: the in-flight cap of a weight stream's reads (`record::GATHER_STREAM`),
 /// read as each such record starts; 0 is [`TILE_IN_FLIGHT_CAP`]. The low 16 bits are an FP32
@@ -506,7 +506,7 @@ const _: () = assert!(STREAM_CAP + 4 <= MAILBOX_BASE + 0x100);
 /// The [`STREAM_CAP`] a host sets unless told otherwise (`tt_kernels::dm::DataMover::start`,
 /// `TT_STREAM_CAP`): two reads in flight. With every B read at 2, a 1.7B decode step measured
 /// 17.27 / 18.91 ms against 18.28 / 19.84 at the tile cap of 8 (4: 17.80 / 19.32, 1: 18.13 /
-/// 19.99), its products' units served evenly (`docs/completed-plans/decode-to-bandwidth.md` Phase 8).
+/// 19.99), its products' units served evenly (`docs/learnings/performance-log.md`).
 pub const STREAM_CAP_DEFAULT: u32 = 2;
 /// [`STREAM_CAP_DEFAULT`] for a stream of BF16 weights (`TT_STREAM_CAP_BF16`): three in flight, half
 /// the bytes each. SmolLM2-1.7B with its weights stored BF16, 96 stream units (card 0, 2026-10-26):
@@ -625,11 +625,11 @@ pub mod op {
     /// `crate::l1::LISTED`, congruent mod 16; `len` at most `crate::noc::niu::MAX_REQUEST_BYTES`;
     /// `(x, y)` a coordinate a Tensix tile could have (`crate::noc::grid::is_tensix_geometry`),
     /// which is all the card can check: the host narrows it to the tiles of its session that read
-    /// what is written, and every one of them exists (`docs/completed-plans/planned-l1-residency.md`).
+    /// what is written, and every one of them exists (`docs/guide/l1-residency.md`).
     /// **Or an Ethernet tile's translated coordinate** (`crate::noc::grid::is_ethernet_translated`),
     /// writing into its E1 ring's TX slots (`crate::eth::tensix_may_write`), which NC runs only on
     /// NoC #1 with its writes not alternating (else [`super::error::DIRECTION`]): E1 is on NoC #1,
-    /// and base firmware on E0 uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d).
+    /// and base firmware on E0 uses NoC #0 (`docs/guide/multi-card.md`).
     /// Response-marked, so the drain at a list's end waits for it: a unit's writes have landed
     /// before it reports done and arrives at its barrier. NC's only. Only in a list entry.
     pub const WRITE_L1: u32 = 0x24;
@@ -654,21 +654,19 @@ pub mod op {
     /// `len` may be up to [`super::MCAST_LEN_MAX`]: NC issues it as requests of at most
     /// `crate::noc::niu::MAX_REQUEST_BYTES`, back to back, each counted with the rest, the range
     /// checked whole here. A request costs NC ~0.47 us as an entry of its own and far less in the
-    /// loop (`silicon-operating-notes.md`, 2026-11-26), so a strip is one entry a rectangle.
+    /// loop (`silicon-operating-notes.md`, "Moving L1 between tiles"), so a strip is one entry a rectangle.
     ///
-    /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked that follows another so
-    /// marked neither waits for earlier writes nor counts its own acknowledgements before the
-    /// next entry; the run's acknowledgements are counted together before the first entry that is
-    /// not one of it, and at the list's end (`docs/completed-plans/planned-l1-residency.md` 2f (c)). The
-    /// run's first still waits for NC's earlier writes, so nothing else is in flight to add to the
-    /// count.
+    /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked does not wait for its own
+    /// acknowledgements; the next entry does, or the list's end (`docs/guide/l1-residency.md`).
+    /// The next multicast waits too, one of the same run or not: two in flight from one tile can
+    /// jam the NoC (`crate::noc::multicast`, `PATH_RESERVE`).
     pub const WRITE_L1_MCAST: u32 = 0x25;
     /// Another (or this) Tensix tile's L1 -> this tile's L1: `[READ_L1, x, y, from, to, len, 0,
     /// 0]`, [`WRITE_L1`]'s mirror on the reader. RISCV B reads `len` bytes at `from` in the L1 of
     /// the tile at `(x, y)` -- this tile's own, a loopback -- into its own L1 at `to`, one request
     /// through NoC #0 under its read ID, so what drains its reads (a kernel's launch, a list's
     /// end) drains it. The checks are [`WRITE_L1`]'s; the host narrows `(x, y)` to its session's
-    /// tiles and `from` to the window it keeps (`docs/completed-plans/planned-l1-residency.md`). B's only.
+    /// tiles and `from` to the window it keeps (`docs/guide/l1-residency.md`). B's only.
     /// Only in a list entry.
     pub const READ_L1: u32 = 0x26;
     /// A channel's credit to a peer (`tt_kernels::channel`): `[CREDIT, x, y, addr, value, 0, 0,
@@ -1530,7 +1528,7 @@ pub enum Entry {
         to: u32,
         from: u32,
         len: u32,
-        /// Counted with its run ([`MCAST_RUN_ACKS`]).
+        /// Its acknowledgements left to the next entry ([`MCAST_RUN_ACKS`]).
         run: bool,
     },
     /// [`op::WRITE_L1`]: `len` bytes of this tile's L1 at `from` to `to` in the L1 of `(x, y)`.
@@ -3366,7 +3364,7 @@ mod tests {
     /// Every entry that names L1 may name the trace arena -- `DATA`, the capture-only arena and
     /// the program slots, where a trace's capture plans -- and nothing past it: placed at the
     /// capture-only arena's start, the program slots' start and their last slot, each decodes; at
-    /// the mailboxes' base, none does (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, P1).
+    /// the mailboxes' base, none does (`docs/guide/l1-residency.md`).
     #[test]
     fn entries_name_the_trace_arena_and_not_the_mailboxes() {
         use super::*;
