@@ -166,10 +166,10 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                     .unwrap();
                 times.push(t.elapsed().as_secs_f64() * 1e3);
                 assert!(
-                    next.iter().all(|&t| t == next[0]),
+                    next.iter().all(|t| *t == next[0]),
                     "slots that hold the same go on alike: {next:?}"
                 );
-                reply.push(next[0]);
+                reply.extend(&next[0]);
             }
             report(
                 &format!("{name}, decode step, every slot full"),

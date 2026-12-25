@@ -205,6 +205,7 @@ const LONG: &[(&str, u64)] = &[
     // Qwen4-35B-A3B as a layer pipeline over cards 0 and 1 (not in `SMOKE`), at the served context.
     ("silicon_serve::qwen4_serves_on_two_cards", 3600),
     ("silicon_serve::glimmer_serves_four_users_on_two_cards", 7200),
+    ("silicon_serve::qwen4_serves_two_users_on_two_cards", 7200),
     // Inkling 2 Mini's decode bench (docs/plans/inkling-loop.md): on two cards under `--profile`,
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.
@@ -266,6 +267,8 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_pipeline_qwen4::four_layers_rounds_over_blocks_choose_as_when_given", 1800),
     ("silicon_pipeline_qwen4::the_whole_models_rounds_choose_as_when_given", 7200),
     ("silicon_pipeline_qwen4::the_whole_models_rounds_over_blocks_choose_as_when_given", 7200),
+    ("silicon_pipeline_qwen4::four_layers_in_two_slots_decode_as_each_alone", 1800),
+    ("silicon_pipeline_qwen4::the_whole_model_in_two_slots_decodes_as_each_alone", 7200),
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
     // 512-row chunks, which reach the online attention; its emulated reference is its own key.
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_512_rows_agrees_with_transformers", 7200),

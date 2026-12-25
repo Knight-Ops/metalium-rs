@@ -82,6 +82,9 @@ enum Call {
 
 type Act = Box<dyn FnOnce()>;
 
+/// A slot, and the token and position it was fed.
+type Fed = (usize, (i32, usize));
+
 struct Script {
     chunk_rows: usize,
     max_len: usize,
@@ -102,6 +105,14 @@ struct Script {
     /// Calls that fail.
     fail: Vec<usize>,
     bug: Option<Bug>,
+    /// The tokens of a slot a step checks: the one fed and those drafted after it, some of them wrong.
+    block: usize,
+    /// Prompts are read into their slots, and a step writes to no idle one.
+    in_place: bool,
+    /// A slot's token takes two steps, a stage of a pipeline each: the slot between them, and what it was fed.
+    under_way: Option<RefCell<Option<Fed>>>,
+    /// The slot that entered the first stage last.
+    entered: Cell<usize>,
 }
 
 impl Script {
@@ -120,11 +131,23 @@ impl Script {
             acts: RefCell::default(),
             fail: Vec::new(),
             bug: None,
+            block: 1,
+            in_place: false,
+            under_way: None,
+            entered: Cell::new(0),
         }
     }
 
     fn at(&self, call: usize, act: impl FnOnce() + 'static) {
         self.acts.borrow_mut().push((call, Box::new(act)));
+    }
+
+    /// The caches prompts are read into.
+    fn read_into(&self) -> std::cell::RefMut<'_, Vec<Vec<i32>>> {
+        match self.in_place {
+            true => self.slots.borrow_mut(),
+            false => self.staging.borrow_mut(),
+        }
     }
 
     fn call(&self, call: Call, took: Duration) -> Result<(), GenerateError> {
@@ -162,10 +185,14 @@ impl SlotDecoder for Script {
         self.slots.borrow().len()
     }
     fn max_len(&self) -> usize {
-        self.max_len
+        // A step's last draft has a row too.
+        self.max_len - (self.block - 1)
     }
     fn chunk_rows(&self) -> usize {
         self.chunk_rows
+    }
+    fn in_place(&self) -> bool {
+        self.in_place
     }
     fn stagings(&self) -> usize {
         self.staging.borrow().len()
@@ -199,7 +226,7 @@ impl SlotDecoder for Script {
     ) -> Result<usize, GenerateError> {
         let at = self.recalls(prompt, common);
         let failed = self.call(Call::Recall { staging, at }, RELOAD);
-        let mut caches = self.staging.borrow_mut();
+        let mut caches = self.read_into();
         caches[staging].fill(UNWRITTEN);
         failed?;
         caches[staging][..at].copy_from_slice(&prompt[..at]);
@@ -242,13 +269,17 @@ impl SlotDecoder for Script {
         };
         if let Err(e) = self.call(call, CHUNK) {
             // Nothing is known of a staging cache after a chunk that failed.
-            self.staging.borrow_mut()[staging].fill(UNWRITTEN);
+            self.read_into()[staging].fill(UNWRITTEN);
             return Err(e);
         }
         assert_eq!(start % self.chunk_rows, 0);
         assert!(!tokens.is_empty() && tokens.len() <= self.chunk_rows);
         assert!(last.is_some() || tokens.len() == self.chunk_rows);
-        let mut caches = self.staging.borrow_mut();
+        if let (true, Some(under_way)) = (self.in_place, &self.under_way) {
+            // Nobody waits for the pass of the sequence that was there.
+            under_way.borrow_mut().take_if(|(s, _)| *s == staging);
+        }
+        let mut caches = self.read_into();
         let rows = &mut caches[staging];
         // Padded to a whole chunk, as a trace's fixed shape is.
         for i in 0..self.chunk_rows.min(rows.len() - start) {
@@ -263,7 +294,7 @@ impl SlotDecoder for Script {
 
     fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
         self.call(Call::Commit { staging, slot, len }, COMMIT)?;
-        if self.one_cache {
+        if self.one_cache || self.in_place {
             return Ok(());
         }
         let mut slots = self.slots.borrow_mut();
@@ -283,7 +314,7 @@ impl SlotDecoder for Script {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let live: Vec<bool> = picks.iter().map(Option::is_some).collect();
         let fed = live.iter().zip(positions).map(|(&l, &p)| l.then_some(p));
         let failed = self.call(Call::Step(fed.collect()), STEP);
@@ -296,16 +327,46 @@ impl SlotDecoder for Script {
         assert!(self.keeps || positions.iter().copied().max() == furthest);
         if failed.is_err() {
             // Nothing is known of the slots after a step that failed.
-            slots.iter_mut().for_each(|s| s.fill(UNWRITTEN));
+            let written = slots.iter_mut().zip(&live);
+            let written = written.filter(|(_, &live)| live || !self.in_place);
+            written.for_each(|(s, _)| s.fill(UNWRITTEN));
         }
         failed?;
+        // Over a pipeline: the slot in the second stage has its token, and another enters the first. The
+        // others are not written to, nor chosen for.
+        let mut ends = vec![true; n];
+        if let Some(under_way) = &self.under_way {
+            let fed = |s: usize| live[s].then_some((tokens[s], positions[s]));
+            let mut under_way = under_way.borrow_mut();
+            let second = under_way.take().filter(|&(s, _)| live[s]);
+            if let Some((s, first)) = second {
+                assert_eq!(
+                    Some(first),
+                    fed(s),
+                    "slot {s} fed otherwise the second time"
+                );
+            }
+            let second = second.map(|(s, _)| s);
+            ends = (0..n).map(|s| Some(s) == second).collect();
+            let from = self.entered.get() + 1;
+            let mut next = (from..from + n).map(|s| s % n);
+            if let Some(s) = next.find(|&s| live[s] && Some(s) != second) {
+                *under_way = Some((s, fed(s).unwrap()));
+                self.entered.set(s);
+            }
+        }
+        let mut none = None;
+        let mut picks: Vec<_> = (picks.iter_mut().zip(&ends))
+            .map(|(p, &ends)| if ends { p.take() } else { none.take() })
+            .collect();
         let mut one = self.staging.borrow_mut();
         let caches = if self.one_cache {
             &mut *one
         } else {
             &mut *slots
         };
-        for s in 0..n {
+        let spares = self.in_place && self.bug != Some(Bug::DummyInAKeptSlot);
+        for s in (0..n).filter(|&s| if live[s] { ends[s] } else { !spares }) {
             let (mut to, mut at) = (s, positions[s]);
             match self.bug {
                 Some(Bug::SwappedSlots) if s < 2 && n > 1 => to = 1 - s,
@@ -322,13 +383,44 @@ impl SlotDecoder for Script {
             for s in (0..n).filter(|&s| !live[s]) {
                 one[0][positions[s]] = tokens[s];
             }
-            return self.choose(&slots, positions, picks);
+            let next = self.choose(&slots, positions, &mut picks)?;
+            return Ok(next.into_iter().map(|t| vec![t]).collect());
         }
-        self.choose(caches, positions, picks)
+        let first = self.choose(caches, positions, &mut picks)?;
+        let slots = first.into_iter().zip(&mut picks).enumerate();
+        Ok(slots
+            .map(|(s, (first, pick))| match ends[s] && (live[s] || !spares) {
+                true => self.drafted(&mut caches[s], positions[s], first, pick),
+                false => Vec::new(),
+            })
+            .collect())
     }
 }
 
 impl Script {
+    /// What a slot whose token at `at` is followed by `first` goes on with: as many of the drafts as
+    /// are right, each written after it, and the token after them. A wrong draft and the rows after it
+    /// stay in the cache.
+    fn drafted(
+        &self,
+        rows: &mut [i32],
+        at: usize,
+        first: i32,
+        pick: &mut Option<Pick<'_>>,
+    ) -> Vec<i32> {
+        let mut next = vec![first];
+        let mut right = true;
+        for at in at + 1..at + self.block {
+            let last = next[next.len() - 1];
+            right &= at % 5 != 0;
+            rows[at] = if right { last } else { last + 1 };
+            if let (true, Some(pick)) = (right, pick.as_mut()) {
+                next.push(next_token(&rows[..=at], pick));
+            }
+        }
+        next
+    }
+
     fn choose(
         &self,
         caches: &[Vec<i32>],
@@ -504,6 +596,22 @@ fn many_requests_at_once_get_the_replies_each_gets_alone() {
                 for (a, got) in asks.iter().zip(got) {
                     assert_eq!(got, alone(a, 128), "{slots} slots, {stagings:?}: {a:?}");
                 }
+                // And from a decoder that drafts, in fewer steps.
+                let mut drafts = Script::new(slots, 8, stagings, 128);
+                drafts.block = 4;
+                let got = serve(&drafts, &asks, Policy::new(share).unwrap());
+                for (a, got) in asks.iter().zip(got) {
+                    assert_eq!(got, alone(a, 125), "{slots} slots, drafting: {a:?}");
+                }
+                let steps = |d: &Script| {
+                    let calls = d.calls.borrow();
+                    calls.iter().filter(|c| matches!(c, Call::Step(_))).count()
+                };
+                // Every fifth position's draft is wrong, so a reply's five tokens between two of them take
+                // two steps, and its two ends at most one more each: with replies of 20 tokens and more,
+                // at most three steps for what took five.
+                let (drafted, plain) = (steps(&drafts), steps(&d));
+                assert!(5 * drafted <= 3 * plain, "{drafted} steps against {plain}");
                 let most = d.calls.borrow().iter().fold(0, |m, c| match c {
                     Call::Step(fed) => m.max(fed.iter().flatten().count()),
                     _ => m,
@@ -511,6 +619,70 @@ fn many_requests_at_once_get_the_replies_each_gets_alone() {
                 assert!(most <= slots);
                 assert!(share > 0.0 || most == slots, "{most} of {slots} at once");
             }
+        }
+    }
+}
+
+/// A pipeline gives a slot nothing until its second stage has run, and two slots overlap on its stages: the
+/// same replies, and two slots take little more than one slot's steps for each of them.
+#[test]
+fn slots_under_way_in_a_pipeline_get_the_replies_each_gets_alone() {
+    let mut asks = mixed_asks();
+    asks.extend((1..=6).map(|i| talker(1000 * i, 7 * i as usize, 50, 128)));
+    let pipeline = |slots: usize, block: usize, in_place: bool| {
+        let mut d = Script::new(slots, 8, &[128], 128);
+        (d.block, d.in_place, d.under_way) = (block, in_place, Some(RefCell::new(None)));
+        d.keeps = !in_place && block == 3;
+        d
+    };
+    for slots in 1..=4 {
+        for (block, in_place) in [(1, false), (3, false), (1, true), (3, true)] {
+            let d = pipeline(slots, block, in_place);
+            let got = serve(&d, &asks, Policy::default());
+            for (a, got) in asks.iter().zip(got) {
+                let want = alone(a, 128 - (block - 1));
+                assert_eq!(
+                    got, want,
+                    "{slots} slots, {block} tokens, in place {in_place}: {a:?}"
+                );
+            }
+        }
+    }
+    // Two replies of 50 tokens at once take the steps of one, and those the first has to itself: one after
+    // each chunk of the second's prompt.
+    let steps = |slots: usize, asks: &[Ask]| {
+        let d = pipeline(slots, 1, false);
+        serve(&d, asks, Policy::new(0.0).unwrap());
+        let calls = d.calls.borrow();
+        calls.iter().filter(|c| matches!(c, Call::Step(_))).count()
+    };
+    let two = &asks[asks.len() - 2..];
+    let (one, both) = (steps(1, &two[..1]), steps(2, two));
+    let chunks = two[1].prompt.len().div_ceil(8);
+    assert!(both <= one + chunks, "{both} steps for two, {one} for one");
+    // A client that leaves between its slot's two steps: the slot's next reply is its own.
+    for call in 0..60 {
+        let mut d = pipeline(2, 1, true);
+        d.resumes = false;
+        let (tx, rx) = mpsc::channel();
+        let mut replies = Vec::new();
+        for (i, a) in asks.iter().enumerate() {
+            let (job, mut events) = a.job();
+            tx.send(job).unwrap();
+            if i == 0 {
+                d.at(call, move || events.close());
+            } else {
+                replies.push((a, events));
+            }
+        }
+        drop(tx);
+        d.serve(rx, Policy::default());
+        for (a, mut events) in replies {
+            assert_eq!(
+                drain(&mut events),
+                alone(a, 128),
+                "a client gone at call {call}: {a:?}"
+            );
         }
     }
 }
@@ -633,10 +805,26 @@ fn conversations_taking_turns_go_on_from_the_prompts_kept() {
 /// Talks of 20 tokens or so, a turn each in the order `turns` over two slots that keep what they hold:
 /// how many replies were not [`alone`]'s, and each turn's calls. A turn goes on from its talk's reply.
 fn talk(turns: &[usize], bug: Option<Bug>, fail: Vec<usize>) -> (usize, Vec<Vec<Call>>) {
+    talk_by(1, turns, bug, fail)
+}
+
+/// [`talk`] with a decoder whose steps check `block` tokens a slot.
+fn talk_by(
+    block: usize,
+    turns: &[usize],
+    bug: Option<Bug>,
+    fail: Vec<usize>,
+) -> (usize, Vec<Vec<Call>>) {
     let mut d = Script::new(2, 8, &[256], 256);
-    (d.keeps, d.bug, d.fail) = (true, bug, fail);
+    (d.keeps, d.bug, d.fail, d.block) = (true, bug, fail, block);
+    talk_on(&d, turns)
+}
+
+/// `turns` of three conversations on `d`, each asked once the one before is answered: how many were not
+/// answered as they are alone, and each turn's calls.
+fn talk_on(d: &Script, turns: &[usize]) -> (usize, Vec<Vec<Call>>) {
     let now = || d.clock.get();
-    let mut s = Scheduler::new(&d, Policy::default(), &now, &|_| None);
+    let mut s = Scheduler::new(d, Policy::default(), &now, &|_| None);
     let mut talks: Vec<Ask> = (0..3)
         .map(|i| talker(1000 * i, 20 + i as usize, 9, 256))
         .collect();
@@ -697,11 +885,50 @@ fn conversations_taking_turns_go_on_from_their_slots() {
     let reloads: Vec<usize> = calls.iter().map(|c| reloads(c)).collect();
     assert_eq!(reloads, [0, 0, 1, 1, 1, 0, 1, 0]);
 
+    // Drafting, whose steps leave refused tokens in the slots, live and idle: the same turns.
+    let (wrong, drafted) = talk_by(4, &[0, 1, 0, 1, 1, 2, 1, 0], None, Vec::new());
+    assert_eq!(wrong, 0);
+    assert!(starts(&drafted[2])[0] >= 24 && starts(&drafted[4])[0] >= 40);
+
     // The controls: a slot not kept, and another copied back.
     for bug in [Bug::DummyInAKeptSlot, Bug::ReloadElsewhere] {
-        let (wrong, _) = talk(&[0, 1, 0, 1], Some(bug), Vec::new());
-        assert!(wrong > 0, "{bug:?} was not seen");
+        for block in [1, 4] {
+            let (wrong, _) = talk_by(block, &[0, 1, 0, 1], Some(bug), Vec::new());
+            assert!(wrong > 0, "{bug:?} was not seen, {block} tokens a step");
+        }
     }
+}
+
+/// The same where prompts are read into their slots: nothing is copied, each goes on from the last chunk
+/// boundary of its last prompt, and a conversation nobody holds takes the slot unused longest.
+#[test]
+fn conversations_go_on_in_place() {
+    for block in [1, 4] {
+        let mut d = Script::new(2, 8, &[], 256);
+        (d.in_place, d.block) = (true, block);
+        let (wrong, calls) = talk_on(&d, &[0, 1, 0, 1, 1, 2, 1, 0]);
+        assert_eq!(wrong, 0);
+        let first = |calls: &Vec<Call>| match calls[0] {
+            Call::Chunk { staging, start, .. } => (start, staging),
+            ref c => panic!("{c:?}"),
+        };
+        let read: Vec<_> = calls.iter().map(first).collect();
+        let want = [
+            (0, 0),
+            (0, 1),
+            (16, 0),
+            (16, 1),
+            (32, 1),
+            (0, 0),
+            (40, 1),
+            (0, 0),
+        ];
+        assert_eq!(read, want);
+    }
+    // The control: a step that wrote to an idle slot, which holds a conversation.
+    let mut d = Script::new(2, 8, &[], 256);
+    (d.in_place, d.bug) = (true, Some(Bug::DummyInAKeptSlot));
+    assert!(talk_on(&d, &[0, 1, 0, 1]).0 > 0, "not seen");
 }
 
 /// The slots of `calls`' commits, in order.
@@ -1130,6 +1357,7 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         // of those, from what the slots hold as well.
         d.resumes = round % 2 == 0;
         d.keeps = round % 4 == 0;
+        d.in_place = round % 3 == 0;
         let (tx, jobs) = mpsc::channel();
         // A request arrives during a call that is sure to be made: one of the chunks of those before
         // it that do not leave.
@@ -1179,10 +1407,11 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         }
         let (chunks, steps) = waits(&d.calls.take());
         assert!(chunks <= 1, "round {round}: a stall of {chunks} chunks");
-        // Between two chunks of a prompt every staging cache has at most one turn.
+        // Between two chunks of a prompt every cache prompts are read into has at most one turn.
         let owed = (RELOAD + CHUNK + COMMIT).mul_f64(share / (1.0 - share));
         let a_turn = (owed.as_nanos().div_ceil(STEP.as_nanos()) as usize).max(1);
-        let most = a_turn * stagings.len();
+        let caches = if d.in_place { slots } else { stagings.len() };
+        let most = a_turn * caches;
         assert!(steps <= most, "round {round}: {steps} steps, not {most}");
     }
     assert!(whole > 800 && left > 100, "{whole} whole, {left} cut short");

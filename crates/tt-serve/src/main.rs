@@ -44,7 +44,8 @@ OPTIONS:
                        context of 24k, where the others may not fit; glimmer 128,960)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
   --slots <n>          requests decoded at once, each with the whole context (muse-glimmer: 4;
-                       the other models serve one at a time)
+                       qwen4: 1, or more where the cards' memory holds a context each and one
+                       more; the other models serve one at a time)
   --decode-share <x>   the share of the cards' time replies keep while a prompt is read, 0 to 0.9
                        (0.5; with several slots)
   --keep <GB>          each card's memory for earlier conversations, so that several taking turns
@@ -297,6 +298,7 @@ fn nodes(cards: &Cards) -> Vec<u16> {
 
 fn run(args: Args) -> Result<(), String> {
     let model = args.config.model;
+    let slots = args.config.slots;
     // The text first: a missing tokenizer is found before minutes of loading.
     let text = Text::open(&model.dir(), model.family()).map_err(|e| {
         format!(
@@ -352,8 +354,8 @@ fn run(args: Args) -> Result<(), String> {
             engine.ready.kept
         );
     }
-    // Muse Glimmer's slots are sampled by the host, from logits read back.
-    if model != Model::MuseGlimmer1_5 {
+    // Several slots are sampled by the host, from logits read back.
+    if model != Model::MuseGlimmer1_5 && slots == 1 {
         eprintln!(
             "tt-serve: note: the first sampled token after each decode length captures its choice \
              once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \
