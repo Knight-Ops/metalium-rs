@@ -1,0 +1,460 @@
+//! GDDR shared between traces (`Session::set_scratch_sharing`): a capture that reuses its own tensors'
+//! slots takes the live traces' scratch as well, so a session's traces hold their largest's scratch
+//! between them. A trace's units start after everything queued before it, and it writes its scratch before
+//! reading it.
+//!
+//! reading it. Only a capture that applies a plan shares: the plan says which tensors outlive the capture.
+//!
+//! The claims, on a session of four units, against the same chains run eagerly, bit for bit:
+//! - **Same bits, in any order.** Traces of three shapes replayed in turn, and **every** trace's output read
+//!   after **each** replay: no replay writes what another trace left for a reader.
+//! - **Less held** than the same traces apart, with no capture refused; a capture with no plan shares nothing.
+//! - **What is given back is nobody's.** Traces released in any order, one of them while a capture is open
+//!   that took its scratch: tensors allocated after keep their values through the others' replays, and every
+//!   byte is back at the end.
+//! - **What outlives a capture unforeseen** is refused by name, and right when captured again. While its
+//!   caller holds it no trace replays over it; made to be kept (`Session::keep_past_capture`), it lies apart.
+//!
+//! The control: an output kept in other traces' scratch is written over by their replays.
+
+use tt_kernels::kind;
+use tt_kernels::session::{probe_share_outputs, Session, TileChoice};
+use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
+use tt_kernels::trace::{TraceError, TraceId};
+use tt_ttsim::fork_scope;
+
+const UNITS: usize = 4;
+/// Each trace's input: its chain is too large for L1 residency, so its replays write their scratch, of three
+/// sizes, the largest neither first nor last.
+const SHAPES: [[usize; 2]; 3] = [[64, 1024], [96, 1536], [64, 1280]];
+/// A second input, whose chain a plan keeps in L1: a graph with nothing resident has no plan.
+const SMALL: [usize; 2] = [32, 512];
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // Away from zero: `RECIP` and `LOG` are taken of them.
+            let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 3.0 + 0.25;
+            if s & 1 == 0 {
+                x
+            } else {
+                -x
+            }
+        })
+        .collect()
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn op(kind: u32) -> Eltwise {
+    Eltwise {
+        kind,
+        scalar: 0.0,
+        scalar2: 0.0,
+    }
+}
+
+#[cfg(not(feature = "silicon"))]
+type Transport<'a> = tt_ttsim::LibTtsim<'a>;
+#[cfg(feature = "silicon")]
+type Transport<'a> = tt_kmd::Kmd;
+
+#[cfg(not(feature = "silicon"))]
+fn open(f: impl FnOnce(&mut Session<Transport<'_>>)) {
+    if let Err(e) = fork_scope(|| {
+        let mut sim = tt_ttsim::Simulator::open().unwrap();
+        let dev = tt_device::Device::open(sim.transport()).unwrap();
+        let mut s = Session::open(
+            dev,
+            tt_firmware_images::ROLES,
+            TileChoice::Count(UNITS),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        f(&mut s);
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[cfg(feature = "silicon")]
+fn open(f: impl FnOnce(&mut Session<Transport<'_>>)) {
+    if let Err(e) = fork_scope(|| {
+        let mut s = Session::open_card(
+            tt_tests::backend::device_index(),
+            tt_firmware_images::ROLES,
+            TileChoice::Count(UNITS),
+        )
+        .unwrap();
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        f(&mut s);
+    }) {
+        panic!("{e}");
+    }
+}
+
+type S<'a> = Session<Transport<'a>>;
+
+/// [`chain`] over `x`, and over `w` for nothing but a plan.
+fn chains(s: &mut S<'_>, x: &DramTensor, w: &DramTensor) -> DramTensor {
+    let small = chain(s, w);
+    let y = chain(s, x);
+    s.free(small).unwrap();
+    y
+}
+
+/// `x`'s chain of seven tensors, each intermediate freed once its last reader is queued.
+fn chain(s: &mut S<'_>, x: &DramTensor) -> DramTensor {
+    let mut t = s.eltwise(op(kind_sfpu::EXP), x, None).unwrap();
+    for (kind, by_x) in [
+        (kind_sfpu::RECIP, false),
+        (kind::MUL, true),
+        (kind_sfpu::ABS, false),
+        (kind_sfpu::LOG, false),
+        (kind_sfpu::DIV, true),
+        (kind::MUL, true),
+    ] {
+        let next = s.eltwise(op(kind), &t, by_x.then_some(x)).unwrap();
+        s.free(t).unwrap();
+        t = next;
+    }
+    t
+}
+
+fn free_total(s: &S<'_>) -> u64 {
+    s.dram_free_bytes_by_channel().unwrap().1
+}
+
+struct Traced {
+    shape: [usize; 2],
+    x: DramTensor,
+    w: DramTensor,
+    y: DramTensor,
+    id: TraceId,
+    /// What the last replay should have left in `y`.
+    want: Vec<u32>,
+}
+
+/// The chain of `seed`'s input, eagerly.
+fn eager(s: &mut S<'_>, [r, c]: [usize; 2], seed: u64) -> Vec<u32> {
+    let x = s.upload(&values(seed, r * c), r, c).unwrap();
+    let y = chain(s, &x);
+    let out = bits(&s.download(&y).unwrap());
+    s.free(y).unwrap();
+    s.free(x).unwrap();
+    out
+}
+
+fn key([r, c]: [usize; 2]) -> u64 {
+    (r * 10_000 + c) as u64
+}
+
+/// The plan pass of `f`, its plan left for the next planned capture.
+fn plan(s: &mut S<'_>, f: impl FnOnce(&mut S<'_>) -> Vec<DramTensor>) {
+    s.begin_trace_planning().unwrap();
+    let made = f(s);
+    let id = s.end_trace().unwrap();
+    made.into_iter().for_each(|t| s.free(t).unwrap());
+    s.release_trace(id).unwrap();
+}
+
+/// Capture the chain over an input of `shape`, by its plan or with none, again while it is refused for what
+/// outlived it: the trace, and how often it was refused.
+fn capture(s: &mut S<'_>, shape: [usize; 2], planned: bool) -> (Traced, u32) {
+    let [r, c] = shape;
+    let x = s.upload(&values(1, r * c), r, c).unwrap();
+    let w = s
+        .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+        .unwrap();
+    let want = eager(s, shape, 1);
+    if planned {
+        plan(s, |s| vec![chains(s, &x, &w)]);
+    }
+    let mut refused = 0;
+    loop {
+        match (planned, refused) {
+            (false, _) => s.begin_trace().unwrap(),
+            (true, 0) => assert!(
+                s.begin_trace_planned_as(key(shape)).unwrap(),
+                "{shape:?} plans nothing"
+            ),
+            (true, _) => assert!(
+                s.begin_trace_cached(key(shape)).unwrap(),
+                "the plan is kept"
+            ),
+        }
+        let y = chains(s, &x, &w);
+        match s.end_trace() {
+            Ok(id) => {
+                let t = Traced {
+                    shape,
+                    x,
+                    w,
+                    y,
+                    id,
+                    want,
+                };
+                return (t, refused);
+            }
+            Err(TensorError::Trace(TraceError::Outlived(n))) => {
+                assert_eq!(n, 1, "the output alone outlives the chain");
+                s.free(y).unwrap();
+                refused += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+impl Traced {
+    fn replay(&mut self, s: &mut S<'_>, seed: u64) {
+        let [r, c] = self.shape;
+        self.want = eager(s, self.shape, seed);
+        let fresh = s.upload(&values(seed, r * c), r, c).unwrap();
+        s.copy_into(&fresh, &self.x).unwrap();
+        s.free(fresh).unwrap();
+        s.replay(self.id).unwrap();
+    }
+
+    fn holds_what_it_should(&self, s: &mut S<'_>) -> bool {
+        bits(&s.download(&self.y).unwrap()) == self.want
+    }
+
+    fn release(self, s: &mut S<'_>) {
+        s.free(self.y).unwrap();
+        s.release_trace(self.id).unwrap();
+        s.free(self.x).unwrap();
+        s.free(self.w).unwrap();
+    }
+}
+
+/// Traces of [`SHAPES`] captured, `sharing` or each its own scratch: them, the bytes they hold and how many
+/// captures were refused.
+fn captured(s: &mut S<'_>, sharing: bool, planned: bool) -> (Vec<Traced>, u64, u32) {
+    s.sync().unwrap();
+    let before = free_total(s);
+    s.set_capture_reuse(true);
+    s.set_scratch_sharing(sharing);
+    let (traces, refused): (Vec<_>, Vec<_>) =
+        SHAPES.map(|d| capture(s, d, planned)).into_iter().unzip();
+    s.sync().unwrap();
+    (traces, before - free_total(s), refused.iter().sum())
+}
+
+/// Replays in turn, each trace after each other and after itself: whether every trace's output was its own
+/// after each.
+fn all_hold(s: &mut S<'_>, traces: &mut [Traced]) -> bool {
+    let mut held = true;
+    for (seed, i) in (2..).zip([0, 1, 2, 1, 0, 0, 2, 2, 1]) {
+        let Some(t) = traces.get_mut(i) else { continue };
+        t.replay(s, seed);
+        for t in traces.iter() {
+            held &= t.holds_what_it_should(s);
+        }
+    }
+    held
+}
+
+fn scratch(s: &S<'_>, traces: &[Traced]) -> Vec<(u64, u64)> {
+    traces
+        .iter()
+        .map(|t| s.trace_scratch_bytes(t.id).unwrap())
+        .collect()
+}
+
+fn release_all(s: &mut S<'_>, traces: Vec<Traced>, before: u64) {
+    traces.into_iter().for_each(|t| t.release(s));
+    s.sync().unwrap();
+    assert_eq!(free_total(s), before, "every byte back");
+}
+
+/// Tensors that go where what was given back lay, and their values.
+fn fills(s: &mut S<'_>) -> Vec<(DramTensor, Vec<u32>)> {
+    let fill = |i: u64| {
+        let v = values(100 + i, 64 * 1536);
+        (s.upload(&v, 64, 1536).unwrap(), bits(&v))
+    };
+    (0..6).map(fill).collect()
+}
+
+fn fills_hold(s: &mut S<'_>, fills: Vec<(DramTensor, Vec<u32>)>) {
+    for (t, want) in fills {
+        assert!(
+            bits(&s.download(&t).unwrap()) == want,
+            "a replay wrote a tensor"
+        );
+        s.free(t).unwrap();
+    }
+}
+
+#[test]
+fn planned_traces_share_their_scratch_and_replay_as_they_ran() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        let (mut apart, held_apart, refused) = captured(s, false, true);
+        assert_eq!(refused, 0);
+        assert!(all_hold(s, &mut apart), "apart");
+        release_all(s, apart, before);
+
+        let (mut traces, held, refused) = captured(s, true, true);
+        let own = scratch(s, &traces);
+        println!("MEASURE {held} bytes held, {held_apart} apart, scratch {own:?}");
+        assert_eq!(refused, 0, "the plans say what outlives them");
+        let largest = own.iter().map(|b| b.0).max().unwrap();
+        let sum: u64 = own.iter().map(|b| b.0).sum();
+        assert!(own[0].1 < sum && own[0].1 >= largest, "{own:?}");
+        assert!(held < held_apart, "{held} of {held_apart}");
+        assert!(all_hold(s, &mut traces), "shared");
+
+        // The one with the most scratch goes: what no other took of it is anyone's.
+        traces.remove(1).release(s);
+        let fills = fills(s);
+        assert!(all_hold(s, &mut traces), "after a release");
+        fills_hold(s, fills);
+        release_all(s, traces, before);
+    });
+}
+
+#[test]
+fn captures_with_no_plan_share_nothing() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        let (mut traces, _, refused) = captured(s, true, false);
+        assert_eq!(refused, 0);
+        let own = scratch(s, &traces);
+        assert_eq!(own[0].1, own.iter().map(|b| b.0).sum::<u64>(), "{own:?}");
+        assert!(all_hold(s, &mut traces));
+        release_all(s, traces, before);
+    });
+}
+
+/// A trace released while a capture is open that took its scratch: the capture's from then on.
+#[test]
+fn a_trace_released_during_a_capture_leaves_it_what_it_took() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        s.set_capture_reuse(true);
+        s.set_scratch_sharing(true);
+        let (first, _) = capture(s, SHAPES[1], true);
+        let shape = SHAPES[0];
+        let [r, c] = shape;
+        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let w = s
+            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .unwrap();
+        let want = eager(s, shape, 1);
+        plan(s, |s| vec![chains(s, &x, &w)]);
+        assert!(s.begin_trace_planned_as(key(shape)).unwrap());
+        first.release(s);
+        let y = chains(s, &x, &w);
+        let id = s.end_trace().unwrap();
+        let mut traces = vec![Traced {
+            shape,
+            x,
+            w,
+            y,
+            id,
+            want,
+        }];
+        let fills = fills(s);
+        assert!(all_hold(s, &mut traces));
+        fills_hold(s, fills);
+        release_all(s, traces, before);
+    });
+}
+
+/// Outputs its plan does not name: refused, and captured again they are kept apart.
+#[test]
+fn an_output_the_plan_does_not_name_is_refused_then_kept_apart() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        probe_share_outputs(1);
+        let (mut traces, _, refused) = captured(s, true, true);
+        assert!(refused > 0, "no output lay in shared scratch");
+        assert!(all_hold(s, &mut traces));
+        release_all(s, traces, before);
+    });
+}
+
+/// A tensor its caller holds past the capture, unknown to the plan: no replay writes over it unsaid, and made
+/// to be kept it lies where none writes.
+#[test]
+fn what_a_caller_holds_past_a_capture_is_not_written_over() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        s.set_capture_reuse(true);
+        s.set_scratch_sharing(true);
+        let (mut first, _) = capture(s, SHAPES[1], true);
+        let [r, c] = SHAPES[0];
+        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let w = s
+            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .unwrap();
+        for keep in [false, true] {
+            let ops = |s: &mut S<'_>| {
+                s.keep_past_capture(keep);
+                let e = s.eltwise(op(kind_sfpu::EXP), &x, None).unwrap();
+                s.keep_past_capture(false);
+                (chains(s, &e, &w), e)
+            };
+            plan(s, |s| {
+                let (y, e) = ops(s);
+                s.free(e).unwrap();
+                vec![y]
+            });
+            assert!(s.begin_trace_planned_as(7).unwrap());
+            let (y, e) = ops(s);
+            let ended = s.end_trace();
+            println!("held past its capture, kept {keep}: {ended:?}");
+            s.free(y).unwrap();
+            if keep {
+                assert!(ended.is_ok(), "{ended:?}");
+                let was = bits(&s.download(&e).unwrap());
+                first.replay(s, 3);
+                assert!(first.holds_what_it_should(s));
+                assert!(bits(&s.download(&e).unwrap()) == was, "written over");
+                s.free(e).unwrap();
+            } else {
+                let unforeseen = matches!(ended, Err(TensorError::Trace(TraceError::Outlived(_))));
+                assert!(unforeseen, "{ended:?}");
+                let over = s.replay(first.id).unwrap_err().to_string();
+                assert!(over.contains("still held"), "{over}");
+                s.free(e).unwrap();
+                first.replay(s, 2);
+                assert!(first.holds_what_it_should(s));
+            }
+            if let Ok(id) = ended {
+                s.release_trace(id).unwrap();
+            }
+        }
+        s.free(x).unwrap();
+        s.free(w).unwrap();
+        release_all(s, vec![first], before);
+    });
+}
+
+/// The control of the bit-for-bit claims.
+#[test]
+fn an_output_kept_in_shared_scratch_is_written_over() {
+    open(|s| {
+        probe_share_outputs(2);
+        let (mut traces, _, refused) = captured(s, true, true);
+        assert_eq!(refused, 0);
+        assert!(!all_hold(s, &mut traces), "no output was written over");
+    });
+}

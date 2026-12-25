@@ -1201,6 +1201,13 @@ pub trait Engine {
             "this engine keeps no program cache to spread",
         ))
     }
+    /// Whether captures begun from now that reuse their own GDDR share the live traces' scratch, for a
+    /// caller that captures again on [`TtError::Outlived`] (`Session::set_scratch_sharing`). Nothing
+    /// where the engine keeps no traces.
+    fn set_scratch_sharing(&mut self, _on: bool) {}
+    /// While `on`, what is made is kept past the open capture, if there is one
+    /// (`Session::keep_past_capture`).
+    fn keep_past_capture(&mut self, _on: bool) {}
     /// Start capturing a trace that, with residency on, plans the next and is kept only if it
     /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
     /// stored and can only be released); otherwise [`Engine::begin_trace`].
@@ -8347,6 +8354,12 @@ where
     }
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
+    }
+    fn set_scratch_sharing(&mut self, on: bool) {
+        self.session.set_scratch_sharing(on);
+    }
+    fn keep_past_capture(&mut self, on: bool) {
+        self.session.keep_past_capture(on);
     }
     fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
         self.session.set_spread_capture(on);
