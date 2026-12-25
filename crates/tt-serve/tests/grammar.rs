@@ -198,7 +198,9 @@ fn whatever_is_allowed_is_a_call_the_server_reads_and_its_schema_allows() {
         usual.dedup();
         let mut dice = Dice(7);
         let (mut calls, mut longest) = (0, 0.0f64);
-        for round in 0..60 {
+        // A mask takes fifty times as long unoptimised.
+        let rounds = if cfg!(debug_assertions) { 6 } else { 60 };
+        for round in 0..rounds {
             let mut rules = s.rules(Choice::Required, true);
             let mut ids = Vec::new();
             let ended = loop {
@@ -240,10 +242,10 @@ fn whatever_is_allowed_is_a_call_the_server_reads_and_its_schema_allows() {
             calls += 1;
         }
         println!(
-            "{m:?}: {calls} of 60 ended; the longest mask {:.1} ms",
+            "{m:?}: {calls} of {rounds} ended; the longest mask {:.1} ms",
             longest * 1e3
         );
-        assert!(calls > 30, "{m:?}: {calls}");
+        assert!(calls > rounds / 2, "{m:?}: {calls}");
     }
 }
 

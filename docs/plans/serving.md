@@ -202,6 +202,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   Only for one that is not are the logits, which its pass left on the card, read back and chosen from under a mask
   (`SlotDecoder::choose_again`); what a round of guesses chose after it is dropped. A draw for a dropped guess is spent, so a
   seed repeats a reply but does not give the one a decoder without guesses would.
+  On the cards (greedy choices made again over what the card chose are the same tokens): SmolLM2-1.7B on one, 0.67 ms a choice
+  (`1798177884`); Qwen4 on two in two slots, 3.40 ms, and through `/v1/chat/completions` a call from a prompt that asks for one word,
+  a named one from a prompt that forbids tools, and JSON by a schema (`1798182197`, `qwen4_makes_the_calls_it_is_asked_for`).
 - [ ] The same for Muse Glimmer 1.5, whose logits are halves on two cards: a call that is asked for is refused by name.
 - [ ] Qwen3.5-4B served on card 0 (a manual run: no Qwen prompt set to gate against yet).
 
