@@ -40,7 +40,7 @@ reference contract. A row without a letter does no model arithmetic.
 | Workload | Now | What binds it |
 |---|---|---|
 | **Qwen4-35B-A3B**, 40 layers, two cards as a layer pipeline, *P*, two tokens guessed a round (the default); 4,096 positions | **38.08 ms** a greedy token, 40.14 sampled (`1798130655`, 2026-12-24, [log](performance-log.md#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1)) | a round is 94.6 ms for 2.31 tokens: guesses 10.0, stages 42.4 + 42.3 |
-| the same at 131,072 positions | **48.60 ms** greedy, 48.53 sampled (`1798153271`, 2026-12-24) | a round 104.4 ms |
+| the same at 131,072 positions | **48.76 ms** greedy, 48.59 sampled, with the live server's block choices (`1798221236`, 2026-12-25) | a round 104.6 ms |
 | the same without guesses (`TT_GEN_GUESS=0`) | 53.08 ms at 9,216 positions (`1798084204`), 55.10 at 131,072 (2026-12-24, [log](performance-log.md#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1)) | |
 | the same, two conversations at once (`--slots 2`), 4,096 positions | **26.9-28.5 ms** a greedy token for the two together, 53.7-57.0 each, 46.8-51.0 one alone (`1798165537`, 2026-12-25, [log](performance-log.md#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1)) | one card idles during the guesses |
 | the same, served, two slots of 131,072 positions | 71.2 and 59.0 ms a token for two users, 46.8-62.4 for one (2026-12-25, [log](performance-log.md#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1)) | about 10.5 MB of programs put back a call |
