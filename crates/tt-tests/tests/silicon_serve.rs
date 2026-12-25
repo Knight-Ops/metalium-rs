@@ -233,7 +233,7 @@ fn serve_cases(
             (served, a, (b, t0.elapsed().as_secs_f64()))
         })
     });
-    engine::run(g, rx);
+    engine::run(g, rx, &|_| None).unwrap();
     let (served, a, (b, sampled_secs)) = client.join().unwrap();
 
     let text = text(model);
@@ -354,7 +354,7 @@ fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32
             };
             jobs.send(job).unwrap();
             drop(jobs);
-            engine::run(g, queue);
+            engine::run(g, queue, &|_| None).unwrap();
             let mut ids = Vec::new();
             while let Ok(e) = rx.try_recv() {
                 match e {
@@ -737,7 +737,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                     (alone, beside, long, from_slot, resumed, turns, drawn)
                 })
             });
-            slots::run(g, rx, config.policy);
+            slots::run(g, rx, config.policy, &|_| None).unwrap();
             let (alone, beside, long, from_slot, resumed, turns, drawn) = client.join().unwrap();
             for (what, (served, secs)) in [
                 ("four greedy", &beside),
