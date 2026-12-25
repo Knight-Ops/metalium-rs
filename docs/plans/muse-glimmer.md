@@ -300,7 +300,7 @@ and match burn-flex: correlation 0.999894 the least of seven rows, below it with
 (`step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s`, `1798038561`).
 
 **The whole model after a long text** (`silicon_glimmer_agreement`, card run `1798154124`, one slot, weights streamed;
-the reference is this model's own F32 on the host, `examples/glimmer_long_reference.rs`): 32,736 tokens of prose, its
+the reference is this model's own F32 on the host, `examples/glimmer_long_reference.rs`): 32,736 tokens of this repository's operating notes (technical text, tables), its
 last 96 fed a step each.
 
 | positions | top-1 | top-5 | PCC mean (least) |
