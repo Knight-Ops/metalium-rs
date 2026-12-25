@@ -17,11 +17,11 @@ use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
 use crate::generate::{
-    check_request, check_sampler, choose_on_host, chunk_inputs, clear_unprotected_programs, float,
-    float_input, greedy, host_rows, host_tensor, ids, index, input, keeps, logits, noted, padded,
-    schedule_from, sequence, token, try_read, with_chunk_reuse, CatchUp, Chunk, Draws,
-    FixedShapeCache, FixedShapeDecoder, GenerateError, Generation, Kept, Key, SampledChoices,
-    Sampler, Shapes, Tokens, TracedBackend,
+    check_request, check_sampler, choose_among, choose_on_host, chunk_inputs,
+    clear_unprotected_programs, float, float_input, greedy, host_rows, host_tensor, ids, index,
+    input, keeps, logits, noted, padded, schedule_from, sequence, token, try_read,
+    with_chunk_reuse, CatchUp, Chunk, Draws, FixedShapeCache, FixedShapeDecoder, GenerateError,
+    Generation, Kept, Key, SampledChoices, Sampler, Shapes, Tokens, TracedBackend,
 };
 use crate::saved::{self, PageShapes, Saved};
 
@@ -408,6 +408,8 @@ struct Sequence {
     pending: Cell<Option<usize>>,
     /// The first position of the last pass's rows a guess can be made after, and how many there are.
     seen: Cell<Option<(usize, usize)>>,
+    /// The last pass, whose logits of those rows the last stage's card still has.
+    chose: Cell<Option<Key>>,
     /// The tokens the last round chose that the caller has not asked for: a position, and the tokens
     /// from there on.
     ahead: RefCell<Option<(usize, Vec<i32>)>>,
@@ -438,6 +440,7 @@ impl Sequence {
     fn leave(&self) {
         self.pending.set(None);
         self.seen.set(None);
+        self.chose.set(None);
         *self.ahead.borrow_mut() = None;
     }
 }
@@ -1106,6 +1109,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let (sequence, at) = (&self.sequences[entered.lane], entered.position);
         sequence.pending.set(entered.kept.map(|_| at));
         sequence.seen.set(Some((at, entered.tokens.len())));
+        sequence.chose.set(Some(self.key_of(entered)));
     }
 
     fn key_of(&self, entered: &Entered) -> Key {
@@ -1214,6 +1218,33 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             .get(key)
             .ok_or_else(|| GenerateError::Refused(format!("no trace of {key:?}")))?;
         self.choices.choose(trace, sampler, draws)
+    }
+
+    /// Choose again after the token `slot` was fed at `position`, one of its last pass's, only from those
+    /// `allowed` ([`choose_among`]). What was chosen after it before is the caller's to drop: the next
+    /// pass is given this token at `position + 1`. Between two calls no other slot's pass has written over
+    /// the logits, for each has traces of its own.
+    pub fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        let sequence = &self.sequences[slot];
+        let of = sequence.seen.get().zip(sequence.chose.get());
+        let of = of.and_then(|((first, rows), key)| {
+            let row = position.checked_sub(first).filter(|&r| r < rows)?;
+            Some((self.stages[1].lanes[slot].set.get(key)?, [row, rows]))
+        });
+        let (trace, row) = of.ok_or_else(|| {
+            GenerateError::Refused(format!(
+                "another choice after position {position} of slot {slot}"
+            ))
+        })?;
+        choose_among(trace, row, allowed, sampler, draws)
     }
 
     /// `steps` greedy tokens after `prompt` with every prediction's logits, as
@@ -1368,6 +1399,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             return Ok(Prompted::Part(n));
         }
         self.sequences[lane].seen.set(Some((whole.len() - 1, 1)));
+        let last = *chunks.last().expect("a prompt has a chunk");
+        let (c, len) = (last.c, self.shapes.chunk_len(last));
+        self.sequences[lane].chose.set(Some(Key::Chunk { c, len }));
         *self.sequences[lane].history.lock().unwrap() = whole;
         Ok(Prompted::All(out.expect("a prompt has a chunk")))
     }

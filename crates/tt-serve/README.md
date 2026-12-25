@@ -196,12 +196,17 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 - **Tool calls:** `tools` declares functions as OpenAI's API does, and a reply's calls come back as `tool_calls`, with
   `finish_reason: "tool_calls"`; streamed, each call is one whole delta once the model has written it. Served for every
   model but SmolLM2 (it was not trained on a format), each in its own markup (`src/tools/`, one small module a format).
-  An argument is given the type its schema names: `123` for a `string` parameter stays `"123"`. Arguments are **not**
-  checked against the schema or constrained to it, as `strict` would have them, and markup that is not a whole call comes
-  back as content. `tool_choice` is `auto` or `none`; `parallel_tool_calls: false` ends the reply at its first call.
+  An argument is given the type its schema names: `123` for a `string` parameter stays `"123"`.
+  `parallel_tool_calls: false` ends the reply at its first call.
+- **A reply is held to its tools** (every model with tools but Muse Glimmer): it can say what it likes, but a call only of a
+  declared tool, whole, with the arguments its schema asks for (`src/grammar.rs`). A schema that cannot be kept to asks for its
+  arguments' types only, and is refused where the tool is `strict`. So a call can be asked for: `tool_choice` `required` or a function by
+  name (one call of it), Anthropic's `any` and `tool`. The model may reason first.
+- **JSON:** `response_format` (Responses: `text.format`; Messages: `output_config.format`) of `json_object` or `json_schema`
+  holds the reply's text to it. The schema is not told to the model: say in the prompt what is wanted.
 - **Refused by name** (400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a
-  `tool_choice` that forces a call, `tools` for SmolLM2, a `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
+  `tool_choice` that forces a call or a `response_format` other than text for Muse Glimmer and SmolLM2, `tools` for SmolLM2, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
   than the context, a sampler that chooses nothing. An unknown `model` is 404.
 
 ## Modules

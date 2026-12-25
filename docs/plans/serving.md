@@ -159,8 +159,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   `a_pipeline_s_prompt_that_is_left_is_gone_on_from_where_it_was_left` (simulator, bit for bit), `slots::tests`,
   and `silicon_serve`'s second turns on the cards (Qwen4: a prompt left at 1,024 gone on from there, run 1798190465).
 - **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
-  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a `tool_choice` that forces a call, `tools` for SmolLM2,
-  `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several
+  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools` for SmolLM2, a `tool_choice` that
+  forces a call or a `response_format` other than text for it and Muse Glimmer, image or audio parts, `echo`, `suffix`, `best_of`, several
   prompts; a prompt longer than the context (`context_length_exceeded`); a sampler that chooses
   nothing. A `model` not served is 404 `model_not_found`.
 - **Two cards take small prompt chunks** (`Model::default_chunks`): 32 tokens for the 1.7B (a row-parallel weight is
@@ -202,8 +202,17 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - [ ] Qwen4's `presence_penalty` (its model card recommends 1.5 without thinking): not served.
 - [x] Tool calls (2026-12-24), for Qwen3.5, Qwen4, Inkling 2 and Muse Glimmer 1.5: one `Format` a markup
   (`tt_serve::tools`), prompts id for id as `transformers` or Qwen4's own encoder writes them, replies as `transformers`
-  reads them where the checkpoint says how (`tests/tool_chat_ids.json`). Left: `tool_choice` that forces a call and
-  `strict` schemas, which need the sampler constrained to a grammar.
+  reads them where the checkpoint says how (`tests/tool_chat_ids.json`).
+- [x] Replies held to their tools (2026-12-25): required and named calls, `strict` schemas and JSON formats in the three APIs.
+  One grammar a reply (`tt_serve::grammar`, `llguidance`), from its tools' schemas in the model's own markup. The card chooses as it
+  did and the host checks the token (1.1 to 1.3 us): one that is allowed is the one a choice among the allowed alone would have been.
+  Only for one that is not are the logits, which its pass left on the card, read back and chosen from under a mask
+  (`SlotDecoder::choose_again`); what a round of guesses chose after it is dropped. A draw for a dropped guess is spent, so a
+  seed repeats a reply but does not give the one a decoder without guesses would.
+  On the cards (greedy choices made again over what the card chose are the same tokens): SmolLM2-1.7B on one, 0.67 ms a choice
+  (`1798177884`); Qwen4 on two in two slots, 3.40 ms, and through `/v1/chat/completions` a call from a prompt that asks for one word,
+  a named one from a prompt that forbids tools, and JSON by a schema (`1798182197`, `qwen4_makes_the_calls_it_is_asked_for`).
+- [ ] The same for Muse Glimmer 1.5, whose logits are halves on two cards: a call that is asked for is refused by name.
 - [ ] Qwen3.5-4B served on card 0 (a manual run: no Qwen prompt set to gate against yet).
 
 ## Later tiers

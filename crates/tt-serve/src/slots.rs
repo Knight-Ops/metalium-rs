@@ -79,6 +79,8 @@ use tt_models::generate::{Draws, GenerateError, Sampler};
 use tt_models::pipeline::Prompted;
 
 use crate::engine::{budget, Event, Finish, Job};
+use crate::grammar::Rules;
+use crate::text::TextError;
 
 /// How one sequence's next token is chosen: its request's sampler, and that request's own draws. A
 /// decoder takes noise for a sequence from its `draws` and from nowhere else, and as much for each
@@ -225,6 +227,24 @@ pub trait SlotDecoder {
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
     ) -> Result<Vec<Vec<i32>>, GenerateError>;
+    /// Another token than the one chosen after the token `slot` was fed at `position`, by `pick` from
+    /// those `allowed`: `position` is one of those of the slot's last step that gave tokens, or its
+    /// prompt's last. What was chosen after it before is forgotten: the slot goes on with this one at
+    /// `position + 1`. The default refuses.
+    fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        let _ = (slot, position, allowed, pick);
+        Err(no_second_choice())
+    }
+}
+
+pub(crate) fn no_second_choice() -> GenerateError {
+    GenerateError::Refused("this model's decoder cannot choose again among some tokens".into())
 }
 
 /// Where an idle slot's dummy token is written. An idle slot is retired, or reserved for a prompt
@@ -277,6 +297,8 @@ struct Request {
     sampler: Sampler,
     draws: Draws,
     stops: Vec<u32>,
+    /// Where the reply is in what it may say.
+    rules: Option<Rules>,
     /// Tokens the reply may still take; at least 1.
     left: usize,
     events: UnboundedSender<Event>,
@@ -301,6 +323,7 @@ impl Request {
             sampler: job.sampler,
             draws: Draws::new(seed),
             stops: job.stops,
+            rules: job.rules,
             left,
             events: job.events,
         })
@@ -310,6 +333,36 @@ impl Request {
         Pick {
             sampler: &self.sampler,
             draws: &mut self.draws,
+        }
+    }
+
+    /// The `token` chosen after the one fed at `position` in `slot`, or where the reply may not go on with
+    /// it, another that `decoder` chooses, and that it is another.
+    fn vet<D: SlotDecoder + ?Sized>(
+        &mut self,
+        decoder: &D,
+        slot: usize,
+        position: usize,
+        token: i32,
+    ) -> Result<(i32, bool), GenerateError> {
+        let Some(rules) = &mut self.rules else {
+            return Ok((token, false));
+        };
+        let failed = |e: TextError| GenerateError::Refused(e.to_string());
+        if rules.take(token as u32).map_err(failed)? {
+            return Ok((token, false));
+        }
+        let mask = rules.mask().map_err(failed)?;
+        let pick = Pick {
+            sampler: &self.sampler,
+            draws: &mut self.draws,
+        };
+        let token = decoder.choose_again(slot, position, &|t| mask.allows(t as u32), pick)?;
+        match rules.take(token as u32).map_err(failed)? {
+            true => Ok((token, true)),
+            false => Err(GenerateError::Refused(format!(
+                "token {token} was chosen again and is not allowed"
+            ))),
         }
     }
 
@@ -670,6 +723,13 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             let e = GenerateError::Refused("a prompt's last chunk chose no token".into());
             return p.request.fail("prefilling the prompt", &e);
         };
+        let token = match p.request.vet(self.decoder, p.slot, n - 1, token) {
+            Ok((token, _)) => token,
+            Err(e) => {
+                p.request.fail("choosing the reply's first token", &e);
+                return self.failed(&e);
+            }
+        };
         // The first token goes out before the commit, which a reply of one token does not need.
         if !p.request.take(token) || p.request.gone() {
             return;
@@ -689,6 +749,33 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             token,
             position: n,
         });
+    }
+
+    /// The reply of `l`, in `slot`, gone on with by the tokens `next` that a step chose. One that ends
+    /// here leaves its slot, and what was chosen after its end.
+    fn went(&mut self, slot: usize, mut l: Live, next: &[i32]) -> Option<Live> {
+        for &token in next {
+            let (token, another) = match l.request.vet(self.decoder, slot, l.position, token) {
+                Ok(t) => t,
+                Err(e) => {
+                    l.request
+                        .fail("choosing a token the reply may go on with", &e);
+                    self.failed(&e);
+                    return None;
+                }
+            };
+            l.token = token;
+            l.position += 1;
+            if !l.request.take(token) {
+                return None;
+            }
+            if another {
+                // The rest was chosen after the token that this one is instead of.
+                self.kept[slot].truncate(l.position);
+                break;
+            }
+        }
+        Some(l)
     }
 
     /// One step of every live request: a token, as many as the decoder drafted right, or none yet.
@@ -742,12 +829,9 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         }
         match next {
             Ok(next) => {
-                for (l, next) in self.live.iter_mut().zip(next) {
-                    // Those that end here leave their slots, and what was chosen after their end.
-                    l.take_if(|l| !next.iter().all(|&token| l.request.take(token)));
-                    if let (Some(l), Some(&last)) = (l, next.last()) {
-                        l.token = last;
-                        l.position += next.len();
+                for (s, next) in next.into_iter().enumerate() {
+                    if let Some(l) = self.live[s].take() {
+                        self.live[s] = self.went(s, l, &next);
                     }
                 }
             }
