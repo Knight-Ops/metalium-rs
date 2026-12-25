@@ -246,5 +246,6 @@ layout, 5 element-wise, 6 matmul, 7 Burn, 8 Ethernet and meshes, 9 tensors in GD
 ## Known gaps
 
 - FP16 packing of special values has a model, but no gate against silicon constants (`measured::SILICON` in step143).
-- `BFP8a`, `BFP4a`, `BFP2a` and INT8 storage do not exist.
+- `BFP8a`, `BFP4a`, `BFP2a`, FP8 and 8- and 16-bit integer storage do not exist
+  ([storage-formats.md](../guide/storage-formats.md#formats-the-card-has-and-nothing-stores)).
 - ttsim is not known to model the Tier 1 hazards.
