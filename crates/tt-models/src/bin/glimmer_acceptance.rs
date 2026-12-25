@@ -398,7 +398,7 @@ fn table(
             "| **all** | | {block} | **{}** | {} | {} | {} | {:?} |",
             show(tokens_a_round(&rounds)),
             rounds.iter().filter(|r| r.whole).count(),
-            show((passes > 0).then(|| written as f64 / passes as f64)),
+            show((passes > 0).then_some(written as f64 / passes as f64)),
             match (estimate(&estimates), tokens_a_round(&walks)) {
                 (e, None) => format!("{} (estimate)", show(e)),
                 (e, w) => format!("{} (estimate), {} (walks)", show(e), show(w)),

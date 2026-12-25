@@ -389,10 +389,12 @@ ops would give; below that only fewer passes a token help (drafting, last item).
   the agreement run again.
 - [x] **`silu_mul`** on a chunk (2026-12-24): an exponential of its own for BF16 results, 3,879 -> 1,261 instructions a tile, within
   1.132e-4 of the exact value before the result's rounding: 423 -> 331 us a layer (profiles `1798094025`, `1798109615`). Its reads bind now.
-- [ ] **Global attention at 262,144 positions**: a chunk of 960 over 263,040 keys takes 27.9 ms in the op alone (one card's
-  16 heads; 2026-12-24, `1798098157`), ~0.36 s of a chunk's 0.74 over 13 global layers. Units share their reads in fours
-  ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0)). Next: longer
-  blocks, longer lists, a shorter exponential.
+- [ ] **Global attention at 262,144 positions**: a chunk of 960 over 263,040 keys takes 26.1 ms in the op alone (one card's
+  16 heads; 2026-12-24, `1798140562`), 40.7-49.2 before units shared their reads in fours, and its trace holds 19.5 MB of
+  lists ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0)).
+  A round's few query rows a slot read each key once: three slots of five tile rows 5,253 -> 1,203 us
+  ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0)), not yet
+  timed in the model. Next: a reader's copies as one entry each, a shorter exponential.
 - [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card. Each trace keeps its working tensors to itself though one
   runs at a time.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions. (Three facts asked for

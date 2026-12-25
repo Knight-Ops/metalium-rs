@@ -24,6 +24,9 @@
 //!   what its plan uses, under `residency::cap` (what leaves every op laid out as in the plan
 //!   pass). Bit for bit at the plan's region and at exactly the cap; 64 bytes past the cap, a
 //!   product's blocks narrow and the capture is refused by name.
+//! - **Two cards' captures on one thread:** another session's capture opened and ended while a
+//!   planned one is open leaves it as it was where each claims the thread
+//!   (`Session::claim_thread`); unclaimed, an op planning into the region is refused before it runs.
 //! - **Plans cached by key** (2h): a plan kept under its graph's key is applied in one capture,
 //!   bit for bit; another graph under the key is refused by name and the key forgotten. Through
 //!   Burn, a second build captures each trace once.
@@ -820,6 +823,97 @@ fn the_region_is_sized_by_its_plan_and_never_past_its_cap() {
 /// (`Session::begin_trace_cached`), bit for bit. **The negative controls:** another graph captured
 /// under the same key is refused by name, and the key forgotten; a graph rewired at its fourth op
 /// is refused before that op is queued, and the session runs on bit for bit.
+/// Two cards' sessions served by one thread, each with a capture open (`burn_tt::mesh_pair`, a
+/// pipeline building its two stages at once): with the thread claimed before each session's work
+/// (`Session::claim_thread`), the other's captures opened and ended in between leave a planned
+/// capture its arena and its place in its plan, and its trace is the ops run fresh, bit for bit.
+/// The negative control: not claimed, the product plans in the whole arena, into the region its
+/// plan keeps, and is refused by name before it is queued (it ran over what was resident there,
+/// and a later op read that: run `1798119300`).
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
+    if let Err(e) = fork_scope(|| {
+        const N: usize = 1024;
+        let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+        let sessions: Vec<_> = sim
+            .transports()
+            .into_iter()
+            .take(2)
+            .map(|t| {
+                let mut s = Session::open(
+                    tt_device::Device::open(t).unwrap(),
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(8),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let [mut s, mut other]: [_; 2] = sessions.try_into().ok().expect("two chips");
+        let seeds = [50u64, 51];
+        s.claim_thread();
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let w = s.upload(&values(4, K * N), K, N).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        let mut fresh = Vec::new();
+        for &seed in &seeds {
+            s.write(&x, &values(seed, K)).unwrap();
+            let out = into_product(&mut s, &x, &a, &gamma, &w);
+            fresh.push(bits(&s.download(&out).unwrap()));
+            s.free(out).unwrap();
+        }
+        other.claim_thread();
+        let y = other.upload(&values(7, K), 1, K).unwrap();
+        // The region inside `DATA`, where it takes the product's room.
+        s.set_residency(tt_kernels::session::RESIDENCY_REGION);
+        s.set_trace_arena(false);
+        for claimed in [true, false] {
+            s.claim_thread();
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            s.begin_trace_planning().unwrap();
+            let out = into_product(&mut s, &x, &a, &gamma, &w);
+            let pass = s.end_trace().unwrap();
+            s.release_trace(pass).unwrap();
+            s.free(out).unwrap();
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            assert!(s.begin_trace_planned().unwrap());
+            // The other card's capture, whole, while this one is open.
+            other.claim_thread();
+            other.begin_trace().unwrap();
+            let sum = (other.eltwise(op(tt_kernels::kind::ADD), &y, Some(&y))).unwrap();
+            let theirs = other.end_trace().unwrap();
+            if claimed {
+                s.claim_thread();
+            }
+            let out = into_product(&mut s, &x, &a, &gamma, &w);
+            match (claimed, s.end_trace()) {
+                (true, planned) => {
+                    let planned = planned.expect("a planned capture left as it was");
+                    let (got, _) = run_trace(&mut s, planned, &x, &out, &seeds);
+                    assert_eq!(got, fresh, "the planned trace");
+                    s.release_trace(planned).unwrap();
+                }
+                (false, planned) => {
+                    let why = planned.expect_err("another card's arena").to_string();
+                    eprintln!("refused: {why}");
+                    assert!(why.contains("into the persistent region"), "{why}");
+                }
+            }
+            s.free(out).unwrap();
+            other.claim_thread();
+            other.release_trace(theirs).unwrap();
+            other.free(sum).unwrap();
+        }
+    }) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn a_cached_plan_is_applied_once_and_forgotten_for_another_graph() {
     use tt_kernels::session::RESIDENCY_REGION;

@@ -31,8 +31,9 @@
 //!   and the next commit overwrites it whole.
 //! - A failed **step** fails every live request: the step feeds them all, none got a token, and
 //!   nothing says which slots' caches it wrote. Requests waiting or being prefilled go on, since a
-//!   step does not touch a staging cache. Where the device itself is lost its error stays, and each
-//!   of them fails with it at its own next call.
+//!   step does not touch a staging cache.
+//! - Where the **device itself** is lost its error stays, and no later call can succeed: every request
+//!   fails, those waiting too, and [`run`] returns the error, on which the server exits.
 //!
 //! # A prompt that goes on from the one before it
 //!
@@ -330,7 +331,12 @@ enum Turn {
     Nothing,
 }
 
+/// Whether a card call's error means that no later one can succeed, and why.
+pub type IsLost<'a> = &'a dyn Fn(&GenerateError) -> Option<String>;
+
 struct Scheduler<'d, D: SlotDecoder + ?Sized> {
+    /// What [`run`] takes.
+    is_lost: IsLost<'d>,
     decoder: &'d D,
     policy: Policy,
     now: &'d dyn Fn() -> Duration,
@@ -351,11 +357,19 @@ struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     /// Steps are owed this much time before the next prefill turn, and at least one step.
     owed: Duration,
     step_due: bool,
+    /// Why no later card call can succeed.
+    lost: Option<String>,
 }
 
 impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
-    fn new(decoder: &'d D, policy: Policy, now: &'d dyn Fn() -> Duration) -> Self {
+    fn new(
+        decoder: &'d D,
+        policy: Policy,
+        now: &'d dyn Fn() -> Duration,
+        is_lost: IsLost<'d>,
+    ) -> Self {
         Scheduler {
+            is_lost,
             decoder,
             policy,
             now,
@@ -369,6 +383,26 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             next_staging: 0,
             owed: Duration::ZERO,
             step_due: false,
+            lost: None,
+        }
+    }
+
+    /// A card call failed: is that the call's own failure, or the cards'?
+    fn failed(&mut self, e: &GenerateError) {
+        self.lost = self.lost.take().or_else(|| (self.is_lost)(e));
+    }
+
+    /// Fail every request that is left, and those in `jobs`, where the cards are lost.
+    fn give_up(&mut self, why: &str, jobs: &Receiver<Job>) {
+        let live = self.live.iter_mut().filter_map(Option::take);
+        let prefills = self.prefills.iter_mut().filter_map(Option::take);
+        let events = live
+            .map(|l| l.request.events)
+            .chain(prefills.map(|p| p.request.events))
+            .chain(self.waiting.drain(..).map(|r| r.events))
+            .chain(jobs.try_iter().map(|j| j.events));
+        for e in events {
+            let _ = e.send(Event::Failed(format!("the cards are lost: {why}")));
         }
     }
 
@@ -477,7 +511,10 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         match self.decoder.reload(slot, kept.len(), staging, at) {
             Ok(()) => self.held[staging] = held,
             // The prompt can still be read whole.
-            Err(e) => eprintln!("slot {slot} not gone on from: {e}"),
+            Err(e) => {
+                eprintln!("slot {slot} not gone on from: {e}");
+                self.failed(&e);
+            }
         }
         if self.decoding() {
             self.owed += self.policy.owed((self.now)().saturating_sub(t0));
@@ -496,10 +533,11 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             // The prompt can still be read whole.
             Err(e) => {
                 eprintln!("an earlier prompt not gone on from: {e}");
+                self.failed(&e);
                 0
             }
         };
-        self.held[staging].extend(&prompt[..at]);
+        self.held[staging].extend(&self.waiting[i].prompt[..at]);
         if self.decoding() {
             self.owed += self.policy.owed((self.now)().saturating_sub(t0));
         }
@@ -550,7 +588,8 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             Err(e) => {
                 // Nothing says what a failed chunk wrote.
                 self.held[staging].clear();
-                return p.request.fail("prefilling the prompt", &e);
+                p.request.fail("prefilling the prompt", &e);
+                return self.failed(&e);
             }
         };
         self.held[staging].extend(&tokens);
@@ -569,7 +608,8 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         }
         self.kept[p.slot].clear();
         if let Err(e) = self.decoder.commit(staging, p.slot, n) {
-            return p.request.fail("moving the prompt into its slot", &e);
+            p.request.fail("moving the prompt into its slot", &e);
+            return self.failed(&e);
         }
         if self.decoder.keeps_slots() && n < self.decoder.max_len() {
             self.kept[p.slot].clone_from(&p.request.prompt);
@@ -643,6 +683,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                     l.request
                         .fail("a decode step failed for every reply in it", &e);
                 }
+                self.failed(&e);
             }
         }
         self.step_due = false;
@@ -652,9 +693,17 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
 
 /// Serve `jobs` on `decoder`, up to [`SlotDecoder::slots`] at once, until every sender is gone and
 /// every request has ended.
-pub fn run<D: SlotDecoder + ?Sized>(decoder: &D, jobs: Receiver<Job>, policy: Policy) {
+///
+/// After a failed card call `is_lost` says whether, and why, no later one can succeed. Then every
+/// request fails, those waiting too, and that is the error: only a new process can serve again.
+pub fn run<D: SlotDecoder + ?Sized>(
+    decoder: &D,
+    jobs: Receiver<Job>,
+    policy: Policy,
+    is_lost: IsLost<'_>,
+) -> Result<(), String> {
     let t0 = Instant::now();
-    run_by(decoder, jobs, policy, &|| t0.elapsed());
+    run_by(decoder, jobs, policy, &|| t0.elapsed(), is_lost)
 }
 
 /// [`run`] by the clock `now`.
@@ -663,7 +712,8 @@ fn run_by<D: SlotDecoder + ?Sized>(
     jobs: Receiver<Job>,
     policy: Policy,
     now: &dyn Fn() -> Duration,
-) {
+    is_lost: IsLost<'_>,
+) -> Result<(), String> {
     let max_len = decoder.max_len();
     assert!(
         decoder.slots() > 0
@@ -671,7 +721,7 @@ fn run_by<D: SlotDecoder + ?Sized>(
             && (0..decoder.stagings()).any(|s| decoder.staging_len(s) >= max_len),
         "a decoder has a slot, a chunk size and a staging cache of its {max_len} positions"
     );
-    let mut s = Scheduler::new(decoder, policy, now);
+    let mut s = Scheduler::new(decoder, policy, now, is_lost);
     loop {
         // What has arrived, between any two card calls.
         let open = loop {
@@ -682,7 +732,13 @@ fn run_by<D: SlotDecoder + ?Sized>(
             }
         };
         s.drop_gone();
-        s.admit();
+        if s.lost.is_none() {
+            s.admit();
+        }
+        if let Some(why) = s.lost.take() {
+            s.give_up(&why, &jobs);
+            return Err(why);
+        }
         if !s.decoding() {
             // Nobody is left to owe steps to.
             (s.owed, s.step_due) = (Duration::ZERO, false);
@@ -694,9 +750,9 @@ fn run_by<D: SlotDecoder + ?Sized>(
             // is free, and a request that fits none of them was refused.
             Turn::Nothing if open => match jobs.recv() {
                 Ok(job) => s.arrive(job),
-                Err(_) => return,
+                Err(_) => return Ok(()),
             },
-            Turn::Nothing => return,
+            Turn::Nothing => return Ok(()),
         }
     }
 }

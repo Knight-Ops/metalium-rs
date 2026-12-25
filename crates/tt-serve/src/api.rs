@@ -2,35 +2,56 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, penalties and `min_p` other than their neutral values, tool calls, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
+//! log probabilities, penalties and `min_p` other than their neutral values, a `tool_choice` that
+//! forces a call, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
 //! strings.
 
 use std::convert::Infallible;
-use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
+use crate::stop::{Phase, Stop};
+use crate::stuck::{circle, Circle};
 use crate::text::{Delta, Reply, StopStrings, Text};
+use crate::tools::ToolCall;
+use crate::watch::{Running, Watch};
 
-/// Serve `routes` at `bind` until `stop`, then return once the engine's thread has ended.
+mod messages;
+mod reply;
+mod responses;
+
+/// How long clients have to read how their replies ended, once the engine has or they were cut.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// Serve `routes` at `bind` until `stop` or the engine's own end, then return once the engine's thread
+/// has ended.
+///
+/// A stopped server lets the replies under way finish until [`Phase::Cut`]; handlers end them there. A
+/// client that does not read its own, or never sends the rest of its request, holds the server for
+/// [`LAST_WORDS`] more at most.
+///
+/// An engine that ends by itself has lost its cards or panicked. That is an error: a server that went
+/// on would refuse every request, and look alive to whoever should start it again. The replies under way
+/// have failed by then; a client that does not read its own holds the server for [`LAST_WORDS`] at most.
 ///
 /// The thread owns the cards, and closes them as it ends: a process that exits before that takes its
 /// pinned memory from cards that may still be reading it. The thread ends when the last sender of
@@ -38,29 +59,53 @@ use crate::text::{Delta, Reply, StopStrings, Text};
 pub fn serve(
     bind: SocketAddr,
     routes: Router,
-    engine: JoinHandle<()>,
-    stop: impl Future<Output = ()> + Send + 'static,
+    engine: JoinHandle<Result<(), String>>,
+    stop: Stop,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("starting the runtime: {e}"))?;
+    let (ended_tx, mut ended) = tokio::sync::watch::channel(false);
+    let engine = std::thread::spawn(move || {
+        let r = engine.join();
+        ended_tx.send_replace(true);
+        r
+    });
+    let (mut over, cut) = (ended.clone(), stop.clone());
+    let stop = async move {
+        tokio::select! {
+            () = stop.reached(Phase::Stopping) => {}
+            _ = ended.wait_for(|&e| e) => {
+                eprintln!("tt-serve: the engine ended by itself: stopping");
+            }
+        }
+    };
+    let late = async move {
+        tokio::select! {
+            _ = over.wait_for(|&e| e) => {}
+            () = cut.reached(Phase::Cut) => {}
+        }
+        tokio::time::sleep(LAST_WORDS).await;
+    };
     let served = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(bind)
             .await
             .map_err(|e| format!("binding {bind}: {e}"))?;
         eprintln!("tt-serve: listening on http://{bind}/v1");
-        axum::serve(listener, routes)
-            .with_graceful_shutdown(stop)
-            .await
-            .map_err(|e| format!("serving: {e}"))
+        let serving = axum::serve(listener, routes).with_graceful_shutdown(stop);
+        tokio::select! {
+            r = serving => r.map_err(|e| format!("serving: {e}")),
+            () = late => Ok(()),
+        }
     });
     // What the runtime's tasks still hold of the queue goes with it.
     drop(rt);
     let ended = engine
         .join()
+        .expect("joining a thread does not panic")
         .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
-    served.and(ended)
+    served.and(ended?)
 }
 
 /// What the handlers share.
@@ -73,6 +118,10 @@ pub struct AppState {
     /// The engine's cache positions: a prompt and its reply fit in them.
     pub max_len: usize,
     pub created: u64,
+    pub watch: Watch,
+    /// The server's end: no request is taken from [`Phase::Stopping`] on, and none goes on past
+    /// [`Phase::Cut`].
+    pub stop: Stop,
 }
 
 /// Bytes of a request's body a position of the context: a token's text is a few, six times as many
@@ -84,9 +133,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     let body = DefaultBodyLimit::max((1 << 20) + state.max_len * BODY_BYTES_A_TOKEN);
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(responses::create))
+        .route("/v1/messages", post(messages::create))
+        .route("/v1/messages/count_tokens", post(messages::count_tokens))
         .layer(body)
         .with_state(state)
 }
@@ -129,7 +182,34 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    /// The server is being stopped: another may be there soon.
+    fn stopping() -> Self {
+        ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            ..ApiError::server(STOPPING)
+        }
+    }
 }
+
+impl ApiError {
+    /// Too many requests wait.
+    fn busy(waiting: usize) -> Self {
+        ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            kind: "rate_limit_error",
+            code: Some("rate_limit_exceeded"),
+            ..ApiError::invalid(format!(
+                "{waiting} requests are waiting for this model already: try again later"
+            ))
+        }
+    }
+}
+
+/// When to come again, in seconds, for a client that is refused for the moment.
+const RETRY_AFTER_SECS: &str = "10";
+
+const STOPPING: &str = "the server is stopping";
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -139,8 +219,17 @@ impl IntoResponse for ApiError {
             "param": self.param,
             "code": self.code,
         }});
-        (self.status, Json(body)).into_response()
+        later(self.status, (self.status, Json(body)).into_response())
     }
+}
+
+/// `r` with when to come again, where `status` says to.
+fn later(status: StatusCode, mut r: Response) -> Response {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let secs = HeaderValue::from_static(RETRY_AFTER_SECS);
+        r.headers_mut().insert(RETRY_AFTER, secs);
+    }
+    r
 }
 
 fn unix_now() -> u64 {
@@ -163,6 +252,11 @@ fn response_id(prefix: &str) -> String {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn metrics(State(s): State<Arc<AppState>>) -> Response {
+    let kind = [(CONTENT_TYPE, "text/plain; version=0.0.4")];
+    (kind, s.watch.metrics()).into_response()
 }
 
 async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
@@ -192,8 +286,8 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-/// What both endpoints take in common.
-#[derive(Deserialize)]
+/// What the endpoints take in common.
+#[derive(Default, Deserialize)]
 struct Common {
     model: String,
     #[serde(default)]
@@ -222,7 +316,9 @@ struct ChatRequest {
     #[serde(flatten)]
     common: Common,
     messages: Vec<Value>,
-    tools: Option<Value>,
+    tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     response_format: Option<Value>,
     /// OpenAI's reasoning control; passed to the chat template (Inkling 2, Qwen4 and Muse Glimmer
     /// read it).
@@ -254,11 +350,20 @@ fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiError> {
 
 /// A request's generation settings, checked.
 struct Settings {
+    /// As OpenAI's API has it: what is not given is 1.0, or keeps every token.
     sampler: Sampler,
+    /// Which of the sampler's settings the request gave: temperature, `top_p`, `top_k`.
+    given: [bool; 3],
     max_tokens: usize,
     stops: Vec<String>,
     stream: bool,
     include_usage: bool,
+    /// The tools declared to the model, whose calls are read.
+    tools: Vec<Value>,
+    /// The reply ends at its first call.
+    one_call: bool,
+    /// The calls the conversation ends in, made again and again.
+    circle: Option<Circle>,
 }
 
 impl Common {
@@ -339,6 +444,11 @@ impl Common {
         };
         Ok(Settings {
             sampler,
+            given: [
+                self.temperature.is_some(),
+                self.top_p.is_some(),
+                self.top_k.is_some(),
+            ],
             max_tokens,
             stops,
             stream: self.stream,
@@ -346,7 +456,35 @@ impl Common {
                 .stream_options
                 .as_ref()
                 .is_some_and(|o| o.include_usage),
+            tools: Vec::new(),
+            one_call: false,
+            circle: None,
         })
+    }
+}
+
+impl Settings {
+    /// What the request does not say of its sampler as the model's makers suggest it for `prompt`.
+    fn suggest(&mut self, state: &AppState, prompt: &[u32]) {
+        let s = state.text.suggested(prompt);
+        if let Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } = &mut self.sampler
+        {
+            let [t, p, k] = self.given;
+            if let Some(v) = s.temperature.filter(|&v| !t && v > 0.0) {
+                *temperature = v;
+            }
+            if let Some(v) = s.top_p.filter(|&v| !p && v > 0.0 && v < 1.0) {
+                *top_p = Some(v);
+            }
+            if let Some(v) = s.top_k.filter(|&v| !k && v > 0) {
+                *top_k = Some(v);
+            }
+        }
     }
 }
 
@@ -392,6 +530,11 @@ struct Progress<'t> {
     reply: Reply<'t>,
     stops: StopStrings,
     completion_tokens: usize,
+    /// Those of them that were reasoning.
+    reasoning_tokens: usize,
+    one_call: bool,
+    /// The reply has called a tool.
+    called: bool,
 }
 
 enum Step {
@@ -401,11 +544,17 @@ enum Step {
 }
 
 impl<'t> Progress<'t> {
-    fn new(reply: Reply<'t>, stops: Vec<String>) -> Self {
+    fn new(state: &'t AppState, prompt: &[u32], raw: bool, settings: &Settings) -> Self {
         Progress {
-            reply,
-            stops: StopStrings::new(stops),
+            reply: match raw {
+                true => state.text.reply_raw(),
+                false => state.text.reply_with(prompt, &settings.tools),
+            },
+            stops: StopStrings::new(settings.stops.clone()),
             completion_tokens: 0,
+            reasoning_tokens: 0,
+            one_call: settings.one_call,
+            called: false,
         }
     }
 
@@ -413,14 +562,20 @@ impl<'t> Progress<'t> {
         match event {
             Some(Event::Token(id)) => {
                 self.completion_tokens += 1;
+                self.reasoning_tokens += usize::from(self.reply.in_reasoning());
                 let mut d = match self.reply.push(id) {
                     Ok(d) => d,
                     Err(e) => return Step::Failed(e.to_string()),
                 };
                 let (content, hit) = self.stops.push(&d.content);
                 d.content = content;
+                self.called |= !d.calls.is_empty();
                 if hit {
                     Step::Done(d, "stop")
+                } else if self.one_call && self.called {
+                    d.calls.truncate(1);
+                    d.content.push_str(&self.stops.finish());
+                    Step::Done(d, "tool_calls")
                 } else {
                     Step::More(d)
                 }
@@ -435,7 +590,12 @@ impl<'t> Progress<'t> {
                     content.push_str(&self.stops.finish());
                 }
                 d.content = content;
+                if self.one_call {
+                    d.calls.truncate(1);
+                }
+                self.called |= !d.calls.is_empty();
                 let reason = match (hit, finish) {
+                    (false, Finish::Stop) if self.called => "tool_calls",
                     (true, _) | (false, Finish::Stop) => "stop",
                     (false, Finish::Length) => "length",
                 };
@@ -448,11 +608,7 @@ impl<'t> Progress<'t> {
 }
 
 /// Queue a request on the engine.
-fn submit(
-    state: &AppState,
-    prompt: &[u32],
-    settings: &Settings,
-) -> Result<UnboundedReceiver<Event>, ApiError> {
+fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Running, ApiError> {
     if room(prompt.len(), state.max_len) == 0 {
         return Err(ApiError {
             code: Some("context_length_exceeded"),
@@ -464,7 +620,26 @@ fn submit(
             ))
         });
     }
+    if state.stop.phase() >= Phase::Stopping {
+        return Err(ApiError::stopping());
+    }
+    if let Some(c) = &settings.circle {
+        if state.watch.circles(c) {
+            return Err(ApiError {
+                code: Some("repeated_tool_calls"),
+                ..ApiError::invalid(format!(
+                    "the same call ({}) was made {} times in a row with the same result: this server \
+                     goes on for {} (--same-calls)",
+                    c.calls,
+                    c.times,
+                    state.watch.limits().same_calls.unwrap_or_default()
+                ))
+            });
+        }
+    }
     let (tx, rx) = unbounded_channel();
+    let running = state.watch.enter(prompt.len(), rx);
+    let running = running.ok_or_else(|| ApiError::busy(state.watch.limits().waiting))?;
     state
         .jobs
         .send(Job {
@@ -475,7 +650,7 @@ fn submit(
             events: tx,
         })
         .map_err(|_| ApiError::server("the engine stopped"))?;
-    Ok(rx)
+    Ok(running)
 }
 
 fn usage(prompt: usize, completion: usize) -> Value {
@@ -483,6 +658,15 @@ fn usage(prompt: usize, completion: usize) -> Value {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
+    })
+}
+
+/// A call as OpenAI gives it, under an id of its own.
+fn tool_call(c: &ToolCall) -> Value {
+    json!({
+        "id": response_id("call"),
+        "type": "function",
+        "function": {"name": c.name, "arguments": c.arguments},
     })
 }
 
@@ -523,6 +707,14 @@ impl Shape {
                 if !d.content.is_empty() || role {
                     delta.insert("content".into(), d.content.clone().into());
                 }
+                if !d.calls.is_empty() {
+                    let indexed = |c: &ToolCall| {
+                        let mut v = tool_call(c);
+                        v["index"] = c.index.into();
+                        v
+                    };
+                    delta.insert("tool_calls".into(), d.calls.iter().map(indexed).collect());
+                }
                 json!({"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish})
             }
             Shape::Text => {
@@ -537,7 +729,13 @@ impl Shape {
             Shape::Chat => {
                 let mut message = Map::new();
                 message.insert("role".into(), "assistant".into());
-                message.insert("content".into(), d.content.clone().into());
+                let silent = d.content.is_empty() && !d.calls.is_empty();
+                let content = (!silent).then(|| d.content.clone());
+                message.insert("content".into(), content.into());
+                if !d.calls.is_empty() {
+                    let calls = d.calls.iter().map(tool_call).collect();
+                    message.insert("tool_calls".into(), calls);
+                }
                 if !d.reasoning.is_empty() {
                     message.insert("reasoning_content".into(), d.reasoning.clone().into());
                 }
@@ -559,22 +757,28 @@ async fn whole(
     settings: Settings,
 ) -> Result<Response, ApiError> {
     let mut rx = submit(&state, &prompt, &settings)?;
-    let reply = if raw {
-        state.text.reply_raw()
-    } else {
-        state.text.reply(&prompt)
-    };
-    let mut p = Progress::new(reply, settings.stops);
+    let mut p = Progress::new(&state, &prompt, raw, &settings);
     let mut all = Delta::default();
     let finish = loop {
-        match p.on(rx.recv().await) {
+        let event = tokio::select! {
+            e = rx.recv() => e,
+            // Returning drops `rx`, which ends the engine's run.
+            () = state.stop.reached(Phase::Cut) => {
+                rx.end("cut");
+                return Err(ApiError::stopping());
+            }
+        };
+        match p.on(event) {
             Step::More(d) => {
                 all.content.push_str(&d.content);
                 all.reasoning.push_str(&d.reasoning);
+                all.calls.extend(d.calls);
             }
             Step::Done(d, finish) => {
                 all.content.push_str(&d.content);
                 all.reasoning.push_str(&d.reasoning);
+                all.calls.extend(d.calls);
+                rx.end(finish);
                 break finish;
             }
             Step::Failed(e) => return Err(ApiError::server(e)),
@@ -620,12 +824,7 @@ fn streamed(
             }
             Ok(SseEvent::default().data(v.to_string()))
         };
-        let reply = if raw {
-            state.text.reply_raw()
-        } else {
-            state.text.reply(&prompt)
-        };
-        let mut p = Progress::new(reply, settings.stops);
+        let mut p = Progress::new(&state, &prompt, raw, &settings);
         if shape == Shape::Chat
             && tx
                 .send(chunk(
@@ -641,6 +840,10 @@ fn streamed(
             let event = tokio::select! {
                 e = rx.recv() => e,
                 () = tx.closed() => return,
+                () = state.stop.reached(Phase::Cut) => {
+                    rx.end("cut");
+                    Some(Event::Failed(STOPPING.into()))
+                }
             };
             match p.on(event) {
                 Step::More(d) => {
@@ -655,6 +858,7 @@ fn streamed(
                     }
                 }
                 Step::Done(d, finish) => {
+                    rx.end(finish);
                     let _ = tx.send(chunk(json!([shape.delta(&d, false, Some(finish))]), None));
                     break;
                 }
@@ -683,19 +887,29 @@ fn streamed(
 async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
         let r: ChatRequest = parse(body)?;
-        let settings = r.common.settings(&state, usize::MAX)?;
+        let mut settings = r.common.settings(&state, state.watch.limits().reply)?;
         if r.messages.is_empty() {
             return Err(ApiError::invalid("messages is empty"));
         }
-        if r.tools
-            .as_ref()
-            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-        {
+        let tools = r.tools.unwrap_or_default();
+        if !tools.is_empty() && !state.text.serves_tools() {
             return Err(ApiError::unsupported(
                 "tools",
-                "tool calls are not served yet",
+                "tool calls are not served for this model",
             ));
         }
+        match r.tool_choice.as_ref().map(|c| (c, c.as_str())) {
+            None | Some((Value::Null, _) | (_, Some("auto"))) => settings.tools = tools,
+            // A tool that is not declared is not called.
+            Some((_, Some("none"))) => {}
+            Some((c, _)) => {
+                return Err(ApiError::unsupported(
+                    "tool_choice",
+                    format!("tool_choice {c}: only \"auto\" and \"none\", a call cannot be forced"),
+                ))
+            }
+        }
+        settings.one_call = r.parallel_tool_calls == Some(false);
         if let Some(f) = &r.response_format {
             if f.get("type").and_then(Value::as_str) != Some("text") {
                 return Err(ApiError::unsupported(
@@ -704,15 +918,18 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Res
                 ));
             }
         }
-        let mut vars = r.chat_template_kwargs.unwrap_or_default();
-        if let Some(e) = r.reasoning_effort {
-            vars.insert("reasoning_effort".into(), e);
+        let mut vars = Map::new();
+        if let Some(e) = r.reasoning_effort.filter(|e| !e.is_null()) {
+            state.text.set_effort(&e, &mut vars);
         }
+        vars.extend(r.chat_template_kwargs.unwrap_or_default());
         let messages = normalized(&r.messages)?;
+        settings.circle = circle(&messages);
         let prompt = state
             .text
-            .chat_ids(&messages, &vars)
+            .chat_ids_with(&messages, &settings.tools, &vars)
             .map_err(|e| ApiError::invalid(e.to_string()))?;
+        settings.suggest(&state, &prompt);
         if settings.stream {
             streamed(state, Shape::Chat, prompt, false, settings)
         } else {
@@ -767,11 +984,10 @@ async fn completions(State(state): State<Arc<AppState>>, body: Body) -> Response
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     /// Routes holding the only sender of a queue, and a thread that takes a while to close its
     /// cards once the queue ends; the flag says it has.
-    fn slow_to_close() -> (Router, JoinHandle<()>, Arc<AtomicBool>) {
+    fn slow_to_close() -> (Router, JoinHandle<Result<(), String>>, Arc<AtomicBool>) {
         let (jobs, rx) = mpsc::channel::<()>();
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
@@ -779,6 +995,7 @@ mod tests {
             for () in rx {}
             std::thread::sleep(Duration::from_millis(200));
             flag.store(true, Ordering::SeqCst);
+            Ok(())
         });
         let routes = Router::new()
             .route("/health", get(|| async { "ok" }))
@@ -786,10 +1003,22 @@ mod tests {
         (routes, engine, closed)
     }
 
+    fn stopped(at: Phase) -> Stop {
+        let (end, stop) = Stop::channel();
+        end.send_replace(at);
+        stop
+    }
+
     #[test]
     fn a_stopped_server_returns_once_the_cards_are_closed() {
         let (routes, engine, closed) = slow_to_close();
-        serve(([127, 0, 0, 1], 0).into(), routes, engine, async {}).unwrap();
+        serve(
+            ([127, 0, 0, 1], 0).into(),
+            routes,
+            engine,
+            stopped(Phase::Stopping),
+        )
+        .unwrap();
         assert!(closed.load(Ordering::SeqCst), "left before its cards");
     }
 
@@ -797,7 +1026,7 @@ mod tests {
     fn an_address_in_use_still_closes_the_cards() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (routes, engine, closed) = slow_to_close();
-        let stop = std::future::pending();
+        let stop = Stop::never();
         let e = serve(taken.local_addr().unwrap(), routes, engine, stop).unwrap_err();
         assert!(e.contains("binding"), "{e}");
         assert!(closed.load(Ordering::SeqCst), "left before its cards");
@@ -807,7 +1036,96 @@ mod tests {
     fn an_engine_that_panicked_is_an_error() {
         let engine = std::thread::spawn(|| panic!("the test's own panic"));
         let bind = ([127, 0, 0, 1], 0).into();
-        let e = serve(bind, Router::new(), engine, async {}).unwrap_err();
+        // Nobody stops the server: the engine's end does.
+        let stop = Stop::never();
+        let e = serve(bind, Router::new(), engine, stop).unwrap_err();
         assert!(e.contains("engine thread panicked"), "{e}");
+    }
+
+    #[test]
+    fn a_server_ends_with_the_error_its_engine_ended_with() {
+        let engine = std::thread::spawn(|| Err("the cards are lost".to_string()));
+        let bind = ([127, 0, 0, 1], 0).into();
+        let stop = Stop::never();
+        let e = serve(bind, Router::new(), engine, stop).unwrap_err();
+        assert_eq!(e, "the cards are lost");
+    }
+
+    /// An address that is free: a server says its own to nobody.
+    fn free_address() -> SocketAddr {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap()
+    }
+
+    /// A client that asks for `path` at `at`, once there is a server, and stays until it is let go.
+    fn stays(at: SocketAddr, path: &'static str) -> JoinHandle<()> {
+        use std::io::{Read, Write};
+        std::thread::spawn(move || {
+            let mut s = loop {
+                match std::net::TcpStream::connect(at) {
+                    Ok(s) => break s,
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+            let _ = s.read(&mut [0]);
+        })
+    }
+
+    /// A reply that never ends, its client still there, does not keep a server whose engine is gone.
+    #[test]
+    fn a_client_that_stays_does_not_hold_a_server_whose_engine_ended() {
+        let at = free_address();
+        let (asked_tx, asked) = mpsc::channel::<()>();
+        let engine = std::thread::spawn(move || {
+            asked.recv().unwrap();
+            Err("the cards are lost".to_string())
+        });
+        let routes = Router::new().route(
+            "/health",
+            get(move || {
+                asked_tx.send(()).unwrap();
+                std::future::pending::<&'static str>()
+            }),
+        );
+        let client = stays(at, "/health");
+        let t0 = std::time::Instant::now();
+        let e = serve(at, routes, engine, Stop::never()).unwrap_err();
+        assert_eq!(e, "the cards are lost");
+        assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
+        client.join().unwrap();
+    }
+
+    /// A handler that does not see the server's end, its client still there, does not keep a server
+    /// that was cut; until then it does.
+    #[test]
+    fn a_client_that_stays_holds_a_stopped_server_until_it_is_cut() {
+        let at = free_address();
+        let (asked_tx, asked) = mpsc::channel::<()>();
+        let (routes, engine, closed) = slow_to_close();
+        // The engine lives as long as the server's routes do.
+        let held = routes.route(
+            "/held",
+            get(move || {
+                asked_tx.send(()).unwrap();
+                std::future::pending::<&'static str>()
+            }),
+        );
+        let client = stays(at, "/held");
+        let (end, stop) = Stop::channel();
+        let server = std::thread::spawn(move || serve(at, held, engine, stop));
+        asked.recv().unwrap();
+        end.send_replace(Phase::Stopping);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !server.is_finished(),
+            "a reply under way was not let finish"
+        );
+        let t0 = std::time::Instant::now();
+        end.send_replace(Phase::Cut);
+        server.join().unwrap().unwrap();
+        assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
+        client.join().unwrap();
     }
 }

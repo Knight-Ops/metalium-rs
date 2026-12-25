@@ -192,6 +192,11 @@ const LONG: &[(&str, u64)] = &[
         "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
         1200,
     ),
+    // Stopped once its first trace is stored: a load, a trace or two.
+    (
+        "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
+        900,
+    ),
     (
         "silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles",
         1800,
@@ -261,10 +266,16 @@ const LONG: &[(&str, u64)] = &[
         "silicon_pipeline_qwen4::four_layers_in_two_stages_are_one_cards_bit_for_bit",
         1800,
     ),
+    // Guessed tokens: rounds against the same rounds with their tokens given.
+    ("silicon_pipeline_qwen4::four_layers_rounds_choose_as_when_given", 1800),
+    ("silicon_pipeline_qwen4::four_layers_rounds_over_blocks_choose_as_when_given", 1800),
+    ("silicon_pipeline_qwen4::the_whole_models_rounds_choose_as_when_given", 7200),
+    ("silicon_pipeline_qwen4::the_whole_models_rounds_over_blocks_choose_as_when_given", 7200),
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
     // 512-row chunks, which reach the online attention; its emulated reference is its own key.
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_512_rows_agrees_with_transformers", 7200),
     ("silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers", 7200),
+    ("silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers", 7200),
     // The whole model as stages, its overlapped chunks against the same one at a time over a real text;
     // then the tensor-parallel model over that text against the scores the first left.
     (
@@ -304,6 +315,7 @@ const LONG: &[(&str, u64)] = &[
         "step305_qwen4::the_first_four_layers_trace_on_tt_as_flex_emulates_them",
         1200,
     ),
+    ("step305_qwen4::what_a_round_refuses_leaves_no_trace", 1200),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (
@@ -691,6 +703,8 @@ pub const SMOKE: &[&str] = &[
     // Serving (`docs/plans/serving.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
     // greedy reply the traced generator's own.
     "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+    // A server stopped while its traces are built closes the card, which computes after.
+    "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
     // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
     // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
     // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).

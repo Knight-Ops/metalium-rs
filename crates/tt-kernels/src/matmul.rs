@@ -88,13 +88,52 @@ pub fn unpack_prelude(op: Operands) -> Vec<Instruction> {
     p
 }
 
-/// The math role's setup: address modifiers, fidelity phase 0, the RWCs
-/// pointed at the operands, and all of `Dst` cleared.
+static PROBE_LATE_MATH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_CLEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `nops` ahead of the math role of the one-tile conversions (`bfp`, `bf16`, `fp16`): a math thread
+/// that starts late, as one does on the card now and then. With `clear`, those whose tile is
+/// unpacked to `Dst` clear it as they start, as they once did: the gate's control. Gates only
+/// (`step94_bfp_storage`).
+#[doc(hidden)]
+pub fn probe_late_math(nops: u32, clear: bool) {
+    PROBE_LATE_MATH.store(nops, std::sync::atomic::Ordering::Relaxed);
+    PROBE_CLEAR.store(clear, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The start of a one-tile conversion's math role: [`math_prelude`], or, where the unpacker writes
+/// `Dst` itself (`to_dst`), [`math_setup`].
+pub(crate) fn conversion_math(to_dst: bool) -> Vec<Instruction> {
+    let nops = PROBE_LATE_MATH.load(std::sync::atomic::Ordering::Relaxed);
+    let mut p = vec![tt_isa::sfpu::nop(); nops as usize];
+    p.extend(
+        match to_dst && !PROBE_CLEAR.load(std::sync::atomic::Ordering::Relaxed) {
+            true => math_setup(),
+            false => math_prelude(),
+        },
+    );
+    p
+}
+
+/// [`math_setup`], and all of `Dst` cleared. For a kernel that unpacks to `Src`, or whose unpack
+/// role waits for the clear before it loads `Dst`: nothing else keeps the two threads in order at
+/// the start of a run, and a math role a few cycles late clears what was just unpacked.
+pub fn math_prelude() -> Vec<Instruction> {
+    let mut p = math_setup();
+    // All of `Dst`: mode 3 is `CLR_ALL` in LLK's encoding too (row 40).
+    // (mode, use_dst32b, addr_mod, imm10)
+    p.push(encode::zeroacc(3, 0, 0, 0).unwrap());
+    p
+}
+
+/// The math role's setup: address modifiers, fidelity phase 0 and the RWCs
+/// pointed at the operands. `Dst` is left as it is, so this is what a kernel whose
+/// unpack role writes `Dst` starts with (a whole tile's unpack needs no clear).
 ///
 /// Address modifier 0 moves nothing; 1 advances the fidelity phase only (with
 /// the measured Blackhole `AddrMod` position; divergence row 42). These are the
 /// *math* thread's `ThreadConfig` and counters, so they are set there.
-pub fn math_prelude() -> Vec<Instruction> {
+pub(crate) fn math_setup() -> Vec<Instruction> {
     let mut p = vec![state_id()];
     p.push(thread_entry(thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0));
     p.push(thread_entry(thread::ADDR_MOD_DST_SEC0_DestIncr, 0));
@@ -117,9 +156,6 @@ pub fn math_prelude() -> Vec<Instruction> {
             .encode()
             .unwrap(),
     );
-    // All of `Dst`: mode 3 is `CLR_ALL` in LLK's encoding too (row 40).
-    // (mode, use_dst32b, addr_mod, imm10)
-    p.push(encode::zeroacc(3, 0, 0, 0).unwrap());
     p
 }
 
@@ -3636,8 +3672,8 @@ pub fn tilize_into(
 /// bits) packed in `format` as the card's packer packs them (`tt_layout::bfp::pack_tiles`) into
 /// `out`, one every `stride` bytes:
 /// [`tilize_into`]'s threads, straight into the pinned buffer a packed upload sends from.
-pub fn pack_bfp_into(
-    get: &(impl Fn(usize) -> u32 + Sync),
+pub fn pack_bfp_into<'a>(
+    row: &(impl Fn(usize) -> &'a [f32] + Sync),
     rows: usize,
     cols: usize,
     tiles: std::ops::Range<usize>,
@@ -3648,7 +3684,7 @@ pub fn pack_bfp_into(
     let n = tiles.len();
     let threads = host_threads(n);
     if threads <= 1 {
-        return tt_layout::bfp::pack_tiles(get, rows, cols, tiles, format, out, stride);
+        return tt_layout::bfp::pack_tiles(row, rows, cols, tiles, format, out, stride);
     }
     let per = n.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -3661,7 +3697,7 @@ pub fn pack_bfp_into(
             let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
             scope.spawn(move || {
-                tt_layout::bfp::pack_tiles(get, rows, cols, run, format, chunk, stride)
+                tt_layout::bfp::pack_tiles(row, rows, cols, run, format, chunk, stride)
             });
             first += per;
         }

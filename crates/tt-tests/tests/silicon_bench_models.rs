@@ -2850,7 +2850,10 @@ fn inkling_traced_generation() {
 /// first half of `TT_QWEN4_LAYERS` layers (default all forty) on card 0: what
 /// [`qwen4_traced_generation`] times with `TT_TOPOLOGY=tp:0,1`, by the same variables
 /// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, `TT_GEN_SAMPLES`,
-/// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison. Every slot
+/// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison.
+/// `TT_GEN_GUESS=1` loads the multi-token-prediction layer too. With it or with `TT_GEN_GUESS=0`,
+/// greedy and sampled tokens over every prompt of the set are timed after the steps (`TT_GEN_NEW`
+/// tokens each, default 64), by rounds of guesses or by steps. Every slot
 /// of each prefill length's last run is printed first: each card's replay, how much the two
 /// overlapped, how long one waited for the other, and the hop.
 #[test]
@@ -2890,7 +2893,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
             report(&format!("{name}, {what}"), "ms", "host", stats);
         };
         let t0 = Instant::now();
-        let stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+        let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
             burn_tt::set_capture_reuse(d, true).unwrap();
             let stage = Qwen4::<B>::stage_for_inference(
                 &config,
@@ -2903,6 +2906,11 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
             );
             stage.unwrap().0
         });
+        if number("TT_GEN_GUESS", 0) > 0 {
+            let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+            tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &config, weights, files, &d[1])
+                .unwrap();
+        }
         one("load", t0.elapsed());
         let max_len = number("TT_GEN_MAX_LEN", 64);
         let chunks = list("TT_GEN_CHUNKS").unwrap_or(vec![8, 16]);
@@ -3010,7 +3018,87 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
         }
         let key = format!("{name}, decode step, traced");
         report(&key, "ms", "host", Stats::of(steps));
+        if std::env::var_os("TT_GEN_GUESS").is_some() {
+            guessed_generation(&g, &name, number("TT_GEN_NEW", 64));
+        }
     });
+}
+
+/// Rounds of guesses over the prompt set, greedy and sampled: the time a round and a token, and the
+/// tokens a round.
+fn guessed_generation<B: tt_models::generate::TracedBackend>(
+    g: &tt_models::pipeline::TracedPipeline<'_, tt_models::qwen4::model::Qwen4<B>, B>,
+    name: &str,
+    new: usize,
+) {
+    use tt_models::generate::{Draws, Sampler};
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    let drawn = Sampler::Sample {
+        temperature: 0.6,
+        top_k: Some(20),
+        top_p: Some(0.95),
+        seed: 7,
+    };
+    for (how, sampler) in [("greedy", Sampler::Greedy), ("sampled", drawn)] {
+        let (mut rounds, mut a_token) = (Vec::new(), Vec::new());
+        let mut slots: [Vec<f64>; 3] = Default::default();
+        let before = g.rounds();
+        for (i, case) in CASES.iter().enumerate() {
+            let mut draws = Draws::new(7);
+            let new = new.min(g.max_len() - case.prompt.len());
+            let mut next = (g.prefill_token_with(case.prompt, &sampler, &mut draws)).unwrap();
+            // The first case warms up: not timed.
+            let mut timed = Vec::new();
+            for step in 0..new - 1 {
+                let (t0, r0) = (Instant::now(), g.rounds().0);
+                let at = case.prompt.len() + step;
+                next = (g.decode_token_with(next, at, &sampler, &mut draws)).unwrap();
+                timed.push((ms(t0.elapsed()), g.rounds().0 > r0));
+            }
+            let all = g.slot_times();
+            let of_rounds = all.len() - all.len() % 3;
+            if i == 0 {
+                continue;
+            }
+            rounds.extend(timed.iter().filter(|t| t.1).map(|t| t.0));
+            a_token.push(timed.iter().map(|t| t.0).sum::<f64>() / timed.len() as f64);
+            let mine = timed.iter().filter(|t| t.1).count() * 3;
+            for three in all[all.len() - mine.min(of_rounds)..].chunks(3) {
+                (0..3)
+                    .for_each(|s| slots[s].push(ms(three[s].host + three[s].wall + three[s].hop)));
+            }
+        }
+        report(
+            &format!("{name}, {how}, a token"),
+            "ms",
+            "host",
+            Stats::of(a_token),
+        );
+        let (n, chosen) = g.rounds();
+        let (n, chosen) = (n - before.0, chosen - before.1);
+        if n == 0 {
+            continue;
+        }
+        println!(
+            "MEASURE {name}, {how}: {chosen} tokens in {n} rounds, {:.3} a round",
+            chosen as f64 / n as f64
+        );
+        for (what, slot) in ["the guesses", "stage 0", "stage 1"].iter().zip(slots) {
+            report(
+                &format!("{name}, {how} round: {what}"),
+                "ms",
+                "host",
+                Stats::of(slot),
+            );
+        }
+        report(
+            &format!("{name}, {how} round"),
+            "ms",
+            "host",
+            Stats::of(rounds),
+        );
+    }
 }
 
 /// Qwen4-35B-A3B's decode step (performance contract, BFP8 experts and matrices), as
@@ -3073,13 +3161,19 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
         let mut screened = String::new();
         for layers in screen.prefixes() {
             let t0 = Instant::now();
-            let (model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
+            let (mut model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
                 layers,
                 burn_tt::Numerics::Performance,
                 tp,
                 &d,
             )
             .unwrap();
+            // `TT_GEN_ROUNDS=n`: `n` rounds of three tokens after a short prompt, two of them kept
+            // (`TracedGenerator::round`: what speculative decoding of two guesses runs).
+            let rounds: usize = std::env::var("TT_GEN_ROUNDS").map_or(0, |v| v.parse().unwrap());
+            if rounds > 0 {
+                model.set_held_rows(3);
+            }
             report(
                 &format!("qwen4-35b-a3b, {layers} layers, load"),
                 "ms",
@@ -3177,6 +3271,23 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
             }
             put_back = restored(put_back, &format!("{samples} generations of 32 tokens"));
+            if rounds > 0 {
+                let prompt = CASES[0].prompt;
+                g.prefill(prompt).unwrap();
+                let mut took = Vec::new();
+                for i in 0..rounds {
+                    let tokens = [prompt[i % prompt.len()]; 3];
+                    let t0 = Instant::now();
+                    g.round(&tokens, prompt.len() + 2 * i).unwrap();
+                    took.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                report(
+                    &format!("{name}, a round of 3"),
+                    "ms",
+                    "host",
+                    Stats::of(took),
+                );
+            }
             let steps = Stats::of(steps);
             screen.took("decode step", layers, steps.median);
             report(&format!("{name}, decode step, traced"), "ms", "host", steps);

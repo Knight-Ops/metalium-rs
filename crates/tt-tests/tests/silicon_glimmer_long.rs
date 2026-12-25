@@ -86,6 +86,7 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                 .map(|v| v.parse().unwrap()),
             keep: None,
             policy: Default::default(),
+            guess: m.guesses(),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
         with_slots(&config, |g, ready| {

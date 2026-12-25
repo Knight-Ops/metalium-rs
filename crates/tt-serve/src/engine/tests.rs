@@ -120,7 +120,7 @@ fn ask(d: &Recurrent, prompts: &[Vec<i32>], max_tokens: usize) -> Vec<(Vec<i32>,
         })
         .collect();
     drop(tx);
-    run(d, jobs);
+    run(d, jobs, &|_| None).unwrap();
     let read = |mut rx: UnboundedReceiver<Event>| {
         let mut tokens = Vec::new();
         loop {
@@ -224,7 +224,7 @@ fn a_prompt_that_does_not_fit_is_refused_by_name() {
     let (job, mut rx) = job(&[1; 65], 10);
     tx.send(job).unwrap();
     drop(tx);
-    run(&d, jobs);
+    run(&d, jobs, &|_| None).unwrap();
     match rx.try_recv() {
         Ok(Event::Failed(e)) => assert!(e.contains("65 tokens"), "{e}"),
         other => panic!("{other:?}"),

@@ -706,6 +706,11 @@ pub trait FixedShapeCache<B: Backend> {
     /// inputs. The others hold a row a position (keys and values), and a pass writes only its own. To
     /// go on from an earlier position a sequence needs these as they were there ([`Kept`]).
     fn running(&self) -> Vec<usize>;
+    /// Which of [`Self::state`]'s tensors are only of the last pass, for the next one, and no part of
+    /// a sequence that is gone on from later.
+    fn passing(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 /// A language model run eagerly, a prompt then a token a step, with a cache it grows: what a gate
@@ -953,6 +958,38 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         self.chunk_with(tokens, start, last, rows, len, cache)
+    }
+
+    /// The tokens a pass takes that may yet be refused ([`Self::round_with`]): the last token
+    /// chosen and the guesses after it. 0: the decoder has no such pass, or its caches no room for one.
+    fn held_rows(&self) -> usize {
+        0
+    }
+
+    /// The first `kept` (`[1]`) tokens of the last round settled ([`Self::settled`]), then
+    /// [`Self::held_rows`]' tokens (`[1, t]`) from `start` (`[1]`, not 0) that may yet be refused,
+    /// attending to the first `len` positions: the logits after each, `[t, vocab]`, and the new
+    /// state. What later tokens overwrite (keys and values) is written; what they cannot (a
+    /// recurrence's state) stays as the settling left it, the tokens' updates of it held beside it.
+    fn round_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        kept: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let _ = (tokens, start, kept, rows, len, cache);
+        unreachable!("{} has no pass of guesses", std::any::type_name::<Self>())
+    }
+
+    /// The cache's state past the first `kept` (`[1]`, 0 to all) tokens of its last
+    /// [`Self::round_with`], as [`Self::caught_up`]'s tensors: their held updates applied, the
+    /// others' dropped.
+    fn settled(&self, kept: Tensor<B, 1, Int>, cache: &Self::Cache) -> Vec<Tensor<B, 4>> {
+        let _ = (kept, cache);
+        unreachable!("{} has no pass of guesses", std::any::type_name::<Self>())
     }
 
     /// [`Self::step`] with the host's row of its token (`[1, 1, width]`).
@@ -1748,11 +1785,18 @@ pub(crate) enum Key {
     /// A step of `rows` tokens a sequence, drafted ones it checks, attending to `len` positions.
     Check { rows: usize, len: usize },
     /// A block of `rows` tokens a sequence, drafted and checked, attending to `len` positions.
-    Round { rows: usize, len: usize },
+    DraftRound { rows: usize, len: usize },
     /// A prompt's start ([`FixedShapeDecoder::fresh_state`]), before its first chunk.
     Fresh,
     /// The state caught up for a longer pass ([`FixedShapeDecoder::caught_up`]).
     CatchUp,
+    /// The kept tokens of the last round settled, then a pass of tokens that may yet be refused,
+    /// attending to this many positions ([`FixedShapeDecoder::round_with`]).
+    Round(usize),
+    /// The guesses for the round after it, attending to this many positions.
+    Guess(usize),
+    /// The kept tokens of the last round settled ([`FixedShapeDecoder::settled`]).
+    Settle,
 }
 
 /// A backend whose steps a [`TracedGenerator`] captures: `TtBackend`, and `burn_tt::Tt` (burn-fusion
@@ -1908,6 +1952,8 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// Whether each of `sets`' caches is caught up for a longer pass
     /// ([`FixedShapeDecoder::catch_up_past`]), whose trace is [`Key::CatchUp`].
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
+    /// Where the last round's tokens begin ([`Self::round`]), until they are settled.
+    pending: std::cell::Cell<Option<usize>>,
     /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
     kept: std::cell::RefCell<Kept>,
     /// Earlier sequences ([`Self::keep_sequences`]).
@@ -2115,6 +2161,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // with the allocations (run `1796692421`). A shape the card refuses is returned by
             // name, so a caller can choose a shorter cache.
             for &len in &shapes.steps {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Step(len)), || {
                     let rows = host_tensor(model, &[], &[0], 1, device);
@@ -2128,11 +2175,30 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                     })
                 })?;
             }
+            for &len in shapes.steps.iter().filter(|_| model.held_rows() > 0) {
+                let _warm = span(Stage::WarmUp);
+                noted(format!("warm-up {:?}", Key::Round(len)), || {
+                    let t = model.held_rows();
+                    let rows = host_tensor(model, &[], &vec![0; t], t, device);
+                    let (tokens, at) = (ids(&vec![0; t], device), index(1, device));
+                    let none = index(0, device);
+                    let (l, state) = model.round_with(tokens, at, none, rows, len, cache);
+                    cache.set_state(state);
+                    cache.set_state(model.settled(index(1, device), cache));
+                    try_read(l).map_err(|e| {
+                        GenerateError::Refused(format!(
+                            "the pass of {t} tokens attending to {len} positions: {e}"
+                        ))
+                    })
+                })?;
+            }
             if model.has_fresh_state() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 cache.set_state(model.fresh_state(cache));
             }
             for (c, len) in shapes.chunk_keys() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Chunk { c, len }), || {
                     let rows = host_tensor(model, &[], &[0], c, device);
@@ -2158,6 +2224,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             if model.catch_up_past(max_len).is_some() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 cache.set_state(model.caught_up(cache));
             }
@@ -2215,6 +2282,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             })?;
         }
 
+        if model.held_rows() > 0 {
+            Self::capture_rounds(model, &shapes, &mut sets[0], cache, device)?;
+        }
+
         let prefill = caches.len() - 1;
         let cache = &caches[prefill];
         shapes.chunks = with_chunk_reuse(device, || {
@@ -2249,9 +2320,51 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             choices: SampledChoices::new(),
             history: std::sync::Mutex::new(Vec::new()),
             catch_up,
+            pending: Default::default(),
             kept: std::cell::RefCell::new(kept),
             saved: Default::default(),
         })
+    }
+
+    /// Capture a round ([`Self::round`]) at each length the steps attend to, and [`Key::Settle`].
+    fn capture_rounds(
+        model: &M,
+        shapes: &Shapes,
+        set: &mut SharedStateTraces<Key>,
+        cache: &M::Cache,
+        device: &TtDevice,
+    ) -> Result<(), GenerateError> {
+        let t = model.held_rows();
+        let kept = index::<B>(0, device);
+        let kp = input(&kept);
+        for &len in &shapes.steps {
+            let tokens = ids::<B>(&vec![0; t], device);
+            let start = index::<B>(1, device);
+            let rows = host_tensor(model, &[], &vec![0; t], t, device);
+            let (tp, sp) = (input(&tokens), input(&start));
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &sp, &kp];
+            inputs.extend(rp.as_ref());
+            noted(format!("capture {:?}", Key::Round(len)), || {
+                set.capture(Key::Round(len), &inputs, || {
+                    let (tokens, start) = (tokens.clone(), start.clone());
+                    let (y, state) =
+                        model.round_with(tokens, start, kept.clone(), rows.clone(), len, cache);
+                    let next = greedy(y.clone());
+                    (
+                        vec![float(y), B::int_native(next.into_primitive())],
+                        state.into_iter().map(float).collect(),
+                    )
+                })
+            })?;
+        }
+        noted(format!("capture {:?}", Key::Settle), || {
+            set.capture(Key::Settle, &[&kp], || {
+                let state = model.settled(kept.clone(), cache);
+                (Vec::new(), state.into_iter().map(float).collect())
+            })
+        })?;
+        Ok(())
     }
 
     /// Capture a chunk trace for each size and length `shapes` names, over `cache`: the sizes
@@ -2547,6 +2660,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let set = &self.sets[self.prefill];
         kept.go_to(set, start)?;
         kept.leave();
+        // The state is the one kept at `start`, before any round.
+        if self.prefill == 0 {
+            self.pending.set(None);
+        }
         if start == 0 {
             self.start_prompt()?;
         }
@@ -2571,11 +2688,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         token: i32,
         position: usize,
     ) -> Result<Vec<InputPayload>, GenerateError> {
+        self.settle(position)?;
+        self.payloads(&[token], position)
+    }
+
+    /// [`Self::step_payloads`] of several tokens from `position` on.
+    fn payloads(
+        &self,
+        tokens: &[i32],
+        position: usize,
+    ) -> Result<Vec<InputPayload>, GenerateError> {
         if self.prefill == 0 {
             self.kept.borrow_mut().leave();
         }
         let mut inputs = vec![
-            InputPayload::Bits(vec![token as u32]),
+            InputPayload::Bits(tokens.iter().map(|&t| t as u32).collect()),
             InputPayload::Bits(vec![position as u32]),
         ];
         if self.model.host_rows() > 0 {
@@ -2589,9 +2716,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
             history.truncate(position);
             let t0 = std::time::Instant::now();
-            inputs.extend(host_rows(self.model, &history, &[token], 1).map(InputPayload::F32));
+            let rows = host_rows(self.model, &history, tokens, tokens.len());
+            inputs.extend(rows.map(InputPayload::F32));
             burn_tt::profile::host_inputs_took(t0.elapsed());
-            history.push(token);
+            history.extend(tokens);
         }
         Ok(inputs)
     }
@@ -2712,6 +2840,100 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
         self.pick(trace, fixed, sampler, draws)
+    }
+
+    /// The tokens a [`Self::round`] takes, 0 where the model has none.
+    pub fn round_tokens(&self) -> usize {
+        self.model.held_rows()
+    }
+
+    /// Feed `tokens` ([`Self::round_tokens`] of them: the last token chosen, then guesses at those
+    /// after it) from `position` on and return the greedy choice after each. Those from the first
+    /// wrong guess on are the caller's to refuse, by feeding what follows from an earlier position:
+    /// the next round's or step's `position` says how many of these were kept.
+    pub fn round(&self, tokens: &[i32], position: usize) -> Result<Vec<i32>, GenerateError> {
+        let out = self.run_round(tokens, position, 1)?;
+        match out.into_iter().next() {
+            Some(OutputPayload::Bits(v)) if v.len() == tokens.len() => {
+                Ok(v.into_iter().map(|t| t as i32).collect())
+            }
+            other => Err(GenerateError::Refused(format!(
+                "a round's {} choices came back as {other:?}",
+                tokens.len()
+            ))),
+        }
+    }
+
+    /// [`Self::round`]'s logits, a row of the vocabulary a token.
+    pub fn round_logits(
+        &self,
+        tokens: &[i32],
+        position: usize,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let all = logits(self.run_round(tokens, position, 0)?)?;
+        let row = all.len() / tokens.len();
+        Ok(all.chunks(row).map(<[f32]>::to_vec).collect())
+    }
+
+    /// A round's output `which`: 0 its logits, 1 its choices.
+    fn run_round(
+        &self,
+        tokens: &[i32],
+        position: usize,
+        which: usize,
+    ) -> Result<Vec<OutputPayload>, GenerateError> {
+        let t = self.model.held_rows();
+        if t == 0 || tokens.len() != t || position == 0 {
+            return Err(GenerateError::Refused(format!(
+                "a round of {} tokens at position {position}: this model's take {t}, after a prompt",
+                tokens.len()
+            )));
+        }
+        if position + t > self.shapes.max_len {
+            return Err(GenerateError::Capacity {
+                needed: position + t,
+                max_len: self.shapes.max_len,
+            });
+        }
+        let len = self.shapes.step_len(position + t - 1);
+        let trace = self.sets[0]
+            .get(Key::Round(len))
+            .ok_or_else(|| GenerateError::Refused(format!("no round attending to {len}")))?;
+        let kept = self.kept_before(position)?;
+        self.catch_up(0, len)?;
+        let mut inputs = self.payloads(tokens, position)?;
+        inputs.insert(2, InputPayload::Bits(vec![kept as u32]));
+        // Until the round has run, what is pending is not known; an error leaves it so.
+        self.pending.set(None);
+        let out = trace.run_outputs(inputs, &[which])?.outputs;
+        self.pending.set(Some(position));
+        Ok(out)
+    }
+
+    /// How many of the last round's tokens lie before `position`: 0 with none pending.
+    fn kept_before(&self, position: usize) -> Result<usize, GenerateError> {
+        let Some(start) = self.pending.get() else {
+            return Ok(0);
+        };
+        let kept = position.checked_sub(start);
+        kept.filter(|&k| k <= self.model.held_rows())
+            .ok_or_else(|| {
+                GenerateError::Refused(format!(
+                    "tokens at position {position} after a round of {} from {start}",
+                    self.model.held_rows()
+                ))
+            })
+    }
+
+    /// Before a step at `position`: the last round's tokens before it settled.
+    fn settle(&self, position: usize) -> Result<(), GenerateError> {
+        let kept = self.kept_before(position)?;
+        if self.pending.take().is_some() {
+            let trace = self.sets[0].get(Key::Settle);
+            let trace = trace.expect("a model with rounds has their settling's trace");
+            trace.run_outputs(vec![InputPayload::Bits(vec![kept as u32])], &[])?;
+        }
+        Ok(())
     }
 
     /// `steps` tokens after `prompt`, each chosen on the card by the generator's sampler, only

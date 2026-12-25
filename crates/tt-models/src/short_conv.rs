@@ -147,16 +147,46 @@ pub fn residual<B: Backend>(
     y
 }
 
+/// What a convolution leaves in its `state` ([`silu`], Qwen4's n-gram layer).
+#[derive(Clone, Debug)]
+pub enum After<B: Backend> {
+    /// The window's last inputs.
+    Advanced,
+    /// A padded chunk's: the inputs that end at its prompt's last token.
+    Ending(Carry<B>),
+    /// The pass's own inputs `[n, t, c]`, the state it started from being left as it is, never
+    /// written over: a pass of tokens that may yet be refused.
+    Inputs,
+}
+
+impl<B: Backend> After<B> {
+    /// The window's rows `carry`, or its last.
+    pub fn carry(carry: Option<&Carry<B>>) -> Self
+    where
+        Carry<B>: Clone,
+    {
+        carry.map_or(After::Advanced, |rows| After::Ending(rows.clone()))
+    }
+
+    /// `state` after a pass of `x` whose window was never built ([`advance_past`]).
+    pub(crate) fn advance(&self, state: &mut Tensor<B, 3>, x: Tensor<B, 3>) {
+        match self {
+            After::Advanced => advance_past(state, x, None),
+            After::Ending(rows) => advance_past(state, x, Some(rows)),
+            After::Inputs => *state = x,
+        }
+    }
+}
+
 /// Gated DeltaNet's short convolution (Qwen3.5, Qwen4): the depthwise causal convolution of `x`
 /// (`[n, t, c]`) after the `kernel - 1` inputs in `state`, whose taps are `taps` (`[1, kernel,
-/// c]`, the window's oldest input's first), then SiLU, in `taps`' dtype; `state` becomes the last
-/// `kernel - 1` inputs, or, for a padded chunk, the rows of `[state, x]` that `carry` selects (the
-/// last `kernel - 1` before its padding rows).
+/// c]`, the window's oldest input's first), then SiLU, in `taps`' dtype; `state` becomes what
+/// `after` says.
 pub fn silu<B: Backend>(
     x: Tensor<B, 3>,
     state: &mut Tensor<B, 3>,
     taps: Tensor<B, 3>,
-    carry: Option<&Carry<B>>,
+    after: &After<B>,
 ) -> Tensor<B, 3> {
     use burn::tensor::activation::silu;
     let [n, t, c] = x.dims();
@@ -167,11 +197,11 @@ pub fn silu<B: Backend>(
     if t > 1 {
         let epilogue = burn_tt::ConvEpilogue::Silu;
         if let Some(y) = burn_tt::causal_conv(&x, state, &taps, 1, epilogue) {
-            advance_past(state, x, carry);
+            after.advance(state, x);
             return y;
         }
     }
-    let padded = window(state, x);
+    let padded = window(state, x.clone());
     let past = kernel - 1;
     // `out[i] = sum_j taps[j] padded[i + j]` (a cross-correlation, as `conv1d`): for one token,
     // its window times the taps summed over the window, two ops; for more, in tap order.
@@ -186,9 +216,10 @@ pub fn silu<B: Backend>(
         silu(out)
     };
     // The next state after the window's last reader: in place on the card where it can be.
-    match carry {
-        None => advance(state, &padded, t),
-        Some(rows) => {
+    match after {
+        After::Advanced => advance(state, &padded, t),
+        After::Inputs => *state = x,
+        After::Ending(rows) => {
             *state = padded
                 .reshape([past + t, c])
                 .select(0, rows.rows.clone())

@@ -145,8 +145,17 @@ impl Script {
         Ok(())
     }
 
+    fn serve_until(
+        &self,
+        jobs: mpsc::Receiver<Job>,
+        policy: Policy,
+        is_lost: IsLost<'_>,
+    ) -> Result<(), String> {
+        run_by(self, jobs, policy, &|| self.clock.get(), is_lost)
+    }
+
     fn serve(&self, jobs: mpsc::Receiver<Job>, policy: Policy) {
-        run_by(self, jobs, policy, &|| self.clock.get());
+        self.serve_until(jobs, policy, &|_| None).unwrap();
         assert!(self.acts.borrow().is_empty(), "an act never happened");
     }
 }
@@ -685,7 +694,7 @@ fn talk_by(
     let mut d = Script::new(2, 8, &[256], 256);
     (d.keeps, d.bug, d.fail, d.block) = (true, bug, fail, block);
     let now = || d.clock.get();
-    let mut s = Scheduler::new(&d, Policy::default(), &now);
+    let mut s = Scheduler::new(&d, Policy::default(), &now, &|_| None);
     let mut talks: Vec<Ask> = (0..3)
         .map(|i| talker(1000 * i, 20 + i as usize, 9, 256))
         .collect();
@@ -1098,16 +1107,66 @@ fn a_failed_step_fails_every_live_reply_and_no_other() {
     }
 }
 
+/// From some call on every one fails, a chunk's, a commit's or a step's. Where the cards are said to be
+/// lost, that call is the last, every request is answered, those not yet taken from the queue too, and
+/// the loop ends with the reason while its clients could still send. Where they are not, it goes on.
 #[test]
 fn a_card_that_is_lost_fails_every_request_and_ends() {
     let asks = mixed_asks();
+    let calls = {
+        let d = Script::new(3, 8, &[64], 64);
+        serve(&d, &asks, Policy::default());
+        d.calls.take()
+    };
+    let mut kinds = [false; 3];
+    for (at, call) in calls.iter().enumerate() {
+        kinds[match call {
+            Call::Chunk { .. } => 0,
+            Call::Commit { .. } => 1,
+            _ => 2,
+        }] = true;
+        let mut d = Script::new(3, 8, &[64], 64);
+        d.fail = (at..1000).collect();
+        let (jobs, rx) = mpsc::channel();
+        let mut events = Vec::new();
+        for a in &asks {
+            let (job, e) = a.job();
+            jobs.send(job).unwrap();
+            events.push(e);
+        }
+        // Sent during the last call: still in the queue when the loop ends.
+        let (job, late) = asks[0].job();
+        events.push(late);
+        let sender = jobs.clone();
+        d.at(at, move || sender.send(job).unwrap());
+        let is_lost = |e: &GenerateError| Some(format!("gone, says {e}"));
+        let ended = d.serve_until(rx, Policy::default(), &is_lost);
+        let why = ended.unwrap_err();
+        assert!(
+            why.contains(&format!("call {at} was made to fail")),
+            "{why}"
+        );
+        assert_eq!(d.calls.borrow().len(), at + 1, "a call after the loss");
+        for e in &mut events {
+            let got = drain(e);
+            let last = got.last();
+            assert!(
+                matches!(last, Some(Event::Failed(_) | Event::End(_))),
+                "{got:?}"
+            );
+        }
+        assert!(
+            jobs.send(asks[0].job().0).is_err(),
+            "nobody is left to serve"
+        );
+    }
+    assert_eq!(kinds, [true; 3], "a call of each kind failed first");
+
+    // The control: the same failures, each its own call's.
     let mut d = Script::new(3, 8, &[64], 64);
     d.fail = (12..1000).collect();
     let got = serve(&d, &asks, Policy::default());
-    let failed = got
-        .iter()
-        .filter(|g| matches!(g.last(), Some(Event::Failed(_))));
-    assert!(failed.count() >= asks.len() - 3);
+    assert!(d.calls.borrow().len() > 13, "it went on");
     assert!(got
         .iter()
         .all(|g| matches!(g.last(), Some(Event::Failed(_) | Event::End(_)))));
@@ -1171,7 +1230,7 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         }
         drop(tx);
         let policy = Policy::new(share).unwrap();
-        run_by(&d, jobs, policy, &|| d.clock.get());
+        run_by(&d, jobs, policy, &|| d.clock.get(), &|_| None).unwrap();
         for (a, rx, got, leaves) in asked {
             let want = alone(&a, 128);
             if let Some(mut rx) = rx.take() {

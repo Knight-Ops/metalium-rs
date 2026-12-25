@@ -70,14 +70,54 @@ pub fn dequantize_blocks_transposed(
         "a transposed row of {rows} at {col0} in rows of {stride}"
     );
     assert!(out.len() >= cs.len().saturating_sub(1) * stride + col0 + rows || cs.is_empty());
-    let table = e4m3_table();
-    for r in 0..rows {
-        let srow = &scales[(r / br) * sc..][..sc];
-        let row = &values[r * cols..][..cols];
-        for c in cs.clone() {
-            out[(c - cs.start) * stride + col0 + r] = table[row[c] as usize] * srow[c / bc];
+    // A square at a time: decoded and scaled by the row, which vectorises, then transposed.
+    let mut square = [[0f32; SQUARE]; SQUARE];
+    for r0 in (0..rows).step_by(SQUARE) {
+        let height = SQUARE.min(rows - r0);
+        for c0 in cs.clone().step_by(SQUARE) {
+            let width = SQUARE.min(cs.end - c0);
+            for (r, line) in (r0..).zip(&mut square[..height]) {
+                let srow = &scales[(r / br) * sc..][..sc];
+                let bytes = &values[r * cols + c0..][..width];
+                for (v, &b) in line.iter_mut().zip(bytes) {
+                    *v = e4m3_branchless(b);
+                }
+                let mut c = c0;
+                while c < c0 + width {
+                    let end = ((c / bc + 1) * bc).min(c0 + width);
+                    let scale = srow[c / bc];
+                    line[c - c0..end - c0].iter_mut().for_each(|v| *v *= scale);
+                    c = end;
+                }
+            }
+            for k in 0..width {
+                let to = &mut out[(c0 + k - cs.start) * stride + col0 + r0..][..height];
+                for (v, line) in to.iter_mut().zip(&square) {
+                    *v = line[k];
+                }
+            }
         }
     }
+}
+
+/// Side of the squares [`dequantize_blocks_transposed`] works in.
+const SQUARE: usize = 32;
+
+/// [`e4m3`], bit for bit, without a branch or a table, so a loop over bytes vectorises.
+#[inline(always)]
+fn e4m3_branchless(b: u8) -> f32 {
+    let m = i32::from(b & 0x7f);
+    // Exponent and mantissa in F32's places, the exponent rebased from 7 to 127; under a zero
+    // exponent, the mantissa times 2^-9; and NaN, without a sign as `e4m3` gives it.
+    let normal = ((m << 20) + (120 << 23)) as u32;
+    let subnormal = (m as f32 * (1.0 / 512.0)).to_bits();
+    let sign = u32::from(b & 0x80) << 24;
+    let finite = if m < 8 { subnormal } else { normal } | sign;
+    f32::from_bits(if m == 0x7f {
+        f32::NAN.to_bits()
+    } else {
+        finite
+    })
 }
 
 /// A BF16 bit pattern's value.
@@ -141,6 +181,14 @@ mod tests {
         assert!((0u8..=255)
             .filter(|&b| b & 0x7f != 0x7f)
             .all(|b| e4m3(b).is_finite()));
+    }
+
+    #[test]
+    fn every_code_is_the_same_without_a_branch() {
+        for b in 0..=255 {
+            let (got, want) = (e4m3_branchless(b).to_bits(), e4m3(b).to_bits());
+            assert_eq!(got, want, "{b:#04x}");
+        }
     }
 
     #[test]

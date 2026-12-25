@@ -429,7 +429,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 room()?;
                 let (tokens, t) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
                 let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
-                sets[last].capture(Key::Round { rows, len }, &by_card([t, p]), || {
+                sets[last].capture(Key::DraftRound { rows, len }, &by_card([t, p]), || {
                     let round = model.round(&tokens, &positions, rows, len, &caches[last]);
                     let (mut outs, state) = Self::passed((round.logits, round.state));
                     for (outs, tokens) in outs.iter_mut().zip(round.tokens) {
@@ -437,7 +437,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                     }
                     (outs, state)
                 })?;
-                took(format!("{:?}", Key::Round { rows, len }));
+                took(format!("{:?}", Key::DraftRound { rows, len }));
             }
             for &rows in &plan.checks {
                 room()?;
@@ -787,7 +787,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             true => &[DRAFTED, BEST[0], BEST[1], LOGITS],
             false => &[DRAFTED, BEST[0], BEST[1]],
         };
-        let key = |len| Key::Round { rows, len };
+        let key = |len| Key::DraftRound { rows, len };
         let mut outs = self.run(key, rows, last, positions, furthest, wanted)?;
         let drafted: Vec<OutputPayload> = outs.iter_mut().map(|o| o.remove(0)).collect();
         // The cards draft each on its own from the same bits.

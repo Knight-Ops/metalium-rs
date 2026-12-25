@@ -46,6 +46,10 @@ pub trait Engine {
     fn failure_context(&mut self) -> Option<String> {
         None
     }
+    /// Before a job of this engine's on a thread that serves other engines too
+    /// ([`Serve::serve_together`]): what the thread holds for a session is made this one's
+    /// (`Session::claim_thread`).
+    fn claim_thread(&mut self) {}
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
@@ -4290,7 +4294,10 @@ impl Serve {
             if poison.get().is_some() {
                 continue;
             }
-            let _ = guarded(poison, *device, || job(&mut **engine, ids));
+            let _ = guarded(poison, *device, || {
+                engine.claim_thread();
+                job(&mut **engine, ids)
+            });
         }
         for f in forwarders {
             let _ = f.join();
@@ -5094,8 +5101,36 @@ pub fn mesh_execution(device: TtDevice) -> Option<tt_kernels::shard::FabricExecu
     run(device, |engine, _| engine.mesh_execution())
 }
 
+/// The values of an F32 host tensor: its own bytes, copied only where they are not aligned.
+fn f32s(data: &burn_backend::TensorData) -> Result<std::borrow::Cow<'_, [f32]>, TtError> {
+    match data.as_slice::<f32>() {
+        Ok(v) => Ok(v.into()),
+        Err(_) => data
+            .to_vec::<f32>()
+            .map(Into::into)
+            .map_err(|e| TtError::Device(format!("an upload's F32 values: {e:?}"))),
+    }
+}
+
+/// The bits of a host tensor of two-byte values, as [`f32s`].
+fn u16s(data: &burn_backend::TensorData) -> std::borrow::Cow<'_, [u16]> {
+    let bytes: &[u8] = &data.bytes;
+    match bytemuck::try_cast_slice(bytes) {
+        Ok(bits) => bits.into(),
+        Err(_) => bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+            .collect(),
+    }
+}
+
 /// Upload, panicking on a device error.
-pub(crate) fn upload(device: TtDevice, values: Vec<f32>, rows: usize, cols: usize) -> BufferId {
+pub(crate) fn upload(
+    device: TtDevice,
+    values: Arc<burn_backend::TensorData>,
+    rows: usize,
+    cols: usize,
+) -> BufferId {
     crate::traffic::uploaded(rows, cols);
     crate::report::uploaded(rows, cols);
     submit(
@@ -5105,7 +5140,7 @@ pub(crate) fn upload(device: TtDevice, values: Vec<f32>, rows: usize, cols: usiz
         move || format!("upload [{rows}, {cols}]"),
         move |engine, _| {
             engine
-                .upload(&values, rows, cols)
+                .upload(&f32s(&values)?, rows, cols)
                 .map(|e| (e, [rows, cols]))
         },
     )
@@ -5139,18 +5174,8 @@ pub(crate) fn store_experts(
         [rows, cols],
         move || format!("experts dealt by expert, {format:?} [{rows}, {cols}] along {dim}"),
         move |engine, _| {
-            let owned;
-            let v: &[f32] = match values.as_slice::<f32>() {
-                Ok(v) => v,
-                Err(_) => {
-                    owned = values.to_vec::<f32>().map_err(|e| {
-                        TtError::Device(format!("an expert matrix's values: {e:?}"))
-                    })?;
-                    &owned
-                }
-            };
             engine
-                .store_experts(v, [rows, cols], dim, experts, format)
+                .store_experts(&f32s(&values)?, [rows, cols], dim, experts, format)
                 .map(|e| (e, [rows, cols]))
         },
     )
@@ -5177,18 +5202,8 @@ pub(crate) fn upload_bfp(
         [rows, cols],
         move || format!("upload {format:?} [{rows}, {cols}]"),
         move |engine, _| {
-            let owned;
-            let v: &[f32] = match values.as_slice::<f32>() {
-                Ok(v) => v,
-                Err(_) => {
-                    owned = values
-                        .to_vec::<f32>()
-                        .map_err(|e| TtError::Device(format!("a packed upload's values: {e:?}")))?;
-                    &owned
-                }
-            };
             engine
-                .upload_bfp(v, rows, cols, format)
+                .upload_bfp(&f32s(&values)?, rows, cols, format)
                 .map(|e| (e, [rows, cols]))
         },
     )
@@ -5206,7 +5221,12 @@ pub(crate) fn metadata(device: TtDevice, bits: Vec<u32>, dims: [usize; 2], elem:
     .0
 }
 
-pub(crate) fn upload_bf16(device: TtDevice, bits: Vec<u16>, rows: usize, cols: usize) -> BufferId {
+pub(crate) fn upload_bf16(
+    device: TtDevice,
+    values: Arc<burn_backend::TensorData>,
+    rows: usize,
+    cols: usize,
+) -> BufferId {
     crate::traffic::uploaded_width(rows, cols, 2);
     crate::report::uploaded_width(rows, cols, 2);
     submit(
@@ -5216,7 +5236,7 @@ pub(crate) fn upload_bf16(device: TtDevice, bits: Vec<u16>, rows: usize, cols: u
         move || format!("BF16 [{rows}, {cols}]"),
         move |engine, _| {
             engine
-                .upload_bf16(&bits, rows, cols)
+                .upload_bf16(&u16s(&values), rows, cols)
                 .map(|id| (id, [rows, cols]))
         },
     )
@@ -7242,6 +7262,9 @@ where
     T: tt_device::Transport,
     S: std::ops::DerefMut<Target = Session<T>> + SessionSlot,
 {
+    fn claim_thread(&mut self) {
+        self.session.claim_thread();
+    }
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         self.session.mesh_pair()
     }

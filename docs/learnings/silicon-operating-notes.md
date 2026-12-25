@@ -1797,6 +1797,10 @@ from NC's L1 into a peer Tensix tile's L1 (gate `step218_l1_write_records`; card
   stream on the idle units, 11-23 against 23-70. One holder serializes its readers (a `[1, 8192]` row, 64 readers:
   33 us), eight cost each producer more writes (28). The unicasts slow under the stream too (4 -> 11-16 us), but
   less than GDDR's reads do. Delivered by one gatherer's multicast, an op and a barrier more: 16-51 us.
+- **Rows that groups of units read cost the same when each group holds its own** (`Tensor::grouped_rows`, 2026-12-24):
+  a three-row product's packed rows (12 tiles, 768 pieces of 64 B from 96 units), each read by about 32 of 96 units,
+  took 896-916 us as a multicast a piece and 15-16 us with 2 holders a group (`1798096130`, `1798097154`, card 1).
+  Until then the plan took only a row *every* reader reads for a held one, and multicast the rest.
 - **NC multicasts through NoC #1 too** (`op::WRITE_L1_MCAST`, `step218` `1792525425`): the first NoC #1 multicast
   here, a 2x2 rectangle in translated coordinates with the corners swapped (`multicast::corners_hi`), landed in all four
   tiles and none beside them; no hang. Completion is NoC #1's `WR_ACK_RECEIVED`, read after NC's earlier writes have
@@ -2570,3 +2574,52 @@ from one credit releasing every mover):
 - **`op::LOOP` (`0x50`, `tt_isa::dm`, `tt_firmware::mover`):** chunk-local loop header spanning `1 + body + deltas` entries inside one 64-entry trace chunk (`TRACE_CHUNK_ENTRIES = 64`). `fetch_ahead` must advance by `1 + body + deltas` on `op::LOOP` so it does not walk into delta words. Keep `run_loop` `#[cold] #[inline(never)]` out of `.text.hot` and keep `run_entries_based` as one single function at `0x74` (splitting `run_slice` out regressed `dm_b` I-cache locality and decode latency by ~3.5%).
 - **`ARG[0..4]` + `PARAMED` (`crates/tt-isa/src/mailbox.rs`, `crates/tt-firmware/src/{fused.rs, corpus.rs}`, `step431_role_runtime_args`):** `ARG_COUNT = 4` at `MAILBOX_BASE + 0x70`, `PARAMED = 1 << 28`. Cached role programs in `PROGRAM_CACHE` are never mutated; patching happens on the fly during the push into the instruction FIFO. Keeping `paramed || looped` inside `#[cold] #[inline(never)] fn push_parsed` avoids a 448-byte stack zeroing on plain and fused role launches.
 - **`mover.rs::exec` opcode direction DCE:** guarding `Entry::decode` with explicit `IS_NC && matches!(w[0], ...)` / `!IS_NC && matches!(w[0], ...)` lists lets LLVM dead-code-eliminate B-only decode arms from `dm_nc` (−1,660 B `safe`, −1,508 B `profile`, raising `dm_nc` `profile` room from 108 B to 1,616 B) and NC-only arms from `dm_b`.
+
+## A math role that clears `Dst` as it starts can erase a tile the unpacker has loaded (2026-12-25, both cards and ttsim)
+
+The three roles of a run start a few cycles apart, and nothing but the kernel's own semaphores orders them. Within a
+run every batch starts once all three have retired the one before, so only a run's **first** batch is exposed. The
+one-tile conversions (`bfp`, `bf16`, `fp16`: the weight casts) unpacked straight into `Dst` while the math role began
+with `matmul::math_prelude`, whose last word clears all of `Dst`, ahead of its wait for the unpacker. A math role that
+came late cleared part of a loaded tile, and that part was packed as zeros.
+
+- **How it looked.** SmolLM2-1.7B's logits were the same through a build and not from one build to the next (`1798126939`
+  card 0, `1798141245` card 1). In `1798166868` 63 of 147 BFP8 weights differed between two builds, by a part of a tile;
+  the 11 tiles printed are all tile 3 of a group of 4,800: unit 3 of 120, the first of a run's 40 batches. The F32
+  weights they are made from were right. The logits stayed close (correlation 0.9995 and more), so an accuracy gate
+  passes. Whether it shows depends on the build: with the failing run's matmul blocks pinned the third setup came out
+  wrong in both runs (`1798166868`, `1798171770`), with others 24 builds were clean (`1798163018`). In the same order
+  without the clear its ten builds are one another's, and the clean run's (`1798175365`).
+- **The rule.** A kernel that unpacks to `Dst` starts its math role with `matmul::math_setup`, which clears nothing; a
+  whole tile's unpack needs no clear. A kernel that has to clear posts a semaphore once it has, and the unpack role
+  waits for it (the matmul's reloads: `cleared`, `loaded`). A kernel that unpacks to `Src` may clear: only the math
+  role moves its tiles to `Dst`.
+- **How late is late.** The unpack role first waits for its tile's read from GDDR; the math role does not, so it has to
+  be later than that read. With the clear put back and `SFPNOP`s ahead of it, card 0 loses part of a tile (1,376 and
+  1,472 of six tiles' 6,144 datums) at 900 of them, nothing at 850, and all six tiles from 1,250 on (`1798175327`,
+  `1798175328`). The simulator answers the read sooner and loses datums from 80 on, though none from 250 to 800. What
+  makes the role late in a model is not measured; only the math role empties its instruction cache as a run starts.
+- **The gates** delay the math role by hand (`matmul::probe_late_math`), up to 7,000 instructions, on ttsim and card 0:
+  `step94_bfp_storage::a_math_thread_that_starts_late_loses_no_datum`, and its control with the clear in place,
+  `a_late_clear_erases_what_was_unpacked`.
+
+## A tensor of few columns lies on few channels, and which moves its readers (2026-12-24, card 0)
+
+A weight of fewer tile columns than the card has channels is laid by column on one channel a column (`Layout::for_weight`), and the
+allocator starts it on the channel after the last allocation's. Muse Glimmer's keys and values (4 columns each) so lie on four channels each,
+and which four depends on everything allocated before.
+
+The bounded attention of 120 units that each read the same keys and values from GDDR (960 rows over 263,040 keys, ms, one run each):
+
+| keys from channel | 0 | 2 | 3 | 4 | 6 |
+|---|--:|--:|--:|--:|--:|
+| every unit reads (`4754d1c7`) | 40.7 | 45.0 | 48.8 | 40.7 | 43.9 |
+| one unit in four reads (`853bd689`) | 27.5 | 27.8 | 27.7 | 28.0 | 28.3 |
+
+Runs `1798117335`, `1798117373`; `1798120191`, `1798120234`. The values take the next four channels. Padding of 8 to 65,536 tiles before the tensors changed the
+time only by the channel it moved them to, not by the address within it (66,240 keys, ten placements each).
+
+**The cause is not measured.** Which of a channel's ports, or which columns of units, are slower to the crossed sets was not looked at.
+
+**What to do:** time an op bound by such reads at more than one start (`silicon_bench_attention_bounded` does, at 0, 2 and 3). A pair of single
+runs with different allocations before them can differ by 20% with the same code.

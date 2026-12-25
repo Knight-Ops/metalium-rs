@@ -137,6 +137,7 @@ fn glimmer_writes_transcripts() {
             draft: None,
             keep: None,
             policy: Default::default(),
+            guess: false,
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
         let ask = |effort: &str, content: &str| -> Vec<i32> {

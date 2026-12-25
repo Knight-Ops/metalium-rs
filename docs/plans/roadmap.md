@@ -244,6 +244,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         pinned, `tt_models::inkling_dspark` (three dense layers over the target's visit-5/23/41/final features, a
         recurrent walk), the generic loop `tt_models::speculative`, eager rollback. Speculative greedy reproduces the
         reference's tokens; acceptance measured on burn-flex (no cards).
+  - [ ] **Qwen4's multi-token prediction** ([qwen4-mtp.md](qwen4-mtp.md)): two guesses a round over the two cards, the
+        model's own choices. Built and on by default: 38.1 ms a greedy token against 53.0, 48.6 against 55.1 at 128k.
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
   - [x] **Muse Glimmer 1.5's DFlash-2 draft on the host** ([muse-glimmer-dflash2.md](muse-glimmer-dflash2.md), 2026-12-23):
@@ -308,6 +310,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 - [ ] **`TracedTrainingStep` for any Burn training loop** (auto-capture, W6) and trace segmentation for steps that overflow the 240 KiB program cache ([traced-execution.md](traced-execution.md) §8.1; one tile overflowed it on 2026-10-21).
 - [ ] **The first traced step costs 0.5-23 s** (MNIST 3.4 s, BF16 23 s): the measured block choice (`9977ad8`) times each product's candidates at capture. Since 2026-11-14 it times more candidates: three climbs, and near ties three times, which adds ~65 s to the 1.7B bench's captures. Build time is not a target, but a fine-tuning run's first step should not dominate a short run.
   - [x] The choices kept across processes (2026-12-07, [startup-cache.md](startup-cache.md) Phase 1): block and one-row-tile choices in `blocks/<fingerprint>.tsv` under the cache root, read back at `Session::enable_dram`. Qwen4's first four layers: build 120.3 -> 55.7 s warm, the same logits' distance.
+  - [x] And a product's fastest candidates across builds of the kernels (2026-12-24, [startup-cache.md](startup-cache.md) Phase 1a): another build times those alone while each takes the time it took, and searches in full otherwise. The whole Qwen4 server's trace build 449.6 -> 331.7 s, and 204.4 s with everything kept ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1)).
   - [ ] Measure the first traced step cold and warm (MNIST, BF16, the 1.7B bench).
   - [ ] The choice is timed by the host's clock, so a loaded host can change it: take it from the card's stamps, or repeat it when the host is loaded.
 - [ ] **`tt-mnist --fusion` panics** in burn-fusion (`Should have handle for tensor`, `ordering.rs:65` index out of bounds), on one tile and eager too, at `3e4cefd`; no gate runs it. Bisect, fix, and add a smoke entry.
@@ -781,7 +784,7 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **Silicon gates on a self-hosted nightly runner** (CI runs the simulator only).
 - [ ] **Public API and docs review;** firmware embedding for a crates.io build.
 - [ ] **Upstream PR to `burn-dispatch`;** a `burn-router`/`burn-remote` gate for `BackendIr` (B12 is implemented, its gate never run).
-- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); Qwen4-35B-A3B as a two-card layer pipeline 2026-12-23; Muse Glimmer 1.5 to four users at once 2026-12-23 (`slots.rs`); a sampled token ~1-5 ms above a greedy one; Tier 2 for the other models waits on batched-decode P2/P4.
+- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); Qwen4-35B-A3B as a two-card layer pipeline 2026-12-23; Muse Glimmer 1.5 to four users at once 2026-12-23 (`slots.rs`); a sampled token ~1-5 ms above a greedy one; Tier 2 for the other models waits on batched-decode P2/P4; Codex's and Claude Code's protocols 2026-12-25, tried with the clients themselves and written replies (`tests/clients.rs`, no card).
   - [x] **Sampling on Inkling 2 Mini took 66.5 s a token on two cards**: profiled (host-staged gathers), `gather`
     made linear and the sampler rebuilt without sorts: 336.7 ms (2026-12-04, [serving.md](serving.md)).
   - [x] **Sampling's `[1, vocab]` row:** folded into dense rows by a native op (`burn_tt::fold_row`, gate

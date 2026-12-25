@@ -208,3 +208,48 @@ fn operands_that_are_not_blocks_are_still_expanded() {
         }
     });
 }
+
+/// A table's rows seen a column a head (`[1, t, len, heads]` permuted to `[1, heads, t, len]`:
+/// Inkling's relative bias) against one mask or operand of `[1, 1, t, len]` **made on the device**:
+/// it becomes the one column the view lies along by a copy there. A made one used to be refused
+/// ("unsupported operation reshape"), and only one from the host taken.
+#[test]
+fn a_mask_made_on_the_device_fills_a_view_of_columns() {
+    with_device(Config::default(), |d| {
+        // The eager toy's, the traced toy's, and one of whole tiles.
+        for (i, (heads, t, len)) in [(4, 14, 14), (4, 8, 64), (3, 32, 64)]
+            .into_iter()
+            .enumerate()
+        {
+            let what = format!("{heads} heads of [{t}, {len}]");
+            let seed = 91 * i as u64;
+            let table = [1, t, len, heads];
+            let one = [1, 1, t, len];
+            let x = floats(seed, heads * t * len, 37.0, true);
+            let y = floats(seed + 1, t * len, 37.0, true);
+            fn view<B: burn::tensor::backend::Backend>(t: Tensor<B, 4>) -> Tensor<B, 4> {
+                // Computed, so its rows lie on the device, then seen a column a head.
+                (t + 1.0).permute([0, 3, 1, 2])
+            }
+            let filled = bits(
+                view(tt(x.clone(), table, &d))
+                    .mask_fill(tt(y.clone(), one, &d).greater_equal_elem(5.0), 0.0),
+            );
+            let summed = bits(view(tt(x.clone(), table, &d)) + (tt(y.clone(), one, &d) + 2.0));
+            let (hx, hy) = (view(flex(x, table)), flex(y, one));
+            assert_eq!(
+                filled,
+                bits(
+                    hx.clone()
+                        .mask_fill(hy.clone().greater_equal_elem(5.0), 0.0)
+                ),
+                "{what}: mask_fill against burn-flex"
+            );
+            assert_eq!(
+                summed,
+                bits(hx + (hy + 2.0)),
+                "{what}: addition against burn-flex"
+            );
+        }
+    });
+}

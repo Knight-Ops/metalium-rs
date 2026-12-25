@@ -388,6 +388,8 @@ Add, RMSNorm, `gamma`'s multiply, and the next product's packed `A`. This is wha
     contiguous runs of the readers, each held by its middle one), if every reader reads it alike
     (`Tensor::read_alike`; otherwise it stays in GDDR, so a holder's bytes are never more than a unit's were). A write
     is a `WRITE_L1` to each holder, a read a `READ_L1` from the reader's holder, consecutive slots one request.
+    Since 2026-12-24 also rows that a few *groups* of units read, each group alike (`Tensor::grouped_rows`: a product
+    of several rows, whose units compute a row or two each): `h` holders a group.
     `Plan::check` refuses a reader with no holder or one sent to a unit that is not one (`Hazard::NotHeld`), and the
     rewrite one that holds nothing. The prefetch lists cannot move a held read ahead of its writer: they take the
     `GATHER` record only (its `A` resident), and the packed `A`'s `READ_RUN` stays in the op's own list.
