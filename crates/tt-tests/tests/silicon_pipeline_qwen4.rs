@@ -303,6 +303,42 @@ fn the_whole_models_rounds_over_blocks_choose_as_when_given() {
     rounds_over_blocks(QWEN4_35B_A3B.mixer.layers, 64);
 }
 
+/// The medians of `slots`' times by what ran in them: which cards, and for the second alone whether it
+/// followed the first alone (a pass's second stage) or not (its guesses).
+fn print_kinds(slots: &[SlotTime]) {
+    let mut kinds: std::collections::BTreeMap<_, Vec<[f64; 9]>> = Default::default();
+    let mut before = [false; 2];
+    for s in slots {
+        let ran = s.replay.map(|r| r.is_some());
+        let kind = match ran {
+            [true, true] => "both cards",
+            [true, false] => "the first stage alone",
+            _ if before == [true, false] => "the second stage alone",
+            _ => "guesses",
+        };
+        before = ran;
+        let [a, b] = s.replay.map(Option::unwrap_or_default);
+        let of = [
+            s.host, s.write[0], a, s.read[0], s.write[1], b, s.read[1], s.wall, s.hop,
+        ];
+        let of = of.map(|t| t.as_secs_f64() * 1e3);
+        kinds.entry(kind).or_default().push(of);
+    }
+    for (kind, of) in kinds {
+        let mid = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| {
+            let mut v: Vec<f64> = of.iter().map(|t| t[i]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        });
+        let [host, w0, r0, o0, w1, r1, o1, wall, hop] = mid;
+        println!(
+            "MEASURE   {kind}, {}: host {host:.2}, card 0 {w0:.2} + {r0:.2} + {o0:.2}, card 1 \
+             {w1:.2} + {r1:.2} + {o1:.2} (write, replay, read), wall {wall:.2}, hop {hop:.2} ms",
+            of.len()
+        );
+    }
+}
+
 /// `prompts` two at a time in the two slots of a pipeline that guesses, against each with the pipeline to
 /// itself: the same tokens, greedy and sampled. Said beside it: what a token takes either way, and the
 /// program bytes put back in going from one conversation to the other.
@@ -355,6 +391,7 @@ fn slots_decode_as_each_alone(layers: usize, shapes: &Shapes, prompts: &[Vec<i32
                 commits.push(t0.elapsed().as_secs_f64() * 1e3);
                 held.push((vec![first], Draws::new(7 + p as u64)));
             }
+            let begun = g.slot_times().len();
             let (mut ms, mut tokens, mut bytes, mut calls) = (0.0, 0, 0, 0);
             while held.iter().any(|(out, _)| out.len() < new) {
                 let all = held.iter().all(|(out, _)| out.len() < new);
@@ -380,6 +417,7 @@ fn slots_decode_as_each_alone(layers: usize, shapes: &Shapes, prompts: &[Vec<i32
                     out.extend(next);
                 }
             }
+            print_kinds(&g.slot_times()[begun..]);
             held.iter_mut().for_each(|(out, _)| out.truncate(new));
             let out: Vec<Vec<i32>> = held.into_iter().map(|h| h.0).collect();
             let each = ms / (tokens as f64 / of.len() as f64);
