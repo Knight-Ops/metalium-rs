@@ -1198,6 +1198,11 @@ pub trait Engine {
             "this engine keeps no program cache to clear",
         ))
     }
+    /// The same on the units alone that refused the capture (`Session::clear_scattered_programs`):
+    /// `false`, clearing nothing, where the engine does not know them.
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        Ok(false)
+    }
     /// Whether captures begun from now deal their small ops from a hashed start unit, for a
     /// capture refused with [`TtError::ProgramsCrowded`] to be taken again
     /// (`Session::set_spread_capture`).
@@ -8425,6 +8430,9 @@ where
     }
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
+    }
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        Ok(self.session.clear_scattered_programs()?)
     }
     fn set_scratch_sharing(&mut self, on: bool) {
         self.session.set_scratch_sharing(on);
