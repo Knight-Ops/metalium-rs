@@ -44,6 +44,9 @@ OPTIONS:
   --keep <GB>          each card's memory for earlier conversations, so that several taking turns
                        each go on from their own (default: what is free, less 2 GB; 0: only the last
                        one; one request at a time and not `tp:`)
+  --guess <on|off>     guess tokens with the model's own layer for it and check them several at a
+                       time: the model's own choices in fewer passes, for 2 GB more on one card
+                       (qwen4's default; only qwen4)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --help               this text
 ";
@@ -74,6 +77,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut experts = Format::Bfp8;
     let mut slots = None;
     let mut keep = None;
+    let mut guess = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let list = |v: &str| -> Result<Vec<usize>, String> {
@@ -130,6 +134,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 let gb = gb.ok_or_else(|| format!("--keep {v}: gigabytes a card"))?;
                 keep = Some((gb * 1e9) as u64);
             }
+            "--guess" => {
+                guess = Some(match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--guess {v}: on or off")),
+                })
+            }
             "--bind" => {
                 let v = value()?;
                 bind = v
@@ -153,6 +164,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         slots: slots.unwrap_or(model.default_slots()),
         policy,
         keep,
+        guess: guess.unwrap_or(model.guesses()),
     }
     .with_whole_chunks();
     config.check()?;

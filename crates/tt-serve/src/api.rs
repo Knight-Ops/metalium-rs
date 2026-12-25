@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -32,7 +32,15 @@ use crate::engine::{room, Event, Finish, Job};
 use crate::text::{Delta, Reply, StopStrings, Text};
 use crate::tools::ToolCall;
 
-/// Serve `routes` at `bind` until `stop`, then return once the engine's thread has ended.
+/// How long clients have to read how their replies ended, once the engine has.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// Serve `routes` at `bind` until `stop` or the engine's own end, then return once the engine's thread
+/// has ended.
+///
+/// An engine that ends by itself has lost its cards or panicked. That is an error: a server that went
+/// on would refuse every request, and look alive to whoever should start it again. The replies under way
+/// have failed by then; a client that does not read its own holds the server for [`LAST_WORDS`] at most.
 ///
 /// The thread owns the cards, and closes them as it ends: a process that exits before that takes its
 /// pinned memory from cards that may still be reading it. The thread ends when the last sender of
@@ -40,29 +48,50 @@ use crate::tools::ToolCall;
 pub fn serve(
     bind: SocketAddr,
     routes: Router,
-    engine: JoinHandle<()>,
+    engine: JoinHandle<Result<(), String>>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("starting the runtime: {e}"))?;
+    let (ended_tx, mut ended) = tokio::sync::watch::channel(false);
+    let engine = std::thread::spawn(move || {
+        let r = engine.join();
+        ended_tx.send_replace(true);
+        r
+    });
+    let mut over = ended.clone();
+    let stop = async move {
+        tokio::select! {
+            () = stop => {}
+            _ = ended.wait_for(|&e| e) => {
+                eprintln!("tt-serve: the engine ended by itself: stopping");
+            }
+        }
+    };
+    let late = async move {
+        let _ = over.wait_for(|&e| e).await;
+        tokio::time::sleep(LAST_WORDS).await;
+    };
     let served = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(bind)
             .await
             .map_err(|e| format!("binding {bind}: {e}"))?;
         eprintln!("tt-serve: listening on http://{bind}/v1");
-        axum::serve(listener, routes)
-            .with_graceful_shutdown(stop)
-            .await
-            .map_err(|e| format!("serving: {e}"))
+        let serving = axum::serve(listener, routes).with_graceful_shutdown(stop);
+        tokio::select! {
+            r = serving => r.map_err(|e| format!("serving: {e}")),
+            () = late => Ok(()),
+        }
     });
     // What the runtime's tasks still hold of the queue goes with it.
     drop(rt);
     let ended = engine
         .join()
+        .expect("joining a thread does not panic")
         .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string());
-    served.and(ended)
+    served.and(ended?)
 }
 
 /// What the handlers share.
@@ -820,11 +849,10 @@ async fn completions(State(state): State<Arc<AppState>>, body: Body) -> Response
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     /// Routes holding the only sender of a queue, and a thread that takes a while to close its
     /// cards once the queue ends; the flag says it has.
-    fn slow_to_close() -> (Router, JoinHandle<()>, Arc<AtomicBool>) {
+    fn slow_to_close() -> (Router, JoinHandle<Result<(), String>>, Arc<AtomicBool>) {
         let (jobs, rx) = mpsc::channel::<()>();
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
@@ -832,6 +860,7 @@ mod tests {
             for () in rx {}
             std::thread::sleep(Duration::from_millis(200));
             flag.store(true, Ordering::SeqCst);
+            Ok(())
         });
         let routes = Router::new()
             .route("/health", get(|| async { "ok" }))
@@ -860,7 +889,56 @@ mod tests {
     fn an_engine_that_panicked_is_an_error() {
         let engine = std::thread::spawn(|| panic!("the test's own panic"));
         let bind = ([127, 0, 0, 1], 0).into();
-        let e = serve(bind, Router::new(), engine, async {}).unwrap_err();
+        // Nobody stops the server: the engine's end does.
+        let stop = std::future::pending();
+        let e = serve(bind, Router::new(), engine, stop).unwrap_err();
         assert!(e.contains("engine thread panicked"), "{e}");
+    }
+
+    #[test]
+    fn a_server_ends_with_the_error_its_engine_ended_with() {
+        let engine = std::thread::spawn(|| Err("the cards are lost".to_string()));
+        let bind = ([127, 0, 0, 1], 0).into();
+        let stop = std::future::pending();
+        let e = serve(bind, Router::new(), engine, stop).unwrap_err();
+        assert_eq!(e, "the cards are lost");
+    }
+
+    /// A reply that never ends, its client still there, does not keep a server whose engine is gone.
+    #[test]
+    fn a_client_that_stays_does_not_hold_a_server_whose_engine_ended() {
+        use std::io::{Read, Write};
+        // An address that is free: the server says its own to nobody.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let (asked_tx, asked) = mpsc::channel::<()>();
+        let engine = std::thread::spawn(move || {
+            asked.recv().unwrap();
+            Err("the cards are lost".to_string())
+        });
+        let routes = Router::new().route(
+            "/health",
+            get(move || {
+                asked_tx.send(()).unwrap();
+                std::future::pending::<&'static str>()
+            }),
+        );
+        let client = std::thread::spawn(move || {
+            let mut s = loop {
+                match std::net::TcpStream::connect(at) {
+                    Ok(s) => break s,
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            s.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+                .unwrap();
+            let _ = s.read(&mut [0]);
+        });
+        let t0 = std::time::Instant::now();
+        let e = serve(at, routes, engine, std::future::pending()).unwrap_err();
+        assert_eq!(e, "the cards are lost");
+        assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
+        client.join().unwrap();
     }
 }

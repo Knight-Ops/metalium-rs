@@ -34,7 +34,7 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 
 # HTTP: OpenAI's JSON over axum, server-sent events for streams.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 serde = { workspace = true, features = ["std"] }
 # Maps in their written order, as Python's `json.dumps` writes a template's `tojson`.

@@ -48,6 +48,11 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     unused longest, so up to as many conversations as slots can take turns without one reading its past again.
   - A failed chunk or commit fails its request; a failed step fails every live reply (none got a token, and nothing says
     which caches it wrote), not the waiting ones.
+  - A card that is lost ends the server (`slots::run`'s `is_lost`): after a failed call the engine asks each device for its
+    first lasting failure (`Backend::sync`; a refused request or capture leaves none). If there is one, every request fails,
+    those waiting too, and the process exits with an error, for a supervisor to start again. An engine that panics ends it
+    the same way. Before, the server went on listening, refused every request, and answered `/health` with "ok".
+    A card call that never returns is not seen by this: the device layer's own time limits must end it.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
   benches load it (`tt_serve::models::with_decoder`, which the gates call too).
 - **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;
@@ -73,6 +78,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   sampler, whose choice runs on the last stage's card. It is refused on one card and as tensor parallelism;
   every other model is refused on a pipeline. 9,216 positions, prompt chunks of 64, 256 and 1,024; past 24,576
   positions of 1,024 alone, the one choice of the three tried at 131,072 that fits (results below).
+- **Qwen4 guesses tokens** ([qwen4-mtp.md](qwen4-mtp.md); `--guess on|off`, on by default for Qwen4, refused for a model
+  without a guessing layer): two guesses a round, each token still the model's own choice. With it on, sampled tokens
+  are chosen on the host (`generate::choose_on_host`), so a `seed` repeats a reply but gives another one than with
+  `--guess off`.
 - **Qwen4's prompt is tokenised as its own encoder does it** (`Text::chat_ids`, `Family::ThinkLiteral`): the
   template's markup with control tokens, each message's text apart and without them, so a user cannot write a
   turn boundary. The template's one flat string does not give those ids. Gate: 12 conversations against the ids of
