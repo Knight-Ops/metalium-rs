@@ -362,11 +362,16 @@ fn run(args: Args) -> Result<(), String> {
              ~1-5 ms more than a greedy one (docs/plans/serving.md)"
         );
     }
+    if engine.ready.chooses_again {
+        // Made now, not while the first request waits.
+        text.grammars().transpose().map_err(|e| e.to_string())?;
+    }
     let state = Arc::new(AppState {
         model: model.name().to_owned(),
         text,
         jobs: engine.jobs,
         max_len: engine.ready.max_len,
+        chooses_again: engine.ready.chooses_again,
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),

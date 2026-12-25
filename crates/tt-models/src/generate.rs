@@ -693,6 +693,47 @@ pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, Gen
         .map_err(|e| GenerateError::Refused(format!("the logits came back as {e:?}")))
 }
 
+/// `sampler`'s token of those `allowed` from the logits after row `row` of the `rows` that `trace`'s last
+/// replay left on the card, read back: for a caller that refuses the one that was chosen from all of
+/// them. So chosen, the token is as likely as if only those allowed had been there from the first.
+pub(crate) fn choose_among(
+    trace: &burn_tt::TracedInference,
+    [row, rows]: [usize; 2],
+    allowed: &dyn Fn(usize) -> bool,
+    sampler: &Sampler,
+    draws: &mut Draws,
+) -> Result<i32, GenerateError> {
+    let left =
+        Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(trace.output_tensor(0)?));
+    let mut all = try_read(left)?;
+    if row >= rows || all.len() % rows != 0 {
+        return Err(GenerateError::Refused(format!(
+            "row {row} of {rows} rows, {} logits",
+            all.len()
+        )));
+    }
+    let vocab = all.len() / rows;
+    let of = &mut all[row * vocab..(row + 1) * vocab];
+    let mut any = false;
+    for (i, x) in of.iter_mut().enumerate() {
+        match allowed(i) {
+            true => any = true,
+            false => *x = f32::NEG_INFINITY,
+        }
+    }
+    if !any {
+        return Err(GenerateError::Refused("no token is allowed next".into()));
+    }
+    let chosen = choose_on_host(&[of], sampler, draws.uniform());
+    // Where those allowed are all -inf the first of the vocabulary is as good as they, and may not be one.
+    match allowed(chosen) {
+        true => Ok(chosen as i32),
+        false => Err(GenerateError::Refused(
+            "no allowed token is at all likely".into(),
+        )),
+    }
+}
+
 /// A decoder's cache: state tensors that a step reads and returns anew.
 pub trait FixedShapeCache<B: Backend> {
     /// Positions the cache holds.
@@ -1950,6 +1991,8 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
     /// Where the last round's tokens begin ([`Self::round`]), until they are settled.
     pending: std::cell::Cell<Option<usize>>,
+    /// The trace that chose last, and the position of the token it was fed last.
+    chose: std::cell::Cell<Option<(Key, usize)>>,
     /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
     kept: std::cell::RefCell<Kept>,
     /// Earlier sequences ([`Self::keep_sequences`]).
@@ -2318,6 +2361,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             history: std::sync::Mutex::new(Vec::new()),
             catch_up,
             pending: Default::default(),
+            chose: Default::default(),
             kept: std::cell::RefCell::new(kept),
             saved: Default::default(),
         })
@@ -2669,7 +2713,11 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         with_rows_ahead(self.model, &whole, &chunks, |chunk, rows| {
             let trace = self.chunk_trace(chunk)?;
             let last = i + 1 == chunks.len();
+            self.chose.set(None);
             run(trace, chunk_payloads(&whole, chunk, rows), last)?;
+            let (c, len) = (chunk.c, self.shapes.chunk_len(chunk));
+            self.chose
+                .set(Some((Key::Chunk { c, len }, chunk.start + chunk.n - 1)));
             kept.arrived(set, chunk.start + chunk.n, keeps(&chunks, i, largest))?;
             i += 1;
             Ok(())
@@ -2836,7 +2884,31 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let len = self.shapes.step_len(position);
         let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
-        self.pick(trace, fixed, sampler, draws)
+        self.chose.set(None);
+        let next = self.pick(trace, fixed, sampler, draws)?;
+        self.chose.set(Some((Key::Step(len), position)));
+        Ok(next)
+    }
+
+    /// Choose again after the token at `position`, the last that was fed, only from those `allowed`
+    /// ([`choose_among`]).
+    pub fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        let chose = self.chose.get().filter(|&(_, at)| at == position);
+        let trace = chose.and_then(|(key, _)| match key {
+            Key::Chunk { .. } => self.sets[self.prefill].get(key),
+            _ => self.sets[0].get(key),
+        });
+        let trace = trace.ok_or_else(|| {
+            GenerateError::Refused(format!("another choice after position {position}"))
+        })?;
+        choose_among(trace, [0, 1], allowed, sampler, draws)
     }
 
     /// The tokens a [`Self::round`] takes, 0 where the model has none.

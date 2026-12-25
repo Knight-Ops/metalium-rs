@@ -65,7 +65,7 @@ impl Setup {
     fn rules(&self, choice: Choice, one: bool) -> Rules {
         let reasoning = self.text.reply(&self.prompt).in_reasoning();
         let made = self.text.grammars().unwrap().unwrap();
-        made.rules(&tools(), &choice, one, reasoning).unwrap()
+        made.rules(&tools(), &choice, one, reasoning, None).unwrap()
     }
 
     /// The ids of `reply`, an assistant's message, as the template writes it after the prompt.

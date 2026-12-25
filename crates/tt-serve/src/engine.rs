@@ -9,6 +9,7 @@ use tt_models::generate::TracedGenerator;
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
 use tt_models::pipeline::{StagedDecoder, TracedPipeline};
 
+use crate::grammar::Rules;
 use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
 
 /// A generator of one sequence at a time: a traced one, or a test's stand-in.
@@ -54,6 +55,16 @@ pub trait Decoder {
     ) -> Result<Option<i32>, GenerateError>;
     /// Feed `token` at `position` and choose the token after it.
     fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError>;
+    /// [`SlotDecoder::choose_again`].
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        let _ = (position, allowed, pick);
+        Err(slots::no_second_choice())
+    }
     /// Sampled picks replay their captured choices, or run them eagerly
     /// (`TracedGenerator::set_sampler_capture`): a gate's comparison of the two. Nothing for a
     /// decoder that captures nothing.
@@ -119,6 +130,15 @@ impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, 
         self.decode_token_with(token, position, pick.sampler, pick.draws)
     }
 
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        TracedGenerator::choose_again(self, position, allowed, pick.sampler, pick.draws)
+    }
+
     fn set_sampler_capture(&self, on: bool) {
         TracedGenerator::set_sampler_capture(self, on);
     }
@@ -175,6 +195,15 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_
 
     fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError> {
         self.decode_token_with(token, position, pick.sampler, pick.draws)
+    }
+
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        TracedPipeline::choose_again(self, 0, position, allowed, pick.sampler, pick.draws)
     }
 
     fn set_sampler_capture(&self, on: bool) {
@@ -239,6 +268,16 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
 
     fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
         Ok(())
+    }
+
+    fn choose_again(
+        &self,
+        _slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0.choose_again(position, allowed, pick)
     }
 
     fn step(
@@ -318,6 +357,17 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_
         Ok(())
     }
 
+    fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0
+            .choose_again(slot, position, allowed, pick.sampler, pick.draws)
+    }
+
     fn step(
         &self,
         tokens: &[i32],
@@ -380,6 +430,9 @@ pub struct Job {
     pub sampler: Sampler,
     /// Ids that end the reply.
     pub stops: Vec<u32>,
+    /// What the reply is held to, where it has tools; of a decoder that can
+    /// [choose again](SlotDecoder::choose_again).
+    pub rules: Option<Rules>,
     pub events: UnboundedSender<Event>,
 }
 

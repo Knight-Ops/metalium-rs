@@ -104,6 +104,7 @@ fn job(prompt: &[i32], max_tokens: usize) -> (Job, UnboundedReceiver<Event>) {
         max_tokens,
         sampler: Sampler::Greedy,
         stops: vec![STOP as u32],
+        rules: None,
         events,
     };
     (job, rx)

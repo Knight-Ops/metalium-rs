@@ -3,8 +3,8 @@
 //!
 //! Taken and of no effect, for they change nothing this server does: `metadata`, `cache_control` (every
 //! prompt goes on from what is kept of it), `context_management` (it would only shorten the
-//! conversation), `service_tier`, beta headers. What would change the reply is refused by name: a
-//! `tool_choice` that forces a call, a `format` for the output, tools the provider runs.
+//! conversation), `service_tier`, beta headers. What would change the reply is refused by name: tools the
+//! provider runs.
 
 use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Part, Protocol, Used};
@@ -210,6 +210,9 @@ fn tools(r: &Request) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
             f["description"] = d.clone();
         }
         f["parameters"] = t["input_schema"].clone();
+        if t["strict"] == true {
+            f["strict"] = true.into();
+        }
         let tool = json!({"type": "function", "function": f});
         if t["defer_loading"] != true {
             declared.push(tool.clone());
@@ -233,25 +236,30 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
     };
     let mut settings = common.settings(state, state.watch.limits().reply)?;
     let config = r.output_config.as_ref().unwrap_or(&Value::Null);
-    if config.get("format").is_some_and(|f| !f.is_null()) {
-        return Err(ApiError::unsupported(
-            "output_config",
-            "an output's format is not served",
-        ));
-    }
+    settings.format = json_format("output_config.format", config.get("format"), |f| {
+        &f["schema"]
+    })?;
     let (declared, all) = tools(r)?;
     let choice = r.tool_choice.as_ref().unwrap_or(&Value::Null);
     let declared = match choice["type"].as_str() {
-        None | Some("auto") => {
+        Some("none") => Vec::new(),
+        kind => {
+            settings.choice = match (kind, choice["name"].as_str()) {
+                (None | Some("auto"), _) => Choice::Auto,
+                (Some("any"), _) => Choice::Required,
+                (Some("tool"), Some(name)) => Choice::Named(name.to_owned()),
+                (Some("tool"), None) => {
+                    return Err(ApiError::invalid("a tool_choice of a tool has its name"))
+                }
+                (Some(kind), _) => {
+                    return Err(ApiError::unsupported(
+                        "tool_choice",
+                        format!("tool_choice {kind}: auto, any, tool or none"),
+                    ))
+                }
+            };
             settings.tools = all.clone();
             declared
-        }
-        Some("none") => Vec::new(),
-        Some(kind) => {
-            return Err(ApiError::unsupported(
-                "tool_choice",
-                format!("tool_choice {kind}: only auto and none, a call cannot be forced"),
-            ))
         }
     };
     settings.one_call = choice["disable_parallel_tool_use"] == true;

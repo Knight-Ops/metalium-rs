@@ -1,6 +1,6 @@
 //! What a reply may say next, where it has tools: any reasoning and any text, but a call only in the model's own
 //! markup, of a tool that was declared, with the arguments its schema asks for ([`Rules`]); and, where the
-//! request asks for a call, no end before one.
+//! request asks for a call, no end before one. Or, where it asks for JSON, a text that is that.
 //!
 //! One grammar holds for a whole reply, from its first token to its last. A decoder need not ask before it
 //! chooses: a token that is [allowed](Rules::take) is the one that a choice among the allowed alone would
@@ -290,6 +290,58 @@ impl Grammars {
         }
     }
 
+    /// The whole reply where its text is JSON, by a rule `answer`, and `call` is a rule if there are `calls`.
+    fn formatted(&self, calls: bool, one: bool, reasoning: bool) -> String {
+        let stops = || self.stops.iter().copied();
+        let or = |call: &str, again: &str| match (calls, one) {
+            (false, _) => String::new(),
+            (true, true) => format!(" | {call}"),
+            (true, false) => format!(" | {call} ({again} {call})*"),
+        };
+        match self.markup {
+            Markup::Qwen { think_close, .. } => {
+                let think = match reasoning {
+                    true => format!(
+                        "({})* <[{think_close}]> ",
+                        any_but(stops().chain([think_close]))
+                    ),
+                    false => String::new(),
+                };
+                format!(
+                    "start: {think}gap (answer{})\ngap: /\\n*/\n",
+                    or("call", "gap")
+                )
+            }
+            Markup::Inkling {
+                model,
+                thinking,
+                text,
+                end,
+                ..
+            } => {
+                let said = any_but(stops().chain([end, model]));
+                format!(
+                    "start: (<[{model}]> <[{thinking}]> ({said})* <[{end}]>)* <[{model}]> \
+                     (<[{text}]> answer <[{end}]>{})\n",
+                    or("call", &format!("<[{model}]>"))
+                )
+            }
+            Markup::Glimmer {
+                start,
+                message,
+                end,
+            } => {
+                let said = any_but(stops().chain([end, start]));
+                let next = format!("<[{end}]> <[{start}]> \"assistant\"");
+                format!(
+                    "start: (\" to=self\" <[{message}]> ({said})* {next})* \
+                     (\" to=user\" <[{message}]> answer{})\n",
+                    or("call", &next)
+                )
+            }
+        }
+    }
+
     /// The whole reply, with a rule `call` for any one call; `reasoning` where the prompt has begun it.
     fn reply(&self, must: bool, one: bool, reasoning: bool) -> String {
         let stops = || self.stops.iter().copied();
@@ -363,13 +415,15 @@ impl Grammars {
     }
 
     /// The rules for a reply with `tools` (Chat Completions' form): `choice` of them, at most `one` call,
-    /// `reasoning` where the prompt ends within the model's reasoning.
+    /// `reasoning` where the prompt ends within the model's reasoning. With a `format`, a JSON schema, the
+    /// reply's text is JSON of it, where it makes no call.
     pub fn rules(
         &self,
         tools: &[Value],
         choice: &Choice,
         one: bool,
         reasoning: bool,
+        format: Option<&Value>,
     ) -> Result<Rules, TextError> {
         let mut out = String::new();
         let mut calls = Vec::new();
@@ -401,24 +455,31 @@ impl Grammars {
             out += &rule;
             calls.push(at);
         }
-        if calls.is_empty() {
+        let must = *choice != Choice::Auto;
+        if calls.is_empty() && (must || format.is_none()) {
             return Err(match choice {
                 Choice::Named(n) => err(format!("no tool is named {n:?}")),
                 _ => err("a call is asked for and no tool is declared"),
             });
         }
-        let must = *choice != Choice::Auto;
-        let grammar = format!(
-            "{}call: {}\n{out}",
-            self.reply(must, one, reasoning),
-            calls.join(" | ")
-        );
+        let mut grammar = match format.filter(|_| !must) {
+            Some(schema) => {
+                // Its properties in the schema's order: a reply may reason in the first.
+                self.formatted(!calls.is_empty(), one, reasoning)
+                    + &format!("answer: %json {schema}\n")
+            }
+            None => self.reply(must, one, reasoning),
+        };
+        if !calls.is_empty() {
+            let _ = writeln!(grammar, "call: {}\n{out}", calls.join(" | "));
+        }
         let parser = self
             .factory
             .create_parser(TopLevelGrammar::from_lark(grammar));
-        let parser = parser.map_err(|e| err(format!("the tools as a grammar: {e:#}")))?;
+        let parser = parser.map_err(|e| err(format!("the reply as a grammar: {e:#}")))?;
         Ok(Rules {
             matcher: Matcher::new(Ok(parser)),
+            known: self.factory.tok_env().tok_trie().vocab_size(),
             stops: self.stops.clone(),
         })
     }
@@ -446,9 +507,23 @@ fn loose(schema: &Value) -> Value {
 pub struct Rules {
     matcher: Matcher,
     stops: Vec<u32>,
+    /// The tokenizer's ids are below this; a model's logits may go on past them.
+    known: usize,
 }
 
 impl Rules {
+    /// Those of a grammar over the tokens of `env`.
+    #[cfg(test)]
+    pub(crate) fn of(grammar: &str, env: &llguidance::toktrie::TokEnv, stops: Vec<u32>) -> Rules {
+        let factory = ParserFactory::new_simple(env).unwrap();
+        let parser = factory.create_parser(TopLevelGrammar::from_lark(grammar.into()));
+        Rules {
+            matcher: Matcher::new(parser),
+            stops,
+            known: env.tok_trie().vocab_size(),
+        }
+    }
+
     /// Whether nothing can follow but the reply's end.
     fn over(&self) -> bool {
         self.matcher.is_stopped() && !self.matcher.is_error()
@@ -461,6 +536,9 @@ impl Rules {
         }
         if self.stops.contains(&token) {
             return self.matcher.is_accepting().map_err(|e| failed(&e));
+        }
+        if token as usize >= self.known {
+            return Ok(false);
         }
         Ok(self
             .matcher
