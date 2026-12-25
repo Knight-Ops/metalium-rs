@@ -40,6 +40,9 @@ serde = { workspace = true, features = ["std"] }
 # Maps in their written order, as Python's `json.dumps` writes a template's `tojson`.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
+# The server's options from a file (`service::arguments`).
+toml = "1.1"
+
 # Reasoning in the opaque form a client hands back (`api::reply::sealed`).
 base64 = "0.22"
 

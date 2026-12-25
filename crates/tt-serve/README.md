@@ -61,7 +61,34 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=none ANTHROPIC_MOD
   "models": {"qwen4-35b-a3b": {"name": "Qwen4", "limit": {"context": 131072, "output": 16384}}}}}}
 ```
 
-**With no card:** `tt-serve-scripted` is this server with written replies in place of a model, to try a client or a
+## As a service
+
+```bash
+cargo build --release -p tt-serve && install -Dm755 target/release/tt-serve ~/.local/bin/tt-serve
+install -Dm644 crates/tt-serve/tt-serve.service ~/.config/systemd/user/tt-serve.service
+mkdir -p ~/.config/tt-serve && (umask 077; openssl rand -hex 24 > ~/.config/tt-serve/key)
+$EDITOR ~/.config/tt-serve/config.toml
+systemctl --user daemon-reload && systemctl --user enable --now tt-serve
+journalctl --user -fu tt-serve
+```
+
+```toml
+# Any option of `tt-serve --help`, without its dashes.
+model = "qwen4-35b-a3b"
+context = "128k"
+api-key-file = "/home/me/.config/tt-serve/key"
+# weights = "/srv/models"     # a directory for each, as `cargo xtask fetch-weights` makes them
+```
+
+- `tt-serve --config <file> --check` says what is missing to start, and opens no card.
+- The key goes where the client's settings have `apiKey`, `env_key` or `ANTHROPIC_AUTH_TOKEN`. Every route but `/health` asks for it.
+  Listen on another address than this machine's own (`bind`) only with one: there is no TLS, so keep that to a network you trust.
+- The unit gives a stop 15 minutes. Without `--weights` the server reads the repository it was built in, which then has to stay.
+- It takes the cards for as long as it runs, and knows nothing of other programs' locks on them.
+
+## With no card
+
+`tt-serve-scripted` is this server with written replies in place of a model, to try a client or a
 protocol: `cargo run -p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3b --script replies.json` (`--help` has the format).
 
 ## What it serves
@@ -146,6 +173,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `scripted` | Written replies in place of a model, in its own markup, with no card. |
 | `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
+| `service` | Options from a file, the API key, and what is missing to start. |
 | `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |
 

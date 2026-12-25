@@ -16,26 +16,36 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_store::{ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
 
+static WEIGHTS: OnceLock<PathBuf> = OnceLock::new();
+
+/// Read the checkpoints in `dir`, a directory for each as `cargo xtask fetch-weights` makes them, and not
+/// this repository's: for a program run away from it. Once, before any is read; `false` where it is too
+/// late.
+pub fn set_weights_dir(dir: PathBuf) -> bool {
+    WEIGHTS.set(dir).is_ok()
+}
+
+/// Where the checkpoints are: `vendor/weights`, or as [`set_weights_dir`] says.
+fn weights_dir() -> &'static Path {
+    WEIGHTS.get_or_init(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/weights"))
+}
+
 /// Where `cargo xtask fetch-weights --model <model>` puts a model's weights.
 pub fn weights_path(model: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../vendor/weights")
-        .join(model)
-        .join("model.safetensors")
+    weights_dir().join(model).join("model.safetensors")
 }
 
 /// The files of a checkpoint fetched as several (`cargo xtask fetch-weights --model <model>`), in
 /// the order given.
 pub fn weights_files(model: &str, files: &[&str]) -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../vendor/weights")
-        .join(model);
+    let dir = weights_dir().join(model);
     files.iter().map(|f| dir.join(f)).collect()
 }
 
