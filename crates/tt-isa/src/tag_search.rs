@@ -1,6 +1,6 @@
 //! Checked helpers for the L1 Cache Tag Search Accelerator.
 //!
-//! Source: `BlackholeA0/TensixTile/BabyRISCV/L1CacheTagSearchAccel.md` (pinned).
+//! Source: `TensixTile/BabyRISCV/L1CacheTagSearchAccel.md` (pinned).
 //! The block is **not** an MMIO register window. It is configured through eight
 //! words of the Tensix backend `Config` (indices 212..=219, all above
 //! `GLOBAL_CFGREG_BASE_ADDR32`, so one store lands in both banks), reached from

@@ -14,7 +14,7 @@
 //!   of wall clock and then declares a timeout. Callers need a wall-clock budget.
 //! * **Nothing is isolated.** The simulator hands out a fresh chip per test. Here
 //!   the chip keeps whatever the last run left in it — `Dst` in particular has no
-//!   power-on reset value (`Dst.md:15`) — so a harness must scrub deliberately.
+//!   power-on reset value (`Dst.md`) — so a harness must scrub deliberately.
 //! * **Other processes exist.** TLB window ownership is arbitrated by the driver
 //!   ([`Kmd::allocate_tlb`]), and the soft-reset register's read-modify-write has
 //!   no cross-process protection at all ([`Kmd::lock`]).

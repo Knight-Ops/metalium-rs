@@ -73,7 +73,7 @@ pub enum LayoutError {
         reason: Fp16EncodeError,
     },
     /// An L1 FP16 datum whose meaning depends on which unit reads it, so no host
-    /// value is the right answer (`FloatBitPatterns.md:73-77`).
+    /// value is the right answer (`FloatBitPatterns.md`).
     ConsumerDependentDatum { datum: u16 },
 }
 

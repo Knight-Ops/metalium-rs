@@ -6,11 +6,9 @@
 //!
 //! # The tolerance policy, concretely
 //!
-//! There is no tolerance. `tt_isa::numerics::fma_bh` is a port of
-//! `Miscellaneous/FMA/fma.c`'s `fma_model_bh`, which
-//! `Miscellaneous/FMA/README.md` says matches "Blackhole Tensix Vector Unit (SFPU)
-//! `SFPMAD` family of instructions". `tests/fma_oracle.rs` checks the port against
-//! the C itself over 200 000 cases. So every expected value here is a bit pattern,
+//! There is no tolerance. `tt_isa::numerics::fma_bh` is a port of the model in
+//! `VectorUnitMAD.md`, which describes what `SFPMAD` computes on Blackhole, and
+//! `tests/fma_oracle.rs` checks the port against the page's own C. So every expected value here is a bit pattern,
 //! asserted with `assert_eq`, and a mismatch is a finding rather than noise.
 //!
 //! # Why FP32 only

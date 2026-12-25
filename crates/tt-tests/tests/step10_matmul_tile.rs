@@ -357,7 +357,7 @@ fn run_tile_at(a: &Tile, b: &Tile, in_fmt: L1Format, out_fmt: u32, fidelity: Fid
 ///
 /// This is also where the `Z`-plane-to-face convention stops being a choice:
 /// the unpacker takes face `z` as the `z`-th 256 datums of the image (its `Z`
-/// ADC, `UNPACR_Regular.md:182`), and `tt_layout` puts face `(z / 2, z % 2)`
+/// ADC, `UNPACR_Regular.md`), and `tt_layout` puts face `(z / 2, z % 2)`
 /// there. If either were transposed the product would be `A @ B` with two of
 /// its quadrants exchanged, which the transpose control below and the
 /// quadrant-distinct operands both rule out.

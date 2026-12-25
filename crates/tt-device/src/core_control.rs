@@ -2,7 +2,7 @@
 //!
 //! All of this works through the tile-control/debug/status register block at
 //! `0xFFB1_2000`, which is one of the few non-L1 regions reachable over the NoC
-//! (`BabyRISCV/README.md:106`). That NoC visibility is the only reason a host can
+//! (`BabyRISCV/README.md`). That NoC visibility is the only reason a host can
 //! start a core at all.
 
 use tt_isa::mailbox::{self, status};
@@ -101,7 +101,7 @@ impl<T: Transport> Device<T> {
     ///
     /// The soft-reset register has no atomic bit operations, so this is a
     /// read-modify-write and *software must provide its own mutual exclusion*
-    /// (`SoftReset.md:3-4`). Taking `&mut self` provides it within this process;
+    /// (`SoftReset.md`). Taking `&mut self` provides it within this process;
     /// if anything else on the host can touch the same tile, that is not enough
     /// and the caller must serialise at a higher level.
     pub fn set_core_reset<N: NocId>(
@@ -172,13 +172,13 @@ impl<T: Transport> Device<T> {
     ///
     /// * There is no `fence.i` — Zifencei is unimplemented and `fence.i` is a
     ///   `nop`. Leaving reset invalidates the instruction cache
-    ///   (`SoftReset.md:116`), so loading before release is the only sequence that
+    ///   (`SoftReset.md`), so loading before release is the only sequence that
     ///   needs no explicit invalidation. Reloading a *running* core would need
     ///   `RISCV_IC_INVALIDATE_InvalidateAll` in Tensix backend config, a register
     ///   that is not NoC-accessible.
     /// * Local data RAM spends up to 2048 cycles zeroing itself after release, and
     ///   NoC accesses in that window are silently discarded
-    ///   (`BabyRISCV/README.md:152`). Nothing here is staged into local RAM — the
+    ///   (`BabyRISCV/README.md:297`). Nothing here is staged into local RAM — the
     ///   image lives entirely in L1 and the core sets up its own stack — so the
     ///   window is never a hazard.
     pub fn load_and_start<N: NocId>(
@@ -380,7 +380,7 @@ impl<T: Transport> Device<T> {
     /// # Why this is not just a `read`
     ///
     /// The aperture at `0xFFB1_4000..0xFFB1_DFFF` is documented as reachable over
-    /// the NoC (`BabyRISCV/README.md:148`), and the documentation stops there.
+    /// the NoC (`BabyRISCV/README.md`), and the documentation stops there.
     /// On silicon, word accesses into it with every core held in soft reset hung
     /// the NoC, and the ARC watchdog's chip reset took the host down with it. The
     /// RAM does not answer while its core is in reset, which is also why
@@ -388,7 +388,7 @@ impl<T: Transport> Device<T> {
     /// out of reset. So this:
     ///
     /// * refuses if `core` is in reset -- use [`Device::park_core`] first;
-    /// * waits out the post-release zeroing (`BabyRISCV/README.md:152`) if this
+    /// * waits out the post-release zeroing (`BabyRISCV/README.md:297`) if this
     ///   `Device` released the core recently, since NoC accesses are not stalled
     ///   for it and would be lost or return zeros;
     /// * refuses anything outside the core's RAM, which for T0/T1/T2 is only the
@@ -548,7 +548,7 @@ impl<T: Transport> Device<T> {
         }
     }
 
-    /// Read this core's speculative `pc` snapshot (`BabyRISCV/README.md:163-173`).
+    /// Read this core's speculative `pc` snapshot (`BabyRISCV/README.md:308-318`).
     ///
     /// Taken as instructions leave the frontend, so it may name an instruction that
     /// never executes. Good for liveness, useless as a precise fault PC.

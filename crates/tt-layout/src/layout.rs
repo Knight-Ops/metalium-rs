@@ -42,7 +42,7 @@ impl Layout {
     /// A tile's `ZDim` faces are laid out `faces_down` by `faces_across`, walked in
     /// row-major order, each face `YDim` rows by `XDim` columns. **Nothing in the
     /// ISA documentation mandates this**: the address generator only says datums run
-    /// `W`, `Z`, `Y`, `X` with `X` fastest (`UNPACR_Regular.md:182`), and which
+    /// `W`, `Z`, `Y`, `X` with `X` fastest (`UNPACR_Regular.md`), and which
     /// two-dimensional patch a `Z` plane corresponds to is software's choice. It is
     /// a parameter here rather than a constant so that Phase 6 can settle it against
     /// what the unpacker's ADC walk actually wants, without redesigning anything.

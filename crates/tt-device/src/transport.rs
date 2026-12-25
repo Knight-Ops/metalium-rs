@@ -10,7 +10,7 @@ use tt_isa::noc::ChipId;
 
 /// A PCIe base address register.
 ///
-/// Blackhole exposes three (`PCIExpressTile/README.md:36`). BAR2 is the DBI /
+/// Blackhole exposes three (`PCIExpressTile/README.md`). BAR2 is the DBI /
 /// iATU region and is not used by the baseline, but it is named here so that a
 /// caller cannot reach it by passing a bare index.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

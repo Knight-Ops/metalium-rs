@@ -7034,7 +7034,7 @@ impl<T: Transport> Session<T> {
     /// Every unit's movers, credit words and NoC interfaces, a line a tile on stderr, before the
     /// recovery resets them (`TT_STALL_DUMP=1`): which tile a hang began at, where the time-out
     /// names only the one the host waited on. An interface's counters are
-    /// `BlackholeA0/NoC/Counters.md`'s: a request `STARTED` and not `SENT`, or sent and not
+    /// `WormholeB0/NoC/Counters.md`'s: a request `STARTED` and not `SENT`, or sent and not
     /// acknowledged, is one the network holds. Reads only; silicon's alone (ttsim has no counters).
     fn dump_units(&mut self) {
         use tt_isa::dm::{self, Mover};

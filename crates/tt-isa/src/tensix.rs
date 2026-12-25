@@ -3,8 +3,8 @@
 //! Addresses are as seen from inside the tile — which is also what the host writes
 //! into a TLB window's `local_offset`, so the same constants serve both sides.
 //!
-//! Spec: `BlackholeA0/TensixTile/BabyRISCV/README.md:101-136` for the map,
-//! `BlackholeA0/TensixTile/SoftReset.md` for reset control.
+//! Spec: `TensixTile/BabyRISCV/README.md` for the map,
+//! `TensixTile/SoftReset.md` for reset control.
 
 /// Which of the five baby RISC-V cores in a Tensix tile.
 ///
@@ -30,7 +30,7 @@ pub enum Core {
 impl Core {
     pub const ALL: [Core; 5] = [Core::B, Core::T0, Core::T1, Core::T2, Core::NC];
 
-    /// Bit of [`SOFT_RESET_0`] holding this core in reset (`SoftReset.md:10-36`).
+    /// Bit of [`SOFT_RESET_0`] holding this core in reset (`SoftReset.md`).
     pub const fn soft_reset_bit(self) -> u32 {
         match self {
             Core::B => 11,
@@ -46,7 +46,7 @@ impl Core {
     }
 
     /// Address this core begins executing from after reset is released
-    /// (`SoftReset.md:118-123`).
+    /// (`SoftReset.md`).
     pub const fn default_reset_pc(self) -> u32 {
         match self {
             Core::B => 0x0_0000,
@@ -82,7 +82,7 @@ impl Core {
         }
     }
 
-    /// Address of this core's `pc` snapshot (`BabyRISCV/README.md:163-169`).
+    /// Address of this core's `pc` snapshot (`BabyRISCV/README.md:308-314`).
     ///
     /// The snapshot is taken as instructions leave the frontend, so it is
     /// speculative: it may name an instruction that never executes. Good for
@@ -97,7 +97,7 @@ impl Core {
         }
     }
 
-    /// Size of this core's local data RAM (`BabyRISCV/README.md:146`).
+    /// Size of this core's local data RAM (`BabyRISCV/README.md:289`).
     pub const fn local_data_ram_size(self) -> u32 {
         match self {
             Core::B | Core::NC => 8 * 1024,
@@ -106,17 +106,17 @@ impl Core {
     }
 
     /// Base of this core's local data RAM in the NoC-visible *slow access path*
-    /// (`BabyRISCV/README.md:109-116`).
+    /// (`BabyRISCV/README.md`).
     ///
     /// Each local data RAM appears twice. At `MEM_LOCAL_BASE` it is reachable
     /// only by its own core, with two-cycle loads and no contention. Here it is
     /// reachable from any core **and over the NoC**, at eight cycles or worse —
     /// new in Blackhole, and explicitly intended so that "the host [can] more
     /// easily initialize the local data RAM, and [debuggers can] more easily
-    /// inspect it" (`README.md:157`).
+    /// inspect it" (`README.md`).
     ///
     /// For RISC-V memory ordering the two mappings are *separate memory
-    /// regions* (`README.md:154`), so a core must reach its own RAM through
+    /// regions* (`README.md`), so a core must reach its own RAM through
     /// `MEM_LOCAL_BASE` and use this address only for another core's.
     pub const fn local_data_ram_noc_address(self) -> u64 {
         // A uniform 0x2000 stride from LOCAL_DATA_RAM_NOC_BASE, in hardware core
@@ -153,7 +153,7 @@ impl Core {
     }
 
     /// Bits of [`DISABLE_RESET`] for this core: the local-data-RAM bit, then the
-    /// debug `DR` register bit (`SoftReset.md:42-54`).
+    /// debug `DR` register bit (`SoftReset.md`).
     ///
     /// With the local-data-RAM bit set, leaving soft reset does not start the
     /// zeroing described at [`LOCAL_RAM_ZEROING_CYCLES`] at all — the window is
@@ -170,7 +170,7 @@ impl Core {
         }
     }
 
-    /// Can this core push Tensix instructions? (`PushTensixInstruction.md:3`)
+    /// Can this core push Tensix instructions? (`PushTensixInstruction.md:5`)
     pub const fn can_push_tensix(self) -> bool {
         !matches!(self, Core::NC)
     }
@@ -187,22 +187,22 @@ impl Core {
 }
 
 /// L1 scratchpad RAM, shared by all five cores and reachable over the NoC.
-/// Instructions can *only* be fetched from here (`BabyRISCV/README.md:39`).
+/// Instructions can *only* be fetched from here (`BabyRISCV/README.md`).
 pub const L1_BASE: u64 = 0x0000_0000;
-/// 1536 KiB per Tensix tile (`BabyRISCV/README.md:102`).
+/// 1536 KiB per Tensix tile (`BabyRISCV/README.md`).
 pub const L1_SIZE: u64 = 1536 * 1024;
 
 /// A core's own local data RAM, fast path. **Not reachable over the NoC.**
 pub const LOCAL_DATA_RAM_BASE: u64 = 0xFFB0_0000;
 
 /// Tile control / debug / status registers. This block *is* NoC-visible
-/// (`BabyRISCV/README.md:106`), which is what lets the host start a core at all.
+/// (`BabyRISCV/README.md`), which is what lets the host start a core at all.
 pub const DEBUG_REGS_BASE: u64 = 0xFFB1_2000;
 
 /// `RISCV_DEBUG_REG_CFGREG_RD_CNTL` — the address to read from backend
 /// configuration.
 ///
-/// `BackendConfiguration.md:66`: `Config` and `ThreadConfig` are **not** mapped
+/// `BackendConfiguration.md`: `Config` and `ThreadConfig` are **not** mapped
 /// into the NoC's address space, but writing `x` here makes hardware perform
 /// `CFGREG_RDDATA = ((uint32_t*)TENSIX_CFG_BASE)[x & 0x7ff]` a few cycles later.
 /// Since this block *is* NoC-visible, that is the host's only way to read backend
@@ -231,14 +231,14 @@ pub const CFGREG_RD_CNTL: u64 = 0xFFB1_2058;
 /// wrong answer. Re-derive on silicon.
 pub const CFGREG_RDDATA: u64 = 0xFFB1_2078;
 
-/// `RISCV_DEBUG_REG_SOFT_RESET_0` (`SoftReset.md:6-8`).
+/// `RISCV_DEBUG_REG_SOFT_RESET_0` (`SoftReset.md`).
 ///
 /// There are no atomic bit operations on this register: every change is a
 /// read-modify-write, and software must provide its own mutual exclusion
-/// (`SoftReset.md:3-4`).
+/// (`SoftReset.md`).
 pub const SOFT_RESET_0: u64 = 0xFFB1_21B0;
 
-/// `RISCV_DEBUG_REG_DISABLE_RESET` (`SoftReset.md:42-54`).
+/// `RISCV_DEBUG_REG_DISABLE_RESET` (`SoftReset.md`).
 ///
 /// Bits 0/2/4 suppress the local-data-RAM zeroing for T0/T1/T2, 6/7 for B, 8/9 for
 /// NC. Only needed when staging data into local RAM over the NoC, which the
@@ -256,7 +256,7 @@ pub const NCRISC_RESET_PC_OVERRIDE: u64 = 0xFFB1_223C;
 
 /// `SemaphoreAccess[i]` at `PC_BUF_BASE + 4 * PC_BUF_SEMAPHORE_BASE`, in the
 /// address space of RISC-V T0, T1 and T2 only (`SyncUnit.md`, "RISCV access to
-/// semaphores"; `BabyRISCV/README.md:128`): a load reads semaphore `i`'s value,
+/// semaphores"; `BabyRISCV/README.md`): a load reads semaphore `i`'s value,
 /// a store of an even value posts it (`SEMPOST`), of an odd one gets it
 /// (`SEMGET`) -- atomically, and without queueing behind the Tensix thread.
 pub const SEMAPHORE_ACCESS: u64 = 0xFFE8_0020;
@@ -310,15 +310,15 @@ pub mod timestamper {
 }
 
 /// First byte of the NoC-visible local-data-RAM aperture
-/// (`BabyRISCV/README.md:109`).
+/// (`BabyRISCV/README.md`).
 pub const LOCAL_DATA_RAM_NOC_BASE: u64 = 0xFFB1_4000;
-/// One past its last byte (`README.md:116`).
+/// One past its last byte (`README.md`).
 pub const LOCAL_DATA_RAM_NOC_END: u64 = 0xFFB1_E000;
 /// Address space each core is given inside it.
 pub const LOCAL_DATA_RAM_NOC_STRIDE: u64 = 0x2000;
 
 /// How long the local data RAM spends zeroing itself after reset is released
-/// (`BabyRISCV/README.md:152`).
+/// (`BabyRISCV/README.md:297`).
 ///
 /// The core's own accesses stall automatically for the duration. **NoC accesses do
 /// not**: staging `.data` or a stack over the NoC inside this window is silently
@@ -327,13 +327,13 @@ pub const LOCAL_DATA_RAM_NOC_STRIDE: u64 = 0x2000;
 pub const LOCAL_RAM_ZEROING_CYCLES: u32 = 2048;
 
 /// Pushing a Tensix instruction: a `sw` of the instruction word to this address
-/// (`PushTensixInstruction.md:5-9`).
+/// (`PushTensixInstruction.md:7-11`).
 ///
 /// From T0/T1/T2 this feeds that core's own Tensix thread, before the MOP expander.
 /// From B it feeds thread 0 *after* the expander.
 pub const INSTRN_BUF_BASE: u64 = 0xFFE4_0000;
 /// B → Tensix thread 1. **Storing here from T0/T1/T2 hangs the RISCV**
-/// unrecoverably (`PushTensixInstruction.md:8`).
+/// unrecoverably (`PushTensixInstruction.md:10`).
 pub const INSTRN1_BUF_BASE: u64 = 0xFFE5_0000;
 /// B → Tensix thread 2. Same hazard as [`INSTRN1_BUF_BASE`].
 pub const INSTRN2_BUF_BASE: u64 = 0xFFE6_0000;
@@ -388,7 +388,7 @@ impl TensixThread for Thread2 {
 /// two entries that hang the core unrecoverably.
 ///
 /// RISCV NC deliberately does not implement this trait: it cannot push at all
-/// (`PushTensixInstruction.md:3`).
+/// (`PushTensixInstruction.md:5`).
 ///
 /// ```
 /// # use tt_isa::tensix::{PushCore, RiscvT1};
@@ -433,7 +433,7 @@ impl PushCore for RiscvT2 {
 /// Which buffer address reaches thread `Th` from this core.
 ///
 /// **This trait exists to make a hang unrepresentable.** The table in
-/// `PushTensixInstruction.md:5-9` is:
+/// `PushTensixInstruction.md:7-11` is:
 ///
 /// | Store address | B | T0 | T1 | T2 |
 /// |---|---|---|---|---|
@@ -503,7 +503,7 @@ impl PushesTo<Thread2> for RiscvT2 {
 }
 
 /// Base of the PCBuf / Manual TTSync / Tensix semaphore region
-/// (`BabyRISCV/README.md:126-128`).
+/// (`BabyRISCV/README.md`).
 pub const PC_BUF_BASE: u64 = 0xFFE8_0000;
 
 /// Loading from here blocks until the Tensix coprocessor has finished every
@@ -512,7 +512,7 @@ pub const PC_BUF_BASE: u64 = 0xFFE8_0000;
 /// This is the only way for a core to wait for its own pushed instructions before
 /// reading `Dst`: a push counts as processed once it reaches a FIFO, not once it
 /// executes, and Auto TTSync explicitly does not cover `Dst`
-/// (`AutoTTSync.md:56-65`).
+/// (`AutoTTSync.md:58-67`).
 pub const COPROCESSOR_DONE_CHECK: u64 = PC_BUF_BASE + 0x04;
 
 /// Loading from here blocks until it is safe to change this thread's MOP Expander
@@ -520,7 +520,7 @@ pub const COPROCESSOR_DONE_CHECK: u64 = PC_BUF_BASE + 0x04;
 pub const MOP_EXPANDER_DONE_CHECK: u64 = PC_BUF_BASE + 0x08;
 
 /// `TENSIX_MOP_CFG_BASE`: the issuing core's thread's nine `MopCfg` words
-/// (`BabyRISCV/README.md:120`, `MOPExpander.md` "Configuration"), in RISC-V
+/// (`BabyRISCV/README.md`, `MOPExpander.md` "Configuration"), in RISC-V
 /// T0, T1 and T2 only. **Write-only**: a load is `UndefinedBehavior`. Write
 /// only once [`MOP_EXPANDER_DONE_CHECK`] says no expansion is in progress.
 pub const MOP_CFG_BASE: u64 = 0xFFB8_0000;
@@ -564,12 +564,12 @@ const _: () = assert!(COPROCESSOR_DONE_CHECK < PC_BUF_HAZARD_END);
 const _: () = assert!(MOP_EXPANDER_DONE_CHECK < PC_BUF_HAZARD_END);
 
 /// Tensix backend configuration — `Config`, `ConfigDualWrite` and `ThreadConfig`,
-/// mapped one after the other (`BabyRISCV/README.md:135`).
+/// mapped one after the other (`BabyRISCV/README.md:271`).
 ///
 /// See [`crate::cfg`] for the field table and the address arithmetic.
 pub const TENSIX_CFG_BASE: u64 = 0xFFEF_0000;
 
-/// Tensix `Dst`, mapped into T0/T1/T2's address space (`Dst.md:105`).
+/// Tensix `Dst`, mapped into T0/T1/T2's address space (`Dst.md`).
 /// Unmapped for B and NC, and **not reachable over the NoC** — which is why reading
 /// a compute result requires a core to copy it into L1 first.
 pub const DST_BASE: u64 = 0xFFBD_8000;
@@ -637,7 +637,7 @@ mod tests {
                 core.name()
             );
             for bit in [ram, dr] {
-                // SoftReset.md:54: bits >= 10 have no effect.
+                // SoftReset.md: bits >= 10 have no effect.
                 assert!(bit < 10, "{} names bit {bit}", core.name());
                 assert_eq!(mask & (1 << bit), 0, "{} reuses bit {bit}", core.name());
                 mask |= 1 << bit;
@@ -687,7 +687,7 @@ mod tests {
             assert_eq!(mask & m, 0, "{} reuses a reset bit", core.name());
             mask |= m;
         }
-        // SoftReset.md:110 names RISCV_SOFT_RESET_0_BRISC / _TRISCS / _NCRISC.
+        // SoftReset.md names RISCV_SOFT_RESET_0_BRISC / _TRISCS / _NCRISC.
         assert_eq!(Core::B.soft_reset_mask(), 1 << 11);
         let triscs =
             Core::T0.soft_reset_mask() | Core::T1.soft_reset_mask() | Core::T2.soft_reset_mask();
@@ -800,7 +800,7 @@ mod tests {
     }
 
     /// The buffer address for each legal `(core, thread)` pair, against the table in
-    /// `PushTensixInstruction.md:5-9`.
+    /// `PushTensixInstruction.md:7-11`.
     ///
     /// The illegal pairs are asserted by absence -- `PushesTo` has six impls and the
     /// table has six non-hanging cells -- and by the `compile_fail` examples on

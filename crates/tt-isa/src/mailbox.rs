@@ -86,7 +86,7 @@ pub mod trace_word {
 /// never does.
 ///
 /// Silicon needs no flow control -- a push into a full FIFO stalls the pushing
-/// core until there is room (`PushTensixInstruction.md:11`). ttsim does not
+/// core until there is room (`PushTensixInstruction.md:15`). ttsim does not
 /// model that stall: the push is fatal (`tensix_push_inst_fifo: pipe N inst
 /// fifo full`, divergence row 55), and a thread blocked on another -- an
 /// unpacker waiting for the Matrix Unit to hand a bank back -- reaches it as
@@ -122,7 +122,7 @@ pub const ACK: u64 = MAILBOX_BASE + 0x3C;
 pub const PROGRAM_ADDR: u64 = MAILBOX_BASE + 0x40;
 
 /// The [`PUSH_WINDOW`] the host uses on the simulator: well under the 28
-/// instructions the first frontend FIFO holds (`PushTensixInstruction.md:15`).
+/// instructions the first frontend FIFO holds (`PushTensixInstruction.md`).
 pub const SIM_PUSH_WINDOW: u32 = 16;
 
 /// Non-zero: before pushing, the runner releases every Tensix semaphore a
