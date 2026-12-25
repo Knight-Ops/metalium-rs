@@ -56,6 +56,7 @@ pub mod residency;
 pub mod route;
 pub mod runtime;
 pub mod sandwich;
+mod scratch;
 pub mod session;
 pub mod sfpu;
 pub mod shard;

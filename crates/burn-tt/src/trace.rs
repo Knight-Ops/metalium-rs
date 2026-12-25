@@ -314,6 +314,12 @@ enum Pass {
     Cached(u64),
 }
 
+/// Whether a device's traces share their scratch where they reuse it (`Session::set_scratch_sharing`):
+/// yes, unless `TT_SCRATCH_SHARING=0`.
+pub(crate) fn shares_scratch() -> bool {
+    std::env::var("TT_SCRATCH_SHARING").map_or(true, |v| v != "0")
+}
+
 impl TracedInference {
     /// Capture inference over arbitrary inputs and outputs.
     pub fn capture(
@@ -471,6 +477,8 @@ impl TracedInference {
     ///   and captures ([`crowded_graphs`]). Seen on Qwen4's traced selection past 2,051 tokens:
     ///   refused at 245,504 of unit 0's 245,760 bytes, it fits spread (`docs/plans/qwen4-loop.md`
     ///   6.9). Captures that fit stay unspread: spread, Qwen4's decode step is 0.58% slower.
+    /// - tensors that outlive it lay in the scratch it shared with the device's other traces
+    ///   ([`TtError::Outlived`]): the next capture keeps them out of it.
     fn capture_pass_packed(
         inputs: &[&TtTensor],
         state: &[&TtTensor],
@@ -482,9 +490,23 @@ impl TracedInference {
             .first()
             .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
             .device;
+        server::run(device, |e, _| e.set_scratch_sharing(shares_scratch()));
+        let taken = Self::capture_pass_again(device, inputs, state, f, pass, key);
+        server::run_if_attached(device, |e, _| e.set_scratch_sharing(false));
+        taken
+    }
+
+    fn capture_pass_again(
+        device: TtDevice,
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        f: &mut impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+        mut pass: Pass,
+        key: u64,
+    ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
         // The refused capture's own failures (the op refused, and any after it) are forgotten
         // with it (`capture_pass`): the retry takes the whole graph again.
-        let (mut cleared, mut spread) = (false, false);
+        let (mut cleared, mut spread, mut outlived) = (false, false, 0);
         loop {
             let before = server::run(device, |_, ids| ids.first_failure());
             match Self::capture_pass(inputs, state, &mut *f, pass) {
@@ -522,6 +544,19 @@ impl TracedInference {
                         detail,
                     );
                     crowded_graphs().insert(key);
+                }
+                Err(e) if outlived < 4 && matches!(e.root(), TtError::Outlived { .. }) => {
+                    outlived += 1;
+                    crate::startup::note(
+                        "capture refused: outlived",
+                        std::time::Duration::ZERO,
+                        e.to_string(),
+                    );
+                    // Its plan held, and is kept under its key.
+                    if let Pass::Planned(key) = pass {
+                        pass = Pass::Cached(key);
+                    }
+                    server::run(device, move |_, ids| ids.forget_failures_since(before));
                 }
                 // Refused for good: by name, with what can be done, whoever unwraps it.
                 Err(cause)

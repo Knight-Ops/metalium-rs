@@ -5284,6 +5284,16 @@ where
         }
         Ok(())
     }
+    fn set_scratch_sharing(&mut self, on: bool) {
+        for c in 0..2 {
+            self.mesh.card(c).set_scratch_sharing(on);
+        }
+    }
+    fn keep_past_capture(&mut self, on: bool) {
+        for c in 0..2 {
+            self.mesh.card(c).keep_past_capture(on);
+        }
+    }
     fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
         for c in 0..2 {
             self.mesh.card(c).set_spread_capture(on);
