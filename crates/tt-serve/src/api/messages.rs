@@ -366,7 +366,13 @@ fn reason(end: &End) -> &'static str {
 }
 
 fn usage(used: Used) -> Value {
-    json!({"input_tokens": used.prompt, "output_tokens": used.completion})
+    // This API counts what was read apart from what an earlier prompt left.
+    json!({
+        "input_tokens": used.prompt - used.cached,
+        "cache_read_input_tokens": used.cached,
+        "cache_creation_input_tokens": 0,
+        "output_tokens": used.completion,
+    })
 }
 
 /// An event whose name is its data's `type`.

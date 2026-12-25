@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -47,6 +48,7 @@ struct Counts {
     waiting: usize,
     replying: usize,
     prompt_tokens: u64,
+    cached_tokens: u64,
     reply_tokens: u64,
     /// Replies whose first token came within each of [`BOUNDS`], and all of them.
     first: [u64; BOUNDS.len()],
@@ -112,6 +114,7 @@ impl Watch {
             rx,
             counts: self.counts.clone(),
             prompt,
+            cached: Arc::default(),
             reply: 0,
             begun: Instant::now(),
             first: None,
@@ -165,6 +168,14 @@ impl Watch {
             help,
             &one(c.prompt_tokens as f64),
         );
+        let help =
+            "Tokens of the prompts that were not read again: an earlier one began with them.";
+        say(
+            "cached_tokens_total",
+            "counter",
+            help,
+            &one(c.cached_tokens as f64),
+        );
         let help = "Tokens of the replies.";
         say(
             "reply_tokens_total",
@@ -201,6 +212,8 @@ pub struct Running {
     rx: UnboundedReceiver<Event>,
     counts: Arc<Mutex<Counts>>,
     prompt: usize,
+    /// Those of the prompt that were not read again, once the engine has said.
+    cached: Arc<AtomicUsize>,
     reply: usize,
     begun: Instant,
     first: Option<Instant>,
@@ -210,6 +223,16 @@ pub struct Running {
 }
 
 impl Running {
+    /// Where the engine says how much of the prompt it goes on from ([`crate::engine::Job::cached`]).
+    pub fn told(&self) -> Arc<AtomicUsize> {
+        self.cached.clone()
+    }
+
+    /// The prompt's tokens that were not read again.
+    pub fn cached(&self) -> usize {
+        self.cached.load(Ordering::Relaxed)
+    }
+
     /// The request's next event. A reply that only repeats itself ends here, as one of full length.
     pub async fn recv(&mut self) -> Option<Event> {
         let event = self.rx.recv().await;
@@ -222,6 +245,7 @@ impl Running {
                 c.reply_tokens += 1;
                 if self.first.is_none() {
                     self.first = Some(now);
+                    c.cached_tokens += self.cached.load(Ordering::Relaxed) as u64;
                     c.waiting -= 1;
                     c.replying += 1;
                     let took = (now - self.begun).as_secs_f64();
@@ -268,8 +292,9 @@ impl Drop for Running {
         drop(c);
         let ms = 1e3 * writing / self.reply.saturating_sub(1).max(1) as f64;
         eprintln!(
-            "tt-serve: {how}: {} tokens in, {} out; the first after {:.1} s, then {ms:.1} ms each",
+            "tt-serve: {how}: {} tokens in ({} of them kept from before), {} out; the first after {:.1} s, then {ms:.1} ms each",
             self.prompt,
+            self.cached(),
             self.reply,
             total - writing
         );

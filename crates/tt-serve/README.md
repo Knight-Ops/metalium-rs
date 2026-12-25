@@ -12,8 +12,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
 
-It listens once the model is loaded and its traces are built: about 2 minutes for SmolLM2-1.7B, 5 (its choices and
-plans cached) to 9 for Qwen4 at 128k, 15 for Inkling, 25 for Muse Glimmer at 256k. It holds its cards for as long as
+It serves once the model is loaded and its traces are built: about 2 minutes for SmolLM2-1.7B, 5 (its choices and
+plans cached) to 9 for Qwen4 at 128k, 15 for Inkling, 25 for Muse Glimmer at 256k. Until then it answers every request
+with 503 and `retry-after`, so an open port does not mean that it is ready: ask `/health` for a 200. It holds its cards for as long as
 it runs, and knows nothing of other programs' locks on them.
 
 ## Models
@@ -190,7 +191,7 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 
 | Route | |
 |---|---|
-| `GET /health` | `ok`, once it listens |
+| `GET /health` | `ok` once it serves; until then 503 and `{"status": "loading", "model": .., "seconds": ..}`, where every other route has an error of code `model_loading` |
 | `GET /metrics` | counts in Prometheus' format |
 | `GET /v1/models` | the model and its context (`max_model_len`) |
 | `POST /v1/chat/completions` | OpenAI's Chat Completions |
@@ -248,20 +249,23 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
   the earlier messages unchanged.
 - **What the cards drop comes back from the host's memory** without being read again. Every prompt's new chunks are
   also copied there as they are read; `--keep-host` GB of room, by default a quarter of what is available.
+- **How much was not read again** is in a reply's usage: `prompt_tokens_details.cached_tokens` (Chat Completions),
+  `input_tokens_details.cached_tokens` (Responses), `cache_read_input_tokens` (Messages, whose `input_tokens` leaves
+  them out).
 - **A prompt whose client has left is read no further.** What was read is kept, so the same prompt asked again goes on
   from there.
 - **A reply that repeats itself**, the same up to 256 tokens 8 times over and for at least 2,048 tokens, is ended as
   one of full length.
 - **An agent that goes round in a circle** (the same calls in a row with the same results) is named in the log at 4
   times, 8, 16 and so on. With `--same-calls <n>` its request is refused from the n-th on, which ends the agent's run.
-- **What it is doing:** a line on standard error as each request ends (how, tokens in and out, seconds to the first,
+- **What it is doing:** a line on standard error as each request ends (how, tokens in, cached and out, seconds to the first,
   milliseconds a token; never its text), and `/metrics`, each name after `tt_serve_`:
 
   | Metric | |
   |---|---|
   | `requests_total{end=..}`, `refused_total`, `repeated_calls_total` | requests by how they ended (`left`: its client went), those the queue refused, circles found |
   | `waiting`, `replying` | requests before and after their first token |
-  | `prompt_tokens_total`, `reply_tokens_total`, `reply_seconds_total` | |
+  | `prompt_tokens_total`, `cached_tokens_total`, `reply_tokens_total`, `reply_seconds_total` | |
   | `first_token_seconds` | a histogram |
   | `silent_seconds` | grows while the engine sends nothing with requests to serve: a long prompt, or a hang |
 

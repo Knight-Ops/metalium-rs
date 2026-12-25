@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use burn_tt::Topology;
 use tt_models::quant::Format;
-use tt_serve::api::{router, serve, AppState};
+use tt_serve::api::{open, router, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
@@ -323,6 +323,8 @@ fn run(args: Args) -> Result<(), String> {
         args.config.max_len
     );
     let stop = Stop::on_signals(args.grace)?;
+    // Before the minutes of loading: an address in use is found now, and clients are told to wait.
+    let open = open(args.bind, stop.clone(), model.name())?;
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
             eprintln!("tt-serve: stopped before it served: {e}");
@@ -369,7 +371,7 @@ fn run(args: Args) -> Result<(), String> {
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
-        stop: stop.clone(),
+        stop,
         watch: Watch::new(args.limits),
     });
     let mut routes = router(state);
@@ -383,7 +385,7 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(key) = args.key {
         routes = service::guarded(routes, key);
     }
-    serve(args.bind, routes, engine.thread, stop)
+    open.serve(routes, engine.thread)
 }
 
 #[cfg(test)]

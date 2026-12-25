@@ -110,7 +110,6 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
 - [ ] `presence_penalty` for Qwen4 (its model card recommends 1.5 without thinking), and log probabilities.
-- [ ] `/health` while a model loads; a metric for how much of a prompt was kept.
 - [ ] A silicon gate for Qwen3.5-4B served; `tt-serve-switch` timed with real models.
 
 ## Startup and traces
