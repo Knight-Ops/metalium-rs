@@ -963,7 +963,7 @@ fn qwen4_four_layers_build_as_two_stages_on_dummy_cards() {
 }
 
 /// Three conversations in slots, two of them in the pipeline at once, against each decoded alone where it
-/// was read: the same tokens, drawn from logits a bit's difference would move, whoever shares the pipeline,
+/// was read: the same drawn tokens, whoever shares the pipeline,
 /// leaves it between its two stages or takes a slot another left.
 #[test]
 fn a_pipeline_s_slots_decode_as_each_alone() {
@@ -973,34 +973,47 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
             .collect()
     };
-    let prompts = [ids(70, 1), ids(33, 9), ids(5, 20), ids(64, 31)];
+    let mut prompts = vec![ids(70, 1), ids(33, 9), ids(5, 20), ids(64, 31)];
     const NEW: usize = 7;
-    let drawn = Sampler::Sample {
-        temperature: 2.0,
-        top_k: None,
-        top_p: None,
-        seed: 0,
-    };
-    let samplers = [&drawn, &Sampler::Greedy, &drawn, &drawn];
-    let mut want = Vec::new();
+    let mut want: Vec<Vec<i32>> = Vec::new();
     with_mesh_pair(Config::default(), |d| {
         let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let drawn;
         {
             let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
-            for (i, p) in prompts.iter().enumerate() {
-                let mut draws = Draws::new(i as u64);
+            // The same draws for every conversation, so that only what a slot holds tells them apart, at a
+            // temperature where the draws still move the choice.
+            let logits = g.prefill(&prompts[0]).unwrap();
+            let mean = logits.iter().sum::<f32>() / VOCAB as f32;
+            let var = logits.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / VOCAB as f32;
+            drawn = Sampler::Sample {
+                temperature: var.sqrt() / 4.0,
+                top_k: None,
+                top_p: None,
+                seed: 0,
+            };
+            let alone = |p: &[i32]| {
+                let mut draws = Draws::new(0);
                 let mut out = vec![g.prefill_token(p).unwrap()];
                 for n in 0..NEW {
                     let logits = g.decode(out[n], p.len() + n).unwrap();
-                    out.push(choose_on_host(&[&logits], samplers[i], draws.uniform()) as i32);
+                    out.push(choose_on_host(&[&logits], &drawn, draws.uniform()) as i32);
                 }
-                want.push(out);
-            }
+                out
+            };
+            want.extend(prompts.iter().map(|p| alone(p)));
+            // The first conversation's next turn: its prompt, three tokens of its reply and more.
+            prompts.push([&prompts[0][..], &want[0][..3], &ids(20, 44)].concat());
+            want.push(alone(&prompts[4]));
         }
-        assert!(
-            (0..4).all(|i| (0..i).all(|j| want[i] != want[j])),
-            "{want:?}: a slot's tokens would not say whose they are"
-        );
+        // Each reply says whose it is, and which of its tokens each is.
+        for (i, out) in want.iter().enumerate() {
+            let kinds: std::collections::BTreeSet<_> = out.iter().collect();
+            assert!(
+                kinds.len() > NEW / 2 && !want[..i].contains(out),
+                "{want:?}"
+            );
+        }
         let g = TracedPipeline::<_, TtBackend>::with_slots([&m[0], &m[1]], &kept_shapes(), d, 3);
         let g = g.unwrap();
         // Which prompt each slot holds, and its tokens.
@@ -1008,7 +1021,7 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
         let take = |slot: usize, i: usize| {
             let first = g.prefill_on(&prompts[i], 0, Some((&Sampler::Greedy, &mut Draws::new(0))));
             g.commit(slot).unwrap();
-            Some((i, vec![first.unwrap().unwrap()], Draws::new(i as u64)))
+            Some((i, vec![first.unwrap().unwrap()], Draws::new(0)))
         };
         let step = |held: &mut [Option<(usize, Vec<i32>, Draws)>; 3]| {
             let fed = held.each_ref().map(|h| {
@@ -1017,7 +1030,7 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             });
             let mut picks: Vec<_> = held
                 .iter_mut()
-                .map(|h| h.as_mut().map(|(i, _, draws)| (samplers[*i], draws)))
+                .map(|h| h.as_mut().map(|(_, _, draws)| (&drawn, draws)))
                 .collect();
             let next = g.step_slots(&fed, &mut picks).unwrap();
             drop(picks);
@@ -1031,7 +1044,7 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
         let right = |held: &[Option<(usize, Vec<i32>, Draws)>; 3]| {
             held.iter()
                 .flatten()
-                .all(|(i, out, _)| out[..] == want[*i][..out.len()])
+                .all(|(i, out, _)| out.iter().zip(&want[*i]).all(|(a, b)| a == b))
         };
         // One alone takes two calls a token.
         held[0] = take(0, 0);
@@ -1065,12 +1078,31 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             step(&mut held);
         }
         assert!(right(&held), "{held:?} for {want:?}");
+        // A next turn goes on from what its slot was left with, though other prompts were read since.
+        held = [take(0, 0), take(1, 3), None];
+        for _ in 0..8 {
+            step(&mut held);
+        }
+        assert_eq!([63, 64, 73].map(|n| g.resumes_slot(0, n)), [32, 64, 64]);
+        g.reload(0, 64).unwrap();
+        let first = (&Sampler::Greedy, &mut Draws::new(0));
+        let first = g.prefill_on(&prompts[4][64..], 64, Some(first));
+        g.commit(0).unwrap();
+        held[0] = Some((4, vec![first.unwrap().unwrap()], Draws::new(0)));
+        for _ in 0..8 {
+            step(&mut held);
+        }
+        assert!(right(&held), "{held:?} for {want:?}");
+        println!("{want:?}");
         // The control: a slot that is not given its prompt goes on from the one before it.
         g.prefill_on(&prompts[1], 0, None).unwrap();
-        let mut wrong = [None, None, Some((1, vec![want[1][0]], Draws::new(1)))];
+        let mut wrong = [None, None, Some((1, vec![want[1][0]], Draws::new(0)))];
         for _ in 0..2 * NEW {
             step(&mut wrong);
         }
-        assert!(!right(&wrong), "a slot left with another's prompt");
+        assert!(
+            !right(&wrong),
+            "a slot left with another's prompt: {wrong:?}"
+        );
     });
 }

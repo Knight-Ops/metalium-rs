@@ -206,7 +206,7 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
         self.0.chunk_rows()
     }
 
-    fn turn_rows(&self) -> usize {
+    fn turn_rows(&self, _decoding: bool) -> usize {
         self.0.turn_rows()
     }
 
@@ -255,6 +255,110 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
             draws: &mut *pick.draws,
         };
         Ok(vec![vec![self.0.next(tokens[0], positions[0], pick)?]])
+    }
+}
+
+/// A layer pipeline of several slots (`TracedPipeline::with_slots`), two of them in it at once.
+pub struct Overlapped<'p, 'm, M: FixedShapeDecoder<B>, B: TracedBackend>(
+    pub &'p TracedPipeline<'m, M, B>,
+);
+
+/// The chunks of a prompt read in one turn beside replies: together they overlap on the two cards, all
+/// but the first's and the last's halves, and a reply waits for them all.
+const TURN_CHUNKS: usize = 4;
+
+impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_, '_, M, B> {
+    fn slots(&self) -> usize {
+        self.0.slots()
+    }
+
+    fn max_len(&self) -> usize {
+        self.0.max_len()
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.0.shapes().largest_chunk()
+    }
+
+    fn turn_rows(&self, decoding: bool) -> usize {
+        match decoding {
+            true => TURN_CHUNKS * self.chunk_rows(),
+            false => usize::MAX,
+        }
+    }
+
+    fn resumes(&self, _held: usize, common: usize) -> usize {
+        self.0.resumes(common)
+    }
+
+    fn keeps_slots(&self) -> bool {
+        true
+    }
+
+    fn resumes_slot(&self, slot: usize, _held: usize, common: usize) -> usize {
+        self.0.resumes_slot(slot, common)
+    }
+
+    fn reload(
+        &self,
+        slot: usize,
+        _held: usize,
+        _staging: usize,
+        at: usize,
+    ) -> Result<(), GenerateError> {
+        self.0.reload(slot, at)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(
+        &self,
+        _staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        self.0.recall(prompt, common)
+    }
+
+    fn chunk(
+        &self,
+        _staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.0
+            .prefill_on(tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn commit(&self, _staging: usize, slot: usize, _len: usize) -> Result<(), GenerateError> {
+        self.0.commit(slot)
+    }
+
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let fed: Vec<_> = tokens
+            .iter()
+            .copied()
+            .zip(positions.iter().copied())
+            .collect();
+        // An idle slot is fed nothing: what it holds stays as it is.
+        let fed: Vec<_> = fed
+            .iter()
+            .zip(&*picks)
+            .map(|(&f, p)| p.is_some().then_some(f))
+            .collect();
+        let mut picks: Vec<_> = picks
+            .iter_mut()
+            .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
+            .collect();
+        self.0.step_slots(&fed, &mut picks)
     }
 }
 

@@ -653,9 +653,19 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// As [`crate::generate::TracedGenerator::resumes`].
     pub fn resumes(&self, common: usize) -> usize {
+        self.resumes_lane(0, common)
+    }
+
+    /// [`Self::resumes`] for a prompt that begins with the first `common` tokens `slot` holds, once
+    /// [`Self::reload`] has copied them.
+    pub fn resumes_slot(&self, slot: usize, common: usize) -> usize {
+        self.resumes_lane(slot + 1, common)
+    }
+
+    fn resumes_lane(&self, lane: usize, common: usize) -> usize {
         let largest = self.shapes.largest_chunk();
         let [a, b] = [0, 1].map(|s| {
-            self.stages[s].lanes[0]
+            self.stages[s].lanes[lane]
                 .kept
                 .borrow()
                 .resumes(common, largest)
@@ -1072,7 +1082,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     }
 
     /// Copy the prompt just read ([`Self::prefill_on`]) into `slot`, on both cards: its rows and its
-    /// running state. What the slot held is gone.
+    /// running state, and where it can be gone on from ([`Self::reload`]). What the slot held is gone.
     pub fn commit(&self, slot: usize) -> Result<(), GenerateError> {
         let lane = slot + 1;
         // A pass of the sequence that was there may be between the stages: nobody waits for it.
@@ -1083,24 +1093,52 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let (Some(seen), None) = (read.seen.get(), read.pending.get()) else {
             return Err(GenerateError::Refused("no prompt read to its end".into()));
         };
-        let chunk = self.shapes.largest_chunk();
-        let chunks = history.len().div_ceil(chunk);
+        self.copy_rows([0, lane], history.len())?;
         for stage in &self.stages {
             let [from, to] = [&stage.lanes[0], &stage.lanes[lane]];
+            let mut rest = from.cache.running();
+            rest.extend(from.cache.passing());
+            let into: Vec<TtTensor> = rest.iter().map(|&i| to.set.state()[i].clone()).collect();
+            from.set.save_state(&rest, &into)?;
+        }
+        to.seen.set(Some(seen));
+        *to.history.lock().unwrap() = history;
+        Ok(())
+    }
+
+    /// The reverse of [`Self::commit`]: `slot`'s first `at` tokens, where [`Self::resumes_slot`] said,
+    /// where the next prompt is read, to go on from. The slot is left as it is.
+    pub fn reload(&self, slot: usize, at: usize) -> Result<(), GenerateError> {
+        let [from, to] = [&self.sequences[slot + 1], &self.sequences[0]];
+        to.leave();
+        to.history.lock().unwrap().clear();
+        let history = from.history.lock().unwrap();
+        if history.len() < at {
+            return Err(GenerateError::Refused(format!(
+                "position {at} of a slot of {} tokens",
+                history.len()
+            )));
+        }
+        self.copy_rows([slot + 1, 0], at)?;
+        *to.history.lock().unwrap() = history[..at].to_vec();
+        Ok(())
+    }
+
+    /// The rows of the first `positions` positions of a lane's caches, whole chunks of them, and its
+    /// kept running states, copied to another's. On an error nothing says what that one holds.
+    fn copy_rows(&self, [from, to]: [usize; 2], positions: usize) -> Result<(), GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        for stage in &self.stages {
+            let [from, to] = [&stage.lanes[from], &stage.lanes[to]];
+            to.kept.borrow_mut().forget();
             let shapes = PageShapes::of::<B, _>(&from.cache, chunk).ok_or_else(|| {
                 GenerateError::Refused(format!(
                     "caches whose {chunk} positions are not whole tiles"
                 ))
             })?;
-            shapes.copy_prefix(&from.set, &to.set, chunks)?;
-            let mut rest = from.cache.running();
-            rest.extend(from.cache.passing());
-            let into: Vec<TtTensor> = rest.iter().map(|&i| to.set.state()[i].clone()).collect();
-            from.set.save_state(&rest, &into)?;
-            to.kept.borrow_mut().forget();
+            shapes.copy_prefix(&from.set, &to.set, positions.div_ceil(chunk))?;
+            to.kept.borrow_mut().copy(&from.kept.borrow())?;
         }
-        to.seen.set(Some(seen));
-        *to.history.lock().unwrap() = history;
         Ok(())
     }
 

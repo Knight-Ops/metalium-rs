@@ -97,9 +97,10 @@ pub trait SlotDecoder {
     fn chunk_rows(&self) -> usize;
     /// The most prompt tokens [`Self::chunk`] is given in one call, a multiple of
     /// [`Self::chunk_rows`]: one chunk, the default, lets the other requests and a client that left be
-    /// seen between any two. A decoder of one slot whose chunks gain by being given together takes
-    /// more; `usize::MAX` is the whole prompt.
-    fn turn_rows(&self) -> usize {
+    /// seen between any two. A decoder whose chunks gain by being given together takes more, the more
+    /// where no reply is `decoding` meanwhile; `usize::MAX` is the whole prompt.
+    fn turn_rows(&self, decoding: bool) -> usize {
+        let _ = decoding;
         self.chunk_rows()
     }
     /// Prompts that can be part-way through prefill at once; at least 1. One is enough. A second,
@@ -542,7 +543,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
 
     fn prefill_chunk(&mut self, staging: usize, mut p: Prefill) {
         let n = p.request.prompt.len();
-        let end = n.min(p.at.saturating_add(self.decoder.turn_rows()));
+        let end = n.min(p.at.saturating_add(self.decoder.turn_rows(self.decoding())));
         let tokens = p.request.prompt[p.at..end].to_vec();
         let last = (end == n).then(|| p.request.pick());
         let is_last = last.is_some();
