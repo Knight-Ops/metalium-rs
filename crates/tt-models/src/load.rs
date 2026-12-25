@@ -298,6 +298,14 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
         let joined = self.path.join(".");
         let file_name = (self.name)(&joined);
+        if let Err(e) = burn_tt::may_build() {
+            let e = e.to_string();
+            // Once, not for every tensor that is left.
+            if self.problems.last() != Some(&e) {
+                self.problems.push(e);
+            }
+            return param;
+        }
         // The container a field is entered with is the struct that holds it.
         let transposed = self.path.last().is_some_and(|f| f == "weight")
             && self

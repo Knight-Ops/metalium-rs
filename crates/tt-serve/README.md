@@ -103,7 +103,8 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   to finish (`--grace <seconds>`), then ends them with an error; a second signal ends them at once. It then closes the cards
   and exits, which waits for the card call under way: a long prompt on a one-request model is one call, up to minutes. **Do not
   `kill -9` it**, and give a supervisor a stop timeout that covers this: a process killed with its cards open can leave them needing a
-  reset. Stopped while a model loads, it exits once the model is loaded.
+  reset. Stopped while a model loads, it exits after the step under way (a trace, a
+  tensor); Muse Glimmer's weights are read to their end first.
 - **If a card is lost the server exits** with an error (status 1), after failing every request it holds: an error of the
   device stays until a new process attaches it. Run it under something that starts it again; it listens once its traces
   are built.
