@@ -44,8 +44,10 @@ const CACHE: usize = 576;
 const OWN: usize = 64;
 const T: usize = 64;
 const HEADS: usize = 3;
-/// The column of the cache's bias each of the two chains takes: of either face, of either tile.
-const ONE: [usize; 2] = [1, 32 + 21];
+/// The column of the cache's bias each of the two rows of chains takes, of either face: of either
+/// tile, where each unit reads the bias itself, and of one, where it is shared with the keys.
+const APART: [usize; 2] = [1, 32 + 21];
+const TOGETHER: [usize; 2] = [1, 21];
 const BUDGET: u64 = 200_000_000;
 
 fn values(seed: u64, n: usize, amplitude: f32) -> Vec<f32> {
@@ -83,6 +85,8 @@ struct Operands {
     k: Vec<f32>,
     v: Vec<f32>,
     seen: Vec<bool>,
+    /// [`APART`] or [`TOGETHER`].
+    one: [usize; 2],
 }
 
 fn operands() -> Operands {
@@ -103,6 +107,7 @@ fn operands() -> Operands {
         k: values(2, keys * D, 1.0),
         v: values(3, keys * DV, 2.0),
         seen,
+        one: APART,
     }
 }
 
@@ -206,7 +211,7 @@ fn with_op<T: tt_device::Transport, R>(
     let one: Vec<f32> = bias(0..CACHE, 1)
         .iter()
         .flat_map(|&b| {
-            (0..64).map(move |c| match ONE.contains(&c) {
+            (0..64).map(move |c| match x.one.contains(&c) {
                 true => b,
                 false => beside_it[c % 4],
             })
@@ -241,7 +246,7 @@ fn with_op<T: tt_device::Transport, R>(
                 v: [key, 0],
                 bias: [key, col],
             };
-            let cache = (0..CACHE).step_by(lb).map(|c| block(0, c, ONE[r]));
+            let cache = (0..CACHE).step_by(lb).map(|c| block(0, c, x.one[r]));
             let own = (0..OWN).step_by(lb).map(|c| block(1, c, 32 * r));
             Chain {
                 q: rows.clone(),
@@ -288,9 +293,9 @@ fn credits<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u32> {
 
 /// Six chains of a head each, cut in two, on twelve units: a piece's six units read the same keys, a
 /// group of four and one of two.
-fn check_groups<T: tt_device::Transport>(s: &mut Session<T>) {
+fn check_groups<T: tt_device::Transport>(s: &mut Session<T>, one: [usize; 2]) {
     const LB: usize = 128;
-    let x = operands();
+    let x = Operands { one, ..operands() };
     let want = bits(&model(s, &x, Elem::BF16, [2, LB]));
     let run = |s: &mut Session<T>| {
         with_op(s, &x, Elem::BF16, [1, LB], |s, q, op| {
@@ -327,9 +332,9 @@ fn check_groups<T: tt_device::Transport>(s: &mut Session<T>) {
 
 /// The op between two others in a trace whose plan keeps tensors in L1: every replay is the eager
 /// result, units sharing as without a plan, and follows the trace's input.
-fn check_planned<T: tt_device::Transport>(s: &mut Session<T>, g: usize) {
+fn check_planned<T: tt_device::Transport>(s: &mut Session<T>, g: usize, one: [usize; 2]) {
     const LB: usize = 128;
-    let x = operands();
+    let x = Operands { one, ..operands() };
     let negated: Vec<f32> = x.q.iter().map(|q| -q).collect();
     let neg = tt_kernels::tensor::Eltwise {
         kind: tt_kernels::sfpu::ops::kind_sfpu::NEG,
@@ -465,9 +470,14 @@ fn model<T: tt_device::Transport>(
 }
 
 fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) {
-    let (x, masked) = (operands(), without_heaviest());
+    let (mut x, masked) = (operands(), without_heaviest());
     let [want, other] = [&x, &masked].map(exact);
-    for kv in [Elem::BF16, Elem::F32] {
+    for (kv, one) in [
+        (Elem::BF16, APART),
+        (Elem::BF16, TOGETHER),
+        (Elem::F32, TOGETHER),
+    ] {
+        x.one = one;
         let before = copies();
         let got = run(s, &x, kv, lb);
         assert!(copies() > before, "no unit shared its reads");
@@ -554,16 +564,18 @@ fn chains_in_many_pieces_are_their_model_bit_for_bit() {
 
 #[test]
 fn units_in_groups_of_four_are_the_model_and_a_bad_copy_is_not() {
-    // The function itself is not general over the simulator's lifetime, as `on` asks.
-    #[allow(clippy::redundant_closure)]
-    on(12, |s| check_groups(s));
+    for one in [APART, TOGETHER] {
+        on(12, |s| check_groups(s, one));
+    }
 }
 
 #[test]
 fn a_planned_trace_shares_and_replays_the_eager_bits() {
     // Whole chains, the quotient in their lists; pieces and their merge, in groups of four.
-    on(2, |s| check_planned(s, HEADS));
-    on(12, |s| check_planned(s, 1));
+    for one in [APART, TOGETHER] {
+        on(2, |s| check_planned(s, HEADS, one));
+        on(12, |s| check_planned(s, 1, one));
+    }
 }
 
 /// `[n, l, kv d]` as each key/value head's rows, `[n, kv, l, d]`.

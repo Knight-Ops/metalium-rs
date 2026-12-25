@@ -839,6 +839,11 @@ fn binary_with(
 }
 
 /// A job of `kernels` in order, the first after `gather` and the last before `writes`.
+/// Its gather lists, by which `session::linked_groups` cuts a chain's blocks into lists: as many as the
+/// fullest unit's entries leave room for. The first block reads the queries too, and by the widest
+/// block a list would hold a third as many.
+pub(crate) const GATHER: &str = "bounded attention gather";
+
 fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job {
     let list = |what, entries| Step::List { what, entries };
     let last = kernels.len() - 1;
@@ -847,7 +852,7 @@ fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job 
     for (i, kernel) in kernels.into_iter().enumerate() {
         let read = gather.take().unwrap_or_default();
         let write = (i == last).then(|| writes.take()).flatten();
-        job.push(list("bounded attention gather", read));
+        job.push(list(GATHER, read));
         job.push(kernel);
         job.push(list("bounded attention scatter", write.unwrap_or_default()));
     }
@@ -1040,11 +1045,20 @@ fn halves_of(chains: &[Chain], units: usize, pipelined: bool) -> Vec<Vec<usize>>
     halves
 }
 
-/// What each unit reads of the keys and values. The bias is each unit's own to read.
-fn reads_of(chains: &[Chain], halves: &[Vec<usize>], units: usize) -> Vec<Reads> {
+/// What each unit reads of the keys and values, and of a bias where it is `shared`: any other is the
+/// unit's own to read.
+fn reads_of(
+    chains: &[Chain],
+    halves: &[Vec<usize>],
+    units: usize,
+    shared: impl Fn(&Block) -> Option<[usize; 2]>,
+) -> Vec<Reads> {
     let mut reads: Vec<Reads> = vec![Vec::new(); units.min(chains.len())];
     for (n, (chain, halves)) in chains.iter().zip(halves).enumerate() {
-        let same = |b: &Block| Block { bias: [0; 2], ..*b };
+        let same = |b: &Block| Block {
+            bias: shared(b).unwrap_or_default(),
+            ..*b
+        };
         reads[n % units].extend(chain.blocks.iter().map(same).zip(halves.iter().copied()));
     }
     reads
@@ -1320,8 +1334,17 @@ pub fn attention_bounded(
         let units = units.max(1);
         // Units that share are one linked op, whose jobs are all of as many kernels
         // (`session::linked_groups`): chains that are not are cut so, or nobody shares.
+        // The bias's tile where every row takes one column of it: read, and shared, with the keys it
+        // lies behind. A cache's is one tile column, so on one GDDR channel, whoever reads it. Where
+        // chains take columns of different tiles it is each unit's own, or fewer would share the keys.
+        let tile = |b: &Block| b.bias[1] / 32 * 32;
+        let is_one = |b: &Block| bias_of(&segments[b.segment]) == Bias::One;
+        let mut masks = chains.iter().flat_map(|c| &c.blocks).filter(|b| is_one(b));
+        let first = masks.next().map(tile);
+        let one_tile = masks.all(|b| Some(tile(b)) == first);
+        let one_column = |b: &Block| (one_tile && is_one(b)).then_some([b.bias[0], tile(b)]);
         let mut halves = halves_of(chains, units, pipelined);
-        let mut parts = parts(&reads_of(chains, &halves, units), tiles, SHARED);
+        let mut parts = parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
         let evened;
         let mut chains = chains;
         if parts.iter().any(|p| *p != Part::Alone) {
@@ -1330,7 +1353,8 @@ pub fn attention_bounded(
                     evened = cut;
                     chains = &evened;
                     halves = halves_of(chains, units, pipelined);
-                    parts = self::parts(&reads_of(chains, &halves, units), tiles, SHARED);
+                    parts =
+                        self::parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
                 }
                 None => parts.fill(Part::Alone),
             }
@@ -1368,17 +1392,22 @@ pub fn attention_bounded(
                     }
                 }
                 let mut own = Vec::new();
+                let mut keyed = Vec::new();
+                let with_keys = one_column(block).is_some();
                 if let Some((bias, _)) = s.bias {
                     let slot = at.k[half] + (kt * nt) as u64 * route.b_slot();
                     let [row, col] = block.bias;
                     let tile = [row, col / 32 * 32];
-                    own.extend(gather(bias, tile, [nt, 1], slot)?);
+                    let to = if with_keys { &mut keyed } else { &mut own };
+                    to.extend(gather(bias, tile, [nt, 1], slot)?);
                 }
-                let mut keyed = Vec::new();
                 keyed.extend(gather(s.k, block.k, [nt, kt], at.k[half])?);
                 keyed.extend(gather(s.v, block.v, [nt, dvt], at.v[half])?);
                 let bytes = |t: usize| (t * nt) as u64 * route.b_slot();
-                let slots = [(at.k[half], bytes(kt)), (at.v[half], bytes(dvt))];
+                let slots = [
+                    (at.k[half], bytes(kt + usize::from(with_keys))),
+                    (at.v[half], bytes(dvt)),
+                ];
                 let count = &mut counts[unit];
                 reads.extend(shared_reads(&parts[unit], count, half, own, keyed, &slots));
                 let mut steps = vec![kernel(nt, b == 0, bias_of(s), half)?];
