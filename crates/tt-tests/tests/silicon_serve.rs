@@ -34,6 +34,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use tt_models::generate::{Draws, Sampler};
+use tt_models::pipeline::Prompted;
 use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
@@ -338,6 +339,20 @@ fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], mess
         second.len()
     );
     assert_eq!(got, want, "{label}: the second turn");
+    // A client that leaves after one chunk, where the decoder can be told between two: what was read is
+    // gone on from.
+    let asked = std::cell::Cell::new(0);
+    let go_on = || asked.replace(asked.get() + 1) == 0;
+    reply(message, 0);
+    let mut draws = Draws::new(0);
+    let left = g.read_while(&second, 0, Some(greedy(&mut draws)), &go_on);
+    if let Prompted::Part(n) = left.unwrap() {
+        assert!(n > 0 && n < second.len(), "{label}: {n} positions read");
+        assert_eq!(g.resumes(n), n, "{label}: where a prompt was left");
+        let (again, _) = reply(&second, n);
+        assert_eq!(again, want, "{label}: gone on from where it was left");
+        println!("MEASURE serve {label}: a prompt left at {n} was gone on from there");
+    }
     // Another conversation is read in between, and this one put back from what was kept of it.
     let (other, _) = reply(message, 0);
     let common = second.len() - 1;
