@@ -784,7 +784,10 @@ bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
   alone, 77.5 beside a reply, which runs at 114.7 ms a token meanwhile. Two conversations of 100,377 and 100,134 tokens go on
   at once, first text after 2.5 and 1.3 s. Every reply compared with the one it is alone is the same.
 - Loaded in 86.6 s, traces built in 994.0 (a first start of this build: nothing kept from an earlier one).
-- Not measured: the GDDR left at 131,072 positions, and the time of a step or a chunk with sharing against without.
+- **Speed is unchanged** (card 1, release, Qwen4's first four layers, 9,216 positions, chunks of 256 and 1,024, pinned blocks, performance
+  contract, `TT_SCRATCH_SHARING` 1 / 0 / 0 / 1; runs `1798186464`, `1798186515`, `1798186575`, `1798186626`): a decode step 7.958 / 7.970 /
+  7.957 / 7.936 ms, a prefill of 8,192 tokens 680.3 / 680.7 / 679.9 / 679.8 ms. GDDR free after the build 27.57 GB shared, 27.23 not.
+- Not measured: the GDDR left at 131,072 positions.
 
 ## Qwen4-35B-A3B: two conversations at once on the pipeline (2026-12-25, cards 0 and 1)
 
