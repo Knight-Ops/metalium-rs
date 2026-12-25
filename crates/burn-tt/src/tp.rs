@@ -3457,6 +3457,15 @@ where
         Some(self.mesh.diagnose())
     }
 
+    fn usable(&mut self) -> Result<(), TtError> {
+        for c in 0..2 {
+            if let Some(why) = self.mesh.card(c).broken() {
+                return Err(TtError::Device(format!("card {c}: {why}")));
+            }
+        }
+        Ok(self.mesh.usable()?)
+    }
+
     fn matmul_mode(&self) -> MatmulMode {
         MatmulMode::Fast
     }

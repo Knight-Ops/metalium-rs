@@ -180,6 +180,9 @@ impl<T: Bus + Send> SessionSlot for MeshCard<T> {
     fn mesh_pair(&mut self) -> Option<&mut dyn PairOps> {
         Some(self)
     }
+    fn usable(&mut self) -> Result<(), TtError> {
+        self.pair().mesh.usable().map_err(mesh_err)
+    }
 }
 
 fn mesh_err(e: tt_kernels::mesh::MeshError) -> TtError {

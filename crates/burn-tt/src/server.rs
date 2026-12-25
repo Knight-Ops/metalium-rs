@@ -59,6 +59,11 @@ pub trait Engine {
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         None
     }
+    /// Whether the cards can still run anything: an error once they cannot until they are opened
+    /// again, which no op's own failure says (a replay's goes to its caller alone).
+    fn usable(&mut self) -> Result<(), TtError> {
+        Ok(())
+    }
     /// How matmuls accumulate on this engine, fixed for its attachment: the
     /// fast FPU path unless the engine was built for exact F32.
     fn matmul_mode(&self) -> MatmulMode {
@@ -4862,7 +4867,7 @@ pub(crate) fn try_sync(device: TtDevice) -> Result<(), TtError> {
     if !is_attached(device) {
         return Ok(());
     }
-    try_run(device, |_, ids| ids.healthy())?
+    try_run(device, |e, ids| ids.healthy().and_then(|()| e.usable()))?
 }
 
 /// [`run`], timed by `kind` (`crate::traffic::device_time`).
@@ -7219,6 +7224,10 @@ pub trait SessionSlot {
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         None
     }
+    /// Whether what the session is part of still works ([`Engine::usable`]).
+    fn usable(&mut self) -> Result<(), TtError> {
+        Ok(())
+    }
 }
 
 impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
@@ -7247,6 +7256,12 @@ where
     }
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         self.session.mesh_pair()
+    }
+    fn usable(&mut self) -> Result<(), TtError> {
+        if let Some(why) = self.session.broken() {
+            return Err(TtError::Device(why.into()));
+        }
+        SessionSlot::usable(&mut self.session)
     }
     fn matmul_mode(&self) -> MatmulMode {
         self.matmul

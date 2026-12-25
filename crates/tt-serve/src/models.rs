@@ -369,6 +369,8 @@ pub struct Ready {
     pub build_secs: f64,
     /// Positions there is room for of earlier conversations, beside the caches.
     pub kept: usize,
+    /// [`SlotDecoder::choose_again`] is served.
+    pub chooses_again: bool,
 }
 
 /// A running engine: its queue (requests go in, each is run to its end in turn), what it
@@ -381,7 +383,8 @@ pub struct Engine {
 }
 
 /// Whether `e` means that no later call on `devices` can succeed, and why: a failed op's error stays
-/// with its attachment, a refused request's or capture's does not.
+/// with its attachment and a card that can run nothing more says so, where a refused request's or
+/// capture's error leaves nothing.
 fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
     use burn::tensor::backend::Backend;
     let GenerateError::Device(e) = e else {
@@ -432,6 +435,7 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
         load_secs,
         build_secs,
         kept,
+        chooses_again: true,
     };
     Ok(f(&g, ready))
 }
@@ -483,6 +487,7 @@ fn qwen4_pipeline<R>(
         load_secs,
         build_secs,
         kept,
+        chooses_again: true,
     };
     Ok(f(&g, ready))
 }
@@ -676,6 +681,8 @@ pub fn with_slots<R>(
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
         kept: 0,
+        // Its logits are halves on two cards, and each slot's are drawn by the host as they come.
+        chooses_again: false,
     };
     Ok(f(&Glimmer(g), ready))
 }
@@ -739,13 +746,20 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
 mod tests {
     use super::*;
 
-    /// Takes tensors in; its matmuls fail, or panic.
+    /// Takes tensors in; its matmuls fail, or panic; or no op fails, and its cards are `stopped`.
     struct Failing {
         panics: bool,
+        stopped: bool,
         next: burn_tt::BufferId,
     }
 
     impl burn_tt::Engine for Failing {
+        fn usable(&mut self) -> Result<(), TtError> {
+            match self.stopped {
+                true => Err(TtError::Device("the senders stopped".into())),
+                false => Ok(()),
+            }
+        }
         fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
             Err(TtError::Device("nothing staged here".into()))
         }
@@ -800,7 +814,11 @@ mod tests {
             let [well, sick] = [300 + 2 * n, 301 + 2 * n].map(TtDevice::new);
             let _attached = [well, sick].map(|d| {
                 burn_tt::attach(d, move |serve| {
-                    serve.serve(&mut Failing { panics, next: 0 });
+                    serve.serve(&mut Failing {
+                        panics,
+                        stopped: false,
+                        next: 0,
+                    });
                     Ok(())
                 })
                 .unwrap()
@@ -818,6 +836,19 @@ mod tests {
             assert_eq!(lost(&[well], &device_error()), None, "the other device");
             drop(product);
         }
+        // A replay's failure is its caller's alone: the cards say that none can follow it.
+        let stopped = TtDevice::new(310);
+        let _attached = burn_tt::attach(stopped, |serve| {
+            serve.serve(&mut Failing {
+                panics: false,
+                stopped: true,
+                next: 0,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let why = lost(&[stopped], &device_error()).expect("its cards stopped");
+        assert!(why.contains("the senders stopped"), "{why}");
         let gone = TtError::NotAttached {
             device: TtDevice::new(399),
         };
