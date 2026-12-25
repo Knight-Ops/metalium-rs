@@ -619,6 +619,54 @@ pub fn thread_state_reset() -> Vec<Instruction> {
     p
 }
 
+/// Put what the Vector Unit keeps between programs at the values its soft reset gives it
+/// (`SoftReset.md`, "Vector Unit (SFPU) soft reset"), which nothing may ask for on Blackhole
+/// (`tt_isa::tensix::BACKEND_PULSE_MASK`): every lane enabled, `LaneConfig` zero, no macro that
+/// schedules anything (`MacroConfig::teardown`), `LReg[11]` to `LReg[14]` their constants and
+/// `LReg[0]` to `LReg[7]` zero.
+///
+/// Our programs set each of these they read but `LaneConfig`, whose bits redirect `SFPLOAD`,
+/// `SFPSTORE`, `SFPSWAP` and the `MOV*2*` of any program: what ran on the tile before, ours or
+/// not, may have left them.
+///
+/// Two things stay as they are. The PRNG, which a program that draws from it seeds itself. And the
+/// flag stack's depth, which no instruction sets or reads: ours leave it where they found it, and
+/// one cut short leaves its open scopes on it, at most three. The stack is a ring of eight whose
+/// use stays balanced wherever it starts (`VectorUnit.md`, `FlagStack`), until sixteen are left
+/// over; a chip reset empties it.
+pub fn vector_unit_reset() -> Vec<Instruction> {
+    use tt_isa::sfpu::{self, load_macro};
+    const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
+    const LANE_CONFIG: u32 = 15;
+    // What an earlier program scheduled, then every lane enabled: `SFPCONFIG` heeds the flags.
+    let mut p = load_macro::drain().to_vec();
+    p.push(encode::sfpencc(2, 0, 2 | 8).unwrap());
+    // `LaneConfig` first, from the instruction's own zero: its `ROW_MASK` could keep a value
+    // loaded into `LReg[0]` out of the lanes `SFPCONFIG` reads.
+    p.extend([
+        encode::sfpconfig(0, LANE_CONFIG, VALUE).unwrap(),
+        sfpu::nop(),
+    ]);
+    p.extend_from_slice(load_macro::MacroConfig::teardown().unwrap().as_slice());
+    for (l, bits) in [
+        (11, 0xbf80_0000), // -1.0
+        (12, 0x3b00_0000), // 1 / 512
+        (13, 0xbf2c_c4c7), // -0.67487759
+        (14, 0xbeb0_8ff9), // -0.34484843
+    ] {
+        p.extend(sfpu::load_f32(0, bits).unwrap());
+        p.extend([
+            sfpu::nop(),
+            encode::sfpconfig(0, l, 0).unwrap(),
+            sfpu::nop(),
+        ]);
+    }
+    for l in 0..8 {
+        p.extend(sfpu::load_f32(l, 0).unwrap());
+    }
+    p
+}
+
 /// The first `ThreadConfig` write any thread must make (`SETC16.md`): its
 /// configuration state ID. Every role program starts with it, because each
 /// thread has its own.

@@ -902,9 +902,12 @@ pub fn tensix_grid<T: Transport>(dev: &mut Device<T>) -> Result<Tensix, Transpor
 ///
 /// Holding the cores alone is not enough: a program that hangs the coprocessor
 /// leaves the backend stuck after its core is stopped. Entering reset aborts
-/// in-flight unpacker, packer, Matrix Unit and Vector Unit work, resets `Src`
-/// bank ownership and zeroes the THCON configuration (`SoftReset.md`). `Dst`
-/// survives it. A no-op on the simulator (row 16).
+/// in-flight unpacker and packer work, resets `Src` bank ownership, zeroes
+/// `Src`'s data and the THCON configuration (`SoftReset.md`). The Matrix and
+/// Vector Units' own bit is only ever cleared here, as setting it is undefined
+/// ([`tensix::BACKEND_PULSE_MASK`]): the Vector Unit's state is
+/// [`reset_thread_state`]'s to set. `Dst` survives it. A no-op on the simulator
+/// (row 16).
 pub fn reset_tile<T: Transport>(
     dev: &mut Device<T>,
     tile: NocCoord<Noc0>,
@@ -917,14 +920,16 @@ pub fn reset_tile<T: Transport>(
         &w,
         tile,
         tensix::SOFT_RESET_0,
-        ALL_BABIES_HELD | tensix::BACKEND_RESET_MASK,
+        ALL_BABIES_HELD | tensix::BACKEND_PULSE_MASK,
     )?;
     dev.write32(&w, tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
 }
 
 /// Zero `Config` and all three threads' per-thread state on `tile`
-/// ([`datapath::thread_state_reset`]). A no-op on the simulator, which starts
-/// every run from zero and refuses parts of the program (rows 36 and 49).
+/// ([`datapath::thread_state_reset`]), and put the Vector Unit's configuration at
+/// its reset values ([`datapath::vector_unit_reset`]). A no-op on the simulator,
+/// which starts every run from zero and refuses parts of the program (rows 36 and
+/// 49).
 pub fn reset_thread_state<T: Transport>(
     dev: &mut Device<T>,
     tile: NocCoord<Noc0>,
@@ -938,13 +943,15 @@ pub fn reset_thread_state<T: Transport>(
     // semaphore, which the backend pulse does not (row 65); otherwise thread 1
     // or 2's reset would queue behind it forever.
     let first = [datapath::release_semaphores(), program.clone()].concat();
+    // The three threads share one Vector Unit: the math role, whose programs it is, resets it.
+    let second = [program.clone(), datapath::vector_unit_reset()].concat();
     // And the role cores, before pushing anything, release from the RISC-V
     // side a semaphore their own thread is blocked on: thread 0's reset could
     // not, queued behind the block (`mailbox::UNWEDGE`).
     let kernel = Kernel {
         dump_rows: 0,
         unwedge: true,
-        ..Kernel::new([&first, &program, &program], Schedule::InOrder)
+        ..Kernel::new([&first, &second, &program], Schedule::InOrder)
     };
     // The reset program is a few hundred instructions on an idle tile: a role
     // that does not finish it is blocked on state a failed run left behind,
@@ -2157,6 +2164,12 @@ fn stored_program(
         ins: roles[t].clone(),
         loops: loops[t].clone(),
     };
+    if let Some(i) = code.unsettled() {
+        return Err(TensorError::Shape(format!(
+            "role {t}: {i:?} reads a GPR whose sum may still be under way: put \
+             datapath::gpr_settled between them"
+        )));
+    }
     let fused = (fuse != 0)
         .then(|| fused_form(&code))
         .flatten()
