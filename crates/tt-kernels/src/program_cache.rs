@@ -53,6 +53,8 @@ use std::sync::Arc;
 
 use tt_isa::l1::Region;
 
+use crate::codec::{Reader, Writer};
+
 /// What a cache has done, for a gate or a profile.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct CacheStats {
@@ -505,6 +507,75 @@ impl ProgramCache {
             reserving: false,
             any_reserved: false,
         }
+    }
+
+    /// Whether every program is only resident or held: none pinned, protected or reserved, no fence.
+    pub(crate) fn at_rest(&self) -> bool {
+        let open = |r: &Resident| r.pinned || r.protected || r.reserved;
+        self.fenced.is_empty() && !self.resident.iter().any(open)
+    }
+
+    /// Its contents in a snapshot (`Session::take_snapshot`), a program as `number` numbers its words
+    /// and hash. Of a cache [`ProgramCache::at_rest`].
+    pub(crate) fn write_to(
+        &self,
+        w: &mut Writer,
+        number: &mut impl FnMut(&Arc<[u32]>, u64) -> usize,
+    ) {
+        w.u64(self.region.base);
+        w.u64(self.region.end);
+        w.len(self.free.len());
+        for (&at, &len) in &self.free {
+            w.u64(at);
+            w.u64(len);
+        }
+        w.all(&self.resident, |w, r| {
+            w.len(number(&r.words, r.hash));
+            w.u64(r.at);
+            w.u64(r.last_use);
+            w.u64(r.held.into());
+        });
+        w.u64(self.clock);
+    }
+
+    /// The cache [`ProgramCache::write_to`] wrote, its programs among `programs`, in place of this one:
+    /// a later life of it ([`ProgramCache::generation`]), so that no hold and no record of this one's is
+    /// taken for its. The caller writes each program it lists ([`ProgramCache::programs`]) to L1 before
+    /// anything runs it. `None` for a cache of another region.
+    pub(crate) fn read_from(
+        &self,
+        r: &mut Reader,
+        programs: &[(Arc<[u32]>, u64)],
+    ) -> Option<ProgramCache> {
+        let mut c = ProgramCache::new(self.region);
+        if [r.u64()?, r.u64()?] != [self.region.base, self.region.end] {
+            return None;
+        }
+        c.free = r.all(|r| Some((r.u64()?, r.u64()?)))?.into_iter().collect();
+        c.resident = r.all(|r| {
+            let (words, hash) = programs.get(r.size()?)?.clone();
+            let (at, last_use) = (r.u64()?, r.u64()?);
+            let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
+            (at % ALIGN == 0 && self.region.contains(at, bytes)).then_some(Resident {
+                words,
+                hash,
+                at,
+                last_use,
+                pinned: false,
+                held: r.u32()?,
+                protected: false,
+                reserved: false,
+            })
+        })?;
+        for (i, p) in c.resident.iter().enumerate() {
+            c.by_hash.entry(p.hash).or_default().push(i);
+        }
+        c.clock = r.u64()?;
+        c.stats = self.stats;
+        c.clears = self.clears + 1;
+        c.changes = self.changes + 1;
+        c.edits = self.edits + 1;
+        Some(c)
     }
 
     /// Record every call from now on ([`Event`]), or stop and drop what was recorded. A log

@@ -272,6 +272,8 @@ fn qwen4_pipeline_generation() {
     eprintln!("{}", burn_tt::startup::report());
     let g = g.expect("both stages' traces build");
     eprint!("{}", g.fit_report().unwrap());
+    burn_tt::snapshot::wait();
+    eprintln!("{} stages put back", burn_tt::snapshot::restored());
 }
 
 /// Two conversations decoded in turn on Qwen4's pipeline, built as the server builds it, put no more programs
@@ -329,6 +331,8 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
         d.map(|d| burn_tt::probe_restored_bytes(d).unwrap())
             .map(|(h, m)| h + m)
     };
+    burn_tt::snapshot::wait();
+    eprintln!("{} stages put back", burn_tt::snapshot::restored());
     let mut rounds = Vec::new();
     for of in [&[0][..], &[1], &[0, 1]] {
         let mut at = [None; 2];

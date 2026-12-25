@@ -127,6 +127,10 @@ pub struct Qwen4<B: Backend> {
     /// ([`Qwen4::set_guesser`]), its type erased because the derive skips no field that names `B`.
     #[module(skip)]
     guesser: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// What it was loaded from ([`burn_tt::snapshot::files`]), its guesser too; empty where that is not
+    /// known, and it keeps no trace snapshot then.
+    #[module(skip)]
+    pub(super) files: String,
 }
 
 /// The shortest cache whose prompt chunks read each query's chosen blocks alone
@@ -323,6 +327,7 @@ impl<B: Backend> Qwen4<B> {
             blocks_from: BLOCKS_FROM,
             held_rows: 0,
             guesser: None,
+            files: String::new(),
         }
     }
 
@@ -533,6 +538,7 @@ impl<B: Backend> Qwen4<B> {
             true => model.map(&mut ToF32),
             false => model.map(&mut VectorsToF32),
         };
+        model.files = burn_tt::snapshot::files(paths).unwrap_or_default();
         let m = config.mixer;
         for layer in &mut model.layers {
             if let Some(attn) = &mut layer.self_attn {
@@ -1760,6 +1766,24 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
 
     fn numerics(&self) -> Option<burn_tt::Numerics> {
         self.numerics
+    }
+
+    /// All that is skipped as no parameter, but what is made from the rest. A model of random weights keeps
+    /// none.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Qwen4 {:?} {:?} {:?} {} {} {} {}",
+                self.config,
+                self.span,
+                self.zeros,
+                self.delta_blocks,
+                self.blocks_from,
+                self.held_rows,
+                self.guesser.is_some()
+            ),
+            files: self.files.clone(),
+        })
     }
 
     /// The keys and values BF16 under the performance contract, else F32.
