@@ -1,4 +1,4 @@
-//! Element-wise chains as single ops on `Tt` (`docs/plans/kernel-ceiling-and-l2-graph.md` G2.1):
+//! Element-wise chains as single ops on `Tt` (`docs/guide/kernel-fusion.md`):
 //! burn-fusion's blocks of element-wise ops on F32 tensors of one shape, found by
 //! `burn_tt::fusion::dag`, run as `tt_kernels::sfpu::chain` kinds, each link its kind's own
 //! program, the links handing over in `Dst`.

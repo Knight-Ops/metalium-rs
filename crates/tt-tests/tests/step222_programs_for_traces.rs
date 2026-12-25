@@ -1,5 +1,5 @@
-//! The program slots are trace data while a trace runs (`docs/completed-plans/decode-to-bandwidth.md` Phase 8,
-//! "Room for a second job's `B`", P2): a trace's capture plans into `tt_isa::l1::TRACE_ARENA`,
+//! The program slots are trace data while a trace runs (`docs/guide/l1-residency.md`):
+//! a trace's capture plans into `tt_isa::l1::TRACE_ARENA`,
 //! which takes in `PROGRAMS`, since a traced kernel runs from the program cache.
 //!
 //! The claims:
@@ -12,7 +12,7 @@
 //!   a region past the room at `DATA`'s top goes to the top of the trace arena, above `DATA`, every
 //!   layout in `DATA`; one the room holds stays at `DATA`'s top; a plan pass and a planned capture
 //!   of the layer replay bit for bit as it runs fresh and as the same captures outside the trace
-//!   arena (`docs/plans/residency-region.md`).
+//!   arena (`docs/guide/l1-residency.md`).
 //! - **After a capture the eager runtime writes its fixed slots again.** A fixed-slot kernel
 //!   (`Session::matmul`) whose programs the runtime last wrote, run again after its slots were
 //!   overwritten and a capture ended, gives its own result bit for bit: the capture made the

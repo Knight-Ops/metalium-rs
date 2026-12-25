@@ -351,7 +351,7 @@ pub struct NiuState {
 
 /// Base firmware's view of an Ethernet tile's link, and its TX queue 2 (the
 /// one E1 sends on), read from outside ([`Mover::link_health`]):
-/// tt-metal-ethernet-review H2 (retrains, flaps) and H3 (a TX command that
+/// retrains, flaps, and a TX command that
 /// never ends). Field offsets from tt-metal's Blackhole `eth_fw_api.h`
 /// (`eth_live_status_t` at `BOOT_RESULTS + 512` = `0x7CE00`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -658,7 +658,7 @@ impl Mover {
     ) -> Result<Self> {
         if niu == Niu::Noc0 && !(a.transport().is_simulated() && b.transport().is_simulated()) {
             return Err(LinkError::Invalid(
-                "E1 on NoC #0 collides with base firmware on E0 (tensor-parallelism.md, H1): \
+                "E1 on NoC #0 collides with base firmware on E0 (docs/guide/multi-card.md): \
                  silicon E1s issue on NoC #1 only",
             ));
         }

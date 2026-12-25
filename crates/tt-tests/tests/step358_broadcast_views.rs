@@ -1,4 +1,4 @@
-//! Read-in-place R1 (`docs/plans/compute-bound-prefill.md` Q12): Burn's `expand` of an F32 tensor
+//! Read in place (`docs/guide/storage-formats.md`): Burn's `expand` of an F32 tensor
 //! on the card is a view that moves nothing (`burn_tt`'s `Strided::broadcast`, a zero stride on
 //! each repeated dimension). An element-wise op whose operand is such a view reads the tensor it
 //! repeats as the kernel's own broadcast (a row, a column or a block of the other operand's

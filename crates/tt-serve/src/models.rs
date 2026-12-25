@@ -134,7 +134,7 @@ impl Model {
         match self {
             Model::Smollm2_1_7bInstruct | Model::Qwen3_5_4b => 4096,
             // Measured on two cards with BFP8 experts
-            // (`silicon_tp_inkling::probe_context_capacity_on_two_cards`, docs/plans/serving.md):
+            // (`silicon_tp_inkling::probe_context_capacity_on_two_cards`):
             // 4,096 positions are refused by an eager warm-up's repack; 2,048 build, with
             // `default_chunks`.
             Model::Inkling2Mini => 2048,
@@ -151,7 +151,7 @@ impl Model {
 
     /// The positions the model was trained for (its pinned `config.json`'s
     /// `max_position_embeddings`; Inkling's `model_max_length`): no cache is longer. What the
-    /// cards hold is less, and found by building (docs/plans/serving.md).
+    /// cards hold is less, and found by building (crates/tt-serve/README.md).
     pub fn trained_len(self) -> usize {
         match self {
             Model::Smollm2_1_7bInstruct => 8_192,
@@ -173,7 +173,7 @@ impl Model {
             // Measured as `default_max_len`: chunks of 16, 32 and 64 make a trace whose cross-card
             // exchanges outgrow one loaded list; 8 builds (the gates' size).
             Model::Inkling2Mini => Some(vec![8]),
-            // Measured to 24,576 positions (docs/plans/serving.md): a chat's short prompt in a
+            // Measured to 24,576 positions: a chat's short prompt in a
             // chunk near its size, a long one in the largest.
             Model::Qwen4_35bA3b if max_len <= QWEN4_SMALL_CHUNKS_LEN => Some(vec![64, 256, 1024]),
             // At 131,072 the traces of 1,024 fit alone, and beside those of 64 or 256 do not.
@@ -201,7 +201,7 @@ impl Model {
 }
 
 /// The longest cache at which Qwen4's small prompt chunks were measured to fit beside its largest
-/// (docs/plans/serving.md).
+/// (crates/tt-serve/README.md).
 const QWEN4_SMALL_CHUNKS_LEN: usize = 24_576;
 
 /// How the engine is built.

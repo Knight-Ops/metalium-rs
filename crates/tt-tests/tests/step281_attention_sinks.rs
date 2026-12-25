@@ -1,5 +1,5 @@
 //! Attention with an additive bias and sink logits as one op (`burn_tt::attention_sinks`,
-//! `tt_kernels::attention::Softmax::BiasSink`; `docs/plans/inkling-speed.md` phase 3): a key/value
+//! `tt_kernels::attention::Softmax::BiasSink`; `docs/guide/attention.md`): a key/value
 //! head's query rows, their scores, bias, mask, softmax with a sink term and `P V` on one unit,
 //! where the composition (`tt_models::attention_sinks`) runs ~16 ops.
 //!

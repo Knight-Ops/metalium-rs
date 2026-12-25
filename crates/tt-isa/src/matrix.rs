@@ -45,8 +45,8 @@
 //! unpackers' first, so it cannot clobber data the Matrix Unit holds -- but it
 //! *does* destroy rows staged by a non-flipping `UNPACR` still waiting for the rest
 //! of their operand. So [`Banks::unpack_to_dst`] requires `SrcA` to be [`Empty`],
-//! which is what makes the two unpack modes mutually exclusive, as the checklist
-//! asks.
+//! which is what makes the two unpack modes mutually exclusive, as they must
+//! be.
 //!
 //! # What is deliberately absent
 //!
@@ -892,7 +892,7 @@ pub mod moves {
     /// Blackhole row arguments plus RWC/base offsets. Only the read side
     /// aligns a four-row block; the Src write side wraps without alignment.
     /// Step97 on both cards corrects the pinned model's write-side alignment
-    /// (see the step97 addendum in docs/learnings/ttsim-divergence.md).
+    /// (see docs/learnings/ttsim-divergence.md, row 123).
     pub const fn rows(dst: u32, src: u32, four: bool) -> (usize, usize, usize) {
         if four {
             ((dst & 0x3fc) as usize, (src & 0x3f) as usize, 4)

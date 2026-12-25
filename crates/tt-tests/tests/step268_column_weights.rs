@@ -1,5 +1,5 @@
-//! Weights laid by column (`Session::set_column_weights`, `docs/plans/decode-bytes-in-flight.md`
-//! Phase C1, roadmap Track 2 follow-ups item 2b, "the scalable form"): a stored weight's column
+//! Weights laid by column (`Session::set_column_weights`, `docs/guide/storage-formats.md`,
+//! "How a weight is laid out"): a stored weight's column
 //! `c` is consecutive slots on channel `c % n`, the weight's only copy. A one-row product takes
 //! each of its columns into L1 by column, in large pieces (`record::REF_L1_BY_COLUMN`); a block
 //! reads it a tile at a time, as it reads an interleaved weight.

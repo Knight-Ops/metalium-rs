@@ -326,7 +326,7 @@ fn program_with(policy: LoopPolicy, c: &Case) -> Program {
     p
 }
 
-/// The instructions milestone 10.2 adds (`hardware-coverage.md` 10.2a), one
+/// The instructions milestone 10.2 adds (`isa-coverage.md` 10.2a), one
 /// case each, plus the Tier 2 `SFPLUTFP32` destination measured directly.
 fn cases_10_2a() -> Vec<Case> {
     use tt_kernels::sfpu::{ConfigLReg, LutTable};

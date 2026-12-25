@@ -1,5 +1,5 @@
 //! Qwen4-35B-A3B as a layer pipeline over the two cards (`tt_models::pipeline::TracedPipeline`,
-//! `docs/plans/layer-pipeline.md`): each card holds its own layers whole, a prompt's chunks overlap on
+//! `docs/guide/multi-card.md`): each card holds its own layers whole, a prompt's chunks overlap on
 //! the two, and a decode step is the two stages in turn.
 //!
 //! The first four layers, two a card, give the logits one card holding all four gives, bit for bit:

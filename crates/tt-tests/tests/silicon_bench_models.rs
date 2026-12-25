@@ -48,7 +48,7 @@ fn conditions(card: usize) {
 }
 
 /// The device a model benchmark attaches: every tile of the card, as burn-tt opens one by default
-/// (`docs/plans/tt-metal-parity.md` W6), unless `TT_TILES` says otherwise. The gate tile alone
+/// (`TtConfig`'s default), unless `TT_TILES` says otherwise. The gate tile alone
 /// cannot hold a 1.7B step's programs: a capture overflows its program cache.
 fn bench_config() -> Config {
     Config {
@@ -136,7 +136,7 @@ fn measure(key: &str, mut forward: impl FnMut() -> Vec<f32>) -> Vec<f32> {
     last
 }
 
-/// What a captured trace is made of (`docs/completed-plans/replay-fixed-cost.md`, P0): its ops, the
+/// What a captured trace is made of (`docs/guide/traced-execution.md`): its ops, the
 /// barriers among them, how many units each op ran on (a unit whose share of the op is only the
 /// barrier entry sat it out), and by the Burn op that queued each (`OpRecord::label`). Reported as
 /// `BENCH` counts under `key`; the table goes to stderr, and the whole list, one op a line, to the
@@ -950,7 +950,7 @@ fn smollm2_decode_with_the_embedding_lookup() {
 ///
 /// The model runs on `burn_tt::Tt` (burn-fusion over `TtBackend`, with its fusers) for the
 /// warm-up, the captures and the validation; `TT_GEN_FUSION=0` runs it on `TtBackend` itself,
-/// its rows named "on TtBackend" (`docs/completed-plans/decode-small-ops.md` F0; gates
+/// its rows named "on TtBackend" (`docs/guide/kernel-fusion.md`; gates
 /// `step193_fusion_decode_trace`, `step194_fused_sigmoid_silu`).
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
@@ -1047,7 +1047,7 @@ fn traced_generation() {
     });
 }
 
-/// Batched decode (roadmap W3, `docs/plans/batched-decode.md` P1): `TT_GEN_MODEL` decoding a
+/// Batched decode (`crates/tt-models/README.md`): `TT_GEN_MODEL` decoding a
 /// batch of sequences together (`tt_models::batched::TracedBatch`), every one at one shared
 /// position, at each batch of `TT_GEN_BATCH` (`1,8,16,32`), after each of [`GEN_PROMPTS`].
 ///
@@ -1380,8 +1380,8 @@ fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
 /// `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, the profile mode's: `float_add`,
 /// `tt_silu_mul`, `float_cast`, ...): every element-wise op charged to one of them is left out, its
 /// result one of its operands or a stand-in ([`burn_tt::probe_free`]): a fusion family's bound, the
-/// step as if those ops were fused away for nothing (review G2.0,
-/// `docs/plans/kernel-ceiling-and-l2-graph.md`). **Timing only.** Returns the tag to add to a run's
+/// step as if those ops were fused away for nothing (`burn_tt::probe_free`,
+/// `docs/guide/kernel-fusion.md`). **Timing only.** Returns the tag to add to a run's
 /// name ("" when unset).
 fn probe_free_ops() -> String {
     let labels: Vec<&'static str> = std::env::var("TT_PROBE_FREE_OPS").map_or(Vec::new(), |v| {
@@ -1852,7 +1852,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     }
 }
 
-/// The Phase 8 feasibility probe (`docs/completed-plans/decode-to-bandwidth.md`): what a decode step costs
+/// The weight stream's feasibility probe (`docs/guide/matmul.md`): what a decode step costs
 /// with its weight stream made free, and what its ops cost under a stream. **Timing only**: under
 /// the probe the products read no weights, so the tokens are not checked.
 ///
@@ -1868,7 +1868,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 ///
 /// With `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, e.g. `float_add,tt_silu_mul`), those
 /// element-wise ops are left out, for any model ([`probe_free_ops`]): the step with them made free,
-/// a fusion family's bound (H10, `docs/completed-plans/dataflow-compiler.md` F6.0; review G2.0).
+/// a fusion family's bound (H10, `docs/learnings/dataflow-compiler.md`).
 /// Timing only.
 ///
 /// With `TT_PROBE_UNORDER` (comma-separated op labels, e.g. `tt_silu_mul`), captures drop the
@@ -1876,7 +1876,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// on into them as soon as its own work before is done, the overlap H5's pipeline could take with
 /// today's placement (F6.4). Timing only.
 ///
-/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/plans/tensor-parallelism.md` T4 item 12), the
+/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/guide/multi-card.md`), the
 /// step is decomposed: after each prompt's timed generations, one more (untimed) runs with the
 /// exchange meter armed ([`report_tp_meter`]: each exchange of one replay of the decode step, by
 /// what made the gathered result, its bytes and its stages on the E1 counters); with
@@ -1889,7 +1889,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// Every capture also prints its space report (`SPACE` lines, [`tt_kernels::session::probe_space_report`]):
 /// what its ops take of a unit's `DATA`, the program cache and the stream. With `TT_PROBE_RESIDENCY=1`,
 /// its residency plan too (`RESIDENCY` lines, [`tt_kernels::residency::probe_residency_plan`]: what
-/// could stay in L1 between ops; `docs/completed-plans/planned-l1-residency.md` Phase 1).
+/// could stay in L1 between ops; `docs/guide/l1-residency.md`).
 ///
 /// The model is `TT_GEN_MODEL` (default SmolLM2-1.7B-Instruct), over a `TT_GEN_MAX_LEN`-position
 /// cache with the cache's default chunks (`Shapes::for_cache`, or the comma-separated
@@ -2155,7 +2155,7 @@ fn traced_generation_stream_ceiling() {
     probe_background_stream(background);
     // `TT_PROBE_CONTIGUOUS_B=<entry bytes>`: each one-row product's weight stream read from a
     // contiguous scratch in entries of that size, under B's own cap (`TT_IN_FLIGHT_CAP`), its
-    // products wrong (`tt_kernels::tensor::probe_contiguous_b`, `docs/plans/decode-bytes-in-flight.md`).
+    // products wrong (`tt_kernels::tensor::probe_contiguous_b`, `docs/guide/matmul.md`).
     let contiguous: Option<u32> = std::env::var("TT_PROBE_CONTIGUOUS_B")
         .ok()
         .filter(|v| v != "off")
@@ -2167,7 +2167,7 @@ fn traced_generation_stream_ceiling() {
     // `TT_PROBE_DEAL=even|<file>`: X10's probe, each one-row product's in-span columns dealt over
     // its prefetching units too, evenly or by the file's per-unit weights (whitespace-separated,
     // by unit index), over the session's own choice (`TT_EVEN_DEAL`, even by default); bit for bit
-    // (`tt_kernels::tensor::probe_deal`, `docs/plans/decode-bytes-in-flight.md`, "X10: evenness").
+    // (`tt_kernels::tensor::probe_deal`, `docs/guide/matmul.md`).
     let deal: Option<Vec<u32>> = std::env::var("TT_PROBE_DEAL")
         .ok()
         .filter(|v| v != "off")
@@ -2231,7 +2231,7 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
-    // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
+    // The Megatron layout's one-card oracle, named in the keys.
     let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
         Ok("halves") => format!("{tag}, row-parallel halves"),
         _ => tag,
@@ -2280,7 +2280,7 @@ fn traced_generation_stream_ceiling() {
             |v| v.split(',').map(|n| n.trim().parse().unwrap()).collect(),
         );
         // The lengths a chunk attends to (`TT_GEN_PREFIXES`, comma-separated; `none` for the
-        // whole cache, as before `docs/plans/long-context.md` D2; default the step lengths).
+        // whole cache; `docs/guide/attention.md`; default the step lengths).
         let shapes = match std::env::var("TT_GEN_PREFIXES").as_deref() {
             Ok("none") => Shapes::new(max_len, &chunks).with_prefixes(&[]),
             Ok(v) => Shapes::new(max_len, &chunks).with_prefixes(
@@ -2291,7 +2291,7 @@ fn traced_generation_stream_ceiling() {
             Err(_) => Shapes::new(max_len, &chunks),
         };
         // The build, and a second one (with residency on, its plans cached: one capture a trace;
-        // `docs/completed-plans/planned-l1-residency.md` 2h).
+        // `docs/guide/l1-residency.md`).
         let build = |what: &str| {
             let t = std::time::Instant::now();
             let g = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2308,7 +2308,7 @@ fn traced_generation_stream_ceiling() {
                 "host",
                 Stats::of(vec![t.elapsed().as_secs_f64() * 1e3]),
             );
-            // What the weights, the cache and the traces leave of GDDR (`long-context.md` 1.G).
+            // What the weights, the cache and the traces leave of GDDR (`docs/guide/l1-residency.md`).
             let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
             report(
                 &format!("{name} stream ceiling ({tag}), {what} build, GDDR free"),
@@ -2649,7 +2649,7 @@ fn inkling_traced_generation() {
     let free = probe_free_ops();
     // `TT_INKLING_EXPERTS=bfp8`: BFP8 experts (default BFP4). On a tensor-parallel device
     // (`TT_TOPOLOGY=tp:0,1`) the experts are dealt by expert in two halves
-    // (`docs/plans/tensor-parallelism.md` T5); BFP8 fits only so.
+    // (`docs/guide/multi-card.md`); BFP8 fits only so.
     let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
         Ok("bfp8") => Format::Bfp8,
         _ => Format::Bfp4,

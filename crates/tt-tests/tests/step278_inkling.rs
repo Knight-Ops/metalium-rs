@@ -1,11 +1,11 @@
 //! Inkling 2 Mini, a looped mixture-of-experts decoder (`tt_models::inkling`), on burn-tt against
-//! burn-flex. The plan is `docs/plans/inkling-2-mini.md`.
+//! burn-flex. The model is described in `crates/tt-models/src/inkling/README.md`.
 //!
 //! burn-flex is the oracle: `tt-models`' `inkling_host` holds the pretrained model there to
 //! HuggingFace `transformers` (identical top-10, logits within 2.7e-5, the reference's greedy
 //! tokens). On the card a layer's experts are three whole matrices; the router's top-k is chosen on
 //! the card and each token's products read only its experts' blocks (the routed form,
-//! `docs/completed-plans/sparse-moe.md`), bit for bit the dense form (every expert computed, the unrouted ones
+//! `docs/guide/mixture-of-experts.md`), bit for bit the dense form (every expert computed, the unrouted ones
 //! weighted zero), where the host reads only the routed ones from the bank: the agreement is also
 //! that of the forms of the MoE.
 //!
@@ -24,7 +24,7 @@
 //!   the eager routed schedule's.
 //! - Two probes, printed: `trace_footprint` (the program cache a trace holds as the model grows).
 //!
-//! Measured (card 1, 2026-11-25): `docs/plans/inkling-2-mini.md`, "Results".
+//! Measured results: `docs/learnings/performance-log.md`.
 //!
 //! Model workload: silicon only (`docs/learnings/test-tiers.md`).
 
@@ -124,7 +124,7 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
 /// The toy model traced on `burn_tt::Tt` (burn-fusion over `TtBackend`: its fusers, and burn-tt's
 /// custom ops -- the top-k, the routed products, attention with sinks -- in its stream) is its
 /// traced generation on `TtBackend` bit for bit, and its own fixed-shape schedule run eagerly
-/// (`docs/plans/inkling-speed.md` phase 4).
+/// (`crates/tt-models/src/inkling/README.md`).
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -166,7 +166,7 @@ fn the_toy_model_traces_on_fusion_as_on_tt_backend() {
     });
 }
 
-/// The routed MoE is the dense form bit for bit (`docs/completed-plans/sparse-moe.md` phase 3): each layer's
+/// The routed MoE is the dense form bit for bit (`docs/guide/mixture-of-experts.md`): each layer's
 /// experts as whole matrices, a token's products reading only its routed experts' blocks
 /// (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`) against every expert computed and the unrouted
 /// ones weighted zero, for one token and for three (one routed product each), with the experts
@@ -245,7 +245,7 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
 /// How the model's traces are captured on `d`: reusing their freed tensors' GDDR (a step's ~17,000
 /// ops would otherwise hold every visit's intermediates, a one-row activation whole tile rows), and
 /// planned for L1 residency as every capture is by default: 143.2 ms a step against 146.2 without
-/// (BFP4 experts, routed, card 1, by process ABBA, `docs/plans/residency-scaling.md`), at ~165 s more
+/// (BFP4 experts, routed, card 1, by process ABBA, `docs/guide/l1-residency.md`), at ~165 s more
 /// of trace build. The plan holds nothing resident here (its budget is 0: some products' layouts need
 /// the whole arena); the gain is its dropped writes, ~2,500 tensors a step made and never read.
 /// (Residency was off here while its planner took minutes on these captures.)
@@ -338,7 +338,7 @@ fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
 
 /// [`the_model_traced_under_the_performance_contract_agrees_with_transformers`] on `burn_tt::Tt`
 /// (burn-fusion over `TtBackend`: its fusers and burn-tt's custom ops in its stream): the same
-/// agreement (`docs/plans/inkling-speed.md` phase 4).
+/// agreement (`crates/tt-models/src/inkling/README.md`).
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -448,7 +448,7 @@ fn model_traced_agrees<B: tt_models::generate::TracedBackend>() {
 }
 
 /// The whole model's routed MoE is its dense form, bit for bit, eagerly and traced
-/// (`docs/completed-plans/sparse-moe.md` phase 3c): the pretrained model with BFP4 experts under the
+/// (`docs/guide/mixture-of-experts.md`): the pretrained model with BFP4 experts under the
 /// performance contract, its fixed-shape schedule (a 12-token prompt as a chunk of 8 and one of 4,
 /// then decode steps) run eagerly with each token's products reading only its routed experts' blocks
 /// and with every expert computed, the same logits at every prediction; and the traced generator's
@@ -523,7 +523,7 @@ fn decode_timed() {
 }
 
 /// [`decode_timed`] on `burn_tt::Tt` (burn-fusion over `TtBackend`), where burn-fusion's fusers
-/// see the step (`docs/plans/inkling-speed.md` phase 4); the step's tokens are `decode_timed`'s.
+/// see the step (`crates/tt-models/src/inkling/README.md`); the step's tokens are `decode_timed`'s.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),

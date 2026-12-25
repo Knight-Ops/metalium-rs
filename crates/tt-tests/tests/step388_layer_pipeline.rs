@@ -1,4 +1,4 @@
-//! A layer pipeline's two parts on a mesh pair (`docs/plans/layer-pipeline.md`): the one-way hop of a
+//! A layer pipeline's two parts on a mesh pair (`docs/guide/multi-card.md`): the one-way hop of a
 //! stage's results to the next stage's card (`burn_tt::mesh_pair::send_into`), and a slot, each card
 //! replaying its own trace of its own chunk at once (`run_slot`), in the order
 //! `tt_models::pipeline::Schedule` gives.
