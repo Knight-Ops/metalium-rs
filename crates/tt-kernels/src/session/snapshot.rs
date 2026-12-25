@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use tt_device::Transport;
 use tt_isa::dram::DramRange;
+use tt_isa::format::TileFormat;
 
 use super::{Session, TensorError, HOST_SLOTS_TRIP, RESET_BUDGET};
 use crate::codec::{Reader, Writer};
@@ -26,7 +27,7 @@ use crate::trace::{Composition, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// What a build added to a session, as [`Session::put_snapshot`] takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +41,23 @@ pub struct Snapshot {
 /// Why no snapshot was taken or put: the session is as it was.
 fn refused(why: impl Into<String>) -> TensorError {
     TensorError::Shape(why.into())
+}
+
+/// The formats a tensor's tiles are stored in, by the slots they take.
+const STORED: [TileFormat; 5] = [
+    TileFormat::FP32,
+    TileFormat::BF16,
+    TileFormat::BFP8,
+    TileFormat::BFP4,
+    TileFormat::BFP2,
+];
+
+/// The bytes of a tile's slot that hold its values. Its header and what follows them no upload writes and no
+/// unpacker reads: on a card they are whatever was there before.
+fn values_in(slot: u64) -> std::ops::Range<usize> {
+    let of = STORED.iter().find(|f| f.slot_bytes() == slot);
+    let end = of.map_or(slot as usize, |f| f.tile_bytes());
+    tt_isa::dm::TILE_DATA as usize..end
 }
 
 /// The programs of a snapshot, each once.
@@ -118,7 +136,7 @@ fn read_alloc(r: &mut Reader, of: &[tt_isa::dram::DramChannel]) -> Option<(FreeS
 
 impl<T: Transport> Session<T> {
     /// All of the session's state that a build's allocations, programs and captures follow from, and the
-    /// places of the tensors `held`, its caller's, with a sum of three tiles of each: a trace names an
+    /// places of the tensors `held`, its caller's, with sums of three tiles' values of each: a trace names an
     /// operand by its place alone, so two weights of one shape loaded in the other order must not pass
     /// for each other. The other tiles are not read: that the weights are the same is for the caller to know
     /// (`burn_tt::snapshot::files`). Two sessions of equal states do the same with the same ops. Waits
@@ -146,10 +164,12 @@ impl<T: Transport> Session<T> {
         let mut at = 0;
         w.len(held.len());
         for (p, slots) in held.iter().zip(&slots) {
-            let n = slots.iter().map(|s| s.len() as usize).sum::<usize>();
             p.write_to(&mut w);
-            w.u64(crate::codec::sum(&bytes[at..at + n]));
-            at += n;
+            for s in slots {
+                let slot = &bytes[at..at + s.len() as usize];
+                w.u64(crate::codec::sum(&slot[values_in(s.len())]));
+                at += slot.len();
+            }
         }
         Ok(w.0)
     }

@@ -7,6 +7,8 @@
 //!   traces, in turn and on new inputs, bit for bit as the session that captured them, and as an op-by-op
 //!   pass of its own. By the card's DMA and through the BAR alike.
 //! - **The same session:** a snapshot of it is the one it was given, byte for byte.
+//! - **Of the values alone:** what lies around a weight's values in its tiles' slots, which no upload writes, may
+//!   differ.
 //! - **Refused whole:** where one tile more was uploaded first, where weights were uploaded in another order
 //!   or hold other values, and where the snapshot is cut short, it is refused and the session goes on as it was.
 //!
@@ -15,6 +17,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tt_device::tlb::WindowKind;
 use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -123,6 +126,26 @@ fn forward(s: &mut S, w: &[DramTensor; 3], row: &DramTensor, twice: bool) -> Dra
     y
 }
 
+/// What another process may have left around the weights' values: a slot's header and its end, which no
+/// upload writes, hold something else than where the snapshot was made.
+fn leave_in_slots(s: &mut S, w: &[DramTensor; 3]) {
+    let window = s.device().alloc_window(WindowKind::FourGib).unwrap();
+    for t in w {
+        for k in 0..t.placement.tiles() {
+            let slot = t.slot(k);
+            let mut bytes = vec![0; slot.len() as usize];
+            s.device().dram_read(&window, slot, &mut bytes).unwrap();
+            let datums = tt_isa::dm::TILE_DATA as usize..tt_isa::dm::TILE_DATA as usize + 4096;
+            for (i, b) in bytes.iter_mut().enumerate() {
+                if !datums.contains(&i) {
+                    *b = 0xa5 ^ k as u8;
+                }
+            }
+            s.device().dram_write(&window, slot, &bytes).unwrap();
+        }
+    }
+}
+
 /// The weights' places, as a snapshot's start has them.
 fn places(w: &[DramTensor; 3]) -> [&Placement; 3] {
     w.each_ref().map(|t| &t.placement)
@@ -214,6 +237,7 @@ fn traces_put_back_in_another_process_replay_as_where_they_were_captured() {
         with_tiles(4, |s| {
             s.set_host_dma(dma);
             let w = weights(s, [0, 1, 2]);
+            leave_in_slots(s, &w);
             let (state, contents) = (&left.snapshot.state, &left.snapshot.contents);
             s.put_snapshot(&left.start, &places(&w), state, contents)
                 .unwrap();

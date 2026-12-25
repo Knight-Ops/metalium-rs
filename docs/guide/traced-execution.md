@@ -230,7 +230,7 @@ it is and what it was loaded from (`FixedShapeDecoder::snapshot_identity`; Qwen4
 A stored trace names its operands, programs and stream by address, so a snapshot is of the build, not of a trace:
 
 - **Before the build** the state is recorded (`Session::snapshot_state`, `burn_tt::snapshot::Point`): the free GDDR, the
-  session's settings and own tensors, and every buffer's number, shape and place, with a sum of three of its tiles.
+  session's settings and own tensors, and every buffer's number, shape and place, with sums of three of its tiles.
 - **After it** everything added is kept: the traces, the program caches, the allocator, the buffers' table, and the
   contents of all GDDR allocated since but the traces' shared working memory. Blocks of zeros take no room in the file.
 - **The next process** compares its own state with the recorded one, byte for byte, and then becomes what the build left.
