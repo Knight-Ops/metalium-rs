@@ -361,7 +361,18 @@ impl TtTensor {
                 return t.clone();
             }
         }
-        let t = make(self);
+        // Kept, it outlives a capture open now.
+        struct Keep(TtDevice);
+        impl Drop for Keep {
+            fn drop(&mut self) {
+                server::keep_past_capture(self.0, false);
+            }
+        }
+        server::keep_past_capture(self.device, true);
+        let t = {
+            let _keep = Keep(self.device);
+            make(self)
+        };
         self.cell
             .derived
             .lock()

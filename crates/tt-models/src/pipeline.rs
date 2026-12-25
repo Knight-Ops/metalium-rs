@@ -489,8 +489,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// [`Self::new`] for `slots` sequences at once, each with its own caches and its own traces over them:
     /// its prompts are read there ([`Self::prefill_slot`]) and decoded there, two slots overlapped, one in
-    /// each stage ([`Self::step_slots`]). Every slot's steps are captured before any slot's chunks: their
-    /// programs then lie where the first slot's do, and going from one to another puts none back. The
+    /// each stage ([`Self::step_slots`]). Each step is captured for every slot in turn, and all before any
+    /// slot's chunks: their programs then lie where the first slot's do, and going from one to another puts
+    /// back no more than one slot's own steps do. The
     /// calls that name no slot are of slot 0.
     pub fn with_slots(
         models: [&'m M; 2],
@@ -1557,35 +1558,37 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         // The steps first: a plan pass keeps the L1 region of the planned capture before it
         // (`Session::begin_trace_plan_pass`), and a small trace's lies at `DATA`'s top, where the
         // step's products would be narrowed to stay below it.
-        for lane in &mut lanes {
-            for &key in keys.iter().filter(|k| !is_chunk(k)) {
-                capture(lane, key)?;
-            }
-            if follows {
-                for &len in rounds.clone() {
-                    let chosen = ids::<B>(&vec![0; held], device);
-                    let (start, last) = (zero(), zero());
-                    let inputs = [input(&chosen), input(&start), input(&last)];
-                    noted(format!("stage {s}, capture {:?}", Key::Guess(len)), || {
-                        lane.set.capture(Key::Guess(len), &inputs.each_ref(), || {
-                            let (chosen, start, last) =
-                                (chosen.clone(), start.clone(), last.clone());
-                            let (out, state) = model.guess(chosen, start, last, len, &lane.cache);
-                            let out = out.into_iter().map(|t| B::int_native(t.into_primitive()));
-                            (out.collect(), state.into_iter().map(float).collect())
-                        })
-                    })?;
-                }
-            }
-            if held > 0 {
-                let kept = zero();
-                noted(format!("stage {s}, capture {:?}", Key::Settle), || {
-                    lane.set.capture(Key::Settle, &[&input(&kept)], || {
-                        let state = model.settled(kept.clone(), &lane.cache);
-                        (Vec::new(), state.into_iter().map(float).collect())
+        //
+        // Every slot's trace of a key before the next key's: a slot's then finds the programs where the slot
+        // before left them, though that capture cleared the caches to pack its own
+        // (`TtError::ProgramsScattered`). A slot after a slot, they lay elsewhere, and two slots decoded in
+        // turn put 10-13 MB of them back a round on the second card, against 0.06 MB for one.
+        for &key in keys.iter().filter(|k| !is_chunk(k)) {
+            lanes.iter_mut().try_for_each(|lane| capture(lane, key))?;
+        }
+        for &len in rounds.clone().filter(|_| follows) {
+            for lane in &mut lanes {
+                let chosen = ids::<B>(&vec![0; held], device);
+                let (start, last) = (zero(), zero());
+                let inputs = [input(&chosen), input(&start), input(&last)];
+                noted(format!("stage {s}, capture {:?}", Key::Guess(len)), || {
+                    lane.set.capture(Key::Guess(len), &inputs.each_ref(), || {
+                        let (chosen, start, last) = (chosen.clone(), start.clone(), last.clone());
+                        let (out, state) = model.guess(chosen, start, last, len, &lane.cache);
+                        let out = out.into_iter().map(|t| B::int_native(t.into_primitive()));
+                        (out.collect(), state.into_iter().map(float).collect())
                     })
                 })?;
             }
+        }
+        for lane in lanes.iter_mut().filter(|_| held > 0) {
+            let kept = zero();
+            noted(format!("stage {s}, capture {:?}", Key::Settle), || {
+                lane.set.capture(Key::Settle, &[&input(&kept)], || {
+                    let state = model.settled(kept.clone(), &lane.cache);
+                    (Vec::new(), state.into_iter().map(float).collect())
+                })
+            })?;
         }
         with_chunk_reuse(device, || {
             lanes.iter_mut().try_for_each(|lane| {
