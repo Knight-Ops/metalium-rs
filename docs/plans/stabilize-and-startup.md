@@ -102,7 +102,7 @@ a documented Blackhole bug can lose a flit when such a reservation is refused by
 an entry's requests and waits between entries: half the model ran 38,700 chunks and rounds on card 0, where it hung
 after 2,652 without the fix ([operating
 notes](../learnings/silicon-operating-notes.md#a-multicast-that-never-ends)). A sender inside its rectangle (what `#266`
-added), pruned barriers and shared scratch are in the run that passed too, so none of them hangs by itself.
+added) and pruned barriers are in the run that passed too, so neither hangs by itself. Shared scratch was in neither run.
 
 - [x] A reproducer on one card, the stuck tile named (`TT_STALL_DUMP=1`), the fix in
   [mover.rs](../../crates/tt-firmware/src/mover.rs), `step172`, `step173`, `step218`, `step274` and `step12_mnist`.
