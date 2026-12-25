@@ -13,13 +13,15 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use tt_models::generate::GenerateError;
+use tt_models::generate::{GenerateError, Sampler};
 use tt_models::prompt_sets::smollm2_1_7b::CASES;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Finish, Job};
 use tt_serve::models::Model;
 use tt_serve::slots::{self, Pick, Policy, SlotDecoder};
+use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Family, Text};
+use tt_serve::watch::{Limits, Watch};
 
 const REPLY: &str = "Hello there! How can I help?";
 /// `<|im_end|>`: SmolLM2's end of a turn.
@@ -76,7 +78,7 @@ fn server(max_len: usize) -> (axum::Router, Vec<u32>) {
             max_len,
             prompt: Cell::new(0),
         };
-        engine::run(&d, rx);
+        engine::run(&d, rx, &|_| None)
     });
     let state = Arc::new(AppState {
         model: m.name().into(),
@@ -84,6 +86,8 @@ fn server(max_len: usize) -> (axum::Router, Vec<u32>) {
         jobs,
         max_len,
         created: 0,
+        watch: Watch::default(),
+        stop: Stop::never(),
     });
     (router(state), ids)
 }
@@ -437,6 +441,15 @@ impl SlotDecoder for CannedSlots {
 
 /// An app whose engine is whatever reads the jobs returned.
 fn app(name: &str, text: Text, max_len: usize) -> (axum::Router, mpsc::Receiver<Job>) {
+    app_until(name, text, max_len, Stop::never())
+}
+
+fn app_until(
+    name: &str,
+    text: Text,
+    max_len: usize,
+    stop: Stop,
+) -> (axum::Router, mpsc::Receiver<Job>) {
     let (jobs, rx) = mpsc::channel();
     let state = Arc::new(AppState {
         model: name.into(),
@@ -444,6 +457,8 @@ fn app(name: &str, text: Text, max_len: usize) -> (axum::Router, mpsc::Receiver<
         jobs,
         max_len,
         created: 0,
+        watch: Watch::default(),
+        stop,
     });
     (router(state), rx)
 }
@@ -473,7 +488,7 @@ async fn several_clients_are_answered_at_once() {
             prompts: Default::default(),
             most: seen,
         };
-        slots::run(&d, jobs, Policy::default());
+        slots::run(&d, jobs, Policy::default(), &|_| None)
     });
     let ask = |i: usize| {
         let words = "word ".repeat(10 * i);
@@ -532,6 +547,58 @@ async fn a_streaming_client_that_leaves_before_a_token_is_seen_to_leave() {
     tokio::time::timeout(std::time::Duration::from_secs(10), job.events.closed())
         .await
         .expect("the engine was not told");
+}
+
+/// A server being stopped lets the replies under way go on and takes no other; cut, it ends them with
+/// an error their clients can read, and tells the engine.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/smollm2-1.7b-instruct"
+)]
+async fn a_stopped_server_finishes_or_cuts_its_replies_and_takes_no_more() {
+    let m = Model::Smollm2_1_7bInstruct;
+    let text = Text::open(&m.dir(), m.family()).unwrap();
+    let hello = text.encode("Hello").unwrap()[0];
+    let (end, stop) = Stop::channel();
+    let (app, jobs) = app_until(m.name(), text, 512, stop);
+    let ask = |stream: bool| {
+        let (app, body) = (app.clone(), chat(json!({"stream": stream})));
+        tokio::spawn(async move { post(&app, "/v1/chat/completions", body).await })
+    };
+    let next = || async {
+        loop {
+            match jobs.try_recv() {
+                Ok(job) => return job,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+            }
+        }
+    };
+    let finishes = ask(true);
+    let job = next().await;
+    let (streamed, whole) = (ask(true), ask(false));
+    let cut = [next().await, next().await];
+
+    end.send_replace(Phase::Stopping);
+    let (status, body) = ask(false).await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("the server is stopping"), "{body}");
+    assert!(jobs.try_recv().is_err(), "a refused request was queued");
+    for j in [&job, &cut[0], &cut[1]] {
+        j.events.send(Event::Token(hello)).unwrap();
+    }
+    job.events.send(Event::End(Finish::Stop)).unwrap();
+    let (_, body) = finishes.await.unwrap();
+    assert!(body.contains("Hello") && !body.contains("error"), "{body}");
+    assert!(!streamed.is_finished() && !whole.is_finished());
+
+    end.send_replace(Phase::Cut);
+    let (_, body) = streamed.await.unwrap();
+    assert!(body.contains("the server is stopping"), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    let (status, body) = whole.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(cut.iter().all(|j| j.events.is_closed()));
 }
 
 #[tokio::test]
@@ -703,5 +770,446 @@ async fn tool_calls_are_openai_s_whatever_the_model_writes() {
         }
         drop(app);
         engine.join().unwrap();
+    }
+}
+
+/// A stream's events, each named as its data's `type` is.
+fn named(body: &str) -> Vec<Value> {
+    let (mut name, mut out) = ("", Vec::new());
+    for l in body.lines() {
+        if let Some(n) = l.strip_prefix("event: ") {
+            name = n;
+        } else if let Some(d) = l.strip_prefix("data: ") {
+            let v: Value = serde_json::from_str(d).unwrap();
+            assert_eq!(v["type"], name, "{body}");
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// An agent's turn over Anthropic's Messages and OpenAI's Responses, on each model: the prompt is the
+/// one Chat Completions gives for the same conversation, the calls are told whole and streamed, and
+/// what a client is given comes back as the same conversation.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/{qwen3.5-4b,qwen4-35b-a3b,inkling-2-mini,muse-glimmer-1.5}"
+)]
+async fn agents_apis_ask_and_answer_as_chat_completions_does() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("tool_chat_ids.json")).unwrap();
+    for (name, family) in [
+        ("qwen3.5-4b", Family::Think),
+        ("qwen4-35b-a3b", Family::ThinkLiteral),
+        ("inkling-2-mini", Family::Channels),
+        ("muse-glimmer-1.5", Family::Recipients),
+    ] {
+        let file = tt_models::load::weights_path(name);
+        let text = Text::open(file.parent().unwrap(), family).unwrap();
+        // The reply recorded of the model, or as its template writes one.
+        let a_reply = |c: &&Value| c["model"] == name && c["name"] == "a reply";
+        let reply: Vec<u32> = match cases.iter().find(a_reply) {
+            Some(said) => serde_json::from_value(said["ids"].clone()).unwrap(),
+            None => {
+                let call = |name: &str, arguments: &str| {
+                    json!({"id": name, "type": "function",
+                        "function": {"name": name, "arguments": arguments}})
+                };
+                let said = json!({"role": "assistant", "content": "I'll look.",
+                "reasoning_content": "Two files.", "tool_calls": [
+                    call("read_file", "{\"path\":\"x.rs\",\"lines\":[1,2]}"),
+                    call("bash", "{\"command\":\"ls \\\"$HOME\\\"\\n | wc\"}"),
+                ]});
+                let user = [json!({"role": "user", "content": "Look."})];
+                text.reply_ids(&user, &[], &serde_json::Map::new(), &said)
+                    .unwrap()
+            }
+        };
+        let (app, jobs) = app(name, text, 4096);
+        let (prompts_tx, prompts) = mpsc::channel();
+        let engine = std::thread::spawn(move || {
+            for job in jobs {
+                prompts_tx.send(job.prompt.clone()).unwrap();
+                let sent = reply
+                    .iter()
+                    .all(|&t| job.events.send(Event::Token(t)).is_ok());
+                if sent {
+                    let _ = job.events.send(Event::End(Finish::Stop));
+                }
+            }
+        });
+        let schema = |keys: &[&str]| {
+            let of = |k: &&str| {
+                (
+                    k.to_string(),
+                    json!({"type": if *k == "lines" { "array" } else { "string" }}),
+                )
+            };
+            json!({"type": "object", "properties": keys.iter().map(of).collect::<serde_json::Map<_, _>>()})
+        };
+        let tools = [
+            ("read_file", schema(&["path", "lines"])),
+            ("bash", schema(&["command"])),
+        ];
+        let chat_tools: Vec<Value> = tools
+            .iter()
+            .map(|(n, s)| json!({"type": "function", "function": {"name": n, "description": "D", "parameters": s}}))
+            .collect();
+        let both = [
+            ("read_file", json!({"path": "x.rs", "lines": [1, 2]})),
+            ("bash", json!({"command": "ls \"$HOME\"\n | wc"})),
+        ];
+
+        // Anthropic's.
+        let ask = json!({
+            "model": name, "max_tokens": 1024, "system": "Be brief.",
+            "messages": [{"role": "user", "content": "Look."}],
+            "tools": tools.iter().map(|(n, s)| json!({"name": n, "description": "D", "input_schema": s})).collect::<Vec<_>>(),
+        });
+        let (status, body) = post(&app, "/v1/messages?beta=true", ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        let whole: Value = serde_json::from_str(&body).unwrap();
+        let asked = prompts.recv().unwrap();
+        assert_eq!(whole["stop_reason"], "tool_use", "{name}");
+        assert_eq!(whole["usage"]["input_tokens"], asked.len());
+        let (status, body) = post(&app, "/v1/messages/count_tokens", ask.clone()).await;
+        assert_eq!(
+            (status, serde_json::from_str::<Value>(&body).unwrap()),
+            (StatusCode::OK, json!({"input_tokens": asked.len()}))
+        );
+        let content = whole["content"].as_array().unwrap();
+        let uses: Vec<_> = content.iter().filter(|b| b["type"] == "tool_use").collect();
+        assert_eq!(uses.len(), 2, "{name}: {body}");
+        for (u, (n, input)) in uses.iter().zip(&both) {
+            assert_eq!((&u["name"], &u["input"]), (&json!(n), input), "{name}");
+        }
+        let mut stream = ask.clone();
+        stream["stream"] = true.into();
+        let (_, body) = post(&app, "/v1/messages", stream).await;
+        assert_eq!(prompts.recv().unwrap(), asked);
+        let events = named(&body);
+        assert_eq!(events[0]["type"], "message_start");
+        assert_eq!(events.last().unwrap()["type"], "message_stop");
+        assert_eq!(events[events.len() - 2]["delta"]["stop_reason"], "tool_use");
+        // The blocks put together again are the whole reply's.
+        let mut blocks: Vec<Value> = Vec::new();
+        for e in &events {
+            match e["type"].as_str().unwrap() {
+                "content_block_start" => {
+                    assert_eq!(e["index"], blocks.len());
+                    blocks.push(e["content_block"].clone());
+                }
+                "content_block_delta" => {
+                    assert_eq!(e["index"], blocks.len() - 1);
+                    let (b, d) = (blocks.last_mut().unwrap(), &e["delta"]);
+                    let (key, more) = match d["type"].as_str().unwrap() {
+                        "text_delta" => ("text", &d["text"]),
+                        "thinking_delta" => ("thinking", &d["thinking"]),
+                        "signature_delta" => ("signature", &d["signature"]),
+                        "input_json_delta" => {
+                            b["input"] =
+                                serde_json::from_str(d["partial_json"].as_str().unwrap()).unwrap();
+                            continue;
+                        }
+                        other => panic!("{other}"),
+                    };
+                    b[key] =
+                        format!("{}{}", b[key].as_str().unwrap(), more.as_str().unwrap()).into();
+                }
+                _ => {}
+            }
+        }
+        let no_ids = |blocks: &[Value]| -> Vec<Value> {
+            let mut blocks = blocks.to_vec();
+            for b in &mut blocks {
+                b.as_object_mut().unwrap().remove("id");
+            }
+            blocks
+        };
+        assert_eq!(no_ids(&blocks), no_ids(content), "{name}");
+
+        // OpenAI's, its prompt the same.
+        let ask = json!({
+            "model": name, "instructions": "Be brief.", "input": "Look.",
+            "include": ["reasoning.encrypted_content"],
+            "tools": tools.iter().map(|(n, s)| json!({"type": "function", "name": n, "description": "D", "parameters": s, "strict": false})).collect::<Vec<_>>(),
+        });
+        let (status, body) = post(&app, "/v1/responses", ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(prompts.recv().unwrap(), asked, "{name}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["status"], "completed");
+        let output = response["output"].as_array().unwrap();
+        let calls: Vec<_> = output
+            .iter()
+            .filter(|i| i["type"] == "function_call")
+            .collect();
+        assert_eq!(calls.len(), 2, "{name}: {body}");
+        for (c, (n, input)) in calls.iter().zip(&both) {
+            let arguments: Value = serde_json::from_str(c["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!((&c["name"], &arguments), (&json!(n), input), "{name}");
+        }
+        let mut stream = ask.clone();
+        stream["stream"] = true.into();
+        let (_, body) = post(&app, "/v1/responses", stream).await;
+        assert_eq!(prompts.recv().unwrap(), asked);
+        let events = named(&body);
+        let numbers: Vec<_> = events
+            .iter()
+            .map(|e| e["sequence_number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, (0..events.len() as u64).collect::<Vec<_>>());
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.completed");
+        let done: Vec<Value> = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| e["item"].clone())
+            .collect();
+        assert_eq!(Value::from(done), last["response"]["output"], "{name}");
+
+        // The next turn: each API hands back what it was given, and the three prompts are one.
+        let results = ["one", "two"];
+        let message = |b: &Value, key: &str| b[key].as_str().unwrap_or_default().to_owned();
+        let of = |kind: &str, key: &str| -> String {
+            content
+                .iter()
+                .filter(|b| b["type"] == kind)
+                .map(|b| message(b, key))
+                .collect()
+        };
+        let mut turn = json!({"role": "assistant", "content": of("text", "text"),
+            "tool_calls": uses.iter().map(|u| json!({"id": u["id"], "type": "function",
+                "function": {"name": u["name"], "arguments": u["input"].to_string()}})).collect::<Vec<_>>()});
+        if !of("thinking", "thinking").is_empty() {
+            turn["reasoning_content"] = of("thinking", "thinking").into();
+        }
+        let mut messages = vec![
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "Look."}),
+            turn,
+        ];
+        messages.extend(
+            uses.iter()
+                .zip(results)
+                .map(|(u, r)| json!({"role": "tool", "tool_call_id": u["id"], "content": r})),
+        );
+        let body = json!({"model": name, "messages": messages, "tools": chat_tools});
+        let (status, body) = post(&app, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        let want = prompts.recv().unwrap();
+        assert!(want.len() > asked.len());
+
+        let body = json!({
+            "model": name, "max_tokens": 1024, "system": "Be brief.",
+            "tools": tools.iter().map(|(n, s)| json!({"name": n, "description": "D", "input_schema": s})).collect::<Vec<_>>(),
+            "messages": [
+                {"role": "user", "content": "Look."},
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": uses.iter().zip(results).map(|(u, r)|
+                    json!({"type": "tool_result", "tool_use_id": u["id"], "content": r})).collect::<Vec<_>>()},
+            ],
+        });
+        let (status, body) = post(&app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(prompts.recv().unwrap(), want, "{name}: Messages' next turn");
+
+        let mut input = vec![json!({"role": "user", "content": "Look."})];
+        input.extend(output.iter().cloned().map(|mut i| {
+            // Codex hands reasoning back without the text it was shown.
+            if i["type"] == "reasoning" {
+                i.as_object_mut().unwrap().remove("content");
+            }
+            i
+        }));
+        input.extend(calls.iter().zip(results).map(
+            |(c, r)| json!({"type": "function_call_output", "call_id": c["call_id"], "output": r}),
+        ));
+        let mut body = ask.clone();
+        body["input"] = input.into();
+        let (status, body) = post(&app, "/v1/responses", body).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(
+            prompts.recv().unwrap(),
+            want,
+            "{name}: Responses' next turn"
+        );
+
+        // Errors in each API's shape.
+        let (status, body) = post(
+            &app,
+            "/v1/messages",
+            json!({"model": "other", "messages": []}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (status, &v["error"]["type"]),
+            (StatusCode::NOT_FOUND, &json!("not_found_error"))
+        );
+        let long = "word ".repeat(5000);
+        let (_, body) = post(
+            &app,
+            "/v1/messages",
+            json!({"model": name, "messages": [{"role": "user", "content": long}]}),
+        )
+        .await;
+        assert!(body.contains("prompt is too long"), "{body}");
+        let (_, body) = post(&app, "/v1/responses", json!({"model": name, "input": long})).await;
+        assert!(body.contains("context_length_exceeded"), "{body}");
+        // Every name for an effort is taken, whatever the model has.
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let (status, body) = post(&app, "/v1/messages/count_tokens", json!({"model": name,
+                "messages": [{"role": "user", "content": "Hi"}], "output_config": {"effort": effort}})).await;
+            assert_eq!(status, StatusCode::OK, "{name}, {effort}: {body}");
+        }
+        drop(app);
+        engine.join().unwrap();
+    }
+}
+
+/// A request that does not say how to sample is sampled as the model's makers suggest; what it says
+/// stands. An effort named as another model's is taken as the nearest.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/{qwen4-35b-a3b,inkling-2-mini,muse-glimmer-1.5}"
+)]
+async fn a_request_is_sampled_as_the_model_s_makers_suggest() {
+    let (none, one) = (json!({}), json!({"top_p": 1, "temperature": 0.5}));
+    let off = json!({"reasoning_effort": "none"});
+    let medium = json!({"reasoning_effort": "medium", "top_k": 7});
+    for (name, family, cases) in [
+        (
+            "qwen4-35b-a3b",
+            Family::ThinkLiteral,
+            vec![
+                (&none, (1.0, Some(0.95), Some(20))),
+                (&one, (0.5, None, Some(20))),
+                (&off, (0.7, Some(0.8), Some(20))),
+                (&medium, (1.0, Some(0.95), Some(7))),
+            ],
+        ),
+        (
+            "inkling-2-mini",
+            Family::Channels,
+            vec![(&none, (1.0, None, None)), (&medium, (1.0, None, Some(7)))],
+        ),
+        (
+            "muse-glimmer-1.5",
+            Family::Recipients,
+            vec![
+                (&none, (1.0, Some(0.95), Some(64))),
+                (&one, (0.5, None, Some(64))),
+                (&off, (1.0, Some(0.95), Some(64))),
+            ],
+        ),
+    ] {
+        let file = tt_models::load::weights_path(name);
+        let text = Text::open(file.parent().unwrap(), family).unwrap();
+        let (app, jobs) = app(name, text, 4096);
+        let (samplers_tx, samplers) = mpsc::channel();
+        let engine = std::thread::spawn(move || {
+            for job in jobs {
+                samplers_tx.send(job.sampler).unwrap();
+                let _ = job.events.send(Event::End(Finish::Stop));
+            }
+        });
+        let asked = |extra: &Value| {
+            let mut body = json!({"model": name, "max_tokens": 9,
+                "messages": [{"role": "user", "content": "Hi"}]});
+            let extra = extra.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(extra);
+            body
+        };
+        let got = || match samplers.recv().unwrap() {
+            Sampler::Sample {
+                temperature,
+                top_k,
+                top_p,
+                ..
+            } => (temperature, top_p, top_k),
+            Sampler::Greedy => panic!("greedy"),
+        };
+        for (extra, want) in cases {
+            let (status, body) = post(&app, "/v1/chat/completions", asked(extra)).await;
+            assert_eq!(status, StatusCode::OK, "{name}, {extra}: {body}");
+            assert_eq!(got(), want, "{name}, {extra}");
+        }
+        // The agents' APIs, which send no sampler, get the same.
+        let (status, body) = post(&app, "/v1/messages", asked(&none)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ask = json!({"model": name, "input": "Hi"});
+        let (status, body) = post(&app, "/v1/responses", ask).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(got(), got(), "{name}");
+        let (_, body) = post(
+            &app,
+            "/v1/chat/completions",
+            asked(&json!({"temperature": 0})),
+        )
+        .await;
+        assert!(matches!(samplers.recv(), Ok(Sampler::Greedy)), "{body}");
+        drop(app);
+        engine.join().unwrap();
+    }
+}
+
+/// Past its limit a queue refuses, in each API's shape and with when to come again; the requests are
+/// counted; and a reply whose length nobody gave has the server's.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/smollm2-1.7b-instruct"
+)]
+async fn a_full_queue_refuses_and_the_requests_are_counted() {
+    let m = Model::Smollm2_1_7bInstruct;
+    let (jobs, held) = mpsc::channel::<Job>();
+    let app = router(Arc::new(AppState {
+        model: m.name().into(),
+        text: Text::open(&m.dir(), m.family()).unwrap(),
+        jobs,
+        max_len: 100_000,
+        created: 0,
+        watch: Watch::new(Limits {
+            waiting: 1,
+            reply: 123,
+        }),
+        stop: Stop::never(),
+    }));
+    let first = tokio::spawn({
+        let app = app.clone();
+        async move { post(&app, "/v1/chat/completions", chat(json!({}))).await }
+    });
+    let job = tokio::task::spawn_blocking(move || (held.recv().unwrap(), held));
+    let (job, _held) = job.await.unwrap();
+    assert_eq!(job.max_tokens, 123);
+    for (path, kind) in [
+        ("/v1/chat/completions", "rate_limit_exceeded"),
+        ("/v1/messages", "rate_limit_error"),
+    ] {
+        let ask = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(chat(json!({})).to_string()));
+        let r = app.clone().oneshot(ask.unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(r.headers()["retry-after"], "10");
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains(kind), "{path}");
+    }
+    job.events.send(Event::Token(7)).unwrap();
+    job.events.send(Event::End(Finish::Stop)).unwrap();
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    let r = Request::get("/metrics").body(Body::empty()).unwrap();
+    let r = app.clone().oneshot(r).await.unwrap();
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    let said = String::from_utf8_lossy(&body);
+    for line in [
+        "tt_serve_refused_total 2",
+        "tt_serve_requests_total{end=\"stop\"} 1",
+        "tt_serve_reply_tokens_total 1",
+        "tt_serve_waiting 0",
+    ] {
+        assert!(said.lines().any(|l| l == line), "{line} in\n{said}");
     }
 }

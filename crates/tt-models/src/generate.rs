@@ -2157,6 +2157,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // with the allocations (run `1796692421`). A shape the card refuses is returned by
             // name, so a caller can choose a shorter cache.
             for &len in &shapes.steps {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Step(len)), || {
                     let rows = host_tensor(model, &[], &[0], 1, device);
@@ -2171,6 +2172,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             for &len in shapes.steps.iter().filter(|_| model.held_rows() > 0) {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Round(len)), || {
                     let t = model.held_rows();
@@ -2188,10 +2190,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             if model.has_fresh_state() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 cache.set_state(model.fresh_state(cache));
             }
             for (c, len) in shapes.chunk_keys() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Chunk { c, len }), || {
                     let rows = host_tensor(model, &[], &[0], c, device);
@@ -2217,6 +2221,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             if model.catch_up_past(max_len).is_some() {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 cache.set_state(model.caught_up(cache));
             }

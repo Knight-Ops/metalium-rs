@@ -9,7 +9,7 @@ use tt_models::generate::TracedGenerator;
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
 use tt_models::pipeline::{StagedDecoder, TracedPipeline};
 
-use crate::slots::{self, Pick, Policy, SlotDecoder};
+use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
 
 /// A generator of one sequence at a time: a traced one, or a test's stand-in.
 pub trait Decoder {
@@ -344,8 +344,12 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_
 }
 
 /// Serve `jobs` on `decoder`, one at a time in the order they come, until every sender is gone.
-pub fn run<D: Decoder + ?Sized>(decoder: &D, jobs: mpsc::Receiver<Job>) {
-    slots::run(&OneSlot(decoder), jobs, Policy::default());
+pub fn run<D: Decoder + ?Sized>(
+    decoder: &D,
+    jobs: mpsc::Receiver<Job>,
+    is_lost: IsLost<'_>,
+) -> Result<(), String> {
+    slots::run(&OneSlot(decoder), jobs, Policy::default(), is_lost)
 }
 
 /// Why a reply ended.

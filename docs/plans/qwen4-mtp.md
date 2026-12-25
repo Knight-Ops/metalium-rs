@@ -53,6 +53,13 @@ logits, ~10 ms, and a round makes up to three. So a `seed` gives another reply t
 one, as a prompt's chunk does. Under the performance contract a choice between two near-equal tokens can
 therefore differ from a step's (ADR 0008).
 
+Between such choices the logits can part too, by 0.01 for a few tokens and then by 0.3 to 3 at once. The rounds are not
+the cause: **plain steps part from plain steps in the same way** when the prompt's last 1 to 20 tokens are read by steps
+instead of a chunk. The jumps fall on the same tokens and are the same size (after one prompt, 0.50 at token 10 by rounds
+and by steps alike; after another, 0.57 at token 2 and 0.82 at token 6), and some settle back to 0.02. So the model has
+choices of its own, inside a pass, that rounding of 0.01 can tip; which ones was not looked into. (Whole model, two prompts,
+31 and 40 tokens fed the same to all: `1798154609`, `1798159123`; the same steps twice are the same bits.)
+
 ## Checklist
 
 - [x] Hit rates on the host.
@@ -68,7 +75,7 @@ therefore differ from a step's (ADR 0008).
 - [x] Rounds choose as steps on two cards, four layers (`1798104105`, before the gate below replaced the comparison):
       48 of 48 tokens. Four layers' guesses are never right, so every round kept one token.
 - [x] A round's choices do not depend on what it guessed, forty layers on two cards
-      (`silicon_pipeline_qwen4::the_whole_models_rounds_choose_as_when_given`, `1798113205`, `1798118968`, `1798131249`): the same rounds
+      (`silicon_pipeline_qwen4::the_whole_models_rounds_choose_as_when_given`, `1798113205`, `1798118968`, `1798131249`, `1798159741`): the same rounds
       with other tokens in the refused places choose the same tokens, exactly, greedy and sampled, after prompts of 19 to
       2,600 tokens. 316 of 320 are a step's choice too; the other four part where the two logits are 0.016 to 0.86 apart.
 - [x] Rounds held to the base model as steps are (`silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers`,
