@@ -9,11 +9,13 @@
 //! - [`engine`]: what it is given and answers with, and a generator of one sequence as a decoder of
 //!   one slot;
 //! - [`models`]: the models served, how each is loaded and traced;
-//! - [`api`]: the HTTP routes.
+//! - [`api`]: the HTTP routes;
+//! - [`stop`]: how the server ends, by its process's signals.
 
 pub mod api;
 pub mod engine;
 pub mod models;
 pub mod slots;
+pub mod stop;
 pub mod text;
 pub mod tools;

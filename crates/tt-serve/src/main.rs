@@ -9,11 +9,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tt_models::quant::Format;
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::slots::Policy;
+use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
 
 const USAGE: &str = "\
@@ -45,12 +47,15 @@ OPTIONS:
                        each go on from their own (default: what is free, less 2 GB; 0: only the last
                        one; one request at a time and not `tp:`)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
+  --grace <seconds>    how long replies under way may go on once the server is stopped (Ctrl-C or
+                       SIGTERM; default 30); a second signal ends them at once
   --help               this text
 ";
 
 struct Args {
     config: EngineConfig,
     bind: SocketAddr,
+    grace: Duration,
 }
 
 /// A count of tokens: `9216`, `32k` or `1m`, in units of 1,024 and 1,048,576.
@@ -76,6 +81,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut keep = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
+    let mut grace = Duration::from_secs(30);
     let list = |v: &str| -> Result<Vec<usize>, String> {
         v.split(',')
             .map(|s| {
@@ -136,6 +142,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| format!("--bind {v}: an address and port"))?;
             }
+            "--grace" => {
+                let v = value()?;
+                let secs = v
+                    .parse()
+                    .map_err(|_| format!("--grace {v}: whole seconds"))?;
+                grace = Duration::from_secs(secs);
+            }
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -162,7 +175,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             config.max_len
         );
     }
-    Ok(Args { config, bind })
+    Ok(Args {
+        config,
+        bind,
+        grace,
+    })
 }
 
 fn main() {
@@ -197,7 +214,14 @@ fn run(args: Args) -> Result<(), String> {
         args.config.cards,
         args.config.max_len
     );
+    let stop = Stop::on_signals(args.grace)?;
     let engine = models::start(args.config)?;
+    if stop.phase() >= Phase::Stopping {
+        drop(engine.jobs);
+        let ended = engine.thread.join();
+        return ended
+            .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string())?;
+    }
     eprintln!(
         "tt-serve: loaded in {:.1} s, traces built in {:.1} s, {} positions",
         engine.ready.load_secs, engine.ready.build_secs, engine.ready.max_len
@@ -226,11 +250,8 @@ fn run(args: Args) -> Result<(), String> {
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
+        stop: stop.clone(),
     });
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
-        eprintln!("tt-serve: stopping: ending the replies under way, then closing the cards");
-    };
     serve(args.bind, router(state), engine.thread, stop)
 }
 

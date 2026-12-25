@@ -41,5 +41,6 @@ serde = { workspace = true, features = ["std"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http-body-util = "0.1"
