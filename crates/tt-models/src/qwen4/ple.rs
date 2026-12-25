@@ -32,6 +32,7 @@ use super::hyper::GroupedNorm;
 use super::Qwen4Config;
 use crate::fp8::scaled_bf16;
 use crate::load::LoadError;
+use crate::short_conv::After;
 
 const MASK63: u64 = (1 << 63) - 1;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -950,18 +951,17 @@ impl<B: Backend> PleLayer<B> {
     }
 
     /// The addition to the streams `x` for the rows `rows`. `state` holds the convolution's last
-    /// [`Self::past`] inputs, and is advanced past these tokens: to the last `past` of `[state,
-    /// x]`'s convolution inputs, or with `ending` to those rows of them (a padded chunk's, which
-    /// end at its prompt's last token).
+    /// [`Self::past`] inputs, and becomes what `after` says of `[state, x]`'s convolution
+    /// inputs.
     pub fn forward(
         &self,
         x: Tensor<B, 3>,
         rows: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<crate::short_conv::Carry<B>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
         let query = self.norm_query.forward(x);
-        self.forward_with_query(query, rows, state, ending)
+        self.forward_with_query(query, rows, state, after)
     }
 
     /// [`Self::forward`] starting from already-normalised streams `query = norm_query(x)`.
@@ -972,7 +972,7 @@ impl<B: Backend> PleLayer<B> {
         query: Tensor<B, 3>,
         rows: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<crate::short_conv::Carry<B>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
         let [n, t, width] = query.dims();
         let (s, h) = (self.streams, self.hidden);
@@ -1000,7 +1000,7 @@ impl<B: Backend> PleLayer<B> {
             Tensor::cat(parts, 2)
         };
         let normed = self.norm_conv.forward(gated.clone());
-        gated + self.convolve(normed, state, ending)
+        gated + self.convolve(normed, state, after)
     }
 
     /// Fuse the previous block's residual [`super::hyper::write`] with `self.norm_query` and
@@ -1012,7 +1012,7 @@ impl<B: Backend> PleLayer<B> {
         w_prev: Tensor<B, 3>,
         rows: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<crate::short_conv::Carry<B>>,
+        after: &After<B>,
     ) -> (Tensor<B, 3>, Tensor<B, 3>) {
         let [n, t, _] = x.dims();
         if n * t >= SLICED_ROWS {
@@ -1024,12 +1024,12 @@ impl<B: Backend> PleLayer<B> {
                 self.streams,
                 self.norm_query.eps(),
             ) {
-                let delta = self.forward_with_query(query, rows, state, ending);
+                let delta = self.forward_with_query(query, rows, state, after);
                 return (x_next, delta);
             }
         }
         let x_next = super::hyper::write(x, y, w_prev);
-        let delta = self.forward(x_next.clone(), rows, state, ending);
+        let delta = self.forward(x_next.clone(), rows, state, after);
         (x_next, delta)
     }
 
@@ -1039,7 +1039,7 @@ impl<B: Backend> PleLayer<B> {
         &self,
         x: Tensor<B, 3>,
         state: &mut Tensor<B, 3>,
-        ending: Option<crate::short_conv::Carry<B>>,
+        after: &After<B>,
     ) -> Tensor<B, 3> {
         let [n, t, c] = x.dims();
         let past = self.past();
@@ -1058,10 +1058,10 @@ impl<B: Backend> PleLayer<B> {
             debug_assert_eq!(state.dims()[1], past);
             // The next state, F32 as the window's rows are.
             *state = carried;
-            crate::short_conv::advance_past(state, x, ending.as_ref());
+            after.advance(state, x);
             return y;
         }
-        let padded = crate::short_conv::window(&carried, x);
+        let padded = crate::short_conv::window(&carried, x.clone());
         let tap = |j: usize| taps.clone().slice([0..1, j..j + 1, 0..c]);
         let at = |j: usize| {
             padded
@@ -1074,9 +1074,10 @@ impl<B: Backend> PleLayer<B> {
         }
         let y = silu(out);
         // The next state after the window's last reader: in place on the card where it can be.
-        match ending {
-            Some(rows) => *state = padded.select(1, rows.rows),
-            None => {
+        match after {
+            After::Ending(rows) => *state = padded.select(1, rows.rows.clone()),
+            After::Inputs => *state = x,
+            After::Advanced => {
                 debug_assert_eq!(state.dims()[1], past);
                 crate::short_conv::advance(state, &padded, t)
             }
@@ -1273,7 +1274,7 @@ mod tests {
         let e = Tensor::<Flex, 3>::random([1, t, 6], Distribution::Normal(0.0, 1.0), &dev);
 
         let mut state = layer.state(1, &dev);
-        let whole = layer.forward(x.clone(), e.clone(), &mut state, None);
+        let whole = layer.forward(x.clone(), e.clone(), &mut state, &After::Advanced);
         let mut split_state = layer.state(1, &dev);
         let mut parts = Vec::new();
         for (a, b) in [(0, 1), (1, 5), (5, 6), (6, t)] {
@@ -1281,7 +1282,7 @@ mod tests {
                 x.clone().slice([0..1, a..b, 0..8]),
                 e.clone().slice([0..1, a..b, 0..6]),
                 &mut split_state,
-                None,
+                &After::Advanced,
             ));
         }
         let flat = |v: Tensor<Flex, 3>| v.into_data().to_vec::<f32>().unwrap();
@@ -1397,7 +1398,7 @@ mod tests {
         let x = Tensor::<Flex, 3>::random([1, t, 12], Distribution::Normal(0.0, 1.0), &dev);
         let e = Tensor::<Flex, 3>::random([1, t, 6], Distribution::Normal(0.0, 1.0), &dev);
         let mut s_whole = layer.state(1, &dev);
-        let whole = layer.forward(x.clone(), e.clone(), &mut s_whole, None);
+        let whole = layer.forward(x.clone(), e.clone(), &mut s_whole, &After::Advanced);
         let mut s_tok = layer.state(1, &dev);
         let mut parts = Vec::with_capacity(t);
         for i in 0..t {
@@ -1405,7 +1406,7 @@ mod tests {
                 x.clone().slice([0..1, i..i + 1, 0..12]),
                 e.clone().slice([0..1, i..i + 1, 0..6]),
                 &mut s_tok,
-                None,
+                &After::Advanced,
             ));
         }
         let flat = |v: Tensor<Flex, 3>| v.into_data().to_vec::<f32>().unwrap();

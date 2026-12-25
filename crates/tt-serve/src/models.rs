@@ -17,6 +17,7 @@ use tt_models::pipeline::TracedPipeline;
 use tt_models::quant::Format;
 use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
 use tt_models::qwen4::model::Qwen4;
+use tt_models::qwen4::mtp::Mtp;
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
 use crate::engine::{self, Decoder, Job};
@@ -127,6 +128,11 @@ impl Model {
         }
     }
 
+    /// Whether its tokens can be guessed and checked several at a time ([`EngineConfig::guess`]).
+    pub fn guesses(self) -> bool {
+        self == Model::Qwen4_35bA3b
+    }
+
     /// The positions the model was trained for (its pinned `config.json`'s
     /// `max_position_embeddings`; Inkling's `model_max_length`): no cache is longer. What the
     /// cards hold is less, and found by building (docs/plans/serving.md).
@@ -199,6 +205,9 @@ pub struct EngineConfig {
     /// Bytes of each card's GDDR to keep earlier conversations in; `None` for what is free once the
     /// model is ready, less [`SPARE`]. Not where two cards compute as one, nor for several slots.
     pub keep: Option<u64>,
+    /// Guess tokens with the model's own layer for it and check them a round at a time
+    /// ([`Model::guesses`]): the same model's choices, in fewer passes, for the layer's memory.
+    pub guess: bool,
 }
 
 /// GDDR left on each card beside the conversations kept: for the sampled choices captured at their
@@ -306,6 +315,12 @@ impl EngineConfig {
             }
             _ => {}
         }
+        if self.guess && !self.model.guesses() {
+            return Err(format!(
+                "guessed tokens: {} is served without them",
+                self.model.name()
+            ));
+        }
         if self.model == Model::Inkling2Mini
             && matches!(self.cards, Cards::Device(Topology::Single { .. }))
             && self.experts == Format::Bfp8
@@ -392,10 +407,15 @@ fn qwen4_pipeline<R>(
         .map(|(stage, _)| stage)
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
-    let stages = [
+    let mut stages = [
         load(0..layers / 2, devices[0])?,
         load(layers / 2..layers, devices[1])?,
     ];
+    if config.guess {
+        let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+        Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])
+            .map_err(|e| format!("loading {}'s guessing layer: {e}", config.model.name()))?;
+    }
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let g =
@@ -654,6 +674,7 @@ mod tests {
             slots: 1,
             policy: Policy::default(),
             keep: None,
+            guess: false,
         };
         assert!(config.check().unwrap_err().contains("two cards"));
         let two = EngineConfig {
@@ -676,6 +697,7 @@ mod tests {
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
+                guess: model.guesses(),
             }
             .with_whole_chunks()
         };
@@ -732,6 +754,7 @@ mod tests {
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
+                guess: model.guesses(),
             };
             let staged = model == Model::Qwen4_35bA3b;
             assert_eq!(config(pipeline.clone()).check().is_ok(), staged);

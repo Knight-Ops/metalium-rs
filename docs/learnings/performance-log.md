@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: 12.64 -> 7.22 ms over 66,240 keys, 27.86 over 263,040 (the old kernel's time there in doubt: 40.65 or 49.11); a race in the sharing found and gated; BFP8 keys and values measured, not built |
 | [Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept](#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards, a step 56.67 -> 53.08 ms (-6.3%), prefill unchanged, a text predicted as well |
@@ -733,6 +734,59 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: two tokens guessed a round, on by default (2026-12-24, cards 0 and 1)
+
+The checkpoint's own guessing layer (`mtp.*`) and rounds of three rows ([qwen4-mtp.md](../plans/qwen4-mtp.md)).
+`qwen4_pipeline_generation_on_cards`, 40 layers over two cards, `burn_tt::Tt`, performance contract, 4,096 positions,
+128 tokens after each prompt of the set (four chats), the median over the chats, host clock:
+
+| A token, ms | By steps (`TT_GEN_GUESS=0`, `1798114165`) | By rounds (`TT_GEN_GUESS=1`, `1798130655`) |
+|---|---|---|
+| Greedy | 52.98 | **38.08** (p10 37.68, p90 42.93) |
+| Sampled | 63.15 (chosen on the card) | **40.14** (p10 38.68, p90 47.02; chosen on the host) |
+
+Two runs, not interleaved; a plain step is 52.82 ms in the second and 53.10 in the first.
+
+- **A greedy round is 94.6 ms** for 2.31 tokens: the guesses 10.0, the first card's stage 42.4, the second's 42.3.
+  A sampled round is 97.0 for 2.25 tokens, the three rows' logits read back within the second stage's 44.7.
+- **Choosing on the card cost more than it saved.** A pick there is a pass of its own over 248,320 logits, ~10 ms, and
+  a round makes up to three: 51.5 ms a sampled token (`1798107766`) against 40.1.
+- **Agreement with HuggingFace** (`the_whole_models_rounds_agree_with_transformers`, `1798129833`, 128 teacher-forced
+  positions): top-1 95.31% with every row kept and 94.53% with one to three kept, top-5 100% both, PCC against the
+  emulated model 0.9918 and 0.9916 mean; plain steps over two cards were recorded at 94.53% and 100%.
+- **The choices do not depend on what was guessed** (`the_whole_models_rounds_choose_as_when_given`, `1798131249`): exact.
+  316 of 320 are a step's too.
+- **Memory** at 4,096 positions: 12.1 GB free on card 0, 10.3 on card 1, which holds the guessing layer.
+- **A prompt of 8,192 tokens** in chunks of up to 1,024, 9,216 positions: 3,277 ms (`1798133949`) against 3,243 without the
+  layer (`1798134977`), medians of six, not interleaved: its keys are written by every chunk (+1%).
+- **Starting takes longer**: the traces build in 876 s against 568 at 9,216 positions (the same two runs), and in 701 s
+  in the server (`1798132986`) against the 600 to 618 of its gate's earlier runs.
+- **Served** (`silicon_serve::qwen4_serves_on_two_cards`, `1798132986`): replies are the generator's own by rounds, a second
+  turn and one after another conversation included.
+
+### At a 128k context
+
+131,072 positions, chunks of 1,024, 64 tokens after each of the chats, 2.19 greedy tokens a round, else as above:
+
+| ms | Steps | Rounds as first built (`1798136168`) | Rounds now (`1798153271`) |
+|---|---|---|---|
+| A greedy token | 55.10 | 59.36 | **48.60** (p10 44.10, p90 49.25, n 3) |
+| A sampled token | not run | 61.40 | **48.53** (p10 45.30, p90 50.38, n 3) |
+| A greedy round | | 134.16 | **104.43** |
+| Its guesses, first stage, second stage | | 22.58, 49.94, 61.31 | 11.25, 46.79, 46.37 |
+
+As first built, rounds lost to steps here. Two causes, from four layers profiled at 9,216 and 131,072 positions
+(`1798145510`, `1798146028`; after, `1798153074`):
+
+- **Three rows' chosen attention ran on three units.** From 16,384 positions a cache is laid by block and a pass reads
+  each row's chosen blocks by one op, whose work is dealt by row: 1.15 ms a layer for a round's three, and 0.53 to write
+  their keys and values, where a step's whole attention takes about 0.1. A pass of up to four rows now attends as a step
+  does, a row at a time (`ChosenKeys::attend_by_row`), and writes a row at a time (`FixedWrite::write`).
+- **The second card's round and guesses evicted each other's programs**: about 22,000 copies before each replay, ~11 ms
+  twice a round. With the op above gone they fit together: 23 and none.
+
+A round is still 9.8 ms longer than at 4,096 positions (94.6). Free with the traces built: 7.9 GB on card 0, 5.6 on card 1.
 
 ## Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept (2026-12-24, cards 0 and 1)
 

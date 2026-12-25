@@ -627,6 +627,101 @@ fn delta_wy_raw_on_tt_eager_and_traced() {
     });
 }
 
+/// A speculative pass (`docs/plans/qwen4-mtp.md`): a capture that owns the state commits one chunk to it
+/// (in place), then asks what a second chunk would say from there (`burn_tt::delta_wy_raw_from`). Two
+/// replays leave the state of the committed chunks alone, and both outputs, the eager op's bit for bit.
+/// The control: the second chunk by `delta_wy_raw`, which writes its state over the one committed.
+#[test]
+fn a_chunk_read_from_a_captured_state_leaves_it_as_it_was() {
+    use burn_tt::InputPayload::F32;
+    type B = burn_tt::Tt;
+    let cfg = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(8)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_device(cfg, |dev| {
+        const T: usize = 32;
+        const D: [usize; 4] = [2, 4, 64, 64];
+        let [kh, vh, kd, vd] = D;
+        let widths = [kh * kd, kh * kd, vh * vd, vh, vh];
+        let chunk = |seed: u64| -> [Vec<f32>; 5] {
+            let of = |i: usize, scale| rand_vec(seed + i as u64, T * widths[i], scale);
+            let g = of(3, 0.04).into_iter().map(|x| -0.02 - x.abs()).collect();
+            let b = of(4, 0.3).into_iter().map(|x| 0.1 + x.abs()).collect();
+            [of(0, 0.25), of(1, 0.25), of(2, 0.25), g, b]
+        };
+        let tensors = |c: &[Vec<f32>; 5]| -> [Tensor<B, 3>; 5] {
+            std::array::from_fn(|i| {
+                Tensor::from_data(TensorData::new(c[i].clone(), [1, T, widths[i]]), &dev)
+            })
+        };
+        let start = rand_vec(700, vh * kd * vd, 0.2);
+        let state = || {
+            let data = TensorData::new(start.clone(), [1, vh, kd, vd]);
+            Tensor::<B, 4>::from_data(data, &dev)
+        };
+        let raw = |s: &Tensor<B, 4>, [q, k, v, g, b]: &[Tensor<B, 3>; 5]| {
+            burn_tt::delta_wy_raw(s, q, k, v, g, b).expect("delta_wy_raw")
+        };
+        let read = |s: &Tensor<B, 4>, [q, k, v, g, b]: &[Tensor<B, 3>; 5]| {
+            burn_tt::delta_wy_raw_from(s, q, k, v, g, b).expect("delta_wy_raw_from")
+        };
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let values = |t: Tensor<B, 3>| bits(&t.into_data().to_vec::<f32>().unwrap());
+        let native3 =
+            |t: &Tensor<B, 3>| burn_tt::resolve_float_tensor(&t.clone().into_primitive().tensor());
+        let native4 =
+            |t: &Tensor<B, 4>| burn_tt::resolve_float_tensor(&t.clone().into_primitive().tensor());
+
+        // `[committed, read]` of two replays, each from the state before it.
+        let passes = [[chunk(710), chunk(720)], [chunk(730), chunk(740)]];
+        let mut s = state();
+        let eager: Vec<[Vec<u32>; 3]> = passes
+            .iter()
+            .map(|[a, b]| {
+                let (out, next) = raw(&s, &tensors(a));
+                let (after, _) = raw(&next, &tensors(b));
+                s = next.clone();
+                let next = bits(&next.into_data().to_vec::<f32>().unwrap());
+                [values(out), values(after), next]
+            })
+            .collect();
+
+        let run = |in_place: bool| -> Vec<[Vec<u32>; 3]> {
+            let s0 = state();
+            let mut set = burn_tt::SharedStateTraces::<u8>::new(vec![native4(&s0)]).unwrap();
+            let (a, b) = (tensors(&passes[0][0]), tensors(&passes[0][1]));
+            let inputs: Vec<_> = a.iter().chain(&b).map(native3).collect();
+            set.capture(0, &inputs.iter().collect::<Vec<_>>(), || {
+                let (out, next) = raw(&s0, &a);
+                let after = match in_place {
+                    true => raw(&next, &b).0,
+                    false => read(&next, &b),
+                };
+                (vec![native3(&out), native3(&after)], vec![native4(&next)])
+            })
+            .unwrap();
+            // A capture may run its step twice, to plan it: from the start again.
+            set.write_state(&[native4(&state())]).unwrap();
+            let replay = |pass: &[[Vec<f32>; 5]; 2]| {
+                let inputs = pass.iter().flatten().map(|v| F32(v.clone())).collect();
+                let outs = set.get(0).unwrap().run(inputs).unwrap();
+                let [out, after] = [0, 1].map(|i| bits(outs[i].as_f32().unwrap()));
+                let s = set.state()[0].download_device().to_vec::<f32>().unwrap();
+                [out, after, bits(&s)]
+            };
+            passes.iter().map(replay).collect()
+        };
+        assert!(run(false) == eager, "the replays' outputs and states");
+        let wrong = run(true);
+        assert!(
+            wrong[0][2] != eager[0][2],
+            "the second chunk's state over the first's"
+        );
+    });
+}
+
 #[cfg(feature = "silicon")]
 #[test]
 fn delta_wy_raw_qwen4_shape() {

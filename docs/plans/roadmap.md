@@ -244,6 +244,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         pinned, `tt_models::inkling_dspark` (three dense layers over the target's visit-5/23/41/final features, a
         recurrent walk), the generic loop `tt_models::speculative`, eager rollback. Speculative greedy reproduces the
         reference's tokens; acceptance measured on burn-flex (no cards).
+  - [ ] **Qwen4's multi-token prediction** ([qwen4-mtp.md](qwen4-mtp.md)): two guesses a round over the two cards, the
+        model's own choices. Built and on by default: 38.1 ms a greedy token against 53.0, 48.6 against 55.1 at 128k.
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
 - [x] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md)): on two cards, tensor parallel, BFP8,
