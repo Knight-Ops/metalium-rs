@@ -1099,31 +1099,32 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                 self.state.len()
             )));
         }
-        for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
+        let pairs = values.iter().zip(&self.state).enumerate();
+        let pairs = pairs.map(|(i, (value, state))| {
             let [from, to] = self.owned_alike(i, value, state)?;
-            server::copy_into(self.device, from, to)?;
-        }
-        Ok(())
+            Ok((from, to))
+        });
+        server::copy_all_into(self.device, pairs.collect::<Result<_, TtError>>()?)
     }
 
     /// Copy the state tensors `which` (indices in the state's order) into `copies`, one of each one's
     /// shape and dtype, on the card: what [`Self::restore_state`] puts back.
     pub fn save_state(&self, which: &[usize], copies: &[TtTensor]) -> Result<(), TtError> {
-        for (i, copy, state) in self.chosen(which, copies)? {
+        let pairs = self.chosen(which, copies)?.map(|(i, copy, state)| {
             let [copy, state] = self.owned_alike(i, copy, state)?;
-            server::copy_into(self.device, state, copy)?;
-        }
-        Ok(())
+            Ok((state, copy))
+        });
+        server::copy_all_into(self.device, pairs.collect::<Result<_, TtError>>()?)
     }
 
     /// Overwrite the state tensors `which` with the `copies` [`Self::save_state`] made of them, in
     /// place: every later replay reads them.
     pub fn restore_state(&self, which: &[usize], copies: &[TtTensor]) -> Result<(), TtError> {
-        for (i, copy, state) in self.chosen(which, copies)? {
+        let pairs = self.chosen(which, copies)?.map(|(i, copy, state)| {
             let [copy, state] = self.owned_alike(i, copy, state)?;
-            server::copy_into(self.device, copy, state)?;
-        }
-        Ok(())
+            Ok((copy, state))
+        });
+        server::copy_all_into(self.device, pairs.collect::<Result<_, TtError>>()?)
     }
 
     /// Each of the state tensors `which`, with its index and its copy.

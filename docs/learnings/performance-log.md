@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
 | [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
 | [Conversations kept in the host's memory](#conversations-kept-in-the-hosts-memory-2026-12-25-cards-0-and-1) | 2026-12-25 | 5.4-5.9 GB/s each way; a 1,398-token Qwen4 prompt's first token after 0.76 s, not 2.32 |
 | [Traces share their scratch: two Qwen4 slots of 131,072 positions](#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1) | 2026-12-25 | a session's traces hold the union of their scratch, not each its own: two users at 131,072 positions start and run, where the build ran out of GDDR |
@@ -814,6 +815,29 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## A sequence's running state kept by one copy op (2026-12-25, cards 0 and 1)
+
+Performance contract, release. After each of a prompt's last two chunk boundaries a stage copies its running state on the
+card (`Kept`, `SharedStateTraces::save_state`), so that a later prompt can go on from there. Those copies were an op a
+tensor, about 30 a stage, and the host wrote each op's lists to up to every unit. `Session::copy_all_into` copies
+all pairs in one op, a list a unit; `save_state`, `restore_state` and `write_state` use it.
+
+**The op alone** (`1798228960`, `step471_copies_in_one_op::what_keeping_a_state_costs`, card 0, 30 tensors of 3 x 8,192 and
+4,096 x 128, F32): 9.81-9.92 ms a tensor at a time, 9.6 of it queueing; 0.70-0.71 ms in one op, 0.5 of it queueing.
+
+**Qwen4-35B-A3B**, 40 layers over two cards (`LayerPipeline`, `Tt`, the guessing layer loaded), 8,192 tokens in 1,024-row
+chunks, 9,216 positions, chunks of 64, 256 and 1,024 captured, a run an arm, six prefills each:
+
+| | One op a tensor (`1798227599`) | One op (`1798229050`) |
+|---|--:|--:|
+| Prefill, median (p10) | 3,270.7 ms (3,268.6) | **3,215.6 ms** (3,213.8) |
+| State kept, four times, of the last prefill | 65.0 ms | 4.4 ms |
+| Decode step | 52.86 ms | 52.77 ms |
+
+The 32 tokens after the benchmark's prompt are the same. The rest of a prefill, in both: nine slots of 350-357 ms, hops
+31-32 ms in all, the host 6-8 ms. Prefills measured before 2026-12-23 21:08 (`1798065436`, `1798066413`) kept no state, so
+they are lower than the same build with it by those copies.
+
 ## A refused capture moves no programs on units that had room (2026-12-25, cards 0 and 1)
 
 A capture refused as `ProgramsScattered` was taken again with every unit's program cache cleared. Qwen4's guesses at 131,072
@@ -839,7 +863,12 @@ live server (the same file for both), one run each, not profiled
 - The block choices decide whether it happens: the 48.60 ms of `1798153271` were measured with others, where both fit.
 - Gate: `step354_program_segments::a_scattered_capture_moves_no_program_on_a_unit_that_had_room`, simulator and card 0
   (`1798220476`): a unit with room puts back no program, and nine a round with every unit cleared.
-- Not measured: two conversations served at 131,072 positions with it.
+- Two conversations served at 131,072 positions with it: below.
+
+**Served, two slots of 131,072 positions**, the same requests as before the change, on a build of main with it (server log
+`server3-131072-2.log`; main had also gained other changes in between, so not all of the difference need be this one's):
+two users 54.9 and 43.8 ms a token, not 73.1 and 60.6; one user alone 39.3-52.2, not 47.0-63.1; a short reply beside a
+100,057-token prompt being read 97.1, not 114.9. Every reply was the one its user got alone.
 
 ## Conversations kept in the host's memory (2026-12-25, cards 0 and 1)
 

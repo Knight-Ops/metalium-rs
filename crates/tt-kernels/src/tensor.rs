@@ -13458,53 +13458,98 @@ pub fn copy(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work>
 /// Copy `src`, bit for bit, into an existing allocated tensor `dst`.
 /// Both tensors must have matching dimensions and element type.
 pub fn copy_into(src: &DramTensor, dst: &DramTensor, units: usize) -> Result<Work> {
-    if (src.rows, src.cols, src.elem) != (dst.rows, dst.cols, dst.elem) {
-        return Err(TensorError::Shape(format!(
-            "copy_into mismatched shapes/elem: src [{}, {}] {:?}, dst [{}, {}] {:?}",
-            src.rows, src.cols, src.elem, dst.rows, dst.cols, dst.elem
-        )));
-    }
-    let group = arena_group(128);
-    let stage = staging("copy slots", group)?;
-    let [rt, ct] = src.grid();
-    let (rs, ro) = (src.tensor_ref(), dst.tensor_ref());
-    let jobs = runs(rt * ct, units, group)
-        .into_iter()
-        .map(|run| {
-            let (first, count) = (run.start as u32, run.len() as u32);
-            vec![Step::Transfer {
-                what: "copy_into list",
-                depth: 1,
-                batches: vec![TransferBatch {
-                    read: vec![
-                        [
-                            record::READ_RUN,
-                            first,
-                            count,
-                            stage as u32,
-                            0,
-                            ct as u32,
-                            0,
-                            0,
-                        ],
-                        rs.encode()[0],
-                        rs.encode()[1],
-                    ],
-                    write: vec![
-                        [record::WRITE_RUN, first, count, stage as u32, 0, 0, 0, 0],
-                        ro.encode()[0],
-                        ro.encode()[1],
-                    ],
-                }],
-            }]
-        })
-        .collect();
-    // `dst` is written, never read: every tile of it whole.
+    let (jobs, desc) = copy_all_into(&[(src, dst)], units)?;
     Ok(Work {
         out: dst.clone(),
         jobs,
-        desc: crate::graph::OpDesc::new("copy_into", [src], [dst]),
+        desc,
     })
+}
+
+/// Most pieces of tensors one batch of [`copy_all_into`] moves: three entries each on either side.
+const COPY_PIECES: usize = TRANSFER_SIDE_MAX / 3;
+
+/// Copy each `src`, bit for bit, into the existing tensor `dst` beside it, as one op: the tiles of all
+/// pairs, one after another, dealt evenly over the units. The host writes a list a unit, where a copy a
+/// pair would write one a unit for each pair. Each pair matches in dimensions and element type, and no
+/// `dst` is another tensor of the call.
+pub fn copy_all_into(
+    pairs: &[(&DramTensor, &DramTensor)],
+    units: usize,
+) -> Result<(Vec<Job>, crate::graph::OpDesc)> {
+    for (i, (src, dst)) in pairs.iter().enumerate() {
+        if (src.rows, src.cols, src.elem) != (dst.rows, dst.cols, dst.elem) {
+            return Err(TensorError::Shape(format!(
+                "copy_into mismatched shapes/elem: src [{}, {}] {:?}, dst [{}, {}] {:?}",
+                src.rows, src.cols, src.elem, dst.rows, dst.cols, dst.elem
+            )));
+        }
+        let taken = |t: &DramTensor| t.placement.same_allocation(&dst.placement);
+        let others = pairs.iter().enumerate().filter(|&(j, _)| j != i);
+        if others.into_iter().any(|(_, (s, d))| taken(s) || taken(d)) {
+            return Err(TensorError::Shape(format!(
+                "copy_into: destination {i} of {} is another tensor of the same op",
+                pairs.len()
+            )));
+        }
+    }
+    let group = arena_group(128);
+    let stage = staging("copy slots", group)?;
+    let tiles = pairs.iter().map(|(src, _)| src.grid().iter().product());
+    let total: usize = tiles.clone().sum();
+    // Where each pair's tiles begin among all of them.
+    let starts: Vec<usize> = tiles
+        .scan(0, |at, n: usize| Some(std::mem::replace(at, *at + n)))
+        .collect();
+    let batch = |pieces: &[(usize, std::ops::Range<usize>)], first: usize| {
+        let (mut read, mut write) = (Vec::new(), Vec::new());
+        for (pair, at) in pieces {
+            let (src, dst) = pairs[*pair];
+            let (tile, count) = ((at.start - starts[*pair]) as u32, at.len() as u32);
+            let slot = (stage + (at.start - first) as u64 * TILE_SLOT) as u32;
+            let cols = src.grid()[1] as u32;
+            let (rs, ro) = (src.tensor_ref().encode(), dst.tensor_ref().encode());
+            read.extend([
+                [record::READ_RUN, tile, count, slot, 0, cols, 0, 0],
+                rs[0],
+                rs[1],
+            ]);
+            write.extend([
+                [record::WRITE_RUN, tile, count, slot, 0, 0, 0, 0],
+                ro[0],
+                ro[1],
+            ]);
+        }
+        TransferBatch { read, write }
+    };
+    let jobs = runs(total, units, group)
+        .into_iter()
+        .map(|run| {
+            // The run's piece of each tensor it reaches into.
+            let from = starts.partition_point(|&s| s <= run.start) - 1;
+            let pieces: Vec<_> = (from..pairs.len())
+                .take_while(|&p| starts[p] < run.end)
+                .map(|p| {
+                    let end = starts.get(p + 1).copied().unwrap_or(total);
+                    (p, run.start.max(starts[p])..run.end.min(end))
+                })
+                .filter(|(_, at)| !at.is_empty())
+                .collect();
+            let batches = pieces.chunks(COPY_PIECES);
+            vec![Step::Transfer {
+                what: "copy_into list",
+                depth: 1,
+                batches: batches.map(|b| batch(b, run.start)).collect(),
+            }]
+        })
+        .collect();
+    // Each `dst` is written, never read: every tile of it whole.
+    let desc = crate::graph::OpDesc::new(
+        "copy_into",
+        pairs.iter().map(|p| p.0),
+        pairs.iter().map(|p| p.1),
+    );
+    Ok((jobs, desc))
 }
 
 /// One block a [`copy_blocks`] moves: `extent` elements of the output at

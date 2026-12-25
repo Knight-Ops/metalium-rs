@@ -2955,12 +2955,14 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
                 eprintln!(
                     "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
                      overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms, host before it \
-                     {:.2} ms",
+                     {:.2} ms, state kept {:.2} + {:.2} ms",
                     ms(s.wall),
                     ms(s.overlap()),
                     ms(s.difference()),
                     ms(s.hop),
-                    ms(s.host)
+                    ms(s.host),
+                    ms(s.kept[0]),
+                    ms(s.kept[1])
                 );
             }
             // The slots in which both cards work: the others' difference is the pipeline's ends.
@@ -2980,6 +2982,10 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
                 ),
                 ("hops", slots.iter().map(|s| ms(s.hop)).sum()),
                 ("host between slots", slots.iter().map(|s| ms(s.host)).sum()),
+                (
+                    "state kept",
+                    slots.iter().flat_map(|s| s.kept).map(ms).sum(),
+                ),
             ] {
                 let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
                 report(&key, "ms", "host", Stats::of(vec![of]));
