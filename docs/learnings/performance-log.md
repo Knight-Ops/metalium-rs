@@ -825,8 +825,19 @@ guess, and one's pass through the second stage runs beside another's through the
   2.8 and 1.7 s. Every reply is the one it is alone. Loaded in 130.1 s, traces built in 531.5.
 - **Two slots of 131,072 positions did not fit** (`tt-serve --context 131072 --slots 2`; they do since traces share their scratch, above): the second card ran out in the capture of a
   slot's chunk, 1.1-1.5 MB a channel left.
-- Served (`silicon_serve::qwen4_serves_two_users_on_two_cards`, `1798165948`, 9,216 positions, chunks of 64, 256 and 1,024): four
-  replies asked for at once, 925 tokens in 25.45 s; each is the one it is alone, and so beside a long prompt.
+- Served (`silicon_serve::qwen4_serves_two_users_on_two_cards`, 9,216 positions, chunks of 64, 256 and 1,024, one run each): four
+  replies asked for at once, 925 tokens, each the one it is alone, and so beside a long prompt. **22.95 s** (40.3 tokens a second;
+  43-50 ms a token each of two at once, 38-44 alone) with each step captured for every slot in turn (`1798202616`), 35.96 s before
+  (`1798174093`, 70-82 ms, the same block choices, builds running on the host) and 25.45 s with prompts read apart (`1798165948`).
+  - **Why it was slow**: captured a slot after a slot, the second slot's steps did not find the first's programs in place where a
+    capture had been refused as scattered and taken again in cleared caches. Decoded in turn, the second card then put
+    10.7-12.7 MB of programs back a call, against 0.06 for one user; now 0.11, what the two put back alone (whole model on dummy
+    cards, those block choices). Gate: `plan_models::qwen4_slots_in_turn_put_back_what_one_does`, which fails on the old order.
+  - The served figures at 65,536 positions above are from before this.
+  - **At 131,072 positions it gains nothing** (live server, both cards, with the shared scratch of #267, one run each): two users
+    73.1 and 60.6 ms a token, 71.2 and 59.0 before; alone 47-63 in both runs. There one user alone already puts back about 10.5 MB
+    a call on the second card, and two what each does alone (dummy cards): its round and its guess do not fit the program cache
+    together, the guess's capture being refused as scattered and retaken in cleared caches. What that costs is not measured.
 
 ## Qwen4-35B-A3B: two tokens guessed a round, on by default (2026-12-24, cards 0 and 1)
 

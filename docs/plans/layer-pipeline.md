@@ -111,7 +111,7 @@ One conversation leaves each card idle while the other runs its half. With `Trac
 at once, one in each half, and further ones take turns (2026-12-25; `--slots` in `tt-serve`).
 
 - **Lanes.** Each stage has a cache a slot, with traces of its own over it: a step, a round, a guess, a settling, and the chunks'. The
-  weights and the programs are shared. Every slot's steps are captured before any slot's chunks.
+  weights and the programs are shared. Each step is captured for every slot in turn, so that they share its programs' places, and all before any slot's chunks.
 - **A call** (`step_slots`) ends the pass that is between the stages, on the second card, and begins the next slot's, on the first:
   its guesses are made first, on the second card. So a slot's tokens come every second call at the soonest, and a scheduler is told
   "none yet" in between (`SlotDecoder::step`).
