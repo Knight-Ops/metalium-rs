@@ -8,12 +8,15 @@
 //! ```
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use burn_tt::Topology;
 use tt_models::quant::Format;
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
+use tt_serve::service;
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
@@ -53,6 +56,14 @@ OPTIONS:
   --queue <n>          requests that may wait for their first token at once (32); one more is told to
                        try again later (429)
   --reply <n>          the longest reply, in tokens, of a request that does not say (32768)
+  --api-key-file <f>   a file with the key that clients have to give, as OpenAI's or Anthropic's do;
+                       without it anyone who can reach the address is served
+  --weights <dir>      where the checkpoints are, a directory each (default: this repository's
+                       vendor/weights)
+  --config <file>      these options from a TOML file, `context = \"128k\"` for `--context 128k`; one
+                       given here as well counts
+  --check              say what is missing to start with these options, and end: the checkpoint's
+                       files, the cards' devices, the address
   --help               this text
 ";
 
@@ -61,6 +72,10 @@ struct Args {
     bind: SocketAddr,
     grace: Duration,
     limits: Limits,
+    /// The key its clients have to give.
+    key: Option<String>,
+    /// Only say whether it could start.
+    check: bool,
 }
 
 /// A count of tokens: `9216`, `32k` or `1m`, in units of 1,024 and 1,048,576.
@@ -76,7 +91,22 @@ fn tokens(s: &str) -> Option<usize> {
     n.parse::<usize>().ok()?.checked_mul(unit)
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+/// The options, those of a file given with `--config` first: one given on the command line as well is
+/// the one that counts.
+fn with_file(args: Vec<String>) -> Result<Vec<String>, String> {
+    let Some(at) = args.iter().position(|a| a == "--config") else {
+        return Ok(args);
+    };
+    let path = args.get(at + 1).ok_or("--config needs a value")?;
+    let read = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut all = service::arguments(&read).map_err(|e| format!("{path}: {e}"))?;
+    all.extend_from_slice(&args[..at]);
+    all.extend_from_slice(&args[at + 2..]);
+    Ok(all)
+}
+
+fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut args = with_file(args.collect())?.into_iter();
     let mut model = None;
     let mut cards = None;
     let mut max_len = None;
@@ -88,6 +118,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let mut grace = Duration::from_secs(30);
     let mut limits = Limits::default();
+    let mut key = None;
+    let mut check = false;
+    let mut weights = None;
     let list = |v: &str| -> Result<Vec<usize>, String> {
         v.split(',')
             .map(|s| {
@@ -164,11 +197,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     _ => &mut limits.reply,
                 }) = n;
             }
+            "--api-key-file" => key = Some(service::key(Path::new(&value()?))?),
+            "--weights" => {
+                let dir = PathBuf::from(value()?);
+                if !dir.is_dir() {
+                    return Err(format!("--weights {}: no such directory", dir.display()));
+                }
+                weights = Some(dir);
+            }
+            "--check" => check = true,
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
     let model = model.ok_or("--model is required")?;
+    if let Some(dir) = weights {
+        tt_models::load::set_weights_dir(dir);
+    }
     let cards = cards.unwrap_or_else(|| model.default_cards());
     let asked = max_len.unwrap_or(model.default_max_len());
     let chunks = chunks.or_else(|| model.default_chunks(&cards, asked));
@@ -195,6 +240,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         bind,
         grace,
         limits,
+        key,
+        check,
     })
 }
 
@@ -215,6 +262,17 @@ fn main() {
     }
 }
 
+/// The cards' numbers under `/dev/tenstorrent`.
+fn nodes(cards: &Cards) -> Vec<u16> {
+    match cards {
+        Cards::Device(Topology::Single { card, .. }) => vec![*card],
+        Cards::Device(Topology::Cards { cards, .. }) => cards.clone(),
+        Cards::Device(Topology::TensorParallel { cards }) | Cards::Pipeline(cards) => {
+            cards.to_vec()
+        }
+    }
+}
+
 fn run(args: Args) -> Result<(), String> {
     let model = args.config.model;
     // The text first: a missing tokenizer is found before minutes of loading.
@@ -224,6 +282,22 @@ fn run(args: Args) -> Result<(), String> {
             model.name()
         )
     })?;
+    if args.check {
+        let missing = service::missing(&model.dir(), &nodes(&args.config.cards), args.bind);
+        return match missing.is_empty() {
+            true => {
+                eprintln!("tt-serve: nothing is missing to serve {}", model.name());
+                Ok(())
+            }
+            false => Err(missing.join("\nerror: ")),
+        };
+    }
+    if args.key.is_none() && !args.bind.ip().is_loopback() {
+        eprintln!(
+            "tt-serve: warning: anyone who can reach {} is served: give an --api-key-file",
+            args.bind
+        );
+    }
     eprintln!(
         "tt-serve: loading {} on {:?}, {} positions",
         model.name(),
@@ -275,7 +349,11 @@ fn run(args: Args) -> Result<(), String> {
         stop: stop.clone(),
         watch: Watch::new(args.limits),
     });
-    serve(args.bind, router(state), engine.thread, stop)
+    let routes = match args.key {
+        Some(key) => service::guarded(router(state), key),
+        None => router(state),
+    };
+    serve(args.bind, routes, engine.thread, stop)
 }
 
 #[cfg(test)]
@@ -290,6 +368,28 @@ mod tests {
         for bad in ["", "k", "1.5k", "-1", "32kb", "18446744073709551615k"] {
             assert_eq!(tokens(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_command_line_counts_over_the_file() {
+        let path = std::env::temp_dir().join(format!("tt-serve-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "model = \"qwen4-35b-a3b\"\ncontext = \"128k\"\ngrace = 7\n",
+        )
+        .unwrap();
+        let file = path.display();
+        let read = |a: String| parse(a.split_whitespace().map(String::from));
+        let a = read(format!("--config {file}")).ok().unwrap();
+        assert_eq!((a.config.max_len, a.grace.as_secs()), (131_072, 7));
+        let a = read(format!("--context 32k --config {file} --check"))
+            .ok()
+            .unwrap();
+        assert_eq!((a.config.max_len, a.check), (32_768, true));
+        std::fs::write(&path, "contxt = 5\n").unwrap();
+        let e = read(format!("--config {file}")).err().unwrap();
+        assert!(e.contains("contxt"), "{e}");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

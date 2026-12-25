@@ -65,6 +65,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     `silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after` (one card).
   - Open: Muse Glimmer's weights, whose loader cannot fail midway, are read to their end; a card call cannot be interrupted
     (`turn_rows` of a one-sequence decoder is a whole prompt).
+- **As a service** (2026-12-25; `tt_serve::service`, `crates/tt-serve/tt-serve.service`): `--config` (a TOML file of the options), `--api-key-file`,
+  `--weights`, `--check`. A user's systemd unit: started again after a failure, 15 minutes to stop. No TLS.
 - **Limits and counts** (2026-12-25; `tt_serve::watch`), on the way from the engine to a request's handler: a queue of 32, a reply of
   32,768 tokens where none is given, a reply that only repeats itself ended (`Echo`: a guess at the threshold, high on purpose; no
   model's loop has been measured), a log line a request, `/metrics`. No text is logged. Gates: `watch`'s, `http_api`'s
@@ -239,7 +241,7 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits),
-  JSON modes, `strict` tools and a forced tool call (a logit mask a step), authentication.
+  JSON modes, `strict` tools and a forced tool call (a logit mask a step).
 
 ## Results
 

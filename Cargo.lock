@@ -5168,6 +5168,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-stream",
+ "toml",
  "tower",
  "tt-models",
 ]
