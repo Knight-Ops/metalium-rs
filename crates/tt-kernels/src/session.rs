@@ -1235,8 +1235,8 @@ pub struct Session<T: Transport> {
     /// The tensors that lay there when captures were refused for it ([`TraceError::Outlived`]), and how many
     /// captures in turn.
     outlived: (std::collections::HashSet<usize>, u32),
-    /// What refused captures left there, by serial: those traces', not to be freed, and gone with their next
-    /// replay.
+    /// What refused captures left there and is still held, by serial: those traces', not to be freed. Until the
+    /// last is, no trace is replayed, no capture shares and no scratch is given back: each would write over it.
     left_in_scratch: std::collections::HashSet<u64>,
     /// Whether the open capture, or the paused one, took other traces' scratch to share.
     lent: bool,
@@ -6503,6 +6503,10 @@ impl<T: Transport> Session<T> {
             self.free_placement(twin.placement)?;
         }
         if self.left_in_scratch.remove(&p.serial()) {
+            // The last of them: what waited for it. An open capture that shares waits for its own end.
+            if !self.lent {
+                self.free_scratch_due();
+            }
             return Ok(());
         }
         // A trace's: its replays read or write it (`crate::trace`). One the capture made itself
@@ -8621,7 +8625,8 @@ impl<T: Transport> Session<T> {
         if self.capture.as_ref().is_some_and(|c| c.reuse) {
             // Within a paused capture nothing is shared: its tensors may lie in that scratch now.
             let outer = self.paused_protected.is_empty();
-            let lend = self.lend.take().filter(|_| self.scratch_sharing && outer);
+            let free = outer && self.left_in_scratch.is_empty();
+            let lend = self.lend.take().filter(|_| self.scratch_sharing && free);
             let shared = match &lend {
                 Some(_) => self.shared_scratch(),
                 None => Default::default(),
@@ -11348,7 +11353,11 @@ impl<T: Transport> Session<T> {
     }
 
     /// Give back the released traces' scratch, but for what another's covers: that one's to give back.
+    /// None while a refused capture's tensor lies there.
     fn free_scratch_due(&mut self) {
+        if !self.left_in_scratch.is_empty() {
+            return;
+        }
         let due = std::mem::take(&mut self.scratch_due);
         let held = self.traces.values().flat_map(|t| t.scratch.iter());
         let free = due.minus(&crate::scratch::Ranges::of(held));

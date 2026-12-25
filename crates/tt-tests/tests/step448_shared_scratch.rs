@@ -1,8 +1,6 @@
 //! GDDR shared between traces (`Session::set_scratch_sharing`): a capture that reuses its own tensors'
 //! slots takes the live traces' scratch as well, so a session's traces hold their largest's scratch
 //! between them. A trace's units start after everything queued before it, and it writes its scratch before
-//! reading it.
-//!
 //! reading it. Only a capture that applies a plan shares: the plan says which tensors outlive the capture.
 //!
 //! The claims, on a session of four units, against the same chains run eagerly, bit for bit:
@@ -14,7 +12,7 @@
 //!   that took its scratch: tensors allocated after keep their values through the others' replays, and every
 //!   byte is back at the end.
 //! - **What outlives a capture unforeseen** is refused by name, and right when captured again. While its
-//!   caller holds it no trace replays over it; made to be kept (`Session::keep_past_capture`), it lies apart.
+//!   caller holds it no trace replays over it and no capture takes its place; made to be kept (`Session::keep_past_capture`), it lies apart.
 //!
 //! The control: an output kept in other traces' scratch is written over by their replays.
 
@@ -483,6 +481,59 @@ fn what_a_caller_holds_past_a_capture_is_not_written_over() {
         s.free(x).unwrap();
         s.free(w).unwrap();
         release_all(s, vec![first], before);
+    });
+}
+
+/// What a refused capture's caller still holds in other traces' scratch keeps its values: the next capture
+/// takes none of that scratch, and the traces' release gives none of it back until it is freed.
+#[test]
+fn what_a_refused_capture_left_is_not_taken_while_it_is_held() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        s.set_capture_reuse(true);
+        s.set_scratch_sharing(true);
+        let (first, _) = capture(s, SHAPES[1], true);
+        let [r, c] = SHAPES[0];
+        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let w = s
+            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .unwrap();
+        let ops = |s: &mut S<'_>| {
+            let e = s.eltwise(op(kind_sfpu::EXP), &x, None).unwrap();
+            (chains(s, &e, &w), e)
+        };
+        plan(s, |s| {
+            let (y, e) = ops(s);
+            s.free(e).unwrap();
+            vec![y]
+        });
+        assert!(s.begin_trace_planned_as(7).unwrap());
+        let (y, held) = ops(s);
+        let ended = s.end_trace();
+        let unforeseen = matches!(ended, Err(TensorError::Trace(TraceError::Outlived(_))));
+        assert!(unforeseen, "{ended:?}");
+        s.free(y).unwrap();
+        let was = bits(&s.download(&held).unwrap());
+        assert!(s.begin_trace_cached(7).unwrap(), "the plan is kept");
+        let (y, e) = ops(s);
+        let again = s.end_trace().unwrap();
+        let (own, _) = s.trace_scratch_bytes(again).unwrap();
+        assert!(own > 0, "nothing to take");
+        let holds = |s: &mut S<'_>| bits(&s.download(&held).unwrap()) == was;
+        assert!(holds(s), "the next capture wrote over it");
+        s.free(y).unwrap();
+        s.free(e).unwrap();
+        s.release_trace(again).unwrap();
+        first.release(s);
+        let fills = fills(s);
+        assert!(holds(s), "given back while it was held");
+        s.free(held).unwrap();
+        fills_hold(s, fills);
+        s.free(x).unwrap();
+        s.free(w).unwrap();
+        s.sync().unwrap();
+        assert_eq!(free_total(s), before, "every byte is back");
     });
 }
 
