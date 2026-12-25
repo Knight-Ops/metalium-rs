@@ -170,7 +170,7 @@ GB/s inside their spans, bound by reads at their ideal deal; 152 other ops take 
 Derived, not measured:
 
 - `MVMUL` multiplies 8x16 by 16x16 a cycle: 4,096 FLOP a cycle at one fidelity phase, one instruction a phase
-  (`vendor/tt-isa-documentation/WormholeB0/TensixTile/TensixCoprocessor/MatrixUnit.md`; Wormhole's figures, whose
+  (`vendor/tt-isa-documentation/TensixTile/TensixCoprocessor/MatrixUnit.md`; Wormhole's figures, whose
   ratios broadly apply to Blackhole).
 - **120 tiles is the most any card has.** Harvesting always fuses off at least two of the 14 columns. The vendor's 774
   TFLOPS counts 140 tiles.

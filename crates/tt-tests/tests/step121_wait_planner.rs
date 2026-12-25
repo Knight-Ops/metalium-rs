@@ -327,33 +327,50 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
 // ---------------------------------------------------------------------------
 // The checker held to its table.
 
-/// `STALLWAIT.md`'s block table, parsed: mnemonic -> the block bits it names.
+/// `STALLWAIT.md`'s `BlockMaskBits`, parsed: mnemonic -> the block bits that hold it.
 fn spec_block_table() -> BTreeMap<String, u32> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/tt-isa-documentation/BlackholeA0/TensixTile/TensixCoprocessor/STALLWAIT.md"
+        "/../../vendor/tt-isa-documentation/TensixTile/TensixCoprocessor/STALLWAIT.md"
     );
     let text = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("{path}: {e} (run `cargo xtask fetch-spec`)"));
+    let body = text
+        .split_once("uint9_t BlockMaskBits(uint8_t Opcode) {")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .expect("the page defines BlockMaskBits")
+        .0;
     let mut table = BTreeMap::new();
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("<tr><th align=\"left\"><code>") else {
-            continue;
-        };
-        let Some((name, cells)) = rest.split_once("</code></th>") else {
-            continue;
-        };
-        if cells.contains("colspan") {
-            continue;
+    let mut cases = Vec::new();
+    for line in body.lines() {
+        let line = line.split("//").next().unwrap().trim();
+        if let Some(value) = line.strip_prefix("return ") {
+            let value = value.trim_end_matches(';');
+            let value = value
+                .strip_prefix("TTArchitecture == Wormhole ? ")
+                .map_or(value, |v| v.split_once(" : ").unwrap().1);
+            let bits = match value.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => value.parse(),
+            }
+            .unwrap_or_else(|_| panic!("BlockMaskBits returns `{value}`"));
+            for name in cases.drain(..) {
+                assert_eq!(table.insert(name, bits), None);
+            }
+        } else if line.starts_with("case ") {
+            cases.extend(
+                line.split("case ")
+                    .map(|c| c.trim().trim_end_matches(':').to_string())
+                    .filter(|c| !c.is_empty()),
+            );
+        } else {
+            assert!(
+                line.is_empty() || line == "}" || line == "switch (Opcode) {",
+                "BlockMaskBits has a line not known: `{line}`"
+            );
         }
-        let bits: u32 = cells
-            .split("<td")
-            .skip(1)
-            .enumerate()
-            .filter(|(_, c)| c.contains('\u{274c}'))
-            .fold(0, |a, (i, _)| a | 1 << i);
-        table.insert(name.to_string(), bits);
     }
+    assert!(cases.is_empty(), "{cases:?} return nothing");
     table
 }
 

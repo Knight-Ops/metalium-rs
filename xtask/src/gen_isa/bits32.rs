@@ -1,49 +1,46 @@
-//! A parser for the `diagrams` table of `Diagrams/Src/Bits32.lua`.
+//! A parser for the `DIAGRAMS` table of `Diagrams/Src/Bits32.py`.
 //!
-//! # Why this is hand-rolled rather than run through LuaJIT
+//! # Why this is hand-rolled rather than run through Python
 //!
-//! `Bits32.lua` is a real Lua program — it renders SVG — so the obvious thing is to
-//! run it and read the table out. Three reasons not to:
+//! `Bits32.py` is a real program -- it renders SVG -- so the obvious thing is to run it
+//! and read the table out. Two reasons not to:
 //!
-//! * It needs **LuaJIT specifically** (`require"string.buffer"`), which is a fourth
-//!   toolchain to pin and install in CI for one file.
-//! * A Lua interpreter would **silently absorb** exactly the upstream changes this
-//!   wants to catch. If a new key appeared, or a label took a new shape, `eval`
-//!   would evaluate it happily and the generator would quietly emit something
-//!   different. A parser that refuses to guess is the point.
-//! * It only solves the easy half. The cross-check against the specification's
-//!   `TT_*(…)` syntax blocks needs a C-expression parser regardless, and that is
-//!   the harder one.
+//! * An interpreter would **silently absorb** exactly the upstream changes this wants to
+//!   catch. If a new key appeared, or a label took a new shape, it would be evaluated
+//!   happily and the generator would quietly emit something different. A parser that
+//!   refuses to guess is the point. (It would also run a downloaded program.)
+//! * It only solves the easy half. The cross-check against the specification's `TT_*(…)`
+//!   syntax blocks needs a C-expression parser regardless, and that is the harder one.
 //!
-//! So: same approach as `crate::gen_cfg`'s `cfg_defines.h` parser, with one
-//! deliberate difference. That one `continue`s past lines it does not recognise;
-//! this one **fails**. Skipping is what makes a parser survive an upstream format
-//! change by quietly dropping data, and dropped instructions are precisely what
-//! this generator must never do.
+//! So: same approach as `crate::gen_cfg`'s `cfg_defines.h` parser, with one deliberate
+//! difference. That one `continue`s past lines it does not recognise; this one
+//! **fails**. Skipping is what makes a parser survive an upstream format change by
+//! quietly dropping data, and dropped instructions are precisely what this generator
+//! must never do.
 //!
 //! # The grammar, in full
 //!
-//! ```lua
-//! local diagrams = {
-//!   KEY = function()
-//!     return Bits32{                       -- optionally `{nbits = N,` or `{extra_w = N,`
-//!       {first_bit, width, "label"},       -- optionally `, y = N` and/or `, edge = "…"`
-//!       ...
-//!     }
-//!   end,
+//! ```python
+//! DIAGRAMS = {
+//!     "KEY": diagram(
+//!         (first_bit, width, "label"),    # optionally `, dict(y=N, edge="…")`
+//!         ...
+//!         nbits=N,                        # optional
+//!         extra_w=N,                      # optional
+//!     ),
 //! }
 //! ```
 //!
-//! `y` and `edge` place the label text in the rendered SVG — a leader line and a
-//! text anchor. They carry no encoding information and are discarded. `extra_w`
-//! widens the drawing. Any *other* key is an error, so that a semantically
-//! meaningful addition upstream cannot be discarded along with the cosmetics.
+//! `y` and `edge` place the label text in the rendered SVG -- a leader line and a text
+//! anchor. They carry no encoding information and are discarded. `extra_w` widens the
+//! drawing. Any *other* key is an error, so that a semantically meaningful addition
+//! upstream cannot be discarded along with the cosmetics.
 
 use super::model::{Diagram, DrawnField, Label};
 
-const TABLE_OPEN: &str = "local diagrams = {";
+const TABLE_OPEN: &str = "DIAGRAMS = {";
 
-/// Parse every entry of the `diagrams` table.
+/// Parse every entry of the `DIAGRAMS` table.
 ///
 /// Fails on anything it does not recognise, including a key it has no grammar for
 /// and a table entirely empty of diagrams.
@@ -52,7 +49,7 @@ pub fn parse(source: &str) -> Result<Vec<Diagram>, String> {
     let start = lines
         .iter()
         .position(|l| l.trim_end() == TABLE_OPEN)
-        .ok_or_else(|| format!("`{TABLE_OPEN}` not found — is this Bits32.lua?"))?;
+        .ok_or_else(|| format!("`{TABLE_OPEN}` not found — is this Bits32.py?"))?;
 
     let mut diagrams: Vec<Diagram> = Vec::new();
     let mut i = start + 1;
@@ -79,94 +76,70 @@ pub fn parse(source: &str) -> Result<Vec<Diagram>, String> {
     Ok(diagrams)
 }
 
-/// Parse one `KEY = function() … end,`, returning it and the line after it.
+/// Parse one `"KEY": diagram( … ),`, returning it and the line after it.
 fn parse_entry(lines: &[&str], start: usize) -> Result<(Diagram, usize), String> {
     let at = |n: usize| n + 1; // human line numbers
 
     let head = lines[start].trim();
     let key = head
-        .strip_suffix(" = function()")
+        .strip_prefix('"')
+        .and_then(|h| h.strip_suffix("\": diagram("))
         .filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .ok_or_else(|| {
             format!(
-                "line {}: expected `KEY = function()`, found `{head}`",
+                "line {}: expected `\"KEY\": diagram(`, found `{head}`",
                 at(start)
             )
         })?
         .to_string();
 
-    let open = lines
-        .get(start + 1)
-        .map(|l| l.trim())
-        .ok_or_else(|| format!("line {}: `{key}` is never closed", at(start)))?;
-    let rest = open.strip_prefix("return Bits32{").ok_or_else(|| {
-        format!(
-            "line {}: expected `return Bits32{{`, found `{open}`",
-            at(start + 1)
-        )
-    })?;
-
-    // `nbits` and `extra_w` appear on the opening line when present.
     let mut nbits = 32u8;
-    for assignment in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (name, value) = assignment
-            .split_once('=')
-            .map(|(a, b)| (a.trim(), b.trim()))
-            .ok_or_else(|| {
-                format!(
-                    "line {}: expected `name = value` in the Bits32 table, found `{assignment}`",
-                    at(start + 1)
-                )
-            })?;
-        match name {
-            "nbits" => {
-                nbits = parse_u32(value)
-                    .and_then(|v| u8::try_from(v).ok())
-                    .ok_or_else(|| format!("line {}: bad nbits `{value}`", at(start + 1)))?;
-            }
-            // Widens the drawing to fit long labels. Cosmetic.
-            "extra_w" => {}
-            other => {
-                return Err(format!(
-                    "line {}: unknown Bits32 table key `{other}` — \
-                     it may be meaningful rather than cosmetic, so this refuses to \
-                     discard it",
-                    at(start + 1)
-                ))
-            }
-        }
-    }
-    if !matches!(nbits, 16 | 19 | 32) {
-        return Err(format!(
-            "line {}: `{key}` has nbits = {nbits}; only 16, 19 and 32 are known",
-            at(start + 1)
-        ));
-    }
-
     let mut fields = Vec::new();
-    let mut i = start + 2;
+    let mut i = start + 1;
     loop {
-        let line = lines
+        let trimmed = lines
             .get(i)
-            .ok_or_else(|| format!("line {}: `{key}` is never closed", at(start)))?;
-        let trimmed = line.trim();
-        if trimmed == "}" {
-            i += 1;
+            .ok_or_else(|| format!("line {}: `{key}` is never closed", at(start)))?
+            .trim();
+        if trimmed == ")," {
             break;
         }
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
+        if trimmed.starts_with('(') {
+            fields.push(parse_field(trimmed, at(i))?);
+        } else if !trimmed.is_empty() {
+            let (name, value) = trimmed
+                .strip_suffix(',')
+                .and_then(|t| t.split_once('='))
+                .ok_or_else(|| {
+                    format!(
+                        "line {}: expected a field or `name=value,` in `{key}`, found `{trimmed}`",
+                        at(i)
+                    )
+                })?;
+            match name {
+                "nbits" => {
+                    nbits = parse_u32(value)
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| format!("line {}: bad nbits `{value}`", at(i)))?;
+                }
+                // Widens the drawing to fit long labels. Cosmetic.
+                "extra_w" => {}
+                other => {
+                    return Err(format!(
+                        "line {}: unknown diagram argument `{other}` — it may be meaningful \
+                         rather than cosmetic, so this refuses to discard it",
+                        at(i)
+                    ))
+                }
+            }
         }
-        fields.push(parse_field(trimmed, at(i))?);
         i += 1;
     }
-
-    let end = lines.get(i).map(|l| l.trim()).unwrap_or_default();
-    if end != "end," {
+    // 20 is Quasar's `Src_MXFP4_2x`, which the table draws and this chip does not have.
+    if !matches!(nbits, 16 | 19 | 20 | 32) {
         return Err(format!(
-            "line {}: expected `end,` closing `{key}`, found `{end}`",
-            at(i)
+            "line {}: `{key}` has nbits = {nbits}; only 16, 19, 20 and 32 are known",
+            at(start)
         ));
     }
 
@@ -181,13 +154,12 @@ fn parse_entry(lines: &[&str], start: usize) -> Result<(Diagram, usize), String>
     ))
 }
 
-/// Parse `{first_bit, width, "label"}` plus optional cosmetic keys.
+/// Parse `(first_bit, width, "label"),`, with an optional `dict(…)` of cosmetic keys.
 fn parse_field(text: &str, line: usize) -> Result<DrawnField, String> {
     let body = text
-        .strip_prefix('{')
-        .and_then(|t| t.strip_suffix(','))
-        .and_then(|t| t.strip_suffix('}'))
-        .ok_or_else(|| format!("line {line}: expected `{{a, b, \"label\"}},`, found `{text}`"))?;
+        .strip_prefix('(')
+        .and_then(|t| t.strip_suffix("),"))
+        .ok_or_else(|| format!("line {line}: expected `(a, b, \"label\"),`, found `{text}`"))?;
 
     // The label is the only quoted part, so splitting on the quotes separates the
     // two numbers from it without having to worry about commas inside the label.
@@ -219,7 +191,16 @@ fn parse_field(text: &str, line: usize) -> Result<DrawnField, String> {
         return Err(format!("line {line}: zero-width field: `{text}`"));
     }
 
-    for assignment in after.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    let options = match after.trim() {
+        "" => "",
+        rest => rest
+            .strip_prefix(", dict(")
+            .and_then(|r| r.strip_suffix(')'))
+            .ok_or_else(|| {
+                format!("line {line}: expected `, dict(…)` after the label, found `{rest}`")
+            })?,
+    };
+    for assignment in options.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (name, _) = assignment
             .split_once('=')
             .map(|(a, b)| (a.trim(), b.trim()))

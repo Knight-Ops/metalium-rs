@@ -243,6 +243,63 @@ fn every_case_matches_the_interpreter_replayed_and_unrolled() {
     });
 }
 
+/// `SFPMAD` of three independent operands is `fma_bh` (`VectorUnitMAD.md`), bit for bit:
+/// where two terms cancel to just under 2^-127, which is a zero and not the smallest
+/// normal; on both sides of the smallest normal; and over the oracle's general sample.
+///
+/// The operands share two tiles: `x` and `y` are the upper and lower halves of the first,
+/// `z` the upper half of the second.
+#[test]
+fn sfpmad_is_the_page_s_model_around_the_smallest_normal() {
+    use tt_isa::numerics::fma_bh;
+    use tt_tests::fma_edges::{below_half_the_smallest_normal, near_the_smallest_normal, Rng};
+    const HALF: usize = 512;
+
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    p.for_each_row_group(32, |p, o| {
+        p.load(LReg::L0, Format::Fp32, o);
+        p.load(LReg::L1, Format::Fp32, 32 + o);
+        p.load(LReg::L2, Format::Fp32, 64 + o);
+        p.mad(LReg::L0, LReg::L1, LReg::L2, LReg::L3);
+        p.store(LReg::L3, Format::Fp32, 128 + o);
+        p.store(LReg::ZERO, Format::Fp32, 160 + o);
+    });
+    let math = p.finish();
+
+    let mut rng = Rng(0x26);
+    let mut sample = below_half_the_smallest_normal(4 * HALF);
+    sample.extend(near_the_smallest_normal(4 * HALF));
+    sample.extend((0..4 * HALF).map(|_| (rng.float_bits(), rng.float_bits(), rng.float_bits())));
+    harness::in_device(|dev| {
+        let mut wrong = Vec::new();
+        for cases in sample.chunks_exact(HALF) {
+            let a: Vec<u32> = cases
+                .iter()
+                .map(|c| c.0)
+                .chain(cases.iter().map(|c| c.1))
+                .collect();
+            let mut b: Vec<u32> = cases.iter().map(|c| c.2).collect();
+            b.resize(2 * HALF, 0);
+            let got = on_device(dev, &math, &a, &b);
+            for (&(x, y, z), &got) in cases.iter().zip(&got) {
+                let want = fma_bh(x, y, z);
+                if got != want {
+                    wrong.push(format!(
+                        "{x:#010x} * {y:#010x} + {z:#010x}: device {got:#010x}, model {want:#010x}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} differ:\n{}",
+            wrong.len(),
+            sample.len(),
+            wrong[..wrong.len().min(20)].join("\n")
+        );
+    });
+}
+
 /// `LReg[8]`'s bits: documented only as "0.8373", so measured here.
 #[test]
 fn the_constant_register_holds_0_8373() {

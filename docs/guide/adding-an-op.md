@@ -129,7 +129,7 @@ development-only oracle like the C specification models.
 - **It can tell you** whether a word we encode is the one Tenstorrent's compiler emits for Blackhole (opcode, field
   positions and widths), and how many instructions an equivalent kernel takes.
 - **It cannot tell you** results, since it schedules and allocates registers its own way, nor how silicon behaves. An
-  `UNVERIFIED` encoding is still promoted only by a measurement: `xtask/src/gen_isa/Bits32_BH.lua` with its evidence
+  `UNVERIFIED` encoding is still promoted only by a measurement: `xtask/src/gen_isa/Bits32_BH.py` with its evidence
   in `measured.rs` and a gate.
 
 ```cpp

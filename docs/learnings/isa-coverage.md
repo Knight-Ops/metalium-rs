@@ -13,25 +13,27 @@ nothing under plain `cargo test`.
 
 ## Where an encoding comes from
 
-`tt_isa::isa::generated` is produced by `cargo xtask gen-isa` from the specification's `Bits32.lua`. Each encoding
+`tt_isa::isa::generated` is produced by `cargo xtask gen-isa` from the specification's `Bits32.py`. Each encoding
 carries a `Provenance`, and a test in `crates/tt-isa/src/isa/mod.rs` pins how many there are of each:
 
 | Provenance | Meaning |
 |---|---|
-| `Blackhole`, `SharedWithWormhole` | Documented for this chip. The only two that count as documented |
+| `Blackhole`, `SharedWithWormhole` | Documented for this chip, alone or alike with Wormhole. The only two that count as documented |
 | `SupersededOnBlackhole` | Wormhole's form of an instruction Blackhole draws differently; kept under `defs::wormhole` |
-| `Measured` | Wormhole's drawing was wrong here. The layout is in `xtask/src/gen_isa/Bits32_BH.lua` with its evidence |
-| `Confirmed` | Only a Wormhole page exists, and a gate showed that Blackhole's layout is the same |
+| `Measured` | Only Wormhole's form is drawn, and it is wrong here. The layout is in `xtask/src/gen_isa/Bits32_BH.py` with its evidence: two forms of `UNPACR_NOP`, whose page gives Blackhole's bits in words |
 | `WormholeOnly` | **`UNVERIFIED`**: a hypothesis. Never send one to silicon before ttsim and an isolated gate |
 
-The vendored `BlackholeA0/` tree is a delta over `WormholeB0/`, so what a missing page means depends on the page:
+Nineteen of the documented layouts were measured here before the specification drew them. `gen-isa` holds each drawing
+to its measurement (`CORROBORATED` in `xtask/src/gen_isa/measured.rs`) and the generated table names the gates. Three
+parts of those drawings are documented and unmeasured: the third bit of the pooling instructions' `AddrMod` (bit 17), and
+`ZEROACC`'s `Revert` (bit 17) and third `Mode` bit (21). The `ZEROACC` encoder does not offer `Revert`.
 
-- A Blackhole page exists: use it.
-- A Wormhole page with `TTArchitecture` conditionals describes both chips and is authoritative. These are the ADCs,
-  `CLEARDVALID`, `ELWADD`, `ELWMUL`, `GMPOOL`, the Matrix Unit, the MOP Expander, `MOVA2D`, `MOVB2A`, `MOVB2D`,
-  `MOVD2A`, `MOVD2B`, `MVMUL`, the packers' output address generator, `REG2FLOP_Configuration`, `SETDVALID`,
-  `UNPACR_NOP_SETDVALID`, `UNPACR_NOP_ZEROSRC` and `UNPACR_Regular`. Their bit diagrams can still be Wormhole's.
-- Anything else on a Wormhole page is a hypothesis until measured.
+One page of the specification's `TensixTile/` describes Wormhole, Blackhole and Quasar together:
+
+- It speaks for Blackhole except where it says otherwise, in a sentence, a heading or a `TTArchitecture` condition.
+- A layout, a sentence or a branch it gives for Wormhole alone is a hypothesis until measured. One for Quasar alone does
+  not apply: that chip reuses opcodes, so its encodings are left out of the table.
+- What is still under `BlackholeA0/` or `WormholeB0/` is about that chip, unless it says that it is shared.
 
 Read `Glossary.md` first: `UndefinedBehavior` there includes physical damage, and there is no illegal-instruction trap.
 In `cfg_defines.h`, sections headed `// Registers for THREAD` index `ThreadConfig` (written by `SETC16`); every other
@@ -246,5 +248,6 @@ layout, 5 element-wise, 6 matmul, 7 Burn, 8 Ethernet and meshes, 9 tensors in GD
 ## Known gaps
 
 - FP16 packing of special values has a model, but no gate against silicon constants (`measured::SILICON` in step143).
-- `BFP8a`, `BFP4a`, `BFP2a` and INT8 storage do not exist.
+- `BFP8a`, `BFP4a`, `BFP2a`, FP8 and 8- and 16-bit integer storage do not exist
+  ([storage-formats.md](../guide/storage-formats.md#formats-the-card-has-and-nothing-stores)).
 - ttsim is not known to model the Tier 1 hazards.

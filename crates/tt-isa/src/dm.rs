@@ -1012,7 +1012,7 @@ impl Mover {
 /// the image ([`nc::stub`]). Its reset PC is never moved:
 /// ttsim refuses NC's reset-PC override (divergence row 43), and the default
 /// is the same on silicon. NC fetches only from L1 on Blackhole -- no
-/// instruction RAM (`BabyRISCV/README.md:39`) -- so the image runs in place.
+/// instruction RAM (`BabyRISCV/README.md`) -- so the image runs in place.
 pub mod nc {
     /// Where NC starts on leaving reset: the stub.
     pub const STUB_AT: u64 = crate::tensix::Core::NC.default_reset_pc() as u64;

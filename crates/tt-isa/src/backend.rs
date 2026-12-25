@@ -10,7 +10,7 @@
 //! RISC-V can write `Config` with `sw` (see `tt_firmware::cfg`), but it cannot write
 //! `ThreadConfig` at all — `SETC16` is the only path, and `UNPACR` with
 //! `UnpackToDst` reads `ThreadConfig[CurrentThread].SRCA_SET_SetOvrdWithAddr` and
-//! calls `UndefinedBehavior()` if it is set (`UNPACR_Regular.md:313`), so at least
+//! calls `UndefinedBehavior()` if it is set (`UNPACR_Regular.md`), so at least
 //! one `SETC16` is mandatory for the unpacker path regardless.
 //!
 //! Emitting configuration as Tensix instructions also means a host-side test stages
@@ -32,7 +32,7 @@ use crate::isa::{self};
 
 pub use crate::isa::Instruction;
 
-/// Tensix GPRs per thread (`ScalarUnit.md:30`: `uint32_t GPRs[3][64]`).
+/// Tensix GPRs per thread (`ScalarUnit.md`: `uint32_t GPRs[3][64]`).
 pub const GPR_COUNT: u32 = 64;
 
 /// `Config` words in one bank, and therefore the exclusive upper bound on a
@@ -42,7 +42,7 @@ pub const CONFIG_INDEX_LIMIT: u32 = crate::cfg::CONFIG_WORDS_PER_BANK;
 
 /// The `Config` word whose every write is a configuration reset.
 ///
-/// `BackendConfiguration.md:40`: writing anything here, except via `RMWCIB`, zeroes
+/// `BackendConfiguration.md`: writing anything here, except via `RMWCIB`, zeroes
 /// `Config[i][0 .. GLOBAL_CFGREG_BASE_ADDR32]`.
 pub const STATE_RESET_EN_ADDR32: u16 = crate::cfg::generated::alu::STATE_RESET_EN.addr32();
 
@@ -177,7 +177,7 @@ impl core::fmt::Display for EncodeError {
             EncodeError::WouldResetConfig => write!(
                 f,
                 "a write to STATE_RESET_EN zeroes every Config word below \
-                 GLOBAL_CFGREG_BASE_ADDR32 (BackendConfiguration.md:40), not just \
+                 GLOBAL_CFGREG_BASE_ADDR32 (BackendConfiguration.md), not just \
                  the field asked for"
             ),
             EncodeError::FieldTooLarge { name, value, bits } => {
@@ -237,7 +237,7 @@ pub fn write_prng_seed(gpr: u32, seed: u32) -> Result<[Instruction; 4], EncodeEr
 /// `WRCFG`: copy one GPR into one `Config` word of the bank the issuing thread's
 /// `CFG_STATE_ID_StateID` selects.
 ///
-/// Refuses [`STATE_RESET_EN_ADDR32`]. `BackendConfiguration.md:40` says writing
+/// Refuses [`STATE_RESET_EN_ADDR32`]. `BackendConfiguration.md` says writing
 /// *anything* to that word — by any instruction but `RMWCIB` — instantaneously
 /// zeroes every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`. It is a
 /// whole-configuration reset wearing the shape of an ordinary field write, and
@@ -270,7 +270,7 @@ pub const fn write_word(gpr: u32, addr32: u16) -> Result<Instruction, EncodeErro
 /// Zero every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`, on purpose.
 ///
 /// The spec's own whole-configuration reset: any write to `STATE_RESET_EN` other
-/// than by `RMWCIB` does it (`BackendConfiguration.md:40`). [`write_word`] refuses
+/// than by `RMWCIB` does it (`BackendConfiguration.md`). [`write_word`] refuses
 /// that write because an *accidental* one looks like an ordinary field write;
 /// this is the deliberate form. Needed on silicon, where `Config` outlives the
 /// program that wrote it -- including tt-metal's: a tile it had used still held
@@ -1064,7 +1064,7 @@ mod tests {
     fn the_stall_masks_are_blackholes() {
         assert_eq!(
             defs::STALLWAIT.page(),
-            "BlackholeA0/TensixTile/TensixCoprocessor/STALLWAIT.md"
+            "TensixTile/TensixCoprocessor/STALLWAIT.md"
         );
         assert!(defs::STALLWAIT.provenance().is_documented_for_blackhole());
         // Nine block bits and thirteen condition bits, per the page's own tables.

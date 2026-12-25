@@ -2,9 +2,8 @@
 //!
 //! A looped kernel steps through tiles by adding a stride to an address held
 //! in a Tensix GPR and writing the GPR to the unpacker's base address -- the
-//! same words every iteration, which a `MOP` can repeat. `ADDDMAREG` is drawn
-//! only on a Wormhole page (`UNVERIFIED` in the table), so before any kernel
-//! uses it this gate does, alone: GPRs loaded by `SETDMAREG`, added by both
+//! same words every iteration, which a `MOP` can repeat. Before any kernel
+//! uses `ADDDMAREG` this gate does, alone: GPRs loaded by `SETDMAREG`, added by both
 //! forms of `ADDDMAREG` -- register + register, register + six-bit immediate
 //! -- and in place, as a loop's increment would be, the result written by
 //! `WRCFG` into `THCON_SEC0_REG3_Base_address` (a whole 32-bit word ttsim
@@ -63,7 +62,7 @@ fn run_and_read(dev: &mut Dev<'_>, program: &[Instruction]) -> u32 {
     }
     dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, WORD as u32)
         .unwrap();
-    // "a few cycles later" (`BackendConfiguration.md:66`).
+    // "a few cycles later" (`BackendConfiguration.md`).
     advance(dev, 64);
     dev.read32(&w, tile, tensix::CFGREG_RDDATA).unwrap()
 }

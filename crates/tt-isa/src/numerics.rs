@@ -2,42 +2,31 @@
 //!
 //! The tolerance policy this project works to is "never a guessed epsilon": an
 //! expected value comes from a documented model, asserted bit for bit. For
-//! multiply-add that model is `Miscellaneous/FMA/fma.c`, whose `fma_model_bh`
-//! matches "Blackhole Baby RISCV `fma.s` family of instructions and Blackhole
-//! Tensix Vector Unit (SFPU) [`SFPMAD`] family of instructions"
-//! (`Miscellaneous/FMA/README.md`).
+//! multiply-add that model is `TensixTile/TensixCoprocessor/VectorUnitMAD.md`, which
+//! describes the Vector Unit's MAD sub-unit (`SFPMAD`, `SFPADD`, `SFPMUL`, `SFPADDI`,
+//! `SFPMULI`, `SFPLUT`, `SFPLUTFP32`) and, on Blackhole, the baby RISC-V `fmadd.s` family.
 //!
 //! # This is a port, and ports drift
 //!
-//! [`fma_bh`] is hand-translated C, which is exactly the kind of transcription the
-//! rest of this crate generates its way out of. Three things keep it honest:
+//! [`fma_bh`] is written by hand, which is exactly the kind of transcription the rest of
+//! this crate generates its way out of. Two things keep it honest:
 //!
-//! * `Miscellaneous/FMA/fma.c` is inside the digest `PINS.toml` pins, so the source
-//!   cannot change without the pin check failing.
-//! * The `README.md` beside it *enumerates* how `fma_model_bh` differs from IEEE
-//!   754, and the tests below assert each named difference — so the port is checked
-//!   against prose written independently of the code it describes, not just against
-//!   itself.
-//! * Where the C looks wrong, it is reproduced anyway. `Miscellaneous/FMA/README.md`
-//!   says that the documented models faithfully reproduce the
-//!   hardware's bugs and must be matched rather than fixed.
+//! * The page is inside the digest `PINS.toml` pins, and `tt-tests/build.rs` compiles its C:
+//!   `fma_oracle` holds the port to it. The two are written differently (the page normalizes
+//!   a 29-bit sum to the left, the port shifts either way), so they do not share a slip.
+//! * `step26_sfpu_isa` holds the port to a device, sums that cancel to the smallest normal
+//!   and below included.
 
 pub mod sfpu;
 pub mod stochastic;
 
-/// `x * y + z` as Blackhole computes it, on FP32 bit patterns.
+/// `x * y + z` as Blackhole computes it, on FP32 bit patterns: `VectorUnitMAD.md`'s
+/// `MAD(x, y, z, false)`.
 ///
-/// A direct port of `fma_model_bh` (`Miscellaneous/FMA/fma.c:102`). The integer
-/// widths are load-bearing and match the C: the product accumulator is 64-bit and
-/// the addend is 32-bit, which is why they are shifted and complemented
-/// differently.
-///
-/// Differs from IEEE 754 in the ways `Miscellaneous/FMA/README.md` lists:
-/// denormal inputs are treated as signed zero, denormal outputs are flushed after
-/// rounding, an intermediate product that would overflow gives infinity even where
-/// the fused result would be finite, one that would underflow is treated as exactly
-/// zero, and the product carries four extra bits rather than the addend being
-/// widened.
+/// Differs from IEEE 754 in these ways: denormal inputs are signed zeros; a result below the
+/// normal range after rounding is a zero of its sign; a product whose exponent overflows is
+/// an infinity even where the fused result would be finite, and one whose exponent is below
+/// zero is exactly zero; and the product keeps four bits past FP32's and a sticky one.
 pub const fn fma_bh(x: u32, y: u32, z: u32) -> u32 {
     // Unpack, flushing denormal inputs to zero.
     let x_e = ((x >> 23) & 255) as i32;
@@ -105,8 +94,8 @@ pub const fn fma_bh(x: u32, y: u32, z: u32) -> u32 {
     if p_sign != r_sign {
         p_m = !p_m;
     }
-    // The C assigns this sum to a `uint32_t`, so it truncates. That is what makes
-    // the two's-complement negation above work out.
+    // The sum truncates to 32 bits, which is what makes the two's-complement negation
+    // above work out.
     let mut r_m = (z_m as u64)
         .wrapping_add(p_m)
         .wrapping_add((p_sign != z_sign) as u64) as u32;
@@ -122,16 +111,15 @@ pub const fn fma_bh(x: u32, y: u32, z: u32) -> u32 {
         return r_sign | 0x7f80_0000;
     }
     if r_e <= 0 {
-        n += 1;
+        // Down to the smallest normal's place, however far below it the sum is. One place
+        // only (`n += 1`) would leave a smaller result there to round up to 2^-126.
+        n += 1 - r_e;
         r_e = 0;
     }
     if n <= 0 {
         r_m <<= -n;
     } else {
-        // `r_m & (n | 1)` rather than a mask of the discarded bits. That is what
-        // the C says, and `Miscellaneous/FMA/README.md` is explicit that these
-        // models reproduce the hardware rather than the intent, so it is
-        // transcribed rather than corrected.
+        // `n` is 1 or 2 (a sum that carried), so `n | 1` is the mask of the bits shifted out.
         r_m = (r_m >> n) | ((r_m & (n as u32 | 1)) != 0) as u32;
     }
 
@@ -159,9 +147,7 @@ const fn semi_sticky_shift_64(var: u64, amount: i32) -> u64 {
     }
 }
 
-/// The same, for the 32-bit addend. The width is not incidental: the C declares
-/// `z_m` as `uint32_t` and `p_m` as `uint64_t`, so the "shifted all the bits out"
-/// threshold differs between them.
+/// The same, for the 32-bit addend.
 const fn semi_sticky_shift_32(var: u32, amount: i32) -> u32 {
     if amount >= 32 {
         return 0;
@@ -216,7 +202,7 @@ pub fn src_a_fidelity_bits(x: f32, phase: u32) -> f32 {
 
 /// The part of an FP32-valued `SrcB` operand one fidelity phase consumes.
 ///
-/// A port of `SrcBFidelityBits` (`MatrixUnit.md:155`): phases 0 and 1 take the top
+/// A port of `SrcBFidelityBits` (`MatrixUnit.md:174`): phases 0 and 1 take the top
 /// six mantissa bits with the implicit bit, phases 2 and 3 the next four.
 pub fn src_b_fidelity_bits(x: f32, phase: u32) -> f32 {
     if phase & 2 == 0 {

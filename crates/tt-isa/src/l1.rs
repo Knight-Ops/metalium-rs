@@ -41,7 +41,7 @@ pub const B_RESET: Region = Region {
 
 /// Where the ARC firmware (bundle 19.3.0 on) counts its throttle changes, on every Tensix tile and
 /// at any time: a 32-bit word at `0x10`, odd while kernels are asked to slow down
-/// (`TensixTile/L1.md`, "Addresses written by firmware", upstream 26ef430). Nothing of ours is read
+/// (`TensixTile/L1.md`, "Addresses written by firmware"). Nothing of ours is read
 /// or run from here; B's image loads `nop`s over it.
 pub const ARC_COUNTER: Region = Region {
     name: "ARC firmware's counter",

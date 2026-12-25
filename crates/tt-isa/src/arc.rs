@@ -29,7 +29,7 @@ use crate::noc::{Noc0, NocCoord};
 ///
 /// `blackhole.c:59-60` (`ARC_X 8`, `ARC_Y 0`). Unusually for this crate, the
 /// value is safe to use without first knowing whether coordinate translation is
-/// enabled: `NoC/Coordinates.md:28-29` gives rows `Y = 0` and `Y = 1` as the two
+/// enabled: `NoC/Coordinates.md` gives rows `Y = 0` and `Y = 1` as the two
 /// rows where "X translation not applied", so `(8, 0)` denotes the same tile in
 /// raw and translated space alike.
 ///
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn the_arc_coordinate_is_translation_invariant() {
-        // NoC/Coordinates.md:28-29: X translation is not applied when Y is 0 or 1,
+        // NoC/Coordinates.md: X translation is not applied when Y is 0 or 1,
         // so this coordinate means the same thing whether or not translation is on.
         // If this ever changes, the bootstrap in `tt_device::telemetry` loses the
         // one tile it can address before it knows the translation state.

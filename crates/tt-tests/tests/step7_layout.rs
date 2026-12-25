@@ -21,7 +21,7 @@ use tt_tests::harness::{in_device, tile, Dev};
 ///
 /// Inside L1 (1536 KiB), clear of the firmware load address (`0x6000`) and of the
 /// program slots and mailboxes past the data arena (`l1::DATA`), and 16-byte aligned
-/// as a tile base must be (`UNPACR_Regular.md:113`).
+/// as a tile base must be (`UNPACR_Regular.md:126`).
 const STAGE: u64 = 0x2_0000;
 
 /// Values unique per element and exactly representable in every format in scope, so
@@ -209,16 +209,13 @@ fn a_tiled_tensor_round_trips_on_silicon() {
 ///
 /// # Why this is a real question
 ///
-/// `BlackholeA0/NoC/Alignment.md` does not exist, and violations of the alignment
-/// rules are `UndefinedBehavior`. The Wormhole page's table says that for data
+/// Violations of the alignment rules are `UndefinedBehavior`. The table of
+/// `WormholeB0/NoC/Alignment.md`, which covers both chips, says that for data
 /// travelling **from the host via PCIe to an L1 address** the requirement is
-/// "Any: No restrictions (at least for x86 / x86-64 hosts)"
-/// (`WormholeB0/NoC/Alignment.md:19,23`) -- so the host staging path this crate uses
+/// "Any: No restrictions (at least for x86 / x86-64 hosts)" -- so the host staging path this crate uses
 /// should tolerate any base address at all, including odd ones.
 ///
-/// That is a Wormhole-sourced fact about a page Blackhole does not carry, which this
-/// project treats as a hypothesis until silicon says otherwise. The simulator cannot
-/// settle it: ttsim models the transport, not the NIU's alignment checks. So this
+/// The simulator cannot check it: ttsim models the transport, not the NIU's alignment checks. So this
 /// asserts the documented "Any", and a failure here is a finding worth reporting
 /// rather than a bug in this crate.
 ///

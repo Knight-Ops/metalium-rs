@@ -62,7 +62,8 @@ cargo test -p tt-isa
 
 - Never edit `src/isa/generated.rs` or `src/cfg/generated.rs`. Change the input, run `cargo xtask gen-isa` or `gen-cfg`
   (after `cargo xtask fetch-spec`), then the same with `--check`, as CI does.
-- A fact from a Wormhole page is a hypothesis here. Several Matrix Unit fields sit one bit lower on Blackhole. Measured
-  layouts go in `xtask/src/gen_isa/Bits32_BH.lua`, with their evidence in `measured.rs`.
+- A fact the specification states for Wormhole alone is a hypothesis here: several Matrix Unit fields sit one bit lower
+  on Blackhole. A measured layout goes in `xtask/src/gen_isa/Bits32_BH.py`, with its evidence in `measured.rs`; once
+  the specification draws it, the evidence stays in `CORROBORATED` and the drawing is held to it.
 - Every constant cites the page or the measurement it came from.
 - Prefer a type or a checked constructor to a comment when a wrong value can hang the tile.

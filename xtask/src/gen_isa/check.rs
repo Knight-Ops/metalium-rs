@@ -8,13 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::model::{Diagram, DrawnField, Label};
-use super::syntax::{self, MacroCall, Page, Term};
+use super::syntax::{self, Chips, Embedded, MacroCall, Page, Term};
 
 /// Collapse keys defined more than once, insisting the definitions agree.
 ///
-/// `SEMINIT` is defined twice in `Bits32.lua`, byte-identically; Lua silently keeps
-/// the second. Doing the same would hide the day the two copies diverge, so this
-/// compares them and keeps one.
+/// Python silently keeps the last of two equal keys. Doing the same would hide the day
+/// two copies diverge, so this compares them and keeps one.
 pub fn dedupe(diagrams: Vec<Diagram>) -> Result<Vec<Diagram>, String> {
     let mut seen: BTreeMap<String, Diagram> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -39,7 +38,7 @@ pub fn dedupe(diagrams: Vec<Diagram>) -> Result<Vec<Diagram>, String> {
                 if !same(first, &d) {
                     return Err(format!(
                         "`{}` is defined twice, at lines {} and {}, and the two \
-                         definitions differ. Lua keeps the second silently; decide \
+                         definitions differ. Python keeps the last silently; decide \
                          which is right rather than inheriting that.",
                         d.key, first.line, d.line
                     ));
@@ -109,7 +108,7 @@ pub fn structure(diagrams: &[Diagram]) -> Result<(), String> {
     // handled by a rule invented for one case.
     match computed.as_slice() {
         ["RMWCIB"] => Ok(()),
-        [] => Err("`RMWCIB`'s computed opcode has disappeared from Bits32.lua".into()),
+        [] => Err("`RMWCIB`'s computed opcode has disappeared from Bits32.py".into()),
         other => Err(format!(
             "expected exactly one computed opcode (`RMWCIB`), found {}: {}",
             other.len(),
@@ -168,33 +167,64 @@ const PINNED_BY_MACRO: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Slots where the macro passes an operand the diagram names differently.
+/// Operands a syntax block takes that a diagram beside it does not draw.
 ///
-/// One case: the `SFPSTOCHRND` pages document forms that feed `VC` into the slot
-/// the diagram calls `VB`, because those variants use one register for both. The
-/// bit positions agree; only the name the caller is told to pass differs.
-///
-/// Each row is `(diagram key, diagram name, macro name, why)`.
-const RENAMED_BY_MACRO: &[(&str, &str, &str, &str)] = &[(
-    "SFPSTOCHRND_BH",
-    "VB",
-    "VC",
-    "the documented variants pass one register into both slots",
-)];
+/// One block often stands for several forms of an instruction, or for the same one on two
+/// chips. Each row is `(diagram key, operand name, why)`.
+const NOT_DRAWN: &[(&str, &str, &str)] = &[
+    (
+        "SETRWC",
+        "Sp",
+        "Blackhole only, bit 4: the page gives it in words (\"On Blackhole, bit 4 of the last \
+         operand, `Sp`, is also meaningful\") and in a comment of the block",
+    ),
+    ("SFPPUSHC", "Mod1", "0 on Wormhole; `SFPPUSHC_BH` draws it"),
+    (
+        "SFPSTOCHRND",
+        "Imm5",
+        "read only by `Mod1` 4 and 5, the `i` form",
+    ),
+    ("SFPSTOCHRND", "UseImm5", "as `Imm5`"),
+    (
+        "SFPSTOCHRND",
+        "VB",
+        "not read on Wormhole outside the `i` form",
+    ),
+    (
+        "SFPSTOCHRND_BH",
+        "Imm5",
+        "read only by `Mod1` 4 and 5, the `i` form",
+    ),
+    ("SFPSTOCHRND_BH", "UseImm5", "as `Imm5`"),
+];
+
+/// Widths that differ between a diagram and its syntax block by the page's own words, in a
+/// form [`syntax::Rewidth`] does not read: `(diagram key, name, diagram, macro, why)`.
+const REWIDTHS: &[(&str, &str, u8, u8, &str)] = &[
+    (
+        "SFPSTOCHRND",
+        "RoundingMode",
+        1,
+        2,
+        "\"On Wormhole, `RoundingMode` is a single bit (bit 21)\"",
+    ),
+    ("SFPSTOCHRNDi", "RoundingMode", 1, 2, "as `SFPSTOCHRND`"),
+];
 
 /// What the cross-check found, for reporting.
 pub struct CrossCheck {
-    /// (key, macro) pairs compared.
+    /// Comparisons of a diagram with its macro, one for each chip the diagram is for.
     pub pairs: usize,
     /// Diagram keys no page embeds — none today.
     pub unembedded: Vec<String>,
-    /// Keys whose page carries no `## Syntax` block, so only the diagram speaks.
+    /// Keys whose section carries no syntax block, so only the diagram speaks.
     pub unchecked: Vec<String>,
-    used_pinned: BTreeSet<(&'static str, &'static str)>,
-    used_renamed: BTreeSet<(&'static str, &'static str, &'static str)>,
+    /// The macro of each checked key, or the macros where one diagram is several encodings.
+    pub names: BTreeMap<String, Vec<String>>,
+    used: BTreeSet<String>,
 }
 
-/// Check every diagram against the macro template on the page that embeds it.
+/// Check every diagram against the macro template beside it, for each chip it is drawn for.
 ///
 /// The three comparisons, in increasing order of how hard they are to satisfy by
 /// accident: field names, field widths and signedness, and — the one that matters —
@@ -202,64 +232,78 @@ pub struct CrossCheck {
 /// places a term inside it, so each term implies `first_bit - k` for its slot's
 /// base. Every term in a slot must imply the same base. Three terms agreeing on a
 /// base is not something a transcription error produces.
+///
+/// Diagrams of Quasar alone are not compared: nothing here is generated from them.
 pub fn cross_check(diagrams: &[Diagram], pages: &[Page]) -> Result<CrossCheck, String> {
     let by_key: BTreeMap<&str, &Diagram> = diagrams.iter().map(|d| (d.key.as_str(), d)).collect();
-    let mut used_pinned = BTreeSet::new();
-    let mut used_renamed = BTreeSet::new();
+    let mut out = CrossCheck {
+        pairs: 0,
+        unembedded: Vec::new(),
+        unchecked: Vec::new(),
+        names: BTreeMap::new(),
+        used: BTreeSet::new(),
+    };
     let mut embedded = BTreeSet::new();
     let mut unchecked = BTreeSet::new();
-    let mut pairs = 0usize;
 
     for page in pages {
-        for key in &page.keys {
-            embedded.insert(key.clone());
-            if !by_key.contains_key(key.as_str()) {
-                return Err(format!(
-                    "{} embeds Bits32_{key}.svg, which Bits32.lua does not define",
-                    page.path
-                ));
+        for d in &page.diagrams {
+            embedded.insert(d.key.clone());
+            let diagram = *by_key.get(d.key.as_str()).ok_or_else(|| {
+                format!(
+                    "{} embeds Bits32_{}.svg, which Bits32.py does not define",
+                    page.path, d.key
+                )
+            })?;
+            for chip in [Chips::WORMHOLE, Chips::BLACKHOLE] {
+                if !d.chips.has(chip) {
+                    continue;
+                }
+                let calls = page.calls_for(d, chip);
+                if calls.is_empty() {
+                    unchecked.insert(d.key.clone());
+                    continue;
+                }
+                let beside = page.beside(d, chip);
+                let index = beside.iter().position(|e| e.key == d.key).unwrap();
+                // `RMWCIB` is one diagram with four macros -- `TT_RMWCIB0` through
+                // `TT_RMWCIB3` -- because the digit is part of the opcode. They differ
+                // only in that digit, so checking the first checks all four.
+                // `SFPSTOCHRND` is the reverse: two forms, one macro that writes either.
+                let call = if calls.len() == beside.len() {
+                    calls[index]
+                } else if calls.len() == 1
+                    || (beside.len() == 1 && calls.iter().all(|c| c.slots == calls[0].slots))
+                {
+                    calls[0]
+                } else {
+                    return Err(format!(
+                        "{}: {} diagram(s) but {} macro(s), and they are not all the same shape",
+                        page.path,
+                        beside.len(),
+                        calls.len()
+                    ));
+                };
+                compare(page, d, diagram, call, &mut out.used)?;
+                out.pairs += 1;
+                out.names.insert(
+                    d.key.clone(),
+                    if beside.len() == 1 {
+                        calls.iter().map(|c| c.name.clone()).collect()
+                    } else {
+                        vec![call.name.clone()]
+                    },
+                );
             }
         }
-        if page.calls.is_empty() {
-            unchecked.extend(page.keys.iter().cloned());
-            continue;
-        }
-
-        // `RMWCIB` is one diagram with four macros -- `TT_RMWCIB0` through
-        // `TT_RMWCIB3` -- because the digit is part of the opcode. They differ only
-        // in that digit, so checking the first checks all four.
-        let calls: Vec<&MacroCall> = if page.keys.len() == page.calls.len() {
-            page.calls.iter().collect()
-        } else if page.keys.len() == 1 && page.calls.iter().all(|c| c.slots == page.calls[0].slots)
-        {
-            vec![&page.calls[0]]
-        } else {
-            return Err(format!(
-                "{}: {} diagram(s) but {} macro(s), and they are not all the same shape",
-                page.path,
-                page.keys.len(),
-                page.calls.len()
-            ));
-        };
-
-        for (key, call) in page.keys.iter().zip(calls) {
-            let diagram = by_key[key.as_str()];
-            compare(page, diagram, call, &mut used_pinned, &mut used_renamed)?;
-            pairs += 1;
-        }
     }
-
-    Ok(CrossCheck {
-        pairs,
-        unembedded: diagrams
-            .iter()
-            .map(|d| d.key.clone())
-            .filter(|k| !embedded.contains(k))
-            .collect(),
-        unchecked: unchecked.into_iter().collect(),
-        used_pinned,
-        used_renamed,
-    })
+    out.unembedded = diagrams
+        .iter()
+        .map(|d| d.key.clone())
+        .filter(|k| !embedded.contains(k))
+        .collect();
+    out.unchecked = unchecked.into_iter().collect();
+    Ok(out)
 }
 
 /// Exceptions the cross-check did not need.
@@ -269,27 +313,28 @@ pub fn cross_check(diagrams: &[Diagram], pages: &[Page]) -> Result<CrossCheck, S
 /// [`cross_check`]. An exception nobody needs is as much a finding as a missing
 /// one: it means the specification changed shape somewhere nobody looked.
 pub fn stale_exceptions(report: &CrossCheck) -> Vec<String> {
-    PINNED_BY_MACRO
+    let pinned = PINNED_BY_MACRO
         .iter()
-        .map(|(k, f, _)| (*k, *f))
-        .filter(|kf| !report.used_pinned.contains(kf))
-        .map(|(k, f)| format!("PINNED_BY_MACRO {k}.{f}"))
-        .chain(
-            RENAMED_BY_MACRO
-                .iter()
-                .map(|(k, a, b, _)| (*k, *a, *b))
-                .filter(|kab| !report.used_renamed.contains(kab))
-                .map(|(k, a, b)| format!("RENAMED_BY_MACRO {k}.{a}->{b}")),
-        )
+        .map(|(k, n, _)| format!("PINNED_BY_MACRO {k}.{n}"));
+    let not_drawn = NOT_DRAWN
+        .iter()
+        .map(|(k, n, _)| format!("NOT_DRAWN {k}.{n}"));
+    let rewidths = REWIDTHS
+        .iter()
+        .map(|(k, n, ..)| format!("REWIDTHS {k}.{n}"));
+    pinned
+        .chain(not_drawn)
+        .chain(rewidths)
+        .filter(|e| !report.used.contains(e))
         .collect()
 }
 
 fn compare(
     page: &Page,
+    embedded: &Embedded,
     diagram: &Diagram,
     call: &MacroCall,
-    used_pinned: &mut BTreeSet<(&'static str, &'static str)>,
-    used_renamed: &mut BTreeSet<(&'static str, &'static str, &'static str)>,
+    used: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let where_ = format!("{} / Bits32_{}", page.path, diagram.key);
 
@@ -300,24 +345,33 @@ fn compare(
         .filter(|f| matches!(f.label, Label::Named { .. }))
         .collect();
     drawn.sort_by_key(|f| std::cmp::Reverse(f.first_bit));
+    let mut named = call.named();
 
-    let pinned: Vec<&DrawnField> = drawn
-        .iter()
-        .copied()
-        .filter(|f| {
-            let name = field_name(f);
-            PINNED_BY_MACRO
+    // Each exception applies only where the two do differ, so one that has stopped being
+    // needed goes unused and is reported.
+    drawn.retain(|f| {
+        let name = field_name(f);
+        let pinned = !named.iter().any(|(_, t)| term_name(t) == name)
+            && PINNED_BY_MACRO
                 .iter()
-                .find(|(k, n, _)| *k == diagram.key && *n == name)
-                .inspect(|(k, n, _)| {
-                    used_pinned.insert((*k, *n));
-                })
-                .is_some()
-        })
-        .collect();
-    drawn.retain(|f| !pinned.iter().any(|p| std::ptr::eq(*p, *f)));
+                .any(|(k, n, _)| *k == diagram.key && *n == name);
+        if pinned {
+            used.insert(format!("PINNED_BY_MACRO {}.{name}", diagram.key));
+        }
+        !pinned
+    });
+    named.retain(|(_, t)| {
+        let name = term_name(t);
+        let undrawn = !drawn.iter().any(|f| field_name(f) == name)
+            && NOT_DRAWN
+                .iter()
+                .any(|(k, n, _)| *k == diagram.key && *n == name);
+        if undrawn {
+            used.insert(format!("NOT_DRAWN {}.{name}", diagram.key));
+        }
+        !undrawn
+    });
 
-    let named = call.named();
     if named.len() != drawn.len() {
         return Err(format!(
             "{where_}: the diagram draws {} operand field(s) {:?}, the macro takes {} {:?}",
@@ -342,28 +396,38 @@ fn compare(
         let drawn_name = field_name(field);
 
         if drawn_name != name {
-            let known = RENAMED_BY_MACRO
-                .iter()
-                .find(|(k, a, b, _)| *k == diagram.key && *a == drawn_name && *b == name);
-            match known {
-                Some((k, a, b, _)) => {
-                    used_renamed.insert((*k, *a, *b));
-                }
-                None => {
-                    return Err(format!(
-                        "{where_}: the diagram calls bits {}..={} `{drawn_name}`, the macro \
-                         calls it `{name}`",
-                        field.first_bit,
-                        field.last_bit()
-                    ))
-                }
-            }
+            return Err(format!(
+                "{where_}: the diagram calls bits {}..={} `{drawn_name}`, the macro \
+                 calls it `{name}`",
+                field.first_bit,
+                field.last_bit()
+            ));
         }
-        if field.width != width {
+        // "`AddrMod` is a `u3` rather than a `u2`": what the page says of this diagram
+        // against the block it shares with another.
+        let stated = embedded
+            .rewidths
+            .iter()
+            .any(|r| r.name == name && r.to == field.width && r.from == width);
+        let listed = REWIDTHS.iter().any(|(k, n, to, from, _)| {
+            *k == diagram.key && *n == name && *to == field.width && *from == width
+        });
+        if listed {
+            used.insert(format!("REWIDTHS {}.{name}", diagram.key));
+        }
+        if field.width != width && !stated && !listed {
             return Err(format!(
                 "{where_}: `{drawn_name}` is {} bits in the diagram and {width} in the macro",
                 field.width
             ));
+        }
+        if let Some(r) = embedded.rewidths.iter().find(|r| r.name == name) {
+            if r.to != field.width {
+                return Err(format!(
+                    "{where_}: `{name}` is {} bits in the diagram, and the page says {}",
+                    field.width, r.to
+                ));
+            }
         }
         if syntax::label_is_signed(&field.label) != signed {
             return Err(format!(

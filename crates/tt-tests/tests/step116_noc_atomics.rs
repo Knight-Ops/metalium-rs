@@ -1,11 +1,11 @@
-//! NoC atomics beyond the increment (`BlackholeA0/NoC/Atomics.md`).
+//! NoC atomics beyond the increment (`WormholeB0/NoC/Atomics.md`).
 //!
 //! Three layers of evidence:
 //!
 //! * **Model and layout (host, always).** [`model`] is a literal transcription of
 //!   the page's pseudocode. It does not use `tt_isa::noc::atomic`: it *decodes*
 //!   the `NOC_AT_LEN_BE` word the encoder produced, with field positions parsed
-//!   from the vendored diagram source (`Diagrams/Src/Bits32.lua`,
+//!   from the vendored diagram source (`Diagrams/Src/Bits32.py`,
 //!   `NOC_AT_LEN_BE_*`) rather than copied from the encoder, so an encoder that
 //!   puts a field in the wrong place is decoded as a different operation and
 //!   fails. The scenario expectations are hand-computed literals.
@@ -35,20 +35,20 @@ use tt_isa::noc::atomic::{AccFormat, AtomicOp, AtomicRequest, SwapForm, Zaamo};
 fn layout(which: &str) -> Vec<(u32, u32, String)> {
     let src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/tt-isa-documentation/Diagrams/Src/Bits32.lua"
+        "/../../vendor/tt-isa-documentation/Diagrams/Src/Bits32.py"
     ))
     .expect("vendor/tt-isa-documentation is fetched");
-    let head = format!("NOC_AT_LEN_BE_{which} = function()");
+    let head = format!("\"NOC_AT_LEN_BE_{which}\": diagram(");
     let at = src.find(&head).unwrap_or_else(|| panic!("no {head}"));
     let body = &src[at..];
-    let end = body.find("\n  end,").unwrap();
+    let end = body.find("\n    ),").unwrap();
     let mut out = vec![];
-    for line in body[..end].lines() {
+    for line in body[..end].lines().skip(1) {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix('{') {
-            let rest = rest.trim_end_matches(',').trim_end_matches('}');
+        if let Some(rest) = line.strip_prefix('(') {
+            let rest = rest.trim_end_matches("),");
             let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-            if parts.len() == 3 && parts[2].starts_with('"') {
+            if parts.len() >= 3 && parts[2].starts_with('"') {
                 out.push((
                     parts[0].parse().unwrap(),
                     parts[1].parse().unwrap(),

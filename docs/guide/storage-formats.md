@@ -167,11 +167,30 @@ On the card the packer lays rows out (`DenseBuild::Packer`). ttsim refuses that 
 - A trace's inputs and its donated state must be ordinary storage, not packed. Compress inside the step. A BF16 dtype
   cache is ordinary storage.
 
+## Formats the card has and nothing stores
+
+What the unpacker reads besides the formats above. The codes of FP8 and the integers are gated on ttsim only
+(`step473_eight_bit_formats`): run it on a card before building on them.
+
+| Format | Code | What it is | Standing |
+|---|--:|---|---|
+| FP8, four exponent bits | 10, `Unp_LF8_4b_exp` set | a checkpoint's FP8 (E4M3): three mantissa bits, every normal value exact, subnormals flushed to zero | no storage |
+| FP8, five exponent bits | 10 | FP16 cut to two mantissa bits | no use |
+| INT8, UINT8 | 14, UINT8 with `SrcAUnsigned` | sign and seven bits of magnitude; eight bits | no storage; Burn's integers are I32 |
+| INT16 | 9 | sixteen bits as they are | no storage |
+| BFP8a, BFP4a, BFP2a | 2, 3, 11, unmeasured | BFP8, BFP4 and BFP2 with a five-bit exponent, FP16's | not planned: the same bytes as BFP8, BFP4 and BFP2 for less range |
+
+FP8 and the `a` variants arrive in `Src` as FP16, which a product takes only beside another operand of a five-bit
+exponent: an FP16 `A`, not today's F32 or BF16. An FP8 matrix's scales are not in the tile and would be applied apart.
+
+FP16 is a checkpoint's format and a dtype, not a weight storage: BF16 takes the same bytes with F32's range.
+
 ## Gates
 
 | Topic | Gates |
 |---|---|
 | BFP images, storage, Burn rules | `step92_bfp_formats`, `step94_bfp_storage`, `step95_burn_bfp`, `step96_mixed_bfp_mnist` |
+| FP8, INT8, UINT8, INT16 into `Src` | `step473_eight_bit_formats` (ttsim) |
 | BF16 weights | `step232_mixed_src_formats`, `step233_bf16_weight_products`, `step234_bf16_weight_storage` |
 | BFP weights | `step239_packed_weight_products`, `step240_bfp_weight_storage` |
 | Every pair of formats | `step241_one_matmul_builder` |

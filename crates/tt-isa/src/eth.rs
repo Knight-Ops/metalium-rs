@@ -336,7 +336,7 @@ impl EthTile {
         self.x
     }
 
-    /// Its NoC #0 coordinate. Row 1 is not X-translated (`NoC/Coordinates.md:28-29`),
+    /// Its NoC #0 coordinate. Row 1 is not X-translated (`NoC/Coordinates.md`),
     /// so the raw coordinate is also the one a translated NoC accepts; the survey
     /// read every tile this way on both cards.
     pub fn coord(self) -> crate::noc::NocCoord<crate::noc::Noc0> {

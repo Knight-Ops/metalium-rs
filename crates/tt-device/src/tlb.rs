@@ -1,6 +1,6 @@
 //! Host-to-device TLB windows.
 //!
-//! The PCIe tile does not have NoC request initiators (`NoC/MemoryMap.md:60`); it
+//! The PCIe tile does not have NoC request initiators (`NoC/MemoryMap.md`); it
 //! reaches the rest of the chip exclusively through 210 configurable TLB windows.
 //! Each window maps a slice of a BAR onto a 64-bit address in some tile.
 //!
@@ -87,7 +87,7 @@ pub const fn window_config_offset(index: u16) -> Option<u64> {
     }
 }
 
-/// Response-ordering mode (`HostToDeviceTLBs.md:31`).
+/// Response-ordering mode (`HostToDeviceTLBs.md`).
 ///
 /// This is a 2-bit enum on Blackhole where Wormhole had separate bits, so Wormhole
 /// assumptions about this field do not carry over.
@@ -125,7 +125,7 @@ pub enum Target<N: NocId> {
 
 /// Configuration of one TLB window.
 ///
-/// Encodes to three dwords per `HostToDeviceTLBs.md:22-38`. Note that the 2 MiB and
+/// Encodes to three dwords per `HostToDeviceTLBs.md`. Note that the 2 MiB and
 /// 4 GiB layouts are *not* related by a shift — the field offsets differ
 /// irregularly — so they are encoded by separate arms rather than a common formula.
 #[derive(Copy, Clone, Debug)]

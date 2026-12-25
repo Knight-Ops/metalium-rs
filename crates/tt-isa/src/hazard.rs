@@ -47,7 +47,7 @@
 //! * [`Kind::GprNotSettled`] -- a `WRCFG` (or a `RDCFG` into the same register) after GPR
 //!   arithmetic or a load (`ADDDMAREG` and the like, 3 cycles or more) reads the register's
 //!   *old* value unless a wait for C0 that blocks the Configuration Unit is between them; `NOP`s
-//!   do not do (`ScalarUnit.md`, upstream 7a9f93a; row 104). `SETDMAREG`, one cycle, is asked
+//!   do not do (`ScalarUnit.md`; row 104). `SETDMAREG`, one cycle, is asked
 //!   the same there and is not modelled: every configuration program relies on it, and no gate
 //!   on silicon has seen it fail.
 //! * [`Kind::MadMissedStall`] -- on the stream the backend receives, an `SFPMAD`

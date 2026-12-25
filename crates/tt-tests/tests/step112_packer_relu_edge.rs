@@ -4,9 +4,8 @@
 //! through the packer with one optional stage on, and every datum is compared
 //! with an independent raw-bit model of `Packers/ReLU.md` / `EdgeMasking.md`
 //! written here, on integers, sharing nothing with `tt_isa::packer`.
-//! `Packers/*` is a Wormhole page and `PACR.md` on Blackhole is "basic", so the
-//! behaviour is UNVERIFIED on Blackhole: the simulator arms pin what ttsim does
-//! (divergence rows 85 and 86), and the `silicon` arms measure the chip against the page.
+//! The simulator arms pin what ttsim does (divergence rows 85 and 86), and the
+//! `silicon` arms measure the chip against the pages.
 //!
 //! Silicon order (documented/measured first, isolated probes before gates):
 //! `silicon_probe_relu_zero_isolated`, `silicon_probe_edge_partial_mask_isolated`,
@@ -543,11 +542,11 @@ fn ttsim_refuses_partial_masks_and_negative_infinity() {
     );
 }
 
-// ---- silicon-only arms (written, not run) ----------------------
+// ---- silicon-only arms ----------------------
 
 /// Isolated first contact: ReLU zero mode on one tile, nothing asserted but that
-/// the program completes. Risk: UNVERIFIED (Wormhole page; Blackhole's
-/// `STACC_RELU_ApplyRelu` is a four-bit field).
+/// the program completes. Blackhole's `STACC_RELU_ApplyRelu` is a
+/// four-bit field where the page's model reads two.
 #[cfg(feature = "silicon")]
 #[test]
 fn silicon_probe_relu_zero_isolated() {
@@ -555,7 +554,7 @@ fn silicon_probe_relu_zero_isolated() {
     assert!(pack_survives(&bits, &stages_for(Model::Zero)));
 }
 
-/// Isolated first contact: one partial column mask. Risk: UNVERIFIED.
+/// Isolated first contact: one partial column mask.
 #[cfg(feature = "silicon")]
 #[test]
 fn silicon_probe_edge_partial_mask_isolated() {

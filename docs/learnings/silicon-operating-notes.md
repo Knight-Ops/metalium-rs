@@ -184,8 +184,7 @@ mover, queue, stream, role and barrier words (`DataMover::dump_stall`), then eve
   compute.
 - Tensix, baby cores and NoC all run at 1.35 GHz. The tile timestamper counts the same clock.
 
-- **The ARC firmware writes L1 `0x10` of every Tensix tile at any time** (bundle 19.3.0 on; `TensixTile/L1.md`, upstream
-  26ef430): a counter of its throttle changes, odd while kernels should slow down. `l1::ARC_COUNTER` keeps `0x10..0x20`
+- **The ARC firmware writes L1 `0x10` of every Tensix tile at any time** (bundle 19.3.0 on; `TensixTile/L1.md`): a counter of its throttle changes, odd while kernels should slow down. `l1::ARC_COUNTER` keeps `0x10..0x20`
   free: RISCV B's image starts with a jump over it, and its link fails if code lies there.
 
 ## Reset, and what outlives a program
@@ -204,7 +203,7 @@ and GDDR survive the process.
 | `cfg0` (CSR `0x7c0`) | programs; not a core reset, which gives the CSRs their reset values (`SoftReset.md`) | Images set the bits they need unconditionally. |
 | The Vector Unit's lane flags, `LaneConfig`, constants, macros | programs, processes, the backend pulse | `datapath::vector_unit_reset`, run by every `session::reset_thread_state`. |
 
-- **Bit 10 of `SOFT_RESET_0` is never set, only cleared.** `SoftReset.md` (upstream a78f15f) makes setting it undefined on
+- **Bit 10 of `SOFT_RESET_0` is never set, only cleared.** `SoftReset.md` makes setting it undefined on
   Blackhole: asserted as a Matrix Unit instruction starts, it can leave that instruction's thread waiting for good, and a
   pulse can leave the Matrix Unit dropping its writes to some columns of `Dst` until the next chip reset. It was the
   only bit that reset the Matrix and Vector Units, so:
@@ -279,7 +278,7 @@ alone needs an ID only that core issues on: the `dm::TXN_*` constants.
 
 ### A multicast that never ends
 
-The current ISA documentation (`BlackholeA0/NoC/MemoryMap.md`, `NOC_CMD_PATH_RESERVE`; newer than our pin) describes a
+The ISA documentation (`BlackholeA0/NoC/MemoryMap.md`, `NOC_CMD_PATH_RESERVE`) describes a
 hardware bug. A multicast whose reservation is refused at a router two or more hops past its own, because another
 multicast from any initiator still holds the virtual channel there, can lose a flit, and nothing then moves on that NoC
 until a reset. It asks to wait for each multicast's acknowledgements before one that is not linked to it.
@@ -316,8 +315,8 @@ requests, each with a reservation of its own. Half of the model on that card, ch
 ## GDDR
 
 - Eight channels, three endpoints each, 16 GT/s: 512 GB/s. `dram::CHANNEL_BYTES` stops 16 MiB short of 4 GiB because
-  the NoC cannot reach the rest: an address there goes to the tile's own registers (hardware bug BH-35, NoC `README.md`,
-  upstream 31f1c0e; the simulator stops there too, row 63). Never write there.
+  the NoC cannot reach the rest: an address there goes to the tile's own registers (hardware bug BH-35, NoC `README.md`;
+  the simulator stops there too, row 63). Never write there.
 - **Read alignment is mod 64, for any length.** Tile slots are multiples of 64, so a partial read at the same offset
   in a GDDR slot and an L1 slot is always legal (`step190_thin_matmul`). Writes from L1 need mod 16.
 - **BF16 face rows need care.** Each is 32 bytes at 16 or 48 mod 64. A read can put it only in a row of its own
@@ -530,7 +529,7 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   `Before`.
 - **A stepped GPR and `WRCFG`.** After `ADDDMAREG`, the next `WRCFG` can read the old value and the unit works at the
   previous address. Put `datapath::gpr_settled` between them, between two tiles too: without it one output tile in a
-  run was occasionally wrong (`step246_dst_subblocks`, row 104). `ScalarUnit.md` (upstream 7a9f93a) asks for that wait
+  run was occasionally wrong (`step246_dst_subblocks`, row 104). `ScalarUnit.md` asks for that wait
   on C0 and says that `NOP`s do not replace it. `tt_isa::hazard` refuses a program without it (`GprNotSettled`).
 - **`SETDMAREG` then `WRCFG` has no wait in our programs.** The page asks for the same one there. None has gone wrong on
   silicon: a measurement, not a guarantee. `SETDMAREG` takes one cycle, `ADDDMAREG` three or four.
@@ -612,7 +611,7 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
 ## `Dst` and the Matrix Unit
 
 - The software-visible encodings differ from the Wormhole diagrams in `AddrMod`, `Move4Rows` and `ZEROACC` (rows 38,
-  40, 42). The measured layouts are in `xtask/src/gen_isa/Bits32_BH.lua`.
+  40, 42). The gates that measured them are in `xtask/src/gen_isa/measured.rs`.
 - **One-row `ZEROACC` addresses physical rows in a 32-bit `Dst`** and clears eight rows with an odd `AddrMod` (rows
   51, 52). Clear an aligned eight-row FP32 half with sixteen-row mode, block `dst_row / 8`.
 - A one-row `MOVA2D` or `MOVDBGA2D` with an odd `AddrMod` entry writes a four-row block. Use an even entry
@@ -620,7 +619,7 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
 - **`Dst` in two halves works** (`step246_dst_subblocks`): math fills one half while the packer drains the other,
   handed over by semaphores starting at `(0, 2)`. A reload into the free half by `UnpackToDst` while `MVMUL`s run
   gives products wrong by whole terms: unpacks to `Dst` and the Matrix Unit share one write path, and two writes in one
-  cycle merge, whichever halves they are for (`Dst.md`, upstream 4a4e406). So reloads take the half from the math role
+  cycle merge, whichever halves they are for (`Dst.md`). So reloads take the half from the math role
   with no `MVMUL` running (C4 before its post), and it takes the half back after the unpack (C1).
 - `Dst` rows from 256 (`kernel::SPILL_ROW`) survive the unpacker and packer within one kernel (`step324_route`). They
   are not kept across programs.

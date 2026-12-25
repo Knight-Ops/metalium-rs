@@ -76,11 +76,11 @@ pub const CFG_DEFINES_SHA256: &str =
     "bc2636abc3ea04e6ca322923e6f2713b242857d021d8ef39b9180a14bcb1a5b8";
 
 /// The ISA specification commit. Fetched and verified by `cargo xtask fetch-spec`.
-pub const SPEC_REV: &str = "f848eb668c2aeae742a88a49a86157e24a0a20c6";
+pub const SPEC_REV: &str = "9471ccb11ff2f86965ea88cc9ea4aa0da29690bd";
 /// SHA-256 over the specification files the generator reads — not over the
 /// tarball, which GitHub does not promise is byte-stable. See `crate::spec`.
 pub const SPEC_CONTENT_SHA256: &str =
-    "218cc3281f0216070c2586db23cc747b3ba3ae0b23de81114cbd15820abbfc30";
+    "eb8ee1cb4dbdec770a17e94d81a8e2cbc12c5274a6ff84f5e7c8b8f0adbb02a2";
 
 /// The tt-kmd release whose `ioctl.h` defines the userspace ABI `tt-kmd` binds.
 ///

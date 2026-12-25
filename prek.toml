@@ -40,7 +40,7 @@ hooks = [
     # in vendor/ and is verified by content digest on every use.
     #
     # Also runs on changes to the tests: a measured layout in
-    # xtask/src/gen_isa/Bits32_BH.lua is licensed by the gate that measured it, and
+    # xtask/src/gen_isa/Bits32_BH.py is licensed by the gate that measured it, and
     # renaming or deleting that gate must fail here rather than in CI.
     # Native dispatch and unsupported methods follow the pinned Burn traits.
     # A Burn bump or a hand-edit of generated operations fails here.

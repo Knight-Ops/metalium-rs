@@ -1,12 +1,10 @@
 //! L1 atomics (`ATCAS`, `ATSWAP`, `ATINCGET`, `ATINCGETPTR`): independent models
-//! of the Wormhole pages, ttsim refusal probes with surviving controls, and
-//! silicon-only semantic gates.
+//! of their pages, ttsim refusal probes with surviving controls, and silicon-only
+//! semantic gates.
 //!
-//! **UNVERIFIED on Blackhole.** The pinned documentation has Wormhole pages only
-//! (`WormholeB0/TensixTile/TensixCoprocessor/AT{CAS,SWAP,INCGET,INCGETPTR}.md`),
-//! the generated layouts are `WormholeOnly`, and ttsim refuses all four
-//! (divergence row 77), so nothing below is evidence until the silicon gates
-//! have run. They are to be run on silicon in this order:
+//! The pages (`TensixTile/TensixCoprocessor/AT{CAS,SWAP,INCGET,INCGETPTR}.md`) call the
+//! instructions `UnsupportedFunctionality`, and ttsim refuses all four (divergence row
+//! 77), so only the silicon gates are evidence. Run them on silicon in this order:
 //! `ATINCGET`, `ATSWAP`, `ATCAS` with its compare already met, then the blocking
 //! forms with a producer on another thread and the deadline active.
 //!

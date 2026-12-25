@@ -753,8 +753,8 @@ fn probe_movdbga2d_minimal_survives() {
     }));
 }
 
-/// Isolated minimal probe, `UNVERIFIED`: a lone `GATESRCRST` (operand set), after
-/// loaded banks, then a drain. Encoding is the Wormhole page's; Blackhole has none.
+/// Isolated minimal probe: a lone `GATESRCRST` (operand set), after loaded
+/// banks, then a drain.
 #[test]
 #[cfg(feature = "silicon")]
 fn probe_gatesrcrst_minimal_survives() {
@@ -833,7 +833,7 @@ debug_case!(
 
 /// The same two-row sequence with entries 4..8 copying entries 0..4. If
 /// `movdbga2d_addr_mod_1_two_rows_src_and_dst_advance` fails and this passes, the
-/// index is being shifted up by four (the Wormhole page's `ExtraAddrModBit`), and
+/// index is being shifted up by four (Wormhole's `ExtraAddrModBit`), and
 /// the entry the instruction reaches is not entry 1.
 #[test]
 #[cfg(feature = "silicon")]
