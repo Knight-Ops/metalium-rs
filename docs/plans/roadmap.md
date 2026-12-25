@@ -34,6 +34,8 @@ In execution order:
 4. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
 5. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
+6. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+   `Autodiff` ops, and LoRA fine-tuning.
 
 ## Prefill
 
@@ -159,6 +161,8 @@ it is scheduled.
 - [ ] More than two cards; a physical p300.
 
 ## Training
+
+The plan, with ordered phases and acceptance gates, is [training.md](training.md). Open items:
 
 - [ ] **`tt-mnist --fusion` panics** in burn-fusion (`Should have handle for tensor`), as last run in 2026-11, and no
   gate runs it. Reproduce, fix, add a smoke entry.

@@ -70,5 +70,6 @@ listed in [tt-models](../crates/tt-models/README.md).
 - [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): Phase 3 — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption, BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq`).
 - [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, active model polish, and `session.rs` cleanup.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
+- [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.
