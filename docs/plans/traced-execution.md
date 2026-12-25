@@ -130,9 +130,9 @@ So whichever trace replays, the next reads what it left. The rules:
 
 - **The step is functional.** It reads the state it was given and returns the new state. It must not
   read a tensor that an earlier capture produced, because that tensor is the earlier trace's
-  scratch: its own replays rewrite it, and other traces' may too (below). A model whose step mutated
-  its cache object in place would capture the second trace over the first one's scratch. Under this
-  rule, the order of capture does not matter.
+  scratch: its own replays rewrite it, and no other trace's do. A model whose step mutated its cache
+  object in place would capture the second trace over the first one's scratch. Under this rule, the
+  order of capture does not matter.
 - **A capture runs its step once, so it writes the state.** Nothing may rely on what the state held
   before a capture. A cache read only at positions the generation itself has written meets this
   rule.
@@ -141,34 +141,6 @@ So whichever trace replays, the next reads what it left. The rules:
   fit fails the attachment for good (the error is sticky), so reattach before retrying with fewer
   traces. `SharedStateTraces::footprint` and `TracedInference::footprint` (`Session::trace_footprint`)
   report what each unit holds.
-
-#### Traces share their scratch (2026-12-24)
-
-What a capture frees for good before it ends is its trace's scratch (`DramAlloc::take_pool`, with
-`Session::set_capture_reuse`). A later planned capture lays its own tensors there
-(`Session::set_shared_scratch`, on by default, `TT_SHARED_SCRATCH=0` off; `tt_kernels::shared_scratch`),
-so a session's traces hold about the largest one's scratch, not the sum. Why it is safe, and what is
-left out:
-
-- **One trace at a time.** A trace's last barrier is always kept (`barriers::keep_from`) and counts
-  the arrival of every unit that ran any op since the one before; a unit arrives once its own reads
-  and writes are over; every unit's stream ends past that barrier, and a list's end waits for one
-  still pending. The next replay, or eager op, starts each unit behind it (`Session::catch_up`). The
-  program copies queued before that wait read the program store only. A capture's own run starts
-  after a sync. Nothing is added to a replay.
-- **Eager tensors and uploads** come from the free lists, never from a trace's scratch.
-- **What outlives a capture is not laid there**: another trace's replay would write over it. The plan
-  pass shows which tensors die inside the capture (`residency::Tensor::internal`, kept with the
-  plan); only those are. A capture without a plan shares nothing it uses, though it gives its own.
-  A planned capture that ends with a tensor alive there is refused as any that is not its plan's
-  (burn-tt captures again), and the session shares no more.
-- **What crosses between two cards is not shared**: the other card writes a landing tensor, and may
-  read one sent in the last exchange, after this card's trace has ended. A landing tensor is the
-  trace's own; one sent last counts as outliving the capture.
-- **Owners are counted by range.** Slots go back to the free lists when the last trace, or tensor,
-  that has them is released, in any order.
-
-Gate: `step446_shared_scratch`.
 
 The model side is `tt_models::generate`:
 

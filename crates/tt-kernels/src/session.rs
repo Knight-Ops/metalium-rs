@@ -507,15 +507,6 @@ static PROBE_SKIP_STREAM_RESTORE: std::sync::atomic::AtomicBool =
 
 static PROBE_UNFENCED_STORE: AtomicBool = AtomicBool::new(false);
 
-static PROBE_SHARE_OUTPUTS: AtomicBool = AtomicBool::new(false);
-
-/// A negative control: planned captures lay what outlives them in other traces' scratch too, and
-/// are kept ([`Session::set_shared_scratch`]).
-#[doc(hidden)]
-pub fn probe_share_outputs(on: bool) {
-    PROBE_SHARE_OUTPUTS.store(on, Ordering::Relaxed);
-}
-
 /// A gate's negative control (`step354_program_segments`, the simulator only): from here on a trace's
 /// first replay queues its units' program copies without first ordering them after the op that
 /// stored the trace (`Session::queue_replay`), as before 2026-12-22.
@@ -1211,8 +1202,6 @@ pub struct Session<T: Transport> {
     residency_region: u64,
     /// [`Session::set_capture_reuse`].
     capture_reuse: bool,
-    /// [`Session::set_shared_scratch`].
-    shared_scratch: bool,
     /// [`Session::set_mover_restore`].
     mover_restore: bool,
     /// The largest piece a trace's stream or program store is cut into where it does not fit one
@@ -4122,7 +4111,6 @@ impl<T: Transport> Session<T> {
             },
             residency_fixed: residency_region_from_env().is_some(),
             capture_reuse: std::env::var("TT_CAPTURE_REUSE").is_ok_and(|v| v == "1"),
-            shared_scratch: std::env::var("TT_SHARED_SCRATCH").map_or(true, |v| v != "0"),
             mover_restore: !std::env::var("TT_MOVER_RESTORE").is_ok_and(|v| v == "0"),
             trace_piece_bytes: None,
             program_segments: true,
@@ -8861,14 +8849,11 @@ impl<T: Transport> Session<T> {
             .as_mut()
             .map(|d| d.alloc.take_log())
             .unwrap_or_default();
-        let share = self.shared_scratch;
-        let kept = self.dram.as_mut().map(|d| d.alloc.take_pool(share));
-        let kept = kept.unwrap_or_default();
-        capture.pool = kept.ranges;
-        // What the other card may still read outlives the capture, for its plan and for what a
-        // planned capture lays in other traces' scratch.
-        let held = |p: &tensor::Placement| kept.held.contains(&p.serial());
-        capture.pooled.retain(|p| !held(p));
+        capture.pool = self
+            .dram
+            .as_mut()
+            .map(|d| d.alloc.take_pool())
+            .unwrap_or_default();
         // Ops after the capture plan in the whole arena again, their lists in `DATA`, and what the
         // capture's own run left in the program slots is not what the eager runtime last wrote there.
         crate::l1::set_arena_end(tt_isa::l1::DATA.end);
@@ -8982,20 +8967,6 @@ impl<T: Transport> Session<T> {
                 }
                 None
             }
-        };
-        // A tensor the plan pass freed is alive as this capture ends, in slots another trace's
-        // replay writes: refused, and the session's captures share no more. (A capture that failed
-        // or was refused stopped anywhere: what it left alive says nothing.)
-        let outlived = kept.outlived
-            && capture.failed.is_none()
-            && refused.is_none()
-            && !PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed);
-        let refused = match outlived {
-            true => {
-                self.shared_scratch = false;
-                Some("a tensor in another trace's scratch outlives the capture".into())
-            }
-            false => refused,
         };
         // A joined op's parts held to its moves: parts that race across units refuse the trace
         // (`crate::barriers::check_parts`).
@@ -19370,25 +19341,6 @@ impl<T: Transport> Session<T> {
         self.capture_reuse
     }
 
-    /// Whether a capture that reuses its GDDR ([`Session::set_capture_reuse`]) and applies a plan
-    /// may lay the tensors that die in it in what earlier live traces keep only as scratch
-    /// (`crate::shared_scratch`), so that a session's traces hold about the largest one's scratch
-    /// and not the sum. On by default; `TT_SHARED_SCRATCH=0` at open. A session turns it off itself
-    /// where a capture's tensors do not die as its plan pass's did.
-    pub fn set_shared_scratch(&mut self, on: bool) {
-        self.shared_scratch = on;
-    }
-
-    /// [`Session::set_shared_scratch`].
-    pub fn shared_scratch(&self) -> bool {
-        self.shared_scratch
-    }
-
-    /// The GDDR live traces keep as scratch for each other, in bytes.
-    pub fn shared_scratch_bytes(&self) -> u64 {
-        self.dram.as_ref().map_or(0, |d| d.alloc.shared_bytes())
-    }
-
     /// Whether the next capture reuses: asked for, and ordered by the barrier every captured op
     /// ends in, which one unit does not have.
     fn reuses_captures(&self) -> bool {
@@ -19619,13 +19571,6 @@ impl<T: Transport> Session<T> {
         };
         self.set_l1_writes(writes)?;
         crate::graph::enter_planned(applied.decisions.clone());
-        // What its plan pass saw die in the capture may lie in other traces' scratch.
-        if self.shared_scratch {
-            let every = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed);
-            let tensors = applied.graph.tensors.iter();
-            let dies = tensors.map(|t| t.internal || every).collect();
-            self.dram_state()?.alloc.share_scratch(dies);
-        }
         let c = self.capture.as_mut().expect("begun above");
         c.applied = Some(applied);
         c.planned = true;
