@@ -787,6 +787,8 @@ bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 - **Speed is unchanged** (card 1, release, Qwen4's first four layers, 9,216 positions, chunks of 256 and 1,024, pinned blocks, performance
   contract, `TT_SCRATCH_SHARING` 1 / 0 / 0 / 1; runs `1798186464`, `1798186515`, `1798186575`, `1798186626`): a decode step 7.958 / 7.970 /
   7.957 / 7.936 ms, a prefill of 8,192 tokens 680.3 / 680.7 / 679.9 / 679.8 ms. GDDR free after the build 27.57 GB shared, 27.23 not.
+- **Models with sharing on, card 0**: SmolLM2-1.7B and Qwen3.5-4B traced against eager and burn-flex, SmolLM2 at its native 8,192
+  positions too: all pass (`1798186465`, `1798187672`).
 - Not measured: the GDDR left at 131,072 positions.
 
 ## Qwen4-35B-A3B: two conversations at once on the pipeline (2026-12-25, cards 0 and 1)
