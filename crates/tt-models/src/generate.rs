@@ -1707,20 +1707,6 @@ impl Kept {
         Ok(())
     }
 
-    /// The sequence is `other`'s now, kept at the same positions; where the running state itself is, is
-    /// not said.
-    pub(crate) fn copy(&mut self, other: &Kept) -> Result<(), GenerateError> {
-        self.forget();
-        for (i, at) in other.at.iter().enumerate() {
-            if at.is_some() {
-                let set = SharedStateTraces::<Key>::new(self.copies[i].clone())?;
-                set.write_state(&other.copies[i])?;
-                self.at[i] = *at;
-            }
-        }
-        Ok(())
-    }
-
     /// Nothing says what the cache holds.
     pub(crate) fn forget(&mut self) {
         (self.at, self.now) = ([None; KEPT], None);

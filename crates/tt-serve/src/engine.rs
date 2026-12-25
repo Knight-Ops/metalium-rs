@@ -287,11 +287,7 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_
         }
     }
 
-    fn resumes(&self, _held: usize, common: usize) -> usize {
-        self.0.resumes(common)
-    }
-
-    fn keeps_slots(&self) -> bool {
+    fn in_place(&self) -> bool {
         true
     }
 
@@ -299,42 +295,27 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_
         self.0.resumes_slot(slot, common)
     }
 
-    fn reload(
-        &self,
-        slot: usize,
-        _held: usize,
-        _staging: usize,
-        at: usize,
-    ) -> Result<(), GenerateError> {
-        self.0.reload(slot, at)
-    }
-
     fn recalls(&self, prompt: &[i32], common: usize) -> usize {
         self.0.recalls(prompt, common)
     }
 
-    fn recall(
-        &self,
-        _staging: usize,
-        prompt: &[i32],
-        common: usize,
-    ) -> Result<usize, GenerateError> {
-        self.0.recall(prompt, common)
+    fn recall(&self, slot: usize, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        self.0.recall_slot(slot, prompt, common)
     }
 
     fn chunk(
         &self,
-        _staging: usize,
+        slot: usize,
         tokens: &[i32],
         start: usize,
         last: Option<Pick<'_>>,
     ) -> Result<Option<i32>, GenerateError> {
         self.0
-            .prefill_on(tokens, start, last.map(|p| (p.sampler, p.draws)))
+            .prefill_slot(slot, tokens, start, last.map(|p| (p.sampler, p.draws)))
     }
 
-    fn commit(&self, _staging: usize, slot: usize, _len: usize) -> Result<(), GenerateError> {
-        self.0.commit(slot)
+    fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
+        Ok(())
     }
 
     fn step(

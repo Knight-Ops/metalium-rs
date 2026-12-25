@@ -425,10 +425,8 @@ fn qwen4_pipeline<R>(
     }
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
-    // One request is decoded where it was read.
-    let slots = if config.slots > 1 { config.slots } else { 0 };
     let (halves, shapes) = ([&stages[0], &stages[1]], config.shapes());
-    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(halves, &shapes, devices, slots)
+    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(halves, &shapes, devices, config.slots)
         .map_err(|e| format!("building the traces: {e}"))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, &devices)?;

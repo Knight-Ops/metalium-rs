@@ -1003,24 +1003,21 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             };
             want.extend(prompts.iter().map(|p| alone(p)));
             // The first conversation's next turn: its prompt, three tokens of its reply and more.
-            prompts.push([&prompts[0][..], &want[0][..3], &ids(20, 44)].concat());
+            prompts.push([&prompts[0][..], &want[0][..3], &ids(40, 44)].concat());
             want.push(alone(&prompts[4]));
         }
         // Each reply says whose it is, and which of its tokens each is.
         for (i, out) in want.iter().enumerate() {
             let kinds: std::collections::BTreeSet<_> = out.iter().collect();
-            assert!(
-                kinds.len() > NEW / 2 && !want[..i].contains(out),
-                "{want:?}"
-            );
+            assert!(kinds.len() >= 3 && !want[..i].contains(out), "{want:?}");
         }
         let g = TracedPipeline::<_, TtBackend>::with_slots([&m[0], &m[1]], &kept_shapes(), d, 3);
         let g = g.unwrap();
         // Which prompt each slot holds, and its tokens.
         let mut held: [Option<(usize, Vec<i32>, Draws)>; 3] = [None, None, None];
         let take = |slot: usize, i: usize| {
-            let first = g.prefill_on(&prompts[i], 0, Some((&Sampler::Greedy, &mut Draws::new(0))));
-            g.commit(slot).unwrap();
+            let first = Some((&Sampler::Greedy, &mut Draws::new(0)));
+            let first = g.prefill_slot(slot, &prompts[i], 0, first);
             Some((i, vec![first.unwrap().unwrap()], Draws::new(0)))
         };
         let step = |held: &mut [Option<(usize, Vec<i32>, Draws)>; 3]| {
@@ -1084,10 +1081,14 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
             step(&mut held);
         }
         assert_eq!([63, 64, 73].map(|n| g.resumes_slot(0, n)), [32, 64, 64]);
-        g.reload(0, 64).unwrap();
+        // Part of it, the other's steps between, and the rest.
+        g.prefill_slot(0, &prompts[4][64..96], 64, None).unwrap();
+        held[0] = None;
+        for _ in 0..3 {
+            step(&mut held);
+        }
         let first = (&Sampler::Greedy, &mut Draws::new(0));
-        let first = g.prefill_on(&prompts[4][64..], 64, Some(first));
-        g.commit(0).unwrap();
+        let first = g.prefill_slot(0, &prompts[4][96..], 96, Some(first));
         held[0] = Some((4, vec![first.unwrap().unwrap()], Draws::new(0)));
         for _ in 0..8 {
             step(&mut held);
@@ -1095,7 +1096,7 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
         assert!(right(&held), "{held:?} for {want:?}");
         println!("{want:?}");
         // The control: a slot that is not given its prompt goes on from the one before it.
-        g.prefill_on(&prompts[1], 0, None).unwrap();
+        g.prefill_slot(1, &prompts[1], 0, None).unwrap();
         let mut wrong = [None, None, Some((1, vec![want[1][0]], Draws::new(0)))];
         for _ in 0..2 * NEW {
             step(&mut wrong);

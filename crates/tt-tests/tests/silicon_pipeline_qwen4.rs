@@ -378,17 +378,11 @@ fn slots_decode_as_each_alone(layers: usize, shapes: &Shapes, prompts: &[Vec<i32
         // tokens, those with more to say alone at the end; the milliseconds of the calls while all were
         // decoding, the tokens those gave, and the program bytes put back in them.
         let run = |of: &[(usize, usize)]| {
-            let mut commits = Vec::new();
             let mut held: Vec<(Vec<i32>, Draws)> = Vec::new();
             for (slot, &(p, _)) in of.iter().enumerate() {
                 let first = (&Sampler::Greedy, &mut Draws::new(0));
-                let first = g.prefill_on(&prompts[p], 0, Some(first)).unwrap().unwrap();
-                let t0 = std::time::Instant::now();
-                g.commit(slot).unwrap();
-                for d in &d {
-                    <TtBackend as burn::tensor::backend::Backend>::sync(d).unwrap();
-                }
-                commits.push(t0.elapsed().as_secs_f64() * 1e3);
+                let first = g.prefill_slot(slot, &prompts[p], 0, Some(first));
+                let first = first.unwrap().unwrap();
                 held.push((vec![first], Draws::new(7 + p as u64)));
             }
             let begun = g.slot_times().len();
@@ -423,7 +417,7 @@ fn slots_decode_as_each_alone(layers: usize, shapes: &Shapes, prompts: &[Vec<i32
             let each = ms / (tokens as f64 / of.len() as f64);
             println!(
                 "MEASURE {layers} layers, {of:?}: {each:.2} ms a token each, {tokens} tokens in \
-                 {ms:.0} ms, {bytes} program bytes put back, commits {commits:.1?} ms"
+                 {ms:.0} ms, {bytes} program bytes put back"
             );
             out
         };
