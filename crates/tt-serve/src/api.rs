@@ -30,6 +30,7 @@ use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
 use crate::stop::{Phase, Stop};
+use crate::stuck::{circle, Circle};
 use crate::text::{Delta, Reply, StopStrings, Text};
 use crate::tools::ToolCall;
 use crate::watch::{Running, Watch};
@@ -361,6 +362,8 @@ struct Settings {
     tools: Vec<Value>,
     /// The reply ends at its first call.
     one_call: bool,
+    /// The calls the conversation ends in, made again and again.
+    circle: Option<Circle>,
 }
 
 impl Common {
@@ -455,6 +458,7 @@ impl Common {
                 .is_some_and(|o| o.include_usage),
             tools: Vec::new(),
             one_call: false,
+            circle: None,
         })
     }
 }
@@ -618,6 +622,20 @@ fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Runni
     }
     if state.stop.phase() >= Phase::Stopping {
         return Err(ApiError::stopping());
+    }
+    if let Some(c) = &settings.circle {
+        if state.watch.circles(c) {
+            return Err(ApiError {
+                code: Some("repeated_tool_calls"),
+                ..ApiError::invalid(format!(
+                    "the same call ({}) was made {} times in a row with the same result: this server \
+                     goes on for {} (--same-calls)",
+                    c.calls,
+                    c.times,
+                    state.watch.limits().same_calls.unwrap_or_default()
+                ))
+            });
+        }
     }
     let (tx, rx) = unbounded_channel();
     let running = state.watch.enter(prompt.len(), rx);
@@ -906,6 +924,7 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Res
         }
         vars.extend(r.chat_template_kwargs.unwrap_or_default());
         let messages = normalized(&r.messages)?;
+        settings.circle = circle(&messages);
         let prompt = state
             .text
             .chat_ids_with(&messages, &settings.tools, &vars)

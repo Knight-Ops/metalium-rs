@@ -44,7 +44,8 @@ OPTIONS:
                        context of 24k, where the others may not fit; glimmer 128,960)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
   --slots <n>          requests decoded at once, each with the whole context (muse-glimmer: 4;
-                       the other models serve one at a time)
+                       qwen4: 1, or more where the cards' memory holds a context each and one
+                       more; the other models serve one at a time)
   --decode-share <x>   the share of the cards' time replies keep while a prompt is read, 0 to 0.9
                        (0.5; with several slots)
   --keep <GB>          each card's memory for earlier conversations, so that several taking turns
@@ -59,6 +60,8 @@ OPTIONS:
   --queue <n>          requests that may wait for their first token at once (32); one more is told to
                        try again later (429)
   --reply <n>          the longest reply, in tokens, of a request that does not say (32768)
+  --same-calls <n>     refuse a request whose agent has made the same calls n times in a row with the
+                       same results (default: only say so in the log)
   --api-key-file <f>   a file with the key that clients have to give, as OpenAI's or Anthropic's do;
                        without it anyone who can reach the address is served
   --record <dir>       keep every request and its reply there, all that they say, for
@@ -98,22 +101,8 @@ fn tokens(s: &str) -> Option<usize> {
     n.parse::<usize>().ok()?.checked_mul(unit)
 }
 
-/// The options, those of a file given with `--config` first: one given on the command line as well is
-/// the one that counts.
-fn with_file(args: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(at) = args.iter().position(|a| a == "--config") else {
-        return Ok(args);
-    };
-    let path = args.get(at + 1).ok_or("--config needs a value")?;
-    let read = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut all = service::arguments(&read).map_err(|e| format!("{path}: {e}"))?;
-    all.extend_from_slice(&args[..at]);
-    all.extend_from_slice(&args[at + 2..]);
-    Ok(all)
-}
-
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut args = with_file(args.collect())?.into_iter();
+    let mut args = service::with_file(args.collect())?.into_iter();
     let mut model = None;
     let mut cards = None;
     let mut max_len = None;
@@ -204,14 +193,15 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--grace {v}: whole seconds"))?;
                 grace = Duration::from_secs(secs);
             }
-            "--queue" | "--reply" => {
+            "--queue" | "--reply" | "--same-calls" => {
                 let v = value()?;
                 let n = v.parse().ok().filter(|&n: &usize| n > 0);
                 let n = n.ok_or_else(|| format!("{a} {v}: a count, at least 1"))?;
-                *(match a.as_str() {
-                    "--queue" => &mut limits.waiting,
-                    _ => &mut limits.reply,
-                }) = n;
+                match a.as_str() {
+                    "--queue" => limits.waiting = n,
+                    "--reply" => limits.reply = n,
+                    _ => limits.same_calls = Some(n),
+                }
             }
             "--api-key-file" => key = Some(service::key(Path::new(&value()?))?),
             "--record" => record = Some(PathBuf::from(value()?)),
@@ -294,6 +284,7 @@ fn nodes(cards: &Cards) -> Vec<u16> {
 
 fn run(args: Args) -> Result<(), String> {
     let model = args.config.model;
+    let slots = args.config.slots;
     // The text first: a missing tokenizer is found before minutes of loading.
     let text = Text::open(&model.dir(), model.family()).map_err(|e| {
         format!(
@@ -349,8 +340,8 @@ fn run(args: Args) -> Result<(), String> {
             engine.ready.kept
         );
     }
-    // Muse Glimmer's slots are sampled by the host, from logits read back.
-    if model != Model::MuseGlimmer1_5 {
+    // Several slots are sampled by the host, from logits read back.
+    if model != Model::MuseGlimmer1_5 && slots == 1 {
         eprintln!(
             "tt-serve: note: the first sampled token after each decode length captures its choice \
              once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \

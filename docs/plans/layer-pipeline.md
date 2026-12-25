@@ -105,6 +105,32 @@ goes from 74 to 82 ms a chunk and from 5,806 to 10,627 program restores, card 0 
 - **Room,** counted on dummy cards with twenty layers a card (before #116): at 256 rows 1.36 and 1.42 GB of GDDR are free on the fullest channel, at 512 rows 1.01 and 1.09. The program cache is the tight
   one: 1.7 to 3.1 KB free on the fullest unit, and ~60,000 program restores a 256-row chunk, ~155,000 a 512-row one.
 
+## Several conversations at once
+
+One conversation leaves each card idle while the other runs its half. With `TracedPipeline::with_slots` two are in the pipeline
+at once, one in each half, and further ones take turns (2026-12-25; `--slots` in `tt-serve`).
+
+- **Lanes.** Each stage has a cache a slot, with traces of its own over it: a step, a round, a guess, a settling, and the chunks'. The
+  weights and the programs are shared. Every slot's steps are captured before any slot's chunks.
+- **A call** (`step_slots`) ends the pass that is between the stages, on the second card, and begins the next slot's, on the first:
+  its guesses are made first, on the second card. So a slot's tokens come every second call at the soonest, and a scheduler is told
+  "none yet" in between (`SlotDecoder::step`).
+- **A prompt** is read in its slot's own cache (`prefill_slot`), a few chunks between the others' steps, and the slot's next prompt goes
+  on from the last chunk boundary the two share: each user's own last conversation is kept by its slot, whatever room there is for others.
+  Prompts were first read into a cache beside the slots' and copied in. That cache is a whole context more a card, and two users of
+  131,072 positions did not fit (2026-12-25: the second card had 1.5 MB a channel left, no run over 46 KB, when a chunk's capture asked for 10 MB).
+- **Two slots of 65,536 positions run** (2026-12-25, [log](../learnings/performance-log.md)); **two of 131,072 still do not fit** without that cache (2026-12-25, `tt-serve --context 131072 --slots 2`, ended after
+  789 s): the second card ran out in the capture of a slot's chunk, 1.1 to 1.5 MB a channel left. The server says so and names fewer slots
+  or a shorter context. What is held twice, besides each slot's own K/V: every trace's scratch. A capture reuses its own
+  ([long-context.md](long-context.md) 1.G), but keeps it from the other traces, of which one runs on a card at a time. Next: scratch shared
+  between a card's traces, their outputs and whatever else outlives a capture kept out of it.
+- **A request that leaves** between the stages is dropped at the next call, or when its slot reads another prompt.
+- Not done: several conversations' rows in one pass, which would help from the third user on.
+
+Gates: `step388_layer_pipeline::a_pipeline_s_slots_decode_as_each_alone` (ttsim; a slot left with another's prompt fails it),
+`silicon_pipeline_qwen4::{four_layers,the_whole_model}_in_two_slots_..`, `silicon_serve::qwen4_serves_two_users_on_two_cards`.
+Measured: [log](../learnings/performance-log.md#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1).
+
 ## Why, and what would kill it
 
 - Four layers timed on one card holding all their experts took 1.04 times as long as on both cards as today (`1797730011`, `1797730364`; one-run prefixes, good to ~7%). With each card

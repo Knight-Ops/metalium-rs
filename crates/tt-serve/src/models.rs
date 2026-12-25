@@ -20,7 +20,7 @@ use tt_models::qwen4::model::Qwen4;
 use tt_models::qwen4::mtp::Mtp;
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
-use crate::engine::{self, Decoder, Job};
+use crate::engine::{self, Decoder, Job, Overlapped};
 use crate::slots::{self, Pick, Policy, SlotDecoder};
 use crate::stop::{Phase, Stop};
 use crate::text::Family;
@@ -219,7 +219,7 @@ pub struct EngineConfig {
     /// How prompts and replies share the cards where there are several slots.
     pub policy: Policy,
     /// Bytes of each card's GDDR to keep earlier conversations in; `None` for what is free once the
-    /// model is ready, less [`SPARE`]. Not where two cards compute as one, nor for several slots.
+    /// model is ready, less [`SPARE`]. Not where two cards compute as one.
     pub keep: Option<u64>,
     /// Guess tokens with the model's own layer for it and check them a round at a time
     /// ([`Model::guesses`]): the same model's choices, in fewer passes, for the layer's memory.
@@ -230,9 +230,10 @@ pub struct EngineConfig {
 /// first use, and what an eager op holds.
 const SPARE: u64 = 2 << 30;
 
-/// Have `g` keep earlier conversations on `devices`, as `config` says: the positions there is room for.
+/// Have `keep` keep earlier conversations in the bytes `config` says of each of `devices`: the
+/// positions there is room for.
 fn keep_sequences(
-    g: &dyn Decoder,
+    keep: impl FnOnce(u64) -> Result<usize, GenerateError>,
     config: &EngineConfig,
     devices: &[TtDevice],
 ) -> Result<usize, String> {
@@ -250,7 +251,7 @@ fn keep_sequences(
             free.saturating_sub(SPARE)
         }
     };
-    g.keep_sequences(bytes).map_err(|e| failed(e.to_string()))
+    keep(bytes).map_err(|e| failed(e.to_string()))
 }
 
 impl EngineConfig {
@@ -269,6 +270,11 @@ impl EngineConfig {
             Model::Qwen4_35bA3b => shapes.with_prefixes(&[]).with_steps(&[]),
             Model::MuseGlimmer1_5 => unreachable!("a `Plan` of its own"),
         }
+    }
+
+    /// Whether [`with_slots`] serves it, and not [`with_decoder`].
+    fn by_slots(&self) -> bool {
+        self.slots > 1 || self.model == Model::MuseGlimmer1_5
     }
 
     /// `max_len` rounded to what the chunks can fill: up to a multiple of the largest, where they are
@@ -296,14 +302,15 @@ impl EngineConfig {
                 self.model.name()
             ));
         }
-        if self.slots == 0 || (self.slots > 1 && self.model != Model::MuseGlimmer1_5) {
+        let several = matches!(self.model, Model::MuseGlimmer1_5 | Model::Qwen4_35bA3b);
+        if self.slots == 0 || (self.slots > 1 && !several) {
             return Err(format!(
                 "{} slots: {} serves {}",
                 self.slots,
                 self.model.name(),
-                match self.model {
-                    Model::MuseGlimmer1_5 => "one or more",
-                    _ => "one request at a time",
+                match several {
+                    true => "one or more",
+                    false => "one request at a time",
                 }
             ));
         }
@@ -391,6 +398,19 @@ fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
     synced.filter_map(Result::err).next().map(|e| e.to_string())
 }
 
+/// Why the traces of `config` were not built, and what needs less memory where that ran out.
+fn unbuilt(config: &EngineConfig, why: &str) -> String {
+    let (slots, len) = (config.slots, config.max_len);
+    let less = match (why.contains("contiguous bytes left on channel"), slots) {
+        (false, _) => String::new(),
+        (true, 1) => format!("a context of {len} positions does not fit the cards: give a shorter --context\n"),
+        (true, _) => format!(
+            "{slots} slots of {len} positions each do not fit the cards: give fewer --slots or a shorter --context\n"
+        ),
+    };
+    format!("{less}building the traces: {why}")
+}
+
 /// Build `model`'s traced generator and run `f` on it.
 fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     model: &M,
@@ -401,11 +421,11 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
 ) -> Result<R, String> {
     let t0 = Instant::now();
     let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &config.shapes(), device)
-        .map_err(|e| format!("building the traces: {e}"))?;
+        .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = match &config.cards {
         Cards::Device(Topology::TensorParallel { .. }) => 0,
-        _ => keep_sequences(&g, config, &[*device])?,
+        _ => keep_sequences(|bytes| g.keep_sequences(bytes), config, &[*device])?,
     };
     let ready = Ready {
         max_len: g.max_len(),
@@ -421,7 +441,7 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
 fn qwen4_pipeline<R>(
     config: &EngineConfig,
     cards: [u16; 2],
-    f: impl FnOnce(&dyn Decoder, Ready) -> R,
+    f: impl FnOnce(&TracedPipeline<'_, Qwen4<burn_tt::Tt>, burn_tt::Tt>, Ready) -> R,
 ) -> Result<R, String> {
     let devices = cards.map(TtDevice::new);
     let _attached = mesh_pair::attach_kmd(devices, TileChoice::All, PairConfig::default())
@@ -453,11 +473,11 @@ fn qwen4_pipeline<R>(
     }
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
-    let g =
-        TracedPipeline::<_, burn_tt::Tt>::new([&stages[0], &stages[1]], &config.shapes(), devices)
-            .map_err(|e| format!("building the traces: {e}"))?;
+    let (halves, shapes) = ([&stages[0], &stages[1]], config.shapes());
+    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(halves, &shapes, devices, config.slots)
+        .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
-    let kept = keep_sequences(&g, config, &devices)?;
+    let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, &devices)?;
     let ready = Ready {
         max_len: g.max_len(),
         load_secs,
@@ -475,12 +495,16 @@ pub fn with_decoder<R>(
     f: impl FnOnce(&dyn Decoder, Ready) -> R,
 ) -> Result<R, String> {
     config.check()?;
-    if config.model == Model::MuseGlimmer1_5 {
-        return Err(format!("{} is served by `with_slots`", config.model.name()));
+    if config.by_slots() {
+        return Err(format!(
+            "{} in {} slots is served by `with_slots`",
+            config.model.name(),
+            config.slots
+        ));
     }
     let topology = match &config.cards {
         Cards::Device(t) => t.clone(),
-        Cards::Pipeline(cards) => return qwen4_pipeline(config, *cards, f),
+        Cards::Pipeline(cards) => return qwen4_pipeline(config, *cards, |g, ready| f(g, ready)),
     };
     let d = TtDevice::new(0);
     let _attached = burn_tt::attach_with(d, TtConfig::default().topology(topology.clone()))
@@ -591,12 +615,13 @@ impl SlotDecoder for Glimmer<'_> {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let mut picks: Vec<_> = picks
             .iter_mut()
             .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
             .collect();
-        self.0.step(tokens, positions, &mut picks)
+        let next = self.0.step(tokens, positions, &mut picks)?;
+        Ok(next.into_iter().map(|t| vec![t]).collect())
     }
 }
 
@@ -606,6 +631,9 @@ pub fn with_slots<R>(
     f: impl FnOnce(&dyn SlotDecoder, Ready) -> R,
 ) -> Result<R, String> {
     config.check()?;
+    if let (true, Cards::Pipeline(cards)) = (config.by_slots(), &config.cards) {
+        return qwen4_pipeline(config, *cards, |g, ready| f(&Overlapped(g), ready));
+    }
     let (Model::MuseGlimmer1_5, Cards::Device(Topology::TensorParallel { cards })) =
         (config.model, &config.cards)
     else {
@@ -642,7 +670,7 @@ pub fn with_slots<R>(
     let t0 = Instant::now();
     let chunks = config.chunks.as_deref().unwrap_or(&[960]);
     let plan = Plan::for_context(config.max_len, config.slots, chunks);
-    let g = Traced::new(&model, &plan).map_err(|e| format!("building the traces: {e}"))?;
+    let g = Traced::new(&model, &plan).map_err(|e| unbuilt(config, &e.to_string()))?;
     let ready = Ready {
         max_len: plan.max_len,
         load_secs,
@@ -664,12 +692,12 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
             let devices = config.cards.devices();
             let is_lost = |e: &GenerateError| lost(&devices, e);
             // The receiver waits for `ready`; if it is gone, so is the server.
-            let served = match config.model {
-                Model::MuseGlimmer1_5 => with_slots(&config, |g, ready| {
+            let served = match config.by_slots() {
+                true => with_slots(&config, |g, ready| {
                     let _ = ready_tx.send(Ok(ready));
                     slots::run(g, rx, config.policy, &is_lost)
                 }),
-                _ => with_decoder(&config, |g, ready| {
+                false => with_decoder(&config, |g, ready| {
                     let _ = ready_tx.send(Ok(ready));
                     engine::run(g, rx, &is_lost)
                 }),
@@ -739,6 +767,29 @@ mod tests {
             assert!(!self.panics, "the engine blew up");
             Err(TtError::Device("the tile hung".into()))
         }
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_says_what_would_need_less() {
+        let mut config = EngineConfig {
+            model: Model::Inkling2Mini,
+            cards: Topology::single(0).into(),
+            max_len: 512,
+            chunks: None,
+            experts: Format::Bfp8,
+            slots: 1,
+            policy: Policy::default(),
+            keep: None,
+            guess: false,
+        };
+        (config.slots, config.max_len) = (2, 131_072);
+        let full = "device: the capture of Chunk: no 10362560 contiguous bytes left on channel 4: 1157952 free";
+        let said = unbuilt(&config, full);
+        assert!(said.starts_with("2 slots of 131072 positions each do not fit the cards"));
+        assert!(said.contains("fewer --slots") && said.ends_with(full));
+        config.slots = 1;
+        assert!(!unbuilt(&config, full).contains("--slots"));
+        assert_eq!(unbuilt(&config, "refused"), "building the traces: refused");
     }
 
     #[test]
@@ -834,7 +885,11 @@ mod tests {
         assert!(glimmer(1 << 20).check().is_ok());
         assert_eq!(glimmer(262_144).max_len, 263_040);
         assert!(glimmer((1 << 20) + 1).check().is_err());
+        let slots = |config: EngineConfig, slots| EngineConfig { slots, ..config };
+        assert!(slots(qwen4(9216), 2).check().is_ok());
+        assert!(slots(qwen4(9216), 0).check().is_err());
         let small = config(Model::Smollm2_1_7bInstruct, 5000, None);
+        assert!(slots(small.clone(), 2).check().is_err());
         assert_eq!(small.max_len, 5000);
         assert!(small.check().is_ok());
         assert!(config(Model::Smollm2_1_7bInstruct, 16_384, None)
