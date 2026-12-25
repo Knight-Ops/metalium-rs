@@ -1,4 +1,4 @@
-//! T4 steps 1 and 2 of `docs/plans/tensor-parallelism.md` on silicon, cards 0 and 1: an
+//! Tensor parallelism (`docs/guide/multi-card.md`) on silicon, cards 0 and 1: an
 //! `N`-split product gathered into one whole-width tensor a card through column views and one
 //! exchange (`tt_tests::tp`; the simulator's twin is `step291_mesh_gather`'s
 //! `an_n_split_product_gathered_into_views_needs_no_join` and

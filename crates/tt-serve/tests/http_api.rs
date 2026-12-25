@@ -85,6 +85,7 @@ fn server(max_len: usize) -> (axum::Router, Vec<u32>) {
         text,
         jobs,
         max_len,
+        chooses_again: false,
         created: 0,
         watch: Watch::default(),
         stop: Stop::never(),
@@ -423,7 +424,7 @@ impl SlotDecoder for CannedSlots {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let live = picks.iter().flatten().count();
         self.most
             .fetch_max(live, std::sync::atomic::Ordering::Relaxed);
@@ -434,7 +435,7 @@ impl SlotDecoder for CannedSlots {
             self.reply[i]
         };
         Ok((0..3)
-            .map(|s| if picks[s].is_some() { next(s) } else { 0 })
+            .map(|s| vec![if picks[s].is_some() { next(s) } else { 0 }])
             .collect())
     }
 }
@@ -456,6 +457,7 @@ fn app_until(
         text,
         jobs,
         max_len,
+        chooses_again: false,
         created: 0,
         watch: Watch::default(),
         stop,
@@ -755,7 +757,7 @@ async fn tool_calls_are_openai_s_whatever_the_model_writes() {
                 .collect();
             assert_eq!(ends, ["tool_calls"], "{name}, streamed");
         }
-        // A call that must be made cannot be promised.
+        // A call that must be made cannot be promised by an engine that does not choose again.
         for choice in [
             json!("required"),
             json!({"type": "function", "function": {"name": "bash"}}),
@@ -1170,6 +1172,7 @@ async fn a_full_queue_refuses_and_the_requests_are_counted() {
         text: Text::open(&m.dir(), m.family()).unwrap(),
         jobs,
         max_len: 100_000,
+        chooses_again: false,
         created: 0,
         watch: Watch::new(Limits {
             waiting: 1,
@@ -1263,6 +1266,7 @@ async fn an_agent_that_goes_round_in_a_circle_is_refused_where_asked() {
             text: Text::open(&m.dir(), m.family()).unwrap(),
             jobs,
             max_len: 100_000,
+            chooses_again: false,
             created: 0,
             watch: Watch::new(Limits {
                 same_calls,
@@ -1284,6 +1288,208 @@ async fn an_agent_that_goes_round_in_a_circle_is_refused_where_asked() {
             let said = String::from_utf8_lossy(&body);
             assert_eq!(got, status, "{path}, {n} times: {said}");
             assert_eq!(said.contains("3 times in a row"), status == 400, "{said}");
+        }
+    }
+}
+
+/// The three APIs' requests for a call, for one call, for a call by name and for JSON, over a decoder that
+/// would rather say something else first, on each model whose calls are read.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/{qwen3.5-4b,qwen4-35b-a3b,inkling-2-mini,muse-glimmer-1.5}"
+)]
+async fn a_call_that_is_asked_for_is_made_and_json_is_json() {
+    use tt_serve::scripted::{Pace, Player, Rule};
+    let parameters = json!({"type": "object", "properties": {"city": {"type": "string"},
+        "days": {"type": "integer"}}, "required": ["city"], "additionalProperties": false});
+    let answer = json!({"type": "object", "properties": {"title": {"type": "string"},
+        "sure": {"type": "boolean"}}, "required": ["title", "sure"], "additionalProperties": false});
+    let script: Vec<Rule> = serde_json::from_value(json!([
+        {"when": ["the day, for a parser"], "reasoning": "Hm.", "content": "Sure!\n{\"title\": \"A day\", \"sure\": true}"},
+        {"reasoning": "Let me see.", "content": "I would rather talk.", "calls": [
+            {"name": "weather", "arguments": {"city": "Oslo", "days": 2}},
+            {"name": "weather", "arguments": {"city": "Rome"}}]},
+    ]))
+    .unwrap();
+    for m in [
+        Model::Qwen3_5_4b,
+        Model::Qwen4_35bA3b,
+        Model::Inkling2Mini,
+        Model::MuseGlimmer1_5,
+    ] {
+        let name = m.name();
+        let open = || Text::open(&m.dir(), m.family()).unwrap();
+        let (jobs, rx) = mpsc::channel();
+        let pace = Pace {
+            read: 1e9,
+            write: 1e9,
+        };
+        let (text, script) = (open(), script.clone());
+        std::thread::spawn(move || {
+            let player = Player::new(text, &script, 100_000, pace).unwrap();
+            engine::run(&player, rx, &|_| None)
+        });
+        let app = router(Arc::new(AppState {
+            model: name.into(),
+            text: open(),
+            jobs,
+            max_len: 100_000,
+            chooses_again: true,
+            created: 0,
+            watch: Watch::default(),
+            stop: Stop::never(),
+        }));
+        // Each API's request, and what its reply says and calls.
+        let ask = |api: &str, say: &str, more: Value| {
+            let mut body = json!({"model": name, "max_tokens": 4000, "temperature": 0});
+            let of = json!({"name": "weather", "description": "d"});
+            let (path, tool) = match api {
+                "chat" => {
+                    let mut f = of;
+                    f["parameters"] = parameters.clone();
+                    (
+                        "/v1/chat/completions",
+                        json!({"type": "function", "function": f}),
+                    )
+                }
+                "messages" => {
+                    let mut f = of;
+                    f["input_schema"] = parameters.clone();
+                    ("/v1/messages", f)
+                }
+                _ => {
+                    let mut f = of;
+                    (f["type"], f["parameters"]) = ("function".into(), parameters.clone());
+                    ("/v1/responses", f)
+                }
+            };
+            let said = json!([{"role": "user", "content": say}]);
+            body[if api == "responses" {
+                "input"
+            } else {
+                "messages"
+            }] = said;
+            if api == "responses" {
+                body.as_object_mut().unwrap().remove("max_tokens");
+            }
+            body["tools"] = json!([tool]);
+            body.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            (path, body)
+        };
+        let read = |api: &str, body: &str| -> (String, Vec<Value>) {
+            let v: Value = serde_json::from_str(body).unwrap();
+            let args = |a: &Value| serde_json::from_str::<Value>(a.as_str().unwrap()).unwrap();
+            let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+            let (mut said, mut calls) = (String::new(), Vec::new());
+            match api {
+                "chat" => {
+                    let m = &v["choices"][0]["message"];
+                    said += m["content"].as_str().unwrap_or_default();
+                    let of = list(&m["tool_calls"]);
+                    calls.extend(of.iter().map(|c| args(&c["function"]["arguments"])));
+                }
+                "messages" => {
+                    for b in list(&v["content"]) {
+                        said += b["text"].as_str().unwrap_or_default();
+                        calls.extend(b.get("input").cloned());
+                    }
+                }
+                _ => {
+                    for i in list(&v["output"]) {
+                        match i["type"].as_str() {
+                            Some("message") => said += i["content"][0]["text"].as_str().unwrap(),
+                            Some("function_call") => calls.push(args(&i["arguments"])),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (said.trim().to_owned(), calls)
+        };
+        let both = [json!({"city": "Oslo", "days": 2}), json!({"city": "Rome"})];
+        for (api, required, one, by_name, nameless) in [
+            (
+                "chat",
+                json!({"tool_choice": "required"}),
+                json!({"tool_choice": "required", "parallel_tool_calls": false}),
+                json!({"tool_choice": {"type": "function", "function": {"name": "weather"}}}),
+                json!({"tool_choice": {"type": "function", "function": {"name": "nothing"}}}),
+            ),
+            (
+                "messages",
+                json!({"tool_choice": {"type": "any"}}),
+                json!({"tool_choice": {"type": "any", "disable_parallel_tool_use": true}}),
+                json!({"tool_choice": {"type": "tool", "name": "weather"}}),
+                json!({"tool_choice": {"type": "tool", "name": "nothing"}}),
+            ),
+            (
+                "responses",
+                json!({"tool_choice": "required"}),
+                json!({"tool_choice": "required", "parallel_tool_calls": false}),
+                json!({"tool_choice": {"type": "function", "name": "weather"}}),
+                json!({"tool_choice": {"type": "function", "name": "nothing"}}),
+            ),
+        ] {
+            let of = format!("{name}, {api}");
+            for (more, text, want) in [
+                // Left to itself it talks first.
+                (json!({}), "I would rather talk.", &both[..]),
+                (required, "", &both[..]),
+                (one, "", &both[..1]),
+                (by_name, "", &both[..1]),
+            ] {
+                let (path, body) = ask(api, "Oslo?", more.clone());
+                let (status, body) = post(&app, path, body).await;
+                assert_eq!(status, StatusCode::OK, "{of}, {more}: {body}");
+                assert_eq!(
+                    read(api, &body),
+                    (text.to_owned(), want.to_vec()),
+                    "{of}, {more}"
+                );
+            }
+            let (path, body) = ask(api, "Oslo?", nameless);
+            let (status, body) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{of}: {body}");
+            assert!(body.contains("nothing"), "{of}: {body}");
+            // JSON, with tools beside it and without.
+            let formats = match api {
+                "chat" => vec![
+                    json!({"response_format": {"type": "json_schema", "json_schema": {
+                        "name": "a", "strict": true, "schema": answer}}}),
+                    json!({"response_format": {"type": "json_object"}}),
+                ],
+                "messages" => {
+                    vec![
+                        json!({"output_config": {"format": {"type": "json_schema", "schema": answer}}}),
+                    ]
+                }
+                _ => vec![
+                    json!({"text": {"format": {"type": "json_schema", "name": "a", "schema": answer}}}),
+                    json!({"text": {"format": {"type": "json_object"}}}),
+                ],
+            };
+            for more in formats {
+                for tools in [true, false] {
+                    let (path, mut body) = ask(api, "Name the day, for a parser", more.clone());
+                    if !tools {
+                        body.as_object_mut().unwrap().remove("tools");
+                    }
+                    let (status, body) = post(&app, path, body).await;
+                    assert_eq!(status, StatusCode::OK, "{of}, {more}: {body}");
+                    let (said, calls) = read(api, &body);
+                    let said: Value = serde_json::from_str(&said)
+                        .unwrap_or_else(|e| panic!("{of}, {more}: {e}: {said:?}"));
+                    assert_eq!(
+                        said,
+                        json!({"title": "A day", "sure": true}),
+                        "{of}, {more}"
+                    );
+                    assert!(calls.is_empty());
+                }
+            }
         }
     }
 }

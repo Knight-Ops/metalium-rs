@@ -1,5 +1,5 @@
 //! An OpenAI-compatible HTTP server for the language models `tt-models` runs on Blackhole cards
-//! (`docs/plans/serving.md`): each request prefilled and decoded by the model's traced generator on the
+//! (`crates/tt-serve/README.md`): each request prefilled and decoded by the model's traced generator on the
 //! card, one at a time or several at once as the model allows, its tokens streamed as they are chosen.
 //!
 //! - [`text`]: the chat template, tokenizer and stop ids, and a reply's ids as OpenAI's fields;
@@ -8,6 +8,7 @@
 //!   several (continuous batching);
 //! - [`engine`]: what it is given and answers with, and a generator of one sequence as a decoder of
 //!   one slot;
+//! - [`grammar`]: what a reply may say next, by the schemas of its tools;
 //! - [`models`]: the models served, how each is loaded and traced;
 //! - [`api`]: the HTTP routes;
 //! - [`record`]: requests and replies kept as files, where asked;
@@ -21,6 +22,7 @@
 
 pub mod api;
 pub mod engine;
+pub mod grammar;
 pub mod models;
 pub mod record;
 pub mod score;

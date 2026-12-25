@@ -693,6 +693,47 @@ pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, Gen
         .map_err(|e| GenerateError::Refused(format!("the logits came back as {e:?}")))
 }
 
+/// `sampler`'s token of those `allowed` from the logits after row `row` of the `rows` that `trace`'s last
+/// replay left on the card, read back: for a caller that refuses the one that was chosen from all of
+/// them. So chosen, the token is as likely as if only those allowed had been there from the first.
+pub(crate) fn choose_among(
+    trace: &burn_tt::TracedInference,
+    [row, rows]: [usize; 2],
+    allowed: &dyn Fn(usize) -> bool,
+    sampler: &Sampler,
+    draws: &mut Draws,
+) -> Result<i32, GenerateError> {
+    let left =
+        Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(trace.output_tensor(0)?));
+    let mut all = try_read(left)?;
+    if row >= rows || all.len() % rows != 0 {
+        return Err(GenerateError::Refused(format!(
+            "row {row} of {rows} rows, {} logits",
+            all.len()
+        )));
+    }
+    let vocab = all.len() / rows;
+    let of = &mut all[row * vocab..(row + 1) * vocab];
+    let mut any = false;
+    for (i, x) in of.iter_mut().enumerate() {
+        match allowed(i) {
+            true => any = true,
+            false => *x = f32::NEG_INFINITY,
+        }
+    }
+    if !any {
+        return Err(GenerateError::Refused("no token is allowed next".into()));
+    }
+    let chosen = choose_on_host(&[of], sampler, draws.uniform());
+    // Where those allowed are all -inf the first of the vocabulary is as good as they, and may not be one.
+    match allowed(chosen) {
+        true => Ok(chosen as i32),
+        false => Err(GenerateError::Refused(
+            "no allowed token is at all likely".into(),
+        )),
+    }
+}
+
 /// A decoder's cache: state tensors that a step reads and returns anew.
 pub trait FixedShapeCache<B: Backend> {
     /// Positions the cache holds.
@@ -814,7 +855,7 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
     /// An empty cache of `max_len` positions for each of `batch` sequences, whose [`Self::step`]
     /// takes a token of each (`[batch, 1]`) at one shared position and gives each one's logits
     /// (`[batch, vocab]`), each row its own step's alone bit for bit (`crate::batched`,
-    /// `docs/plans/batched-decode.md`). A decoder that steps one sequence at a time refuses a
+    /// `crates/tt-models/README.md`). A decoder that steps one sequence at a time refuses a
     /// batch by name.
     fn new_batched_cache(
         &self,
@@ -1688,22 +1729,37 @@ impl Kept {
 
     /// Copy what is kept at `position` into `to`, tensors as these.
     pub(crate) fn give(&self, position: usize, to: &[TtTensor]) -> Result<(), GenerateError> {
-        let Some(i) = self.at.iter().position(|&at| at == Some(position)) else {
-            return Err(GenerateError::Refused(format!(
+        SharedStateTraces::<Key>::new(to.to_vec())?.write_state(self.kept_at(position)?)?;
+        Ok(())
+    }
+
+    /// What is kept at `position`.
+    pub(crate) fn kept_at(&self, position: usize) -> Result<&[TtTensor], GenerateError> {
+        match self.at.iter().position(|&at| at == Some(position)) {
+            Some(i) => Ok(&self.copies[i]),
+            None => Err(GenerateError::Refused(format!(
                 "the state at position {position}, where {:?} are kept",
                 self.at
-            )));
-        };
-        SharedStateTraces::<Key>::new(to.to_vec())?.write_state(&self.copies[i])?;
-        Ok(())
+            ))),
+        }
+    }
+
+    /// The sequence is to be another: what to write its running state into, and [`Self::given`] then says
+    /// where that is.
+    pub(crate) fn give_way(&mut self) -> &[TtTensor] {
+        self.forget();
+        &self.copies[0]
+    }
+
+    pub(crate) fn given(&mut self, position: usize) {
+        self.at[0] = Some(position);
     }
 
     /// The sequence is another now, `from` its running state at `position`: the one place it can be
     /// gone on from.
     pub(crate) fn take(&mut self, position: usize, from: &[TtTensor]) -> Result<(), GenerateError> {
-        self.forget();
-        SharedStateTraces::<Key>::new(self.copies[0].clone())?.write_state(from)?;
-        self.at[0] = Some(position);
+        SharedStateTraces::<Key>::new(self.give_way().to_vec())?.write_state(from)?;
+        self.given(position);
         Ok(())
     }
 
@@ -1865,7 +1921,7 @@ pub(crate) fn clear_unprotected_programs(device: &TtDevice) -> Result<(), Genera
 }
 
 /// `capture` run with a chunk's traces reusing their own intermediates' GDDR
-/// (`burn_tt::set_capture_reuse`, `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it
+/// (`burn_tt::set_capture_reuse`, `docs/guide/l1-residency.md`; `TT_CHUNK_REUSE=0` turns it
 /// off): a long chunk's scores are held a layer at a time, not every layer's, and their L1
 /// residency plans are made over the reused slots (G2), as the steps' are. An engine without it
 /// (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
@@ -1950,10 +2006,12 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     catch_up: Vec<std::cell::RefCell<CatchUp>>,
     /// Where the last round's tokens begin ([`Self::round`]), until they are settled.
     pending: std::cell::Cell<Option<usize>>,
+    /// The trace that chose last, and the position of the token it was fed last.
+    chose: std::cell::Cell<Option<(Key, usize)>>,
     /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
     kept: std::cell::RefCell<Kept>,
     /// Earlier sequences ([`Self::keep_sequences`]).
-    saved: std::cell::RefCell<Option<Saved>>,
+    saved: std::cell::RefCell<Saved>,
 }
 
 /// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
@@ -2150,7 +2208,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // An eager step of each length and chunk of each size first, so what the model keeps
             // between calls (a weight transposed once for its product, a zero row) is in place
             // before the captures, which then read it rather than make it. Each one is needed even
-            // where nothing is kept beside a source (trace-build.md (c), Qwen4's four layers,
+            // where nothing is kept beside a source (Qwen4's four layers,
             // 2026-12-08): with none, the first capture refused a model table's first upload
             // (run `1796692371`); with the first only, each chunk's plan pass made that chunk's
             // state, Chunk(8)'s planned capture was refused for it, and every trace's words moved
@@ -2172,6 +2230,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             for &len in shapes.steps.iter().filter(|_| model.held_rows() > 0) {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Round(len)), || {
                     let t = model.held_rows();
@@ -2317,6 +2376,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             history: std::sync::Mutex::new(Vec::new()),
             catch_up,
             pending: Default::default(),
+            chose: Default::default(),
             kept: std::cell::RefCell::new(kept),
             saved: Default::default(),
         })
@@ -2556,11 +2616,13 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Keep the prompts read from here on beside the last one, as many as fit in `bytes` of GDDR, the
     /// least recently used given up first, so that sequences taking turns each go on from their own
     /// ([`Self::recalls`]). The positions there is room for: 0, and nothing is kept, where that is less
-    /// than one whole cache, or a chunk is not whole tile rows of every state tensor.
+    /// than one whole cache, or a chunk is not whole tile rows of every state tensor. What was kept on the
+    /// card is dropped.
     pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
         let chunk = self.shapes.largest_chunk();
         let device = self.sets[self.prefill].device();
         let shapes = [PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        self.saved.borrow_mut().leave_card();
         let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
             return Ok(0);
         };
@@ -2568,24 +2630,34 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let caches = caches
             .map(|s| s.make::<B>(room, &device))
             .collect::<Result<_, _>>()?;
-        *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
+        self.saved.borrow_mut().keep_on_card(chunk, caches);
         Ok(room[0] * chunk)
+    }
+
+    /// [`Self::keep_sequences`] in `bytes` of the host's memory as well, or instead: what the card gives up
+    /// is still there, and comes back by its DMA. The memory is taken as prompts come.
+    pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let shapes = vec![PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        let of = [&self.sets[self.prefill]];
+        let least = self.shapes.max_len / chunk;
+        let mut saved = self.saved.borrow_mut();
+        Ok(saved.keep_on_host(chunk, shapes, bytes, least, &of)? * chunk)
     }
 
     /// The furthest position, within its first `common` tokens, that `prompt` can go on from by what
     /// is kept of earlier sequences ([`Self::keep_sequences`]), once [`Self::recall`] has put it back.
     pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
-        let saved = self.saved.borrow();
-        saved.as_ref().map_or(0, |s| s.furthest(prompt, common))
+        self.saved.borrow().furthest(prompt, common)
     }
 
     /// Put back what is kept of `prompt` within its first `common` tokens in place of the last
     /// prompt's: [`Self::prefill_on`] goes on from the position returned. After an error, only from 0.
     pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
         let mut saved = self.saved.borrow_mut();
-        let Some(saved) = saved.as_mut() else {
+        if saved.is_empty() {
             return Ok(0);
-        };
+        }
         let mut history = self.history.lock().unwrap();
         let live = std::mem::take(&mut *history);
         let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
@@ -2623,10 +2695,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
             Ok(())
         })?;
-        if let (Some(saved), Some(_)) = (self.saved.borrow_mut().as_mut(), picked) {
+        if picked.is_some() {
             let mut kept = self.kept.borrow_mut();
             let of = &mut [(&self.sets[self.prefill], &mut *kept)];
-            saved.save(&self.history.lock().unwrap(), of);
+            self.saved
+                .borrow_mut()
+                .save(&self.history.lock().unwrap(), of);
         }
         Ok(picked)
     }
@@ -2668,7 +2742,11 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         with_rows_ahead(self.model, &whole, &chunks, |chunk, rows| {
             let trace = self.chunk_trace(chunk)?;
             let last = i + 1 == chunks.len();
+            self.chose.set(None);
             run(trace, chunk_payloads(&whole, chunk, rows), last)?;
+            let (c, len) = (chunk.c, self.shapes.chunk_len(chunk));
+            self.chose
+                .set(Some((Key::Chunk { c, len }, chunk.start + chunk.n - 1)));
             kept.arrived(set, chunk.start + chunk.n, keeps(&chunks, i, largest))?;
             i += 1;
             Ok(())
@@ -2835,7 +2913,31 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let len = self.shapes.step_len(position);
         let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
-        self.pick(trace, fixed, sampler, draws)
+        self.chose.set(None);
+        let next = self.pick(trace, fixed, sampler, draws)?;
+        self.chose.set(Some((Key::Step(len), position)));
+        Ok(next)
+    }
+
+    /// Choose again after the token at `position`, the last that was fed, only from those `allowed`
+    /// ([`choose_among`]).
+    pub fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        let chose = self.chose.get().filter(|&(_, at)| at == position);
+        let trace = chose.and_then(|(key, _)| match key {
+            Key::Chunk { .. } => self.sets[self.prefill].get(key),
+            _ => self.sets[0].get(key),
+        });
+        let trace = trace.ok_or_else(|| {
+            GenerateError::Refused(format!("another choice after position {position}"))
+        })?;
+        choose_among(trace, [0, 1], allowed, sampler, draws)
     }
 
     /// The tokens a [`Self::round`] takes, 0 where the model has none.

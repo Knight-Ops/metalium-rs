@@ -1,6 +1,6 @@
 //! Shifting a tile's rows by `s` on the card without one mover entry a face row: the shift a
 //! causal depthwise convolution's taps need (`out[i] = sum_j w[j] * x[i + j*d - (k-1)*d]`), done by
-//! unpacker 0 into `Dst` from whole tiles already in L1 (`docs/plans/l1-dataflow`, track 3B).
+//! unpacker 0 into `Dst` from whole tiles already in L1.
 //!
 //! A tile row of the window shifted down by `s` rows is, in each of its four 16x16 output faces, at
 //! most two runs of whole face rows of the source tiles: face rows are contiguous in a tile's

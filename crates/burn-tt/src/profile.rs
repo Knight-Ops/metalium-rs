@@ -55,8 +55,8 @@
 //!   apart on the last unit to arrive and on unit 0, each on its own clock: the last unit's moves
 //!   landing, its arrival's round trip, its sight of the release and its lag, unit 0's sight of
 //!   the count, acknowledgement wait and multicast, and the multicast's flight estimated
-//!   (`tt_kernels::profile_mode::ReleaseSample`; `summary.md` has the sums). The profile image
-//!   has no split barriers, so its barriers wait whole.
+//!   (`tt_kernels::profile_mode::ReleaseSample`; `summary.md` has the sums). Barriers
+//!   are split as in the shipped image (`tt_isa::dm::SPLIT_BARRIERS`).
 //!
 //! `TT_PROFILE_DETAIL=full` stamps every data entry too (fewer ops per replay window);
 //! `TT_PROFILE_DETAIL=pipeline` adds each streamed batch's steps on every unit. A

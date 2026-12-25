@@ -41,7 +41,7 @@ pub const GATHER: u32 = 0x10;
 /// another unit's L1 first, `tt_kernels::tile_op::reuse`). With [`GATHER_A_RESIDENT`] the record
 /// reads nothing. Not with [`GATHER_PREFETCH`] or [`GATHER_STREAM`], whose reads are `B`'s.
 /// Bit 2 was packed BF16 with its ragged lanes filled on the card, retired when any pair of edge
-/// formats became one product (`docs/completed-plans/dataflow-compiler.md` F1d).
+/// formats became one product (`docs/guide/matmul.md`).
 pub const GATHER_B_RESIDENT: u32 = 1 << 2;
 /// [`GATHER`]'s flag for a block whose `A` is already in its slots: the same
 /// unit's previous gather of the op read the same `A` block to the same `a_at`,
@@ -62,7 +62,7 @@ pub const GATHER_PREFETCH: u32 = 1 << 27;
 /// [`GATHER`]'s flag for a weight stream: one of the many units of a product that streams its
 /// weights reads its share. RISCV B issues the record's reads at [`super::STREAM_CAP`] in flight,
 /// not its own cap: a low cap evens out the NoC's service between the units reading together
-/// (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, "The stream's rate"). The reads are the
+/// (`docs/guide/matmul.md`). The reads are the
 /// record's as without it. Not with [`GATHER_PREFETCH`], whose reads have a cap of their own.
 pub const GATHER_STREAM: u32 = 1 << 28;
 /// [`GATHER`]'s bits 29-31: the format of a packed `B` beside an FP32 `A`, by code
@@ -70,7 +70,7 @@ pub const GATHER_STREAM: u32 = 1 << 28;
 /// weight stored in fewer bytes: `B`'s tiles are images of that format in GDDR slots of
 /// [`crate::format::TileFormat::slot_bytes`], each read whole into an L1 slot of the same size
 /// (`b_at + (kk * cols + j) * slot`: more tiles in a ring than an FP32 `B`'s,
-/// `docs/completed-plans/bf16-weight-storage.md` A5b), where the kernel unpacks it in its own format
+/// `docs/guide/storage-formats.md`), where the kernel unpacks it in its own format
 /// (`tt_kernels::matmul::SrcRoute::Tf32WithB`). A packed `B` is untransposed only (not bit 1),
 /// but for BF16 transposed by the kernel ([`GATHER_B_UNPACK_TRANSPOSE`]); with every other flag, and in a [`PrefetchCursor`], as an FP32 `B` is. Its tensor's padding is
 /// the writer's (zero for a stored weight): nothing is filled.
@@ -212,7 +212,7 @@ const fn thin_bytes(slot: u32, r: u32) -> u32 {
 
 /// A prefetch [`GATHER`]'s reads one at a time: a record with [`GATHER_PREFETCH`] and
 /// [`GATHER_A_RESIDENT`] reads only `B`, tile by tile, and a mover can issue them while it would
-/// otherwise wait (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, the prefetch pump). Its entries,
+/// otherwise wait (`docs/guide/matmul.md`, the prefetch pump). Its entries,
 /// in order, are exactly what [`expand_reads`] gives the record, and it refuses what that
 /// refuses, as soon as [`PrefetchCursor::new`] or the first [`PrefetchCursor::next`] would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,10 +547,10 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 ///   transposed, its columns do (`first / ct + j0 + cols <= block`): op(B)'s tile `(kk, j)` is
 ///   `B`'s `(j0 + j, kk)`.
 ///
-/// A mixture-of-experts layer's routed products (`docs/completed-plans/sparse-moe.md`): `[1, hidden] @
+/// A mixture-of-experts layer's routed products (`docs/guide/mixture-of-experts.md`): `[1, hidden] @
 /// [hidden, experts ff]`'s column blocks, or `[experts ff, hidden]`'s row blocks, at the experts a
 /// top-k on the card chose; and attention's keys and values at a block of positions the card
-/// chose (a sliding layer's window, `docs/plans/inkling-codesign-loop/slice-8-attention.md` item 3),
+/// chose (a sliding layer's window, `docs/guide/attention.md`),
 /// the keys `B` transposed by the unpacker. Everything else is the [`GATHER`]'s: its flags, checks,
 /// reads and L1 slots. `B` is read from GDDR, and not by a prefetch (its reads are issued here,
 /// after the index is read): [`GATHER_B_RESIDENT`] and [`GATHER_PREFETCH`] are
@@ -559,7 +559,7 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 /// [`expand_reads`] reads it with the caller's reader.
 ///
 /// **Skipped blocks** (word 5 of the sixth row, `skip`; 0: none, every index below `bound` read;
-/// `docs/plans/operand-reuse.md` R1): an index at or past `skip` (`1..=bound`) names a block
+/// `docs/guide/mixture-of-experts.md`): an index at or past `skip` (`1..=bound`) names a block
 /// that holds no work -- a grouped product's page of no tokens -- and the record reads **nothing**,
 /// neither `A` nor `B` (the [`GATHER`] with [`GATHER_A_RESIDENT`] and [`GATHER_B_RESIDENT`],
 /// [`GATHER_STREAM`] cleared), refusing nothing: the slots keep whatever they hold, and the
@@ -755,8 +755,8 @@ pub const fn is_record(op: u32) -> bool {
 /// `t / n` of the region starting at `base` there. The same placement
 /// `tt_kernels::tensor::Placement` keeps.
 ///
-/// **By column** (`col_tiles != 0`, [`REF_BY_COLUMN`]; `docs/plans/decode-bytes-in-flight.md`
-/// Phase C1): a weight stored for its decode readers and still read by any [`GATHER`]. Tile `t`
+/// **By column** (`col_tiles != 0`, [`REF_BY_COLUMN`]; `docs/guide/storage-formats.md`):
+/// a weight stored for its decode readers and still read by any [`GATHER`]. Tile `t`
 /// is row `r = t / ct` and column `c = t % ct` of the grid; column `c`'s `col_tiles` tiles are
 /// consecutive slots on `channels[c % n]`, from slot `(c / n) * col_tiles` of the region there,
 /// row `r` at slot `(c / n) * col_tiles + r`. The tiles are the same as interleaved ones; only
@@ -941,8 +941,8 @@ impl Cursor<'_> {
 const PORTS: u32 = crate::dram::PORTS as u32;
 
 /// Word 4 of a tensor reference's first entry ([`TensorRef::encode`] leaves this bit 0, and
-/// [`TensorRef::decode`] does not read it). **Retired 2026-11-06** with X9's two-copy weight
-/// layout (`docs/plans/decode-bytes-in-flight.md` Phase B): it marked a one-channel `B` laid out
+/// [`TensorRef::decode`] does not read it). **Retired 2026-11-06** with the two-copy weight
+/// layout (`docs/learnings/failed-approaches.md`): it marked a one-channel `B` laid out
 /// for its reader, which the mover read in large pieces. Nothing sets it now. An interleaved `B`
 /// carrying it is read a tile at a time, the same bytes into the same slots the pieces moved, so
 /// the hot arm spends nothing on it; beside a `B` laid by column it is refused
@@ -960,7 +960,7 @@ fn l1_by_column(rec: &[[u32; 8]], at: usize) -> bool {
 }
 
 /// A [`GATHER`]'s `B` laid by column ([`TensorRef::col_tiles`]) and taken into L1 by column
-/// ([`REF_L1_BY_COLUMN`]; `docs/plans/decode-bytes-in-flight.md` Phase C1): run `r` is column
+/// ([`REF_L1_BY_COLUMN`]; `docs/guide/storage-formats.md`): run `r` is column
 /// `ch + r` (`ch` the first column), on that column's channel of `B`'s reference, from its base
 /// there plus `(column / n) * stride` (`stride` a column's bytes) and `off` (the record's first
 /// row), into `l1 + r * bytes`. Each run is read in pieces of
@@ -986,7 +986,7 @@ struct BSpan {
 impl BSpan {
     /// The piece of a record with `flags`: one request, for a stream and a read ahead alike.
     /// (A read ahead a slot a piece was measured too: its small ops were faster, its products
-    /// slower by more, `docs/plans/decode-bytes-in-flight.md` Phase B.)
+    /// slower by more.)
     fn piece(_flags: u32, _slot: u32) -> u32 {
         crate::noc::niu::MAX_REQUEST_BYTES
     }
@@ -1048,7 +1048,7 @@ impl BSpan {
     /// Read `n` of [`BSpan::count`], of `B` (`b`, its reference), by column: the runs' pieces in turn (piece 0 of each column, then piece 1,
     /// ...). A unit's columns sit on consecutive channels, and units whose runs start on the same
     /// channel would otherwise all read it at once (a two-channel hotspot at four columns a run,
-    /// `docs/plans/decode-bytes-in-flight.md` C1 results). The same bytes to the same slots, in
+    /// `docs/guide/matmul.md`). The same bytes to the same slots, in
     /// another order. Out of line, as [`walk_by_column`] is.
     #[cold]
     #[inline(never)]
@@ -1241,7 +1241,7 @@ fn scattered_index(flags: u32, r: u32) -> u32 {
 /// by-column path is: [`TensorRef::tile`], [`Cursor`] and the [`GATHER`] arm stay the interleaved
 /// code alone. The mover's per-tile loops are hot for every op, and a by-column branch in them, or
 /// by-column code between their blocks, made every model 2-3% slower with no tensor laid by
-/// column (`docs/plans/decode-bytes-in-flight.md`, C1 results). `emit` is a trait object, so the
+/// column (`docs/learnings/silicon-operating-notes.md`). `emit` is a trait object, so the
 /// mover's issue code is not copied in (the B image's room is `dm::IMAGE_MAX`). Each walk's first
 /// tile takes one division; each next one a step (an interleaved operand down a column, which no
 /// layout's product reads, [`TensorRef::tile_in`] each).
@@ -3878,7 +3878,7 @@ mod tests {
     }
 
     /// Where tile `(r, c)` of [`by_column`]'s tensor sits, from the layout's definition
-    /// (`docs/plans/decode-bytes-in-flight.md` Phase C1): column `c` on channel `c % n`, its
+    /// (`docs/guide/storage-formats.md`): column `c` on channel `c % n`, its
     /// row `r` at slot `(c / n) * col_tiles + r` there.
     fn by_column_oracle(x: &TensorRef, r: u32, c: u32, slot: u32) -> (u32, u32) {
         let n = x.n as u32;
@@ -4674,7 +4674,7 @@ mod tests {
         }
     }
 
-    /// Skipped blocks (`docs/plans/operand-reuse.md` R1): with `skip` in word 5, an index below it
+    /// Skipped blocks (`docs/guide/mixture-of-experts.md`): with `skip` in word 5, an index below it
     /// reads as without it, and one at or past it -- `bound` and past too -- reads nothing at all,
     /// neither `A` nor `B` (streamed, by column or not), in both modes; its geometry is still
     /// checked (a record past its block refused whatever the index). Without `skip` an index at

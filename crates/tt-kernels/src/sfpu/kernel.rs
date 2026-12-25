@@ -1,4 +1,4 @@
-//! The SFPU tile kernel (`hardware-coverage.md` F3): a run of tiles through
+//! The SFPU tile kernel (`isa-coverage.md` F3): a run of tiles through
 //! `Dst`, an SFPU program over each.
 //!
 //! Three roles, as LLK splits them: T0 unpacks each tile's operands into
@@ -66,8 +66,8 @@ pub enum Operands {
     Ternary,
 }
 
-/// How a run holds its operands and its result (roadmap W1, native BF16 arithmetic;
-/// `docs/plans/tt-metal-parity.md` §5 W1). A BF16 run computes what widening each operand
+/// How a run holds its operands and its result: FP32, or BF16 arithmetic without a widening op
+/// first (`docs/adr/0006-two-numeric-contracts-reference-and-performance.md`). A BF16 run computes what widening each operand
 /// (`bf16::expand`), the F32 op, and narrowing its result (`bf16::compress`) compute, bit for
 /// bit: its prologue is the expand's own sequence -- each operand through `SrcA` in eight chunks
 /// of 128 datums, a `MOVA2D` each into its `Dst` rows, FP32 there -- its program is the F32 op's,
@@ -375,7 +375,7 @@ fn widen_math(operands: Operands, s: SfpuSemaphores) -> Vec<Instruction> {
 
 /// The unpack role's start: everything the unpacker's address generators read, set here -- a
 /// kernel inherits the thread's ADCs from whatever ran before (a matmul leaves Z at its last
-/// face), and a stale counter moves where a tile is read from (`tt-metal-concepts-review.md`
+/// face), and a stale counter moves where a tile is read from (`tt-metal-comparison.md`,
 /// G11) -- and its configuration: whole FP32 tiles into `Dst`, or a BF16 run's chunks into
 /// `SrcA` (`datapath::bf16_chunk_config`, with the `Src` path's `ThreadConfig`).
 fn unpack_prelude(layout: &Layout, bf16: bool) -> Vec<Instruction> {
@@ -432,7 +432,7 @@ fn b_per(layout: &Layout) -> Option<usize> {
 /// The roles with every tile's unpack and pack the same words, its addresses
 /// stepped in GPRs a slot a tile, the tile's block stored once and repeated
 /// (`crate::code::Loop`): a program's size is one tile's, whatever the run's
-/// length (`docs/plans/long-context.md` 1.A). The unpackers and packer see the
+/// length (`docs/guide/traced-execution.md`). The unpackers and packer see the
 /// same addresses, in the same order, as [`roles_unrolled`] gives them; the
 /// math role is the same. `None` where there is nothing to repeat, or the run
 /// is longer than one loop counts.

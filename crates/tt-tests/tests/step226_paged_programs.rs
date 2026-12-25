@@ -1,4 +1,4 @@
-//! A trace's programs paged into the program cache (`docs/plans/long-context.md`): the traces of
+//! A trace's programs paged into the program cache (`docs/guide/traced-execution.md`): the traces of
 //! a generator need not fit a unit's 240 KiB cache together, only each alone. A trace keeps its
 //! programs' words; where another trace's programs took the room since, its replay puts its own
 //! back at the addresses its stream names (`ProgramCache::restore`), after the unit drains if

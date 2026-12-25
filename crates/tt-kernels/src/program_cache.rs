@@ -24,7 +24,7 @@
 //!   program goes first, but a held one goes too when nothing else makes room. A
 //!   trace keeps its programs' words and puts back what is missing before it
 //!   replays ([`ProgramCache::restore`]), so the traces of a generator need not
-//!   fit the cache together, only each alone (`docs/plans/long-context.md`).
+//!   fit the cache together, only each alone (`docs/guide/traced-execution.md`).
 //! * **Protected** while the capture in progress holds it
 //!   ([`ProgramCache::protect`]): a trace's own programs must all be resident at
 //!   once, so a capture never evicts one it took -- within a program segment: where

@@ -1,5 +1,5 @@
-//! Greedy speculative decoding, for any target and any draft (roadmap H12,
-//! `docs/plans/inkling-dspark.md`).
+//! Greedy speculative decoding, for any target and any draft (Inkling's:
+//! `crates/tt-models/src/inkling/README.md`).
 //!
 //! A round: the draft proposes `k` tokens after the anchor (the last token chosen, not yet in the
 //! target); the target takes `[anchor, d1..dk]` in one pass and returns its greedy choice after each

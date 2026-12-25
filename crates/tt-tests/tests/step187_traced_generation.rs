@@ -214,7 +214,7 @@ fn chunks_over_an_unshared_cache_diverge() {
 
 /// A chunk size whose capture the device refuses is dropped with the larger ones, the build
 /// keeping the rest (`tt_models::generate::probe_refuse_chunks_from` refuses as the device would:
-/// slice 9 S9.4's chunks past a mesh exchange's descriptors): the generator's chunks are the
+/// chunks past a mesh exchange's descriptors): the generator's chunks are the
 /// smaller ones, and it generates as one built with them alone, bit for bit. The smallest refused
 /// fails the build by name.
 #[test]
@@ -547,7 +547,7 @@ fn a_step_attending_to_too_few_positions_diverges() {
     });
 }
 
-/// Chunks attending to 8, 32 and then all 64 positions (`docs/plans/long-context.md` D2), decode
+/// Chunks attending to 8, 32 and then all 64 positions (`docs/guide/attention.md`), decode
 /// steps to 32 and 64.
 fn prefix_shapes() -> Shapes {
     long_shapes().with_prefixes(&[8, 32])

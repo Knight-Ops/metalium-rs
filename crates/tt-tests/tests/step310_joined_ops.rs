@@ -1,6 +1,6 @@
 //! A joined op: several products submitted as one op whose parts stay ordered
-//! (`graph::OpDesc::parts`, `docs/plans/inkling-vertical-slice.md`), the L2 half of G0b's "ordering
-//! inside one op" and the first step of Inkling's vertical slice: a mixture-of-experts visit's
+//! (`graph::OpDesc::parts`, `docs/guide/mixture-of-experts.md`), the ordering
+//! inside one op: a mixture-of-experts visit's
 //! routed `gate` and `up` as one op (`Session::matmul_routed_many`), the case failed-approaches
 //! records as "blocked, not killed" (planned residency read stale data when two products shared
 //! one op).

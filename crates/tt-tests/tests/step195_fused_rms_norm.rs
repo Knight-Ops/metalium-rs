@@ -1,5 +1,5 @@
-//! RMSNorm as one op on `Tt` (`docs/completed-plans/decode-small-ops.md` S3, `docs/plans/kernel-fusion.md`
-//! Phase 4): burn-fusion's chain fuser recognises Burn's `RmsNorm` up to its scale -- `x * x`,
+//! RMSNorm as one op on `Tt` (`docs/guide/kernel-fusion.md`):
+//! burn-fusion's chain fuser recognises Burn's `RmsNorm` up to its scale -- `x * x`,
 //! the mean over the last dimension, `+ eps`, `sqrt`, `x / rms` -- and runs it as one kernel
 //! (`tt_kernels::sfpu::norm`) in place of five device ops and their intermediate tensors.
 //!
@@ -192,7 +192,7 @@ fn near_misses_run_as_their_operations() {
     });
 }
 
-/// `burn_tt::rms_norm` (decode-to-bandwidth Phase 7): Burn's `RmsNorm` with its scale as one op,
+/// `burn_tt::rms_norm` (`docs/guide/kernel-fusion.md`): Burn's `RmsNorm` with its scale as one op,
 /// called by a model where burn-fusion's blocks keep the scale from the fuser. Bit for bit the
 /// module on `TtBackend`, on `TtBackend` and on `Tt`, at a decode row of SmolLM2's widths, several
 /// rows and rank 3, over specials; a single row is the native call and runs no `float_mul`, more

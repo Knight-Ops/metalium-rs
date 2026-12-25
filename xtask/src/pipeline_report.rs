@@ -3,9 +3,9 @@
 //! Reads `skew.tsv` (and `pipeline.tsv`, when present, for batch counts) from a profile directory
 //! written with `TT_PROFILE_DETAIL=pipeline` (`burn_tt::profile`) and prints, per product class,
 //! the median over its layers of: the slowest unit's work, the mean unit's, and what two re-deals
-//! of the same in-span bytes would take. This is the method roadmap item 2b's plan
-//! (`docs/plans/decode-bytes-in-flight.md`, "Conditions and the baseline, re-read") describes in
-//! prose, as code, and X10's bound.
+//! of the same in-span bytes would take. This is how
+//! `docs/guide/matmul.md` bounds a better deal of a product's columns,
+//! as code.
 //!
 //! **Classes.** A product is an op whose label starts with `float_matmul`, in index order within
 //! one source (`Step(64)` by default). The first and the last (a decoder's layer 0 `qkv`, fused

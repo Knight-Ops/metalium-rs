@@ -37,7 +37,7 @@ pub const SET_NOC_CLEANUP: u64 = io(14);
 
 // Deliberately absent: RESET_DEVICE (6). Resets go through `tt-smi -r` so that
 // there is one path, one log, and one place where the fact that every open file
-// descriptor becomes permanently invalid is handled. See `docs/hardware-access.md`.
+// descriptor becomes permanently invalid is handled: see `silicon-operating-notes.md`.
 
 /// `tenstorrent_mapping.mapping_id` values (`ioctl.h:35-40`).
 ///
