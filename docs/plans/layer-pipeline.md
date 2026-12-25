@@ -118,7 +118,7 @@ at once, one in each half, and further ones take turns (2026-12-25; `--slots` in
 - **A prompt** is read in its slot's own cache (`prefill_slot`), a few chunks between the others' steps, and the slot's next prompt goes
   on from the last chunk boundary the two share: each user's own last conversation is kept by its slot, whatever room there is for others.
   Prompts were first read into a cache beside the slots' and copied in. That cache is a whole context more a card, and two users of
-  131,072 positions did not fit (2026-12-25: the second card had 1.5 MB left in the last capture).
+  131,072 positions did not fit (2026-12-25: the second card had 1.5 MB a channel left, no run over 46 KB, when a chunk's capture asked for 10 MB).
 - **A request that leaves** between the stages is dropped at the next call, or when its slot reads another prompt.
 - Not done: several conversations' rows in one pass, which would help from the third user on.
 
