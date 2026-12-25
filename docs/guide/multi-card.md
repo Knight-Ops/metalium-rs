@@ -102,7 +102,7 @@ the results (`Engine::sum_cards`, whole F32 tiles). It has no 32-row limit.
 `TT_TP_LAYOUT`, `TT_TP_GATHER`, `TT_TP_PARTIALS`, `TT_TP_DENSE` and `TT_TP_SUM` are retired and refused by name.
 `TT_PROFILE=<dir>` writes one profile a card (`<dir>/chip0`, `<dir>/chip1`); the raw `.json` form is refused.
 
-## Mesh pairs: two devices, one thread
+## Mesh pairs: two devices
 
 `burn_tt::mesh_pair::attach_kmd([d0, d1], tiles, PairConfig::default())` attaches two `TtDevice`s whose sessions share a
 `Mesh`. Ops run on their own card as on a card alone. In addition:
@@ -114,7 +114,11 @@ the results (`Engine::sum_cards`, whole F32 tiles). It has no 32-row limit.
 - `run_slot`: a trace of each card alone, replayed at the same time;
 - `Ethernet`: the transport for `burn_tt::distributed`.
 
-One thread serves both devices, because an exchange needs both cards' halves enqueued before either waits.
+Each card has a server thread of its own, so two stages load and build at once. What both cards take part in (every
+method of `PairOps`) runs on card 0's thread, which holds card 1 between two of card 1's jobs: an exchange needs both
+halves enqueued before either waits. A new method there goes through `MeshCard::both`; what card 1's thread may ask of
+the mesh is recorded when both cards are given back (`TurnState`), since it cannot wait for its own job. On ttsim, which
+is one process-wide simulator, one thread serves both.
 
 **Two shards.** `ShardedGlimmer` (`crates/tt-models/src/glimmer/`) holds one shard a device and calls a `Link` for each
 sum of parts. The link is `Ethernet` on cards; `SameDevice` and `Echo` run the same code on one device, for tests. It

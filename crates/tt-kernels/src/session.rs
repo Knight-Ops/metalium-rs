@@ -1279,6 +1279,9 @@ pub struct Session<T: Transport> {
     planned_base: Option<u64>,
     /// This session's number, unique in the process ([`Session::claim_thread`]).
     serial: u64,
+    /// The thread that last claimed it, unless another has worked on it since
+    /// ([`Session::unclaim`]).
+    claimed_by: Option<std::thread::ThreadId>,
     /// [`Session::set_residency_rows`].
     residency_rows: crate::residency::Rows,
     /// [`Session::set_residency_drop`].
@@ -4188,6 +4191,7 @@ impl<T: Transport> Session<T> {
             probe_planned_region: None,
             planned_base: None,
             serial: next_serial(),
+            claimed_by: None,
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
             last_plan: None,
@@ -8659,8 +8663,14 @@ impl<T: Transport> Session<T> {
     /// opened or ended on one card moves the arena under the other's, whose ops then plan into
     /// their own persistent region, or unlike their plan. Where the session has it already,
     /// nothing changes. Between two ops only.
+    ///
+    /// A session worked on by several threads in turn (a mesh card's own, and the one that runs
+    /// what both cards take part in) is claimed again by each: what another thread queued or
+    /// opened since is not in this one's.
     pub fn claim_thread(&mut self) {
-        if CLAIMED.with(|c| c.replace(self.serial)) == self.serial {
+        let here = Some(std::thread::current().id());
+        let claimed = std::mem::replace(&mut self.claimed_by, here) == here;
+        if CLAIMED.with(|c| c.replace(self.serial)) == self.serial && claimed {
             return;
         }
         crate::l1::take_planned();
@@ -8680,6 +8690,12 @@ impl<T: Transport> Session<T> {
                 crate::graph::op_queued(c.ops.len());
             }
         }
+    }
+
+    /// This session was worked on without being claimed: whichever thread claims it next takes its
+    /// layouts anew ([`Session::claim_thread`]).
+    pub fn unclaim(&mut self) {
+        self.claimed_by = None;
     }
 
     /// Begin a capture whose ops plan below `region_base` (none: the whole arena).
@@ -18528,6 +18544,11 @@ impl<T: Transport> Session<T> {
             tensor::note_thin_measured(q, None, Vec::new());
             return;
         }
+        // Another card's thread may be timing the same product: its answer is this one's too.
+        let _asking = tensor::ask(tensor::Question::Thin(q));
+        if tensor::thin_measured_choice(&q).is_some() {
+            return;
+        }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
         // Unshared, `A` pulled, and `K` streamed in one-tile-row blocks where one fits (review
         // D1): a block that does not would time the unshared product again.
@@ -18732,6 +18753,11 @@ impl<T: Transport> Session<T> {
             || (self.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
         {
+            return;
+        }
+        // Another card's thread may be timing the same product: its answer is this one's too.
+        let _asking = tensor::ask(tensor::Question::Block(q));
+        if tensor::measured_choice(&q).is_some() {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);

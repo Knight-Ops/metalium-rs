@@ -4287,6 +4287,21 @@ impl Serve {
     /// reply get the panic's message ([`TtError::ServerPanicked`]) rather
     /// than a closed channel.
     pub fn serve(self, engine: &mut dyn Engine) {
+        self.serve_in_turns(engine, |_| ());
+    }
+
+    /// The device whose jobs these are.
+    pub(crate) fn device(&self) -> TtDevice {
+        self.device
+    }
+
+    /// [`Serve::serve`], each job run while what `turn` returned for it is held: how a card whose
+    /// sessions another thread also reaches ([`crate::mesh_pair`]) keeps it out during a job.
+    pub(crate) fn serve_in_turns<G>(
+        self,
+        engine: &mut dyn Engine,
+        mut turn: impl FnMut(&mut dyn Engine) -> G,
+    ) {
         let _ = self.ready.send(Ok((
             engine.elementwise_mode(),
             engine.matmul_mode(),
@@ -4297,6 +4312,7 @@ impl Serve {
             if self.poison.get().is_some() {
                 continue;
             }
+            let _turn = turn(engine);
             let _ = guarded(&self.poison, self.device, || job(engine, &mut ids));
         }
     }
@@ -4648,7 +4664,13 @@ where
     }
     let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
     let spawned = std::thread::Builder::new()
-        .name(format!("burn-tt {}", devices.len()))
+        // The first's: a pair of cards serves its second on a thread of its own
+        // (`crate::mesh_pair::serve_pair`).
+        .name(
+            devices
+                .first()
+                .map_or("burn-tt".into(), |d| format!("burn-tt {d}")),
+        )
         .spawn(move || {
             let e = match factory(serves) {
                 Ok(()) => TtError::Device("the engine factory returned without serving".into()),

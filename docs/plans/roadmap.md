@@ -130,7 +130,9 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 [traced-execution.md](../guide/traced-execution.md)
 
-- [ ] A server thread a card, so that two cards load and build at once.
+- [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
+  products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
+  the block. One more cold start each way, on a quiet host.
 - [ ] **Trace snapshots on disk.** A trace holds absolute addresses, so a snapshot is valid only where weights, cache,
   allocations, program-cache layout, firmware and grid all reproduce. Key it by a digest of the allocation log, refuse
   any mismatch, and gate it with a perturbed placement.

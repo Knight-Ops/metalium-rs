@@ -3,8 +3,7 @@
 //!
 //! **What it is.** A [`tt_kernels::mesh::Mesh`] (the tensor-parallel lane's: a session on each
 //! card, a link each way, card-to-card transfers the cards start themselves) owns both cards'
-//! sessions, so both devices are served by one thread ([`crate::attach_together`],
-//! [`crate::Serve::serve_together`]): each [`TtDevice`] is a [`CardEngine`] whose session is its
+//! sessions, so both devices are attached together ([`crate::attach_together`]): each [`TtDevice`] is a [`CardEngine`] whose session is its
 //! card of the mesh ([`MeshCard`]). Every burn-tt op runs on its card as on a card alone.
 //!
 //! **What it adds.** [`Ethernet`], a [`crate::distributed::Transport`] whose all-gather is one
@@ -14,12 +13,19 @@
 //! the host-staged all-reduce's. [`PairTrace`] captures both cards' work and their exchanges as
 //! one trace a card (`Mesh::begin_trace`), replayed together (`Mesh::replay`).
 //!
-//! **Safety.** The mesh lives on the serving thread and its two engines reach it through a raw
-//! pointer: the thread runs one job at a time, and no reference into the mesh outlives a job.
+//! **Threads.** Each card is served by its own thread, so what the two run apart (an upload, an
+//! op, a capture's analysis and its store) runs at once. What both take part in ([`PairOps`]) is a
+//! job of card 0's: it waits for card 1's job to end and keeps the next from starting
+//! ([`Turns`]). Its caller has had card 1 answer first, so what was queued there before it is done.
+//! On a simulator, one library in the process, one thread serves both.
+//!
+//! **Safety.** The mesh and its two engines are reached through raw pointers: a card's session and
+//! buffers by its own thread during its jobs, all of the mesh by card 0's while it holds card 1's
+//! turn. No reference into the mesh outlives a job.
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use burn_backend::{DType, TensorMetadata};
 use tt_device::Transport as Bus;
@@ -119,12 +125,87 @@ pub struct SlotJob {
     pub outputs: Vec<(BufferId, OutputKind)>,
 }
 
-/// The mesh and its two engines' buffers, on the serving thread.
+/// Whose turn it is on card 1: its own thread's, a job at a time, or that of what card 0's thread
+/// runs on both cards. One that waits for both goes before card 1's next job, however many wait.
+#[derive(Default)]
+struct Turns {
+    state: Mutex<TurnState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct TurnState {
+    /// Card 1 runs a job of its own.
+    alone: bool,
+    /// Card 0's thread holds both cards, or waits to.
+    both: bool,
+    /// Why the mesh runs nothing more (`Mesh::usable`), as the last job of both cards left it:
+    /// either card may ask, and neither reads the mesh itself for it.
+    stopped: Option<TtError>,
+}
+
+impl Turns {
+    /// The state once `free` holds of it, then changed by `take`.
+    fn wait(&self, free: impl Fn(&TurnState) -> bool, take: impl FnOnce(&mut TurnState)) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !free(&s) {
+            s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+        take(&mut s);
+    }
+
+    /// Change the state and wake who waits on it.
+    fn set(&self, f: impl FnOnce(&mut TurnState)) {
+        f(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()));
+        self.changed.notify_all();
+    }
+
+    /// Card 1's turn, until dropped.
+    fn alone(&self) -> Turn<'_> {
+        self.wait(|s| !s.both, |s| s.alone = true);
+        Turn(self, |s| s.alone = false)
+    }
+
+    /// Both cards', until dropped.
+    fn both(&self) -> Turn<'_> {
+        self.set(|s| s.both = true);
+        self.wait(|s| !s.alone, |_| ());
+        Turn(self, |s| s.both = false)
+    }
+}
+
+/// A turn held, and how it is given back.
+struct Turn<'a>(&'a Turns, fn(&mut TurnState));
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// The mesh and its two engines' buffers.
 struct Pair<T: Bus> {
     mesh: Mesh<T>,
     buffers: [*mut Option<DramBuffers>; 2],
     traces: HashMap<u64, MeshTrace>,
     next: u64,
+}
+
+/// The pair, both cards held for one of its jobs ([`MeshCard::both`]).
+struct Both<'a, T: Bus> {
+    pair: &'a mut Pair<T>,
+    turn: Turn<'a>,
+}
+
+impl<T: Bus> Drop for Both<'_, T> {
+    fn drop(&mut self) {
+        // What it queued or opened on card 1 is not in the layouts card 1's thread holds.
+        for c in 0..2 {
+            self.pair.mesh.card(c).unclaim();
+        }
+        let stopped = self.pair.mesh.usable().map_err(mesh_err).err();
+        self.turn.0.set(|s| s.stopped = stopped);
+    }
 }
 
 /// The two engines' buffers, handed to `Mesh::each_card`'s two threads: each touches only its
@@ -151,28 +232,45 @@ impl Buffers {
 /// One card of a pair: what a [`CardEngine`] holds as its session.
 pub struct MeshCard<T: Bus> {
     pair: *mut Pair<T>,
+    /// This card's session, in the pair's mesh.
+    session: *mut Session<T>,
+    turns: Arc<Turns>,
     card: usize,
 }
 
+// SAFETY: the pointers are followed only during a job of this card's, on whichever thread runs
+// them: `session` with card 1's turn held or on card 0's thread, `pair` with both cards held
+// (`MeshCard::both`). What they point to is `Send` and outlives the engines (`serve_pair`).
+unsafe impl<T: Bus + Send> Send for MeshCard<T> {}
+
 impl<T: Bus> MeshCard<T> {
-    #[allow(clippy::mut_from_ref)]
-    fn pair(&self) -> &mut Pair<T> {
-        // SAFETY: the pair outlives its engines (`serve_pair`), and its one thread runs one
-        // job at a time, so no other reference into it is live.
-        unsafe { &mut *self.pair }
+    /// The pair, once card 1's job has ended and until this is dropped. Card 0's to ask: card 1's
+    /// thread would wait for its own job.
+    fn both(&mut self) -> Both<'_, T> {
+        assert_eq!(self.card, 0, "what both cards do is a job of card 0's");
+        let turn = self.turns.both();
+        Both {
+            // SAFETY: the pair outlives its engines (`serve_pair`); card 1's thread runs no job
+            // while `turn` is held, and this one runs this job, so no other reference is live.
+            pair: unsafe { &mut *self.pair },
+            turn,
+        }
     }
 }
 
 impl<T: Bus> Deref for MeshCard<T> {
     type Target = Session<T>;
     fn deref(&self) -> &Session<T> {
-        self.pair().mesh.card(self.card)
+        // SAFETY: as the `Send` above: this card's jobs alone reach its session, or both cards'
+        // while neither has one.
+        unsafe { &*self.session }
     }
 }
 
 impl<T: Bus> DerefMut for MeshCard<T> {
     fn deref_mut(&mut self) -> &mut Session<T> {
-        self.pair().mesh.card(self.card)
+        // SAFETY: as `deref`.
+        unsafe { &mut *self.session }
     }
 }
 
@@ -181,7 +279,8 @@ impl<T: Bus + Send> SessionSlot for MeshCard<T> {
         Some(self)
     }
     fn usable(&mut self) -> Result<(), TtError> {
-        self.pair().mesh.usable().map_err(mesh_err)
+        let state = self.turns.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.stopped.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -192,7 +291,7 @@ fn mesh_err(e: tt_kernels::mesh::MeshError) -> TtError {
 impl<T: Bus> Pair<T> {
     #[allow(clippy::mut_from_ref)]
     fn buffers<'b>(&self, c: usize) -> Result<&'b mut DramBuffers, TtError> {
-        // SAFETY: as `MeshCard::pair`: the engines live as long as the pair serves them.
+        // SAFETY: as `MeshCard::both`: the engines live as long as the pair serves them.
         unsafe { (*self.buffers[c]).as_mut() }
             .ok_or_else(|| TtError::unsupported("a mesh card without resident buffers"))
     }
@@ -212,7 +311,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     }
 
     fn exchange(&mut self, e: [BufferId; 2]) -> Result<[BufferId; 2], TtError> {
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
         let half = [b0.is_bf16(e[0]), b1.is_bf16(e[1])];
         let (t0, t1) = (b0.operand(e[0])?, b1.operand(e[1])?);
@@ -224,7 +324,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     }
 
     fn exchange_many(&mut self, e: [Vec<BufferId>; 2]) -> Result<[Vec<BufferId>; 2], TtError> {
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
         let halves = [
             e[0].iter().map(|&i| b0.is_bf16(i)).collect::<Vec<_>>(),
@@ -257,7 +358,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         sent: &[BufferId],
         into: &[BufferId],
     ) -> Result<(), TtError> {
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         let (src, dst) = (pair.buffers(from)?, pair.buffers(1 - from)?);
         let src = sent
             .iter()
@@ -280,7 +382,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         &mut self,
         jobs: [Option<SlotJob>; 2],
     ) -> Result<[Option<GenericTraceRun>; 2], TtError> {
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         pair.mesh.sync().map_err(mesh_err)?;
         let buffers = Buffers(pair.buffers);
         let [a, b] = pair.mesh.each_card(|c, s| {
@@ -296,7 +399,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     }
 
     fn begin_trace(&mut self, begin: Begin) -> Result<bool, TtError> {
-        let mesh = &mut self.pair().mesh;
+        let both = self.both();
+        let mesh = &mut both.pair.mesh;
         match begin {
             Begin::Plain => mesh.begin_trace().map(|()| true),
             Begin::Planning => mesh.begin_trace_planning().map(|()| true),
@@ -307,15 +411,16 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     }
 
     fn keep_plan_as(&mut self, key: u64, name: &str) {
-        self.pair().mesh.keep_plan_as(key, name);
+        self.both().pair.mesh.keep_plan_as(key, name);
     }
 
     fn has_pending_plan(&mut self) -> bool {
-        self.pair().mesh.has_pending_plan()
+        self.both().pair.mesh.has_pending_plan()
     }
 
     fn repack_programs(&mut self, spread: bool) -> Result<(), TtError> {
-        let mesh = &mut self.pair().mesh;
+        let both = self.both();
+        let mesh = &mut both.pair.mesh;
         for c in 0..2 {
             mesh.card(c).set_spread_capture(spread);
             mesh.card(c)
@@ -326,19 +431,22 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     }
 
     fn set_scratch_sharing(&mut self, on: bool) {
+        let both = self.both();
         for c in 0..2 {
-            self.pair().mesh.card(c).set_scratch_sharing(on);
+            both.pair.mesh.card(c).set_scratch_sharing(on);
         }
     }
 
     fn set_spread_capture(&mut self, on: bool) {
+        let both = self.both();
         for c in 0..2 {
-            self.pair().mesh.card(c).set_spread_capture(on);
+            both.pair.mesh.card(c).set_spread_capture(on);
         }
     }
 
     fn end_trace(&mut self) -> Result<u64, TtError> {
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         let t = pair.mesh.end_trace().map_err(mesh_err)?;
         pair.next += 1;
         pair.traces.insert(pair.next, t);
@@ -352,7 +460,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         outputs: [&[(BufferId, OutputKind)]; 2],
     ) -> Result<PairRun, TtError> {
         use std::time::Instant;
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         let t = pair
             .traces
             .get(&trace)
@@ -401,7 +510,8 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
     }
 
     fn release(&mut self, trace: u64) {
-        let pair = self.pair();
+        let both = self.both();
+        let pair = &mut *both.pair;
         if let Some(t) = pair.traces.remove(&trace) {
             let _ = pair.mesh.release(t);
         }
@@ -434,7 +544,7 @@ impl Default for PairConfig {
 
 /// Serve `serves` (card 0's device, then card 1's; from [`crate::attach_together`]) on two
 /// sessions joined by `links` into a mesh (`Mesh::new`: GDDR enabled on both, card 0 at each
-/// link's `a` end, `e1_image` the `eth_e1` mover), until both devices are detached.
+/// link's `a` end, `e1_image` the `eth_e1` mover), a thread a card, until both devices are detached.
 pub fn serve_pair<T: Bus + Send>(
     serves: Vec<Serve>,
     sessions: [Session<T>; 2],
@@ -458,12 +568,20 @@ pub fn serve_pair<T: Bus + Send>(
         traces: HashMap::new(),
         next: 0,
     });
+    let simulated = pair.mesh.card(0).device().transport().is_simulated();
+    let sessions = [0, 1].map(|c| pair.mesh.card(c) as *mut Session<T>);
+    let turns = Arc::new(Turns::default());
     let at: *mut Pair<T> = &mut *pair;
     let mut engines = Vec::with_capacity(2);
-    for card in 0..2 {
+    for (card, session) in sessions.into_iter().enumerate() {
         engines.push(
             CardEngine {
-                session: MeshCard { pair: at, card },
+                session: MeshCard {
+                    pair: at,
+                    session,
+                    turns: turns.clone(),
+                    card,
+                },
                 route: config.route,
                 fidelity: config.fidelity,
                 budget: config.budget,
@@ -486,13 +604,30 @@ pub fn serve_pair<T: Bus + Send>(
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
     }
-    Serve::serve_together(
-        serves
-            .into_iter()
-            .zip(engines.iter_mut())
-            .map(|(s, e)| (s, e as &mut dyn Engine))
-            .collect(),
-    );
+    let served = serves.into_iter().zip(engines.iter_mut());
+    if simulated {
+        Serve::serve_together(served.map(|(s, e)| (s, e as &mut dyn Engine)).collect());
+    } else {
+        let mut served = served;
+        let (Some((serve0, e0)), Some((serve1, e1))) = (served.next(), served.next()) else {
+            unreachable!("two devices, checked above");
+        };
+        std::thread::scope(|scope| {
+            let turns = &turns;
+            std::thread::Builder::new()
+                .name(format!("burn-tt {}", serve1.device()))
+                .spawn_scoped(scope, move || {
+                    serve1.serve_in_turns(e1, |e| {
+                        let turn = turns.alone();
+                        e.claim_thread();
+                        turn
+                    })
+                })
+                .map_err(|e| TtError::Device(format!("could not start card 1's thread: {e}")))?;
+            serve0.serve_in_turns(e0, |e| e.claim_thread());
+            Ok::<_, TtError>(())
+        })?;
+    }
     if let Some(dir) = profile_dir {
         for (card, e) in engines.iter_mut().enumerate() {
             let dir = dir.join(format!("card{card}"));
@@ -751,7 +886,8 @@ pub fn send_into(sent: &[TtTensor], into: &[TtTensor]) -> Result<(), TtError> {
     }
     let sources = engine_ids(devices[0], sent)?;
     let lands = engine_ids(devices[1], into)?;
-    server::try_run(devices[0], move |e, _| {
+    // What both cards do is card 0's job, whichever sends.
+    server::try_run(devices[from], move |e, _| {
         e.mesh_pair()
             .ok_or_else(|| TtError::Device("not a mesh card".into()))?
             .send_into(from, &sources, &lands)
@@ -768,8 +904,8 @@ pub struct Slot<'a> {
 }
 
 /// Replay one trace on each card of the pair `devices` at once, or on one of them: `slots[c]` a
-/// trace captured on `devices[c]` alone. One job on the pair's thread, so the cards work at the same
-/// time though one thread serves both. Returns when both are done.
+/// trace captured on `devices[c]` alone. One job for both cards, so they start together. Returns when
+/// both are done.
 pub fn run_slot(
     devices: [TtDevice; 2],
     slots: [Option<Slot<'_>>; 2],
@@ -1406,6 +1542,62 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
             }
             eprintln!("burn-tt: {e}; the pair's program caches cleared, capturing again");
             self.on_pair(move |p| p.repack_programs(spread))?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Long enough that a thread free to go on has.
+    const SOON: Duration = Duration::from_millis(100);
+
+    /// What both cards do waits for card 1's job, and card 1's next job for it, though that one
+    /// asked first again and again.
+    #[test]
+    fn a_job_of_both_cards_has_card_1_to_itself() {
+        let turns = Turns::default();
+        let (said, heard) = mpsc::channel();
+        let first = turns.alone();
+        std::thread::scope(|s| {
+            let (turns, both) = (&turns, said.clone());
+            let (release, held) = mpsc::channel::<()>();
+            s.spawn(move || {
+                let _turn = turns.both();
+                both.send("both").unwrap();
+                held.recv().unwrap();
+                both.send("both done").unwrap();
+            });
+            assert!(heard.recv_timeout(SOON).is_err(), "card 1 is in a job");
+            // Card 1's next job, asked for while the other waits.
+            s.spawn(move || {
+                drop(first);
+                let _turn = turns.alone();
+                said.send("alone").unwrap();
+            });
+            assert_eq!(heard.recv().unwrap(), "both");
+            assert!(heard.recv_timeout(SOON).is_err(), "both cards are held");
+            release.send(()).unwrap();
+            assert_eq!(heard.recv().unwrap(), "both done");
+            assert_eq!(heard.recv().unwrap(), "alone");
+        });
+    }
+
+    /// A job that panics gives its turn back.
+    #[test]
+    fn a_panic_gives_the_turn_back() {
+        let turns = Turns::default();
+        for both in [false, true] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _turn = if both { turns.both() } else { turns.alone() };
+                panic!("a job's");
+            }));
+            assert!(r.is_err());
+            drop(turns.alone());
+            drop(turns.both());
         }
     }
 }

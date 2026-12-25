@@ -20,6 +20,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Conversations kept in the host's memory](#conversations-kept-in-the-hosts-memory-2026-12-25-cards-0-and-1) | 2026-12-25 | 5.4-5.9 GB/s each way; a 1,398-token Qwen4 prompt's first token after 0.76 s, not 2.32 |
 | [Traces share their scratch: two Qwen4 slots of 131,072 positions](#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1) | 2026-12-25 | a session's traces hold the union of their scratch, not each its own: two users at 131,072 positions start and run, where the build ran out of GDDR |
 | [Qwen4-35B-A3B: two conversations at once on the pipeline](#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1) | 2026-12-25 | 40 layers over two cards, one conversation in each half: a greedy token every 26.9-28.5 ms for the two together, 46.8-51.0 for one alone |
+| [Qwen4-35B-A3B: a server's start with a thread a card](#qwen4-35b-a3b-a-servers-start-with-a-thread-a-card-2026-12-25-cards-0-and-1) | 2026-12-25 | warm, ready in 325 -> 219 s, its trace build 242 -> 138 s; the cold pair is no fair comparison (984 and 586 s, the first on a busy host) |
 | [Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm](#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1) | 2026-12-25 | ready in 547 s cold, 416 s with an earlier build's shortlists, 288 s warm; the same text and step |
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
@@ -339,6 +340,42 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Qwen4-35B-A3B: a server's start with a thread a card (2026-12-25, cards 0 and 1)
+
+`tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, chunks of 1,024, twenty layers a card, two tokens
+guessed a round), performance contract, release. One server thread for both cards (`6e3171e7`, main) against a thread a
+card (`ac03032c`). Each start ran once, after a reset of both cards, with `TT_PROBE_TRACE_DIGEST=1`; each arm had its own
+`TT_CACHE_DIR`, empty for its cold start. Host times; other sessions' wrapped builds were paused. In the order run:
+
+| | One thread, cold | A thread a card, cold | A thread a card, warm | One thread, warm |
+|---|--:|--:|--:|--:|
+| Ready to serve | 984 s | 586 s | **219 s** | 325 s |
+| Load | 147.9 s | 77.2 s | 71.8 s | 72.3 s |
+| Trace build | 825.4 s | 499.2 s | **137.9 s** | 242.2 s |
+| warm-ups, stage 0 and stage 1 | 87.2, 100.8 s | 55.3, 57.4 s | 52.1, 54.7 s | 85.7, 99.4 s |
+| captures, stage 0 and stage 1 | 682.7, 694.1 s | 441.7, 437.8 s | 84.1, 75.7 s | 138.2, 81.0 s |
+| Load average (1 minute) at the start | 27.5 | 10.2 | 6.2 | 6.9 |
+| Page cache, of 60.2 GB of weights | 17.1 | 38.4 | 38.8 | 38.8 |
+| First text, 248-token prompt | 2.19 s | 2.22 s | 2.22 s | 2.04 s |
+| First text, 10,048-token prompt | 7.10 s | 7.06 s | 7.01 s | 6.98 s |
+| A token after it, mean of 48 | 45.0 ms | 44.5 ms | 44.2 ms | 44.5 ms |
+
+- **Warm, a third off the start and 43% off the build.** Loading gains nothing: it waits on the disk and the packing,
+  not on the server's thread.
+- **The cold pair is not a comparison.** The first start had half the weights in the page cache and a host at a load of
+  up to 30, and candidates are timed by the host's clock (492 s of measuring against 163 and 279 s on two threads that
+  wait for each other's answers).
+- The four starts gave the same text to the same three greedy prompts. A served token costs the same either way.
+- **The arms' blocks differ in 10 of 29 products**, so their traces cannot be compared word for word here; on dummy
+  cards with the choices pinned every digest is the same. Eight are products that earlier one-thread builds also settle
+  differently from one another. Two are not: `[1, 64, 64]` at 4 and 12 rows kept the unshared product by 1.0% and 2.5%, where 33 of 34 earlier
+  choices are the block `[1, 32, 2]`. Whether the other card's work disturbs the timing is open.
+- In both arms stage 0's round is first refused (its programs do not fit the program cache scattered) and captured again
+  packed, warm starts included.
+- The same work on dummy cards, which run nothing: one thread was busy for all of a 173.3 s warm build (94.8 and 77.0 s
+  for the two cards); a thread a card builds it in 104.5 and 89.4 s, and cold in 135.3 s for 228.9.
+- `step296_dp_ethernet` (16) and `step388_layer_pipeline` (14) pass on both cards at `ac03032c`.
 
 ## Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm (2026-12-25, cards 0 and 1)
 

@@ -712,3 +712,59 @@ fn glimmer_half_layers() {
         );
     });
 }
+
+/// `tt-serve`'s Muse Glimmer 1.5 on two dummy cards joined by their links, half of every layer on
+/// each: a capture on both cards at once with the cards' exchanges in it. `TT_GEN_LAYERS` (2),
+/// `TT_GEN_MAX_LEN` (1024), `TT_GEN_SLOTS` (1) and `TT_GEN_CHUNKS` (`960`). Every capture must be its
+/// plan's, as in [`glimmer_half_layers`].
+#[test]
+#[ignore = "a plan: cargo xtask plan --filter glimmer_on_a_pair"]
+fn glimmer_on_a_pair() {
+    use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::sharded::ShardedGlimmer;
+    use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+    use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    let list = |key: &str, default: usize| -> Vec<usize> {
+        std::env::var(key).map_or(vec![default], |v| {
+            v.split(',').map(|n| n.parse().unwrap()).collect()
+        })
+    };
+    let depth = list("TT_GEN_LAYERS", 2)[0];
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig {
+            fidelity: FIDELITY,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for d in d {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+    }
+    let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+    let model = ShardedGlimmer::<burn_tt::Tt>::new(
+        &MUSE_GLIMMER_1_5,
+        depth,
+        &weights,
+        &card_storage(),
+        &d,
+        std::sync::Arc::new(Ethernet),
+    );
+    let plan = Plan::for_context(
+        list("TT_GEN_MAX_LEN", 1024)[0],
+        list("TT_GEN_SLOTS", 1)[0],
+        &list("TT_GEN_CHUNKS", 960),
+    );
+    let t0 = Instant::now();
+    Traced::new(&model, &plan).unwrap();
+    eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+    let report = burn_tt::startup::report().to_string();
+    eprintln!("{report}");
+    assert!(
+        !report.contains("capture refused"),
+        "a trace without its L1 plan"
+    );
+}

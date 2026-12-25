@@ -216,7 +216,8 @@ nothing. A missing, unreadable or outdated file is a miss, never an error; delet
   equally fast blocks, which changes the traces under test. A bench's `BENCH` line names its file (`block_cache`), and
   `cargo xtask bench-diff` lists pairs whose files differ.
 
-A warm start therefore still loads the weights, warms up and captures each trace once.
+A warm start therefore still loads the weights, warms up and captures each trace once. Candidates are timed by the host's
+clock, so a cold start on a busy host is slower and settles ties differently.
 
 ### Changing the build path
 

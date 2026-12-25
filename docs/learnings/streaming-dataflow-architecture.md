@@ -101,13 +101,17 @@ with `PAIR_CALL`.
 - After a reset every earlier trace is `Stale`.
 - An NC that hangs is not covered by a gate: provoking it risks a host reboot on silicon, and ttsim cannot time it.
 
-## Two cards on one thread
+## Two cards on one thread, or a card on two
 
 The arena's end (`l1::ARENA_END`) and the residency plan's position belong to the thread. A thread that serves several
 sessions calls `Session::claim_thread` before each one's work. Without it, ending one card's capture widened the arena
 under the other's, and an op ran over tensors resident in L1; the symptom was a `DOMAIN` refusal of a later row
 select. A planned op that reaches into its region is also refused before it is queued. A mesh served as one device
 (`MeshEngine`, `TpEngine`) still runs both cards' ops under the arena of the card begun last.
+
+On silicon each card of a mesh pair has its own thread, and what both cards do runs on card 0's. Card 1's session is
+then worked on by two threads, and what one opened is not in the other's layouts: the work of both cards ends with
+`Session::unclaim`, and each thread claims the session again.
 
 ## Profiling
 
@@ -130,6 +134,7 @@ The oracle is the host (burn-flex, or an SFPU kind's program model), never anoth
 | `step60_streaming::streaming_stress`, `streaming_performance_sweep` (ignored; silicon) | sustained mixed work; overlap thresholds |
 | `step368_dense_select`, `step413_combine_dense` (`..._over_units_is_domain`) | a refusal on one unit of eight |
 | `step219_residency_decode::a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was` | two cards on one thread |
+| `step219_residency_decode::a_planned_capture_another_thread_opened_goes_on_here` | one card on two threads |
 
 Fresh small ops and the schedules this one replaced are compared in the
 [performance log](performance-log.md#streaming-ownership-rollout).

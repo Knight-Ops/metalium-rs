@@ -6371,6 +6371,34 @@ pub enum Question {
     Thin(ThinQuestion),
 }
 
+/// The questions being measured now, each by one thread.
+static ASKED: std::sync::Mutex<Vec<Question>> = std::sync::Mutex::new(Vec::new());
+static ANSWERED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A question this thread alone measures until it is dropped ([`ask`]).
+pub(crate) struct Asking(Question);
+
+/// Wait until no other thread is measuring `q`, then measure it alone: two cards built at once ask
+/// the same questions, and one answer is both's. The caller looks for that answer first. A thread
+/// that asked `q` again before dropping this would wait for itself: a measurement runs its product
+/// with the block and the reuse it times, which asks nothing about it.
+pub(crate) fn ask(q: Question) -> Asking {
+    let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+    while asked.contains(&q) {
+        asked = ANSWERED.wait(asked).unwrap_or_else(|p| p.into_inner());
+    }
+    asked.push(q);
+    Asking(q)
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+        asked.retain(|q| *q != self.0);
+        ANSWERED.notify_all();
+    }
+}
+
 fn unanswered() -> std::sync::MutexGuard<'static, Vec<Question>> {
     static UNANSWERED: std::sync::Mutex<Vec<Question>> = std::sync::Mutex::new(Vec::new());
     UNANSWERED.lock().unwrap_or_else(|p| p.into_inner())
@@ -18816,6 +18844,43 @@ mod block_source_tests {
         note_measurement::<String>(timed, pick(4), Ok((pick(8), [2.0, 1.0])));
         assert_eq!(measured_choice(&timed), Some(Some(pick(8))));
         assert_eq!(block_source(&timed), BlockSource::Measured);
+    }
+}
+
+#[cfg(test)]
+mod one_asker_a_question {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A second thread that asks what a first is measuring waits for it; another question does not.
+    #[test]
+    fn a_second_asker_waits_for_the_first() {
+        let question = |m| {
+            Question::Thin(ThinQuestion {
+                m,
+                tiles: [1, 7, 9],
+                transposed: [false; 2],
+                route: SrcRoute::Tf32FromFp32,
+                fidelity: Fidelity::HiFi4,
+                units: 3,
+            })
+        };
+        let first = ask(question(2));
+        let (said, heard) = mpsc::channel();
+        std::thread::scope(|s| {
+            for m in [2, 3] {
+                let said = said.clone();
+                s.spawn(move || {
+                    let _asking = ask(question(m));
+                    said.send(m).unwrap();
+                });
+            }
+            assert_eq!(heard.recv().unwrap(), 3);
+            assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
+            drop(first);
+            assert_eq!(heard.recv().unwrap(), 2);
+        });
     }
 }
 
