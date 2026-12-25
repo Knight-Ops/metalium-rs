@@ -404,6 +404,10 @@ gates now read which form ran. With the rule as committed: rounds of 1 / 3 / 4 s
 **What is left.** With no exponential at all (wrong results by design, one measurement, `1798210233`) the section below's kernel takes 16.0 ms of its 23.7; with no key or value read, 23.3. The
 two changes win back 3.4 ms of the 7.7.
 
+**Products, exponentials and packs at once: 12% faster, not kept for its size.** 20,318 -> 17,843 us over 263,040 keys, same bits, with 5.74 MB of programs over 66,240 keys against
+3.74 (`1798225467`; [failed-approaches.md](failed-approaches.md)). That kernel without exponentials or packs (wrong results by design, one measurement, `1798220349`) still takes 15.5 ms of 17.9: the
+unpacks and products bind there, so more overlap of the exponential has at most about 2.4 ms left to win.
+
 Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798212622`) and 9 of 9 on ttsim, both forms bit for bit the model; `step447_attention_lists` 2 of 2. The whole model has not been
 run with this.
 

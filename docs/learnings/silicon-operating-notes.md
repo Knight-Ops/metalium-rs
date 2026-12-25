@@ -507,6 +507,10 @@ Workspace tests, seven simulator step100 gates, both Clippy variants, silicon
 no-run, generator/shipping checks and eight MNIST regressions also pass; the
 MNIST golden is unchanged.
 
+`REPLAY` recording a body without running it, then run by a later `REPLAY`, works on the pack role with SFPU
+instructions and `PACR`s in one body (2026-12-25, card 0): a kernel built on it gave its host model's bits in all
+of `step397_attention_bounded` (`1798225450`). The kernel is not in the tree, so no gate covers this now.
+
 ### L1 scalar movement and output ownership (2026-10-07)
 
 Step101/102 pass twelve isolated release gates on card 0, run `1791389018`.

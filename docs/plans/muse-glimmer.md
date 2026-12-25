@@ -380,7 +380,8 @@ ops would give; below that only fewer passes a token help (drafting, last item).
   lists ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0)).
   A round's few query rows a slot read each key once: three slots of five tile rows 5,253 -> 1,203 us, 1,185 since
   ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0)), not yet
-  timed in the model. Next: products, exponentials and packs at once, a reader's copies as one entry each.
+  timed in the model. Products, exponentials and packs at once take 17.8 ms
+  but too many program bytes ([failed-approaches.md](../learnings/failed-approaches.md)). Next: a reader's copies as one entry each.
 - [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card. Each trace keeps its working tensors to itself though one
   runs at a time.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions. (Three facts asked for
