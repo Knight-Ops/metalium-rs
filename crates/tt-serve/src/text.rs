@@ -84,8 +84,13 @@ struct Controls {
 /// A model's chat template, tokenizer and stop ids.
 pub struct Text {
     tokenizer: Tokenizer,
-    /// `tokenizer` with no control tokens, for the text of messages (`Family::ThinkLiteral`).
+    /// `tokenizer` with no control tokens, for the text of messages; `None` where the template sees to
+    /// it (`Family::Recipients`).
     literal: Option<Tokenizer>,
+    /// The control tokens and their ids, the longest first.
+    added: Vec<(String, u32)>,
+    /// `generation_config.json`'s.
+    suggested: Suggested,
     env: Environment<'static>,
     bos_token: Option<String>,
     eos_token: Option<String>,
@@ -388,6 +393,30 @@ fn raise_exception(msg: String) -> Result<Value, minijinja::Error> {
     Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
 }
 
+/// How a model's makers say to sample it, as far as they do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Suggested {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+}
+
+/// Every one of `tokens` in the strings of `v`, but in its keys, with `mark` for its first character.
+fn hide(v: &mut Json, tokens: &[&str], mark: char) {
+    match v {
+        Json::String(s) => {
+            for t in tokens.iter().filter(|t| t.starts_with('<')) {
+                if s.contains(t) {
+                    *s = s.replace(t, &format!("{mark}{}", &t[1..]));
+                }
+            }
+        }
+        Json::Array(a) => a.iter_mut().for_each(|v| hide(v, tokens, mark)),
+        Json::Object(o) => o.values_mut().for_each(|v| hide(v, tokens, mark)),
+        _ => {}
+    }
+}
+
 impl Text {
     /// The text files of the checkpoint in `dir` (`vendor/weights/<model>/`), or in its
     /// `tokenizer-compat/` where it has one (Qwen4, whose own tokenizer is code): `tokenizer.json`,
@@ -401,9 +430,17 @@ impl Text {
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| err(format!("reading {}: {e}", path.display())))?;
         let literal = match family {
-            Family::ThinkLiteral => Some(without_added_tokens(&path)?),
-            _ => None,
+            Family::Recipients => None,
+            _ => Some(without_added_tokens(&path)?),
         };
+        let mut added: Vec<(String, u32)> = tokenizer
+            .get_added_tokens_decoder()
+            .into_iter()
+            .map(|(id, t)| (t.content, id))
+            .filter(|(t, _)| !t.is_empty())
+            .collect();
+        // Where one begins another the longer is the one read, as the tokenizer does.
+        added.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
         let config = read_json(&files.join("tokenizer_config.json"))?;
         let template = match std::fs::read_to_string(files.join("chat_template.jinja")) {
             Ok(t) => t,
@@ -452,6 +489,13 @@ impl Text {
                 _ => {}
             }
         }
+        let suggested = read_json(&dir.join("generation_config.json")).unwrap_or_default();
+        let suggested = |key: &str| suggested[key].as_f64();
+        let suggested = Suggested {
+            temperature: suggested("temperature").map(|t| t as f32),
+            top_p: suggested("top_p").map(|p| p as f32),
+            top_k: suggested("top_k").map(|k| k as usize),
+        };
         stops.sort_unstable();
         stops.dedup();
         if stops.is_empty() {
@@ -502,6 +546,8 @@ impl Text {
         Ok(Text {
             tokenizer,
             literal,
+            added,
+            suggested,
             env,
             bos_token,
             eos_token,
@@ -556,6 +602,24 @@ impl Text {
         self.chat_ids_with(messages, &[], vars)
     }
 
+    /// How the model's makers say to sample the reply to `prompt`.
+    pub fn suggested(&self, prompt: &[u32]) -> Suggested {
+        match self.family {
+            // Its model card's, for want of a file that has them. The `presence_penalty` it adds to the
+            // latter is not served.
+            Family::ThinkLiteral => {
+                let thinks = self.reply(prompt).in_reasoning();
+                let (temperature, top_p) = if thinks { (1.0, 0.95) } else { (0.7, 0.8) };
+                Suggested {
+                    temperature: Some(temperature),
+                    top_p: Some(top_p),
+                    top_k: Some(20),
+                }
+            }
+            _ => self.suggested,
+        }
+    }
+
     /// Ask for the reasoning effort `effort` in `vars`, as the nearest the model has: clients that know
     /// nothing of the model send OpenAI's and Anthropic's names, `none` to `max`. A name that is none
     /// of theirs is passed as it is, for the template to refuse.
@@ -605,11 +669,20 @@ impl Text {
         if self.family == Family::Recipients {
             check_recipients(messages, vars)?;
         }
-        let Some(literal) = &self.literal else {
-            let declared = tools::normalized(tools)?;
+        let Some(literal) = self
+            .literal
+            .as_ref()
+            .filter(|_| self.family == Family::ThinkLiteral)
+        else {
+            let (messages, tools, hidden) = self.hide_controls(messages, tools)?;
+            let declared = tools::normalized(&tools)?;
             let declared = (!declared.is_empty()).then(|| Json::from(declared));
-            let messages = tools::with_objects(messages)?;
-            return self.encode(&self.chat_prompt(&messages, declared.as_ref(), vars)?);
+            let messages = tools::with_objects(&messages)?;
+            let prompt = self.chat_prompt(&messages, declared.as_ref(), vars)?;
+            return match hidden {
+                Some(mark) => self.encode_hidden(&prompt, mark),
+                None => self.encode(&prompt),
+            };
         };
         // Three of Unicode's noncharacters that the request does not hold.
         let held = [messages.into(), tools.into(), Json::from(vars.clone())];
@@ -631,6 +704,75 @@ impl Text {
             let part = tokenizer.encode(part, false);
             ids.extend_from_slice(part.map_err(|e| err(format!("tokenizing: {e}")))?.get_ids());
         }
+        Ok(ids)
+    }
+
+    /// `messages` and `tools` with each control token written in their text hidden from the tokenizer:
+    /// its `<` a character the request does not hold, which is given back, for
+    /// [`Self::encode_hidden`]. `None` where they write none, or the template sees to it itself.
+    ///
+    /// The `<think>` tags of an assistant's content are left: its template finds the reasoning by them in the reply of a
+    /// client that keeps the two together.
+    #[allow(clippy::type_complexity)]
+    fn hide_controls(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+    ) -> Result<(Vec<Json>, Vec<Json>, Option<char>), TextError> {
+        let (mut messages, mut tools) = (messages.to_vec(), tools.to_vec());
+        if self.family == Family::Recipients {
+            return Ok((messages, tools, None));
+        }
+        let held = [&messages, &tools].map(|j| Json::from(j.clone()).to_string());
+        let written = |t: &str| held.iter().any(|h| h.contains(t));
+        let of: Vec<&str> = self.added.iter().map(|(t, _)| &t[..]).collect();
+        let of: Vec<&str> = of.into_iter().filter(|t| written(t)).collect();
+        if of.is_empty() {
+            return Ok((messages, tools, None));
+        }
+        let mark = ('\u{fdd0}'..='\u{fdef}').find(|&c| !written(&c.to_string()));
+        let mark = mark.ok_or_else(|| err("a request that holds every one of U+FDD0 to U+FDEF"))?;
+        for m in &mut messages {
+            let own = m["role"] == "assistant" && self.family == Family::Think;
+            for (key, v) in m.as_object_mut().into_iter().flatten() {
+                let think = |t: &&str| matches!(*t, "<think>" | "</think>");
+                let left = |t: &&str| own && key == "content" && think(t);
+                let hidden: Vec<&str> = of.iter().copied().filter(|t| !left(t)).collect();
+                hide(v, &hidden, mark);
+            }
+        }
+        tools.iter_mut().for_each(|t| hide(t, &of, mark));
+        Ok((messages, tools, Some(mark)))
+    }
+
+    /// The ids of a prompt whose text has [`Self::hide_controls`]' `mark`: its control tokens, and the
+    /// text between them with every mark a `<` again and no control token in it.
+    fn encode_hidden(&self, prompt: &str, mark: char) -> Result<Vec<u32>, TextError> {
+        let Some(literal) = &self.literal else {
+            return Err(err("no tokenizer of text alone"));
+        };
+        let mut ids = Vec::new();
+        let text = |s: &str, ids: &mut Vec<u32>| {
+            if !s.is_empty() {
+                let e = literal.encode(s.replace(mark, "<"), false);
+                ids.extend_from_slice(e.map_err(|e| err(format!("tokenizing: {e}")))?.get_ids());
+            }
+            Ok::<_, TextError>(())
+        };
+        let (mut from, mut at) = (0, 0);
+        while let Some(i) = prompt[at..].find('<').map(|i| at + i) {
+            let token = self
+                .added
+                .iter()
+                .find(|(t, _)| prompt[i..].starts_with(&t[..]));
+            at = i + token.map_or(1, |(t, _)| t.len());
+            if let Some(&(_, id)) = token {
+                text(&prompt[from..i], &mut ids)?;
+                ids.push(id);
+                from = at;
+            }
+        }
+        text(&prompt[from..], &mut ids)?;
         Ok(ids)
     }
 

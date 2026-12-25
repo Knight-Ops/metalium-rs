@@ -268,6 +268,7 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
     let effort = r.reasoning.as_ref().and_then(|v| v.get("effort"));
     let effort = effort.filter(|e| !e.is_null());
     let prompt = prompt_ids(state, &conversation(r)?, &settings.tools, effort)?;
+    settings.suggest(state, &prompt);
     let sealed = r.include.iter().flatten();
     let told = Responses {
         id: response_id("resp"),

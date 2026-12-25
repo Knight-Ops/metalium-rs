@@ -13,7 +13,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use tt_models::generate::GenerateError;
+use tt_models::generate::{GenerateError, Sampler};
 use tt_models::prompt_sets::smollm2_1_7b::CASES;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Finish, Job};
@@ -1060,6 +1060,93 @@ async fn agents_apis_ask_and_answer_as_chat_completions_does() {
                 "messages": [{"role": "user", "content": "Hi"}], "output_config": {"effort": effort}})).await;
             assert_eq!(status, StatusCode::OK, "{name}, {effort}: {body}");
         }
+        drop(app);
+        engine.join().unwrap();
+    }
+}
+
+/// A request that does not say how to sample is sampled as the model's makers suggest; what it says
+/// stands. An effort named as another model's is taken as the nearest.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/{qwen4-35b-a3b,inkling-2-mini,muse-glimmer-1.5}"
+)]
+async fn a_request_is_sampled_as_the_model_s_makers_suggest() {
+    let (none, one) = (json!({}), json!({"top_p": 1, "temperature": 0.5}));
+    let off = json!({"reasoning_effort": "none"});
+    let medium = json!({"reasoning_effort": "medium", "top_k": 7});
+    for (name, family, cases) in [
+        (
+            "qwen4-35b-a3b",
+            Family::ThinkLiteral,
+            vec![
+                (&none, (1.0, Some(0.95), Some(20))),
+                (&one, (0.5, None, Some(20))),
+                (&off, (0.7, Some(0.8), Some(20))),
+                (&medium, (1.0, Some(0.95), Some(7))),
+            ],
+        ),
+        (
+            "inkling-2-mini",
+            Family::Channels,
+            vec![(&none, (1.0, None, None)), (&medium, (1.0, None, Some(7)))],
+        ),
+        (
+            "muse-glimmer-1.5",
+            Family::Recipients,
+            vec![
+                (&none, (1.0, Some(0.95), Some(64))),
+                (&one, (0.5, None, Some(64))),
+                (&off, (1.0, Some(0.95), Some(64))),
+            ],
+        ),
+    ] {
+        let file = tt_models::load::weights_path(name);
+        let text = Text::open(file.parent().unwrap(), family).unwrap();
+        let (app, jobs) = app(name, text, 4096);
+        let (samplers_tx, samplers) = mpsc::channel();
+        let engine = std::thread::spawn(move || {
+            for job in jobs {
+                samplers_tx.send(job.sampler).unwrap();
+                let _ = job.events.send(Event::End(Finish::Stop));
+            }
+        });
+        let asked = |extra: &Value| {
+            let mut body = json!({"model": name, "max_tokens": 9,
+                "messages": [{"role": "user", "content": "Hi"}]});
+            let extra = extra.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(extra);
+            body
+        };
+        let got = || match samplers.recv().unwrap() {
+            Sampler::Sample {
+                temperature,
+                top_k,
+                top_p,
+                ..
+            } => (temperature, top_p, top_k),
+            Sampler::Greedy => panic!("greedy"),
+        };
+        for (extra, want) in cases {
+            let (status, body) = post(&app, "/v1/chat/completions", asked(extra)).await;
+            assert_eq!(status, StatusCode::OK, "{name}, {extra}: {body}");
+            assert_eq!(got(), want, "{name}, {extra}");
+        }
+        // The agents' APIs, which send no sampler, get the same.
+        let (status, body) = post(&app, "/v1/messages", asked(&none)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ask = json!({"model": name, "input": "Hi"});
+        let (status, body) = post(&app, "/v1/responses", ask).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(got(), got(), "{name}");
+        let (_, body) = post(
+            &app,
+            "/v1/chat/completions",
+            asked(&json!({"temperature": 0})),
+        )
+        .await;
+        assert!(matches!(samplers.recv(), Ok(Sampler::Greedy)), "{body}");
         drop(app);
         engine.join().unwrap();
     }

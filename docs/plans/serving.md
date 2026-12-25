@@ -105,6 +105,13 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   template's markup with control tokens, each message's text apart and without them, so a user cannot write a
   turn boundary. The template's one flat string does not give those ids. Gate: 12 conversations against the ids of
   the checkpoint's `encoding_qwen4.py` (`reference/qwen4_chat.py`), and the flat string as the negative control.
+- **Control tokens in a request are text on every model** (2026-12-25; `Text::hide_controls`): each one written in a
+  message, a call's arguments or a tool is hidden from the template and the tokenizer, so a file an agent reads cannot end a turn or
+  open another. Before, Qwen3.5, Inkling and SmolLM2 read them. Left: the `<think>` tags of Qwen3.5's earlier replies, by which its
+  template finds the reasoning, and `chat_template_kwargs`, which are the operator's. Gate: `control_tokens_in_a_request_are_text`.
+- **Sampling and efforts a request leaves to the model** (2026-12-25; `Text::suggested`, `Text::set_effort`): the makers' settings where a request
+  gives none, and the nearest of the model's efforts for one it does not have. opencode 1.15.4 sends `top_p: 1` itself, which stands.
+  Gate: `http_api`'s `a_request_is_sampled_as_the_model_s_makers_suggest`.
 - **Reasoning as `reasoning_content`:** Qwen3.5's `<think>` .. `</think>` (on by default;
   `chat_template_kwargs: {"enable_thinking": false}` turns it off), Inkling 2's
   `<|content_thinking|>` parts (`reasoning_effort` passed to its template). A reply's ids are

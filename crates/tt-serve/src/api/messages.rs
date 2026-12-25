@@ -260,6 +260,7 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
     };
     let messages = conversation(r, &all)?;
     let prompt = prompt_ids(state, &messages, &declared, effort.as_ref())?;
+    settings.suggest(state, &prompt);
     Ok((prompt, settings))
 }
 

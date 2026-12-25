@@ -314,7 +314,10 @@ fn parse<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, ApiError> {
 
 /// A request's generation settings, checked.
 struct Settings {
+    /// As OpenAI's API has it: what is not given is 1.0, or keeps every token.
     sampler: Sampler,
+    /// Which of the sampler's settings the request gave: temperature, `top_p`, `top_k`.
+    given: [bool; 3],
     max_tokens: usize,
     stops: Vec<String>,
     stream: bool,
@@ -403,6 +406,11 @@ impl Common {
         };
         Ok(Settings {
             sampler,
+            given: [
+                self.temperature.is_some(),
+                self.top_p.is_some(),
+                self.top_k.is_some(),
+            ],
             max_tokens,
             stops,
             stream: self.stream,
@@ -413,6 +421,31 @@ impl Common {
             tools: Vec::new(),
             one_call: false,
         })
+    }
+}
+
+impl Settings {
+    /// What the request does not say of its sampler as the model's makers suggest it for `prompt`.
+    fn suggest(&mut self, state: &AppState, prompt: &[u32]) {
+        let s = state.text.suggested(prompt);
+        if let Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } = &mut self.sampler
+        {
+            let [t, p, k] = self.given;
+            if let Some(v) = s.temperature.filter(|&v| !t && v > 0.0) {
+                *temperature = v;
+            }
+            if let Some(v) = s.top_p.filter(|&v| !p && v > 0.0 && v < 1.0) {
+                *top_p = Some(v);
+            }
+            if let Some(v) = s.top_k.filter(|&v| !k && v > 0) {
+                *top_k = Some(v);
+            }
+        }
     }
 }
 
@@ -826,15 +859,17 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Res
                 ));
             }
         }
-        let mut vars = r.chat_template_kwargs.unwrap_or_default();
-        if let Some(e) = r.reasoning_effort {
-            vars.insert("reasoning_effort".into(), e);
+        let mut vars = Map::new();
+        if let Some(e) = r.reasoning_effort.filter(|e| !e.is_null()) {
+            state.text.set_effort(&e, &mut vars);
         }
+        vars.extend(r.chat_template_kwargs.unwrap_or_default());
         let messages = normalized(&r.messages)?;
         let prompt = state
             .text
             .chat_ids_with(&messages, &settings.tools, &vars)
             .map_err(|e| ApiError::invalid(e.to_string()))?;
+        settings.suggest(&state, &prompt);
         if settings.stream {
             streamed(state, Shape::Chat, prompt, false, settings)
         } else {
