@@ -1,5 +1,5 @@
 //! A flash-style attention's whole rows as one op (`burn_tt::attention_online`,
-//! `tt_kernels::attention::Softmax::Online`, `docs/plans/qwen4-flash-attention.md`): each chain of
+//! `tt_kernels::attention::Softmax::Online`, `docs/guide/attention.md`): each chain of
 //! `g` query heads of one key/value head, one tile row of positions each, runs its blocks in order on
 //! one unit, each block's keys, values and mask read once for all `g` heads, the running maximum,
 //! sum and output kept in L1: after each block `M' = max_pair(M, m_b)`, `a = exp(M - M')`,

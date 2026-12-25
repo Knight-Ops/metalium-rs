@@ -2,7 +2,7 @@
 //! **looped mixture-of-experts** decoder. Layers 0-5 run once, layers 6-17 three times with the same
 //! weights (each pass its own keys, values and convolution state), layers 18-23 once: 48 **layer
 //! visits** a token ([`InklingConfig::visits`]). [`INKLING_2_MINI`] is the checkpoint the gates
-//! load; `docs/plans/inkling-2-mini.md` is the plan.
+//! load; `crates/tt-models/src/inkling/README.md` describes it.
 //!
 //! The reference is HuggingFace `transformers`' `modeling_inkling2_loop.py` (5.24.1). What it does,
 //! which the configuration does not say:
@@ -42,7 +42,7 @@
 //! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
 //! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
 //! which each token's products read only its routed experts' blocks, chosen on the card
-//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/completed-plans/sparse-moe.md`): bit for bit the
+//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/guide/mixture-of-experts.md`): bit for bit the
 //! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
 //! bank's ([`moe_experts`]).
 //!
@@ -102,7 +102,7 @@ pub struct InklingConfig {
     pub top_k: usize,
     pub expert_ff: usize,
     /// The experts laid out as two halves, each closed by a zero block (`[E0..h, Z, Eh..2h, Z]`,
-    /// `docs/plans/tensor-parallelism.md` T5 design v2): the layout two cards deal by expert
+    /// `docs/guide/multi-card.md`): the layout two cards deal by expert
     /// ([`Inkling::place_experts`]), each card's routed products over its own experts and
     /// `down`'s two halves summed card 0's first. On one card the same layout runs the two cards'
     /// oracle: each half's experts in turn, then the halves' sum.
@@ -411,7 +411,7 @@ pub struct Scale<B: Backend> {
 
 /// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
 /// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,
-/// what a one-query step gathers; and as a prompt chunk's Toeplitz band (slice 10, S10.1).
+/// what a one-query step gathers; and as a prompt chunk's Toeplitz band.
 #[derive(Module, Debug)]
 pub struct RelProj<B: Backend> {
     proj: Param<Tensor<B, 2>>,
@@ -482,7 +482,7 @@ impl<B: Backend> RelProj<B> {
     }
 }
 
-/// A prompt chunk's position bias as a band (slice 10, S10.1; Lottolabs' Toeplitz table): for
+/// A prompt chunk's position bias as a band (Lottolabs' Toeplitz table): for
 /// `rs`, each query row's `d_rel` components (`[t heads, d_rel]`, rows `(query, head)`), the bias
 /// `[1, heads, t, n]` over the keys `at` names ([`RelativeIndex`]'s `band`, one index a query
 /// tile). A query tile's bias at distance tile `t` is `sum_k diag(rs[:, k]) W[t, k]`, every
@@ -1368,7 +1368,7 @@ pub fn attention_residual<B: Backend>(
         .collect()
 }
 
-/// [`attention_residual`] over `t > 1` rows without a product a position (slice 10, S10.3): each
+/// [`attention_residual`] over `t > 1` rows without a product a position: each
 /// state's scores for every row at once, `normed_n [t, h] x queries^T [h, nq]`, the softmax over the
 /// `n` states element by element, and each query's mix `sum_n p_n[:, q] * normed_n`. The same dot
 /// products over `h` as the per-position form; the softmax's sums run over the states in order
@@ -1563,8 +1563,8 @@ impl<B: Backend> RelativeIndex<B> {
             "one position table extent for both kinds of layer"
         );
         let extent = cfg.rel_extent as i64;
-        // A chunk of whole query tiles from a tile's start makes its bias as a band (slice 10,
-        // S10.1).
+        // A chunk of whole query tiles from a tile's start makes its bias as a
+        // band.
         let banded = tile_start && t >= 32 && t % 32 == 0;
         let tiles = band_tiles(cfg.rel_extent);
         // Each query's pairs with the keys at `keys` (`n` of them): the table rows and the far
@@ -1702,7 +1702,7 @@ impl<B: Backend> Attention<B> {
         let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
         let rs = log_scaled(rs).reshape([t * hs, dr]);
         let bias = match (band, index, far) {
-            // A prompt chunk of whole query tiles: the band (slice 10, S10.1), its far pairs zero.
+            // A prompt chunk of whole query tiles: the band, its far pairs zero.
             (Some(band), ..) => {
                 let rel = &self.rel_logits_proj;
                 let prepared;
@@ -1757,7 +1757,7 @@ impl<B: Backend> Attention<B> {
         };
         // The softmax over the scores and the sink, the sink's column dropped: over at most 512
         // positions one softmax (one op a decode step on the card), past them flash-style blocks,
-        // each block's part one op, combined with the sink in order (slice 8; ADR 0006's amendment).
+        // each block's part one op, combined with the sink in order (ADR 0006's amendment).
         let scale = (hd as f64).powf(-0.5);
         let o = match window {
             Some(w) => crate::attention_sinks::attention_sinks_window(
@@ -2261,7 +2261,7 @@ impl<B: Backend> Inkling<B> {
     }
 
     /// Deal every layer's experts by expert over a tensor-parallel device's two cards
-    /// (`docs/plans/tensor-parallelism.md` T5 design v2, `burn_tt::tp::place_experts`): each card
+    /// (`docs/guide/multi-card.md`, `burn_tt::tp::place_experts`): each card
     /// holds half the experts (its `gate`, `up` and `down` blocks and a zero block), and its
     /// routed products read only those; everything else stays replicated. Needs the halves'
     /// layout ([`InklingConfig::expert_halves`]); on one card it does nothing.
@@ -2498,9 +2498,9 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ///
     /// - **Reference**: the experts F32 (an NVFP4 value is not a BF16 one), the checkpoint's BF16
     ///   matrices stored BF16 (exact), the embedding table BF16.
-    /// - **Performance**: the experts in `experts` (BFP8, or BFP4 the option), the attention's,
-    ///   the message gates' and the head's matrices BFP8, the embedding table BF16, the KV cache
-    ///   BF16 ([`FixedShapeDecoder::new_cache`]).
+    /// - **Performance**: the experts in `experts` (BFP8, or BFP4 the option), the attention's
+    ///   and the message gates' matrices BFP8, the embedding table BF16, the head as loaded, the KV
+    ///   cache BF16 ([`FixedShapeDecoder::new_cache`]).
     ///
     /// Under both the router, the sinks, the dynamic taps' projections, the queries and every
     /// scale stay F32: small, and the routing is the reference's own F32 ([`route`]).
@@ -3197,7 +3197,7 @@ impl<B: Backend> Inkling<B> {
             .collect();
         InklingCache {
             // Whole on each card of a tensor-parallel device: its attention, with a bias and sinks,
-            // runs replicated there, not by head (`docs/plans/tensor-parallelism.md` T5).
+            // runs replicated there, not by head (`docs/guide/multi-card.md`).
             kv: FixedCache::zeros_whole_in(
                 cfg.slots(),
                 CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
@@ -3399,7 +3399,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
 
     /// The convolution states are zeroed apart, once a prompt ([`Self::fresh_state`]), not by a
     /// mask in every chunk (48 slot visits x 4 states): the 56-token prefill -5.5% on two cards
-    /// (`docs/plans/inkling-codesign-loop/slice-7-batch.md`).
+    /// (`docs/learnings/performance-log.md`).
     fn has_fresh_state(&self) -> bool {
         true
     }
@@ -3870,7 +3870,7 @@ mod tests {
         assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
     }
 
-    /// S10.3: the per-row block residual ([`attention_residual_rows`]) against an F64 reference,
+    /// The per-row block residual ([`attention_residual_rows`]) against an F64 reference,
     /// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
     /// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
     /// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
@@ -3879,7 +3879,7 @@ mod tests {
     /// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
     /// products and `n - 1` additions add `(n + 1) u`:
     /// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
-    /// The banded position bias (slice 10, S10.1) against its definition in F64: for query `q`
+    /// The banded position bias against its definition in F64: for query `q`
     /// (position `start + q`) and key `p`, `sum_k rs[(q, h), k] proj[k, d]` at distance
     /// `d = start + q - p` in `0..extent`, zero at or past it. Each is a sum of `d_rel` products
     /// among the band product's zero ones; a product rounds once and an exact zero adds without

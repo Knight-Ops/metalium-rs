@@ -942,7 +942,7 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// their decay is 1 and their write strength 0, so the recurrence carries the state through
     /// them unchanged, and the convolution keeps the inputs that end at the prompt's last token.
     /// `blocks`: from [`DELTA_BLOCK_ROWS`] rows, the rule chunkwise ([`delta_rule_blocks`]: the
-    /// performance contract's prefill, compute-bound-prefill.md Q3), else a token at a time.
+    /// performance contract's prefill), else a token at a time.
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -1264,7 +1264,7 @@ pub fn delta_rule_composed<B: Backend>(
 /// The delta rule of [`delta_rule_composed`] computed a block of up to `block` tokens at a time
 /// (the chunkwise, WY form: `torch_chunk_gated_delta_rule`, flash-linear-attention's, and
 /// `ttnn.transformer.chunk_gated_delta_rule`'s): the same function, its sums taken in another
-/// order, so it agrees with the token-at-a-time rule to rounding (qwen4-loop 6.13a), not bit for
+/// order, so it agrees with the token-at-a-time rule to rounding (`delta_bound`), not bit for
 /// bit. `g` is the log of the decay (`decay = exp(g)`; a padding row's 0, its `beta` 0), the other
 /// shapes [`delta_rule_composed`]'s. Per value head and block, `G` the running sum of `g` in the
 /// block and `Kb = beta K`:
@@ -1276,10 +1276,10 @@ pub fn delta_rule_composed<B: Backend>(
 ///
 /// Every `exp` argument is at most 0: the triangle's are masked before it.
 ///
-/// No model runs it (qwen4-loop 6.13a, killed 2026-12-17): composed of Burn ops on the card it has
+/// No model runs it (`docs/learnings/failed-approaches.md`): composed of Burn ops on the card it has
 /// no block both within Qwen4's quality floor and faster than `burn_tt::delta_rule` (the Matrix
 /// Unit's products lose `T` of alike keys at blocks of 8 or more; blocks of 4 are 17% slower).
-/// Retried 2026-12-18 (compute-bound-prefill.md, Q3) at blocks of 64 with `MatmulMode::Accurate`
+/// Retried 2026-12-18 at blocks of 64 with `MatmulMode::Accurate`
 /// products and `T` merged from blocks of 16 ([`unit_lower_inverse`]): numerically it holds (ttsim,
 /// step341's `probe_accurate_products_at_large_blocks`), but composed it multiplies a 32-row chunk's
 /// ops tenfold (four layers on the dummy: 500 to 4,796 ops, 2.9M to 29M entries, estimate +77%).
@@ -1732,7 +1732,7 @@ pub fn delta_blocks_composed<B: Backend>(s: &mut Tensor<B, 4>, x: &DeltaBlocks<B
 }
 
 /// The delta rule of [`delta_rule_composed`] chunkwise in blocks of [`DELTA_BLOCK_ROWS`] (the
-/// performance contract's prefill, compute-bound-prefill.md Q3). On the card one fused op a
+/// performance contract's prefill). On the card one fused op a
 /// chunk: the wide part's element-wise work and `A`, `P` as batched ops
 /// ([`delta_wy_wide`]), then `burn_tt::delta_wy`, which solves each block's `W` and `U` in F32 and
 /// runs the recurrence, each head's state through L1 once. Where it does not apply (another

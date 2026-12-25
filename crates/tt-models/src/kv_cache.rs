@@ -3,7 +3,7 @@
 //! len, head_dim]` can use it.
 //!
 //! A cache holds one sequence, or a batch of `n` ([`FixedCache::zeros_batched_in`],
-//! `docs/plans/batched-decode.md`): sequence `b`'s positions are the cache's `b`-th block, and a
+//! `crates/tt-models/README.md`): sequence `b`'s positions are the cache's `b`-th block, and a
 //! batched step writes and attends to every sequence at one shared position. A chunk fills one
 //! sequence's cache.
 //!
@@ -23,7 +23,7 @@
 //! A step's position (or a chunk's start) is a tensor. A step's keys and values are written at
 //! the rows that tensor names (`scatter_nd` with `Assign`: one row a head, not the whole cache),
 //! and a chunk's `c` at the `c` rows from its start the same way, so neither costs the cache's
-//! length (`docs/plans/long-context.md` D1). Attention reads
+//! length (`docs/guide/attention.md`). Attention reads
 //! the positions a step attends to with those later than each query masked. A masked position adds an exact zero to a
 //! softmax's sum and to `P V`, so the step's arithmetic on the positions it attends to is a
 //! growing cache's (`step185_fixed_decode`).
@@ -207,7 +207,7 @@ impl<B: Backend> FixedCache<B> {
 
     /// [`FixedCache::zeros_in`] kept whole on every card of a tensor-parallel device: for a model
     /// whose attention such a device runs replicated, not by head (Inkling 2 Mini's, with a bias
-    /// and sinks: `docs/plans/tensor-parallelism.md` T5).
+    /// and sinks: `docs/guide/multi-card.md`).
     pub fn zeros_whole_in(
         layers: usize,
         layout: CacheLayout,
@@ -393,7 +393,7 @@ impl<B: Backend> FixedCache<B> {
     /// what a chunk's attention costs then follows `len`, not [`Self::max_len`]. For a chunk whose
     /// rows are all below `len` the result is the whole cache's bit for bit, since every position
     /// at or past `len` is later than each of its tokens, and a masked position adds an exact zero
-    /// (`docs/plans/long-context.md` D2). A row at or past `len` does not see itself: wrong by
+    /// (`docs/guide/attention.md`). A row at or past `len` does not see itself: wrong by
     /// construction (choose `len` at or above `start + c`).
     pub fn chunk_write_within(
         &self,

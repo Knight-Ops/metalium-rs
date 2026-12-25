@@ -13,7 +13,7 @@
 //!   wraps around the grid. The caller's rectangle is always `start <= end`; the
 //!   NoC #1 encoding swaps the corners itself (`Coordinates.md:26`: broadcasts
 //!   need Start and End swapped on the mirrored NoC).
-//! * Reads, atomics, linked virtual channels, `NOC_BRCST_EXCLUDE` (no documented
+//! * Reads, atomics, `NOC_BRCST_EXCLUDE` (no documented
 //!   layout; written zero, since silicon keeps whatever an earlier program left),
 //!   the Y-major route and the initiator as a recipient.
 //!
@@ -37,12 +37,22 @@ const VC_STATIC: u32 = 1 << 7;
 /// before any data leaves the NIU, so a multicast cannot deadlock against other
 /// traffic. Always set (the page: software is otherwise responsible for traffic
 /// patterns that cannot deadlock; ttsim refuses a multicast without it).
+///
+/// **One multicast at a time on a router** (the page's warning, a hardware bug): a reservation
+/// refused two or more hops past the initiator's router, because another multicast from any
+/// tile, this one too, still holds the channel there, can lose a flit, and nothing then moves on
+/// that NoC until a reset. So a sender counts one multicast's acknowledgements before its next,
+/// or links them ([`VC_LINKED`]), and two senders' trees that share a router are kept apart by
+/// the host.
 const PATH_RESERVE: u32 = 1 << 8;
 /// `NOC_CMD_STATIC_VC` class bits (14..16) = `0b10`, the only class the page
 /// allows a multicast, and buddy bit (13) = 0: virtual channel 4 in the
 /// `(class << 1) | buddy` numbering (tt-metal's `NOC_MULTICAST_WRITE_VC`).
-/// `NOC_CMD_VC_LINKED` (bit 6) is never set.
 const STATIC_VC_MULTICAST: u32 = VC_STATIC | (0b10 << 14);
+/// `NOC_CMD_VC_LINKED`: the next request belongs to this one's transaction, so it goes down the
+/// tree this one reserved, with no reservation of its own to be refused. The next must be to the
+/// same rectangle and channel and must follow (the page: "complete NoC failure" otherwise).
+const VC_LINKED: u32 = 1 << 6;
 
 /// A non-empty rectangle of Tensix tiles that exist on this chip, in translated
 /// coordinates, `start <= end` on both axes.
@@ -119,6 +129,90 @@ pub const fn corners_hi(start: (u8, u8), end: (u8, u8), niu: Niu) -> u32 {
         Niu::Noc1 => (end, start),
     };
     (e.0 as u32) | ((e.1 as u32) << 6) | ((s.0 as u32) << 12) | ((s.1 as u32) << 18)
+}
+
+/// The routers a multicast passes, a bit a column in a word a row: its reservation holds a channel
+/// at each until its last flit has passed (`PATH_RESERVE`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Tree([u32; GRID_ROWS as usize]);
+
+/// The NoC's columns and rows (`Coordinates.md`): both ends of each joined.
+const GRID_COLUMNS: u8 = 17;
+const GRID_ROWS: u8 = 12;
+
+impl Tree {
+    /// The tree of an X-major multicast ([`MulticastWrite::registers`]) from the tile `from` to
+    /// `start..=end` (`start <= end` on both axes) on `niu`, `RoutingPaths.md`'s diagram program
+    /// step for step (`Diagrams/Src/NoC.lua`, `plot_broadcast_path`): along the row to the
+    /// rectangle's first column, unless `from` is in one of its columns already; along that column
+    /// over its rows; and from there along each row over its columns. All on NoC #0 toward higher
+    /// columns and rows, on NoC #1 toward lower ones, round the grid's ends where need be: a sender
+    /// among the rectangle's columns but not at the first of them goes round the whole row.
+    ///
+    /// In translated coordinates, which keep the order of the Tensix rows and columns; a fused-off
+    /// column is counted where it is numbered, not where it lies, and only a tree round the
+    /// grid's end passes either.
+    pub fn new(from: (u8, u8), start: (u8, u8), end: (u8, u8), niu: Niu) -> Self {
+        let step = |v: u8, n: u8| match niu {
+            Niu::Noc0 => (v + 1) % n,
+            Niu::Noc1 => (v + n - 1) % n,
+        };
+        let first = match niu {
+            Niu::Noc0 => start.0,
+            Niu::Noc1 => end.0,
+        };
+        let columns = |x: u8| (start.0..=end.0).contains(&x);
+        let mut tree = Tree::default();
+        let (mut x, mut y) = (from.0 % GRID_COLUMNS, from.1 % GRID_ROWS);
+        tree.pass(x, y);
+        if !columns(x) {
+            while x != first % GRID_COLUMNS {
+                x = step(x, GRID_COLUMNS);
+                tree.pass(x, y);
+            }
+        }
+        let mut rows = end.1 - start.1 + 1;
+        loop {
+            tree.pass(x, y);
+            if (start.1..=end.1).contains(&y) {
+                let (mut at, mut left) = (x, end.0 - start.0 + 1);
+                loop {
+                    tree.pass(at, y);
+                    if columns(at) {
+                        left -= 1;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                    at = step(at, GRID_COLUMNS);
+                }
+                rows -= 1;
+                if rows == 0 {
+                    return tree;
+                }
+            }
+            y = step(y, GRID_ROWS);
+        }
+    }
+
+    fn pass(&mut self, x: u8, y: u8) {
+        self.0[y as usize] |= 1 << x;
+    }
+
+    /// Whether the two pass a router in common, where one's reservation could be refused by the
+    /// other.
+    pub fn meets(&self, other: &Tree) -> bool {
+        self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)
+    }
+
+    /// The routers, as `17 * row + column`.
+    pub fn routers(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..GRID_ROWS as u32).flat_map(move |y| {
+            (0..GRID_COLUMNS as u32)
+                .filter(move |x| self.0[y as usize] >> x & 1 != 0)
+                .map(move |x| y * GRID_COLUMNS as u32 + x)
+        })
+    }
 }
 
 /// The rectangles that together cover every Tensix tile of `grid`: columns
@@ -221,6 +315,7 @@ impl MulticastWrite {
             self.rect.hi(niu),
             me,
             txn,
+            false,
         )
         .map_err(MulticastError::Request)
     }
@@ -234,6 +329,7 @@ impl MulticastWrite {
 /// [`MulticastWrite::registers`] for a rectangle given as its `NOC_RET_ADDR_HI` on NoC #0, `hi`
 /// ([`Rect::hi`]): what a mover reads from a table the host built of [`Rect`]s it validated
 /// (`dm::BARRIER_RECTS`), so firmware holds no grid. The host also left the initiator out.
+/// `linked`: the caller's next request on this NIU is this multicast's next piece ([`VC_LINKED`]).
 pub fn registers_to(
     from_local: u32,
     to_addr: u32,
@@ -241,7 +337,9 @@ pub fn registers_to(
     hi: u32,
     me: (u8, u8),
     txn: TxnId,
+    linked: bool,
 ) -> Result<[(u64, u32); 11], RequestError> {
+    let link = if linked { VC_LINKED } else { 0 };
     check_copy(from_local, to_addr, len)?;
     let local = Endpoint {
         x: me.0,
@@ -258,7 +356,7 @@ pub fn registers_to(
         (PACKET_TAG, (txn.index() as u32) << 10),
         (
             CTRL,
-            CMD_WR | RESP_MARKED | BRCST_PACKET | PATH_RESERVE | STATIC_VC_MULTICAST,
+            CMD_WR | RESP_MARKED | BRCST_PACKET | PATH_RESERVE | STATIC_VC_MULTICAST | link,
         ),
         (AT_LEN_BE, len),
         (AT_DATA, 0),
@@ -318,12 +416,40 @@ pub const fn clear_outstanding(txn: TxnId) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::{vec, vec::Vec};
 
     const T: TxnId = match TxnId::new(5) {
         Some(t) => t,
         None => panic!(),
     };
+
+    #[test]
+    fn a_tree_is_the_routing_pages() {
+        let cells = |t: Tree| t.routers().map(|r| (r % 17, r / 17)).collect::<Vec<_>>();
+        // NoC #1 from a rectangle's last corner: the rectangle and nothing else.
+        let own = Tree::new((6, 11), (4, 7), (6, 11), Niu::Noc1);
+        assert_eq!(cells(own).len(), 15);
+        assert!(cells(own)
+            .iter()
+            .all(|&(x, y)| (4..=6).contains(&x) && (7..=11).contains(&y)));
+        let beside = Tree::new((3, 11), (1, 7), (3, 11), Niu::Noc1);
+        assert!(!own.meets(&beside) && own.meets(&own));
+        // From its first corner instead: the whole of its first row and, round the end, the rest.
+        let round = Tree::new((4, 7), (4, 7), (6, 11), Niu::Noc1);
+        assert!(round.meets(&beside));
+        assert_eq!(round.0[7], (1 << 17) - 1);
+        // The page's figure of NoC #0: from (2, 2) to (3, 5)..=(10, 9).
+        let page = Tree::new((2, 2), (3, 5), (10, 9), Niu::Noc0);
+        let mut want = vec![(2, 2), (3, 2), (3, 3), (3, 4)];
+        want.extend((5..=9).flat_map(|y| (3..=10).map(move |x| (x, y))));
+        assert_eq!(cells(page), want);
+        // A barrier's leader releasing its card in two rectangles: they share its row.
+        let left = Tree::new((1, 2), (1, 3), (7, 11), Niu::Noc0);
+        let right = Tree::new((1, 2), (10, 2), (14, 11), Niu::Noc0);
+        assert!(left.meets(&right));
+    }
 
     #[test]
     fn rectangles_come_only_from_the_discovered_grid() {

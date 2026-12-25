@@ -8,7 +8,7 @@
 //! state ([`advance`]). On the card, inside a traced step that owns the state, the advance is one
 //! op writing those rows over the state's own buffer (`burn_tt::conv_state_shift`), so a replay
 //! needs no write-back of it; everywhere else it is the window's rows as a view, as before. The
-//! bits are the same either way (`docs/plans/inkling-loop.md`, the short convolution as one op
+//! bits are the same either way (`crates/tt-models/src/inkling/README.md`, the short convolution as one op
 //! with its state in place).
 
 use burn::tensor::{backend::Backend, DType, Int, Tensor};

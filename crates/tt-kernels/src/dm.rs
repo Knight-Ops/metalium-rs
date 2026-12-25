@@ -451,7 +451,7 @@ impl<N: NocId> DataMover<N> {
             d.write32(w, tile, mover.at(word), 0)?;
         }
         // B's own reads' cap: `TILE_IN_FLIGHT_CAP`, or `TT_IN_FLIGHT_CAP` (a development knob,
-        // decode-to-bandwidth.md Phase 8, "The stream's rate": whether a lower cap evens the NoC's
+        // `docs/guide/matmul.md`: whether a lower cap evens the NoC's
         // service between units). NC's writes keep the tile cap.
         let cap = match mover.core {
             tt_isa::tensix::Core::B => std::env::var("TT_IN_FLIGHT_CAP")
@@ -463,14 +463,14 @@ impl<N: NocId> DataMover<N> {
         d.write32(w, tile, mover.at(dm::IN_FLIGHT_CAP), cap)?;
         if mover.core == tt_isa::tensix::Core::B {
             // The prefetch reads' cap: `PREFETCH_CAP_DEFAULT`, or `TT_PREFETCH_CAP` (a development
-            // knob, decode-to-bandwidth.md Phase 8; 0 is `TILE_IN_FLIGHT_CAP`).
+            // knob, `docs/guide/matmul.md`; 0 is `TILE_IN_FLIGHT_CAP`).
             let cap = std::env::var("TT_PREFETCH_CAP")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(dm::PREFETCH_CAP_DEFAULT);
             d.write32(w, tile, mover.at(dm::PREFETCH_CAP), cap)?;
             // A weight stream's reads' cap: `STREAM_CAP_DEFAULT`, or `TT_STREAM_CAP` (a development
-            // knob, decode-to-bandwidth.md Phase 8; 0 is `TILE_IN_FLIGHT_CAP`).
+            // knob, `docs/guide/matmul.md`; 0 is `TILE_IN_FLIGHT_CAP`).
             // `TT_STREAM_CAP_BF16`, a BF16 weights' stream's (`dm::stream_caps`).
             let env = |key: &str, default: u32| {
                 std::env::var(key)
@@ -592,7 +592,7 @@ impl<N: NocId> DataMover<N> {
     }
 
     /// Let this mover's lists name `arena` in L1: `tt_isa::l1::DATA`, or `tt_isa::l1::TRACE_ARENA`
-    /// while a capture plans into it (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3). Host state
+    /// while a capture plans into it (`docs/guide/l1-residency.md`). Host state
     /// only: what a list is checked against before it is queued.
     pub fn set_arena(&mut self, arena: tt_isa::l1::Region) -> Result<()> {
         if arena != tt_isa::l1::DATA && arena != tt_isa::l1::TRACE_ARENA {
@@ -1175,7 +1175,7 @@ impl<N: NocId> DataMover<N> {
     /// done only once it has succeeded, and stops at one that fails, so a queue done through its
     /// last list has nothing to report. One uncached read a unit for a drained queue, where it was
     /// two (and three more in [`DataMover::wait_for`]): a sync is a read a unit
-    /// (`docs/plans/replay-start.md` on `w9-replay-start`, "The sync").
+    /// (`docs/guide/traced-execution.md`, "Replay").
     pub fn refresh<T: Transport>(&mut self, d: &mut Device<T>, w: &Window) -> Result<u32> {
         if self.in_flight.is_empty() {
             return Ok(self.head);
@@ -1542,7 +1542,7 @@ impl EthWrites {
 /// of a tile this chip does not have is a NoC access nothing answers, which hangs the NoC and can
 /// take the host down (`docs/learnings/ttsim-divergence.md` row 35). So the host refuses every
 /// `WRITE_L1` but those into the tiles its session runs on (each read off the chip's grid) and the
-/// window it keeps for them (a capture's persistent region, `docs/completed-plans/planned-l1-residency.md`).
+/// window it keeps for them (a capture's persistent region, `docs/guide/l1-residency.md`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct L1Writes {
     /// `(x, y)` as the session names its tiles.
@@ -1662,8 +1662,8 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
     each(&entries[1 + readers..], true)
 }
 
-/// Split barriers from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`): on (`docs/plans/inkling-loop.md`
-/// P0, kept 2026-12-09: -2.73% one card, -2.64% two). A session turns them off only for gates
+/// Split barriers from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`): on (Inkling
+/// 2 Mini -2.73%; `docs/learnings/streaming-dataflow-architecture.md`). A session turns them off only for gates
 /// comparing the two (`Session::set_split_barriers`).
 pub const SPLIT_BARRIERS_DEFAULT: bool = true;
 

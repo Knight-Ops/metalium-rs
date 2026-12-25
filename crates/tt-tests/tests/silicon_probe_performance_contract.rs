@@ -1,4 +1,4 @@
-//! Roadmap W1, "Bound it first" (`docs/plans/tt-metal-parity.md` §5 W1; ADR 0006): what the
+//! A bound measured before the performance contract was built (ADR 0006): what the
 //! performance contract's products would cost on this stack before any Burn plumbing. SmolLM2-1.7B's
 //! products at its decode and prefill shapes, on every tile, release, traced, through
 //! `Session::matmul_dram` (the path a model's products take), over:
@@ -20,7 +20,7 @@
 //!   op's units and GDDR reads (`A`, `B`) are printed from a trace of one; with
 //!   `TT_CONTRACT_DECODE_SKIP_A=1` each op is timed again with `A`'s gathers skipped
 //!   (`tensor::probe_skip_a_reads`, the results wrong) and summed as a step: what sharing `A`
-//!   could save at best (W3 P1, `docs/plans/batched-decode.md`).
+//!   could save at best (`docs/guide/matmul.md`).
 //!   With `TT_CONTRACT_PIPELINE=1` (a `--profile` build) each decode op is also metered as
 //!   [`pipeline`] meters a prefill product.
 //! - **`prefill_products`:** tt-metal's `prefill_mm.py` shapes and H13's 512-row chunk of the 1.7B,
@@ -658,7 +658,7 @@ fn prefill(skip_reload: bool) {
                 let multicast = std::env::var("TT_OPERAND_REUSE")
                     .is_ok_and(|v| v.starts_with("mcast"));
                 // The reload skipped with every gather skipped too: what T0's reload costs the kernel
-                // at its own ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` K2's census put two
+                // at its own ceiling (a census of the kernels' words put two
                 // thirds of T0's words a pair in it).
                 let variants: &[(Skip, Elem, &str)] = if skip_reload {
                     &[

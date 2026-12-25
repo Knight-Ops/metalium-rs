@@ -1,6 +1,6 @@
 //! Data-parallel training, traced: `tt_mnist::dp::TracedDp`'s two traces a card (the forward
 //! and backward pass; then the fold and the optimizer) replay what the eager data-parallel step
-//! computes, bit for bit (`docs/plans/data-parallel-training.md`, Phase 3).
+//! computes, bit for bit (`docs/guide/multi-card.md`).
 //!
 //! A mechanism gate, so one `Linear` layer and three steps, on two chips: the simulator's `bh_x2`
 //! build (every chip served by its one thread), or cards 0 and 1. The model-scale traced run is

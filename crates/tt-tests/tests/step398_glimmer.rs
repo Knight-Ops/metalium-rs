@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 on two cards, tensor parallel, against its reference (docs/plans/muse-glimmer.md).
+//! Muse Glimmer 1.5 on two cards, tensor parallel, against its reference (crates/tt-models/src/glimmer/README.md).
 
 use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};

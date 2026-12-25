@@ -59,6 +59,11 @@ pub trait Engine {
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         None
     }
+    /// Whether the cards can still run anything: an error once they cannot until they are opened
+    /// again, which no op's own failure says (a replay's goes to its caller alone).
+    fn usable(&mut self) -> Result<(), TtError> {
+        Ok(())
+    }
     /// How matmuls accumulate on this engine, fixed for its attachment: the
     /// fast FPU path unless the engine was built for exact F32.
     fn matmul_mode(&self) -> MatmulMode {
@@ -188,7 +193,7 @@ pub trait Engine {
         Err(unsupported())
     }
     /// Put a row-major `[rows, cols]` matrix of `elem` datums on the device, as
-    /// their bits (`hardware-coverage.md` D3): an `I32`'s two's complement, a
+    /// their bits (`isa-coverage.md` D3): an `I32`'s two's complement, a
     /// `Bool`'s `0` or `1`.
     fn upload_bits(
         &mut self,
@@ -206,15 +211,15 @@ pub trait Engine {
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
     /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
-    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, `(width, unit)` of the matrices fused
+    /// (`docs/guide/multi-card.md`): `segments`, `(width, unit)` of the matrices fused
     /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
     /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
     /// head's columns stay on one card). One card holds everything: nothing to do.
     ///
     /// `dim` 0 names a row-parallel projection (`o`, `down`: `segments` its `K`, split where its
     /// `A`'s producer deals its columns): one card holds it whole, unless
-    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card (T4 item 14,
-    /// `DramBuffers::place_split`), which an engine without resident buffers refuses by name.
+    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card
+    /// (`DramBuffers::place_split`), which an engine without resident buffers refuses by name.
     fn place_split(
         &mut self,
         _id: BufferId,
@@ -230,13 +235,13 @@ pub trait Engine {
     }
     /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
     /// columns' `unit`s (a key/value head's `head_dim`) over a tensor-parallel device's cards:
-    /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
+    /// each card holds its heads' columns only (`docs/guide/multi-card.md`). One
     /// card holds everything: nothing to do.
     fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
         Ok(())
     }
     /// Place a mixture-of-experts layer's expert matrix `id` by expert over a tensor-parallel
-    /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of
+    /// device's cards (`docs/guide/multi-card.md`): `experts` experts of
     /// equal width along `dim` (1: `gate`/`up`, the experts' column blocks; 0: `down`, their row
     /// blocks), laid out as two halves `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`, `Z` one zero
     /// block), each card holding its half. Then read only by a routed product, each card over its
@@ -902,7 +907,7 @@ pub trait Engine {
     }
     /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
     /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
-    /// `docs/plans/inkling-vertical-slice.md`), at `fidelity` or the engine's own.
+    /// `docs/guide/mixture-of-experts.md`), at `fidelity` or the engine's own.
     #[allow(clippy::too_many_arguments)]
     fn matmul_routed_many(
         &mut self,
@@ -917,9 +922,9 @@ pub trait Engine {
         Err(unsupported())
     }
     /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
-    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`; slice 9), at
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`), at
     /// `fidelity` or the engine's own; pages naming `skip` or past it hold no tokens and read
-    /// nothing (`docs/plans/operand-reuse.md` R1).
+    /// nothing (`docs/guide/mixture-of-experts.md`).
     #[allow(clippy::too_many_arguments)]
     fn matmul_grouped(
         &mut self,
@@ -1026,7 +1031,7 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
+    /// A chunk's route table (`tt_kernels::session::Session::route_pages`): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
     /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
     /// closed by a zero block, which unused pages name, or plain). Four results, I32: the pages'
@@ -1041,7 +1046,7 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
-    /// Each card's own partial result (a tensor local to each card, slice 9's experts' combine)
+    /// Each card's own partial result (a tensor local to each card, the grouped experts' combine)
     /// summed over the cards, card 0's first: a tensor-parallel engine's. Other engines hold no
     /// card-local tensors.
     fn sum_cards(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -1193,6 +1198,11 @@ pub trait Engine {
             "this engine keeps no program cache to clear",
         ))
     }
+    /// The same on the units alone that refused the capture (`Session::clear_scattered_programs`):
+    /// `false`, clearing nothing, where the engine does not know them.
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        Ok(false)
+    }
     /// Whether captures begun from now deal their small ops from a hashed start unit, for a
     /// capture refused with [`TtError::ProgramsCrowded`] to be taken again
     /// (`Session::set_spread_capture`).
@@ -1201,6 +1211,13 @@ pub trait Engine {
             "this engine keeps no program cache to spread",
         ))
     }
+    /// Whether captures begun from now that reuse their own GDDR share the live traces' scratch, for a
+    /// caller that captures again on [`TtError::Outlived`] (`Session::set_scratch_sharing`). Nothing
+    /// where the engine keeps no traces.
+    fn set_scratch_sharing(&mut self, _on: bool) {}
+    /// While `on`, what is made is kept past the open capture, if there is one
+    /// (`Session::keep_past_capture`).
+    fn keep_past_capture(&mut self, _on: bool) {}
     /// Start capturing a trace that, with residency on, plans the next and is kept only if it
     /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
     /// stored and can only be released); otherwise [`Engine::begin_trace`].
@@ -1360,6 +1377,14 @@ pub trait Engine {
     fn copy_into(&mut self, _src: BufferId, _dst: BufferId) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// Each group's rows `(buffer, first, rows)`, as their tiles lie ([`crate::rows_to_host`]).
+    fn rows_to_host(&mut self, _groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::rows_to_host`]'s reverse.
+    fn rows_from_host(&mut self, _groups: &[RowGroup], _from: &[&[u8]]) -> Result<(), TtError> {
+        Err(unsupported())
+    }
     /// Overwrite multiple inputs, replay `trace`, and read multiple outputs back.
     fn run_generic_trace(
         &mut self,
@@ -1499,7 +1524,7 @@ pub struct DramBuffers {
     /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
     /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
     halves: HashMap<BufferId, [BufferId; 2]>,
-    /// Route tables' constants by shape (`Session::route_plan`; slice 9): uploaded the first time
+    /// Route tables' constants by shape (`Session::route_plan`): uploaded the first time
     /// a chunk of that shape routes, kept for the traces that read them.
     route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
 }
@@ -1509,7 +1534,7 @@ impl DramBuffers {
     /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
     /// `down`): then the weight is held as two `K` row blocks split where two cards in the
     /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'
-    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards' (T4 item 14). The
+    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards'. The
     /// halves are read only as a product's `B`, cast (stored) half by half, and freed together;
     /// anything else is refused by name.
     pub fn place_split<T: tt_device::Transport>(
@@ -1910,6 +1935,43 @@ impl DramBuffers {
         if let Some(id) = self.traces.remove(&trace) {
             let _ = s.release_trace(id);
         }
+    }
+
+    /// Where the tiles of each group's rows lie, whatever their storage.
+    fn row_placements(
+        &self,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<tt_kernels::tensor::Placement>>, TtError> {
+        let one = |&(id, at, rows): &(BufferId, usize, usize)| {
+            if let Some(t) = self.bf16.get(&id) {
+                return Ok(t.rows_view(at, rows)?.placement().clone());
+            }
+            if self.is_bfp(id) {
+                return Err(TtError::Device("rows of a packed tensor".into()));
+            }
+            Ok(self.get(id)?.rows_view(at, rows)?.placement)
+        };
+        let of = groups.iter().map(|g| g.iter().map(one).collect());
+        of.collect()
+    }
+
+    /// [`Engine::rows_to_host`].
+    pub fn rows_to_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<u8>>, TtError> {
+        Ok(s.slots_to_host(&self.row_placements(groups)?)?)
+    }
+
+    /// [`Engine::rows_from_host`].
+    pub fn rows_from_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+        from: &[&[u8]],
+    ) -> Result<(), TtError> {
+        Ok(s.slots_from_host(&self.row_placements(groups)?, from)?)
     }
 
     pub fn copy_into<T: tt_device::Transport>(
@@ -4225,6 +4287,21 @@ impl Serve {
     /// reply get the panic's message ([`TtError::ServerPanicked`]) rather
     /// than a closed channel.
     pub fn serve(self, engine: &mut dyn Engine) {
+        self.serve_in_turns(engine, |_| ());
+    }
+
+    /// The device whose jobs these are.
+    pub(crate) fn device(&self) -> TtDevice {
+        self.device
+    }
+
+    /// [`Serve::serve`], each job run while what `turn` returned for it is held: how a card whose
+    /// sessions another thread also reaches ([`crate::mesh_pair`]) keeps it out during a job.
+    pub(crate) fn serve_in_turns<G>(
+        self,
+        engine: &mut dyn Engine,
+        mut turn: impl FnMut(&mut dyn Engine) -> G,
+    ) {
         let _ = self.ready.send(Ok((
             engine.elementwise_mode(),
             engine.matmul_mode(),
@@ -4235,6 +4312,7 @@ impl Serve {
             if self.poison.get().is_some() {
                 continue;
             }
+            let _turn = turn(engine);
             let _ = guarded(&self.poison, self.device, || job(engine, &mut ids));
         }
     }
@@ -4586,7 +4664,13 @@ where
     }
     let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
     let spawned = std::thread::Builder::new()
-        .name(format!("burn-tt {}", devices.len()))
+        // The first's: a pair of cards serves its second on a thread of its own
+        // (`crate::mesh_pair::serve_pair`).
+        .name(
+            devices
+                .first()
+                .map_or("burn-tt".into(), |d| format!("burn-tt {d}")),
+        )
         .spawn(move || {
             let e = match factory(serves) {
                 Ok(()) => TtError::Device("the engine factory returned without serving".into()),
@@ -4837,6 +4921,17 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
     try_run(device, job).ok()
 }
 
+/// [`Engine::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is queued after
+/// it. Nothing for a device that is not attached or has stopped, whose next op says so.
+pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
+    if !is_attached(device) {
+        return;
+    }
+    if let Ok((sender, _)) = handle(device) {
+        let _ = sender.send(tagged(Box::new(move |e, _| e.keep_past_capture(on))));
+    }
+}
+
 /// Wait for everything queued on `device`, and report the first failure, if
 /// there was one. Nothing to do, and no error, for a device that is not
 /// attached.
@@ -4844,7 +4939,7 @@ pub(crate) fn try_sync(device: TtDevice) -> Result<(), TtError> {
     if !is_attached(device) {
         return Ok(());
     }
-    try_run(device, |_, ids| ids.healthy())?
+    try_run(device, |e, ids| ids.healthy().and_then(|()| e.usable()))?
 }
 
 /// [`run`], timed by `kind` (`crate::traffic::device_time`).
@@ -5727,7 +5822,7 @@ pub(crate) fn matmul_routed(
 
 /// Where a mixture-of-experts layer's dense matrices keep zero blocks among their experts'
 /// blocks: what an unused page of a route table can name, so that a grouped product skips it
-/// (`docs/plans/operand-reuse.md` R1).
+/// (`docs/guide/mixture-of-experts.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Zeros {
     /// Nowhere (`[E0..E]`): on one card an unused page names the experts' count, past the weight's
@@ -5743,7 +5838,7 @@ pub enum Zeros {
 
 /// What a one-card engine's route table names for an unused page: the layout's last zero block, or
 /// with none the experts' count, past the weight's blocks. Either way a grouped product skips those
-/// pages (`docs/plans/operand-reuse.md` R1; [`crate::ops::Pages::unused`]).
+/// pages (`docs/guide/mixture-of-experts.md`; [`crate::ops::Pages::unused`]).
 pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
     match zeros {
         Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,
@@ -7201,6 +7296,10 @@ pub trait SessionSlot {
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         None
     }
+    /// Whether what the session is part of still works ([`Engine::usable`]).
+    fn usable(&mut self) -> Result<(), TtError> {
+        Ok(())
+    }
 }
 
 impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
@@ -7229,6 +7328,12 @@ where
     }
     fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
         self.session.mesh_pair()
+    }
+    fn usable(&mut self) -> Result<(), TtError> {
+        if let Some(why) = self.session.broken() {
+            return Err(TtError::Device(why.into()));
+        }
+        SessionSlot::usable(&mut self.session)
     }
     fn matmul_mode(&self) -> MatmulMode {
         self.matmul
@@ -8348,6 +8453,15 @@ where
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
     }
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        Ok(self.session.clear_scattered_programs()?)
+    }
+    fn set_scratch_sharing(&mut self, on: bool) {
+        self.session.set_scratch_sharing(on);
+    }
+    fn keep_past_capture(&mut self, on: bool) {
+        self.session.keep_past_capture(on);
+    }
     fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
         self.session.set_spread_capture(on);
         Ok(())
@@ -8459,6 +8573,14 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.copy_into(&mut *self.session, src, dst)
     }
+    fn rows_to_host(&mut self, groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.rows_to_host(&mut *self.session, groups)
+    }
+    fn rows_from_host(&mut self, groups: &[RowGroup], from: &[&[u8]]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.rows_from_host(&mut *self.session, groups, from)
+    }
     fn run_generic_trace(
         &mut self,
         trace: u64,
@@ -8503,6 +8625,16 @@ where
 /// from one and cached ([`derived`](crate::tensor::TtTensor::derived)) could
 /// be stale, so none is kept for them.
 static WRITTEN: Mutex<Option<std::collections::HashSet<BufferId>>> = Mutex::new(None);
+
+/// Rows `(buffer, first, rows)` that go together ([`crate::rows_to_host`]).
+pub type RowGroup = Vec<(BufferId, usize, usize)>;
+
+/// `groups` with their buffers as the engine names them.
+pub(crate) fn resolved(ids: &Ids, groups: &[RowGroup]) -> Result<Vec<RowGroup>, TtError> {
+    let one = |&(id, at, rows): &(BufferId, usize, usize)| Ok((ids.get(id)?, at, rows));
+    let of = groups.iter().map(|g| g.iter().map(one).collect());
+    of.collect()
+}
 
 /// Record that `id`'s contents change after it is made.
 pub(crate) fn written_in_place(id: BufferId) {

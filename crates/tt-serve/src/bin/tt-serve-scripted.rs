@@ -98,6 +98,7 @@ fn run() -> Result<(), String> {
         text: open()?,
         jobs,
         max_len,
+        chooses_again: true,
         created: 0,
         watch: Watch::new(limits),
         stop: stop.clone(),

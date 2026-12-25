@@ -1,5 +1,5 @@
-//! A short (causal depthwise) convolution's state advanced in place (`docs/plans/inkling-loop.md`,
-//! the short convolution as one op with its state in place).
+//! A short (causal depthwise) convolution's state advanced in place (`crates/tt-models/src/inkling/README.md`):
+//! the short convolution as one op with its state in place.
 //!
 //! A decode step's convolution reads its window `[state, x]` (a `cat`, `[n, past + t, c]`), takes
 //! its taps over it (the model's arithmetic, untouched), and leaves the window's last `past` rows
@@ -16,8 +16,8 @@ use burn_backend::{DType, TensorMetadata};
 
 use crate::tensor::{DramRef, TtTensor};
 
-/// Whether the state shift is written in place ([`set_conv_one_op`]): on (inkling-loop C8, kept
-/// 2026-12-09: -1.88% one card, -1.73% two); off only for gates' comparisons.
+/// Whether the state shift is written in place ([`set_conv_one_op`]): on (Inkling 2 Mini
+/// -1.88% one card, -1.73% two); off only for gates' comparisons.
 fn knob() -> &'static std::sync::atomic::AtomicBool {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     &ON
@@ -182,8 +182,8 @@ pub fn conv_state_shift<B: burn_backend::Backend>(
     ))
 }
 
-/// Whether a prompt chunk's short convolution runs as one op ([`causal_conv`]): on (track 3B of
-/// `docs/plans/l1-dataflow`); off only for gates' comparisons.
+/// Whether a prompt chunk's short convolution runs as one op ([`causal_conv`]): on; off
+/// only for gates' comparisons.
 fn conv_knob() -> &'static std::sync::atomic::AtomicBool {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     &ON

@@ -627,7 +627,7 @@ fn delta_wy_raw_on_tt_eager_and_traced() {
     });
 }
 
-/// A speculative pass (`docs/plans/qwen4-mtp.md`): a capture that owns the state commits one chunk to it
+/// A speculative pass (`crates/tt-models/src/qwen4/README.md`): a capture that owns the state commits one chunk to it
 /// (in place), then asks what a second chunk would say from there (`burn_tt::delta_wy_raw_from`). Two
 /// replays leave the state of the committed chunks alone, and both outputs, the eager op's bit for bit.
 /// The control: the second chunk by `delta_wy_raw`, which writes its state over the one committed.

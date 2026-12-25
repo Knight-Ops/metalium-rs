@@ -1,93 +1,93 @@
 # xtask
 
-Build tooling, run as `cargo xtask <task>` (alias in `.cargo/config.toml`). Dev-only
-and dependency-free: it shells out to `curl`, `sha256sum`, `rustfmt` and `cargo`.
-`cargo xtask` with no task prints the list.
+Build and test tooling, run as `cargo xtask <task>` (an alias in `.cargo/config.toml`). Development only and without
+dependencies: it shells out to `curl`, `sha256sum`, `rustfmt` and `cargo`. `cargo xtask` with no task lists them, and
+`--help` after a task that takes options describes them.
 
-## Tasks
+## Pinned inputs
+
+Every input is pinned in `PINS.toml` by revision and hash, checked on arrival and kept in `vendor/`. `--force` fetches
+again.
+
+| Task | Fetches |
+|---|---|
+| `fetch-ttsim` | This host's `libttsim_bh*.so`, for one, two and four chips. |
+| `fetch-spec` | The tt-isa-documentation tree: the generators and the specification oracles read it. |
+| `fetch-kmd` | tt-kmd's `ioctl.h`, the driver ABI that `tt-kmd` binds. |
+| `fetch-mnist` | MNIST, for `tt-mnist` and the training gates. |
+| `fetch-burn-tests` | Burn's backend tests, for `conformance`. |
+| `fetch-weights [--model NAME]` | Model weights and tokenizers into `vendor/weights/<name>/`. Without a name: `resnet18`, `vit-tiny`, `smollm2-135m`, `smollm2-1.7b-instruct` and the test `images`. Only by name: `qwen3.5-4b`, `nemotron-3.5-bolt-e4b`, `moss-image-base`, `inkling-2-mini`, `qwen4-35b-a3b`, `muse-glimmer-1.5`. |
+
+## Generators and checks
+
+With `--check` a generator fails if the committed file is stale, and writes nothing. CI runs the checks. Never edit an
+output.
+
+| Task | Output, or what it checks |
+|---|---|
+| `gen-cfg` | `crates/tt-isa/src/cfg/generated.rs`, from the pinned `cfg_defines.h`. |
+| `gen-isa` | `crates/tt-isa/src/isa/generated.rs`, from the specification's `Bits32.lua`, cross-checked against its syntax blocks, plus the measured Blackhole layouts in `src/gen_isa/Bits32_BH.lua`. |
+| `gen-burn-ops` | `crates/burn-tt/src/generated/ops.rs`: native dispatch for `OVERRIDDEN` in `src/gen_burn.rs`, a refusal for the rest, Burn's composing defaults left alone. |
+| `burn-coverage` | [`docs/guide/burn-op-coverage.md`](../docs/guide/burn-op-coverage.md). `--check` also fails on an unsupported method without a reason in `src/burn_coverage.rs`, or a stale one. |
+| `check-isa-sources` | Parses `Bits32.lua` and reports what it holds. |
+| `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, and every workspace crate is classified. |
+| `check-no-flex-in-backend` | `burn-tt` has no Flex dependency, its tests included. |
+
+## Running on cards
 
 | Task | What it does |
 |---|---|
-| `fetch-ttsim [--force]` | This host's pinned `libttsim_bh*.so`, `_x2*.so`, `_x4*.so` into `vendor/`, SHA-256 verified: x86-64 by name, aarch64 with the release's `_aarch64` suffix. |
-| `fetch-spec [--force]` | Pinned tt-isa-documentation tree into `vendor/`, verified by content digest. |
-| `fetch-kmd [--force]` | Pinned tt-kmd `ioctl.h` into `vendor/` (the driver ABI `tt-kmd` binds). |
-| `fetch-mnist [--force]` | MNIST into `vendor/mnist/`, decompressed and hash-verified. |
-| `fetch-weights [--model <name>] [--force]` | The model ladder's pretrained weights (`resnet18`, `vit-tiny`, `smollm2-135m`, `smollm2-1.7b-instruct`; `qwen3.5-4b`, `nemotron-3.5-bolt-e4b` and `moss-image-base` only when named; for the served models also `tokenizer.json`, `tokenizer_config.json` or `chat_template.jinja` and `generation_config.json`, which `crates/tt-serve` reads) and test images (`images`) into `vendor/weights/<name>/`, checked against the pinned length and SHA-256; `tt-models` reads them. |
-| `fetch-burn-tests [--force]` | Burn's own backend tests (`crates/burn-backend-tests/tests/` at the pinned tag) into `vendor/burn-backend-tests/`, verified by content digest. |
-| `gen-cfg [--check]` | `tt-isa/src/cfg/generated.rs` from the pinned `cfg_defines.h` (fetched if absent). |
-| `gen-isa [--check]` | `tt-isa/src/isa/generated.rs` from `Bits32.lua`, cross-checked against the spec's syntax blocks, plus the measured Blackhole layouts in `src/gen_isa/Bits32_BH.lua`. |
-| `gen-burn-ops [--check]` | `burn-tt/src/generated/ops.rs`: native dispatch for `OVERRIDDEN` in `src/gen_burn.rs`, explicit unsupported methods, and inherited composing Burn defaults. |
-| `burn-coverage [--check]` | `docs/plans/burn-op-coverage.md`: every Burn trait method as native, composed or unsupported, with a `[-]` reason for each unsupported one. `--check` fails on a missing or stale disposition. |
-| `check-no-flex-in-backend` | `burn-tt` must have no Flex dependency in its normal, build, or dev dependency graphs; external comparisons remain allowed. |
-| `check-isa-sources` | Parse `Bits32.lua` and report, generating nothing. |
-| `check-no-sim-in-ship` | `cargo tree` over every `SHIPPABLE` crate (`src/ship.rs`) must not reach `tt-ttsim` / `tt-ttsim-sys`; every workspace member must be `SHIPPABLE` or `DEV_ONLY`. |
-| `silicon [options]` | The silicon suite, one test per process. |
-| `conformance [options]` | Burn's own backend tests against `burn-tt` on ttsim, one test per process, compared with `crates/burn-tt-conformance/expected-failures.toml`; `--exact` runs the second profile, with exact matmul accumulation (`expected-failures-exact.toml`). See that crate's README. |
-| `bench [options]` | The firmware benchmarks on silicon, collected into `target/silicon/bench/`. |
-| `profile <command>` | Asks a profile a question, without a card: `ls` (what is here), `show` (where the time went), `top` (ops ranked), `op` (one op in full), `rows` (any of its TSV files, filtered; in place of `awk`). `cargo xtask profile --help`, and which one answers what: [profiling.md](../docs/learnings/profiling.md#start-here). |
-| `profile-diff <A dir> <B dir>` | Compares two profiles of one trace: what differs before and in a replay, op by op, with the rest named as not explained ([profiling.md](../docs/learnings/profiling.md)). |
-| `plan-score --plan <dir> --profile <dir>`, `--misses` | Sets a plan's estimates beside a profile's times by kind of op; `--misses` lists the changes whose estimates were wrong (`plan-misses.tsv`). |
-| `fw-size [--set <name>]... [--symbols] [--top <n>]` | Builds `crates/tt-firmware` in every shipped feature set (safe and `profile`) into `target/fw-size/` and prints each loaded image's bytes, slot and room (`dm_b`, `dm_nc`, `role_t0..2`), then the B mover's hot-path functions by address. The span comes from `sections.x`'s `__image_base`/`__image_limit` and `__bss_end`. Quote it for any firmware change: sizes move by tens of bytes with unrelated changes. |
+| `silicon` | The tests of `tt-tests`, `tt-mnist` and `burn-tt-conformance` on a card, one per process. |
+| `bench` | The benchmarks: `silicon` with `--release --include-ignored`, a 900 s limit and the `BENCH` selection in `src/silicon.rs` unless `--filter` is given. Each `BENCH {json}` line is collected into `target/silicon/bench/<stamp>.jsonl` and `.md`. |
+| `bench-diff <before.jsonl> <after.jsonl>` | Two collections side by side: the ratio, and whether it moved past its own spread. |
+| `conformance` | Burn's own backend tests, on ttsim or a card: [its README](../crates/burn-tt-conformance/README.md). |
+| `card-reset [--dry-run]` | Resets the cards the lock holds, in one `tt-smi` call. With both cards it then checks the Ethernet links and resets again, at most twice, if they are out of step. |
 
-`--check` fails if the committed file is stale instead of rewriting it. CI runs all
-three generators with `--check`. All pins are in `PINS.toml`.
+```bash
+cargo xtask silicon --release --device 0 --filter step28_division
+cargo xtask silicon --smoke --release --device 0
+```
 
-## `cargo xtask silicon`
-
-Builds `tt-tests` with `--features silicon` once, then runs each test binary
-directly, one test per process, single-threaded.
-
-| Option | Meaning |
+| Option of `silicon` | Meaning |
 |---|---|
-| `--device N\|all` | Card to run on (default 0, the validation target); `all` runs the selection on each card in turn, which only multi-card work and models too large for one card need. Passed as `TT_SILICON_DEVICE`. |
-| `--filter S` | Only tests whose `binary::test` name contains `S`; repeatable, run in filter order. |
-| `--smoke` | Adds the current `SMOKE` filters in `src/silicon.rs`, including native model regressions and step91–96 PRNG/BFP conversion, packed-product, propagation and mixed-training gates. |
-| `--include-ignored` | Also run `#[ignore]` probes. |
-| `--keep-going` | Do not stop at the first failure. |
-| `--feature NAME` | Also build `tt-tests` with this feature (repeatable), for opt-in experiments such as `ttinsn-experiment`. |
-| `--timeout-secs N` | Per-test wall-clock limit (default 120). The gates in `LONG` (`src/silicon.rs`), such as the 1.7B at its native context, get at least their own limit unless this is given. |
-| `--release` | Optimised build. Quote timings only from this. |
-| `--list` | Print the selection without touching a card. |
-| `--dry-run` | Build, select and check the card lock covers the job; stop before any card is touched. |
+| `--device N\|all` | The card (default 0). `all` runs the selection on each card in turn, which only multi-card work needs. |
+| `--filter S` | Tests whose `binary::test` name contains `S`; repeatable, run in that order. A filter that matches nothing fails the run. |
+| `--smoke` | Adds the `SMOKE` filters of `src/silicon.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
+| `--include-ignored` | Also runs `#[ignore]` probes. |
+| `--keep-going` | Continues after a failure. The default is to stop, because a failed gate may leave the card in a bad state. |
+| `--timeout-secs N` | The limit of a test (120 s). Without it, the gates in `LONG` have their own. |
+| `--feature NAME` | Also builds `tt-tests` with this feature; repeatable. |
+| `--profile` | Runs each test in profile mode, into `target/silicon/profile/<stamp>/<test>/chip<N>/`. |
+| `--release` | Quote timings only from this. |
+| `--list` | Prints the selection and touches no card. |
+| `--dry-run` | Builds, selects and checks the card lock, then stops. |
 
-The log, `target/silicon/<timestamp>.log`, is fsync'd after every line and stamped
-with `boot_id`; each test's output goes to `target/silicon/out/`. After a host
-crash, the last `START` without an `END` names the test that took it down, and a
-changed `boot_id` proves a reboot. A run stops at the first failure by default,
-because a failed gate may leave the card in a bad state.
-Background: [`docs/learnings/silicon-operating-notes.md`](../docs/learnings/silicon-operating-notes.md).
+**The log**, `target/silicon/<stamp>.log`, is fsync'd after every line and carries the host's `boot_id`; each test's
+output is in `target/silicon/out/`. After a crash, the last `START` without an `END` names the test that caused it,
+and a changed `boot_id` proves a reboot. The stamp is the run id that documents quote. More on handling cards:
+[silicon-operating-notes.md](../docs/learnings/silicon-operating-notes.md).
 
-**The card lock.** On a host whose cards are shared, `silicon` and `bench` run only under its card
-lock, which exports `TT_LOCK_CARD` (`0`, `1` or `all`) and `TT_LOCK_PCI` (the shared hosts'
-`tt-lock.sh 0|1|all cmd...`). Unset, they refuse any card job (a `--list` needs none). Under `0` or
-`1`, where the other card may be running another job, they refuse another `--device`, `--device all`,
-a `TT_TOPOLOGY` naming another card, and any selected test that opens both cards (by its binary or
-name: `TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in `src/silicon.rs`). A test the names miss is still
-refused where it opens the other card: `tt-kmd`, built with its dev-only `dev-lock` feature (tt-tests
-enables it; `check-no-sim-in-ship` refuses it in a shippable crate), will not open another `/dev/tenstorrent/N` under a
-single-card lock. `cargo xtask card-reset [--dry-run]` resets the lock's cards (`TT_LOCK_PCI`) and
-no other.
+**The card lock.** `silicon` and `bench` refuse to run without a lock on the cards they use, except to `--list`. A
+wrapper that takes the lock runs the command with `TT_LOCK_CARD` (`0`, `1` or `all`) and `TT_LOCK_PCI` (the PCI
+addresses, for `card-reset`) set. The wrapper is the host's own (`tt-lock.sh 0|1|all cmd...`), not part of this
+repository. Under `0` or `1` the other card may be busy, so xtask refuses another `--device`, `--device all`, a
+`TT_TOPOLOGY` that names the other card, and tests known to open both (`TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in
+`src/silicon.rs`). A test those names miss is refused when it opens the other card, by `tt-kmd`'s development feature
+`dev-lock`.
 
-## `cargo xtask bench`
+## Performance tools
 
-The benchmark preset of `cargo xtask silicon`: always `--release
---include-ignored`, a 900 s per-test limit unless `--timeout-secs` is given, and
-by default the `BENCH` selection in `src/silicon.rs`:
-- `silicon_bench_memory`: GDDR6 through the data mover, one tile and every tile, and tt-metal's adjacent-core
-  DRAM read gate (`gddr_adjacent_banks`). Its spans are the mover's stamps, so run it with `--feature profile`.
-- `silicon_bench_path`: B through T0/T1/T2, hop by hop, and real ops.
-- `silicon_eth_clock`: E1's cycle counter, gated alone.
-- `silicon_bench_eth`: one link, both links, both directions.
-- `silicon_perf::pcie_*`.
-- `bench_training` (`crates/tt-mnist/tests`): the `tt-mnist` binary's training as a user runs it (MNIST
-  784-128-10 and 784-512-256-10, the transformer), three runs each, beside burn-flex, each run's accuracy
-  and loss checked: the scoreboard's tt-mnist rows.
+None of these touches a card. How to use them is in [profiling.md](../docs/learnings/profiling.md).
 
-Every other `silicon` option applies; `--filter` replaces the default selection.
-The ignored BFP release benchmark is selected explicitly with
-`cargo xtask bench --device 0 --filter step94_bfp_storage::benchmark_resident_bfp_conversion_and_packed_product`.
-It validates outputs, uses two warmups/nine samples and reports host medians
-plus dataflow statistics for pack/unpack and direct packed matmul.
-Every `BENCH {json}` line the tests print is collected into
-`target/silicon/bench/<stamp>.jsonl` (one record per line, with its test) and
-`<stamp>.md` (a table). [`docs/learnings/performance-log.md`](../docs/learnings/performance-log.md) is built from one such run.
+| Task | What it answers |
+|---|---|
+| `profile ls\|show\|top\|op\|rows` | What a profile holds, where the time went, ops ranked, one op in full, filtered rows of its files. |
+| `profile-diff <A> <B>` | What changed between two profiles of the same trace, op by op. |
+| `pipeline-report <dir>` | A decode step's products unit against unit, from a `TT_PROFILE_DETAIL=pipeline` profile. |
+| `plan --filter <test>` | A model's traces built on dummy cards ([tt-dummy](../crates/tt-dummy/README.md)): each trace's ops, size and digest, into `target/plan/<run>/`. |
+| `plan-diff <before> <after>` | Two plans op by op, then in total. |
+| `plan-budget [--config NAME]` | Whether the traces of the configurations in `trace-budgets.tsv` stay within the limits there. |
+| `plan-fit --plan <dir> --profile <dir>` | A cost model fitted to a card's profile. |
+| `plan-estimate --cost <file> <plan>...` | Plans estimated with such a model, side by side. |
+| `plan-score --plan <dir> --profile <dir>` | How far a plan's estimates are from the card, by kind of op. `--misses` scores the changes in `plan-misses.tsv`, whose estimates were wrong. |
+| `fw-size` | Each firmware image's bytes, slot and room in every shipped feature set, and the B mover's hot-path functions. Quote it for a firmware change. |
