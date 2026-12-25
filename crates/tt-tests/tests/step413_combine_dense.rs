@@ -1,4 +1,4 @@
-//! The MoE combine as one op (`docs/plans/row-layout.md` Phase 2, stage 3):
+//! The MoE combine as one op (`docs/guide/mixture-of-experts.md`):
 //! `Session::combine_dense` sums, in pick order from the first, the rows each token's picks name
 //! in a product laid dense (`Session::matmul_grouped_dense`, `Session::dense_rows`). Per block of
 //! 32 tokens by up to `w` tile columns, B reads each pick's rows in one read a row into a row-major

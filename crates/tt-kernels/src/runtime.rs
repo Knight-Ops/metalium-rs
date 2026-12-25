@@ -291,8 +291,8 @@ pub enum RunError {
     /// The tile's reset never finished: these roles' threads take no
     /// instruction even after the backend pulse, every semaphore released and
     /// their `Src` banks fed (`session::unwedge_tile`). What else holds them is
-    /// unknown; a board reset clears it (`docs/completed-plans/hardware-coverage.md`, "Hazards
-    /// and known bugs").
+    /// unknown; a board reset clears it (`docs/learnings/isa-coverage.md`,
+    /// X5).
     Wedged {
         tile: (u8, u8),
         roles: Vec<Core>,

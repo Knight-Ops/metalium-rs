@@ -1,6 +1,6 @@
 //! A routed product: only the blocks of a weight that indices on the card name are read
 //! (`Session::matmul_routed`, `tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
-//! `docs/completed-plans/sparse-moe.md` phases 2-3): a mixture-of-experts layer's `gate`/`up` (the chosen
+//! `docs/guide/mixture-of-experts.md`): a mixture-of-experts layer's `gate`/`up` (the chosen
 //! column blocks of `[K, experts block]`) and its `down` (the chosen row blocks of
 //! `[experts block, N]`), inside the mover, from the router's top-k ids where they lie.
 //!
@@ -13,7 +13,7 @@
 //! - For FP32, BF16, BFP8 and BFP4 weights, interleaved and laid by column (the decode layout), at
 //!   HiFi4 and LoFi (`Fidelity::Lo`); the ids from rows 0, 5 and 17 of an ids tensor (its face-row offsets).
 //!
-//! - **Several rows at once** (`tensor::matmul_routed_rows`, `docs/plans/inkling-loop.md` C3): row
+//! - **Several rows at once** (`tensor::matmul_routed_rows`, `docs/guide/mixture-of-experts.md`): row
 //!   `i` of one op over `t` rows is bit for bit the one-row product of row `i` with its own ids row
 //!   (and the dense oracle), at 2, 5, 8 and 20 rows, rows sharing experts and the zero block; a
 //!   planned trace of a toy layer's three routed products replays new ids as fresh runs, each
@@ -439,7 +439,7 @@ fn rows_and_alone<T: tt_device::Transport>(
 }
 
 /// Several rows in one routed op (`Session::matmul_routed` of an `A` of `t` rows,
-/// `tensor::matmul_routed_rows`; `docs/plans/inkling-loop.md` C3): row `i` of the result is bit for
+/// `tensor::matmul_routed_rows`; `docs/guide/mixture-of-experts.md`): row `i` of the result is bit for
 /// bit the one-row product of `A`'s row `i` with ids row `row0 + i` (the same jobs), and the dense
 /// oracle's, in both modes, for FP32, BF16 and BFP8 weights, rows that choose the same experts and
 /// the zero block, at 2, 5 (ragged, across face-row 16 of the ids), 8 and 20 rows (results past row

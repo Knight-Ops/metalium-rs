@@ -1,4 +1,4 @@
-//! T1 of `docs/plans/tensor-parallelism.md`, dual-chip simulator: the E1
+//! The Ethernet layer (`docs/guide/multi-card.md`), dual-chip simulator: the E1
 //! mover's queue mode (`tt_isa::eth::mover::queue`), card-to-card transfers the
 //! device starts with no host write per transfer.
 //!
@@ -733,7 +733,7 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
 /// A list's entries and pieces share one region (`queue::fits`): one entry of
 /// 1,600 pieces, more than the old piece table's 1,024, moves every piece;
 /// a list whose pieces would run past the region is refused before it loads
-/// (a mesh trace's exchanges, `docs/plans/tensor-parallelism.md` T4).
+/// (a mesh trace's exchanges, `docs/guide/multi-card.md`).
 #[test]
 fn a_list_of_many_pieces_runs_and_one_past_the_region_is_refused() {
     use tt_isa::eth::mover::queue;
@@ -956,7 +956,7 @@ fn exchange_chain(
     Ok(w)
 }
 
-/// Stage 2 of F2's silicon run in one process, the way `silicon_bench_eth_hop`
+/// The hop bench's run in one process, the way `silicon_bench_eth_hop`
 /// drives it now: a two-link ping-pong, then the exchange chain at 4, 8, 16 and
 /// 64 KiB, fresh movers for each size, both credit words preset before the
 /// queues load. Every end's state is checked after each size (no error, every
@@ -1129,7 +1129,7 @@ fn an_ethernet_tiles_niu_is_refused_on_the_simulator() {
 }
 
 /// The E1s on NoC #1 (`Mover::start_on`, `queue::NOC`), off base firmware's
-/// NoC #0 (tt-metal-ethernet-review H1): the bench's exchange chain at 4 and
+/// NoC #0 (tt-metal-ethernet-review.md): the bench's exchange chain at 4 and
 /// 64 KiB, every end checked, each word one ahead of the rounds -- Tensix
 /// credit words read and added to over NoC #1, Tensix data both ways.
 #[test]

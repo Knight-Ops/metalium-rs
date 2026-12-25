@@ -636,7 +636,7 @@ pub mod mover {
     }
 
     /// Queue mode: transfers the *device* starts, with no host write per
-    /// transfer (`docs/plans/tensor-parallelism.md`, T1).
+    /// transfer (`docs/guide/multi-card.md`).
     ///
     /// The host loads a list of transfers into [`queue::LIST`] and sets
     /// [`queue::LEN`]. Transfer `n` (counting from 1, entry
@@ -685,7 +685,7 @@ pub mod mover {
         pub const ATOMIC_RETURN: u64 = M + 0x230;
         /// Where a remote doorbell's 16-byte unit lands when read.
         pub const POLL: u64 = M + 0x240;
-        /// Diagnostics (`docs/plans/tensor-parallelism.md`, the F2 stalls),
+        /// Diagnostics of an E1 that stopped,
         /// written by E1, read by `Mover::state`. The step the loop is in: a
         /// [`super::event`] code, 0 between steps.
         pub const PHASE: u64 = M + 0x250;
@@ -705,7 +705,7 @@ pub mod mover {
         /// starts: 0 NoC #0, 1 NoC #1. Base firmware on E0 uses NoC #0
         /// concurrently on Blackhole (tt-metal `active_erisc.cc:239-244`,
         /// `erisc_datamover_builder.hpp:250-253`), so a user E1 belongs on
-        /// NoC #1 (`docs/learnings/tt-metal-ethernet-review.md` H1).
+        /// NoC #1 (`docs/learnings/tt-metal-ethernet-review.md`).
         pub const NOC: u64 = M + 0x268;
         /// Nonzero: finish the step in hand, issue no more requests, set
         /// [`QUIESCED`] and keep only the heartbeat. The host asks before it
@@ -823,7 +823,7 @@ pub mod mover {
         }
     }
 
-    /// Ring mode (`docs/proposals/zero-copy.md` Z1): `channel::Ring`'s slots
+    /// Ring mode (`docs/guide/multi-card.md`): `channel::Ring`'s slots
     /// in E1's L1, pipelined. A **TX ring** sends pages `k = 0, 1, ...` from
     /// [`ring::TX_SLOTS`] slot `k % depth`; its partner's **RX ring** lands
     /// them in [`ring::RX_SLOTS`] slot `k % depth` and writes each out to its
@@ -898,7 +898,7 @@ pub mod mover {
         pub const RX_ENTRY_AT: u64 = M + 0x2F0;
         pub const RX_PIECE_AT: u64 = M + 0x2F4;
         pub const RX_PIECE_N: u64 = M + 0x2F8;
-        /// The meter (`docs/plans/tensor-parallelism.md`, Z1's silicon run),
+        /// The ring meter (`silicon_bench_eth_ring`),
         /// counted by E1 from its start: loop passes in which the receiver
         /// had records seen but not landed because the RX queue still had
         /// writes outstanding (`mover::LANDING_WAIT`), and passes in which

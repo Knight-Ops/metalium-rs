@@ -1,5 +1,5 @@
 //! Diagnostics behind the `MOVDBGA2D` / `MOVA2D` increment-1 `AddrMod` finding
-//! (`hardware-coverage.md`, `MOVDBGA2D`), which is now explained and encoded in
+//! (`isa-coverage.md`, `MOVDBGA2D`), which is now explained and encoded in
 //! `tt_isa::matrix::debug::model`; kept as the evidence. **These assert nothing.**
 //! Each silicon test runs a handful of tiny programs and prints what the hardware
 //! did, decoded as "row r holds source row s", so the evidence can be read without

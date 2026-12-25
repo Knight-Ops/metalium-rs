@@ -277,7 +277,7 @@ impl Backend for TtBackend {
         match dtype {
             DType::F32 | DType::BF16 => DTypeUsage::general() | DTypeUsage::Accelerated,
             // Int arithmetic is native (wrapping ALU, comparisons, reductions:
-            // burn-op-notes S5/D3), so I32 can be a default dtype
+            // docs/guide/burn-op-notes.md), so I32 can be a default dtype
             // (`set_default_dtypes`, which Burn's own backend tests call). Not
             // `Accelerated`: there is no int matmul.
             DType::I32 | DType::Bool(_) => DTypeUsage::general(),

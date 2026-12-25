@@ -374,7 +374,7 @@ pub fn dense_experts<B: Backend>(
 
 /// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
 /// row's experts stream once a row. 32, a page's picks: at 32-row chunks the grouped form is 7.1%
-/// faster end to end (slice 9, runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
+/// faster end to end (runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
 /// that compare the two forms.
 pub const GROUPED_ROWS: usize = 32;
 
@@ -395,9 +395,9 @@ pub fn set_grouped_rows(rows: usize) {
 /// `0`: the layout's zero block; `usize::MAX`: none.
 static SKIP_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The block from which [`grouped_experts`]' pages read nothing (`docs/plans/operand-reuse.md`
-/// R1), process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
-/// every page read, as slice 9 first did (a halves layout only: with no zero block an unused page
+/// The block from which [`grouped_experts`]' pages read nothing (`docs/guide/mixture-of-experts.md`),
+/// process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
+/// every page read (a halves layout only: with no zero block an unused page
 /// names no block, so it is skipped whatever this says); any other block, a negative control
 /// (**results wrong**: the pages of every expert from it on are taken as unused).
 #[doc(hidden)]
@@ -405,8 +405,8 @@ pub fn probe_skip_from(block: Option<usize>) {
     SKIP_FROM.store(block.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A prompt chunk's routed experts **grouped by expert** (slice 9,
-/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`; ADR 0008's performance contract):
+/// A prompt chunk's routed experts **grouped by expert**
+/// (`docs/guide/mixture-of-experts.md`; ADR 0008's performance contract):
 /// the card counts each expert's picks and lays them in pages of up to 32
 /// (`burn_tt::route_pages`); each page gathers its tokens' rows of `x` and streams its expert's
 /// `gate`, `up` and `down` once for them all (`burn_tt::matmul_grouped`), where the routed form
@@ -500,7 +500,7 @@ fn grouped_experts_inner<B: Backend>(
     drop(s);
     let s = section("down");
     // One card's experts, not the halves' oracle: `down` writes its rows laid dense and each pick
-    // is read from there in one piece (`docs/plans/row-layout.md` Phase 2), the same rows and the
+    // is read from there in one piece (`docs/guide/mixture-of-experts.md`), the same rows and the
     // same adds in the same order, so the same bits.
     if cards < 2 && !layout.halves() && dense_combine() {
         let d = burn_tt::matmul_grouped_dense(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
@@ -576,8 +576,8 @@ pub fn probe_dense_combine(on: bool) {
 static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
-/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on, kept on 2026-12-09
-/// (`docs/plans/inkling-vertical-slice.md` 7: -1.67% one card, -1.79% two). Off only through
+/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on
+/// (`docs/learnings/performance-log.md`: Inkling 2 Mini -1.67% one card; two -1.79%). Off only through
 /// [`probe_moe_joined`], for gates that compare the two forms.
 pub fn moe_joined() -> bool {
     JOINED.load(std::sync::atomic::Ordering::Relaxed) != 1

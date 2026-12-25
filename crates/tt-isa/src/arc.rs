@@ -181,7 +181,7 @@ pub mod tag {
     /// printing it in case a later firmware fills it in.
     pub const HARVESTING_STATE: u16 = 4;
     /// Firmware heartbeat counter; changes while the ARC is alive
-    /// (`docs/sysfs-attributes.md:68`).
+    /// (tt-kmd's own `sysfs-attributes.md`, line 68).
     pub const TIMER_HEARTBEAT: u16 = 32;
 }
 

@@ -10,7 +10,7 @@
 //! one entry's end and the next's begin are the loop's own work (chunk fetch, patch, drain, entry
 //! decode), the entries' spans are what each op costs, and `KICK` to `ROLES_DONE` is compute.
 //!
-//! The probe is a baseline for the trace hot path (`docs/plans`: single-digit microseconds an op):
+//! The probe is a baseline for the trace hot path (the goal: single-digit microseconds an op):
 //! what the control overhead of a replay is, against the work it carries. Each replay is stamped
 //! (~12 cycles an event); the host-timed replay without stamps is printed beside it so the
 //! perturbation shows.
@@ -500,7 +500,7 @@ fn chain_of(s: &mut Card, n: usize, cols: usize, matmul: bool) -> TraceId {
 }
 
 /// What one more op costs a replay, against how many tiles the session has open and how many of
-/// them the op runs on (`docs/completed-plans/replay-fixed-cost.md`, P0): host-timed replays of captured
+/// them the op runs on (`docs/guide/traced-execution.md`): host-timed replays of captured
 /// chains of 16 and 64 ops, unstamped, the slope between them the cost an op. Each captured op
 /// ends in a barrier every open unit reaches, so an op on one unit of many shows what the barrier
 /// alone costs. `SWEEP_TILES` (default `1,8,32,all`) picks the session sizes.
@@ -608,7 +608,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// The replay's start against the units a trace runs on (roadmap W9, `docs/plans/replay-start.md`):
+/// The replay's start against the units a trace runs on (`docs/guide/traced-execution.md`, "Replay"):
 /// a trace of one `relu` of a tile a unit, replayed back to back (no catch-up), and replayed right
 /// after a trace on two units, unsynced (every other unit catches up), each timed as its issue (`Session::replay`
 /// returning), the host stages inside it, and its sync. With firmware that stamps

@@ -1,5 +1,5 @@
 //! The Gated DeltaNet's delta rule chunkwise: the in-order part of its WY form, a 32-row block at a
-//! time, as one op (`docs/plans/compute-bound-prefill.md`, Q3). Each value head's recurrent state
+//! time, as one op (`docs/learnings/prefill-prior-art.md`, section 1). Each value head's recurrent state
 //! is read into L1 once, carried through every block of the chunk there, and written back once, as
 //! [`crate::delta_rule`] carries it through tokens.
 //!

@@ -1,5 +1,5 @@
 //! A grouped product reads a weight laid by column a column's piece a request, and a page's id once
-//! (`docs/plans/operand-reuse.md` §4.3; `tensor::matmul_grouped`). A weight laid any other way is
+//! (`docs/guide/mixture-of-experts.md`; `tensor::matmul_grouped`). A weight laid any other way is
 //! read a tile a request and the id once a job, as before, so the same weight stored both ways
 //! compares the two readings.
 //!

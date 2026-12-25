@@ -1,4 +1,4 @@
-//! Roadmap W1, native BF16 arithmetic (`docs/plans/tt-metal-parity.md` §5 W1; ADR 0006).
+//! Native BF16 arithmetic, the performance contract's element-wise ops (ADR 0006).
 //!
 //! A native BF16 op must compute what today's composition computes. That composition widens each
 //! BF16 operand on Tensix (`Session::bf16_to_f32`, SrcA -> MOVA2D), runs the F32 op, and narrows

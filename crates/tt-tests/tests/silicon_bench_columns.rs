@@ -1,4 +1,4 @@
-//! The eager half of Phase C1's bound (`docs/plans/decode-bytes-in-flight.md`, rule 1): products
+//! The eager half of the by-column layout's bound (`docs/guide/storage-formats.md`): products
 //! over a weight laid by column (`Session::set_column_weights`) against the same weight
 //! interleaved, in one process, ABBA (interleaved / by column / by column / interleaved).
 //!

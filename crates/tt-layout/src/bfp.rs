@@ -4,7 +4,7 @@
 //!
 //! The semantics are the packer's as measured on both cards (`step92_bfp_formats`, against an
 //! independent f64 oracle; `step94_bfp_storage` for the resident conversion,
-//! `docs/learnings/silicon-operating-notes.md`, "BFP and PRNG characterization"):
+//! `docs/learnings/silicon-operating-notes.md`, "Block-float formats"):
 //!
 //! - each value is truncated to BF16 (its low 16 bits dropped);
 //! - each group of 16 consecutive datums (a face row) shares the largest raw exponent of its

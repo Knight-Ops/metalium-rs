@@ -1,44 +1,39 @@
 # tt-firmware-images
 
-The baby RISC-V firmware images, built from `crates/tt-firmware` and embedded as
-byte arrays. Shippable, `no_std`, depends only on `tt-isa`. It exists so a backend
-gets the role images from a crate it can depend on, not from the test harness.
+The baby RISC-V firmware, built from `crates/tt-firmware`, checked, and embedded as byte arrays. Shippable, `no_std`,
+depends only on `tt-isa`. A backend takes its images from here, never from the test harness.
 
-## What it exports
+## Exports
 
-| Item | Image |
+`Image` is `(Core, &[u8], load address)`. `entry(name)` gives an image's linked entry point, so that a test can hold it
+to the address it is loaded at.
+
+| Item | What it is |
 |---|---|
-| `ROLES: [Image; 3]` | Unpack (T0), math (T1), pack (T2), each in its slot of `tt_isa::l1::roles`. What `tt_kernels::runtime` and `Session` load. |
-| `DM_B: Image` | The RISCV B data mover, loaded at `tt_isa::dm::IMAGE_BASE` (L1 offset 0). |
-| `ETH_E1` | The Ethernet E1 mover, loaded at `tt_isa::eth::E1_IMAGE`. |
-| `CORPUS`, `CORPUS_T0` | The single-thread program runner for T1 (ttsim) and T0 (silicon). |
-| `HEARTBEAT`, `SFPU_MUL` | Bring-up gate images, loaded at `LOAD_ADDRESS`. |
-| `PRNG_SEED` | Step91 direct RISC-V seed-store diagnostic on T1, loaded at `LOAD_ADDRESS`; includes a conservative settling interval and lane snapshots. |
+| `ROLES` | The unpack, math and pack runners, each in its slot of `tt_isa::l1::roles` |
+| `DM_B`, `DM_NC` | The reader and the writer. `Session::enable_dram` takes both |
+| `ETH_E1` | The Ethernet tile's mover, loaded at `tt_isa::eth::E1_IMAGE` |
+| `GUARDED_ROLES` | Role runners with a deadline on blocking instructions, for the gates in `tt_kernels::atomics` |
+| `CORPUS`, `CORPUS_T0` | One-thread program runners for the simulator (T1) and for silicon (T0) |
+| `HEARTBEAT`, `SFPU_MUL`, `PRNG_SEED`, `NC_PROBE`, `NOC_PROBE_B`, `READ_LOOP_B`, `TAG_SEARCH_B`, `ICACHE_*` | Probe images for single gates |
 
-`Image` is `(Core, &[u8], load address)`. The ELF entry points are recorded at build
-time so each image can be checked against the core it is loaded for.
+What each program does is in the [tt-firmware README](../tt-firmware/README.md).
 
 ## Build
 
-Automatic: `build.rs` runs a nested `cargo build --release --target
-riscv32im-unknown-none-elf` in `crates/tt-firmware`, with its own target dir under
-`OUT_DIR` and the parent's `CARGO_*`/`RUSTFLAGS` stripped. Then, with `llvm-objcopy`
-and `llvm-objdump` from `llvm-tools`, it extracts each image and disassembles it.
+`build.rs` runs a nested `cargo build --release` in `crates/tt-firmware`, with its own target directory and the parent's
+Cargo settings removed, then extracts and disassembles each image with `llvm-objcopy` and `llvm-objdump`. It needs the
+`riscv32im-unknown-none-elf` target and the `llvm-tools` component; `rust-toolchain.toml` lists both.
 
-Needs the `riscv32im-unknown-none-elf` target and the `llvm-tools` component (both
-in `rust-toolchain.toml`).
+| Feature | What it does |
+|---|---|
+| `profile` | Images that can stamp their work, for the profile mode, and two probe images |
+| `ttinsn-experiment` | The `.ttinsn` experiment image |
 
-## Gotchas
+## Rules
 
-- **The instruction-set gate is a correctness gate.** `build.rs` fails the build on
-  any instruction Blackhole lacks or gets wrong: compressed, `lr`/`sc`, `fdiv`,
-  `fsqrt`, the `fmadd` family, `fence.i`, `pause` (`fence w, 0`), any `fence`
-  ordering outside the allowed four, and anything that disassembles as `<unknown>`. There is no illegal-instruction
-  trap on these cores.
-- Rebuilds are driven by per-file `rerun-if-changed` over `tt-firmware` and `tt-isa`
-  sources. A firmware edit that does not rebuild is a bug here.
-
-## Features
-
-`profile` builds images that can stamp their work for the profile mode. `ttinsn-experiment` adds the `.ttinsn` experiment
-image. (`fast-reads` and `encoded-guard`, the B mover that ran host-encoded reads, were deleted on 2026-11-28.)
+- **The instruction check is a correctness gate.** These cores have no illegal-instruction trap, so `build.rs` fails on
+  anything they lack or get wrong: compressed instructions, `lr` and `sc`, every floating-point instruction, `fence.i`,
+  `pause` and unlisted `fence` orderings, data directives in code, and whatever the disassembler cannot decode.
+- The check cannot see code written at run time. `tt_isa::ttinsn::validate` is the gate for that.
+- Rebuilds follow each source file of `tt-firmware` and `tt-isa`. A firmware edit that does not rebuild is a bug here.
