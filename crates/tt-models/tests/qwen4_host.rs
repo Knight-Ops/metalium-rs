@@ -4,7 +4,7 @@
 //! These need the weights: `cargo xtask fetch-weights --model qwen4-35b-a3b` (60.2 GB), then
 //! `cargo test -p tt-models --features tt-models/weights --test qwen4_host`.
 
-use burn::tensor::{DType, Tensor};
+use burn::tensor::{DType, Int, Tensor};
 use burn_flex::{Flex, FlexDevice};
 use tt_models::generate::EagerDecoder;
 use tt_models::llama::Precision;
@@ -667,3 +667,252 @@ fn four_layers_select_keys_as_the_reference_does_at_the_checkpoints_budget() {
     );
     assert!(worst < 4e-4, "{worst}");
 }
+
+/// The multi-token-prediction layer loads completely and reproduces `transformers`' layer behind
+/// vLLM's sum (`reference/qwen4_mtp_reference.py`): on streams made of the token table, each row's
+/// five largest logits, and those of a second step on its own streams and guess. The control:
+/// another row's streams, whose guesses the reference prints too.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_mtp_layer_guesses_as_the_reference_does() {
+    use tt_models::generate::FixedShapeCache;
+    use tt_models::pipeline::Enter;
+    use tt_models::qwen4::mtp::Mtp;
+    const IDS: [i32; 21] = [
+        9707, 11, 1246, 525, 498, 3351, 30, 358, 1079, 14589, 369, 279, 9104, 311, 2525, 705, 323,
+        1221, 582, 646, 728,
+    ];
+    let _pages = pages();
+    let dev = FlexDevice;
+    let cfg = QWEN4_35B_A3B;
+    let (mtp, loaded) = Mtp::<Flex>::pretrained(
+        &cfg,
+        QWEN4_35B_A3B_MODEL,
+        &QWEN4_35B_A3B_FILES,
+        Precision::F32,
+        &dev,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // Two norms, two projections, the attention's 6 and its indexer's 3, two reads of 4, the router,
+    // the shared expert's 3 and its gate, the mixer's read of 3, the token table and the head.
+    assert_eq!(loaded.applied, 4 + 9 + 8 + 5 + 3 + 2, "{loaded:?}");
+    let left = |n: &String| !n.starts_with("mtp.") || n.contains(".mlp.experts.");
+    assert!(loaded.ignored.iter().all(left), "{:?}", loaded.ignored);
+
+    let n = IDS.len() - 1;
+    let ids = |t: Vec<i32>| {
+        let len = t.len();
+        Tensor::<Flex, 1, Int>::from_ints(&t[..], &dev).reshape([1, len])
+    };
+    let at = |p: usize| Tensor::<Flex, 1, Int>::from_ints([p as i32], &dev);
+    let streams = |shift: usize| {
+        let of = |s: usize| {
+            let row = |t: usize| IDS[((t + n - shift) % n + 5 * s) % n];
+            let rows = mtp.embedded(ids((0..n).map(row).collect()));
+            rows.mul_scalar((s + 1) as f64)
+        };
+        Tensor::cat((0..cfg.hc_count).map(of).collect(), 1)
+    };
+    let top5 = |row: &[f32]| -> Vec<(usize, f32)> {
+        let mut order: Vec<usize> = (0..row.len()).collect();
+        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+        order[..5].iter().map(|&i| (i, row[i])).collect()
+    };
+    let len = 64;
+    let mut worst = 0f32;
+    let mut same = |got: &[f32], want: &[(usize, f32); 5], what: &str| {
+        let got = top5(got);
+        for (&(i, x), &(j, y)) in got.iter().zip(want) {
+            assert!(i == j && close(x, y), "{what}: {got:?} vs {want:?}");
+            worst = worst.max((x - y).abs());
+        }
+    };
+    let run = |streams: Tensor<Flex, 2>, next: Vec<i32>, from: usize, cache: &mut _| {
+        let x = mtp.fused(streams, ids(next));
+        let pass = mtp
+            .layer()
+            .held_pass(Enter::Streams(x), at(from), None, len, cache);
+        FixedShapeCache::<Flex>::set_state(cache, pass.state);
+        (values(pass.out), pass.streams.expect("the last layer's"))
+    };
+    let mut cache = mtp.layer().fixed_cache(len, DType::F32, &dev);
+    let vocab = cfg.mixer.vocab;
+    let (logits, own) = run(streams(0), IDS[1..].to_vec(), 0, &mut cache);
+    for (t, want) in MTP_TOP5.iter().enumerate() {
+        same(&logits[t * vocab..][..vocab], want, &format!("row {t}"));
+    }
+    let guess = top5(&logits[(n - 1) * vocab..])[0].0 as i32;
+    let (second, _) = run(own.narrow(0, n - 1, 1), vec![guess], n, &mut cache);
+    same(&second, &MTP_SECOND, "the second step");
+
+    let mut cache = mtp.layer().fixed_cache(len, DType::F32, &dev);
+    let (moved, _) = run(streams(1), IDS[1..].to_vec(), 0, &mut cache);
+    same(
+        &moved[(n - 1) * vocab..],
+        &MTP_CONTROL,
+        "another row's streams",
+    );
+    assert_ne!(MTP_CONTROL[0].0, MTP_TOP5[n - 1][0].0);
+    eprintln!("the largest difference: {worst:e}");
+}
+
+/// `reference/qwen4_mtp_reference.py`: each row's five largest logits.
+const MTP_TOP5: [[(usize, f32); 5]; 20] = [
+    [
+        (11, 12.5807),
+        (999, 11.9449),
+        (3966, 10.6453),
+        (310, 10.6394),
+        (2357, 10.505),
+    ],
+    [
+        (3018, 10.6346),
+        (310, 10.2716),
+        (364, 9.5141),
+        (854, 8.748),
+        (222678, 8.678),
+    ],
+    [
+        (8502, 7.0801),
+        (94793, 5.9677),
+        (43948, 5.9652),
+        (88554, 5.9477),
+        (32678, 5.8937),
+    ],
+    [
+        (11, 10.2053),
+        (2095, 7.9141),
+        (33, 7.7715),
+        (16, 7.3378),
+        (21, 7.3296),
+    ],
+    [
+        (11, 10.9169),
+        (813, 10.1691),
+        (97913, 10.1099),
+        (20, 9.9676),
+        (19, 9.8773),
+    ],
+    [
+        (220, 13.0849),
+        (11, 12.6724),
+        (9616, 11.3686),
+        (535, 11.1761),
+        (18, 11.1393),
+    ],
+    [
+        (6550, 12.5605),
+        (69, 12.5145),
+        (7320, 12.157),
+        (26619, 11.6739),
+        (82216, 11.4733),
+    ],
+    [
+        (2095, 9.8947),
+        (32, 9.1858),
+        (1743, 8.8476),
+        (1643, 8.4661),
+        (15121, 8.4415),
+    ],
+    [
+        (415, 5.6434),
+        (184973, 5.6258),
+        (161090, 5.453),
+        (185891, 5.4288),
+        (9227, 5.42),
+    ],
+    [
+        (264, 9.7607),
+        (279, 9.4899),
+        (2128, 9.0165),
+        (318, 8.71),
+        (3627, 8.5853),
+    ],
+    [
+        (30, 9.6449),
+        (32, 8.9643),
+        (33, 8.5435),
+        (3296, 8.2219),
+        (220, 7.9823),
+    ],
+    [
+        (220, 16.7383),
+        (264, 13.3939),
+        (279, 11.9294),
+        (198, 11.8675),
+        (449, 11.5759),
+    ],
+    [
+        (11, 13.6763),
+        (220, 11.3675),
+        (310, 10.7073),
+        (357, 10.2672),
+        (999, 10.2426),
+    ],
+    [
+        (9, 12.5488),
+        (82, 10.9039),
+        (64, 9.8604),
+        (2818, 9.7363),
+        (1082, 9.7325),
+    ],
+    [
+        (64, 9.901),
+        (1619, 8.9723),
+        (70, 8.8956),
+        (69, 8.8877),
+        (30, 8.7042),
+    ],
+    [
+        (22, 11.3877),
+        (11, 11.257),
+        (264, 11.0185),
+        (220, 10.9295),
+        (43, 10.8449),
+    ],
+    [
+        (79, 10.207),
+        (1815, 9.8129),
+        (70, 9.506),
+        (83, 9.4863),
+        (16, 9.3441),
+    ],
+    [
+        (264, 9.7796),
+        (303, 9.6181),
+        (30, 8.9259),
+        (2779, 8.4377),
+        (220, 8.4338),
+    ],
+    [
+        (2818, 9.5497),
+        (332, 8.2906),
+        (102486, 7.7585),
+        (11242, 7.7487),
+        (3, 7.7229),
+    ],
+    [
+        (11, 13.3025),
+        (5205, 12.5214),
+        (220, 12.0652),
+        (3709, 11.4234),
+        (310, 11.0335),
+    ],
+];
+const MTP_SECOND: [(usize, f32); 5] = [
+    (3709, 11.4304),
+    (220, 10.8056),
+    (2018, 10.3692),
+    (264, 10.1829),
+    (449, 10.1271),
+];
+const MTP_CONTROL: [(usize, f32); 5] = [
+    (32, 7.6584),
+    (15, 7.3703),
+    (17, 7.2921),
+    (19, 7.1533),
+    (21, 7.0173),
+];

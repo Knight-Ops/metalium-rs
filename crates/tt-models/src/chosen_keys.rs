@@ -27,6 +27,8 @@
 //! cache's length.
 
 use burn::tensor::backend::Backend;
+use burn::tensor::module::attention;
+use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, Int, Tensor};
 
 use crate::kv_cache::CacheLayout;
@@ -37,6 +39,35 @@ const TILE: usize = 32;
 /// The widest axis a backend's sort is asked to take ([`kth_largest`]): the card's
 /// (`tt_kernels::sfpu::sort::MAX_AXIS`).
 const SORT_AXIS: usize = 1024;
+
+/// The most rows whose chosen blocks are written and read a row at a time, as a step's are
+/// ([`ChosenKeys::attend_by_row`]), and not by one op (`burn_tt::attention_chosen`). That op gives
+/// each row to one unit, which reads all its blocks: right for a chunk, whose rows fill the grid, but
+/// three rows took 1.15 ms a layer on three units (`1798146028`), where a step's gather and attention
+/// spread one row's over the grid in some 0.1. It also shares the step's programs, which a long
+/// context's traces have little room beside.
+pub(crate) const BY_ROW: usize = 4;
+
+/// `softmax(q K^T / sqrt(d), masked) V`, the backend's. A narrower cache is read as it lies where its
+/// attention takes it (`burn_tt::attention_wide`), else widened.
+pub(crate) fn composed<B: Backend>(
+    q: Tensor<B, 4>,
+    keys: Tensor<B, 4>,
+    values: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
+) -> Tensor<B, 4> {
+    let (keys, values) = if keys.dtype() == q.dtype() || burn_tt::attention_wide::<B>() {
+        (keys, values)
+    } else {
+        (keys.cast(q.dtype()), values.cast(q.dtype()))
+    };
+    let options = AttentionModuleOptions {
+        scale: None,
+        softcap: None,
+        is_causal: false,
+    };
+    attention(q, keys, values, Some(mask), None, options)
+}
 
 /// What a pass's queries fix of their choices in every layer ([module](self)): a step's one, or a
 /// chunk's, a position a row.
@@ -125,6 +156,16 @@ impl<B: Backend> ChosenKeys<B> {
         self.skip.clone().reshape([1, 1, 1, self.rows()])
     }
 
+    /// Query `p` of these alone.
+    pub fn query(&self, p: usize) -> Self {
+        Self {
+            whole: self.whole.clone().narrow(0, p, 1),
+            tail: self.tail.clone().narrow(0, p, 1),
+            skip: self.skip.clone().narrow(0, p, 1),
+            ..*self
+        }
+    }
+
     /// The blocks each query with `scores` (`[t, blocks]`, higher is better) attends to, `[t, rows /
     /// block]`: the `k` best of its whole blocks, of equals the earliest, in the cache's order, then
     /// its own. Scores of the blocks it does not see whole are not read.
@@ -170,6 +211,33 @@ impl<B: Backend> ChosenKeys<B> {
                     .reshape([1, kv, rows, d])
             }
         }
+    }
+
+    /// Each query's attention to the blocks it chose (`ids`, [`Self::choose`]) of a layer's keys and
+    /// values, one query after another as a step's ([`BY_ROW`]): `burn_tt::attention_chosen`'s result
+    /// for `q` as it takes it, `[1, kv, per t, d]` (a key/value head's query heads one after another,
+    /// `t` rows each).
+    pub fn attend_by_row(
+        &self,
+        layout: CacheLayout,
+        q: Tensor<B, 4>,
+        [k, v]: [&Tensor<B, 4>; 2],
+        ids: &Tensor<B, 2, Int>,
+    ) -> Tensor<B, 4> {
+        let ([_, kv, rows, d], [t, _]) = (q.dims(), ids.dims());
+        let per = rows / t;
+        let q = q.reshape([kv * per, t, d]);
+        let each = (0..t).map(|p| {
+            let (row, ids) = (self.query(p), ids.clone().narrow(0, p, 1));
+            composed(
+                q.clone().narrow(1, p, 1).reshape([1, kv, per, d]),
+                row.gather(layout, k.clone(), &ids),
+                row.gather(layout, v.clone(), &ids),
+                row.skip(),
+            )
+            .reshape([kv * per, 1, d])
+        });
+        Tensor::cat(each.collect(), 1).reshape([1, kv, rows, d])
     }
 
     fn select(&self, table: Tensor<B, 2>, ids: Tensor<B, 1, Int>) -> Tensor<B, 2> {
@@ -455,6 +523,12 @@ mod tests {
         // As the gathered rows' bound above: some 50 terms.
         let bound = 2.0 * 64.0 * 2f32.powi(-24) * 2.0;
         assert!(far(&ids) <= bound, "{}", far(&ids));
+        // A row at a time, the same.
+        let cache = [laid(keys.clone()), laid(values.clone())];
+        let layout = CacheLayout::for_chosen_blocks(kv, d, block);
+        let by_row = chunk.attend_by_row(layout, q.clone(), [&cache[0], &cache[1]], &ids);
+        let off = (by_row - whole.clone()).abs().max().into_scalar();
+        assert!(off <= bound, "a row at a time: {off}");
         assert!(far(&ids.roll(&[1], &[0])) > 1000.0 * bound, "the control");
     }
 

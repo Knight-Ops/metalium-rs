@@ -177,7 +177,9 @@ fn step<B: Backend>(
         (Kind::Residual, Probe::Model) => {
             short_conv::residual(x, state, taps, None, ((kernel + 1) as f64).sqrt(), None)
         }
-        (Kind::Silu, Probe::Model) => short_conv::silu(x, state, taps, None),
+        (Kind::Silu, Probe::Model) => {
+            short_conv::silu(x, state, taps, &short_conv::After::Advanced)
+        }
         _ => {
             let w = short_conv::window(state, x);
             let y = if t == 1 {
@@ -659,7 +661,12 @@ fn block_step<B: Backend>(
             short_conv::residual(p(a, &products[3]), sm, taps[3].clone(), None, scale, None)
         }
         Block::DeltaNet => {
-            let mixed = short_conv::silu(p(x, &products[0]), &mut states[0], taps[0].clone(), None);
+            let mixed = short_conv::silu(
+                p(x, &products[0]),
+                &mut states[0],
+                taps[0].clone(),
+                &short_conv::After::Advanced,
+            );
             let q = mixed.clone().narrow(2, 0, 512);
             let k = mixed.narrow(2, 512, 512);
             p(q * k, &products[1])

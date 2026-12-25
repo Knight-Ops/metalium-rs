@@ -729,6 +729,98 @@ pub const fn wait_for_matrix(before: Before) -> Result<Instruction, EncodeError>
     stallwait(block::MATRIX | before.0, cond::MATRIX_BUSY)
 }
 
+/// CFGSHIFTMASK ALU operations, in specification order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ConfigOperation {
+    Or,
+    And,
+    Xor,
+    Add,
+    OrNot,
+    AndNot,
+    XorNot,
+    Sub,
+}
+/// Replace clears the rotated mask before applying the ALU operation;
+/// Preserve applies the operation directly to the existing destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum MaskMode {
+    Replace,
+    Preserve,
+}
+/// Scratch words are global across banks. CurrentThread selects slot 0/1/2
+/// by issuing thread, not a bank-local value. Serialize shared scratch use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Scratch {
+    Slot0,
+    Slot1,
+    Slot2,
+    CurrentThread,
+}
+
+/// Read a whole Config word from the issuing thread's selected bank.
+/// The wait blocks every subsequent consumer until the Configuration Unit retires.
+/// This accepts word indices, never ThreadConfig fields.
+pub fn read_word(result_gpr: u32, addr32: u16) -> Result<[Instruction; 2], EncodeError> {
+    check_gpr(result_gpr)?;
+    if u32::from(addr32) >= CONFIG_INDEX_LIMIT {
+        return Err(EncodeError::ConfigIndexOutOfBounds {
+            index: addr32.into(),
+        });
+    }
+    Ok([
+        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::from_isa)?,
+        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
+    ])
+}
+
+/// Mutate only scratch words or THCON_SEC0/1_REG3_Base_address.
+/// Drain active unpackers before changing base addresses. Scratch is shared
+/// across both banks and all threads, so callers must serialize its use.
+/// Width is 1–32 bits; rotation is a right rotation of 0–31 bits.
+pub fn modify_word(
+    target: u16,
+    scratch: Scratch,
+    operation: ConfigOperation,
+    mask_mode: MaskMode,
+    width: u32,
+    rotation: u32,
+) -> Result<[Instruction; 2], EncodeError> {
+    use crate::cfg::generated::{global, thcon};
+    if ![
+        global::SCRATCH_SEC0_val.addr32(),
+        global::SCRATCH_SEC1_val.addr32(),
+        global::SCRATCH_SEC2_val.addr32(),
+        thcon::THCON_SEC0_REG3_Base_address.addr32(),
+        thcon::THCON_SEC1_REG3_Base_address.addr32(),
+    ]
+    .contains(&target)
+    {
+        return Err(EncodeError::InvalidMutationTarget { index: target });
+    }
+    if !(1..=32).contains(&width) {
+        return Err(EncodeError::BadMaskWidth { width });
+    }
+    if rotation > 31 {
+        return Err(EncodeError::BadRotation { rotation });
+    }
+    Ok([
+        encode::Cfgshiftmask::ZERO
+            .cfg_index(target.into())
+            .scratch_index(scratch as u32)
+            .alu_mode(operation as u32)
+            .mask_mode(mask_mode as u32)
+            .mask_width(width - 1)
+            .rotate_amt(rotation)
+            .encode()
+            .map_err(EncodeError::from_isa)?,
+        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,96 +1077,4 @@ mod tests {
             "C12 is the highest condition bit"
         );
     }
-}
-
-/// CFGSHIFTMASK ALU operations, in specification order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum ConfigOperation {
-    Or,
-    And,
-    Xor,
-    Add,
-    OrNot,
-    AndNot,
-    XorNot,
-    Sub,
-}
-/// Replace clears the rotated mask before applying the ALU operation;
-/// Preserve applies the operation directly to the existing destination.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum MaskMode {
-    Replace,
-    Preserve,
-}
-/// Scratch words are global across banks. CurrentThread selects slot 0/1/2
-/// by issuing thread, not a bank-local value. Serialize shared scratch use.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum Scratch {
-    Slot0,
-    Slot1,
-    Slot2,
-    CurrentThread,
-}
-
-/// Read a whole Config word from the issuing thread's selected bank.
-/// The wait blocks every subsequent consumer until the Configuration Unit retires.
-/// This accepts word indices, never ThreadConfig fields.
-pub fn read_word(result_gpr: u32, addr32: u16) -> Result<[Instruction; 2], EncodeError> {
-    check_gpr(result_gpr)?;
-    if u32::from(addr32) >= CONFIG_INDEX_LIMIT {
-        return Err(EncodeError::ConfigIndexOutOfBounds {
-            index: addr32.into(),
-        });
-    }
-    Ok([
-        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::from_isa)?,
-        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
-    ])
-}
-
-/// Mutate only scratch words or THCON_SEC0/1_REG3_Base_address.
-/// Drain active unpackers before changing base addresses. Scratch is shared
-/// across both banks and all threads, so callers must serialize its use.
-/// Width is 1–32 bits; rotation is a right rotation of 0–31 bits.
-pub fn modify_word(
-    target: u16,
-    scratch: Scratch,
-    operation: ConfigOperation,
-    mask_mode: MaskMode,
-    width: u32,
-    rotation: u32,
-) -> Result<[Instruction; 2], EncodeError> {
-    use crate::cfg::generated::{global, thcon};
-    if ![
-        global::SCRATCH_SEC0_val.addr32(),
-        global::SCRATCH_SEC1_val.addr32(),
-        global::SCRATCH_SEC2_val.addr32(),
-        thcon::THCON_SEC0_REG3_Base_address.addr32(),
-        thcon::THCON_SEC1_REG3_Base_address.addr32(),
-    ]
-    .contains(&target)
-    {
-        return Err(EncodeError::InvalidMutationTarget { index: target });
-    }
-    if !(1..=32).contains(&width) {
-        return Err(EncodeError::BadMaskWidth { width });
-    }
-    if rotation > 31 {
-        return Err(EncodeError::BadRotation { rotation });
-    }
-    Ok([
-        encode::Cfgshiftmask::ZERO
-            .cfg_index(target.into())
-            .scratch_index(scratch as u32)
-            .alu_mode(operation as u32)
-            .mask_mode(mask_mode as u32)
-            .mask_width(width - 1)
-            .rotate_amt(rotation)
-            .encode()
-            .map_err(EncodeError::from_isa)?,
-        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
-    ])
 }

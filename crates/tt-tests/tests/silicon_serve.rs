@@ -40,7 +40,9 @@ use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
 use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
 use tt_serve::slots::{self, Pick};
+use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Delta, Text};
+use tt_serve::watch::Watch;
 
 const STEPS: usize = 32;
 
@@ -65,6 +67,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         slots: 1,
         policy: Default::default(),
         keep: None,
+        guess: model.guesses(),
     }
 }
 
@@ -130,10 +133,41 @@ async fn chat(app: &axum::Router, body: Value) -> Served {
     served
 }
 
-/// What the server should answer for `prompt`: the generator's greedy tokens, cut at the first
-/// end id, parsed into fields as the server parses them.
-fn expected(text: &Text, g: &dyn Decoder, prompt: &[i32]) -> (Served, Vec<i32>) {
-    let ids = g.reference_greedy(prompt, STEPS).unwrap().unwrap();
+fn greedy(draws: &mut Draws) -> Pick<'_> {
+    Pick {
+        sampler: &Sampler::Greedy,
+        draws,
+    }
+}
+
+/// [`STEPS`] greedy tokens after `prompt` without the server: the generator's own loop, a step a token.
+/// Where it `guesses`, the decoder's own calls, whose rounds of several rows round near ties otherwise
+/// than its steps do (`silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers` holds them to
+/// the base model); how many of them the steps choose too is reported.
+fn alone(g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> Vec<i32> {
+    let steps = g.reference_greedy(prompt, STEPS).unwrap().unwrap();
+    if !guesses {
+        return steps;
+    }
+    let mut draws = Draws::new(0);
+    let first = g.read(prompt, 0, Some(greedy(&mut draws))).unwrap();
+    let mut ids = vec![first.expect("a prompt's first token")];
+    for i in 0..STEPS - 1 {
+        let at = prompt.len() + i;
+        ids.push(g.next(ids[i], at, greedy(&mut draws)).unwrap());
+    }
+    println!(
+        "MEASURE by rounds of guesses after {} tokens: the first {} of {STEPS} are the steps' too",
+        prompt.len(),
+        agreeing(&ids, &steps)
+    );
+    ids
+}
+
+/// What the server should answer for `prompt`: the generator's greedy tokens ([`alone`]), cut at the
+/// first end id, parsed into fields as the server parses them.
+fn expected(text: &Text, g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> (Served, Vec<i32>) {
+    let ids = alone(g, guesses, prompt);
     let ended = ids.iter().position(|&t| text.stops().contains(&(t as u32)));
     let kept = &ids[..ended.unwrap_or(ids.len())];
     let prompt_ids: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
@@ -188,6 +222,8 @@ fn serve_cases(
         jobs,
         max_len,
         created: 0,
+        stop: Stop::never(),
+        watch: Watch::default(),
     });
     let requests: Vec<Value> = cases
         .iter()
@@ -233,12 +269,12 @@ fn serve_cases(
             (served, a, (b, t0.elapsed().as_secs_f64()))
         })
     });
-    engine::run(g, rx);
+    engine::run(g, rx, &|_| None).unwrap();
     let (served, a, (b, sampled_secs)) = client.join().unwrap();
 
     let text = text(model);
     for (c, (got, secs)) in cases.iter().zip(&served) {
-        let (want, ids) = expected(&text, g, &prompt_ids(&text, c, vars));
+        let (want, ids) = expected(&text, g, model.guesses(), &prompt_ids(&text, c, vars));
         println!(
             "MEASURE serve {label}: {:?}: {} tokens in {secs:.2} s; the generator's first {} of \
              {} tokens are HuggingFace's greedy continuation's",
@@ -262,15 +298,9 @@ fn serve_cases(
 /// message, and only what comes after the last chunk boundary of the first's is read. Its greedy reply
 /// is the one the whole prompt, read from 0, gets, and so it is once another conversation has been read
 /// over it. `prompt` is longer than the largest chunk.
-fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
+fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], message: &[i32]) {
     let reply = |prompt: &[i32], start: usize| {
         let mut draws = Draws::new(0);
-        fn greedy(draws: &mut Draws) -> Pick<'_> {
-            Pick {
-                sampler: &Sampler::Greedy,
-                draws,
-            }
-        }
         let t0 = std::time::Instant::now();
         let first = g
             .read(&prompt[start..], start, Some(greedy(&mut draws)))
@@ -333,7 +363,7 @@ fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
     );
     assert_eq!(
         want,
-        g.reference_greedy(&second, STEPS).unwrap().unwrap(),
+        alone(g, guesses, &second),
         "{label}: the generator's own"
     );
 }
@@ -354,7 +384,7 @@ fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32
             };
             jobs.send(job).unwrap();
             drop(jobs);
-            engine::run(g, queue);
+            engine::run(g, queue, &|_| None).unwrap();
             let mut ids = Vec::new();
             while let Ok(e) = rx.try_recv() {
                 match e {
@@ -415,6 +445,7 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
             let prompt = cases[..3].iter().flat_map(|c| c.prompt).copied();
             second_turn(
                 g,
+                m.guesses(),
                 "smollm2 one card",
                 &prompt.collect::<Vec<_>>(),
                 cases[1].prompt,
@@ -568,6 +599,7 @@ fn qwen4_serves_on_two_cards() {
             let message = prompt_ids(&text, &qwen4_35b_a3b::CASES[1], &vars);
             second_turn(
                 g,
+                m.guesses(),
                 "qwen4 pipeline",
                 &prompt_ids(&text, &long, &vars),
                 &message,
@@ -648,6 +680,8 @@ fn glimmer_serves_four_users_on_two_cards() {
                 jobs,
                 max_len: ready.max_len,
                 created: 0,
+                stop: Stop::never(),
+                watch: Watch::default(),
             });
             let ask = move |content: &str, more: Value| {
                 let mut body = json!({
@@ -737,7 +771,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                     (alone, beside, long, from_slot, resumed, turns, drawn)
                 })
             });
-            slots::run(g, rx, config.policy);
+            slots::run(g, rx, config.policy, &|_| None).unwrap();
             let (alone, beside, long, from_slot, resumed, turns, drawn) = client.join().unwrap();
             for (what, (served, secs)) in [
                 ("four greedy", &beside),
@@ -797,4 +831,47 @@ fn glimmer_serves_four_users_on_two_cards() {
     }) {
         panic!("{e}");
     }
+}
+
+/// A stop while a model is built ends the build within a trace or two, the cards closed: the same card is
+/// attached again at once and computes. By the runner's `--filter`.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon only: loads SmolLM2-1.7B and stops while its traces are built"
+)]
+fn a_stop_ends_a_build_and_the_card_is_well_after() {
+    let c = config(Model::Smollm2_1_7bInstruct, one_card(), 512, &[64]);
+    let (signal, stop) = Stop::channel();
+    let t0 = std::time::Instant::now();
+    let building = std::thread::spawn(move || {
+        let served = tt_serve::models::start(c, &stop);
+        (served.map(|e| e.ready), std::time::Instant::now())
+    });
+    // Until the first trace is stored: the load is over, and more traces are to come.
+    while burn_tt::startup::report().traces.is_empty() {
+        assert!(!building.is_finished(), "built before it could be stopped");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let asked = std::time::Instant::now();
+    signal.send(Phase::Stopping).unwrap();
+    let (served, ended) = building.join().unwrap();
+    let e = served.expect_err("the build went on to its end");
+    assert!(e.contains("was stopped"), "{e}");
+    let took = (ended - asked).as_secs_f64();
+    println!(
+        "MEASURE serve stop: asked {:.1} s into the build, over {took:.1} s later",
+        (asked - t0).as_secs_f64()
+    );
+    assert!(took < 60.0, "{took:.1} s");
+
+    let d = burn_tt::TtDevice::new(0);
+    let Cards::Device(topology) = one_card() else {
+        unreachable!("one card is one device")
+    };
+    let topology = burn_tt::TtConfig::default().topology(topology);
+    let _attached = burn_tt::attach_with(d, topology).unwrap();
+    let a = burn::tensor::Tensor::<burn_tt::Tt, 2>::ones([64, 64], &d);
+    let sum: f32 = a.clone().matmul(a).sum().into_scalar();
+    assert_eq!(sum, 64.0 * 64.0 * 64.0);
 }

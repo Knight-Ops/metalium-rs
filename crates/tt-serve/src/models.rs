@@ -1,11 +1,11 @@
 //! The models served, how each is loaded and traced, and the thread that owns the card.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use burn_tt::mesh_pair::{self, PairConfig};
-use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, Zeros};
+use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, TtError, Zeros};
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenerator};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::sharded::ShardedGlimmer;
@@ -17,10 +17,12 @@ use tt_models::pipeline::TracedPipeline;
 use tt_models::quant::Format;
 use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
 use tt_models::qwen4::model::Qwen4;
+use tt_models::qwen4::mtp::Mtp;
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
 use crate::engine::{self, Decoder, Job};
 use crate::slots::{self, Pick, Policy, SlotDecoder};
+use crate::stop::{Phase, Stop};
 use crate::text::Family;
 
 /// A model this server can serve.
@@ -57,6 +59,21 @@ impl Cards {
             _ => Err(format!(
                 "{s:?}: a pipeline takes two cards, e.g. \"pipeline:0,1\""
             )),
+        }
+    }
+}
+
+impl Cards {
+    /// The Burn devices the engine attaches them as.
+    fn devices(&self) -> Vec<TtDevice> {
+        match self {
+            // Glimmer attaches each card of a pair, every other model the pair as one device, 0; one
+            // that is not attached has no error.
+            Cards::Device(Topology::TensorParallel { cards }) | Cards::Pipeline(cards) => {
+                let cards = cards.iter().copied().chain([0]);
+                cards.map(TtDevice::new).collect()
+            }
+            Cards::Device(_) => vec![TtDevice::new(0)],
         }
     }
 }
@@ -125,6 +142,11 @@ impl Model {
             Model::Qwen4_35bA3b => 9216,
             Model::MuseGlimmer1_5 => 262_144,
         }
+    }
+
+    /// Whether its tokens can be guessed and checked several at a time ([`EngineConfig::guess`]).
+    pub fn guesses(self) -> bool {
+        self == Model::Qwen4_35bA3b
     }
 
     /// The positions the model was trained for (its pinned `config.json`'s
@@ -199,6 +221,9 @@ pub struct EngineConfig {
     /// Bytes of each card's GDDR to keep earlier conversations in; `None` for what is free once the
     /// model is ready, less [`SPARE`]. Not where two cards compute as one, nor for several slots.
     pub keep: Option<u64>,
+    /// Guess tokens with the model's own layer for it and check them a round at a time
+    /// ([`Model::guesses`]): the same model's choices, in fewer passes, for the layer's memory.
+    pub guess: bool,
 }
 
 /// GDDR left on each card beside the conversations kept: for the sampled choices captured at their
@@ -306,6 +331,12 @@ impl EngineConfig {
             }
             _ => {}
         }
+        if self.guess && !self.model.guesses() {
+            return Err(format!(
+                "guessed tokens: {} is served without them",
+                self.model.name()
+            ));
+        }
         if self.model == Model::Inkling2Mini
             && matches!(self.cards, Cards::Device(Topology::Single { .. }))
             && self.experts == Format::Bfp8
@@ -338,7 +369,26 @@ pub struct Ready {
 pub struct Engine {
     pub jobs: mpsc::Sender<Job>,
     pub ready: Ready,
-    pub thread: std::thread::JoinHandle<()>,
+    /// Ends when every sender of `jobs` is gone, or with the error that ended it.
+    pub thread: std::thread::JoinHandle<Result<(), String>>,
+}
+
+/// Whether `e` means that no later call on `devices` can succeed, and why: a failed op's error stays
+/// with its attachment, a refused request's or capture's does not.
+fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
+    use burn::tensor::backend::Backend;
+    let GenerateError::Device(e) = e else {
+        return None;
+    };
+    // A server thread that is gone has no error left to give.
+    if matches!(
+        e.root(),
+        TtError::ServerPanicked { .. } | TtError::NotAttached { .. }
+    ) {
+        return Some(e.to_string());
+    }
+    let synced = devices.iter().map(burn_tt::TtBackend::sync);
+    synced.filter_map(Result::err).next().map(|e| e.to_string())
 }
 
 /// Build `model`'s traced generator and run `f` on it.
@@ -392,10 +442,15 @@ fn qwen4_pipeline<R>(
         .map(|(stage, _)| stage)
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
-    let stages = [
+    let mut stages = [
         load(0..layers / 2, devices[0])?,
         load(layers / 2..layers, devices[1])?,
     ];
+    if config.guess {
+        let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+        Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])
+            .map_err(|e| format!("loading {}'s guessing layer: {e}", config.model.name()))?;
+    }
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let g =
@@ -597,33 +652,54 @@ pub fn with_slots<R>(
     Ok(f(&Glimmer(g), ready))
 }
 
-/// Start the engine on its own thread, and wait until its traces are built.
-pub fn start(config: EngineConfig) -> Result<Engine, String> {
+/// Start the engine on its own thread, and wait until its traces are built. A `stop` before that ends
+/// the build after the step under way (a trace, a tensor's load), its cards closed, with an error.
+pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
     config.check()?;
     let (jobs, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready, String>>();
     let thread = std::thread::Builder::new()
         .name("tt-serve engine".into())
         .spawn(move || {
+            let devices = config.cards.devices();
+            let is_lost = |e: &GenerateError| lost(&devices, e);
             // The receiver waits for `ready`; if it is gone, so is the server.
             let served = match config.model {
                 Model::MuseGlimmer1_5 => with_slots(&config, |g, ready| {
                     let _ = ready_tx.send(Ok(ready));
-                    slots::run(g, rx, config.policy);
+                    slots::run(g, rx, config.policy, &is_lost)
                 }),
                 _ => with_decoder(&config, |g, ready| {
                     let _ = ready_tx.send(Ok(ready));
-                    engine::run(g, rx);
+                    engine::run(g, rx, &is_lost)
                 }),
             };
-            if let Err(e) = served {
-                let _ = ready_tx.send(Err(e));
-            }
+            served.unwrap_or_else(|e| {
+                let _ = ready_tx.send(Err(e.clone()));
+                Err(e)
+            })
         })
         .map_err(|e| format!("starting the engine thread: {e}"))?;
-    let ready = ready_rx
-        .recv()
-        .map_err(|_| "the engine thread ended before it was ready".to_string())??;
+    let mut stopped = false;
+    let ready = loop {
+        if !stopped && stop.phase() >= Phase::Stopping {
+            stopped = true;
+            eprintln!(
+                "tt-serve: the load ends after the step under way, then the cards are closed"
+            );
+            burn_tt::stop_builds(true);
+        }
+        match ready_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(r) => break r,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err("the engine thread ended before it was ready".to_string())
+            }
+        }
+    };
+    // A model that was ready all the same may still capture as it runs.
+    burn_tt::stop_builds(false);
+    let ready = ready?;
     Ok(Engine {
         jobs,
         ready,
@@ -634,6 +710,68 @@ pub fn start(config: EngineConfig) -> Result<Engine, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes tensors in; its matmuls fail, or panic.
+    struct Failing {
+        panics: bool,
+        next: burn_tt::BufferId,
+    }
+
+    impl burn_tt::Engine for Failing {
+        fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+            Err(TtError::Device("nothing staged here".into()))
+        }
+        fn supports_dram(&self) -> bool {
+            true
+        }
+        fn upload(&mut self, _: &[f32], _: usize, _: usize) -> Result<burn_tt::BufferId, TtError> {
+            self.next += 1;
+            Ok(self.next)
+        }
+        fn free(&mut self, _: burn_tt::BufferId) {}
+        fn matmul_dram(
+            &mut self,
+            _: burn_tt::BufferId,
+            _: bool,
+            _: burn_tt::BufferId,
+            _: bool,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            assert!(!self.panics, "the engine blew up");
+            Err(TtError::Device("the tile hung".into()))
+        }
+    }
+
+    #[test]
+    fn a_device_is_lost_once_an_op_failed_on_it_and_not_by_an_error_that_left_nothing() {
+        let refused = GenerateError::Refused("no such length".into());
+        let device_error = || GenerateError::Device(TtError::Device("some call's".into()));
+        for (n, panics) in [(0, false), (1, true)] {
+            let [well, sick] = [300 + 2 * n, 301 + 2 * n].map(TtDevice::new);
+            let _attached = [well, sick].map(|d| {
+                burn_tt::attach(d, move |serve| {
+                    serve.serve(&mut Failing { panics, next: 0 });
+                    Ok(())
+                })
+                .unwrap()
+            });
+            let both = [well, sick];
+            // As after a refused capture, whose failures are taken back: an error, and a device
+            // that has none.
+            assert_eq!(lost(&both, &device_error()), None);
+            let a = burn::tensor::Tensor::<burn_tt::TtBackend, 2>::ones([2, 2], &sick);
+            let product = a.clone().matmul(a);
+            let why = lost(&both, &device_error()).expect("an op failed");
+            let of = ["the tile hung", "the engine blew up"][usize::from(panics)];
+            assert!(why.contains(of), "{why}");
+            assert_eq!(lost(&both, &refused), None, "a refusal is the request's");
+            assert_eq!(lost(&[well], &device_error()), None, "the other device");
+            drop(product);
+        }
+        let gone = TtError::NotAttached {
+            device: TtDevice::new(399),
+        };
+        assert!(lost(&[], &GenerateError::Device(gone)).is_some());
+    }
 
     #[test]
     fn names_round_trip() {
@@ -654,6 +792,7 @@ mod tests {
             slots: 1,
             policy: Policy::default(),
             keep: None,
+            guess: false,
         };
         assert!(config.check().unwrap_err().contains("two cards"));
         let two = EngineConfig {
@@ -676,6 +815,7 @@ mod tests {
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
+                guess: model.guesses(),
             }
             .with_whole_chunks()
         };
@@ -732,6 +872,7 @@ mod tests {
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
+                guess: model.guesses(),
             };
             let staged = model == Model::Qwen4_35bA3b;
             assert_eq!(config(pipeline.clone()).check().is_ok(), staged);

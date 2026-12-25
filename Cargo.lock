@@ -694,6 +694,7 @@ dependencies = [
  "burn-ir",
  "burn-std",
  "burn-tensor",
+ "bytemuck",
  "libc",
  "num-traits",
  "rand 0.10.3",
@@ -5156,9 +5157,12 @@ name = "tt-serve"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "burn",
  "burn-tt",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "minijinja",
  "minijinja-contrib",
  "serde",
@@ -5166,6 +5170,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-stream",
+ "toml",
  "tower",
  "tt-models",
 ]

@@ -435,7 +435,7 @@ mod models {
         carry: Option<&short_conv::Carry<B>>,
     ) -> Tensor<B, 3> {
         match model {
-            Model::Silu => short_conv::silu(x, state, taps, carry),
+            Model::Silu => short_conv::silu(x, state, taps, &short_conv::After::carry(carry)),
             Model::Residual => short_conv::residual(x, state, taps, None, 5f64.sqrt(), carry),
             Model::Dilated => {
                 let [n, t, c] = x.dims();

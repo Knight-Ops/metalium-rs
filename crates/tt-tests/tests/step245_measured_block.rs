@@ -25,6 +25,9 @@
 //!   capture applying its plan holds (it refuses a pass whose ops or tensors are not its own).
 //! - **A measurement times its copies stored whole**, under a capture stored as layer sub-traces
 //!   (silicon only).
+//! - **Another build of the kernels times an earlier one's fastest alone** (`tt_kernels::shortlist`),
+//!   and chooses as a full search does; one candidate off the time it took, or another key, and it
+//!   searches in full.
 //! - **The negative control:** a pause that does not move the capture's barrier targets and
 //!   generations past what ran in it (`session::probe_pause_unrebased`) makes the paused plan
 //!   pass's replay fail or differ.
@@ -944,4 +947,128 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
             "measured beside the capture: the control passed"
         );
     });
+}
+
+/// One build's process measuring `shape`'s product under `scores`: what it timed, in order, its
+/// choice, and the product's bits the same as the eager one's. `build` names the block choices'
+/// file and `key` the shortlists', both under `dir`.
+fn build_measures(
+    dir: &std::path::Path,
+    (build, key): (u32, u32),
+    [m, k, n]: [usize; 3],
+    scores: tt_kernels::session::BlockScores,
+) -> (Vec<String>, String) {
+    use tt_kernels::cache::Fingerprint;
+    let what = format!("[{m},{k}]@[{k},{n}], build {build}, key {key}");
+    let out = dir.join("timed");
+    with_session(|s| {
+        std::env::set_var("TT_CACHE_DIR", dir);
+        let a = s.upload(&values(m * k, m), m, k).unwrap();
+        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        modelled(s);
+        let want = product(s, &a, &b);
+        // One tile row asks no block question: its candidates are the session's own.
+        let _ = measuring(s, &a, &b);
+        s.probe_block_scores(Some(scores));
+        tensor::use_block_cache(Fingerprint::new("gate-build", build)).expect("caches are on");
+        tt_kernels::shortlist::use_file(Fingerprint::new("gate-key", key)).unwrap();
+        same(&traced_product(s, &a, &b), &want, &what);
+        let choice = match (&tensor::measured()[..], &tensor::thin_measured()[..]) {
+            ([(_, choice, _)], []) => format!("{choice:?}"),
+            ([], [(_, choice, _)]) => format!("{choice:?}"),
+            other => panic!("{what}: one question: {other:?}"),
+        };
+        let mut lines = vec![choice];
+        lines.extend(scored().iter().map(|c| format!("{c:?}")));
+        std::fs::write(&out, lines.join("\n")).unwrap();
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    });
+    let text = std::fs::read_to_string(&out).unwrap();
+    let mut lines = text.lines().map(str::to_string);
+    let choice = lines.next().unwrap();
+    let timed: Vec<String> = lines.collect();
+    eprintln!("{what}: {} timed, chose {choice}", timed.len());
+    (timed, choice)
+}
+
+/// [`score`], its fastest candidate a fifth slower: still the fastest.
+fn score_moved(block: [usize; 3], reuse: Reuse, us: f64) -> f64 {
+    let s = score(block, reuse, us);
+    if s == 1.0 {
+        1.2
+    } else {
+        s
+    }
+}
+
+/// A one-tile-row candidate's score: another for each, none within a tenth of the next.
+fn thin_score(block: [usize; 3], reuse: Reuse, _us: f64) -> f64 {
+    let c = BlockChoice { block, reuse };
+    SCORED.lock().unwrap().push(c);
+    // The blocks' `K` chunks are powers of two and none is over ten columns wide; eight units
+    // are too few for any candidate to pull `A`.
+    let [_, kq, nb] = block;
+    1.2f64.powi((kq.checked_ilog2().unwrap_or(0) as usize * 11 + nb) as i32)
+}
+
+/// [`thin_score`], every candidate that is no block a fifth faster: the kind changed.
+fn thin_score_moved(block: [usize; 3], reuse: Reuse, us: f64) -> f64 {
+    let s = thin_score(block, reuse, us);
+    if block == [0; 3] {
+        s / 1.2
+    } else {
+        s
+    }
+}
+
+/// A build of the kernels that has not measured a product times what another build timed fastest,
+/// and no more, where each takes the time it took; its choice is the full search's, and so are the
+/// product's bits. **Controls:** one candidate off its time, and it searches in full and keeps the
+/// new times for the next build; another key (other product code, firmware or knobs), and it
+/// searches in full.
+#[test]
+fn another_build_times_an_earlier_one_s_fastest_alone() {
+    let dir = std::env::temp_dir().join(format!("tt-step245-lists-{}", std::process::id()));
+    type Scores = tt_kernels::session::BlockScores;
+    // A one-tile-row product, wide enough that blocks of a unit's whole share are candidates too,
+    // and a short chunk's: each full search is many captures.
+    let all: [([usize; 3], Scores, Scores); 2] = [
+        ([8, 512, 2560], thin_score, thin_score_moved),
+        (SHAPES[3], score, score_moved),
+    ];
+    for (i, (shape, scores, moved)) in all.into_iter().enumerate() {
+        let dir = dir.join(i.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (full, choice) = build_measures(&dir, (1, 1), shape, scores);
+        let (short, chosen) = build_measures(&dir, (2, 1), shape, scores);
+        assert_eq!(chosen, choice, "{shape:?}: the full search's choice");
+        assert!(
+            short.iter().all(|c| full.contains(c)),
+            "{shape:?}: {short:?}"
+        );
+        // Eight units leave few candidates: the chunk's search is 18 here, a prefill chunk's on a
+        // card about 45.
+        assert!(
+            3 * short.len() <= 2 * full.len(),
+            "{shape:?}: {} timed of {}",
+            short.len(),
+            full.len()
+        );
+        // The same build again asks nothing.
+        let (again, chosen) = build_measures(&dir, (2, 1), shape, scores);
+        assert_eq!((again.len(), chosen), (0, choice.clone()), "{shape:?}");
+
+        let (searched, _) = build_measures(&dir, (3, 1), shape, moved);
+        assert!(
+            full.iter().all(|c| searched.contains(c)),
+            "{shape:?}: a candidate off its time, and not searched in full: {searched:?}"
+        );
+        let (short, _) = build_measures(&dir, (4, 1), shape, moved);
+        assert!(short.len() < searched.len(), "{shape:?}: the new times");
+
+        let (other, _) = build_measures(&dir, (5, 2), shape, scores);
+        assert_eq!(other, full, "{shape:?}: another key's list was read");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

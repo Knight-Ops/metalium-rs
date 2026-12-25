@@ -12,6 +12,8 @@ use minijinja::{Environment, ErrorKind};
 use serde_json::{Map, Value as Json};
 use tokenizers::Tokenizer;
 
+use crate::tools::{self, qwen, Format, ToolCall};
+
 /// Why a model's text could not be read, or a request's text rendered.
 #[derive(Debug)]
 pub struct TextError(pub String);
@@ -24,7 +26,7 @@ impl std::fmt::Display for TextError {
 
 impl std::error::Error for TextError {}
 
-fn err(s: impl Into<String>) -> TextError {
+pub(crate) fn err(s: impl Into<String>) -> TextError {
     TextError(s.into())
 }
 
@@ -57,7 +59,9 @@ pub enum Family {
 enum Channel {
     Content,
     Reasoning,
-    /// Markup: a message's header, a tool call (not served yet), between parts.
+    /// A tool call, read once it ends ([`Format`]).
+    Call,
+    /// Markup: a message's header, a tool call where none was declared, between parts.
     Hidden,
 }
 
@@ -71,13 +75,22 @@ struct Controls {
     hidden: Vec<u32>,
     /// `Family::Recipients`' `<|start|>`, `<|message|>` and `<|eom|>`.
     header: Option<[u32; 3]>,
+    /// What opens a tool call, where a token does.
+    call_open: Option<u32>,
+    /// What closes one, where that is not what opens or closes anything else: the reply goes on.
+    call_close: Option<u32>,
 }
 
 /// A model's chat template, tokenizer and stop ids.
 pub struct Text {
     tokenizer: Tokenizer,
-    /// `tokenizer` with no control tokens, for the text of messages (`Family::ThinkLiteral`).
+    /// `tokenizer` with no control tokens, for the text of messages; `None` where the template sees to
+    /// it (`Family::Recipients`).
     literal: Option<Tokenizer>,
+    /// The control tokens and their ids, the longest first.
+    added: Vec<(String, u32)>,
+    /// `generation_config.json`'s.
+    suggested: Suggested,
     env: Environment<'static>,
     bos_token: Option<String>,
     eos_token: Option<String>,
@@ -211,6 +224,22 @@ fn py_json(
     Ok(())
 }
 
+/// Python's `json.dumps(v, ensure_ascii=False)`.
+pub(crate) fn python_json(v: &Json) -> Result<String, TextError> {
+    let mut out = String::new();
+    py_json(
+        &Value::from_serialize(v),
+        false,
+        ", ",
+        ": ",
+        None,
+        0,
+        &mut out,
+    )
+    .map_err(|e| err(format!("{e:#}")))?;
+    Ok(out)
+}
+
 fn tojson(v: Value, kwargs: Kwargs) -> Result<Value, minijinja::Error> {
     let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
     let indent: Option<usize> = kwargs.get("indent")?;
@@ -259,12 +288,12 @@ fn py_strip(s: &str) -> &str {
 
 /// Each message's text between two marks, for a template to carry through to [`Text::chat_ids`]:
 /// its `content`, and an assistant's reasoning. An assistant's are stripped first, as the template
-/// would have stripped them.
+/// would have stripped them. A tool's result is a text of its own even where it is empty.
 fn marked(messages: &[Json], [open, close]: [char; 2]) -> Result<Vec<Json>, TextError> {
-    let mark = |s: &str, strip: bool| {
-        let s = if strip { py_strip(s) } else { s };
+    let mark = |s: &str, role: &str| {
+        let s = if role == "assistant" { py_strip(s) } else { s };
         match s {
-            "" => String::new(),
+            "" if role != "tool" => String::new(),
             _ => format!("{open}{s}{close}"),
         }
     };
@@ -273,25 +302,20 @@ fn marked(messages: &[Json], [open, close]: [char; 2]) -> Result<Vec<Json>, Text
         let Some(m) = m.as_object_mut() else {
             return Err(err("a message is an object"));
         };
-        if has_tool_calls(m) {
-            return Err(err("a message's tool_calls: tool calls are not served yet"));
-        }
-        let assistant = m.get("role").and_then(Json::as_str) == Some("assistant");
+        let role = m
+            .get("role")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned();
         for key in ["content", "reasoning_content", "reasoning"] {
             match m.get_mut(key) {
                 None | Some(Json::Null) => {}
-                Some(Json::String(s)) => *s = mark(s, assistant),
+                Some(Json::String(s)) => *s = mark(s, &role),
                 Some(_) => return Err(err(format!("a message's {key} is a string"))),
             }
         }
     }
     Ok(out)
-}
-
-fn has_tool_calls(message: &Map<String, Json>) -> bool {
-    message
-        .get("tool_calls")
-        .is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()))
 }
 
 /// The variables of a request that a [`Family::Recipients`] template is given.
@@ -313,9 +337,6 @@ fn check_recipients(messages: &[Json], vars: &Map<String, Json>) -> Result<(), T
                     role.unwrap_or("(none)")
                 )))
             }
-        }
-        if has_tool_calls(m) {
-            return Err(err("a message's tool_calls: tool calls are not served yet"));
         }
         for key in ["content", "reasoning_content", "reasoning"] {
             if !matches!(m.get(key), None | Some(Json::Null | Json::String(_))) {
@@ -372,6 +393,30 @@ fn raise_exception(msg: String) -> Result<Value, minijinja::Error> {
     Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
 }
 
+/// How a model's makers say to sample it, as far as they do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Suggested {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+}
+
+/// Every one of `tokens` in the strings of `v`, but in its keys, with `mark` for its first character.
+fn hide(v: &mut Json, tokens: &[&str], mark: char) {
+    match v {
+        Json::String(s) => {
+            for t in tokens.iter().filter(|t| t.starts_with('<')) {
+                if s.contains(t) {
+                    *s = s.replace(t, &format!("{mark}{}", &t[1..]));
+                }
+            }
+        }
+        Json::Array(a) => a.iter_mut().for_each(|v| hide(v, tokens, mark)),
+        Json::Object(o) => o.values_mut().for_each(|v| hide(v, tokens, mark)),
+        _ => {}
+    }
+}
+
 impl Text {
     /// The text files of the checkpoint in `dir` (`vendor/weights/<model>/`), or in its
     /// `tokenizer-compat/` where it has one (Qwen4, whose own tokenizer is code): `tokenizer.json`,
@@ -385,9 +430,17 @@ impl Text {
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| err(format!("reading {}: {e}", path.display())))?;
         let literal = match family {
-            Family::ThinkLiteral => Some(without_added_tokens(&path)?),
-            _ => None,
+            Family::Recipients => None,
+            _ => Some(without_added_tokens(&path)?),
         };
+        let mut added: Vec<(String, u32)> = tokenizer
+            .get_added_tokens_decoder()
+            .into_iter()
+            .map(|(id, t)| (t.content, id))
+            .filter(|(t, _)| !t.is_empty())
+            .collect();
+        // Where one begins another the longer is the one read, as the tokenizer does.
+        added.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
         let config = read_json(&files.join("tokenizer_config.json"))?;
         let template = match std::fs::read_to_string(files.join("chat_template.jinja")) {
             Ok(t) => t,
@@ -436,6 +489,13 @@ impl Text {
                 _ => {}
             }
         }
+        let suggested = read_json(&dir.join("generation_config.json")).unwrap_or_default();
+        let suggested = |key: &str| suggested[key].as_f64();
+        let suggested = Suggested {
+            temperature: suggested("temperature").map(|t| t as f32),
+            top_p: suggested("top_p").map(|p| p as f32),
+            top_k: suggested("top_k").map(|k| k as usize),
+        };
         stops.sort_unstable();
         stops.dedup();
         if stops.is_empty() {
@@ -454,11 +514,14 @@ impl Text {
             Family::Think | Family::ThinkLiteral => Controls {
                 think_open: Some(need("<think>")?),
                 think_close: Some(need("</think>")?),
+                call_open: Some(need("<tool_call>")?),
+                call_close: Some(need("</tool_call>")?),
                 ..Controls::default()
             },
             Family::Channels => Controls {
                 content: vec![need("<|content_text|>")?, need("<|content_tool_error|>")?],
                 reasoning: vec![need("<|content_thinking|>")?],
+                call_open: Some(need("<|content_invoke_tool_json|>")?),
                 hidden: [
                     "<|message_model|>",
                     "<|message_user|>",
@@ -483,6 +546,8 @@ impl Text {
         Ok(Text {
             tokenizer,
             literal,
+            added,
+            suggested,
             env,
             bos_token,
             eos_token,
@@ -534,19 +599,104 @@ impl Text {
         messages: &[Json],
         vars: &Map<String, Json>,
     ) -> Result<Vec<u32>, TextError> {
+        self.chat_ids_with(messages, &[], vars)
+    }
+
+    /// How the model's makers say to sample the reply to `prompt`.
+    pub fn suggested(&self, prompt: &[u32]) -> Suggested {
+        match self.family {
+            // Its model card's, for want of a file that has them. The `presence_penalty` it adds to the
+            // latter is not served.
+            Family::ThinkLiteral => {
+                let thinks = self.reply(prompt).in_reasoning();
+                let (temperature, top_p) = if thinks { (1.0, 0.95) } else { (0.7, 0.8) };
+                Suggested {
+                    temperature: Some(temperature),
+                    top_p: Some(top_p),
+                    top_k: Some(20),
+                }
+            }
+            _ => self.suggested,
+        }
+    }
+
+    /// Ask for the reasoning effort `effort` in `vars`, as the nearest the model has: clients that know
+    /// nothing of the model send OpenAI's and Anthropic's names, `none` to `max`. A name that is none
+    /// of theirs is passed as it is, for the template to refuse.
+    pub fn set_effort(&self, effort: &Json, vars: &mut Map<String, Json>) {
+        const NAMES: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let known = NAMES.iter().position(|&n| effort == n);
+        let nearest = |of: [&str; 7]| known.map_or_else(|| effort.clone(), |i| of[i].into());
+        let (name, value) = match self.family {
+            // It has no reasoning.
+            Family::Plain => return,
+            // It reasons or does not.
+            Family::Think => ("enable_thinking", Json::Bool(effort != "none")),
+            // `high` is its template's own default.
+            Family::ThinkLiteral => (
+                "reasoning_effort",
+                nearest(["off", "low", "low", "high", "high", "xhigh", "xhigh"]),
+            ),
+            Family::Channels => ("reasoning_effort", effort.clone()),
+            // It cannot be asked not to reason.
+            Family::Recipients => (
+                "reasoning_effort",
+                nearest(["low", "low", "low", "medium", "high", "xhigh", "xhigh"]),
+            ),
+        };
+        vars.insert(name.into(), value);
+    }
+
+    /// Whether tools can be declared to the model, and its calls of them read.
+    pub fn serves_tools(&self) -> bool {
+        tools::format(self.family).is_some()
+    }
+
+    /// [`Self::chat_ids`] with `tools` (OpenAI's) declared.
+    pub fn chat_ids_with(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+        vars: &Map<String, Json>,
+    ) -> Result<Vec<u32>, TextError> {
+        let calls = messages
+            .iter()
+            .filter_map(Json::as_object)
+            .any(tools::has_calls);
+        if !self.serves_tools() && (calls || !tools.is_empty()) {
+            return Err(err("tool calls are not served for this model"));
+        }
         if self.family == Family::Recipients {
             check_recipients(messages, vars)?;
         }
-        let Some(literal) = &self.literal else {
-            return self.encode(&self.chat_prompt(messages, None, vars)?);
+        let Some(literal) = self
+            .literal
+            .as_ref()
+            .filter(|_| self.family == Family::ThinkLiteral)
+        else {
+            let (messages, tools, hidden) = self.hide_controls(messages, tools)?;
+            let declared = tools::normalized(&tools)?;
+            let declared = (!declared.is_empty()).then(|| Json::from(declared));
+            let messages = tools::with_objects(&messages)?;
+            let prompt = self.chat_prompt(&messages, declared.as_ref(), vars)?;
+            return match hidden {
+                Some(mark) => self.encode_hidden(&prompt, mark),
+                None => self.encode(&prompt),
+            };
         };
-        // Two of Unicode's noncharacters that the request does not hold.
-        let held = format!("{}{}", Json::from(messages), Json::from(vars.clone()));
+        // Three of Unicode's noncharacters that the request does not hold.
+        let held = [messages.into(), tools.into(), Json::from(vars.clone())];
+        let held = held.map(|j: Json| j.to_string()).concat();
         let mut free = ('\u{fdd0}'..='\u{fdef}').filter(|&c| !held.contains(c));
-        let (Some(open), Some(close)) = (free.next(), free.next()) else {
+        let (Some(open), Some(close), Some(slot)) = (free.next(), free.next(), free.next()) else {
             return Err(err("a request that holds every one of U+FDD0 to U+FDEF"));
         };
-        let prompt = self.chat_prompt(&marked(messages, [open, close])?, None, vars)?;
+        let mut messages = marked(messages, [open, close])?;
+        let mut slots = qwen::Slots::new(slot);
+        let declared = slots.declare(tools)?;
+        slots.calls(&mut messages)?;
+        let prompt = self.chat_prompt(&messages, declared.as_ref(), vars)?;
+        let prompt = slots.fill(prompt, [open, close])?;
         let mut ids = Vec::new();
         for (i, part) in prompt.split([open, close]).enumerate() {
             // The marks come in pairs: every other part is a message's text.
@@ -555,6 +705,95 @@ impl Text {
             ids.extend_from_slice(part.map_err(|e| err(format!("tokenizing: {e}")))?.get_ids());
         }
         Ok(ids)
+    }
+
+    /// `messages` and `tools` with each control token written in their text hidden from the tokenizer:
+    /// its `<` a character the request does not hold, which is given back, for
+    /// [`Self::encode_hidden`]. `None` where they write none, or the template sees to it itself.
+    ///
+    /// The `<think>` tags of an assistant's content are left: its template finds the reasoning by them in the reply of a
+    /// client that keeps the two together.
+    #[allow(clippy::type_complexity)]
+    fn hide_controls(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+    ) -> Result<(Vec<Json>, Vec<Json>, Option<char>), TextError> {
+        let (mut messages, mut tools) = (messages.to_vec(), tools.to_vec());
+        if self.family == Family::Recipients {
+            return Ok((messages, tools, None));
+        }
+        let held = [&messages, &tools].map(|j| Json::from(j.clone()).to_string());
+        let written = |t: &str| held.iter().any(|h| h.contains(t));
+        let of: Vec<&str> = self.added.iter().map(|(t, _)| &t[..]).collect();
+        let of: Vec<&str> = of.into_iter().filter(|t| written(t)).collect();
+        if of.is_empty() {
+            return Ok((messages, tools, None));
+        }
+        let mark = ('\u{fdd0}'..='\u{fdef}').find(|&c| !written(&c.to_string()));
+        let mark = mark.ok_or_else(|| err("a request that holds every one of U+FDD0 to U+FDEF"))?;
+        for m in &mut messages {
+            let own = m["role"] == "assistant" && self.family == Family::Think;
+            for (key, v) in m.as_object_mut().into_iter().flatten() {
+                let think = |t: &&str| matches!(*t, "<think>" | "</think>");
+                let left = |t: &&str| own && key == "content" && think(t);
+                let hidden: Vec<&str> = of.iter().copied().filter(|t| !left(t)).collect();
+                hide(v, &hidden, mark);
+            }
+        }
+        tools.iter_mut().for_each(|t| hide(t, &of, mark));
+        Ok((messages, tools, Some(mark)))
+    }
+
+    /// The ids of a prompt whose text has [`Self::hide_controls`]' `mark`: its control tokens, and the
+    /// text between them with every mark a `<` again and no control token in it.
+    fn encode_hidden(&self, prompt: &str, mark: char) -> Result<Vec<u32>, TextError> {
+        let Some(literal) = &self.literal else {
+            return Err(err("no tokenizer of text alone"));
+        };
+        let mut ids = Vec::new();
+        let text = |s: &str, ids: &mut Vec<u32>| {
+            if !s.is_empty() {
+                let e = literal.encode(s.replace(mark, "<"), false);
+                ids.extend_from_slice(e.map_err(|e| err(format!("tokenizing: {e}")))?.get_ids());
+            }
+            Ok::<_, TextError>(())
+        };
+        let (mut from, mut at) = (0, 0);
+        while let Some(i) = prompt[at..].find('<').map(|i| at + i) {
+            let token = self
+                .added
+                .iter()
+                .find(|(t, _)| prompt[i..].starts_with(&t[..]));
+            at = i + token.map_or(1, |(t, _)| t.len());
+            if let Some(&(_, id)) = token {
+                text(&prompt[from..i], &mut ids)?;
+                ids.push(id);
+                from = at;
+            }
+        }
+        text(&prompt[from..], &mut ids)?;
+        Ok(ids)
+    }
+
+    /// The ids a model would write to say `message`, an assistant's, after `messages`: what the
+    /// template puts between that prompt and the token that ends the turn, which is left out. For a
+    /// reply that no model makes (a test's).
+    pub fn reply_ids(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+        vars: &Map<String, Json>,
+        message: &Json,
+    ) -> Result<Vec<u32>, TextError> {
+        let prompt = self.chat_ids_with(messages, tools, vars)?;
+        let said = [messages, std::slice::from_ref(message)].concat();
+        let said = self.chat_ids_with(&said, tools, vars)?;
+        let reply = said.strip_prefix(&prompt[..]).ok_or_else(|| {
+            err("the template writes an earlier reply otherwise than its prompt begins one")
+        })?;
+        let end = reply.iter().position(|t| self.stops.contains(t));
+        Ok(reply[..end.unwrap_or(reply.len())].to_vec())
     }
 
     /// `text`'s ids, special tokens written in it recognised, none added (the chat template writes
@@ -585,6 +824,12 @@ impl Text {
     /// A parser of the reply that follows `prompt`: where a template opened the reasoning in the
     /// prompt (Qwen3.5's `<think>\n`), the reply starts in it.
     pub fn reply(&self, prompt: &[u32]) -> Reply<'_> {
+        self.reply_with(prompt, &[])
+    }
+
+    /// [`Self::reply`] of a request that declared `tools`: its calls are read, their arguments by the
+    /// tools' schemas. With none declared a call is what the model's own markup makes of it.
+    pub fn reply_with(&self, prompt: &[u32], tools: &[Json]) -> Reply<'_> {
         let channel = match self.family {
             Family::Plain => Channel::Content,
             Family::Think | Family::ThinkLiteral => {
@@ -613,6 +858,10 @@ impl Text {
             stream: Incremental::default(),
             after_reasoning: false,
             raw: false,
+            format: tools::format(self.family).filter(|_| !tools.is_empty()),
+            tools: tools::normalized(tools).unwrap_or_default(),
+            call: String::new(),
+            calls: 0,
         }
     }
 
@@ -628,6 +877,10 @@ impl Text {
             stream: Incremental::default(),
             after_reasoning: false,
             raw: true,
+            format: None,
+            tools: Vec::new(),
+            call: String::new(),
+            calls: 0,
         }
     }
 }
@@ -637,11 +890,13 @@ impl Text {
 pub struct Delta {
     pub content: String,
     pub reasoning: String,
+    /// Tool calls, each given out whole.
+    pub calls: Vec<ToolCall>,
 }
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        self.content.is_empty() && self.reasoning.is_empty()
+        self.content.is_empty() && self.reasoning.is_empty() && self.calls.is_empty()
     }
 }
 
@@ -698,8 +953,9 @@ struct Header {
 
 impl Header {
     /// Where the message goes: `assistant to=self` is reasoning, another recipient or none the
-    /// reply, and a role that is not the assistant's nothing the model has to say.
-    fn channel(&self, text: &Text) -> Result<Channel, TextError> {
+    /// reply, but a tool's a call where `calls` are read, and a role that is not the assistant's
+    /// nothing the model has to say.
+    fn channel(&self, text: &Text, calls: bool) -> Result<Channel, TextError> {
         let header = text.decode(&self.ids)?;
         let mut words = header.split_whitespace();
         if !self.role_given && words.next() != Some("assistant") {
@@ -707,6 +963,7 @@ impl Header {
         }
         Ok(match words.find_map(|w| w.strip_prefix("to=")) {
             Some("self") => Channel::Reasoning,
+            Some(to) if calls && !matches!(to, "user" | "commentary") => Channel::Call,
             _ => Channel::Content,
         })
     }
@@ -724,16 +981,31 @@ pub struct Reply<'t> {
     /// a blank line goes between them (`Family::Recipients`).
     joint: bool,
     stream: Incremental,
-    /// The reply moved from reasoning to content: its first newlines are the template's
-    /// separator, not the reply's (Qwen3.5's `</think>\n\n`).
+    /// The reply moved from reasoning, or a tool call, to content: its first newlines are the
+    /// template's separator, not the reply's (Qwen3.5's `</think>\n\n`).
     after_reasoning: bool,
     /// No channels: [`Text::reply_raw`].
     raw: bool,
+    /// How the calls are written, where they are read: tools were declared.
+    format: Option<&'static dyn Format>,
+    tools: Vec<Json>,
+    /// The text of the call being read.
+    call: String,
+    /// The calls read.
+    calls: usize,
 }
 
 impl Reply<'_> {
+    /// Whether the next token goes on with, or ends, the model's reasoning.
+    pub fn in_reasoning(&self) -> bool {
+        self.channel == Channel::Reasoning
+    }
+
     fn emit(&mut self, mut s: String, d: &mut Delta) {
-        if self.joint && !s.is_empty() && self.channel != Channel::Hidden {
+        if self.joint
+            && !s.is_empty()
+            && matches!(self.channel, Channel::Content | Channel::Reasoning)
+        {
             self.joint = false;
             let field = usize::from(self.channel == Channel::Reasoning);
             if std::mem::replace(&mut self.written[field], true) {
@@ -754,14 +1026,37 @@ impl Reply<'_> {
                 d.content.push_str(&s)
             }
             Channel::Reasoning => d.reasoning.push_str(&s),
+            Channel::Call => self.call.push_str(&s),
             Channel::Hidden => {}
+        }
+    }
+
+    /// The call that has ended, or what it says where it is none; `closed` where the model closed it.
+    fn end_call(&mut self, d: &mut Delta, closed: bool) {
+        let text = std::mem::take(&mut self.call);
+        let Some(format) = self.format.filter(|_| self.channel == Channel::Call) else {
+            return;
+        };
+        let calls = format.calls(&text, &self.tools);
+        if calls.is_empty() {
+            d.content.push_str(&format.content(&text, closed));
+        }
+        for (name, arguments) in calls {
+            let index = self.calls;
+            self.calls += 1;
+            d.calls.push(ToolCall {
+                index,
+                name,
+                arguments,
+            });
         }
     }
 
     fn switch(&mut self, to: Channel, d: &mut Delta) -> Result<(), TextError> {
         let s = self.stream.flush(self.text)?;
         self.emit(s, d);
-        if self.channel == Channel::Reasoning && to == Channel::Content {
+        self.end_call(d, true);
+        if matches!(self.channel, Channel::Reasoning | Channel::Call) && to == Channel::Content {
             self.after_reasoning = true;
         }
         self.channel = to;
@@ -783,7 +1078,7 @@ impl Reply<'_> {
             });
         } else if let Some(mut h) = self.header.take() {
             if id == message {
-                let to = h.channel(self.text)?;
+                let to = h.channel(self.text, self.format.is_some())?;
                 self.switch(to, &mut d)?;
                 self.joint = true;
             } else {
@@ -804,8 +1099,14 @@ impl Reply<'_> {
         if let Some(tokens) = c.header.filter(|_| !self.raw) {
             return self.push_message(id, tokens);
         }
+        // Within the reasoning a call's markup is text.
+        let calls = self.format.is_some() && self.channel != Channel::Reasoning;
         let to = if self.raw {
             None
+        } else if calls && Some(id) == c.call_open {
+            Some(Channel::Call)
+        } else if self.channel == Channel::Call && Some(id) == c.call_close {
+            Some(Channel::Content)
         } else if Some(id) == c.think_open {
             Some(Channel::Reasoning)
         } else if Some(id) == c.think_close || c.content.contains(&id) {
@@ -832,6 +1133,7 @@ impl Reply<'_> {
         let mut d = Delta::default();
         let s = self.stream.flush(self.text)?;
         self.emit(s, &mut d);
+        self.end_call(&mut d, false);
         Ok(d)
     }
 }
@@ -842,6 +1144,7 @@ impl Reply<'_> {
 pub struct StopStrings {
     stops: Vec<String>,
     held: String,
+    hit: Option<String>,
 }
 
 impl StopStrings {
@@ -849,13 +1152,24 @@ impl StopStrings {
         StopStrings {
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             held: String::new(),
+            hit: None,
         }
+    }
+
+    /// The stop string that ended the reply, if one has.
+    pub fn hit(&self) -> Option<&str> {
+        self.hit.as_deref()
     }
 
     /// The text that can be given out after `s`, and whether a stop string ended the reply.
     pub fn push(&mut self, s: &str) -> (String, bool) {
         self.held.push_str(s);
-        if let Some(at) = self.stops.iter().filter_map(|t| self.held.find(t)).min() {
+        let found = self
+            .stops
+            .iter()
+            .filter_map(|t| Some((self.held.find(t)?, t)));
+        if let Some((at, t)) = found.min_by_key(|&(at, _)| at) {
+            self.hit = Some(t.clone());
             let out = self.held[..at].to_owned();
             self.held.clear();
             return (out, true);
@@ -934,7 +1248,6 @@ mod tests {
                 "tool_calls": []})
         );
         assert!(m(serde_json::json!({"role": "user", "content": ["a"]})).is_err());
-        assert!(m(serde_json::json!({"role": "assistant", "tool_calls": [{}]})).is_err());
     }
 
     fn render(template: &str, ctx: Json) -> String {

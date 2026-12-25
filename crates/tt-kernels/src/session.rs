@@ -236,6 +236,18 @@ fn residency_rows_from_env() -> crate::residency::Rows {
     }
 }
 
+/// The next session's [`Session::claim_thread`] number; zero is no session's.
+fn next_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+std::thread_local! {
+    /// The session whose open capture this thread's layouts are planned for
+    /// ([`Session::claim_thread`]); zero: none yet.
+    static CLAIMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a persistent region based at `base` ends: the top of the trace arena for a region above
 /// `DATA` ([`Session::set_trace_arena`]), else the top of `DATA`.
 fn region_top_of(base: u64) -> u64 {
@@ -1233,6 +1245,8 @@ pub struct Session<T: Transport> {
     /// Where the region of the last planned capture that held begins: later plan passes keep it
     /// ([`Session::begin_trace_plan_pass`]).
     planned_base: Option<u64>,
+    /// This session's number, unique in the process ([`Session::claim_thread`]).
+    serial: u64,
     /// [`Session::set_residency_rows`].
     residency_rows: crate::residency::Rows,
     /// [`Session::set_residency_drop`].
@@ -3291,7 +3305,7 @@ pub(crate) const LINKED_CHUNK: usize = 6 + 3;
 const SETTLE_CYCLES: u64 = 5_000_000;
 
 /// [`Session::probe_block_scores`]: a candidate's block, reuse and measured time, us, to the
-/// score compared.
+/// score compared. A one-tile-row candidate that is no block has the block `[0, 0, 0]`.
 pub type BlockScores = fn([usize; 3], tensor::Reuse, f64) -> f64;
 
 /// Candidates [`tensor::BlockStream::Measured`] times for a product's question, at most: the
@@ -3322,6 +3336,9 @@ pub const MEASURE_WARMUPS: usize = 2;
 /// Replays of a measured candidate's trace whose fastest is its time: what else the host does only
 /// adds to one.
 pub const MEASURE_RUNS: usize = 5;
+
+/// How a measurement's line says a shortlist answered it ([`crate::shortlist`]).
+const SHORT_BY: &str = "from an earlier build's fastest, ";
 
 /// Compatible gather/compute/scatter batches, including single-buffered ones.
 /// For an op whose units hand each other data by credits (`tile_op::reuse`: a credit wait on
@@ -4122,6 +4139,7 @@ impl<T: Transport> Session<T> {
             moved_replays: 0,
             probe_planned_region: None,
             planned_base: None,
+            serial: next_serial(),
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
             last_plan: None,
@@ -4758,12 +4776,17 @@ impl<T: Transport> Session<T> {
         // Measured block choices made by earlier processes of the same build, under the same
         // firmware and knobs (`crate::cache::build`): on silicon only, where they are measured.
         if !self.is_simulated() {
-            let mut fp = crate::cache::build("blocks", crate::cache::BLOCKS_VERSION);
-            for (core, bytes, at) in &self.images {
-                fp = fp.with_str(&format!("{core:?}@{at:#x}")).with(bytes);
-            }
-            fp = fp.with(b_image).with(nc_image);
+            let firmware = |mut fp: crate::cache::Fingerprint| {
+                for (core, bytes, at) in &self.images {
+                    fp = fp.with_str(&format!("{core:?}@{at:#x}")).with(bytes);
+                }
+                fp.with(b_image).with(nc_image)
+            };
+            let fp = firmware(crate::cache::build("blocks", crate::cache::BLOCKS_VERSION));
             crate::tensor::use_block_cache(fp);
+            // And what other builds timed fastest, checked before it is used.
+            let lists = crate::cache::product("shortlists", crate::cache::SHORTLISTS_VERSION);
+            crate::shortlist::use_file(firmware(lists));
             // The residency plans of the traces captured by name (`Session::keep_plan_as`).
             self.plan_store = crate::plan_store::PlanStore::of(
                 crate::cache::build("plans", crate::plan_store::PLANS_VERSION)
@@ -5109,9 +5132,9 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let (rows, cols, format) = (t.rows(), t.cols(), t.format().host());
         let tiles = t.tile_count();
-        let get = |i: usize| values[(i / cols) * stride + col0 + i % cols].to_bits();
+        let row = |r: usize| &values[r * stride + col0..][..cols];
         let pack = |range: std::ops::Range<usize>, out: &mut [u8]| {
-            crate::matmul::pack_bfp_into(&get, rows, cols, range, format, out, slot)
+            crate::matmul::pack_bfp_into(&row, rows, cols, range, format, out, slot)
         };
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;
@@ -8474,6 +8497,35 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Make this thread's layouts this session's. Where an open capture's ops plan (the arena's
+    /// end, a ring's) and which op of its plan comes next are the thread's, not the session's, so a
+    /// thread that serves two sessions calls this before each one's work: otherwise a capture
+    /// opened or ended on one card moves the arena under the other's, whose ops then plan into
+    /// their own persistent region, or unlike their plan. Where the session has it already,
+    /// nothing changes. Between two ops only.
+    pub fn claim_thread(&mut self) {
+        if CLAIMED.with(|c| c.replace(self.serial)) == self.serial {
+            return;
+        }
+        crate::l1::take_planned();
+        crate::l1::set_ring_end(None);
+        crate::graph::leave_planned();
+        let data = tt_isa::l1::DATA.end;
+        let capture = self.capture.as_ref();
+        crate::l1::set_arena_end(
+            capture
+                .and_then(|c| c.region_base)
+                .unwrap_or(data)
+                .min(data),
+        );
+        if let Some(c) = capture.filter(|c| c.planned) {
+            if let Some(applied) = &c.applied {
+                crate::graph::enter_planned(applied.decisions.clone());
+                crate::graph::op_queued(c.ops.len());
+            }
+        }
+    }
+
     /// Begin a capture whose ops plan below `region_base` (none: the whole arena).
     fn begin_capture(
         &mut self,
@@ -8486,6 +8538,7 @@ impl<T: Transport> Session<T> {
         if !self.batching {
             return Err(TraceError::NotBatching.into());
         }
+        self.claim_thread();
         self.dram_state()?;
         // A constant's twin written since is its operand's again before the capture reads it.
         self.refresh_twins()?;
@@ -8840,6 +8893,7 @@ impl<T: Transport> Session<T> {
     }
 
     fn end_trace_inner(&mut self) -> Result<TraceId, TensorError> {
+        self.claim_thread();
         crate::graph::leave_planned();
         let Some(mut capture) = self.capture.take() else {
             return Err(TraceError::NotCapturing.into());
@@ -18266,7 +18320,7 @@ impl<T: Transport> Session<T> {
         if self.reuse != tensor::Reuse::Auto
             || tensor::thin_measured_choice(&q).is_some()
             || !self.batching
-            || self.is_simulated()
+            || (self.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
         {
             return;
@@ -18331,6 +18385,8 @@ impl<T: Transport> Session<T> {
                 },
             ),
         };
+        let was = tensor::thin_shortlisted(&q, &candidates);
+        let scores = self.block_scores;
         let timed = self.paused_to_measure("a thin product's reuse", |s| {
             s.unprofiled(|s| {
                 let recoveries = s.recoveries;
@@ -18347,47 +18403,71 @@ impl<T: Transport> Session<T> {
                         return Err(TensorError::Shape(format!("unshared: {cause}")));
                     }
                 };
-                // Each candidate's times; a candidate that does not capture is left out.
-                let mut times: Vec<(Option<tensor::ThinChoice>, Vec<f64>)> =
-                    candidates.iter().map(|&c| (c, Vec::new())).collect();
-                for _ in 0..MEASURE_ROUNDS {
-                    for (c, us) in &mut times {
-                        let (block, reuse) = mode_of(*c);
-                        let t =
-                            s.time_candidate(a, b, route, fidelity, budget, block, reuse, copies)?;
-                        if s.recoveries != recoveries {
-                            return Err(TensorError::Shape(format!(
-                                "{c:?}: a tile was reset ({t:?})"
-                            )));
-                        }
-                        match t {
-                            Ok(t) => us.push(t),
-                            Err(cause) => eprintln!(
-                                "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {units} units: \
-                                 {c:?} did not capture, skipped: {cause}",
-                                q.tiles
-                            ),
+                // Each candidate's median; one that does not capture is left out.
+                let mut time = |candidates: &[Option<tensor::ThinChoice>]| {
+                    let mut times: Vec<(Option<tensor::ThinChoice>, Vec<f64>)> =
+                        candidates.iter().map(|&c| (c, Vec::new())).collect();
+                    for _ in 0..MEASURE_ROUNDS {
+                        for (c, us) in &mut times {
+                            let (block, reuse) = mode_of(*c);
+                            let t = s.time_candidate(
+                                a, b, route, fidelity, budget, block, reuse, copies,
+                            )?;
+                            if s.recoveries != recoveries {
+                                return Err(TensorError::Shape(format!(
+                                    "{c:?}: a tile was reset ({t:?})"
+                                )));
+                            }
+                            match t {
+                                Ok(t) => us.push(scores.map_or(t, |f| {
+                                    let block = match block {
+                                        tensor::BlockStream::Fixed(block) => block,
+                                        _ => [0; 3],
+                                    };
+                                    f(block, reuse, t)
+                                })),
+                                Err(cause) => eprintln!(
+                                    "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {units} units: \
+                                     {c:?} did not capture, skipped: {cause}",
+                                    q.tiles
+                                ),
+                            }
                         }
                     }
-                }
-                let median = |v: &[f64]| {
-                    let mut v = v.to_vec();
-                    v.sort_by(f64::total_cmp);
-                    v[v.len() / 2]
+                    let median = |v: &[f64]| {
+                        let mut v = v.to_vec();
+                        v.sort_by(f64::total_cmp);
+                        v[v.len() / 2]
+                    };
+                    Ok(times
+                        .iter()
+                        .filter(|(_, us)| !us.is_empty())
+                        .map(|(c, us)| (*c, median(us)))
+                        .collect::<tensor::ThinTrials>())
                 };
-                let timed: tensor::ThinTrials = times
-                    .iter()
-                    .filter(|(_, us)| !us.is_empty())
-                    .map(|(c, us)| (*c, median(us)))
-                    .collect();
-                Ok::<_, TensorError>(timed)
+                // An earlier build's fastest alone, where they take the times they took.
+                if let Some(was) = &was {
+                    let listed: Vec<_> = was.iter().map(|w| w.0).collect();
+                    let now = time(&listed)?;
+                    if crate::shortlist::holds(was, &now) {
+                        return Ok((now, listed.len(), true));
+                    }
+                }
+                Ok((time(&candidates)?, candidates.len(), false))
             })
         });
         let timed = timed.and_then(|r| r).and_then(|r| r);
-        let n = timed.as_ref().map_or(0, |t| t.len() as u32);
-        self.count_measured(timed.is_ok(), (n, candidates.len() as u32 - n));
+        let counted = timed.as_ref().map_or((0, candidates.len() as u32), |t| {
+            (t.0.len() as u32, (t.1 - t.0.len()) as u32)
+        });
+        let short = timed.as_ref().is_ok_and(|t| t.2);
+        self.count_measured(timed.is_ok(), short, counted);
         match timed {
-            Ok(timed) => {
+            Ok((timed, ..)) => {
+                // A gate's scores are no card's times.
+                if !short && (scores.is_none() || self.is_simulated()) {
+                    tensor::note_thin_shortlist(&q, &candidates, &timed);
+                }
                 let mut ranked = timed.clone();
                 ranked.sort_by(|x, y| x.1.total_cmp(&y.1));
                 let choice = ranked.first().and_then(|t| t.0);
@@ -18399,10 +18479,13 @@ impl<T: Transport> Session<T> {
                         Some(c) => format!("{c:?} {us:.2}"),
                     })
                     .collect();
+                let by = if short { SHORT_BY } else { "" };
                 eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {units} units, us: {}",
+                    "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {units} units, \
+                     {}us: {}",
                     q.m,
                     q.tiles,
+                    by,
                     best.join("; ")
                 );
                 tensor::note_thin_measured(q, choice, timed);
@@ -18476,6 +18559,9 @@ impl<T: Transport> Session<T> {
         // Unprofiled: the profile mode's stamping and syncs would be what is timed.
         let what = format!("the {:?} product's blocks", q.tiles);
         let mut counted = (0, 0);
+        let was = tensor::shortlisted(&q, &candidates);
+        let mut short = false;
+        let most = MEASURE_MOST + was.as_ref().map_or(0, Vec::len);
         let timed = self.paused_to_measure(&what, |s| {
             s.unprofiled(|s| {
                 // Copies enough that a candidate's trace runs ~[`MEASURE_SPAN_US`]: a small product's
@@ -18540,7 +18626,7 @@ impl<T: Transport> Session<T> {
                     )
                 };
                 let mut time = |s: &mut Self, timed: &mut Timed, c: tensor::BlockChoice| {
-                    if timed.len() + refused.len() >= MEASURE_MOST
+                    if timed.len() + refused.len() >= most
                         || timed.iter().any(|(t, ..)| *t == c)
                         || refused.iter().any(|(t, _)| *t == c)
                     {
@@ -18558,8 +18644,18 @@ impl<T: Transport> Session<T> {
                     r.sort_by(|x, y| x.1.total_cmp(&y.1));
                     r
                 };
-                for &c in &candidates {
-                    time(s, &mut timed, c)?;
+                // An earlier build's fastest alone, where they take the times they took.
+                if let Some(was) = &was {
+                    for c in std::iter::once(first).chain(was.iter().map(|w| w.0)) {
+                        time(s, &mut timed, c)?;
+                    }
+                    let now: Vec<_> = timed.iter().map(|t| (t.0, t.1)).collect();
+                    short = crate::shortlist::holds(was, &now);
+                }
+                if !short {
+                    for &c in &candidates {
+                        time(s, &mut timed, c)?;
+                    }
                 }
                 if timed.is_empty() {
                     let (c, cause) = &refused[0];
@@ -18568,8 +18664,10 @@ impl<T: Transport> Session<T> {
                         c.block
                     )));
                 }
-                // Climbs: from each of the fastest listed, one step at a time while a step gains.
-                let starts: Vec<_> = ranked(&timed).into_iter().take(MEASURE_STARTS).collect();
+                // Climbs: from each of the fastest listed, one step at a time while a step gains. From
+                // the fastest alone of a short list, which is what an earlier search's climbs led to.
+                let climbs = if short { 1 } else { MEASURE_STARTS };
+                let starts: Vec<_> = ranked(&timed).into_iter().take(climbs).collect();
                 for mut at in starts {
                     loop {
                         let near = tensor::block_stream_neighbours(&q, at.0, pull);
@@ -18638,6 +18736,7 @@ impl<T: Transport> Session<T> {
                     );
                 }
                 counted = (timed.len() as u32, refused.len() as u32);
+                let by = if short { SHORT_BY } else { "" };
                 // The fastest, so that two processes' choices can be told a tie from a fault.
                 let best: Vec<String> = ranked
                     .iter()
@@ -18646,11 +18745,12 @@ impl<T: Transport> Session<T> {
                     .collect();
                 eprintln!(
                     "TT_MATMUL_BLOCK=measured: {:?} on {} units: {} candidates timed, {} skipped; \
-                     {:?} {:?} chosen; the fastest, us: {}",
+                     {}{:?} {:?} chosen; the fastest, us: {}",
                     q.tiles,
                     q.units,
                     timed.len(),
                     refused.len(),
+                    by,
                     chosen.0.block,
                     chosen.0.reuse,
                     best.join("; ")
@@ -18660,6 +18760,10 @@ impl<T: Transport> Session<T> {
                     .iter()
                     .find(|t| t.0 == first)
                     .map_or(f64::NAN, |t| t.2);
+                if !short && (scores.is_none() || s.is_simulated()) {
+                    let timed: Vec<_> = timed.iter().map(|t| (t.0, t.1)).collect();
+                    tensor::note_shortlist(&q, &candidates, &timed);
+                }
                 tensor::note_trials(
                     q,
                     (
@@ -18671,7 +18775,7 @@ impl<T: Transport> Session<T> {
             })
         });
         let timed = timed.and_then(|r| r).and_then(|r| r);
-        self.count_measured(timed.is_ok(), counted);
+        self.count_measured(timed.is_ok(), short, counted);
         tensor::note_measurement(q, first, timed);
     }
 
@@ -18842,9 +18946,10 @@ impl<T: Transport> Session<T> {
     }
 
     /// Count a measurement in the capture it paused ([`crate::startup::Measured`]): whether it
-    /// answered, and its candidates timed and skipped.
-    fn count_measured(&mut self, answered: bool, (timed, skipped): (u32, u32)) {
+    /// answered, by an earlier build's shortlist or not, and its candidates timed and skipped.
+    fn count_measured(&mut self, answered: bool, short: bool, (timed, skipped): (u32, u32)) {
         if let Some(c) = self.capture.as_mut() {
+            c.measured.short += u32::from(answered && short);
             c.measured.products += u32::from(answered);
             c.measured.unmeasured += u32::from(!answered);
             c.measured.candidates += timed;
@@ -19690,6 +19795,15 @@ impl<T: Transport> Session<T> {
         let result = (|| -> Result<(), String> {
             if applied.shapes.get(k) != Some(&self.pending_shape) {
                 return Err(format!("op {k} is laid out unlike the plan pass's"));
+            }
+            // Before it is queued: run, it would write over what the plan keeps there, and a later
+            // op would read that (a row select's indices, on the card: `DOMAIN`, 1798119300).
+            // `end_trace` refuses a trace with such an op too (`TraceError::IntoRegion`).
+            let (top, base) = (crate::l1::planned().top, applied.region_base);
+            if top > base {
+                return Err(format!(
+                    "op {k} plans L1 up to {top:#x}, into the persistent region at {base:#x}"
+                ));
             }
             let allocs = self.dram.as_ref().map_or(&[][..], |d| d.alloc.logged());
             applied.check_op(&index, allocs, k, queues)?;

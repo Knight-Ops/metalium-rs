@@ -415,6 +415,69 @@ fn the_whole_model_as_two_stages_agrees_with_transformers() {
     });
 }
 
+/// The same two stages by rounds of guessed tokens (`docs/plans/qwen4-mtp.md`), held to the same floors:
+/// after each prompt, passes of three rows with the reference's tokens given, all of them kept, then one
+/// to three of them, other tokens in the refused places, whose own number the kept rows do not show.
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --filter silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers"]
+fn the_whole_models_rounds_agree_with_transformers() {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let numerics = burn_tt::Numerics::Performance;
+    let emulated = emulated_rows(layers, numerics);
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_mesh_pair(config, |d| {
+        let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+        let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let zeros = burn_tt::Zeros::Last;
+            let stage = Qwen4::<TtBackend>::stage_for_inference(
+                &QWEN4_35B_A3B,
+                span,
+                weights,
+                files,
+                numerics,
+                zeros,
+                &d,
+            );
+            stage.unwrap().0
+        });
+        tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &d[1])
+            .unwrap();
+        let shapes = Shapes::new(128, &[32]).with_prefixes(&[]).with_steps(&[]);
+        let g = TracedPipeline::<_, TtBackend>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        let rounds = |kept: &[usize], other: i32| -> Vec<Vec<Vec<f32>>> {
+            let of = |c: &tt_models::prompt_sets::Case| {
+                let mut rows = vec![g.prefill(c.prompt).unwrap()];
+                let (mut at, n) = (0, c.continuation.len());
+                for &k in kept.iter().cycle() {
+                    let k = k.min(n - 1 - at);
+                    if k == 0 {
+                        break;
+                    }
+                    let tokens: Vec<i32> = (0..g.guesses() + 1)
+                        .map(|i| if i < k { c.continuation[at + i] } else { other })
+                        .collect();
+                    let got = g.round_logits(&tokens, c.prompt.len() + at).unwrap();
+                    rows.extend(got.into_iter().take(k));
+                    at += k;
+                }
+                rows
+            };
+            CASES.iter().map(of).collect()
+        };
+        let what = "pipeline qwen4: the whole model by rounds of three rows";
+        let whole = rounds(&[3], 1234);
+        judge(&format!("{what}, all kept"), &whole, &emulated);
+        let some = rounds(&[2, 1, 3, 1], 1234);
+        judge(&format!("{what}, one to three kept"), &some, &emulated);
+        assert!(some == rounds(&[2, 1, 3, 1], 777), "by what was refused");
+    });
+}
+
 /// Fills the reference cache with the rows the whole-model gates read, ~17 minutes of every core
 /// (2026-12-20), so that a card run does not compute them while it holds the cards. Opens no card.
 #[test]

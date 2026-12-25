@@ -8,13 +8,19 @@
 //! ```
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use burn_tt::Topology;
 use tt_models::quant::Format;
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::slots::Policy;
+use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
+use tt_serve::watch::{Limits, Watch};
+use tt_serve::{record, service};
 
 const USAGE: &str = "\
 tt-serve: an OpenAI-compatible server for a model on Blackhole cards
@@ -44,13 +50,41 @@ OPTIONS:
   --keep <GB>          each card's memory for earlier conversations, so that several taking turns
                        each go on from their own (default: what is free, less 2 GB; 0: only the last
                        one; one request at a time and not `tp:`)
+  --guess <on|off>     guess tokens with the model's own layer for it and check them several at a
+                       time: the model's own choices in fewer passes, for 2 GB more on one card
+                       (qwen4's default; only qwen4)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
+  --grace <seconds>    how long replies under way may go on once the server is stopped (Ctrl-C or
+                       SIGTERM; default 30); a second signal ends them at once
+  --queue <n>          requests that may wait for their first token at once (32); one more is told to
+                       try again later (429)
+  --reply <n>          the longest reply, in tokens, of a request that does not say (32768)
+  --same-calls <n>     refuse a request whose agent has made the same calls n times in a row with the
+                       same results (default: only say so in the log)
+  --api-key-file <f>   a file with the key that clients have to give, as OpenAI's or Anthropic's do;
+                       without it anyone who can reach the address is served
+  --record <dir>       keep every request and its reply there, all that they say, for
+                       `tt-serve-replay`; files only you can read (default: nothing is kept)
+  --weights <dir>      where the checkpoints are, a directory each (default: this repository's
+                       vendor/weights)
+  --config <file>      these options from a TOML file, `context = \"128k\"` for `--context 128k`; one
+                       given here as well counts
+  --check              say what is missing to start with these options, and end: the checkpoint's
+                       files, the cards' devices, the address
   --help               this text
 ";
 
 struct Args {
     config: EngineConfig,
     bind: SocketAddr,
+    grace: Duration,
+    limits: Limits,
+    /// The key its clients have to give.
+    key: Option<String>,
+    /// Where requests and replies are kept.
+    record: Option<PathBuf>,
+    /// Only say whether it could start.
+    check: bool,
 }
 
 /// A count of tokens: `9216`, `32k` or `1m`, in units of 1,024 and 1,048,576.
@@ -66,7 +100,8 @@ fn tokens(s: &str) -> Option<usize> {
     n.parse::<usize>().ok()?.checked_mul(unit)
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut args = service::with_file(args.collect())?.into_iter();
     let mut model = None;
     let mut cards = None;
     let mut max_len = None;
@@ -74,8 +109,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut experts = Format::Bfp8;
     let mut slots = None;
     let mut keep = None;
+    let mut guess = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
+    let mut grace = Duration::from_secs(30);
+    let mut limits = Limits::default();
+    let mut key = None;
+    let mut record = None;
+    let mut check = false;
+    let mut weights = None;
     let list = |v: &str| -> Result<Vec<usize>, String> {
         v.split(',')
             .map(|s| {
@@ -130,17 +172,54 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 let gb = gb.ok_or_else(|| format!("--keep {v}: gigabytes a card"))?;
                 keep = Some((gb * 1e9) as u64);
             }
+            "--guess" => {
+                guess = Some(match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--guess {v}: on or off")),
+                })
+            }
             "--bind" => {
                 let v = value()?;
                 bind = v
                     .parse()
                     .map_err(|_| format!("--bind {v}: an address and port"))?;
             }
+            "--grace" => {
+                let v = value()?;
+                let secs = v
+                    .parse()
+                    .map_err(|_| format!("--grace {v}: whole seconds"))?;
+                grace = Duration::from_secs(secs);
+            }
+            "--queue" | "--reply" | "--same-calls" => {
+                let v = value()?;
+                let n = v.parse().ok().filter(|&n: &usize| n > 0);
+                let n = n.ok_or_else(|| format!("{a} {v}: a count, at least 1"))?;
+                match a.as_str() {
+                    "--queue" => limits.waiting = n,
+                    "--reply" => limits.reply = n,
+                    _ => limits.same_calls = Some(n),
+                }
+            }
+            "--api-key-file" => key = Some(service::key(Path::new(&value()?))?),
+            "--record" => record = Some(PathBuf::from(value()?)),
+            "--weights" => {
+                let dir = PathBuf::from(value()?);
+                if !dir.is_dir() {
+                    return Err(format!("--weights {}: no such directory", dir.display()));
+                }
+                weights = Some(dir);
+            }
+            "--check" => check = true,
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
     let model = model.ok_or("--model is required")?;
+    if let Some(dir) = weights {
+        tt_models::load::set_weights_dir(dir);
+    }
     let cards = cards.unwrap_or_else(|| model.default_cards());
     let asked = max_len.unwrap_or(model.default_max_len());
     let chunks = chunks.or_else(|| model.default_chunks(&cards, asked));
@@ -153,6 +232,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         slots: slots.unwrap_or(model.default_slots()),
         policy,
         keep,
+        guess: guess.unwrap_or(model.guesses()),
     }
     .with_whole_chunks();
     config.check()?;
@@ -162,7 +242,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             config.max_len
         );
     }
-    Ok(Args { config, bind })
+    Ok(Args {
+        config,
+        bind,
+        grace,
+        limits,
+        key,
+        record,
+        check,
+    })
 }
 
 fn main() {
@@ -182,6 +270,17 @@ fn main() {
     }
 }
 
+/// The cards' numbers under `/dev/tenstorrent`.
+fn nodes(cards: &Cards) -> Vec<u16> {
+    match cards {
+        Cards::Device(Topology::Single { card, .. }) => vec![*card],
+        Cards::Device(Topology::Cards { cards, .. }) => cards.clone(),
+        Cards::Device(Topology::TensorParallel { cards }) | Cards::Pipeline(cards) => {
+            cards.to_vec()
+        }
+    }
+}
+
 fn run(args: Args) -> Result<(), String> {
     let model = args.config.model;
     // The text first: a missing tokenizer is found before minutes of loading.
@@ -191,13 +290,42 @@ fn run(args: Args) -> Result<(), String> {
             model.name()
         )
     })?;
+    if args.check {
+        let missing = service::missing(&model.dir(), &nodes(&args.config.cards), args.bind);
+        return match missing.is_empty() {
+            true => {
+                eprintln!("tt-serve: nothing is missing to serve {}", model.name());
+                Ok(())
+            }
+            false => Err(missing.join("\nerror: ")),
+        };
+    }
+    if args.key.is_none() && !args.bind.ip().is_loopback() {
+        eprintln!(
+            "tt-serve: warning: anyone who can reach {} is served: give an --api-key-file",
+            args.bind
+        );
+    }
     eprintln!(
         "tt-serve: loading {} on {:?}, {} positions",
         model.name(),
         args.config.cards,
         args.config.max_len
     );
-    let engine = models::start(args.config)?;
+    let stop = Stop::on_signals(args.grace)?;
+    let engine = match models::start(args.config, &stop) {
+        Err(e) if stop.phase() >= Phase::Stopping => {
+            eprintln!("tt-serve: stopped before it served: {e}");
+            return Ok(());
+        }
+        started => started?,
+    };
+    if stop.phase() >= Phase::Stopping {
+        drop(engine.jobs);
+        let ended = engine.thread.join();
+        return ended
+            .map_err(|_| "the engine thread panicked: the cards may need a reset".to_string())?;
+    }
     eprintln!(
         "tt-serve: loaded in {:.1} s, traces built in {:.1} s, {} positions",
         engine.ready.load_secs, engine.ready.build_secs, engine.ready.max_len
@@ -226,12 +354,21 @@ fn run(args: Args) -> Result<(), String> {
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
+        stop: stop.clone(),
+        watch: Watch::new(args.limits),
     });
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
-        eprintln!("tt-serve: stopping: ending the replies under way, then closing the cards");
-    };
-    serve(args.bind, router(state), engine.thread, stop)
+    let mut routes = router(state);
+    if let Some(dir) = &args.record {
+        eprintln!(
+            "tt-serve: every request and reply is kept in {}",
+            dir.display()
+        );
+        routes = record::recorded(routes, dir)?;
+    }
+    if let Some(key) = args.key {
+        routes = service::guarded(routes, key);
+    }
+    serve(args.bind, routes, engine.thread, stop)
 }
 
 #[cfg(test)]
@@ -246,6 +383,28 @@ mod tests {
         for bad in ["", "k", "1.5k", "-1", "32kb", "18446744073709551615k"] {
             assert_eq!(tokens(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_command_line_counts_over_the_file() {
+        let path = std::env::temp_dir().join(format!("tt-serve-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "model = \"qwen4-35b-a3b\"\ncontext = \"128k\"\ngrace = 7\n",
+        )
+        .unwrap();
+        let file = path.display();
+        let read = |a: String| parse(a.split_whitespace().map(String::from));
+        let a = read(format!("--config {file}")).ok().unwrap();
+        assert_eq!((a.config.max_len, a.grace.as_secs()), (131_072, 7));
+        let a = read(format!("--context 32k --config {file} --check"))
+            .ok()
+            .unwrap();
+        assert_eq!((a.config.max_len, a.check), (32_768, true));
+        std::fs::write(&path, "contxt = 5\n").unwrap();
+        let e = read(format!("--config {file}")).err().unwrap();
+        assert!(e.contains("contxt"), "{e}");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

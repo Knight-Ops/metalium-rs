@@ -3636,8 +3636,8 @@ pub fn tilize_into(
 /// bits) packed in `format` as the card's packer packs them (`tt_layout::bfp::pack_tiles`) into
 /// `out`, one every `stride` bytes:
 /// [`tilize_into`]'s threads, straight into the pinned buffer a packed upload sends from.
-pub fn pack_bfp_into(
-    get: &(impl Fn(usize) -> u32 + Sync),
+pub fn pack_bfp_into<'a>(
+    row: &(impl Fn(usize) -> &'a [f32] + Sync),
     rows: usize,
     cols: usize,
     tiles: std::ops::Range<usize>,
@@ -3648,7 +3648,7 @@ pub fn pack_bfp_into(
     let n = tiles.len();
     let threads = host_threads(n);
     if threads <= 1 {
-        return tt_layout::bfp::pack_tiles(get, rows, cols, tiles, format, out, stride);
+        return tt_layout::bfp::pack_tiles(row, rows, cols, tiles, format, out, stride);
     }
     let per = n.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -3661,7 +3661,7 @@ pub fn pack_bfp_into(
             let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
             scope.spawn(move || {
-                tt_layout::bfp::pack_tiles(get, rows, cols, run, format, chunk, stride)
+                tt_layout::bfp::pack_tiles(row, rows, cols, run, format, chunk, stride)
             });
             first += per;
         }

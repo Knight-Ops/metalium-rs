@@ -67,7 +67,7 @@ pub use ops::block_cache::{
     write_block_cache, ChosenShape,
 };
 pub use ops::chosen::{block_rows, select_blocks, wide_top_k_ids};
-pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw};
+pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 #[doc(hidden)]
@@ -125,7 +125,8 @@ pub use trace::{
     set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
 };
 pub use trace::{
-    SetFootprint, SharedStateTraces, StepTiming, Trace, TracedInference, TracedTrainingStep,
+    may_build, stop_builds, SetFootprint, SharedStateTraces, StepTiming, Trace, TracedInference,
+    TracedTrainingStep,
 };
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::startup;

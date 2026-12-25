@@ -6,7 +6,7 @@
 //! in order. A looped model names a stage once a pass. In a slot each card runs one stage of one
 //! chunk; between slots a stage's results cross to the next stage where that is on the other card.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -17,11 +17,11 @@ use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
 use crate::generate::{
-    check_request, check_sampler, chunk_inputs, clear_unprotected_programs, float, float_input,
-    greedy, host_rows, host_tensor, ids, index, input, keeps, logits, noted, padded, schedule_from,
-    sequence, token, try_read, with_chunk_reuse, CatchUp, Chunk, Draws, FixedShapeCache,
-    FixedShapeDecoder, GenerateError, Generation, Kept, Key, SampledChoices, Sampler, Shapes,
-    Tokens, TracedBackend,
+    check_request, check_sampler, choose_on_host, chunk_inputs, clear_unprotected_programs, float,
+    float_input, greedy, host_rows, host_tensor, ids, index, input, keeps, logits, noted, padded,
+    schedule_from, sequence, token, try_read, with_chunk_reuse, CatchUp, Chunk, Draws,
+    FixedShapeCache, FixedShapeDecoder, GenerateError, Generation, Kept, Key, SampledChoices,
+    Sampler, Shapes, Tokens, TracedBackend,
 };
 use crate::saved::{self, PageShapes, Saved};
 
@@ -223,6 +223,56 @@ pub trait StagedDecoder<B: Backend>: FixedShapeDecoder<B> {
         len: usize,
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>);
+
+    /// How many tokens the last stage guesses ([`Self::guess`]) for a round of
+    /// [`FixedShapeDecoder::held_rows`], one fewer; 0: it guesses none.
+    fn guesses(&self) -> usize {
+        0
+    }
+
+    /// [`Self::chunk_from`] of a stage that guesses, with the token after each row (`next`, `[1, t]`).
+    fn chunk_before(
+        &self,
+        enter: Enter<B>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        next: Tensor<B, 2, Int>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let _ = (enter, start, last, next, len, cache);
+        unreachable!("{} guesses nothing", std::any::type_name::<Self>())
+    }
+
+    /// [`FixedShapeDecoder::round_with`] of these layers.
+    fn round_from(
+        &self,
+        enter: Enter<B>,
+        start: Tensor<B, 1, Int>,
+        kept: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let _ = (enter, start, kept, rows, len, cache);
+        unreachable!("{} has no pass of guesses", std::any::type_name::<Self>())
+    }
+
+    /// [`Self::guesses`] tokens (`[1, 1]` each) after `chosen[last]`, and the new state. `chosen`
+    /// (`[1, held_rows]`) are the tokens after each row of the last pass (a round's rows; a chunk's
+    /// last token or a step's first), whose first row was at position `start`; those past `last` are
+    /// anything.
+    fn guess(
+        &self,
+        chosen: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 4>>) {
+        let _ = (chosen, start, last, len, cache);
+        unreachable!("{} guesses nothing", std::any::type_name::<Self>())
+    }
 }
 
 /// The host's times of one slot ([`TracedPipeline::slot_times`]).
@@ -263,6 +313,7 @@ fn chunk_payloads(
     chunk: Chunk,
     stage: usize,
     rows: Option<Vec<f32>>,
+    guesses: bool,
 ) -> Vec<Option<InputPayload>> {
     let tokens = match stage {
         0 => padded(prompt, chunk).iter().map(|&t| t as u32).collect(),
@@ -271,6 +322,13 @@ fn chunk_payloads(
     let mut inputs: Vec<_> = chunk_inputs(tokens, chunk).into_iter().map(Some).collect();
     if stage > 0 {
         inputs[0] = None;
+    }
+    if stage > 0 && guesses {
+        // The token after each row; after the prompt's last, not known yet, anything
+        // ([`StagedDecoder::guess`] writes that row again).
+        let after = prompt[chunk.start + 1..].iter().map(|&t| t as u32);
+        let after = after.chain(std::iter::repeat(0)).take(chunk.c).collect();
+        inputs.push(Some(InputPayload::Bits(after)));
     }
     inputs.extend(rows.map(|r| Some(InputPayload::F32(r))));
     inputs
@@ -287,6 +345,36 @@ struct Stage<'m, M: FixedShapeDecoder<B>, B: TracedBackend> {
     /// The second stage's streams a hop writes, by a chunk's rows (`None`: a step's one row):
     /// the input buffer of every trace of that many.
     taken: BTreeMap<Option<usize>, TtTensor>,
+    /// The tokens a round takes; 0: it runs none.
+    held: usize,
+}
+
+/// What a round's choices are made from.
+enum Picked {
+    /// Every row's logits, end to end.
+    Logits(Vec<f32>),
+    /// Every row's greedy token.
+    Tokens(Vec<u32>),
+}
+
+/// `sampler`'s token from one row's logits read back: a model that guesses chooses every token so
+/// ([`choose_on_host`]), since a round has up to a choice a row, each a pass of its own on the card
+/// (~10 ms at 248,320 tokens), and one read brings them all.
+fn on_host(
+    out: Vec<OutputPayload>,
+    sampler: &Sampler,
+    draws: &mut Draws,
+) -> Result<i32, GenerateError> {
+    Ok(choose_on_host(&[&logits(out)?], sampler, draws.uniform()) as i32)
+}
+
+/// The rows a pass of `key` enters a stage with, `None` for a step's one; a round's are `held`.
+fn rows_of(key: Key, held: usize) -> Option<usize> {
+    match key {
+        Key::Chunk { c, .. } => Some(c),
+        Key::Round(_) => Some(held),
+        _ => None,
+    }
 }
 
 /// A decoder in two stages, each on a card of one mesh pair (`burn_tt::mesh_pair`), its traces
@@ -309,6 +397,15 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     choices: SampledChoices,
     /// Earlier sequences ([`Self::keep_sequences`]).
     saved: RefCell<Option<Saved>>,
+    /// The first position of a round whose tokens are not settled yet.
+    pending: Cell<Option<usize>>,
+    /// The first position of the last pass's rows a guess can be made after, and how many there are.
+    seen: Cell<Option<(usize, usize)>>,
+    /// The tokens the last round chose that the caller has not asked for: a position, and the tokens
+    /// from there on.
+    ahead: RefCell<Option<(usize, Vec<i32>)>>,
+    /// The rounds run and the tokens they chose.
+    rounds: Cell<(u64, u64)>,
 }
 
 impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> {
@@ -337,6 +434,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 "a pipeline whose second stage takes the host's rows".into(),
             ));
         }
+        let (rows, guesses) = (models.map(|m| m.held_rows()), models[1].guesses());
+        if guesses > 0 && rows != [guesses + 1; 2] {
+            return Err(GenerateError::Refused(format!(
+                "{guesses} guesses a round, in stages whose rounds take {rows:?} tokens"
+            )));
+        }
         let shapes = shapes.rounded(|l| models[0].length_block(l)).checked()?;
         // Propagate each model's contract (or any caller-scoped `with_numerics` when the model
         // leaves it to the device) into the thread that builds its stage: `with_numerics` is
@@ -347,7 +450,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 .or_else(|| burn_tt::numerics(devices[s]).ok())
         });
         let stage = |s: usize| {
-            let build = || Stage::build(models[s], s, &shapes, &devices[s]);
+            let build = || Stage::build(models[s], s, &shapes, guesses, &devices[s]);
             match numerics[s] {
                 Some(n) => burn_tt::with_numerics(n, build),
                 None => build(),
@@ -384,7 +487,21 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             times: RefCell::new(Vec::new()),
             choices: SampledChoices::new(),
             saved: RefCell::default(),
+            pending: Cell::new(None),
+            seen: Cell::new(None),
+            ahead: RefCell::new(None),
+            rounds: Cell::new((0, 0)),
         })
+    }
+
+    /// How many tokens [`Self::decode_token_with`] guesses at a time; 0: it runs a step a token.
+    pub fn guesses(&self) -> usize {
+        self.stages[1].model.guesses()
+    }
+
+    /// The rounds run so far and the tokens they chose, those the caller did not ask for included.
+    pub fn rounds(&self) -> (u64, u64) {
+        self.rounds.get()
     }
 
     /// The cache's positions.
@@ -434,7 +551,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(out)
     }
 
-    /// The slots since the last prompt began, in order: the prompt's, then each step's two.
+    /// The slots since the last prompt began, in order: the prompt's, then each step's two, or a
+    /// round's three (its guesses on the second card, then the two stages).
     pub fn slot_times(&self) -> Vec<SlotTime> {
         self.times.borrow().clone()
     }
@@ -528,6 +646,11 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             self.save();
             return Ok(Some(picked));
         }
+        if self.guesses() > 0 {
+            let out = self.prompt(tokens, start, &[0], None)?;
+            self.save();
+            return on_host(out, sampler, draws).map(Some);
+        }
         self.prompt(tokens, start, &[], None)?;
         self.save();
         let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
@@ -565,7 +688,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// [`Self::prefill_token`] choosing by `sampler`, a sampler's noise read from `draws`: a request's
     /// sampling, on the last stage's card from the logits where its trace left them, the choice
-    /// captured after that trace at its first sampled pick. Only the token is read back.
+    /// captured after that trace at its first sampled pick, only the token read back; for a model that
+    /// guesses, on the host ([`on_host`]).
     pub fn prefill_token_with(
         &self,
         prompt: &[i32],
@@ -576,7 +700,10 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(picked.expect("a prompt has a chunk"))
     }
 
-    /// [`Self::decode_token`] choosing by `sampler` ([`Self::prefill_token_with`]).
+    /// [`Self::decode_token`] choosing by `sampler` ([`Self::prefill_token_with`]). A model that
+    /// guesses ([`StagedDecoder::guesses`]) runs a round instead of a step where the cache has room for
+    /// one, and the tokens it chose beyond this one are the next calls': the same tokens from the same
+    /// draws as a step each, up to what a pass of several rows rounds otherwise than one of one.
     pub fn decode_token_with(
         &self,
         fed: i32,
@@ -585,11 +712,202 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
+        if self.guesses() > 0 {
+            if let Some(next) = self.already_chosen(fed, position) {
+                return Ok(next);
+            }
+            if let Some(chosen) = self.round(fed, position, sampler, draws)? {
+                let next = chosen[0];
+                *self.ahead.borrow_mut() = Some((position + 1, chosen));
+                return Ok(next);
+            }
+        }
         if !sampler.draws() {
             return self.decode_token(fed, position);
         }
+        if self.guesses() > 0 {
+            return on_host(self.step(fed, position, &[0])?, sampler, draws);
+        }
         self.step(fed, position, &[])?;
         self.choose(Key::Step(self.shapes.step_len(position)), sampler, draws)
+    }
+
+    /// The token after `fed` at `position`, where the last round chose both.
+    fn already_chosen(&self, fed: i32, position: usize) -> Option<i32> {
+        let ahead = self.ahead.borrow();
+        let (from, tokens) = ahead.as_ref()?;
+        let i = position.checked_sub(*from)?;
+        (tokens.get(i) == Some(&fed)).then(|| tokens.get(i + 1).copied())?
+    }
+
+    /// A round: the guesses after `fed`, the token at `position`, then `fed` and they through both
+    /// stages at once, and `sampler`'s token after each up to the first that is not the guess: at least
+    /// one, the last of them not fed yet. `None` where the cache has no room for one, or the last pass
+    /// left nothing to guess from.
+    fn round(
+        &self,
+        fed: i32,
+        position: usize,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<Option<Vec<i32>>, GenerateError> {
+        let t = self.guesses() + 1;
+        let Some((start, rows)) = self.seen.get() else {
+            return Ok(None);
+        };
+        let last = match position.checked_sub(start + 1) {
+            Some(last) if last < rows && position + t <= self.shapes.max_len => last,
+            _ => return Ok(None),
+        };
+        let len = self.shapes.step_len(position + t - 1);
+        let bits = |v: &[usize]| {
+            let v = v.iter().map(|&x| x as u32).collect();
+            Some(InputPayload::Bits(v))
+        };
+
+        // The guesses, from the rows the last pass left and the token after each.
+        let t0 = Instant::now();
+        let mut chosen: Vec<u32> = {
+            let mut history = self.history.lock().unwrap();
+            if history.len() < position {
+                return Err(GenerateError::Refused(format!(
+                    "a round at position {position} after {} tokens",
+                    history.len()
+                )));
+            }
+            history.truncate(position);
+            history[start + 1..].iter().map(|&x| x as u32).collect()
+        };
+        chosen.push(fed as u32);
+        chosen.resize(t, 0);
+        let inputs = vec![
+            Some(InputPayload::Bits(chosen)),
+            bits(&[start]),
+            bits(&[last]),
+        ];
+        let which: Vec<usize> = (0..t - 1).collect();
+        let out = self.slot([None, Some((Key::Guess(len), inputs, true))], &which, t0)?;
+        let mut tokens = vec![fed];
+        for guess in out.expect("the guesses") {
+            tokens.push(token(vec![guess])?);
+        }
+
+        // Its choices, a draw each as a step's, until one is not the guess.
+        let picked = match sampler.draws() {
+            true => Picked::Logits(logits(self.pass(&tokens, position, 0)?)?),
+            false => match self.pass(&tokens, position, 1)?.into_iter().next() {
+                Some(OutputPayload::Bits(v)) if v.len() == t => Picked::Tokens(v),
+                _ => return Err(GenerateError::Refused(format!("not a round's {t} choices"))),
+            },
+        };
+        let mut next = Vec::with_capacity(t);
+        for row in 0..t {
+            next.push(match &picked {
+                Picked::Logits(all) => {
+                    let vocab = all.len() / t;
+                    let of = &all[row * vocab..(row + 1) * vocab];
+                    choose_on_host(&[of], sampler, draws.uniform()) as i32
+                }
+                Picked::Tokens(v) => v[row] as i32,
+            });
+            if tokens.get(row + 1) != next.last() {
+                break;
+            }
+        }
+        let mut history = self.history.lock().unwrap();
+        history.extend(&tokens[..next.len()]);
+        let (rounds, chosen) = self.rounds.get();
+        self.rounds.set((rounds + 1, chosen + next.len() as u64));
+        Ok(Some(next))
+    }
+
+    /// The logits after each of `tokens` (one more than [`Self::guesses`]) from `position` in one pass,
+    /// a row each: a round of tokens given, not guessed. The caller keeps as many as the next call's
+    /// position says. Dev-facing: what a gate holds a round to.
+    #[doc(hidden)]
+    pub fn round_logits(
+        &self,
+        tokens: &[i32],
+        position: usize,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let t = self.guesses() + 1;
+        let history = self.history.lock().unwrap().len();
+        if t == 1 || tokens.len() != t || position == 0 || position > history {
+            return Err(GenerateError::Refused(format!(
+                "a round of {} tokens at position {position} of {history}: this model's take {t}",
+                tokens.len()
+            )));
+        }
+        if position + t > self.shapes.max_len {
+            return Err(GenerateError::Capacity {
+                needed: position + t,
+                max_len: self.shapes.max_len,
+            });
+        }
+        self.history.lock().unwrap().truncate(position);
+        let all = logits(self.pass(tokens, position, 0)?)?;
+        self.history.lock().unwrap().extend(tokens);
+        let vocab = all.len() / t;
+        Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// `tokens` from `position` through both stages at once, the tokens of the round before it that are
+    /// kept settled first; the last stage's output `which`: 0 its logits, 1 its greedy tokens.
+    fn pass(
+        &self,
+        tokens: &[i32],
+        position: usize,
+        which: usize,
+    ) -> Result<Vec<OutputPayload>, GenerateError> {
+        let t = tokens.len();
+        let kept = self.kept_before(position)?;
+        for stage in &self.stages {
+            stage.kept.borrow_mut().leave();
+        }
+        *self.ahead.borrow_mut() = None;
+        let t0 = Instant::now();
+        let bits = |x: usize| Some(InputPayload::Bits(vec![x as u32]));
+        let ids = tokens.iter().map(|&x| x as u32).collect();
+        let mut first = vec![Some(InputPayload::Bits(ids)), bits(position), bits(kept)];
+        let rows = {
+            let history = self.history.lock().unwrap();
+            host_rows(self.stages[0].model, &history, tokens, t)
+        };
+        first.extend(rows.map(|r| Some(InputPayload::F32(r))));
+        // Until the round has run, what is pending is not known; an error leaves it so.
+        self.pending.set(None);
+        self.seen.set(None);
+        let key = Key::Round(self.shapes.step_len(position + t - 1));
+        self.slot([Some((key, first, false)), None], &[], t0)?;
+        let t0 = Instant::now();
+        let second = vec![None, bits(position), bits(kept)];
+        let out = self.slot([None, Some((key, second, true))], &[which], t0)?;
+        self.pending.set(Some(position));
+        self.seen.set(Some((position, t)));
+        out.ok_or_else(|| GenerateError::Refused("a round without the last stage's output".into()))
+    }
+
+    /// How many of the pending round's tokens come before `position`, the ones kept; 0 without one.
+    fn kept_before(&self, position: usize) -> Result<usize, GenerateError> {
+        let Some(start) = self.pending.get() else {
+            return Ok(0);
+        };
+        let kept = position.checked_sub(start);
+        kept.filter(|&k| k <= self.guesses() + 1).ok_or_else(|| {
+            GenerateError::Refused(format!("position {position} after a round from {start}"))
+        })
+    }
+
+    /// Before a step at `position`: the pending round's tokens before it settled on both cards.
+    fn settle(&self, position: usize) -> Result<(), GenerateError> {
+        let kept = self.kept_before(position)?;
+        if self.pending.take().is_some() {
+            for stage in &self.stages {
+                let kept = vec![InputPayload::Bits(vec![kept as u32])];
+                stage.trace(Key::Settle)?.run_outputs(kept, &[])?;
+            }
+        }
+        Ok(())
     }
 
     /// `sampler`'s token from the logits the last stage's trace of `key` left on its card.
@@ -651,6 +969,11 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             whole
         };
         let prompt = &whole[..];
+        // The running state is put back where it was at `start`: nothing is pending there.
+        self.pending.set(None);
+        self.seen.set(None);
+        *self.ahead.borrow_mut() = None;
+        let guesses = self.guesses() > 0;
         self.stages[0].model.prefetch_host_rows(prompt);
         for stage in &self.stages {
             let mut kept = stage.kept.borrow_mut();
@@ -689,7 +1012,11 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                         };
                         let reads = v.chunk + 1 == chunks.len() && v.stage == 1;
                         let rows = if v.stage == 0 { made.take() } else { None };
-                        (key, chunk_payloads(prompt, chunk, v.stage, rows), reads)
+                        (
+                            key,
+                            chunk_payloads(prompt, chunk, v.stage, rows, guesses),
+                            reads,
+                        )
                     })
                 });
                 out = self.slot(passes, which, t0)?.or(out);
@@ -705,6 +1032,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             }
             Ok::<_, GenerateError>(out)
         })?;
+        self.seen.set(Some((whole.len() - 1, 1)));
         *self.history.lock().unwrap() = whole;
         Ok(out.expect("a prompt has a chunk"))
     }
@@ -722,6 +1050,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 max_len: self.shapes.max_len,
             });
         }
+        self.settle(position)?;
+        self.seen.set(None);
+        *self.ahead.borrow_mut() = None;
         for stage in &self.stages {
             stage.kept.borrow_mut().leave();
         }
@@ -747,6 +1078,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         self.slot([Some((key, first, false)), None], &[], t0)?;
         let t0 = Instant::now();
         let out = self.slot([None, Some((key, vec![None, at()], true))], which, t0)?;
+        self.seen.set(Some((position, 1)));
         Ok(out.expect("the last stage's output"))
     }
 
@@ -790,11 +1122,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         };
         if let Some((key, trace)) = sent {
             let t0 = Instant::now();
-            let rows = match key {
-                Key::Chunk { c, .. } => Some(c),
-                _ => None,
-            };
-            let into = self.stages[1].taken[&rows].clone();
+            let into = self.stages[1].taken[&self.stages[0].rows_of(key)].clone();
             send_into(&[trace.output_tensor(0)?], &[into])?;
             time.hop = t0.elapsed();
         }
@@ -811,13 +1139,19 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         model: &'m M,
         s: usize,
         shapes: &Shapes,
+        guesses: usize,
         device: &TtDevice,
     ) -> Result<Self, GenerateError> {
         use burn_tt::startup::{span, Stage as Time};
         let _build = span(Time::Build);
         let mut cache = model.new_cache(shapes.max_len, device);
         let past = model.catch_up_past(shapes.max_len);
+        // Rounds only where the last stage guesses for them.
+        let held = if guesses > 0 { guesses + 1 } else { 0 };
+        let last_stage = model.ends()[1];
+        let rounds = shapes.steps.iter().filter(|_| held > 0);
         let keys: Vec<Key> = (shapes.steps.iter().map(|&len| Key::Step(len)))
+            .chain(rounds.clone().map(|&len| Key::Round(len)))
             .chain(
                 shapes
                     .chunk_keys()
@@ -826,10 +1160,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             )
             .collect();
         // A pass's inputs: what it enters with, its position, a chunk's last row, the host's rows.
-        let rows_of = |key: Key| match key {
-            Key::Chunk { c, .. } => Some(c),
-            _ => None,
-        };
+        let rows_of = |key: Key| rows_of(key, held);
         let mut entered: BTreeMap<Option<usize>, Tensor<B, 2>> = BTreeMap::new();
         if s > 0 {
             for &key in &keys {
@@ -839,10 +1170,13 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
                 });
             }
         }
+        // Whether this stage's chunks take the token after each row.
+        let follows = last_stage && held > 0;
         let tokens = |key: Key| ids::<B>(&vec![0; rows_of(key).unwrap_or(1)], device);
         let pass = |key: Key,
                     tokens: &Tensor<B, 2, Int>,
                     at: &[Tensor<B, 1, Int>; 2],
+                    next: &Tensor<B, 2, Int>,
                     rows: &Option<Tensor<B, 3>>,
                     cache: &M::Cache| {
             let enter = match entered.get(&rows_of(key)) {
@@ -851,26 +1185,53 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             };
             let [start, last] = at.clone();
             match key {
+                Key::Chunk { len, .. } if follows => {
+                    model.chunk_before(enter, start, last, next.clone(), len, cache)
+                }
+                // Its second place is the tokens kept of the round before.
+                Key::Round(len) => model.round_from(enter, start, last, rows.clone(), len, cache),
                 Key::Chunk { len, .. } => {
                     model.chunk_from(enter, start, last, rows.clone(), len, cache)
                 }
                 Key::Step(len) => model.step_from(enter, start, rows.clone(), len, cache),
-                Key::Fresh | Key::CatchUp => unreachable!("not a pass"),
+                Key::Fresh | Key::CatchUp | Key::Guess(_) | Key::Settle => {
+                    unreachable!("not a pass")
+                }
             }
         };
         for &key in &keys {
+            burn_tt::may_build()?;
             let _warm = span(Time::WarmUp);
             noted(format!("stage {s}, warm-up {key:?}"), || {
                 let rows = host_tensor(model, &[], &[0], rows_of(key).unwrap_or(1), device);
                 let at = [index(0, device), index(0, device)];
-                let (y, state) = pass(key, &tokens(key), &at, &rows, &cache);
+                let (y, state) = pass(key, &tokens(key), &at, &tokens(key), &rows, &cache);
                 cache.set_state(state);
                 try_read(y).map_err(|e| GenerateError::Refused(format!("stage {s}, {key:?}: {e}")))
             })?;
         }
         if past.is_some() {
+            burn_tt::may_build()?;
             let _warm = span(Time::WarmUp);
             cache.set_state(model.caught_up(&cache));
+        }
+        let zero = || index::<B>(0, device);
+        if follows {
+            for &len in rounds.clone() {
+                let _warm = span(Time::WarmUp);
+                let (out, state) =
+                    model.guess(ids(&vec![0; held], device), zero(), zero(), len, &cache);
+                cache.set_state(state);
+                for guess in out {
+                    guess.try_into_data().map_err(|e| {
+                        GenerateError::Refused(format!("stage {s}, the guesses for {len}: {e}"))
+                    })?;
+                }
+            }
+        }
+        if held > 0 {
+            let _warm = span(Time::WarmUp);
+            cache.set_state(model.settled(zero(), &cache));
         }
         let mut set = SharedStateTraces::new(cache.state().into_iter().map(float).collect())?;
         set.set_plan_scope({
@@ -891,8 +1252,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
                 None => input(&fed),
             }];
             held.push(input(&at[0]));
-            if matches!(key, Key::Chunk { .. }) {
+            let next = tokens(key);
+            if matches!(key, Key::Chunk { .. } | Key::Round(_)) {
                 held.push(input(&at[1]));
+            }
+            if follows && matches!(key, Key::Chunk { .. }) {
+                held.push(input(&next));
             }
             held.extend(rows.as_ref().map(float_input));
             let inputs: Vec<&TtTensor> = held.iter().collect();
@@ -901,7 +1266,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             }
             noted(format!("stage {s}, capture {key:?}"), || {
                 set.capture(key, &inputs, || {
-                    let (y, state) = pass(key, &fed, &at, &rows, &cache);
+                    let (y, state) = pass(key, &fed, &at, &next, &rows, &cache);
                     let mut out = vec![float(y.clone())];
                     if model.ends()[1] {
                         out.push(B::int_native(greedy(y).into_primitive()));
@@ -913,8 +1278,35 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             .map_err(GenerateError::from)
         };
         let is_chunk = |key: &&Key| matches!(key, Key::Chunk { .. });
+        // The steps first: a plan pass keeps the L1 region of the planned capture before it
+        // (`Session::begin_trace_plan_pass`), and a small trace's lies at `DATA`'s top, where the
+        // step's products would be narrowed to stay below it.
         for &key in keys.iter().filter(|k| !is_chunk(k)) {
             capture(&mut set, key)?;
+        }
+        if follows {
+            for &len in rounds {
+                let chosen = ids::<B>(&vec![0; held], device);
+                let (start, last) = (zero(), zero());
+                let inputs = [input(&chosen), input(&start), input(&last)];
+                noted(format!("stage {s}, capture {:?}", Key::Guess(len)), || {
+                    set.capture(Key::Guess(len), &inputs.each_ref(), || {
+                        let (chosen, start, last) = (chosen.clone(), start.clone(), last.clone());
+                        let (out, state) = model.guess(chosen, start, last, len, &cache);
+                        let out = out.into_iter().map(|t| B::int_native(t.into_primitive()));
+                        (out.collect(), state.into_iter().map(float).collect())
+                    })
+                })?;
+            }
+        }
+        if held > 0 {
+            let kept = zero();
+            noted(format!("stage {s}, capture {:?}", Key::Settle), || {
+                set.capture(Key::Settle, &[&input(&kept)], || {
+                    let state = model.settled(kept.clone(), &cache);
+                    (Vec::new(), state.into_iter().map(float).collect())
+                })
+            })?;
         }
         with_chunk_reuse(device, || {
             keys.iter()
@@ -937,7 +1329,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             catch_up: RefCell::new(CatchUp::new(past)),
             kept: RefCell::new(kept),
             taken,
+            held,
         })
+    }
+
+    fn rows_of(&self, key: Key) -> Option<usize> {
+        rows_of(key, self.held)
     }
 
     /// The trace of `key`, the cache caught up for it ([`FixedShapeDecoder::catch_up_past`]).
@@ -947,7 +1344,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             trace.ok_or_else(|| GenerateError::Refused(format!("no trace of {key:?}")))
         };
         let trace = get(key)?;
-        let (Key::Step(len) | Key::Chunk { len, .. }) = key else {
+        let (Key::Step(len) | Key::Chunk { len, .. } | Key::Round(len) | Key::Guess(len)) = key
+        else {
             return Ok(trace);
         };
         if self.catch_up.borrow_mut().before(len) {

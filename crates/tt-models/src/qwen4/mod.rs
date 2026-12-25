@@ -26,6 +26,7 @@
 pub mod experts;
 pub mod hyper;
 pub mod model;
+pub mod mtp;
 pub mod ple;
 pub mod qsa;
 
