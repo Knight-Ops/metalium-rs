@@ -117,7 +117,7 @@ Never hand-edit outputs. Change the generator or input, regenerate, then run its
 | `TT_BLESS=1 cargo test -p tt-tests --test probe_ttinsn_push ttinsn_programs_are_current` | `crates/tt-firmware/src/ttinsn_programs.in` |
 
 Burn routing is `OVERRIDDEN` in `xtask/src/gen_burn.rs`; an unsupported method needs a `[-]` disposition in
-`xtask/src/burn_coverage.rs`. Measured Blackhole encodings belong in `xtask/src/gen_isa/Bits32_BH.lua`, with evidence in
+`xtask/src/burn_coverage.rs`. Measured Blackhole encodings belong in `xtask/src/gen_isa/Bits32_BH.py`, with evidence in
 `measured.rs` and a gate. Wormhole-only documentation does not establish Blackhole behavior or encoding.
 
 ## Preserve these contracts

@@ -5,7 +5,7 @@
 //! and the Matrix Unit each keep their *own* pointer to the bank they are using,
 //! and the two pointers only move when an instruction says so: an `UNPACR` with
 //! `FlipSrc` hands the unpacker's bank to the Matrix Unit and moves the unpacker
-//! on (`UNPACR_Regular.md:468-474`); an `MVMUL` or `SETRWC` with `FlipSrcA`/`B`
+//! on (`UNPACR_Regular.md:762-771`); an `MVMUL` or `SETRWC` with `FlipSrcA`/`B`
 //! hands the Matrix Unit's bank back and moves *it* on (`MVMUL.md`, `SETRWC.md`);
 //! checked non-reset `CLEARDVALID` releases do the same (`CLEARDVALID.md`).
 //! Clearing and shifting data do not move the pointers, and the hardware waits -- rather than faults -- on a
@@ -40,7 +40,7 @@
 //!
 //! # `UnpackToDst` and `SrcA`
 //!
-//! `UnpackToDst` leaves `SrcA[Bank]` as `UnpredictableValue` (`UNPACR_Regular.md:441`),
+//! `UnpackToDst` leaves `SrcA[Bank]` as `UnpredictableValue` (`UNPACR_Regular.md`),
 //! where `Bank` is the unpacker's current bank. It waits for that bank to be the
 //! unpackers' first, so it cannot clobber data the Matrix Unit holds -- but it
 //! *does* destroy rows staged by a non-flipping `UNPACR` still waiting for the rest
@@ -74,7 +74,7 @@ pub mod debug;
 
 use core::marker::PhantomData;
 
-use crate::isa::generated::{defs, encode};
+use crate::isa::generated::encode;
 use crate::isa::{EncodeError, Instruction};
 
 /// Reset all four packer exponent histograms and their maximum-exponent state.
@@ -83,12 +83,6 @@ use crate::isa::{EncodeError, Instruction};
 pub fn clear_exponent_history() -> Instruction {
     encode::clrexphist().expect("CLREXPHIST has no operands")
 }
-
-/// `UNPACR` bit 0: claimed by no field in the specification, and required.
-///
-/// ttsim calls it `last` and refuses the instruction without it (`tensix_unpacr:
-/// last=0`); `docs/learnings/ttsim-divergence.md` row F.
-pub const UNPACR_LAST: u32 = 1;
 
 /// The unpacker owns the operand's current bank, and nothing is staged in it.
 #[derive(Debug)]
@@ -123,14 +117,9 @@ impl Banks<Empty, Empty> {
 }
 
 fn unpacr(which: u32, flip: bool, base: encode::UnpacrRegular) -> Result<Instruction, EncodeError> {
-    let i = base
-        .which_unpacker(which)
+    base.which_unpacker(which)
         .flip_src(u32::from(flip))
-        .encode()?;
-    Ok(Instruction::new(
-        i.word() | UNPACR_LAST,
-        &defs::UNPACR_Regular,
-    ))
+        .encode()
 }
 
 fn mvmul(flip_a: bool, flip_b: bool, base: encode::Mvmul) -> Result<Instruction, EncodeError> {
@@ -322,7 +311,7 @@ impl<B> Banks<Empty, B> {
     /// Unpack a whole `SrcA` operand and hand it to the Matrix Unit.
     ///
     /// `base` carries the ADC increments and context fields; `WhichUnpacker`,
-    /// `FlipSrc` and bit 0 are set here.
+    /// `FlipSrc` is set here.
     pub fn unpack_a(
         self,
         base: encode::UnpacrRegular,
@@ -353,8 +342,9 @@ impl<B> Banks<Empty, B> {
 }
 
 impl<B> Banks<Filling, B> {
-    /// Experimental Blackhole sequence: encoding retains WormholeOnly provenance
-    /// until the isolated silicon gates pass. ttsim refuses this form.
+    /// The encoding is a measured one (`UNPACR_NOP_SETDVALID_BH`). `UNPACR_NOP.md`
+    /// describes the form for Blackhole as it was measured, and calls it
+    /// `UnsupportedFunctionality`; ttsim refuses it.
     ///
     /// Publish staged A without reading more datums. Drain unpacker 0, wait
     /// for current-bank ownership, then hand over and reset its source row.
@@ -708,8 +698,7 @@ impl<A> Banks<A, Loaded> {
 
     /// Transpose the aligned 16x16 block in SrcB rows 16..32, keeping
     /// ownership. This moves reduced-precision Src datums, not F32 words.
-    /// Blackhole silicon validation is pending; the encoding retains its
-    /// Wormhole-only provenance until measured on both cards.
+    /// The page describes both chips (`TRNSPSRCB.md`).
     ///
     /// ```compile_fail
     /// use tt_isa::matrix::Banks;
@@ -812,13 +801,13 @@ mod tests {
             .unpack_a(encode::UnpacrRegular::ZERO)
             .unwrap();
         let flip = encode::UnpacrRegular::ZERO.flip_src(1).encode().unwrap();
-        assert_eq!(i.word(), flip.word() | UNPACR_LAST);
+        assert_eq!(i.word(), flip.word());
         let (i, _) = b.unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
         let one = encode::UnpacrRegular::ZERO
             .which_unpacker(1)
             .encode()
             .unwrap();
-        assert_eq!(i.word(), one.word() | UNPACR_LAST);
+        assert_eq!(i.word(), one.word());
     }
 
     #[test]
@@ -872,7 +861,7 @@ mod tests {
         let (i, _) = Banks::after_reset().unpack_a_partial(base).unwrap();
         assert_eq!(
             i.word(),
-            encode::UnpacrRegular::ZERO.encode().unwrap().word() | UNPACR_LAST
+            encode::UnpacrRegular::ZERO.encode().unwrap().word()
         );
     }
 }

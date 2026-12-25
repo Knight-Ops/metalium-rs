@@ -11,9 +11,6 @@
 //! it keeps the address arithmetic small enough to check against the specification
 //! by hand. Driving a real `tt_layout::Layout` through it is Phase 6 work, and it
 //! is where the `Z`-plane-to-face convention finally gets settled.
-//!
-//! Everything from `WormholeB0/.../Packers/` is `UNVERIFIED`: that directory has no
-//! Blackhole counterpart. Blackhole's own `PACR.md` is self-labelled "basic".
 
 use tt_isa::backend::ConfigWords;
 use tt_isa::backend::ThreadConfigEntry;
@@ -26,7 +23,7 @@ use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 ///
 /// Both clear of the firmware at `0x6000` and the mailboxes past the data arena, and
 /// 16-byte aligned: the packer writes L1 in 16-byte units (`PACR.md`), and a tile
-/// base must be 16-byte aligned anyway (`UNPACR_Regular.md:113`).
+/// base must be 16-byte aligned anyway (`UNPACR_Regular.md:126`).
 pub const STAGE: u64 = 0x2_0000;
 pub const OUT: u64 = 0x3_0000;
 
@@ -35,13 +32,11 @@ pub const SCRATCH_GPR: u32 = 8;
 /// accepts, which is `Dst` row 0.
 pub const DST_BASE: u32 = 64;
 
-pub const UNPACR_LAST: u32 = 1;
-
 pub fn flat_descriptor(datums: u32) -> TileDescriptor {
     TileDescriptor::zeroed()
         .with_x_dim(datums)
         .with_y_dim(1)
-        // Zero means one (`UNPACR_Regular.md:70-71`), and it keeps words 2 and 3 of
+        // Zero means one (`UNPACR_Regular.md`), and it keeps words 2 and 3 of
         // the descriptor zero -- which ttsim will not let us write at all.
         .with_z_dim(0)
         .with_w_dim(0)
@@ -69,7 +64,7 @@ pub fn thread_config() -> Vec<Instruction> {
             .unwrap()
             .encode()
             .unwrap(),
-        // `UnpackToDst` with this set is `UndefinedBehavior` (`UNPACR_Regular.md:313`).
+        // `UnpackToDst` with this set is `UndefinedBehavior` (`UNPACR_Regular.md`).
         ThreadConfigEntry::zeroed(thread::SRCA_SET_SetOvrdWithAddr.addr32())
             .set(thread::SRCA_SET_SetOvrdWithAddr, 0)
             .unwrap()
@@ -85,7 +80,7 @@ pub fn thread_config() -> Vec<Instruction> {
 
 /// `REG3_Base_address` for a tile image staged at `l1_base`.
 ///
-/// `InAddr = (Base_address + 1 + DigestSize) * 16` (`UNPACR_Regular.md:112-115`):
+/// `InAddr = (Base_address + 1 + DigestSize) * 16` (`UNPACR_Regular.md:125-128`):
 /// the `+ 1` is the unpacker stepping over the tile header, so `Base_address`
 /// names the *start of the image, header included* -- which is where
 /// [`TileImage`] puts the header. This was once `l1_base / 16 - 1`, subtracting
@@ -166,7 +161,7 @@ pub enum Unpacker {
 /// The `ThreadConfig` the `Src` path needs, in place of [`thread_config`].
 ///
 /// `SRCA_SET_SetOvrdWithAddr` is the reverse of the `Dst` path's setting: with it
-/// clear, a `Src` unpack is `UnsupportedFunctionality` (`UNPACR_Regular.md:316`),
+/// clear, a `Src` unpack is `UnsupportedFunctionality` (`UNPACR_Regular.md`),
 /// and ttsim says so by name (`!unpack_to_dst: SRCA_SET_SetOvrdWithAddr=0`). It
 /// shares entry 5 with `SRCA_SET_Base`, which stays zero.
 pub fn src_thread_config() -> Vec<Instruction> {
@@ -190,14 +185,14 @@ pub fn src_thread_config() -> Vec<Instruction> {
 }
 
 /// Configure `unpacker` to move FP32 datums from `l1_base` into `SrcA`/`SrcB`,
-/// converting to `out` (`UNPACR_Regular.md:495-520`: FP32 in, TF32 or a 16-bit
+/// converting to `out` (`UNPACR_Regular.md`: FP32 in, TF32 or a 16-bit
 /// type out; FP32 *into* `Src` is `UndefinedBehavior`).
 ///
 /// Unpacker 1 is configured through far fewer fields than unpacker 0, because ttsim
 /// refuses most of `THCON_SEC1_REG5`/`REG7` and `UNP1_ADDR_*` outright
 /// (`probe_src::map_the_src_path_configuration_surface`). None of the refused ones
 /// is read on this path: unpacker 1 takes `XDim` from the descriptor rather than
-/// from `Tile_x_dim_cntx` (`UNPACR_Regular.md:73`), has no `Dest_cntx` term, and a
+/// from `Tile_x_dim_cntx` (`UNPACR_Regular.md`), has no `Dest_cntx` term, and a
 /// single flat row needs no `Ystride`. `REG7_Offset_address` *is* read and cannot
 /// be written, so this relies on its reset value being zero.
 pub fn unpack_src_config(
@@ -225,7 +220,7 @@ pub fn unpack_src_config(
                 .set(thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)
                 .unwrap()
                 // With `UnpackToDst` clear this *replaces* the output address rather
-                // than adding to it (`UNPACR_Regular.md:265-270`); `SrcA` row 0 is
+                // than adding to it (`UNPACR_Regular.md:333-338`); `SrcA` row 0 is
                 // `OutAddr / 16 - 4`, so 64 is row 0.
                 .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
                 .unwrap()
@@ -275,13 +270,12 @@ pub fn set_adc_x(unpacker: Unpacker, first: u32, last: u32) -> Instruction {
 
 /// `UNPACR` into `SrcA`/`SrcB`, handing the bank to the Matrix Unit if `flip`.
 pub fn unpack_src_instruction(unpacker: Unpacker, flip: bool) -> Instruction {
-    let base = encode::UnpacrRegular::ZERO
+    encode::UnpacrRegular::ZERO
         .which_unpacker(unpacker as u32)
         .multi_context_mode(1)
         .flip_src(u32::from(flip))
         .encode()
-        .unwrap();
-    Instruction::new(base.word() | UNPACR_LAST, &defs::UNPACR_Regular)
+        .unwrap()
 }
 
 /// Packer configuration: read `Dst` as 32-bit data, write FP32 to `l1_dest`.
@@ -411,14 +405,11 @@ pub fn set_adc_x_pack(first: u32, last: u32) -> Instruction {
 }
 
 pub fn unpack_instruction() -> Instruction {
-    // Bit 0 is undocumented and ttsim refuses the instruction without it; see
-    // `probe_unpack::unpacr_without_the_undocumented_last_bit_is_refused`.
-    let base = encode::UnpacrRegular::ZERO
+    encode::UnpacrRegular::ZERO
         .which_unpacker(0)
         .multi_context_mode(1)
         .encode()
-        .unwrap();
-    Instruction::new(base.word() | UNPACR_LAST, &defs::UNPACR_Regular)
+        .unwrap()
 }
 
 /// Bytes in one row of FP32 `Dst`: the packer's input `Ystride` per row.
@@ -770,7 +761,7 @@ pub const TILE_DATUMS: u32 = 1024;
 pub const TILE_DST_ROWS: u32 = TILE_DATUMS / 16;
 
 /// The `REG5_Dest_cntx0_address` that lands an unpack's first datum in `Dst`
-/// row `row`: `Dst` row is `OutAddr / 16 - 4` (`UNPACR_Regular.md:430-432`),
+/// row `row`: `Dst` row is `OutAddr / 16 - 4` (`UNPACR_Regular.md`),
 /// so [`DST_BASE`] is row 0.
 pub const fn dst_address(row: u32) -> u32 {
     (row + 4) * 16
@@ -1052,8 +1043,7 @@ fn src_chunk_tail(unpack: Instruction) -> Vec<Instruction> {
 ///
 /// [`pack_config`] leaves the stages as `Config`'s reset state (ReLU off,
 /// every datum kept); this is the explicit, checked way to turn one on.
-/// **UNVERIFIED on Blackhole** (`Packers/{ReLU,EdgeMasking}.md` are
-/// Wormhole-only pages): the gate is `step112_packer_relu_edge`.
+/// The gate is `step112_packer_relu_edge`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PackStages {
     pub relu: tt_isa::packer::PackerRelu,
@@ -1163,8 +1153,8 @@ pub fn unpack_bf16_config(words: &mut ConfigWords, descriptor: TileDescriptor, l
 
 /// The packer reading `Dst16b` (BF16) and writing BF16 to `l1_dest`: [`pack_config`]
 /// with the 16-bit read path -- `Read_32b_data` clear, a 32-byte `Dst` row stride,
-/// BF16 both ways, and `Fp32_enabled` clear. **UNVERIFIED on Blackhole**
-/// (`Packers/InputAddressGenerator.md` is a Wormhole page).
+/// BF16 both ways, and `Fp32_enabled` clear
+/// (`Packers/InputAddressGenerator.md`; the gate is `step114_bf16_unpack_to_dst`).
 pub fn pack_bf16_dst16_config(words: &mut ConfigWords, l1_dest: u64) {
     pack_config(words, l1_dest);
     words

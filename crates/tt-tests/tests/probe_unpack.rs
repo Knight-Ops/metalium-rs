@@ -7,7 +7,7 @@
 //!
 //! # What the specification pins, and what it refuses
 //!
-//! `UNPACR_Regular.md:32` is the first surprise: `!MultiContextMode` is
+//! `UNPACR_Regular.md:34` is the first surprise: `!MultiContextMode` is
 //! `UnsupportedFunctionality`, as are `RowSearch`, `UseContextCounter`,
 //! `ContextADC` and a non-zero `ContextNumber`. So the only shape of this
 //! instruction the specification will stand behind is context mode with context
@@ -15,10 +15,7 @@
 //! live ones and `THCON_SEC0_REG2_Unpack_If_Sel` is *not*, despite being the
 //! obvious-looking field name.
 //!
-//! Everything sourced from that page is Wormhole text. The Blackhole tree carries
-//! `UNPACR_Regular.md` as a shared-document redirect, so it is authoritative rather
-//! than a hypothesis — but the surrounding `Unpackers/` directory does not exist on
-//! Blackhole at all, and every fact taken from it is `UNVERIFIED`.
+//! The page describes every chip together, so it is authoritative for Blackhole.
 //!
 //! # Why this stays single-thread
 //!
@@ -46,7 +43,7 @@ const SCRATCH_GPR: u32 = 8;
 
 /// Where the tile image is staged. Clear of the firmware at `0x6000` and of the
 /// mailboxes past the data arena (`l1::DATA`), and 16-byte aligned as a tile base must be
-/// (`UNPACR_Regular.md:113`).
+/// (`UNPACR_Regular.md:126`).
 const STAGE: u64 = 0x2_0000;
 
 /// The unpacker's output address, in datums, via `THCON_SEC0_REG5_Dest_cntx0`.
@@ -63,7 +60,7 @@ const STAGE: u64 = 0x2_0000;
 /// and refuses register 49 (`UNP0_ADDR_BASE_REG_1_Base`) outright. See
 /// `probe_config_coverage.rs`.
 ///
-/// `UNPACR_Regular.md:282` then refuses `OutAddr & 15` and, on unpacker 0,
+/// `UNPACR_Regular.md` then refuses `OutAddr & 15` and, on unpacker 0,
 /// `OutAddr < 64`. So 64 is the smallest legal value, and it is `Dst` row
 /// `64/16 - 4 = 0`.
 const DST_BASE: u32 = 64;
@@ -86,7 +83,7 @@ fn flat_descriptor(datums: u32) -> TileDescriptor {
     TileDescriptor::zeroed()
         .with_x_dim(datums)
         .with_y_dim(1)
-        // Zero, not one. `UNPACR_Regular.md:70-71` reads these as
+        // Zero, not one. `UNPACR_Regular.md` reads these as
         // `ZDim ? ZDim : 1`, so zero *is* one -- and it keeps words 2 and 3 of the
         // descriptor all-zero, which matters below.
         .with_z_dim(0)
@@ -105,7 +102,7 @@ fn thread_config() -> Vec<Instruction> {
             .unwrap()
             .encode()
             .unwrap(),
-        // `UNPACR_Regular.md:313`: `UnpackToDst` with `SRCA_SET_SetOvrdWithAddr`
+        // `UNPACR_Regular.md`: `UnpackToDst` with `SRCA_SET_SetOvrdWithAddr`
         // set is `UndefinedBehavior` -- and the inverse mode requires it set, so
         // the two are mutually exclusive by configuration.
         ThreadConfigEntry::zeroed(thread::SRCA_SET_SetOvrdWithAddr.addr32())
@@ -144,7 +141,7 @@ fn unpack_config(
     .unwrap();
 
     // `XDim` comes from `REG5_Tile_x_dim_cntx[WhichContext & 3]` rather than from
-    // the descriptor, for unpacker 0 in context mode (`UNPACR_Regular.md:62-66`).
+    // the descriptor, for unpacker 0 in context mode (`UNPACR_Regular.md:74-78`).
     // The descriptor still supplies Y/Z/W, so the two must agree.
     w.set(thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, descriptor.x_dim())
         .unwrap();
@@ -185,7 +182,7 @@ fn unpack_config(
         .set(thcon::THCON_SEC0_REG2_Unpack_if_sel_cntx0, 1)
         .unwrap()
         // `IsUncompressed` in context mode. Decompression is
-        // `UnsupportedFunctionality` per `UNPACR_Regular.md:57`.
+        // `UnsupportedFunctionality` per `UNPACR_Regular.md:69`.
         .set(thcon::THCON_SEC0_REG2_Disable_zero_compress_cntx0, 1)
         .unwrap()
         // Every optional feature off. Each of these is refused or undefined in
@@ -213,7 +210,7 @@ fn unpack_config(
     // base only has to be zero -- which is what not writing it asks for.
     //
     // The strides are the `REG_1` pair, which is what the *output* address
-    // generator reads (`UNPACR_Regular.md:262-266`); the `REG_0` pair belongs to
+    // generator reads (`UNPACR_Regular.md:330-334`); the `REG_0` pair belongs to
     // the input side and ttsim refuses it too.
     w.set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
         .unwrap()
@@ -237,34 +234,24 @@ fn set_adc_x(first: u32, last: u32) -> Instruction {
         .unwrap()
 }
 
-/// Bit 0 of `UNPACR`, which the specification's diagram does not label.
-///
-/// `InstructionDef::unspecified` records it as one of three bits (`0x0000_4021`)
-/// that no field claims and nothing documents. ttsim calls it `last` and refuses
-/// the instruction outright when it is clear: `tensix_unpacr: last=0`. So the
-/// diagram is incomplete, the encoder writes a zero there, and this is the finding
-/// the `unspecified` mask exists to have somewhere to land.
+/// Bit 0 of `UNPACR`, which the diagram fixes at 1. ttsim calls it `last` and refuses
+/// the instruction when it is clear: `tensix_unpacr: last=0`.
 const UNPACR_LAST: u32 = 1;
 
 fn unpack_instruction(last: bool) -> Instruction {
     let base = encode::UnpacrRegular::ZERO
         .which_unpacker(0)
-        // Forced by `UNPACR_Regular.md:32`: the zero case is
+        // Forced by `UNPACR_Regular.md:34`: the zero case is
         // `UnsupportedFunctionality`.
         .multi_context_mode(1)
         .encode()
         .unwrap();
+    assert_eq!(base.word() & UNPACR_LAST, UNPACR_LAST);
     let word = if last {
-        base.word() | UNPACR_LAST
-    } else {
         base.word()
+    } else {
+        base.word() & !UNPACR_LAST
     };
-    assert_eq!(
-        defs::UNPACR_Regular.unspecified() & UNPACR_LAST,
-        UNPACR_LAST,
-        "bit 0 must still be one the generated table calls unspecified; if the \
-         specification has labelled it, this constant should become a real operand"
-    );
     Instruction::new(word, &defs::UNPACR_Regular)
 }
 
@@ -293,7 +280,7 @@ fn unpack_program_with_base(
 
 /// Same, but with a non-zero channel-1 Y and Y-stride on the output side.
 ///
-/// `UNPACR_Regular.md:262-266` says `OutAddr` includes `ADC_Out.Y * Ystride`. If
+/// `UNPACR_Regular.md:330-334` says `OutAddr` includes `ADC_Out.Y * Ystride`. If
 /// moving that term moves where the datums land, the formula is implemented and the
 /// residual offset is the one term left: `UNP0_ADDR_BASE_REG_1_Base`.
 fn unpack_program_with_ystride(
@@ -413,7 +400,7 @@ fn try_format_pair(in_code: u32, out_code: u32, datums: u32) -> FormatOutcome {
 ///
 /// **Where the fixed `+4` datum offset comes from.** Every unpack so far has landed
 /// its first datum at column 4 rather than column 0.
-/// `UNPACR_Regular.md:262-272` builds `OutAddr` from `UNP0_ADDR_BASE_REG_1_Base`
+/// `UNPACR_Regular.md:330-340` builds `OutAddr` from `UNP0_ADDR_BASE_REG_1_Base`
 /// plus the channel-1 ADC terms, then shifts it right by **two** for a 32-bit
 /// output format and by **one** for a 16-bit one. The strides are all zero, and
 /// ttsim refuses to let us write register 49 at all, so the hypothesis is that its
@@ -473,7 +460,7 @@ fn survey_the_data_format_codes() {
 }
 
 /// Where staged datum `i` lands: `OutAddr = dst_base + i`, split as
-/// `Row = OutAddr / 16 - 4`, `Col = OutAddr & 15` (`UNPACR_Regular.md:394-396`).
+/// `Row = OutAddr / 16 - 4`, `Col = OutAddr & 15` (`UNPACR_Regular.md:643-645`).
 ///
 /// This once carried a measured `+ 4`, attributed to ttsim holding
 /// `UNP0_ADDR_BASE_REG_1_Base` at 16, with the last four datums dropped. Silicon
@@ -580,16 +567,12 @@ fn a_single_corrupted_l1_datum_moves_exactly_one_dst_element() {
     });
 }
 
-/// The undocumented bit 0 of `UNPACR` is load-bearing: clearing it is refused.
-///
-/// The generated table calls bit 0 unspecified (`0x0000_4021`) because the
-/// specification's diagram does not label it. ttsim calls it `last` and refuses the
-/// instruction outright without it. Watched, so that the `unspecified` mask is
-/// evidence of a real gap rather than a bookkeeping field nothing reads.
+/// Bit 0 of `UNPACR`, which the encoder fixes at one, is needed: ttsim refuses the
+/// instruction without it.
 // Executes a refused UNPACR; on silicon that is undefined, not a refusal.
 #[cfg(not(feature = "silicon"))]
 #[test]
-fn unpacr_without_the_undocumented_last_bit_is_refused() {
+fn unpacr_without_its_fixed_last_bit_is_refused() {
     let staged_count = 20u32;
     let descriptor = flat_descriptor(staged_count);
     let staged = staged_image(descriptor, staged_count);
@@ -615,15 +598,16 @@ fn unpacr_without_the_undocumented_last_bit_is_refused() {
     );
     assert!(
         !attempt(descriptor, &staged, staged_count, false),
-        "ttsim refuses UNPACR with bit 0 clear (`tensix_unpacr: last=0`). If this          now runs, the simulator has changed and the note on UNPACR_LAST needs          revisiting"
+        "ttsim refuses UNPACR with bit 0 clear (`tensix_unpacr: last=0`). If this          now runs, the simulator has changed and the note on UNPACR_LAST needs \
+         revisiting"
     );
 }
 
 /// The non-`SETC16` tail of `datapath::thread_state_reset` executes on ttsim.
 ///
 /// That reset only runs on silicon, where it is the per-thread scrub, so without
-/// this nothing checks that `SETRWC`, `SETADCXY` and `SETADCZW` -- all
-/// Wormhole-sourced and `UNVERIFIED` in the table -- are accepted at all. The
+/// this nothing checks that `SETRWC`, `SETADCXY` and `SETADCZW`
+/// are accepted at all. The
 /// `SETC16` half is left out because ttsim refuses some entries at any value.
 #[cfg(not(feature = "silicon"))]
 #[test]

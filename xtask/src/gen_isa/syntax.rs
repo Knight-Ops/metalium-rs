@@ -1,8 +1,9 @@
-//! The specification's second description of the instruction set.
+//! The specification's second description of the instruction set, and which chip each
+//! part of it speaks for.
 //!
 //! Every page that documents an encoding embeds its diagram —
-//! `![](../../../Diagrams/Out/Bits32_<KEY>.svg)` — which is what maps a diagram key
-//! to a page, mechanically and without guessing. Most of those pages also carry a
+//! `![](../../Diagrams/Out/Bits32_<KEY>.svg)` — which is what maps a diagram key
+//! to a page, mechanically and without guessing. Those pages also carry a
 //! `## Syntax` block: a hand-written C macro call template for a human to copy.
 //!
 //! ```c
@@ -30,20 +31,130 @@
 //! Two further things fall out for free: literal arguments (`TT_ATCAS(0, …, 0, …)`)
 //! name bits the diagram leaves undrawn, and `/* iN */` states signedness, which the
 //! diagram spells as an `(signed)` annotation on the label.
+//!
+//! # Which chip
+//!
+//! One page describes Wormhole, Blackhole and Quasar together. `TensixTile/README.md`
+//! states the convention ([`CONVENTION`], which `super::load` checks is still there): a
+//! page says where the chips differ, says which of them lack the instruction, and says so
+//! near its top if it describes only some of them. So a diagram or syntax block is, in
+//! this order:
+//!
+//! 1. for the chips its introduction names (`On Blackhole, …, giving this encoding:`), or
+//!    the heading it is under (`## Blackhole`, `(Blackhole only)`);
+//! 2. otherwise for every chip the page (or its section) does not say lacks the
+//!    instruction, less those that another block of the section replaces it on.
+//!
+//! An introduction that names a chip in a form not listed here is an error: guessing would
+//! hand one chip's layout to another, which is the fault this table exists to prevent.
 
 use super::model::Label;
+
+/// `TensixTile/README.md`'s statement of what a page that names no chip means.
+pub const CONVENTION: &str = "each one describes Wormhole, Blackhole and Quasar together, \
+     says where they differ, and says which of them lack the instruction or feature it \
+     describes. A page that describes only some of them says which near its top.";
+
+/// A set of the documented chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chips(u8);
+
+impl Chips {
+    pub const NONE: Chips = Chips(0);
+    pub const WORMHOLE: Chips = Chips(1);
+    pub const BLACKHOLE: Chips = Chips(2);
+    pub const QUASAR: Chips = Chips(4);
+    pub const ALL: Chips = Chips(7);
+
+    pub fn has(self, other: Chips) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub fn with(self, other: Chips) -> Chips {
+        Chips(self.0 | other.0)
+    }
+    pub fn without(self, other: Chips) -> Chips {
+        Chips(self.0 & !other.0)
+    }
+}
+
+const NAMES: [(&str, Chips); 3] = [
+    ("Wormhole", Chips::WORMHOLE),
+    ("Blackhole", Chips::BLACKHOLE),
+    ("Quasar", Chips::QUASAR),
+];
+
+/// A width the introduction of a diagram states against the syntax block:
+/// "`AddrMod` is a `u3` rather than a `u2`".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewidth {
+    pub name: String,
+    pub to: u8,
+    pub from: u8,
+}
+
+/// One embedded diagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Embedded {
+    pub key: String,
+    pub chips: Chips,
+    /// Introduced as a further form ("also with") rather than a replacement.
+    pub also: bool,
+    pub rewidths: Vec<Rewidth>,
+    /// Headings above it, less its own `Encoding`.
+    section: String,
+    explicit: bool,
+}
+
+/// One syntax block, or one macro given in a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Syntax {
+    pub calls: Vec<MacroCall>,
+    pub chips: Chips,
+    section: String,
+    explicit: bool,
+}
+
+/// A layout a page gives in a sentence instead of a diagram: "On Blackhole, `Mode` is
+/// bits 1:0, `ClearValue` bits 3:2, …".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worded {
+    pub chips: Chips,
+    pub fields: Vec<WordedField>,
+}
+
+/// `(name, first bit, width)`.
+type WordedField = (String, u8, u8);
 
 /// One page of the specification that documents an encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     /// Path relative to the specification root, e.g.
-    /// `BlackholeA0/TensixTile/TensixCoprocessor/PACR.md`.
+    /// `TensixTile/TensixCoprocessor/PACR.md`.
     pub path: String,
-    /// Diagram keys the page embeds, in the order it embeds them.
-    pub keys: Vec<String>,
-    /// Macro calls from the `## Syntax` block, in order. Empty if the page has no
-    /// such block.
-    pub calls: Vec<MacroCall>,
+    /// In the order the page embeds them.
+    pub diagrams: Vec<Embedded>,
+    /// In order. Empty if the page has no syntax block.
+    pub syntaxes: Vec<Syntax>,
+    pub worded: Vec<Worded>,
+}
+
+impl Page {
+    /// The syntax blocks that apply to `d` on `chip`: those of its section.
+    pub fn calls_for(&self, d: &Embedded, chip: Chips) -> Vec<&MacroCall> {
+        self.syntaxes
+            .iter()
+            .filter(|s| s.section == d.section && s.chips.has(chip))
+            .flat_map(|s| &s.calls)
+            .collect()
+    }
+
+    /// The diagrams beside `d` on `chip`, itself included.
+    pub fn beside(&self, d: &Embedded, chip: Chips) -> Vec<&Embedded> {
+        self.diagrams
+            .iter()
+            .filter(|e| e.section == d.section && e.chips.has(chip))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,54 +196,343 @@ impl MacroCall {
     }
 }
 
-/// Parse one markdown page, returning `None` if it documents no encoding.
-pub fn parse_page(path: &str, source: &str) -> Result<Option<Page>, String> {
-    let keys = embedded_keys(source);
-    if keys.is_empty() {
+const DIAGRAM: &str = "Diagrams/Out/Bits32_";
+
+/// Parse one markdown page, returning `None` if it documents no encoding. `describes` is
+/// the chips a page in that place of the tree is about when it says nothing.
+pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<Page>, String> {
+    if !source.contains(DIAGRAM) {
         return Ok(None);
     }
-    let calls = match syntax_block(source) {
-        Some(block) => parse_block(path, block)?,
-        None => Vec::new(),
+    let fail = |text: &str, why: &str| {
+        let text: String = text.chars().take(160).collect();
+        format!("{path}: {why}: `{text}`")
     };
+
+    // `(level, title, chips)`: what each open heading says about the chips, narrowed by a
+    // "does not have" sentence under it.
+    let mut heads: Vec<(usize, String, Chips)> = vec![(1, String::new(), describes)];
+    let mut diagrams: Vec<Embedded> = Vec::new();
+    let mut syntaxes: Vec<Syntax> = Vec::new();
+    let mut worded = Vec::new();
+    // The last paragraph, which introduces a diagram or block that follows it. Items in a
+    // row share it.
+    let mut intro = String::new();
+
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("```") {
+            let mut block = String::new();
+            loop {
+                let l = lines
+                    .next()
+                    .ok_or_else(|| fail(line, "a code block is never closed"))?;
+                if l.starts_with("```") {
+                    break;
+                }
+                block.push_str(l);
+                block.push('\n');
+            }
+            if title(&heads) == "Syntax" {
+                let (named, _) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
+                syntaxes.push(Syntax {
+                    calls: parse_block(path, &block)?,
+                    chips: named.unwrap_or(chips(&heads)),
+                    section: section(&heads),
+                    explicit: named.is_some(),
+                });
+            }
+            continue;
+        }
+        let level = line.bytes().take_while(|&b| b == b'#').count();
+        if level > 1 && line.as_bytes().get(level) == Some(&b' ') {
+            let text = line[level..].trim();
+            heads.retain(|(l, ..)| *l < level);
+            let within = chips(&heads);
+            let own = match heading_chips(text) {
+                Some(own) => own,
+                None if text.contains(" only)") => {
+                    return Err(fail(text, "a heading limits itself in a form not known"))
+                }
+                None => within,
+            };
+            heads.push((level, text.to_string(), own));
+            intro.clear();
+            continue;
+        }
+        if let Some(at) = line.find(DIAGRAM) {
+            let key = line[at + DIAGRAM.len()..]
+                .split_once(".svg")
+                .ok_or_else(|| fail(line, "an embedded diagram is not an SVG"))?
+                .0;
+            let (named, also) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
+            diagrams.push(Embedded {
+                key: key.to_string(),
+                chips: named.unwrap_or(chips(&heads)),
+                also,
+                rewidths: rewidths(&intro),
+                section: section(&heads),
+                explicit: named.is_some(),
+            });
+            continue;
+        }
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        // An ordinary paragraph (the pages keep each on one line).
+        intro = line.trim().to_string();
+        if let Some(lacking) = lacks(&intro).map_err(|why| fail(&intro, &why))? {
+            let top = heads.last_mut().unwrap();
+            top.2 = top.2.without(lacking);
+        }
+        let Some((named, rest)) = on(&intro) else {
+            continue;
+        };
+        match title(&heads) {
+            "Syntax" if !intro.ends_with(':') => match rest.split_once("the syntax is `TT") {
+                Some((_, call)) => {
+                    let call = call
+                        .split_once('`')
+                        .ok_or_else(|| fail(&intro, "a macro in a sentence is never closed"))?
+                        .0;
+                    syntaxes.push(Syntax {
+                        calls: vec![parse_call(path, &format!("TT{call}"))?],
+                        chips: named,
+                        section: section(&heads),
+                        explicit: true,
+                    });
+                }
+                None if named == Chips::QUASAR || rest.starts_with("there is no syntax to") => {}
+                None => return Err(fail(&intro, "a syntax given in words that are not known")),
+            },
+            "Encoding" if named.has(Chips::BLACKHOLE) => {
+                if let Some(fields) = in_words(rest).map_err(|why| fail(&intro, &why))? {
+                    worded.push(Worded {
+                        chips: named,
+                        fields,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A block that names no chip stands for all the page describes but those that another
+    // of its section is given for instead.
+    let replaced = |s: &str| {
+        diagrams
+            .iter()
+            .filter(|d| d.explicit && !d.also && d.section == s)
+            .fold(Chips::NONE, |c, d| c.with(d.chips))
+    };
+    let taken: Vec<Chips> = diagrams.iter().map(|d| replaced(&d.section)).collect();
+    for (d, taken) in diagrams.iter_mut().zip(taken) {
+        if !d.explicit {
+            d.chips = d.chips.without(taken);
+        }
+    }
+    let taken: Vec<Chips> = syntaxes
+        .iter()
+        .map(|s| {
+            syntaxes
+                .iter()
+                .filter(|o| o.explicit && o.section == s.section)
+                .fold(Chips::NONE, |c, o| c.with(o.chips))
+        })
+        .collect();
+    for (s, taken) in syntaxes.iter_mut().zip(taken) {
+        if !s.explicit {
+            s.chips = s.chips.without(taken);
+        }
+    }
+
+    // The key's own suffix is a naming habit, not a statement, so it decides nothing; but
+    // where the two disagree, one of them has been misread.
+    for d in &diagrams {
+        let wormhole = d.chips.has(Chips::WORMHOLE);
+        if (d.key.ends_with("_BH") && (wormhole || !d.chips.has(Chips::BLACKHOLE)))
+            || (d.key.ends_with("_Quasar") && d.chips != Chips::QUASAR)
+        {
+            return Err(format!(
+                "{path}: `{}` is read as being for {:?}, which its name contradicts",
+                d.key, d.chips
+            ));
+        }
+    }
     Ok(Some(Page {
         path: path.to_string(),
-        keys,
-        calls,
+        diagrams,
+        syntaxes,
+        worded,
     }))
 }
 
-/// Diagram keys the page embeds, in order.
-fn embedded_keys(source: &str) -> Vec<String> {
-    const OPEN: &str = "Diagrams/Out/Bits32_";
-    let mut keys = Vec::new();
-    let mut rest = source;
-    while let Some(i) = rest.find(OPEN) {
-        rest = &rest[i + OPEN.len()..];
-        if let Some(j) = rest.find(".svg") {
-            keys.push(rest[..j].to_string());
-            rest = &rest[j..];
-        }
-    }
-    keys
+fn title(heads: &[(usize, String, Chips)]) -> &str {
+    &heads.last().unwrap().1
 }
 
-/// The fenced block directly under `## Syntax`.
-///
-/// Scoped to that heading on purpose: `TT_*(…)` also appears in ordinary prose —
-/// `SETC16.md` discusses `TT_SETC16(CFG_STATE_ID_StateID_ADDR32, x)` in its notes —
-/// and a whole-file search would take those for encodings.
-fn syntax_block(source: &str) -> Option<&str> {
-    let heading = source
-        .match_indices("\n## Syntax")
-        .map(|(i, _)| i + 1)
-        .next()?;
-    let after = &source[heading..];
-    let fence = after.find("```")?;
-    let body = &after[fence..];
-    let start = body.find('\n')? + 1;
-    let end = body[start..].find("```")?;
-    Some(&body[start..start + end])
+fn chips(heads: &[(usize, String, Chips)]) -> Chips {
+    heads.last().unwrap().2
+}
+
+/// The headings above an item, less the `Syntax` or `Encoding` it is directly under:
+/// what a diagram and its syntax block have in common.
+fn section(heads: &[(usize, String, Chips)]) -> String {
+    heads
+        .iter()
+        .map(|(_, t, _)| t.as_str())
+        .filter(|t| !t.is_empty() && !matches!(*t, "Syntax" | "Encoding"))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// `Blackhole`, or `Zaamo operations (Blackhole only)`.
+fn heading_chips(text: &str) -> Option<Chips> {
+    let named = match text.rsplit_once(" (") {
+        Some((_, note)) => note.strip_suffix(" only)")?,
+        None => text,
+    };
+    match chip_list(named)? {
+        (chips, "") => Some(chips),
+        _ => None,
+    }
+}
+
+/// `Wormhole`, `Wormhole and Blackhole`, `Wormhole, Blackhole and Quasar` at the start of
+/// `text`, and what follows.
+fn chip_list(text: &str) -> Option<(Chips, &str)> {
+    let mut chips = Chips::NONE;
+    let mut rest = text;
+    loop {
+        let (name, chip) = NAMES.iter().find(|(n, _)| rest.starts_with(n))?;
+        chips = chips.with(*chip);
+        rest = &rest[name.len()..];
+        let next = rest
+            .strip_prefix(" and ")
+            .or_else(|| rest.strip_prefix(", "))
+            .filter(|r| NAMES.iter().any(|(n, _)| r.starts_with(n)));
+        match next {
+            Some(r) => rest = r,
+            None => return Some((chips, rest)),
+        }
+    }
+}
+
+/// "On Blackhole, …": the chips, and the rest of the sentence.
+fn on(text: &str) -> Option<(Chips, &str)> {
+    let (chips, rest) = chip_list(text.strip_prefix("On ")?)?;
+    Some((chips, rest.strip_prefix(", ").unwrap_or(rest.trim_start())))
+}
+
+/// The chips an introduction gives a diagram or syntax block to, and whether as a further
+/// form. `None` if it names none.
+fn introduced(intro: &str) -> Result<(Option<Chips>, bool), String> {
+    // "On Wormhole, … a single bit. On Blackhole and Quasar it is two, giving these:"
+    let last = intro.rsplit(". ").next().unwrap_or(intro);
+    if !NAMES.iter().any(|(n, _)| last.contains(n)) {
+        return Ok((None, false));
+    }
+    if !intro.trim_end_matches('*').ends_with(':') {
+        return Err(
+            "the paragraph before a diagram or syntax block names a chip, but does \
+                    not introduce it"
+                .into(),
+        );
+    }
+    if let Some((chips, rest)) = on(last) {
+        return Ok((Some(chips), rest.starts_with("also ")));
+    }
+    // `**MXFP4_2x (Quasar only):**`
+    if let Some((_, note)) = last.split_once('(') {
+        if let Some((chips, rest)) = chip_list(note) {
+            if rest.starts_with(" only)") {
+                return Ok((Some(chips), false));
+            }
+        }
+    }
+    Err("an introduction names a chip in a form not known".into())
+}
+
+/// "Wormhole and Blackhole do not have this instruction": the chips that lack what the
+/// page or section describes.
+fn lacks(paragraph: &str) -> Result<Option<Chips>, String> {
+    for (at, _) in paragraph.match_indices(" not have ") {
+        // The sentence it is in.
+        let start = paragraph[..at].rfind(". ").map_or(0, |i| i + 2);
+        let Some((chips, verb)) = chip_list(&paragraph[start..]) else {
+            continue;
+        };
+        if !verb.starts_with(" do not have ") && !verb.starts_with(" does not have ") {
+            continue;
+        }
+        let what = &paragraph[at + " not have ".len()..];
+        if what.starts_with("this instruction")
+            || what.starts_with("these instructions")
+            // `UNPACR_Regular.md`, by the instruction's name.
+            || what.starts_with("`UNPACR`.")
+        {
+            return Ok(Some(chips));
+        }
+        // "do not have `SrcS`", "does not have this mode": of a part of the page, which is
+        // no encoding's absence unless it is worded so.
+        if what.starts_with("this encoding") || what.starts_with("this syntax") {
+            return Err("an encoding's absence in a form not known".into());
+        }
+    }
+    Ok(None)
+}
+
+/// Every "`AddrMod` is a `u3` rather than a `u2`" of an introduction.
+fn rewidths(intro: &str) -> Vec<Rewidth> {
+    let mut out = Vec::new();
+    for (at, _) in intro.match_indices("` is a `u") {
+        let name = intro[..at].rsplit('`').next().unwrap_or("");
+        let rest = &intro[at + "` is a `u".len()..];
+        let Some((to, rest)) = rest.split_once('`') else {
+            continue;
+        };
+        let Some(from) = rest
+            .strip_prefix(" rather than a `u")
+            .and_then(|r| r.split_once('`'))
+        else {
+            continue;
+        };
+        if let (Ok(to), Ok(from)) = (to.parse(), from.0.parse()) {
+            out.push(Rewidth {
+                name: name.to_string(),
+                to,
+                from,
+            });
+        }
+    }
+    out
+}
+
+/// "`Mode` is bits 1:0, `ClearValue` bits 3:2, `BothBanks` bit 4": a layout in words.
+/// `None` if the sentence gives no bit. A clause of any other form is an error.
+fn in_words(text: &str) -> Result<Option<Vec<WordedField>>, String> {
+    if !text.contains("` is bit") {
+        return Ok(None);
+    }
+    let first = text.split([';', '.']).next().unwrap_or(text);
+    let mut fields = Vec::new();
+    for clause in first.split(", ").flat_map(|c| c.split(" and ")) {
+        let field = clause.trim().strip_prefix('`').and_then(|c| {
+            let (name, bits) = c.split_once("` ")?;
+            let bits = bits.strip_prefix("is ").unwrap_or(bits);
+            let bits = bits
+                .strip_prefix("bits ")
+                .or_else(|| bits.strip_prefix("bit "))?;
+            let (high, low) = bits.split_once(':').unwrap_or((bits, bits));
+            let (high, low): (u8, u8) = (high.parse().ok()?, low.parse().ok()?);
+            Some((name.to_string(), low, high.checked_sub(low)? + 1))
+        });
+        fields.push(field.ok_or_else(|| {
+            format!("a layout in words has the clause `{clause}`, whose form is not known")
+        })?);
+    }
+    Ok(Some(fields))
 }
 
 /// Split a syntax block into macro calls and parse each.
@@ -140,6 +540,8 @@ fn parse_block(path: &str, block: &str) -> Result<Vec<MacroCall>, String> {
     let mut calls = Vec::new();
     let mut current = String::new();
     for line in block.lines() {
+        // "// Blackhole only", "// Set SrcA or SrcB to zero": for the reader.
+        let line = line.split("//").next().unwrap_or(line);
         if is_call_start(line) && !current.trim().is_empty() {
             calls.push(parse_call(path, &current)?);
             current.clear();

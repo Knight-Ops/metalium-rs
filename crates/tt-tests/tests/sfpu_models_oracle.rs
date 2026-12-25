@@ -7,13 +7,13 @@
 //! `fma_oracle`: the device gates are asserted against these ports bit for
 //! bit, so an error here would look like a hardware finding.
 
-#![cfg(have_sfpu_models)]
+#![cfg(have_spec_models)]
 
 use tt_isa::numerics::sfpu::{
     approx_exp, approx_recip, lut16_to_fp32, lut8_to_fp32, sign_mag_is_smaller,
 };
 
-#[link(name = "sfpumodels", kind = "static")]
+#[link(name = "specmodels", kind = "static")]
 extern "C" {
     #[link_name = "ApproxRecip"]
     fn c_approx_recip(x: u32) -> u32;
@@ -24,7 +24,7 @@ extern "C" {
     #[link_name = "Lut8ToFp32"]
     fn c_lut8_to_fp32(x: u8) -> u32;
     #[link_name = "Lut16ToFp32"]
-    fn c_lut16_to_fp32(x: u16) -> f32;
+    fn c_lut16_to_fp32(x: u16) -> u32;
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn the_lut_decodings_are_the_page_s() {
         );
     }
     for x in 0..=u16::MAX {
-        let c = unsafe { c_lut16_to_fp32(x) }.to_bits();
+        let c = unsafe { c_lut16_to_fp32(x) };
         assert_eq!(lut16_to_fp32(x), c, "Lut16ToFp32({x:#06x})");
     }
 }
