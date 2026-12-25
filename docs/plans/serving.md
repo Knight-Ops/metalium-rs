@@ -48,6 +48,11 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     unused longest, so up to as many conversations as slots can take turns without one reading its past again.
   - A failed chunk or commit fails its request; a failed step fails every live reply (none got a token, and nothing says
     which caches it wrote), not the waiting ones.
+  - A card that is lost ends the server (`slots::run`'s `is_lost`): after a failed call the engine asks each device for its
+    first lasting failure (`Backend::sync`; a refused request or capture leaves none). If there is one, every request fails,
+    those waiting too, and the process exits with an error, for a supervisor to start again. An engine that panics ends it
+    the same way. Before, the server went on listening, refused every request, and answered `/health` with "ok".
+    A card call that never returns is not seen by this: the device layer's own time limits must end it.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
   benches load it (`tt_serve::models::with_decoder`, which the gates call too).
 - **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;

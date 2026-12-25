@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use burn_tt::mesh_pair::{self, PairConfig};
-use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, Zeros};
+use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, TtError, Zeros};
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenerator};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::sharded::ShardedGlimmer;
@@ -58,6 +58,21 @@ impl Cards {
             _ => Err(format!(
                 "{s:?}: a pipeline takes two cards, e.g. \"pipeline:0,1\""
             )),
+        }
+    }
+}
+
+impl Cards {
+    /// The Burn devices the engine attaches them as.
+    fn devices(&self) -> Vec<TtDevice> {
+        match self {
+            // Glimmer attaches each card of a pair, every other model the pair as one device, 0; one
+            // that is not attached has no error.
+            Cards::Device(Topology::TensorParallel { cards }) | Cards::Pipeline(cards) => {
+                let cards = cards.iter().copied().chain([0]);
+                cards.map(TtDevice::new).collect()
+            }
+            Cards::Device(_) => vec![TtDevice::new(0)],
         }
     }
 }
@@ -353,7 +368,26 @@ pub struct Ready {
 pub struct Engine {
     pub jobs: mpsc::Sender<Job>,
     pub ready: Ready,
-    pub thread: std::thread::JoinHandle<()>,
+    /// Ends when every sender of `jobs` is gone, or with the error that ended it.
+    pub thread: std::thread::JoinHandle<Result<(), String>>,
+}
+
+/// Whether `e` means that no later call on `devices` can succeed, and why: a failed op's error stays
+/// with its attachment, a refused request's or capture's does not.
+fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
+    use burn::tensor::backend::Backend;
+    let GenerateError::Device(e) = e else {
+        return None;
+    };
+    // A server thread that is gone has no error left to give.
+    if matches!(
+        e.root(),
+        TtError::ServerPanicked { .. } | TtError::NotAttached { .. }
+    ) {
+        return Some(e.to_string());
+    }
+    let synced = devices.iter().map(burn_tt::TtBackend::sync);
+    synced.filter_map(Result::err).next().map(|e| e.to_string())
 }
 
 /// Build `model`'s traced generator and run `f` on it.
@@ -625,20 +659,23 @@ pub fn start(config: EngineConfig) -> Result<Engine, String> {
     let thread = std::thread::Builder::new()
         .name("tt-serve engine".into())
         .spawn(move || {
+            let devices = config.cards.devices();
+            let is_lost = |e: &GenerateError| lost(&devices, e);
             // The receiver waits for `ready`; if it is gone, so is the server.
             let served = match config.model {
                 Model::MuseGlimmer1_5 => with_slots(&config, |g, ready| {
                     let _ = ready_tx.send(Ok(ready));
-                    slots::run(g, rx, config.policy);
+                    slots::run(g, rx, config.policy, &is_lost)
                 }),
                 _ => with_decoder(&config, |g, ready| {
                     let _ = ready_tx.send(Ok(ready));
-                    engine::run(g, rx);
+                    engine::run(g, rx, &is_lost)
                 }),
             };
-            if let Err(e) = served {
-                let _ = ready_tx.send(Err(e));
-            }
+            served.unwrap_or_else(|e| {
+                let _ = ready_tx.send(Err(e.clone()));
+                Err(e)
+            })
         })
         .map_err(|e| format!("starting the engine thread: {e}"))?;
     let ready = ready_rx
@@ -654,6 +691,68 @@ pub fn start(config: EngineConfig) -> Result<Engine, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes tensors in; its matmuls fail, or panic.
+    struct Failing {
+        panics: bool,
+        next: burn_tt::BufferId,
+    }
+
+    impl burn_tt::Engine for Failing {
+        fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
+            Err(TtError::Device("nothing staged here".into()))
+        }
+        fn supports_dram(&self) -> bool {
+            true
+        }
+        fn upload(&mut self, _: &[f32], _: usize, _: usize) -> Result<burn_tt::BufferId, TtError> {
+            self.next += 1;
+            Ok(self.next)
+        }
+        fn free(&mut self, _: burn_tt::BufferId) {}
+        fn matmul_dram(
+            &mut self,
+            _: burn_tt::BufferId,
+            _: bool,
+            _: burn_tt::BufferId,
+            _: bool,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            assert!(!self.panics, "the engine blew up");
+            Err(TtError::Device("the tile hung".into()))
+        }
+    }
+
+    #[test]
+    fn a_device_is_lost_once_an_op_failed_on_it_and_not_by_an_error_that_left_nothing() {
+        let refused = GenerateError::Refused("no such length".into());
+        let device_error = || GenerateError::Device(TtError::Device("some call's".into()));
+        for (n, panics) in [(0, false), (1, true)] {
+            let [well, sick] = [300 + 2 * n, 301 + 2 * n].map(TtDevice::new);
+            let _attached = [well, sick].map(|d| {
+                burn_tt::attach(d, move |serve| {
+                    serve.serve(&mut Failing { panics, next: 0 });
+                    Ok(())
+                })
+                .unwrap()
+            });
+            let both = [well, sick];
+            // As after a refused capture, whose failures are taken back: an error, and a device
+            // that has none.
+            assert_eq!(lost(&both, &device_error()), None);
+            let a = burn::tensor::Tensor::<burn_tt::TtBackend, 2>::ones([2, 2], &sick);
+            let product = a.clone().matmul(a);
+            let why = lost(&both, &device_error()).expect("an op failed");
+            let of = ["the tile hung", "the engine blew up"][usize::from(panics)];
+            assert!(why.contains(of), "{why}");
+            assert_eq!(lost(&both, &refused), None, "a refusal is the request's");
+            assert_eq!(lost(&[well], &device_error()), None, "the other device");
+            drop(product);
+        }
+        let gone = TtError::NotAttached {
+            device: TtDevice::new(399),
+        };
+        assert!(lost(&[], &GenerateError::Device(gone)).is_some());
+    }
 
     #[test]
     fn names_round_trip() {

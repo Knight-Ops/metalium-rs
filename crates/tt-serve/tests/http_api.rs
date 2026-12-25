@@ -76,7 +76,7 @@ fn server(max_len: usize) -> (axum::Router, Vec<u32>) {
             max_len,
             prompt: Cell::new(0),
         };
-        engine::run(&d, rx);
+        engine::run(&d, rx, &|_| None)
     });
     let state = Arc::new(AppState {
         model: m.name().into(),
@@ -473,7 +473,7 @@ async fn several_clients_are_answered_at_once() {
             prompts: Default::default(),
             most: seen,
         };
-        slots::run(&d, jobs, Policy::default());
+        slots::run(&d, jobs, Policy::default(), &|_| None)
     });
     let ask = |i: usize| {
         let words = "word ".repeat(10 * i);
