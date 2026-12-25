@@ -514,6 +514,7 @@ pub(crate) fn delta_wy_raw_tt(
     v: &TtTensor,
     g: &TtTensor,
     beta: &TtTensor,
+    keep: bool,
 ) -> Option<(TtTensor, TtTensor)> {
     let all = [s, q, k, v, g, beta];
     let shapes: Vec<Vec<usize>> = all.iter().map(|t| t.shape().to_vec()).collect();
@@ -545,7 +546,8 @@ pub(crate) fn delta_wy_raw_tt(
         let t = super::device_view(device, id, made, None, DType::F32);
         TtTensor::on_device(t.to_dram().clone(), shape, DType::F32, device)
     };
-    let own = d[0].buffer.parent.is_none() && crate::server::donated_since(ids[0]).is_some();
+    let own =
+        !keep && d[0].buffer.parent.is_none() && crate::server::donated_since(ids[0]).is_some();
     if own {
         if let Ok((o, generation)) = crate::server::delta_blocks_raw_in_place(device, ids, dims) {
             crate::report::made(true);
@@ -574,6 +576,28 @@ pub fn delta_wy_raw<B: burn_backend::Backend>(
     v: &burn_tensor::Tensor<B, 3>,
     g: &burn_tensor::Tensor<B, 3>,
     beta: &burn_tensor::Tensor<B, 3>,
+) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 4>)> {
+    wy_raw([q, k, v, g, beta], s, false)
+}
+
+/// [`delta_wy_raw`]'s output with `s` left as it is, also where a capture owns `s`'s buffer and
+/// [`delta_wy_raw`] would write the next state over it: what tokens that may yet be refused would
+/// say from `s` (a speculative pass, `docs/plans/qwen4-mtp.md`).
+pub fn delta_wy_raw_from<B: burn_backend::Backend>(
+    s: &burn_tensor::Tensor<B, 4>,
+    q: &burn_tensor::Tensor<B, 3>,
+    k: &burn_tensor::Tensor<B, 3>,
+    v: &burn_tensor::Tensor<B, 3>,
+    g: &burn_tensor::Tensor<B, 3>,
+    beta: &burn_tensor::Tensor<B, 3>,
+) -> Option<burn_tensor::Tensor<B, 3>> {
+    wy_raw([q, k, v, g, beta], s, true).map(|(out, _)| out)
+}
+
+fn wy_raw<B: burn_backend::Backend>(
+    [q, k, v, g, beta]: [&burn_tensor::Tensor<B, 3>; 5],
+    s: &burn_tensor::Tensor<B, 4>,
+    keep: bool,
 ) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 4>)> {
     use burn_tensor::{Tensor, TensorPrimitive};
     use std::any::{Any, TypeId};
@@ -627,7 +651,7 @@ pub fn delta_wy_raw<B: burn_backend::Backend>(
                     .map(|i| h.get_float_tensor::<crate::TtBackend>(i))
                     .collect();
                 let (y, next) =
-                    delta_wy_raw_tt(&ops[0], &ops[1], &ops[2], &ops[3], &ops[4], &ops[5])
+                    delta_wy_raw_tt(&ops[0], &ops[1], &ops[2], &ops[3], &ops[4], &ops[5], keep)
                         .unwrap_or_else(|| {
                             crate::unsupported::fail(
                                 "delta rule WY raw",
@@ -655,7 +679,15 @@ pub fn delta_wy_raw<B: burn_backend::Backend>(
             _ => None,
         }
     }
-    let (y, next) = delta_wy_raw_tt(&tt(s)?, &tt(q)?, &tt(k)?, &tt(v)?, &tt(g)?, &tt(beta)?)?;
+    let (y, next) = delta_wy_raw_tt(
+        &tt(s)?,
+        &tt(q)?,
+        &tt(k)?,
+        &tt(v)?,
+        &tt(g)?,
+        &tt(beta)?,
+        keep,
+    )?;
     let y = Tensor::<crate::TtBackend, 3>::from_primitive(TensorPrimitive::Float(y));
     let next = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(next));
     Some((cast(y)?, cast(next)?))

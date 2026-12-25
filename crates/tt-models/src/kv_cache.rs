@@ -548,6 +548,16 @@ impl<B: Backend> FixedWrite<B> {
                     )
                     .reshape(shape)
             }
+            // Few rows go one at a time, as a step's: three at once took 0.53 ms a layer on one
+            // unit (`1798146028`), a step's some 0.02 each.
+            (FixedWrite::Masked { rows, .. }, CacheLayout::Blocks { .. })
+                if (2..=crate::chosen_keys::BY_ROW).contains(&t) =>
+            {
+                (0..t).fold(cache, |cache, p| {
+                    let row = rows.clone().narrow(0, p, 1);
+                    burn_tt::write_block_cache(cache, &row, new.clone().narrow(2, p, 1))
+                })
+            }
             (FixedWrite::Masked { rows, .. }, CacheLayout::Blocks { .. }) => {
                 burn_tt::write_block_cache(cache, rows, new)
             }
@@ -627,6 +637,7 @@ mod tests {
                 (32, 40, 96),
                 (72, 1, 80),
                 (73, 1, 96),
+                (74, 3, 96),
             ] {
                 let at = Tensor::<B, 1, Int>::from_data([start + off], &device);
                 let write = match t {

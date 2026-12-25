@@ -67,6 +67,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         slots: 1,
         policy: Default::default(),
         keep: None,
+        guess: model.guesses(),
     }
 }
 
@@ -132,10 +133,41 @@ async fn chat(app: &axum::Router, body: Value) -> Served {
     served
 }
 
-/// What the server should answer for `prompt`: the generator's greedy tokens, cut at the first
-/// end id, parsed into fields as the server parses them.
-fn expected(text: &Text, g: &dyn Decoder, prompt: &[i32]) -> (Served, Vec<i32>) {
-    let ids = g.reference_greedy(prompt, STEPS).unwrap().unwrap();
+fn greedy(draws: &mut Draws) -> Pick<'_> {
+    Pick {
+        sampler: &Sampler::Greedy,
+        draws,
+    }
+}
+
+/// [`STEPS`] greedy tokens after `prompt` without the server: the generator's own loop, a step a token.
+/// Where it `guesses`, the decoder's own calls, whose rounds of several rows round near ties otherwise
+/// than its steps do (`silicon_tp_qwen4::the_whole_models_rounds_agree_with_transformers` holds them to
+/// the base model); how many of them the steps choose too is reported.
+fn alone(g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> Vec<i32> {
+    let steps = g.reference_greedy(prompt, STEPS).unwrap().unwrap();
+    if !guesses {
+        return steps;
+    }
+    let mut draws = Draws::new(0);
+    let first = g.read(prompt, 0, Some(greedy(&mut draws))).unwrap();
+    let mut ids = vec![first.expect("a prompt's first token")];
+    for i in 0..STEPS - 1 {
+        let at = prompt.len() + i;
+        ids.push(g.next(ids[i], at, greedy(&mut draws)).unwrap());
+    }
+    println!(
+        "MEASURE by rounds of guesses after {} tokens: the first {} of {STEPS} are the steps' too",
+        prompt.len(),
+        agreeing(&ids, &steps)
+    );
+    ids
+}
+
+/// What the server should answer for `prompt`: the generator's greedy tokens ([`alone`]), cut at the
+/// first end id, parsed into fields as the server parses them.
+fn expected(text: &Text, g: &dyn Decoder, guesses: bool, prompt: &[i32]) -> (Served, Vec<i32>) {
+    let ids = alone(g, guesses, prompt);
     let ended = ids.iter().position(|&t| text.stops().contains(&(t as u32)));
     let kept = &ids[..ended.unwrap_or(ids.len())];
     let prompt_ids: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
@@ -242,7 +274,7 @@ fn serve_cases(
 
     let text = text(model);
     for (c, (got, secs)) in cases.iter().zip(&served) {
-        let (want, ids) = expected(&text, g, &prompt_ids(&text, c, vars));
+        let (want, ids) = expected(&text, g, model.guesses(), &prompt_ids(&text, c, vars));
         println!(
             "MEASURE serve {label}: {:?}: {} tokens in {secs:.2} s; the generator's first {} of \
              {} tokens are HuggingFace's greedy continuation's",
@@ -266,15 +298,9 @@ fn serve_cases(
 /// message, and only what comes after the last chunk boundary of the first's is read. Its greedy reply
 /// is the one the whole prompt, read from 0, gets, and so it is once another conversation has been read
 /// over it. `prompt` is longer than the largest chunk.
-fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
+fn second_turn(g: &dyn Decoder, guesses: bool, label: &str, prompt: &[i32], message: &[i32]) {
     let reply = |prompt: &[i32], start: usize| {
         let mut draws = Draws::new(0);
-        fn greedy(draws: &mut Draws) -> Pick<'_> {
-            Pick {
-                sampler: &Sampler::Greedy,
-                draws,
-            }
-        }
         let t0 = std::time::Instant::now();
         let first = g
             .read(&prompt[start..], start, Some(greedy(&mut draws)))
@@ -337,7 +363,7 @@ fn second_turn(g: &dyn Decoder, label: &str, prompt: &[i32], message: &[i32]) {
     );
     assert_eq!(
         want,
-        g.reference_greedy(&second, STEPS).unwrap().unwrap(),
+        alone(g, guesses, &second),
         "{label}: the generator's own"
     );
 }
@@ -419,6 +445,7 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
             let prompt = cases[..3].iter().flat_map(|c| c.prompt).copied();
             second_turn(
                 g,
+                m.guesses(),
                 "smollm2 one card",
                 &prompt.collect::<Vec<_>>(),
                 cases[1].prompt,
@@ -572,6 +599,7 @@ fn qwen4_serves_on_two_cards() {
             let message = prompt_ids(&text, &qwen4_35b_a3b::CASES[1], &vars);
             second_turn(
                 g,
+                m.guesses(),
                 "qwen4 pipeline",
                 &prompt_ids(&text, &long, &vars),
                 &message,

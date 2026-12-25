@@ -118,6 +118,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   sampler, whose choice runs on the last stage's card. It is refused on one card and as tensor parallelism;
   every other model is refused on a pipeline. 9,216 positions, prompt chunks of 64, 256 and 1,024; past 24,576
   positions of 1,024 alone, the one choice of the three tried at 131,072 that fits (results below).
+- **Qwen4 guesses tokens** ([qwen4-mtp.md](qwen4-mtp.md); `--guess on|off`, on by default for Qwen4, refused for a model
+  without a guessing layer): two guesses a round, each token still the model's own choice. With it on, sampled tokens
+  are chosen on the host (`generate::choose_on_host`), so a `seed` repeats a reply but gives another one than with
+  `--guess off`.
 - **Qwen4's prompt is tokenised as its own encoder does it** (`Text::chat_ids`, `Family::ThinkLiteral`): the
   template's markup with control tokens, each message's text apart and without them, so a user cannot write a
   turn boundary. The template's one flat string does not give those ids. Gate: 12 conversations against the ids of
