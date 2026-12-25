@@ -172,6 +172,7 @@ async fn a_chat_completion_is_the_reply_up_to_its_end_of_turn() {
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     // The prompt is HuggingFace's ids for the message; the end of turn is not counted.
     assert_eq!(v["usage"]["prompt_tokens"], CASES[0].prompt.len());
+    assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
     assert_eq!(v["usage"]["completion_tokens"], ids.len());
     assert_eq!(
         v["usage"]["total_tokens"],
@@ -1488,6 +1489,28 @@ async fn a_call_that_is_asked_for_is_made_and_json_is_json() {
                         "{of}, {more}"
                     );
                     assert!(calls.is_empty());
+                }
+            }
+            // The same again: all of the prompt but what comes after its last whole chunk was read before.
+            for again in [false, true] {
+                let (path, body) = ask(api, "Oslo?", json!({}));
+                let (_, body) = post(&app, path, body).await;
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let n = |at: &str| v["usage"].pointer(at).and_then(Value::as_u64).unwrap();
+                let (prompt, cached) = match api {
+                    "chat" => (
+                        n("/prompt_tokens"),
+                        n("/prompt_tokens_details/cached_tokens"),
+                    ),
+                    "messages" => {
+                        let kept = n("/cache_read_input_tokens");
+                        (n("/input_tokens") + kept, kept)
+                    }
+                    _ => (n("/input_tokens"), n("/input_tokens_details/cached_tokens")),
+                };
+                assert!(prompt > 64, "{of}: a prompt of {prompt} tokens");
+                if again {
+                    assert_eq!(cached, (prompt - 1) / 64 * 64, "{of}");
                 }
             }
         }

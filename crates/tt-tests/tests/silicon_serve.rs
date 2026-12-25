@@ -462,6 +462,7 @@ fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32
                 sampler,
                 stops: Vec::new(),
                 rules: None,
+                cached: Default::default(),
                 events: tx,
             };
             jobs.send(job).unwrap();
