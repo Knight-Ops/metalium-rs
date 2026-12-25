@@ -153,6 +153,10 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - **A raw prompt starts as the model's tokenizer starts it** (`Text::raw_ids`, `/v1/completions`): Muse Glimmer's
   beginning-of-text token, nothing for the other models.
 - **A streaming client that leaves before its first token** (queued, or in a long prefill) is noticed at once.
+- **A prompt whose client has left is read no further** (2026-12-25): the scheduler sees it between two chunks, also where a whole prompt
+  is one call (Qwen4 over two cards: `TracedPipeline::prefill_while`). The chunks begun go through both cards, so both end at the
+  same boundary and what was read is kept: the same prompt asked again goes on from there. Gates: `step388_layer_pipeline`'s
+  `a_pipeline_s_prompt_that_is_left_is_gone_on_from_where_it_was_left` (simulator, bit for bit), `slots::tests`.
 - **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a `tool_choice` that forces a call, `tools` for SmolLM2,
   `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several

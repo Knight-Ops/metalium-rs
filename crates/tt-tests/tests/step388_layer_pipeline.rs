@@ -26,7 +26,7 @@ use tt_models::generate::{
     Shapes, TracedGenerator,
 };
 use tt_models::kv_cache::{CacheLayout, FixedCache, FixedWrite};
-use tt_models::pipeline::{Enter, Schedule, StagedDecoder, TracedPipeline};
+use tt_models::pipeline::{Enter, Prompted, Schedule, StagedDecoder, TracedPipeline};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
 type T2 = Tensor<TtBackend, 2>;
@@ -803,6 +803,60 @@ fn a_generator_s_conversations_taking_turns_go_on_from_their_own() {
         let m = Attending(Running::new(None, &d));
         let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
         turns_go_on_from_their_own(&g);
+    });
+}
+
+/// A prompt that nobody wants the rest of after `asked` more chunks: whole chunks of it are read, by both
+/// stages alike, and the same prompt gone on from there gives what it gives read whole; from the caches,
+/// and from what is kept beside them once another was read over it.
+#[test]
+fn a_pipeline_s_prompt_that_is_left_is_gone_on_from_where_it_was_left() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        let prompt: Vec<i32> = (0..140).map(|i| ((i * i * 7 + i) % VOCAB) as i32).collect();
+        let over: Vec<i32> = (0..130).map(|i| ((i * 5 + 2) % VOCAB) as i32).collect();
+        let greedy = |tokens: &[i32], start: usize| {
+            let next = g.prefill_on(tokens, start, Some((&Sampler::Greedy, &mut Draws::new(0))));
+            (next.unwrap(), word(&g.decode(33, prompt.len()).unwrap()))
+        };
+        let want = greedy(&prompt, 0);
+        assert_ne!(greedy(&[&over[..], &prompt[130..]].concat(), 0).1, want.1);
+        for kept in [false, true] {
+            // As `turns_go_on_from_their_own`'s, and empty each time.
+            let keep = || g.keep_sequences((256 * 2 * 32 * WIDTH * 4) as u64).unwrap();
+            for asked in 0..=5 {
+                if kept {
+                    assert!(keep() >= 256);
+                }
+                g.prefill(&over).unwrap();
+                let left = std::cell::Cell::new(asked);
+                let go_on = || {
+                    let more = left.get() > 0;
+                    left.set(left.get().max(1) - 1);
+                    more
+                };
+                let pick = Some((&Sampler::Greedy, &mut Draws::new(0)));
+                let fed = g.prefill_while(0, &prompt, 0, pick, &go_on).unwrap();
+                // Five chunks of 32, the last begun once it was asked for 5 times.
+                if asked == 5 {
+                    assert_eq!(fed, Prompted::All(want.0));
+                    continue;
+                }
+                let n = 32 * asked;
+                assert_eq!(fed, Prompted::Part(n), "after {asked} chunks");
+                let start = match kept {
+                    false => g.resumes(n),
+                    true => {
+                        g.prefill(&over).unwrap();
+                        g.recall(&prompt, prompt.len() - 1).unwrap()
+                    }
+                };
+                assert_eq!(start, n, "kept {kept}, after {asked} chunks");
+                let got = greedy(&prompt[start..], start);
+                assert_eq!(got, want, "kept {kept}, gone on from {start}");
+            }
+        }
     });
 }
 
