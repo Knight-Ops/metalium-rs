@@ -101,6 +101,7 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 
 | Target | Now |
 |---|--:|
+| Glimmer's global attention (`attention_bounded`), one card's 16 heads, *P*, over 4,800 / 17,280 / 66,240 / 263,040 keys | a chunk of 960 rows 0.665 / 1.632 / 5.343 / **20.32 ms** (`1798212639`); a drafted round, three slots by five tile rows, 0.120 / 0.245 / 0.427 / 1.192 (`1798212652`); a step of three slots 0.075 / 0.131 / 0.323 / 1.067 (`1798212677`), 2026-12-25 |
 | A plain GDDR read in a list, B's cycles, alone on an idle card | **194** (`1797805396`, 2026-12-20, profile image) |
 | An L1 move, alone | 268 cycles (`1797916503`, 2026-12-22, profile image) |
 | Inside a Qwen4 1,024-row chunk on 120 units, cycles | GDDR read ~216, copy's check ~247, 64-byte row-select read ~226 (memory-bound), gathered tile ~320, other record moves ~385, waiting for room ~201 a read (`1797911835`, 2026-12-22) |

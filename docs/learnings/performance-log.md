@@ -25,6 +25,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept](#muse-glimmer-15-a-chunks-exponentials-on-the-pack-role-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 23.72 -> 20.32 ms; drafted rounds got slower by it and keep the math role's |
+| [Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept](#muse-glimmer-15-bounded-attentions-unpacks-aimed-by-counters-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 26.02 -> 23.72 ms, a drafted round there 1,202 -> 1,185 us |
 | [Muse Glimmer 1.5: attention with a few query rows reads each key once, kept](#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0) | 2026-12-25 | five tile rows a slot, three slots over 263,040 keys: 5,253 -> 1,203 us; corrects the one-row steps below, whose bench laid the mask on one GDDR channel |
 | [Muse Glimmer 1.5: global attention's lists more than halved, kept](#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0) | 2026-12-24 | one op's lists over 263,040 keys 43.2 -> 19.5 MB, and a chunk there 27.5-27.8 -> 26.1-26.2 ms: the mask read with the keys it masks, loops of two blocks, lists cut by what they hold |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: over 263,040 keys 40.7-49.2 -> 27.5-27.8 ms by where the keys lie in GDDR (1.48-1.78x), over 66,240 10.6-12.7 -> 7.2; a race in the sharing found and gated; BFP8 keys and values measured, not built |
@@ -441,6 +443,79 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept (2026-12-25, card 0)
+
+`attention_bounded` alone, performance contract, conditions as in the section below, which is the kernel before this one.
+
+**What changed**, for a chunk only. The math role ran the products of up to four tiles of scores and then their exponentials, so the Matrix Unit and the Vector Unit took turns. Now the
+pack role runs the exponentials on the half of `Dst` it is about to pack, while the math role multiplies into the other. The exponential itself is shorter: its floor stays in
+a constant register, and there is no `SFPNOP` where the next instruction does not read the multiply-add before it (24 cycles for two row groups by
+count, 28 before). The results are the same bits (equal hashes at every size; a unit test compares the two over the domain and past it).
+
+Chunk of 960 rows, us, medians of three alternated measurements (`1798209545`, `1798209654`):
+
+| keys | before | shorter exponential | on the pack role | both, kept | |
+|--:|--:|--:|--:|--:|--:|
+| 4,800 | 743 | 708 | 702 | **665** | -10.6% |
+| 17,280 | 1,859 | 1,756 | 1,742 | **1,629** | -12.4% |
+| 66,240 | 6,189 | 5,801 | 5,745 | **5,343** | -13.7% |
+| 263,040 | 23,719 | 22,141 | 21,928 | **20,312** | -14.4% |
+
+The kernel as committed: 665 / 1,632 / 5,343 / 20,323 us (`1798212639`), its programs over 263,040 keys 3.99 -> 3.49 MB.
+
+**Rounds get slower by it, so they do not take it.** Three slots by five tile rows, us, medians of six (263,040 keys, `1798209515`) or three (`1798209642`):
+
+| keys | before | shorter exponential | on the pack role | both |
+|--:|--:|--:|--:|--:|
+| 4,800 | 119 | 117 | 115 | 112 |
+| 17,280 | 241 | 239 | 240 | 241 |
+| 66,240 | **425** | 451 | 451 | 456 |
+| 263,040 | **1,185** | 1,224 | 1,221 | 1,272 |
+
+With no key or value read, the same round goes 1,055 -> 960 us (`1798203343`, one measurement each), so the arithmetic is shorter and the reads cost more. Why is not known. Other
+block lengths do not mend it: over 263,040 keys both changes take 1,299 / 1,530 / 1,412 / 1,390 / 1,295 us at 64 / 128 / 192 / 256 / 384 keys a block, against 1,185 without them at
+today's 96 (`1798210164`..`1798210220`, two measurements each).
+
+**The rule** (`attention_bounded::exp_on`): an op with at least a tile row of queries, over all heads, for each of its units. A 960-row chunk has 480 on 120 units, a round 15 or 20, a
+step one a slot. Nothing between was timed. A first version of the rule counted a row once for each piece its keys are cut in, and so gave rounds the chunk's kernel (1,281 us, `1798211386`);
+gates now read which form ran. With the rule as committed: rounds of 1 / 3 / 4 slots over 263,040 keys 520 / 1,192 / 1,496 us (`1798212652`), steps of 1 and 3 slots 405 and 1,067 (`1798212677`).
+
+**What is left.** With no exponential at all (wrong results by design, one measurement, `1798210233`) the section below's kernel takes 16.0 ms of its 23.7; with no key or value read, 23.3. The
+two changes win back 3.4 ms of the 7.7.
+
+**Products, exponentials and packs at once: 12% faster, not kept for its size.** 20,318 -> 17,843 us over 263,040 keys, same bits, with 5.74 MB of programs over 66,240 keys against
+3.74 (`1798225467`; [failed-approaches.md](failed-approaches.md)). That kernel without exponentials or packs (wrong results by design, one measurement, `1798220349`) still takes 15.5 ms of 17.9: the
+unpacks and products bind there, so more overlap of the exponential has at most about 2.4 ms left to win.
+
+Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798212622`) and 9 of 9 on ttsim, both forms bit for bit the model; `step447_attention_lists` 2 of 2. The whole model has not been
+run with this.
+
+## Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept (2026-12-25, card 0)
+
+`attention_bounded` alone, performance contract (BF16 keys and values, F32 queries, HiFi2, heads of 128), 120 units. Both arms in one binary, in changing order, each
+value the median of three measurements (six for the round over 263,040 keys), each of those the median of seven traced replays. Keys laid as a model's cache.
+
+**What changed.** The unpack role wrote a new base address into the configuration for every tile, and drained both unpackers before it. Now the unpackers' own
+counters name the tile, so the next one is aimed while the last is still read; only the left operand's row still takes a configuration write. The sums' tile of
+ones, unpacked again for every tile of keys, stays in `SrcA`, and its product takes one fidelity phase in place of two, as ones have no low bits.
+Results are the same bits: equal hashes at every size below, and `step397`'s model is unchanged.
+
+| keys | chunk of 960 rows, us | | round: 3 slots by 5 tile rows, us | |
+|--:|--:|--:|--:|--:|
+| 4,800 | 797 -> **743** | -6.7% | 124 -> **119** | -3.5% |
+| 17,280 | 2,014 -> **1,859** | -7.7% | 244 -> **241** | -1.3% |
+| 66,240 | 6,771 -> **6,189** | -8.6% | 433 -> **425** | -1.8% |
+| 263,040 | 26,021 -> **23,719** | -8.8% | 1,202 -> **1,185** | -1.4% |
+
+Runs `1798209515` and `1798209545` (263,040 keys), `1798209642` and `1798209654` (the rest). No two measurements of an arm differ by more than 2%, and the arms do
+not overlap. A step of one row over 263,040 keys, held by its reads, did not move: 404 and 406 us with one slot, 1,068 and 1,061 with three
+(`1798203357`, one measurement an arm). The chunk's programs over 263,040 keys: 4.24 -> 3.99 MB; its lists are the same 19.47 MB.
+
+**The estimate was too high.** Counting instructions had given 19-20 ms for the chunk; it is 23.7. Where the rest goes is not measured yet.
+
+Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798207222`) and 9 of 9 on ttsim; `step447_attention_lists`. The whole model has not been
+run with this.
 
 ## Muse Glimmer 1.5: attention with a few query rows reads each key once, kept (2026-12-25, card 0)
 

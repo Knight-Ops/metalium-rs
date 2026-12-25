@@ -89,7 +89,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 **Muse Glimmer 1.5** ([README](../../crates/tt-models/src/glimmer/README.md))
 
-- [ ] Global attention over 263,040 keys: 26.1 ms an op, ~0.34 s of a chunk's 0.73.
+- [ ] Global attention over 263,040 keys: 20.3 ms an op alone (`1798212639`), about 3x its arithmetic's floor; 15.5 of it
+  are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
 - [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
 - [ ] Drafting with `Muse-Glimmer-1.5-30B-assistant`: its acceptance and the cost of a pass over its tokens decide it.

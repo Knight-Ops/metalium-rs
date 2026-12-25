@@ -17354,6 +17354,8 @@ impl<T: Transport> Session<T> {
         let g = chains.first().map_or(0, |c| c.q.len());
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * g).sum();
         let units = self.spread_for(blocks * (d / 32 + dv / 32) * lb.div_ceil(32));
+        // Before the chains are cut: a piece is no item of its own.
+        let on = bounded::exp_on(chains.len() * g, units);
         // As many pieces a chain for every chain: the merge takes them together.
         let shortest = chains.iter().map(|c| c.blocks.len()).min().unwrap_or(0);
         let pieces = (units / chains.len().max(1)).min(shortest);
@@ -17416,6 +17418,7 @@ impl<T: Transport> Session<T> {
                     units,
                     pipelined,
                     &tiles,
+                    on,
                 )
             });
             let out = self.execute_on(work?, units, budget)?;
