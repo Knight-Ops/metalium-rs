@@ -62,6 +62,10 @@ impl Bf16Tensor {
     pub fn slot(&self, tile: usize) -> DramRange {
         self.placement.slot(tile)
     }
+
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
 }
 
 pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {

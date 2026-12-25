@@ -514,6 +514,7 @@ impl StagedDecoder<TtBackend> for Running {
 /// The two generators, as the test drives them.
 trait Reads {
     fn keep(&self, bytes: u64) -> usize;
+    fn keep_on_host(&self, bytes: u64) -> usize;
     fn recalls(&self, prompt: &[i32]) -> usize;
     fn recall(&self, prompt: &[i32]) -> usize;
     fn whole(&self, prompt: &[i32]) -> Vec<f32>;
@@ -527,6 +528,9 @@ macro_rules! reads {
         impl Reads for $g<'_, $m, TtBackend> {
             fn keep(&self, bytes: u64) -> usize {
                 self.keep_sequences(bytes).unwrap()
+            }
+            fn keep_on_host(&self, bytes: u64) -> usize {
+                $g::keep_on_host(self, bytes).unwrap()
             }
             fn recalls(&self, prompt: &[i32]) -> usize {
                 $g::recalls(self, prompt, prompt.len() - 1)
@@ -730,8 +734,8 @@ impl StagedDecoder<TtBackend> for Attending {
 }
 
 /// Chunks of 32 over 256 positions: three conversations taking turns, each going on from what was kept
-/// of its own last turn.
-fn turns_go_on_from_their_own(g: &dyn Reads) {
+/// of its own last turn. `keep` has bytes of a card, or of the host's memory, hold them.
+fn turns_go_on_from_their_own(g: &dyn Reads, keep: &dyn Fn(u64) -> usize) {
     let ids = |n: usize, seed: usize| -> Vec<i32> {
         (0..n)
             .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
@@ -753,9 +757,9 @@ fn turns_go_on_from_their_own(g: &dyn Reads) {
     assert_eq!(g.recalls(&second[0]), 0, "nothing is kept unasked");
     // A page is 32 rows of two tensors in F32, twice that where a head's half tile is padded.
     let page = (2 * 32 * WIDTH * 4) as u64;
-    assert_eq!(g.keep(3 * page), 0, "less than a whole cache");
+    assert_eq!(keep(3 * page), 0, "less than a whole cache");
     // Marks for all: each conversation comes to have three, and the control below two of its own.
-    assert!(g.keep(256 * page) >= 256);
+    assert!(keep(256 * page) >= 256);
     for p in &first {
         g.on(p, 0).unwrap();
     }
@@ -793,7 +797,7 @@ fn a_pipeline_s_conversations_taking_turns_go_on_from_their_own() {
     with_mesh_pair(Config::default(), |d| {
         let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
         let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
-        turns_go_on_from_their_own(&g);
+        turns_go_on_from_their_own(&g, &|bytes| g.keep(bytes));
     });
 }
 
@@ -802,7 +806,64 @@ fn a_generator_s_conversations_taking_turns_go_on_from_their_own() {
     with_device(Config::default(), |d| {
         let m = Attending(Running::new(None, &d));
         let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
-        turns_go_on_from_their_own(&g);
+        turns_go_on_from_their_own(&g, &|bytes| g.keep(bytes));
+    });
+}
+
+/// The same from the host's memory alone. A pipeline's holds both cards' there.
+#[test]
+fn a_pipeline_s_conversations_go_on_from_the_host_s_memory() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        turns_go_on_from_their_own(&g, &|bytes| Reads::keep_on_host(&g, 2 * bytes));
+    });
+}
+
+#[test]
+fn a_generator_s_conversations_go_on_from_the_host_s_memory() {
+    with_device(Config::default(), |d| {
+        let m = Attending(Running::new(None, &d));
+        let g = TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap();
+        turns_go_on_from_their_own(&g, &|bytes| Reads::keep_on_host(&g, bytes));
+    });
+}
+
+/// Three conversations of four chunks, and a card with room for eight: the first is given up there, and
+/// comes back from the host's memory, after which the card holds it again.
+#[test]
+fn what_a_pipeline_s_cards_give_up_comes_back_from_the_host_s_memory() {
+    with_mesh_pair(Config::default(), |d| {
+        let m = [0, 1].map(|s| Attending(Running::new(Some(s), &d[s])));
+        let g = TracedPipeline::<_, TtBackend>::new([&m[0], &m[1]], &kept_shapes(), d).unwrap();
+        let ids = |n: usize, seed: usize| -> Vec<i32> {
+            (0..n)
+                .map(|i| ((i * i * 7 + i * 3 + seed) % VOCAB) as i32)
+                .collect()
+        };
+        let first = [1, 2, 3].map(|seed| ids(140, seed));
+        let next = [&first[0][..], &ids(9, 40)].concat();
+        let read = |p: &[i32], at: usize| {
+            let picked = g.on(&p[at..], at).unwrap().unwrap();
+            (picked, word(&g.fed(33, p.len())))
+        };
+        let want = read(&next, 0);
+        let page = (2 * 32 * WIDTH * 4) as u64;
+        let small = |g: &dyn Reads| (1..64).find(|k| g.keep(k * page) > 0).unwrap();
+        small(&g);
+        first.iter().for_each(|p| drop(read(p, 0)));
+        assert!(Reads::recalls(&g, &next) < 128, "the card gave it up");
+        small(&g);
+        assert!(Reads::keep_on_host(&g, 256 * page) >= 256);
+        first.iter().for_each(|p| drop(read(p, 0)));
+        assert_eq!(Reads::recalls(&g, &next), 128);
+        assert_eq!(Reads::recall(&g, &next), 128);
+        assert_eq!(read(&next, 128), want, "from the host's memory");
+        // Without the host's memory: what the card has of it now.
+        Reads::keep_on_host(&g, 0);
+        read(&first[2], 0);
+        assert_eq!(Reads::recall(&g, &next), 128);
+        assert_eq!(read(&next, 128), want, "from the card again");
     });
 }
 

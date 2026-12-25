@@ -1688,22 +1688,37 @@ impl Kept {
 
     /// Copy what is kept at `position` into `to`, tensors as these.
     pub(crate) fn give(&self, position: usize, to: &[TtTensor]) -> Result<(), GenerateError> {
-        let Some(i) = self.at.iter().position(|&at| at == Some(position)) else {
-            return Err(GenerateError::Refused(format!(
+        SharedStateTraces::<Key>::new(to.to_vec())?.write_state(self.kept_at(position)?)?;
+        Ok(())
+    }
+
+    /// What is kept at `position`.
+    pub(crate) fn kept_at(&self, position: usize) -> Result<&[TtTensor], GenerateError> {
+        match self.at.iter().position(|&at| at == Some(position)) {
+            Some(i) => Ok(&self.copies[i]),
+            None => Err(GenerateError::Refused(format!(
                 "the state at position {position}, where {:?} are kept",
                 self.at
-            )));
-        };
-        SharedStateTraces::<Key>::new(to.to_vec())?.write_state(&self.copies[i])?;
-        Ok(())
+            ))),
+        }
+    }
+
+    /// The sequence is to be another: what to write its running state into, and [`Self::given`] then says
+    /// where that is.
+    pub(crate) fn give_way(&mut self) -> &[TtTensor] {
+        self.forget();
+        &self.copies[0]
+    }
+
+    pub(crate) fn given(&mut self, position: usize) {
+        self.at[0] = Some(position);
     }
 
     /// The sequence is another now, `from` its running state at `position`: the one place it can be
     /// gone on from.
     pub(crate) fn take(&mut self, position: usize, from: &[TtTensor]) -> Result<(), GenerateError> {
-        self.forget();
-        SharedStateTraces::<Key>::new(self.copies[0].clone())?.write_state(from)?;
-        self.at[0] = Some(position);
+        SharedStateTraces::<Key>::new(self.give_way().to_vec())?.write_state(from)?;
+        self.given(position);
         Ok(())
     }
 
@@ -1953,7 +1968,7 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// Where the chunks' cache can be gone on from ([`Self::resumes`]).
     kept: std::cell::RefCell<Kept>,
     /// Earlier sequences ([`Self::keep_sequences`]).
-    saved: std::cell::RefCell<Option<Saved>>,
+    saved: std::cell::RefCell<Saved>,
 }
 
 /// Sampler traces, by the trace whose logits they read (its address, fixed for the generator's
@@ -2557,11 +2572,13 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Keep the prompts read from here on beside the last one, as many as fit in `bytes` of GDDR, the
     /// least recently used given up first, so that sequences taking turns each go on from their own
     /// ([`Self::recalls`]). The positions there is room for: 0, and nothing is kept, where that is less
-    /// than one whole cache, or a chunk is not whole tile rows of every state tensor.
+    /// than one whole cache, or a chunk is not whole tile rows of every state tensor. What was kept on the
+    /// card is dropped.
     pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
         let chunk = self.shapes.largest_chunk();
         let device = self.sets[self.prefill].device();
         let shapes = [PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        self.saved.borrow_mut().leave_card();
         let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
             return Ok(0);
         };
@@ -2569,24 +2586,34 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let caches = caches
             .map(|s| s.make::<B>(room, &device))
             .collect::<Result<_, _>>()?;
-        *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
+        self.saved.borrow_mut().keep_on_card(chunk, caches);
         Ok(room[0] * chunk)
+    }
+
+    /// [`Self::keep_sequences`] in `bytes` of the host's memory as well, or instead: what the card gives up
+    /// is still there, and comes back by its DMA. The memory is taken as prompts come.
+    pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let shapes = vec![PageShapes::of::<B, _>(&self.caches[self.prefill], chunk)];
+        let of = [&self.sets[self.prefill]];
+        let least = self.shapes.max_len / chunk;
+        let mut saved = self.saved.borrow_mut();
+        Ok(saved.keep_on_host(chunk, shapes, bytes, least, &of)? * chunk)
     }
 
     /// The furthest position, within its first `common` tokens, that `prompt` can go on from by what
     /// is kept of earlier sequences ([`Self::keep_sequences`]), once [`Self::recall`] has put it back.
     pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
-        let saved = self.saved.borrow();
-        saved.as_ref().map_or(0, |s| s.furthest(prompt, common))
+        self.saved.borrow().furthest(prompt, common)
     }
 
     /// Put back what is kept of `prompt` within its first `common` tokens in place of the last
     /// prompt's: [`Self::prefill_on`] goes on from the position returned. After an error, only from 0.
     pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
         let mut saved = self.saved.borrow_mut();
-        let Some(saved) = saved.as_mut() else {
+        if saved.is_empty() {
             return Ok(0);
-        };
+        }
         let mut history = self.history.lock().unwrap();
         let live = std::mem::take(&mut *history);
         let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
@@ -2624,10 +2651,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
             Ok(())
         })?;
-        if let (Some(saved), Some(_)) = (self.saved.borrow_mut().as_mut(), picked) {
+        if picked.is_some() {
             let mut kept = self.kept.borrow_mut();
             let of = &mut [(&self.sets[self.prefill], &mut *kept)];
-            saved.save(&self.history.lock().unwrap(), of);
+            self.saved
+                .borrow_mut()
+                .save(&self.history.lock().unwrap(), of);
         }
         Ok(picked)
     }

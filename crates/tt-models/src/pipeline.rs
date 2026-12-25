@@ -482,7 +482,7 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// The sampled choices captured after the last stage's traces, on its card.
     choices: SampledChoices,
     /// Earlier sequences ([`Self::keep_sequences`]).
-    saved: RefCell<Option<Saved>>,
+    saved: RefCell<Saved>,
     /// The rounds run and the tokens they chose.
     rounds: Cell<(u64, u64)>,
 }
@@ -683,6 +683,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
         let chunk = self.shapes.largest_chunk();
         let shapes = [0, 1].map(|s| PageShapes::of::<B, _>(&self.stages[s].lanes[0].cache, chunk));
+        self.saved.borrow_mut().leave_card();
         let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
             return Ok(0);
         };
@@ -690,26 +691,35 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let caches = caches
             .map(|(s, d)| s.make::<B>(room, d))
             .collect::<Result<_, _>>()?;
-        *self.saved.borrow_mut() = Some(Saved::new(chunk, caches));
+        self.saved.borrow_mut().keep_on_card(chunk, caches);
         Ok(room[0] * chunk)
+    }
+
+    /// As [`crate::generate::TracedGenerator::keep_on_host`], both cards' in `bytes`.
+    pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
+        let chunk = self.shapes.largest_chunk();
+        let lanes = [0, 1].map(|s| &self.stages[s].lanes[0]);
+        let shapes = lanes.map(|l| PageShapes::of::<B, _>(&l.cache, chunk));
+        let of = lanes.map(|l| &l.set);
+        let least = self.shapes.max_len / chunk;
+        let mut saved = self.saved.borrow_mut();
+        Ok(saved.keep_on_host(chunk, shapes.into(), bytes, least, &of)? * chunk)
     }
 
     /// Keep the prompt just read into `lane` ([`Self::keep_sequences`]).
     fn save(&self, lane: usize) {
-        if let Some(saved) = self.saved.borrow_mut().as_mut() {
-            let [mut a, mut b] = [0, 1].map(|s| self.stages[s].lanes[lane].kept.borrow_mut());
-            let mut of = [
-                (&self.stages[0].lanes[lane].set, &mut *a),
-                (&self.stages[1].lanes[lane].set, &mut *b),
-            ];
-            saved.save(&self.sequences[lane].history.lock().unwrap(), &mut of);
-        }
+        let [mut a, mut b] = [0, 1].map(|s| self.stages[s].lanes[lane].kept.borrow_mut());
+        let mut of = [
+            (&self.stages[0].lanes[lane].set, &mut *a),
+            (&self.stages[1].lanes[lane].set, &mut *b),
+        ];
+        let history = self.sequences[lane].history.lock().unwrap();
+        self.saved.borrow_mut().save(&history, &mut of);
     }
 
     /// As [`crate::generate::TracedGenerator::recalls`].
     pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
-        let saved = self.saved.borrow();
-        saved.as_ref().map_or(0, |s| s.furthest(prompt, common))
+        self.saved.borrow().furthest(prompt, common)
     }
 
     /// As [`crate::generate::TracedGenerator::recall`].
@@ -725,9 +735,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         common: usize,
     ) -> Result<usize, GenerateError> {
         let mut saved = self.saved.borrow_mut();
-        let Some(saved) = saved.as_mut() else {
+        if saved.is_empty() {
             return Ok(0);
-        };
+        }
         let mut history = self.sequences[slot].history.lock().unwrap();
         let live = std::mem::take(&mut *history);
         let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();

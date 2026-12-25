@@ -176,7 +176,9 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 - **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the last
   whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the new
   message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps as many as the card memory
-  left over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). Send the earlier messages unchanged.
+  left over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). What the
+  cards drop is still in the host's memory, a quarter of what is available there by default (`--keep-host`), and comes back
+  without being read again. Send the earlier messages unchanged.
 - **Sampling:** `temperature`, `top_p`, `top_k` (an extension), `seed`; `temperature: 0` is greedy.
   The choice runs on the card and is captured as a trace after each step trace's first sampled
   pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,

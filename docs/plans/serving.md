@@ -242,6 +242,13 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
       on there: the same bits as reading it whole. Prompts that begin alike share those pages.
     - `tt_models::prefix_store` says which go: the chunk unused longest that no other follows, so a long conversation
       goes from its end and what several share goes last.
+    - [x] **What the cards drop comes back from the host's memory** (2026-12-25). Every prompt's new chunks are also copied
+      there as it is read, both cards' at once: the tiles as they lie, by the card's DMA (`Session::slots_to_host`,
+      `slots_from_host`; `burn_tt::rows_to_host`), under a second `prefix_store`. A prompt goes on from whichever place reaches
+      further, and is on the cards again once read. Room is `--keep-host` GB, by default a quarter of what is available,
+      taken as prompts come. Gates: `step470_host_slots` (both formats, views, byte for byte against the BAR),
+      `step388_layer_pipeline`'s `.._go_on_from_the_host_s_memory` and `.._comes_back_from_the_host_s_memory`, and on the cards
+      `silicon_serve`'s second turns.
     - Room is `--keep` GB a card, by default what is free once the traces are built, less 2 GB; less than one whole context
       keeps none. By the shapes, Qwen4 takes 14 KB a position a card and 31 MB a boundary's state.
     - Qwen4 served live at 131,072 positions with two conversations taking turns (chunks of 1,024, performance contract,

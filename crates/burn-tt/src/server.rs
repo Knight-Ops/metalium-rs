@@ -1360,6 +1360,14 @@ pub trait Engine {
     fn copy_into(&mut self, _src: BufferId, _dst: BufferId) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// Each group's rows `(buffer, first, rows)`, as their tiles lie ([`crate::rows_to_host`]).
+    fn rows_to_host(&mut self, _groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::rows_to_host`]'s reverse.
+    fn rows_from_host(&mut self, _groups: &[RowGroup], _from: &[&[u8]]) -> Result<(), TtError> {
+        Err(unsupported())
+    }
     /// Overwrite multiple inputs, replay `trace`, and read multiple outputs back.
     fn run_generic_trace(
         &mut self,
@@ -1910,6 +1918,43 @@ impl DramBuffers {
         if let Some(id) = self.traces.remove(&trace) {
             let _ = s.release_trace(id);
         }
+    }
+
+    /// Where the tiles of each group's rows lie, whatever their storage.
+    fn row_placements(
+        &self,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<tt_kernels::tensor::Placement>>, TtError> {
+        let one = |&(id, at, rows): &(BufferId, usize, usize)| {
+            if let Some(t) = self.bf16.get(&id) {
+                return Ok(t.rows_view(at, rows)?.placement().clone());
+            }
+            if self.is_bfp(id) {
+                return Err(TtError::Device("rows of a packed tensor".into()));
+            }
+            Ok(self.get(id)?.rows_view(at, rows)?.placement)
+        };
+        let of = groups.iter().map(|g| g.iter().map(one).collect());
+        of.collect()
+    }
+
+    /// [`Engine::rows_to_host`].
+    pub fn rows_to_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<u8>>, TtError> {
+        Ok(s.slots_to_host(&self.row_placements(groups)?)?)
+    }
+
+    /// [`Engine::rows_from_host`].
+    pub fn rows_from_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+        from: &[&[u8]],
+    ) -> Result<(), TtError> {
+        Ok(s.slots_from_host(&self.row_placements(groups)?, from)?)
     }
 
     pub fn copy_into<T: tt_device::Transport>(
@@ -8459,6 +8504,14 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.copy_into(&mut *self.session, src, dst)
     }
+    fn rows_to_host(&mut self, groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.rows_to_host(&mut *self.session, groups)
+    }
+    fn rows_from_host(&mut self, groups: &[RowGroup], from: &[&[u8]]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.rows_from_host(&mut *self.session, groups, from)
+    }
     fn run_generic_trace(
         &mut self,
         trace: u64,
@@ -8503,6 +8556,16 @@ where
 /// from one and cached ([`derived`](crate::tensor::TtTensor::derived)) could
 /// be stale, so none is kept for them.
 static WRITTEN: Mutex<Option<std::collections::HashSet<BufferId>>> = Mutex::new(None);
+
+/// Rows `(buffer, first, rows)` that go together ([`crate::rows_to_host`]).
+pub type RowGroup = Vec<(BufferId, usize, usize)>;
+
+/// `groups` with their buffers as the engine names them.
+pub(crate) fn resolved(ids: &Ids, groups: &[RowGroup]) -> Result<Vec<RowGroup>, TtError> {
+    let one = |&(id, at, rows): &(BufferId, usize, usize)| Ok((ids.get(id)?, at, rows));
+    let of = groups.iter().map(|g| g.iter().map(one).collect());
+    of.collect()
+}
 
 /// Record that `id`'s contents change after it is made.
 pub(crate) fn written_in_place(id: BufferId) {

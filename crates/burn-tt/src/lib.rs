@@ -38,6 +38,7 @@ mod error;
 pub mod fusion;
 mod generated;
 mod host;
+mod host_rows;
 mod matmul_mode;
 pub mod mesh_pair;
 mod numerics;
@@ -60,6 +61,7 @@ mod unsupported;
 mod views;
 
 pub use error::TtError;
+pub use host_rows::{rows_from_host, rows_to_host, TileRows};
 pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMode};
 pub use numerics::{numerics, with_numerics, Numerics};
 pub use ops::block_cache::{
@@ -109,8 +111,8 @@ pub use report::{
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
     BufferId, CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine,
-    MeshEngine, OutputKind, OutputPayload, PowArg, Serve, SessionBox, SessionSlot, SortedBuffers,
-    TraceRun,
+    MeshEngine, OutputKind, OutputPayload, PowArg, RowGroup, Serve, SessionBox, SessionSlot,
+    SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
 pub use server::{one_card_unused, Zeros};

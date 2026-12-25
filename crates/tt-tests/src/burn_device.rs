@@ -1476,6 +1476,16 @@ fn sim_chips_factory(
         ) -> Result<(), TtError> {
             self.buffers.copy_into(&mut self.session, src, dst)
         }
+        fn rows_to_host(&mut self, groups: &[burn_tt::RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
+            self.buffers.rows_to_host(&mut self.session, groups)
+        }
+        fn rows_from_host(
+            &mut self,
+            groups: &[burn_tt::RowGroup],
+            from: &[&[u8]],
+        ) -> Result<(), TtError> {
+            self.buffers.rows_from_host(&mut self.session, groups, from)
+        }
         fn run_generic_trace(
             &mut self,
             trace: u64,

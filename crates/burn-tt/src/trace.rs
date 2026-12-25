@@ -1181,6 +1181,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         copied
     }
 
+    /// `rows` rows of state tensor `i`'s matrix from row `at` on, as [`Self::copy_state_rows`] names them,
+    /// for [`crate::rows_to_host`] and back.
+    pub fn state_rows(&self, i: usize, at: usize, rows: usize) -> Result<crate::TileRows, TtError> {
+        let state = self
+            .state
+            .get(i)
+            .ok_or_else(|| TtError::Device(format!("no state tensor {i}")))?;
+        crate::TileRows::of(state, at, rows)
+    }
+
     /// Overwrite block `index` of each state tensor along its first dimension with `values`, one
     /// for each state tensor in its order: of its shape with a first dimension of 1, its dtype and
     /// its storage. Each value is copied on the card into a row view of the state's own buffer,
