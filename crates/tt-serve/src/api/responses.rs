@@ -10,6 +10,7 @@
 use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Part, Protocol, Used};
 use super::*;
+use crate::stuck::circle;
 
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -267,7 +268,9 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
     settings.one_call = r.parallel_tool_calls == Some(false);
     let effort = r.reasoning.as_ref().and_then(|v| v.get("effort"));
     let effort = effort.filter(|e| !e.is_null());
-    let prompt = prompt_ids(state, &conversation(r)?, &settings.tools, effort)?;
+    let messages = conversation(r)?;
+    settings.circle = circle(&messages);
+    let prompt = prompt_ids(state, &messages, &settings.tools, effort)?;
     settings.suggest(state, &prompt);
     let sealed = r.include.iter().flatten();
     let told = Responses {

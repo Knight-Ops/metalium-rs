@@ -158,6 +158,8 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   The choice runs on the card and is captured as a trace after each step trace's first sampled
   pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,
   from every slot's logits read back once any of them samples.
+- **An agent that goes round in a circle** (the same calls in a row, with the same results) is named in the log at 4 times, 8, 16 and so on, and
+  counted (`tt_serve_repeated_calls_total`). With `--same-calls <n>` its request is refused (400) from the n-th on, which ends the agent's run.
 - **Limits:** a reply without `max_tokens` ends at 32,768 tokens (`--reply`), on every route but `/v1/completions` (16). 32 requests may wait for their first
   token (`--queue`); one more is a 429 with `retry-after`. A reply that repeats the same up to 256 tokens exactly, 8 times over and for at
   least 2,048 tokens, is ended there as one of full length (`length`).
@@ -187,6 +189,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 | `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `scripted` | Written replies in place of a model, in its own markup, with no card. |
+| `stuck` | An agent that makes the same calls again and again. |
 | `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
 | `record`, `score` | Requests and replies kept as files where asked, and how good a reply is. |
 | `service` | Options from a file, the API key, and what is missing to start. |

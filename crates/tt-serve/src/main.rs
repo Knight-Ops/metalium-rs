@@ -59,6 +59,8 @@ OPTIONS:
   --queue <n>          requests that may wait for their first token at once (32); one more is told to
                        try again later (429)
   --reply <n>          the longest reply, in tokens, of a request that does not say (32768)
+  --same-calls <n>     refuse a request whose agent has made the same calls n times in a row with the
+                       same results (default: only say so in the log)
   --api-key-file <f>   a file with the key that clients have to give, as OpenAI's or Anthropic's do;
                        without it anyone who can reach the address is served
   --record <dir>       keep every request and its reply there, all that they say, for
@@ -204,14 +206,15 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--grace {v}: whole seconds"))?;
                 grace = Duration::from_secs(secs);
             }
-            "--queue" | "--reply" => {
+            "--queue" | "--reply" | "--same-calls" => {
                 let v = value()?;
                 let n = v.parse().ok().filter(|&n: &usize| n > 0);
                 let n = n.ok_or_else(|| format!("{a} {v}: a count, at least 1"))?;
-                *(match a.as_str() {
-                    "--queue" => &mut limits.waiting,
-                    _ => &mut limits.reply,
-                }) = n;
+                match a.as_str() {
+                    "--queue" => limits.waiting = n,
+                    "--reply" => limits.reply = n,
+                    _ => limits.same_calls = Some(n),
+                }
             }
             "--api-key-file" => key = Some(service::key(Path::new(&value()?))?),
             "--record" => record = Some(PathBuf::from(value()?)),
