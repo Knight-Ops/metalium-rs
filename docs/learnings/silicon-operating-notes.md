@@ -257,6 +257,15 @@ alone needs an ID only that core issues on: the `dm::TXN_*` constants.
   so a grid row is two rectangles.
 - Many senders at once work: 22 overlapping row and column rectangles on NoC #1 (`step274_operand_multicast`). Senders
   into the *same* rectangle serialise.
+- **A rectangle may hold its sender**: the NIU leaves its own tile out (`NOC_CMD_BRCST_SRC_INCLUDE` clear) and one
+  acknowledgement fewer comes back (`step218`). Only a rectangle of the sender alone is refused.
+- **Send a multicast from its rectangle's entry corner**, on NoC #1 the highest column and row: from there its tree stays
+  inside. From any other tile of the rectangle it goes round the grid, across other rectangles' paths: eight rectangles
+  of 15 tiles took ~14.4 us a 60 KB chunk with rotating senders, ~5.4 with a sender at the corner (`1798089045`,
+  `1798091828`). A chunk costs its sender ~4 us and ~0.1 us a further 4.6 KB, so long chunks pay.
+- **One count of all readers' frees does not guard a ring of slots.** A fast reader's surplus stood for a slow reader still
+  using the slot: 12,288 wrong values on a product's third replay, none on its eager run (`1798094525`). Give each slot a
+  credit word (`matmul::weight_stream`), and check a replay's output, not only the eager op's.
 - **All 21 NoC atomic forms work on L1** (`step116_noc_atomics`): variable-width add, compare-and-swap, swaps, Zaamo
   operations and accumulates. The completion interrupt source bit is sticky until cleared (`step117_niu_completion`).
 - `NIU_MST_RD_DATA_WORD_RECEIVED` counts every read arriving at the tile, other tiles' L1 included. It is not a GDDR

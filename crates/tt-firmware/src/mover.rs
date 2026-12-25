@@ -523,13 +523,14 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
 /// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
 /// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
 /// decoded and checked once, not a request at a time) and linked, one reservation of the tree for
-/// all of them, then their acknowledgements counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
-/// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
-/// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
-/// and does not wait for them; the run's first still waits for NC's earlier writes, and a later
-/// one waits for the one before it ([`settle_multicasts`], as before any other entry): a
-/// reservation refused by an earlier multicast's can jam the NoC (`noc::multicast`,
-/// `PATH_RESERVE`), so no tile has two in flight that are not linked.
+/// all of them, then their acknowledgements counted on that NIU's write-ack counter, which nothing
+/// else then moves (B never writes through NoC #1). Refused through NoC #0, whose counter B's
+/// barrier release moves, and for a rectangle of this tile alone (one holding it is every other
+/// tile's). One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's and does
+/// not wait for them; the run's first still waits for NC's earlier writes, and a later one waits
+/// for the one before it ([`settle_multicasts`], as before any other entry): a reservation refused
+/// by an earlier multicast's can jam the NoC (`noc::multicast`, `PATH_RESERVE`), so no tile has two
+/// in flight that are not linked.
 #[link_section = ".text.warm"]
 #[inline(never)]
 fn multicast_l1(
@@ -548,7 +549,11 @@ fn multicast_l1(
     if w.niu != Niu::Noc1 {
         return Err(dm::error::DIRECTION);
     }
-    if (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1) {
+    // The NIU leaves its own tile out of its broadcast (`NOC_CMD_BRCST_SRC_INCLUDE` clear), so a
+    // rectangle holding it acknowledges once fewer; one of nothing else is refused.
+    let inside = (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1);
+    let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32 - inside as u32;
+    if acks == 0 {
         return Err(dm::error::RANGE);
     }
     let hi = corners_hi(start, end, Niu::Noc1);
@@ -562,7 +567,6 @@ fn multicast_l1(
             .map_err(|_| dm::error::ALIGNMENT)?;
         off += piece;
     }
-    let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32;
     settle_multicasts()?;
     noc::wait(TXN);
     let r = mcast_run();

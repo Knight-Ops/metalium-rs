@@ -276,6 +276,8 @@ use tt_isa::matrix::{Banks, Loaded};
 use tt_isa::sync::{self, Semaphore, Unit};
 use tt_isa::tile::TileDescriptor;
 
+pub mod weight_stream;
+
 /// The matmul's names for the two semaphores its math and pack roles hand
 /// `Dst` over with, as its plan assigned them. The semaphores themselves are
 /// ordinary `crate::l1` declarations, as any kernel's are -- a starting value

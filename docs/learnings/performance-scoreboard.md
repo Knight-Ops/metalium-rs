@@ -49,7 +49,7 @@ reference contract. A row without a letter does no model arithmetic.
 | the same, a server's start at 131,072 positions | ready in **219 s** warm (2026-12-25, [log](performance-log.md#qwen4-35b-a3b-a-servers-start-with-a-thread-a-card-2026-12-25-cards-0-and-1)); with one server thread, 325 s, and on an older build 416 after a kernel change and 547 cold ([log](performance-log.md#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1)) | trace build 138 s, load 72 s |
 | Qwen4, its first four layers, one card, *P*, cache 9,216, card clock | a 1,024-row chunk **77.05 ms**, a step 8.57 (`1798064019`, 2026-12-23); a step since then 8.18 (`1798075353`), a pass of three rows 12.29 (`1798098030`), 2026-12-24 | programs copied back each chunk |
 | Qwen4 as tensor parallel (`tp:0,1`) instead of the pipeline | 8,192-token prefill 41.88 s, decode 84.09 ms (`1797736069`, 2026-12-20, [log](performance-log.md#the-whole-model-on-two-cards-2026-12-20)) | replicated work; not re-measured since the pipeline |
-| **Muse Glimmer 1.5** (30B), two cards, tensor parallel, *P*, four sequences, 8,192 positions | a step of four **54.14 ms** (73.9 tokens/s together; `1798073538`), a chunk of 960 **496.6 ms** (`1798118228`), 2026-12-24, [log](performance-log.md#muse-glimmer-15-on-two-cards-tensor-parallel-traced-four-slots-2026-12-23-cards-0-and-1) | step at 53% of the weights' floor, chunk at 15% of the products' |
+| **Muse Glimmer 1.5** (30B), two cards, tensor parallel, *P*, four sequences, 8,192 positions | a step of four **54.05 ms** (74.0 tokens/s together), a chunk of 960 **403.3 ms**, its weights streamed (`1798122222`), 2026-12-24, [log](performance-log.md#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | step at 53% of the weights' floor, chunk at 18% of the products' |
 | the same at 262,144 positions | a step 73.70 ms, a prompt of 262,028 tokens **207.6 s** (`1798115367`, 2026-12-24, [log](performance-log.md#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1)) | global attention: 7.22 ms an op over 66,240 keys |
 | **Inkling 2 Mini**, two cards, tensor parallel, *P*, BFP8 experts | prefill of 8,192 tokens **42.34 s** in 128-row chunks, decode **55.66 ms** (`1797714040`, 2026-12-19, [log](performance-log.md#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1)); 1,016 tokens 6.59 s (`1797643352`) | a sliding layer 29.7 ms and a full one 63.3 a 512-row chunk; the position bias is the largest removable part |
 | the same on one card, BFP4 experts | decode about **55.0 ms** (`1797293679`-`1797294220`, 2026-12-15, [log](performance-log.md#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1)); 56-token prefill 1,989 ms | op count |
@@ -63,7 +63,7 @@ reference contract. A row without a letter does no model arithmetic.
 | **SmolLM2-135M** decode, one card, *R* | 6.92 / 7.47 / 8.14 ms after 32 / 128 / 256 tokens (`1793059270`, 2026-10-27) | |
 
 Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%, top-5 100%, PCC 0.9918 by rounds
-(`1798129833`). Glimmer: top-1 99.14%, top-5 100%, PCC 0.99977 (`1798117409`). Inkling BFP8: top-1 99.22%, top-5 100%
+(`1798129833`). Glimmer: top-1 99.14%, top-5 100%, PCC 0.99977 (`1798121179`). Inkling BFP8: top-1 99.22%, top-5 100%
 (`1796083701`). SmolLM2-1.7B: top-1 98.28%, PCC 0.99976 (`1794506203`).
 
 ### Vision models and training

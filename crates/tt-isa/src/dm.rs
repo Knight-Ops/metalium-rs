@@ -645,7 +645,8 @@ pub mod op {
     /// is B's barrier release's). So its writes too have landed before NC reports done. Every tile of the
     /// rectangle must be one a Tensix tile could have (`crate::noc::grid::is_tensix_geometry`):
     /// no non-memory or DRAM column inside it, which a broadcast would otherwise rely on masks to
-    /// skip; the tile running it is never one (no broadcast to itself); the ranges as
+    /// skip; the tile running it may be one of several, and gets nothing (the NIU leaves the sender
+    /// out, and one acknowledgement fewer comes back), never the only one; the ranges as
     /// [`WRITE_L1`]'s, or, with `len` 16, one op-level credit word ([`super::CREDITS`]) to another
     /// (a count set in other tiles' credit words: `tt_kernels::tile_op::multicast`'s ready
     /// words). The host narrows the rectangle to its session's tiles. NC's only. Only in a list
