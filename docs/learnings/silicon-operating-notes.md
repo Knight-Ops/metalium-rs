@@ -287,9 +287,10 @@ requests, each with a reservation of its own. Half of the model on that card, ch
   keeps a barrier where two units' trees share a router (`noc::multicast::Tree`).
 - **Within one op nothing orders different units' multicasts.** The rule covers them too, but they did not hang here.
 - **A storm of multicasts does not reproduce it.** The old mover passed all of these on card 0: the streamed products
-  alone, 436,816 replays (`1798212794`); six senders of seven-request chunks, 189 M each quiet (`1798214654`), 52 M among other
-  writes (`1798214050`); twelve senders whose trees cross, 41 M small (`1798212131`) and 19.5 M of 16 KiB (`1798212373`). A fix is
-  tested on the model.
+  alone, 436,816 replays (`1798212794`); six senders of seven-request chunks, 189 M each quiet (`1798214654`), 52 M
+  among other writes (`1798214050`); twelve senders whose trees cross, 41 M small (`1798212131`) and 19.5 M of 16 KiB
+  (`1798212373`). The storms' senders stood outside their rectangles, a weight stream's inside. A fix is tested on the
+  model.
 - Cost, performance contract, four layers, card 0, one run an arm: a Glimmer chunk 34.03 -> 34.13 ms, its step 6.56 -> 6.62
   (`1798228371`, `1798225630`), a Qwen4 step 7.29 -> 7.40 (`1798228529`, `1798225780`).
 

@@ -97,31 +97,19 @@ Hardens `eth_e1` before we add ring forwarding in [configurable-multi-card.md](c
 drafting hung card 0 after 5.5 minutes of mixed traffic. The 14 stuck cores formed one of `#266`'s multicast rectangles
 **without its sender**, and NoC #1 stayed jammed until both cards were reset.
 
-1. **Build a tight reproducer.** Add a stress test to `crates/tt-tests/tests/step445_weight_stream.rs` that replays a
-   streamed-weight trace back-to-back interleaved with a non-streamed trace (matching drafting's alternation) on card 0
-   with `TT_STALL_DUMP=1`. Goal: reproduce the wedge in seconds instead of 5.5 minutes.
-2. **Isolate the three concrete hypotheses in order:**
-   - **H1 — Sender-included multicast NIU hazard:** `#266` changed the mover's multicast write record so a rectangle
-     may contain its own sender. Check whether NC's NoC #1 completion counter (`TXN` vs `RELEASE_TXN` in
-     [mover.rs](../../crates/tt-firmware/src/mover.rs)) or Blackhole loopback acknowledgements miscount or wedge when
-     the sender is inside the destination rectangle. Test excluding the sender from the multicast write (copying the
-     sender's own slice locally in L1 instead, or splitting the rectangle) against the reproducer.
-   - **H2 — Overlapping multicast or credit race:** Verify two consecutive streamed ops, or a streamed op followed by a
-     barrier release, cannot issue overlapping multicasts to the same rectangle without draining prior acknowledgements
-     ([dataflow-compiler.md](../learnings/dataflow-compiler.md) T7: overlapping multicasts serialize and require one
-     sender per rectangle). Inspect `barriers::prune` to confirm pruned barriers still separate senders on the same
-     rectangle.
-   - **H3 — Program-segment / shared-scratch interaction:** Test the reproducer with `TT_SCRATCH_SHARING=0`, then with
-     `TT_MOVER_RESTORE=0`, to rule out a race between streamed weight ops and `ProgramCache::restore_queued` or scratch
-     reuse across alternating traces.
-3. **Fix, add regression coverage, and soak:**
-   - Fix the root cause in [mover.rs](../../crates/tt-firmware/src/mover.rs) and/or the host builder in `tt-kernels`.
-   - Keep the silicon stress test (at least 10,000 alternating replays) plus a negative control (misplaced multicast or
-     missing drain refused or caught).
-   - Run `step445_weight_stream`, `step172_encoded_reads`, `step173_mover_differential`, and
-     `step398_glimmer::four_sequences`.
-   - Run a **30-minute** `tt-serve-soak` against Muse Glimmer 1.5 with `#266` and `#268` enabled.
-   - Merge `#266`, then rebase and merge `#268`. After merging, rebase `glimmer/drafting` onto `main` for Phase 4.
+**Cause and fix (2026-12-25).** A weight sender's chunk went out as seven multicast requests, each reserving its own path;
+a documented Blackhole bug can lose a flit when such a reservation is refused by the one before it. The mover now links
+an entry's requests and waits between entries: half the model ran 38,700 chunks and rounds on card 0, where it hung
+after 2,652 without the fix ([operating
+notes](../learnings/silicon-operating-notes.md#a-multicast-that-never-ends)). A sender inside its rectangle (what `#266`
+added), pruned barriers and shared scratch are in the run that passed too, so none of them hangs by itself.
+
+- [x] A reproducer on one card, the stuck tile named (`TT_STALL_DUMP=1`), the fix in
+  [mover.rs](../../crates/tt-firmware/src/mover.rs), `step172`, `step173`, `step218`, `step274` and `step12_mnist`.
+- [ ] The reproducer kept as a stress test with `#266` (it needs weight streaming), run for at least 10,000 replays.
+- [ ] `step445_weight_stream` and `step398_glimmer::four_sequences` on `#266` with the fix.
+- [ ] A **30-minute** `tt-serve-soak` against Muse Glimmer 1.5 with `#266` and `#268`; then merge `#266`, and `#268` after
+  it. After merging, rebase `glimmer/drafting` onto `main` for Phase 4.
 
 ### Step 4: Reclaim `profile` firmware headroom
 
