@@ -207,20 +207,20 @@ tt-serve-replay --record ~/tt-record --at 127.0.0.1:8000 --greedy    # ask it al
   `chat_template_kwargs` reach the template too.
 - **Tools:** calls come back as `tool_calls`, a streamed call as one whole delta. An argument is given the type its
   schema names. `parallel_tool_calls: false` ends the reply at its first call.
-- **A reply is held to its tools** (every model with tools but Muse Glimmer): it can say what it likes, but call only
-  a declared tool, whole, with the arguments its schema asks for ([`src/grammar.rs`](src/grammar.rs)). A schema that
-  cannot be kept to asks for its arguments' types only, and is refused where the tool is `strict`. So a call can be
-  asked for: `tool_choice` `required` or a function by name, Anthropic's `any` and `tool`.
+- **A reply is held to its tools** (every model with tools): it can say what it likes, but call only a declared tool,
+  whole, with the arguments its schema asks for ([`src/grammar.rs`](src/grammar.rs)). A schema that cannot be kept to
+  asks for its arguments' types only, and is refused where the tool is `strict`. So a call can be asked for:
+  `tool_choice` `required` or a function by name, Anthropic's `any` and `tool`.
 - **JSON:** `response_format` (Responses: `text.format`; Messages: `output_config.format`) of `json_object` or
   `json_schema` holds the text to it. The schema is not told to the model: say in the prompt what is wanted.
 - **Control tokens written in a message**, a tool's result or a tool are text: a file that holds `<|im_end|>` does not
   end a turn.
 - **Refused by name** (400): `n` > 1, `logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and
-  `min_p` other than their neutral values, `tools` for SmolLM2, a forced call or a JSON format for Muse Glimmer and
-  SmolLM2, image or audio parts of a chat message, `echo`, `suffix`, `best_of`, several prompts, a prompt longer than
-  the context, a sampler that chooses nothing, an unknown effort, `previous_response_id`, tools the provider runs. Web
-  search that OpenAI would run is left out unasked. In Responses and Messages an image or a file becomes a line that
-  says it was not shown, so that a conversation that has one can go on. An unknown `model` is a 404.
+  `min_p` other than their neutral values, `tools`, a forced call or a JSON format for SmolLM2, image or audio parts
+  of a chat message, `echo`, `suffix`, `best_of`, several prompts, a prompt longer than the context, a sampler that
+  chooses nothing, an unknown effort, `previous_response_id`, tools the provider runs. Web search that OpenAI would
+  run is left out unasked. In Responses and Messages an image or a file becomes a line that says it was not shown, so
+  that a conversation that has one can go on. An unknown `model` is a 404.
 
 ## Slots, conversations and limits
 

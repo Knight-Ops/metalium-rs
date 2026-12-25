@@ -105,8 +105,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 [tt-serve](../../crates/tt-serve/README.md)
 
-- [ ] Muse Glimmer: forced calls, JSON formats and `strict` tools. Its logits are halves on two cards, so a masked
-  choice has to join them. Its weights cannot be stopped midway while they load.
+- [ ] Muse Glimmer's weights cannot be stopped midway while they load.
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
 - [ ] `presence_penalty` for Qwen4 (its model card recommends 1.5 without thinking), and log probabilities.

@@ -779,18 +779,52 @@ fn qwen4_serves_two_users_on_two_cards() {
               --filter silicon_serve::qwen4_makes_the_calls_it_is_asked_for"
 )]
 fn qwen4_makes_the_calls_it_is_asked_for() {
+    let m = Model::Qwen4_35bA3b;
+    let cards = m.default_cards();
+    let chunks = m.default_chunks(&cards, m.default_max_len());
+    let config = EngineConfig {
+        slots: 2,
+        ..config(m, cards, m.default_max_len(), &chunks.unwrap())
+    };
+    makes_calls(
+        "qwen4",
+        config,
+        &[0, 2].map(|i| qwen4_35b_a3b::CASES[i].chat),
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
+              --filter silicon_serve::glimmer_makes_the_calls_it_is_asked_for"
+)]
+fn glimmer_makes_the_calls_it_is_asked_for() {
+    let m = Model::MuseGlimmer1_5;
+    let config = EngineConfig {
+        slots: m.default_slots(),
+        ..config(m, m.default_cards(), 8640, &[128, 960])
+    };
+    let cases = &muse_glimmer_1_5::CASES;
+    makes_calls("glimmer", config, &[0, 1, 2, 3].map(|i| cases[i].chat));
+}
+
+/// The server in `config`'s slots: tokens [chosen again](chosen_again) after a prompt a slot, then
+/// [`calls_asked_for`].
+fn makes_calls(label: &'static str, config: EngineConfig, chats: &[&str]) {
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let m = Model::Qwen4_35bA3b;
-        let cards = m.default_cards();
-        let chunks = m.default_chunks(&cards, m.default_max_len());
-        let config = EngineConfig {
-            slots: 2,
-            ..config(m, cards, m.default_max_len(), &chunks.unwrap())
-        };
+        let m = config.model;
         with_slots(&config, |g, ready| {
-            let of = |c: &Case| prompt_ids(&text(m), c, &Map::new());
-            let prompts = [0, 2].map(|i| of(&qwen4_35b_a3b::CASES[i]));
-            chosen_again("qwen4", g, &prompts.each_ref().map(|p| &p[..]));
+            assert_eq!(chats.len(), g.slots(), "{label}: a prompt a slot");
+            let of = |chat: &&str| {
+                let user = json!({"role": "user", "content": *chat});
+                let ids = text(m).chat_ids(&[user], &Map::new()).unwrap();
+                ids.into_iter().map(|t| t as i32).collect::<Vec<_>>()
+            };
+            let prompts: Vec<_> = chats.iter().map(of).collect();
+            let prompts: Vec<_> = prompts.iter().map(|p| &p[..]).collect();
+            chosen_again(label, g, &prompts);
             let (jobs, rx) = mpsc::channel();
             let app = router(Arc::new(AppState {
                 model: m.name().into(),
@@ -802,7 +836,7 @@ fn qwen4_makes_the_calls_it_is_asked_for() {
                 stop: Stop::never(),
                 watch: Watch::default(),
             }));
-            let client = std::thread::spawn(move || calls_asked_for(m, app));
+            let client = std::thread::spawn(move || calls_asked_for(label, m, app));
             slots::run(g, rx, config.policy, &|_| None).unwrap();
             client.join().unwrap();
         })
@@ -815,7 +849,7 @@ fn qwen4_makes_the_calls_it_is_asked_for() {
 /// Requests that a model left to itself would answer in words, each made to call or to write JSON, two at
 /// a time; and one that need not.
 #[tokio::main(flavor = "current_thread")]
-async fn calls_asked_for(m: Model, app: axum::Router) {
+async fn calls_asked_for(label: &'static str, m: Model, app: axum::Router) {
     let tool = |name: &str, parameters: Value| {
         json!({"type": "function", "function": {
             "name": name, "description": "", "parameters": parameters}})
@@ -856,7 +890,7 @@ async fn calls_asked_for(m: Model, app: axum::Router) {
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             let of = v["choices"][0].clone();
             println!(
-                "MEASURE serve qwen4 held to its tools: {} tokens in {:.2} s: {}",
+                "MEASURE serve {label} held to its tools: {} tokens in {:.2} s: {}",
                 v["usage"]["completion_tokens"],
                 t0.elapsed().as_secs_f64(),
                 of

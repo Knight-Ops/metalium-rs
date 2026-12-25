@@ -15132,7 +15132,7 @@ Performance contract, release, greedy, one request a row unless said. Times are 
 | `1798000023` | 2026-12-23 | `silicon_serve::qwen4_serves_on_two_cards`, 9,216 positions, `reasoning_effort: "off"`, 829 s | 32 tokens in 2.14-2.20 s a request; loaded 124.2 s, traces 607.0 s |
 | `1798039220` | 2026-12-23 | Muse Glimmer served, 8,640 positions a slot, four slots | a repeated prompt's first token 13.57 s, then 10.82 s from its last chunk |
 | `1798075476` | 2026-12-24 | Qwen4, 9,216 positions, second turn of 1,398 tokens | first token 0.84 s from position 1,024, against 2.48 s from 0; SmolLM2-1.7B's of 202 tokens 0.08 against 0.11 s |
-| `1798177884`, `1798182197` | 2026-12-25 | A refused token chosen again under a grammar's mask | SmolLM2-1.7B, one card: 0.67 ms a choice; Qwen4, two cards, two slots: 3.40 ms |
+| `1798177884`, `1798182197`, `1798219439` | 2026-12-25 | A refused token chosen again under a grammar's mask | SmolLM2-1.7B, one card: 0.67 ms a choice; Qwen4, two cards, two slots: 3.40 ms; Muse Glimmer, two cards, four slots: 2.94 ms |
 | `1796346037` | 2026-12-04 | Inkling 2 Mini, BFP8 experts, two cards | loaded in 290 s, 17.23 GiB of GDDR free on card 0 |
 | `1796418992`, `1796418658` | 2026-12-04 | SmolLM2-1.7B, seeded sampled request (0.8, top-p 0.95), choice still eager | 7 tokens in 0.14 s on one card, 0.23 s on two, against 0.08 s greedy |
 

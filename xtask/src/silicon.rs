@@ -207,6 +207,7 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_serve::glimmer_serves_four_users_on_two_cards", 7200),
     ("silicon_serve::qwen4_serves_two_users_on_two_cards", 7200),
     ("silicon_serve::qwen4_makes_the_calls_it_is_asked_for", 3600),
+    ("silicon_serve::glimmer_makes_the_calls_it_is_asked_for", 7200),
     // Inkling 2 Mini's decode bench (crates/tt-models/src/inkling/README.md): on two cards under `--profile`,
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.
