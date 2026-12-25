@@ -369,6 +369,8 @@ pub struct Ready {
     pub build_secs: f64,
     /// Positions there is room for of earlier conversations, beside the caches.
     pub kept: usize,
+    /// [`SlotDecoder::choose_again`] is served.
+    pub chooses_again: bool,
 }
 
 /// A running engine: its queue (requests go in, each is run to its end in turn), what it
@@ -433,6 +435,7 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
         load_secs,
         build_secs,
         kept,
+        chooses_again: true,
     };
     Ok(f(&g, ready))
 }
@@ -484,6 +487,7 @@ fn qwen4_pipeline<R>(
         load_secs,
         build_secs,
         kept,
+        chooses_again: true,
     };
     Ok(f(&g, ready))
 }
@@ -677,6 +681,8 @@ pub fn with_slots<R>(
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
         kept: 0,
+        // Its logits are halves on two cards, and each slot's are drawn by the host as they come.
+        chooses_again: false,
     };
     Ok(f(&Glimmer(g), ready))
 }
