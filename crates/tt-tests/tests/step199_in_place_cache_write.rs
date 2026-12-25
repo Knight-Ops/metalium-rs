@@ -452,7 +452,7 @@ impl FixedShapeDecoder<TtBackend> for InLayout<'_> {
 
 /// A position-major cache (`[1, 1, max_len, kv_heads head_dim]`) takes a step's keys and values
 /// as the projection's row they are: its decode steps relay nothing for the write (no `native
-/// repack`), where the head-major cache's relay each head's row (the negative control), and its
+/// repack`, no `split row`), where the head-major cache's relay each head's row (the negative control), and its
 /// generation is the head-major one's, token for token and bit for bit. The steps attend to 32
 /// positions, a ragged 48 (whose operands are not whole tiles of the cache's rows) and the whole
 /// 128-position cache, and a prefill of two chunks writes through the layout too.
@@ -485,6 +485,8 @@ fn a_position_major_cache_writes_the_projection_s_row_as_it_is() {
             "the layout a Llama takes"
         );
         burn_tt::set_state_in_place(true);
+        // The ops that lay a row out as its heads' rows.
+        let relays = ["native repack", "split row"];
         let mut runs = Vec::new();
         for layout in [
             CacheLayout::HeadMajor { kv_heads, head_dim },
@@ -500,7 +502,7 @@ fn a_position_major_cache_writes_the_projection_s_row_as_it_is() {
                 if key.starts_with("Step") {
                     repacks += ops
                         .iter()
-                        .filter(|op| op.label == "float_scatter_nd" && op.what == "native repack")
+                        .filter(|op| op.label == "float_scatter_nd" && relays.contains(&op.what))
                         .count();
                 }
             }
