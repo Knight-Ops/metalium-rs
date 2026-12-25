@@ -5161,6 +5161,8 @@ dependencies = [
  "burn",
  "burn-tt",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "minijinja",
  "minijinja-contrib",
  "serde",

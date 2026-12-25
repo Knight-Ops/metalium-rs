@@ -4,14 +4,15 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::engine;
 use tt_serve::models::Model;
 use tt_serve::record::recorded;
 use tt_serve::scripted::{Pace, Player, Rule};
-use tt_serve::stop::Stop;
+use tt_serve::service::with_file;
+use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
 use tt_serve::watch::Watch;
 
@@ -28,6 +29,8 @@ OPTIONS:
                     [{\"when\": [\"weather\"], \"reasoning\": \"..\", \"content\": \"..\",
                       \"calls\": [{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}]}]
   --context <n>     the context in tokens (default 131072)
+  --config <file>   as tt-serve's
+  --load <s>        seconds before it listens, as a model that loads (default none)
   --read <n>        prompt tokens read a second (default 100000)
   --write <n>       reply tokens written a second (default 1000)
   --record <dir>    as tt-serve's
@@ -44,7 +47,8 @@ fn run() -> Result<(), String> {
         },
     );
     let mut bind: SocketAddr = ([127, 0, 0, 1], 8000).into();
-    let mut args = std::env::args().skip(1);
+    let mut load = 0.0;
+    let mut args = with_file(std::env::args().skip(1).collect())?.into_iter();
     while let Some(a) = args.next() {
         if a == "--help" {
             print!("{USAGE}");
@@ -58,6 +62,13 @@ fn run() -> Result<(), String> {
             "--script" => script = Some(v),
             "--record" => record = Some(PathBuf::from(v)),
             "--context" => max_len = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
+            "--load" => {
+                load = v
+                    .parse()
+                    .ok()
+                    .filter(|&n: &f64| (0.0..1e6).contains(&n))
+                    .ok_or_else(bad)?
+            }
             "--read" => pace.read = speed()?,
             "--write" => pace.write = speed()?,
             "--bind" => bind = v.parse().map_err(|_| bad())?,
@@ -73,6 +84,10 @@ fn run() -> Result<(), String> {
     let open = || Text::open(&model.dir(), model.family()).map_err(|e| e.to_string());
     let player = Player::new(open()?, &rules, max_len, pace).map_err(|e| e.to_string())?;
     let stop = Stop::on_signals(Duration::from_secs(5))?;
+    let loaded = Instant::now() + Duration::from_secs_f64(load);
+    while Instant::now() < loaded && stop.phase() < Phase::Stopping {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (jobs, rx) = mpsc::channel();
     let engine = std::thread::spawn(move || engine::run(&player, rx, &|_| None));
     let state = AppState {
