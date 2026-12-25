@@ -198,7 +198,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   model but SmolLM2 (it was not trained on a format), each in its own markup (`src/tools/`, one small module a format).
   An argument is given the type its schema names: `123` for a `string` parameter stays `"123"`.
   `parallel_tool_calls: false` ends the reply at its first call.
-- **A reply is held to its tools** (every model with tools but Muse Glimmer): it can say what it likes, but a call only of a
+- **A reply is held to its tools** (every model with tools): it can say what it likes, but a call only of a
   declared tool, whole, with the arguments its schema asks for (`src/grammar.rs`). A schema that cannot be kept to asks for its
   arguments' types only, and is refused where the tool is `strict`. So a call can be asked for: `tool_choice` `required` or a function by
   name (one call of it), Anthropic's `any` and `tool`. The model may reason first.
@@ -206,7 +206,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   holds the reply's text to it. The schema is not told to the model: say in the prompt what is wanted.
 - **Refused by name** (400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a
-  `tool_choice` that forces a call or a `response_format` other than text for Muse Glimmer and SmolLM2, `tools` for SmolLM2, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
+  `tool_choice` that forces a call or a `response_format` other than text for SmolLM2, `tools` for it, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
   than the context, a sampler that chooses nothing. An unknown `model` is 404.
 
 ## Modules

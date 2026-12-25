@@ -651,6 +651,17 @@ impl SlotDecoder for Glimmer<'_> {
         let next = self.0.step(tokens, positions, &mut picks)?;
         Ok(next.into_iter().map(|t| vec![t]).collect())
     }
+
+    fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0
+            .choose_again(slot, position, allowed, pick.sampler, pick.draws)
+    }
 }
 
 /// [`with_decoder`] for a model that serves several requests at once: `f` on its slots.
@@ -705,8 +716,7 @@ pub fn with_slots<R>(
         build_secs: t0.elapsed().as_secs_f64(),
         kept: 0,
         kept_host: 0,
-        // Its logits are halves on two cards, and each slot's are drawn by the host as they come.
-        chooses_again: false,
+        chooses_again: true,
     };
     Ok(f(&Glimmer(g), ready))
 }

@@ -160,7 +160,7 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   and `silicon_serve`'s second turns on the cards (Qwen4: a prompt left at 1,024 gone on from there, run 1798190465).
 - **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools` for SmolLM2, a `tool_choice` that
-  forces a call or a `response_format` other than text for it and Muse Glimmer, image or audio parts, `echo`, `suffix`, `best_of`, several
+  forces a call or a `response_format` other than text for it, image or audio parts, `echo`, `suffix`, `best_of`, several
   prompts; a prompt longer than the context (`context_length_exceeded`); a sampler that chooses
   nothing. A `model` not served is 404 `model_not_found`.
 - **Two cards take small prompt chunks** (`Model::default_chunks`): 32 tokens for the 1.7B (a row-parallel weight is

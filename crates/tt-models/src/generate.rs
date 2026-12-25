@@ -713,7 +713,21 @@ pub(crate) fn choose_among(
         )));
     }
     let vocab = all.len() / rows;
-    let of = &mut all[row * vocab..(row + 1) * vocab];
+    choose_allowed(
+        &mut all[row * vocab..(row + 1) * vocab],
+        allowed,
+        sampler,
+        draws,
+    )
+}
+
+/// `sampler`'s token of those `allowed`, from a row of `of` logits: those of the others are gone after.
+pub(crate) fn choose_allowed(
+    of: &mut [f32],
+    allowed: &dyn Fn(usize) -> bool,
+    sampler: &Sampler,
+    draws: &mut Draws,
+) -> Result<i32, GenerateError> {
     let mut any = false;
     for (i, x) in of.iter_mut().enumerate() {
         match allowed(i) {

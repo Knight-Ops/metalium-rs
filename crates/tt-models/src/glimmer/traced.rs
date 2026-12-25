@@ -1,15 +1,18 @@
 //! Muse Glimmer's chunks and steps captured once and replayed ([`Traced`]): a prompt prefilled a
 //! chunk a replay into one staging cache, and a token of each of several sequences a step.
 
+use std::cell::RefCell;
+
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::mesh_pair::{exchange_many, PairStateTraces};
-use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtDevice, TtTensor};
+use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
 use super::sharded::{Link, ShardedCache, ShardedGlimmer};
 use crate::generate::{
-    choose_on_host, chunk_inputs, clear_unprotected_programs, float, greedy, input,
-    with_chunk_reuse, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
+    check_sampler, choose_allowed, choose_on_host, chunk_inputs, clear_unprotected_programs, float,
+    greedy, input, try_read, with_chunk_reuse, Chunk, Draws, GenerateError, Key, Sampler,
+    TracedBackend,
 };
 
 /// How the model's products run on a card: the two phases that take all of a BFP8 weight and all of a
@@ -231,6 +234,27 @@ impl Set {
         })
     }
 
+    /// Each card's part of the logits that `key`'s last replay left there, read back.
+    fn logits(&self, key: Key) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let missing = || GenerateError::Refused(format!("no trace of {key:?}"));
+        let left = match self {
+            Set::One(set) => vec![set.get(key).ok_or_else(missing)?.output_tensor(LOGITS)?],
+            Set::Pair(set) => {
+                let trace = set.get(key).ok_or_else(missing)?;
+                vec![
+                    trace.output_tensor(0, LOGITS)?,
+                    trace.output_tensor(1, LOGITS)?,
+                ]
+            }
+        };
+        let read = |t| {
+            try_read(Tensor::<TtBackend, 2>::from_primitive(
+                TensorPrimitive::Float(t),
+            ))
+        };
+        left.into_iter().map(read).collect()
+    }
+
     /// Each card's state.
     fn state(&self) -> Vec<&[TtTensor]> {
         match self {
@@ -285,6 +309,16 @@ pub struct Traced<'m, B: TracedBackend> {
     rings: Vec<Vec<TtTensor>>,
     /// The tokens of the prompt committed to each slot.
     prompts: Vec<std::cell::Cell<usize>>,
+    /// The last pass, where it chose.
+    chose: RefCell<Option<Chose>>,
+}
+
+/// A pass whose logits are on the cards until the next.
+struct Chose {
+    set: usize,
+    key: Key,
+    /// The position each of its rows fed: a slot's each for a step, one for a chunk.
+    positions: Vec<usize>,
 }
 
 fn ints<B: TracedBackend, const D: usize>(
@@ -402,6 +436,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             sets,
             rings,
             prompts: vec![Default::default(); slots],
+            chose: RefCell::default(),
         })
     }
 
@@ -439,10 +474,53 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     ) -> Result<Option<i32>, GenerateError> {
         let mut picks = [last];
         let outs = self.run_chunk(tokens, start, outputs(&picks))?;
-        match picks[0] {
-            None => Ok(None),
-            Some(_) => Ok(Some(self.choose(outs, &mut picks)?[0])),
+        if picks[0].is_none() {
+            return Ok(None);
         }
+        let next = self.choose(outs, &mut picks)?[0];
+        let (c, len) = self.plan.chunk_for(tokens.len(), start)?;
+        *self.chose.borrow_mut() = Some(Chose {
+            set: 0,
+            key: Key::Chunk { c, len },
+            positions: vec![start + tokens.len() - 1],
+        });
+        Ok(Some(next))
+    }
+
+    /// Choose again after the token at `position`, only from those `allowed` ([`choose_allowed`]): one that
+    /// the last pass fed, `slot`'s of a step or the last of a prompt, whose slot is not known before it is
+    /// committed. Every row's logits are read back for one's.
+    pub fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
+        let chose = self.chose.borrow();
+        let of = chose.as_ref().and_then(|of| {
+            let row = match of.key {
+                Key::Step(_) => slot,
+                _ => 0,
+            };
+            (of.positions.get(row) == Some(&position)).then_some((of, row))
+        });
+        let (of, row) = of.ok_or_else(|| {
+            GenerateError::Refused(format!(
+                "another choice after position {position} of slot {slot}"
+            ))
+        })?;
+        let part = self.model.config().vocab / self.model.shards();
+        let mut logits = Vec::with_capacity(self.model.config().vocab);
+        for card in self.sets[of.set].logits(of.key)? {
+            if card.len() != of.positions.len() * part {
+                return Err(GenerateError::Refused("a pass's logits".into()));
+            }
+            logits.extend_from_slice(&card[row * part..(row + 1) * part]);
+        }
+        choose_allowed(&mut logits, allowed, sampler, draws)
     }
 
     /// [`Self::chunk`] for its logits after `tokens`, the whole vocabulary's.
@@ -458,6 +536,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         start: usize,
         wanted: &[usize],
     ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
+        *self.chose.borrow_mut() = None;
         let (c, len) = self.plan.chunk_for(tokens.len(), start)?;
         let mut padded: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         padded.resize(c, 0);
@@ -610,7 +689,13 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         let live = positions.iter().enumerate().filter(|&(i, _)| live(i));
         let furthest = live.map(|(_, &p)| p).max().unwrap_or(0);
         let outs = self.run_step(tokens, positions, furthest, wanted)?;
-        self.choose(outs, picks)
+        let next = self.choose(outs, picks)?;
+        *self.chose.borrow_mut() = Some(Chose {
+            set: self.sets.len() - 1,
+            key: Key::Step(self.plan.len_for(furthest + 1)?),
+            positions: positions.to_vec(),
+        });
+        Ok(next)
     }
 
     /// [`Self::step`] for each slot's logits, the whole vocabulary's.
@@ -632,6 +717,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         furthest: usize,
         wanted: &[usize],
     ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
+        *self.chose.borrow_mut() = None;
         let n = self.plan.slots;
         if tokens.len() != n || positions.len() != n {
             return Err(GenerateError::Refused(format!(
