@@ -2491,6 +2491,12 @@ op (`tt_kernels::causal_conv`) uses the counter path without replay: its unpack 
 its composition at every shape step393 takes (dilations 1, 3 and 16, kernels 2-4, ragged and carried chunks, run
 `1797903958`), and Qwen4's four layers through it produce the same tokens as the composition (runs `1797904204`-`1797904876`).
 
+**Both unpackers into `SrcA` and `SrcB`, by tile row and tile (2026-12-25, card 0).** `attention_bounded` aims the operands of its products the same way:
+`FirstDatum = (Z * YDim + Y) * XDim + X`, with `XDim` a slot's datums (1,056 for a 2,112-byte BF16 slot, 1,040 for FP32) and `YDim` the tiles in a row, so `Z`
+is a row and `Y` a tile in it. The unpack's own channel 0 `Y` and `Z` increments step to the next tile, for either unpacker, with nothing drained between. A
+whole op is bit for bit its host model (`step397_attention_bounded`, `1798207222`). An input `Y` or `Z` takes eight bits. Later programs on the thread take
+the counters as they are left, so the kernel ends with both unpackers' at zero.
+
 ## The unpacker tileizes row-major rows into `Dst` at a plain tile's cost for FP32 (2026-12-22, card 0)
 
 One `UNPACR` with `Tileize_mode` reads 32 datums from each of 32 rows of a row-major matrix in L1, `RowStride` bytes

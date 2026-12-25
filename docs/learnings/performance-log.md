@@ -14,6 +14,7 @@ The chronology is the [Change log](#change-log).
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept](#muse-glimmer-15-bounded-attentions-unpacks-aimed-by-counters-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 26.02 -> 23.72 ms, a drafted round there 1,202 -> 1,185 us |
 | [Muse Glimmer 1.5: attention with a few query rows reads each key once, kept](#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0) | 2026-12-25 | five tile rows a slot, three slots over 263,040 keys: 5,253 -> 1,203 us; corrects the one-row steps below, whose bench laid the mask on one GDDR channel |
 | [Muse Glimmer 1.5: global attention's lists more than halved, kept](#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0) | 2026-12-24 | one op's lists over 263,040 keys 43.2 -> 19.5 MB, and a chunk there 27.5-27.8 -> 26.1-26.2 ms: the mask read with the keys it masks, loops of two blocks, lists cut by what they hold |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: over 263,040 keys 40.7-49.2 -> 27.5-27.8 ms by where the keys lie in GDDR (1.48-1.78x), over 66,240 10.6-12.7 -> 7.2; a race in the sharing found and gated; BFP8 keys and values measured, not built |
@@ -361,6 +362,32 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept (2026-12-25, card 0)
+
+`attention_bounded` alone, performance contract (BF16 keys and values, F32 queries, HiFi2, heads of 128), 120 units. Both arms in one binary, in changing order, each
+value the median of three measurements (six for the round over 263,040 keys), each of those the median of seven traced replays. Keys laid as a model's cache.
+
+**What changed.** The unpack role wrote a new base address into the configuration for every tile, and drained both unpackers before it. Now the unpackers' own
+counters name the tile, so the next one is aimed while the last is still read; only the left operand's row still takes a configuration write. The sums' tile of
+ones, unpacked again for every tile of keys, stays in `SrcA`, and its product takes one fidelity phase in place of two, as ones have no low bits.
+Results are the same bits: equal hashes at every size below, and `step397`'s model is unchanged.
+
+| keys | chunk of 960 rows, us | | round: 3 slots by 5 tile rows, us | |
+|--:|--:|--:|--:|--:|
+| 4,800 | 797 -> **743** | -6.7% | 124 -> **119** | -3.5% |
+| 17,280 | 2,014 -> **1,859** | -7.7% | 244 -> **241** | -1.3% |
+| 66,240 | 6,771 -> **6,189** | -8.6% | 433 -> **425** | -1.8% |
+| 263,040 | 26,021 -> **23,719** | -8.8% | 1,202 -> **1,185** | -1.4% |
+
+Runs `1798209515` and `1798209545` (263,040 keys), `1798209642` and `1798209654` (the rest). No two measurements of an arm differ by more than 2%, and the arms do
+not overlap. A step of one row over 263,040 keys, held by its reads, did not move: 404 and 406 us with one slot, 1,068 and 1,061 with three
+(`1798203357`, one measurement an arm). The chunk's programs over 263,040 keys: 4.24 -> 3.99 MB; its lists are the same 19.47 MB.
+
+**The estimate was too high.** Counting instructions had given 19-20 ms for the chunk; it is 23.7. Where the rest goes is not measured yet.
+
+Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798207222`) and 9 of 9 on ttsim; `step447_attention_lists`. The whole model has not been
+run with this.
 
 ## Muse Glimmer 1.5: attention with a few query rows reads each key once, kept (2026-12-25, card 0)
 
