@@ -42,9 +42,10 @@ impl PageShapes {
         chunk: usize,
     ) -> Option<Self> {
         let (running, state, max_len) = (cache.running(), cache.state(), cache.max_len());
+        let passing = cache.passing();
         let (mut lies, mut page) = (Vec::new(), Vec::new());
         for (i, t) in state.iter().enumerate() {
-            if running.contains(&i) {
+            if running.contains(&i) || passing.contains(&i) {
                 continue;
             }
             let [one, heads, rows, cols] = t.dims();
