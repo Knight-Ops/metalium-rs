@@ -446,7 +446,24 @@ The step times in the two sections below are the by-column ones. A chunk of 960 
 2,020 / 2,049, 6,769 / 6,796 and 26,048 / 26,166 us. How the chunk's times before units shared the mask would have differed was not measured.
 
 Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798172313`) and on ttsim, two tile rows as one chain's items bit for bit the
-model in 6 and in 20 pieces. The whole model has not been run with this.
+model in 6 and in 20 pieces.
+
+**The whole model over both cards** with this and the two sections below, on the streamed weights, four slots, 263,040 positions, one run an arm:
+
+| | before, `1798122665` | after, `1798194138` |
+|---|--:|--:|
+| the prompt read | 261,603 tokens, 181.5 s | 262,443, 180.7 |
+| a chunk of 960 past 66,240 (medians of its parts) | 734-743 ms | **727-731** |
+| from 17,280 to 66,240 | 458-482 | 455-479 |
+| below 17,280 (median, p10) | 401, 392 | 417, 394 |
+| a step, every slot full | 73.73 | 73.48 |
+| GDDR left a card | 2.163 GB | **3.025** |
+
+A step has one row a slot, whose chains did not change, and a chunk's global attention went from 27.6 to 26.1 ms, 13 times a chunk, so little was to be had
+here. The gain is a round's: half the model at 4 layers, 3 slots, 8 tokens a slot, 31.50 -> **27.34 ms** a round and 22.16 -> 17.92 a check
+(`1798168820`, `1798168788`; `1798189771`, `1798190068`, which hold main's changes too), and the 0.86 GB. Agreement with the base model is the same to every
+digit reported: top-1 99.14%, top-5 100%, PCC 0.999774 mean, 0.995729 least (`1798193271`). Card 1: `step397_attention_bounded` 9 of 9, two
+`step398_glimmer` gates, `step12_mnist` reduced.
 
 ## Muse Glimmer 1.5: global attention's lists more than halved, kept (2026-12-24, card 0)
 

@@ -270,7 +270,7 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
   prompt and reply: the slot is copied back into the staging cache first (`TracedGlimmer::reload`), so four conversations
   can take turns.
 - **Caches (G2, closed).** Sliding layers keep a ring of the window and a chunk; global layers keep every position.
-  At 262,144 positions and four slots: 2.16 GB of GDDR a card is left (below).
+  At 262,144 positions and four slots: 3.03 GB of GDDR a card is left (below).
 - **Global attention (G1, closed)** is `burn_tt::attention_bounded` (`tt_kernels::attention_bounded`). Unit-RMS
   queries and keys bound the scores (`3.87 sqrt(128) = 43.8`), so the softmax needs no running maximum: blocks of keys
   sum `e^s V` and `e^s` by addition alone, on as many units as there are.
@@ -294,6 +294,7 @@ BF16 and are summed in F32 in shard order (two exchanges a layer). `TracedGlimme
 | the sandwich norm linked, rows stacked, attention's constants in GDDR | 100% | 100% | 0.999819 (0.998817) | `1798072436` |
 | attention's reads shared, a shorter `silu_mul` | 99.14% | 100% | 0.999774 (0.995729) | `1798117409` |
 | a chunk's weights streamed | 99.14% | 100% | 0.999774 (0.995729) | `1798121179` |
+| a slot's query rows one chain, shorter lists | 99.14% | 100% | 0.999774 (0.995729) | `1798193271` |
 
 These are 116 short positions. Past the sliding window (2,048), four layers of both cards read a prompt of 4,797 tokens
 and match burn-flex: correlation 0.999894 the least of seven rows, below it with earlier tokens altered
@@ -336,7 +337,9 @@ their reads and `silu_mul` was shortened 261,770 in 250.4 s (`1798077606`).
 | 17,280 to 66,240 | 66,240 | **458-482** | 570 | 623-630 |
 | past 66,240 | 263,040 | **734-743** | 829-832 | 1,022-1,028 |
 
-A step with every slot full is **73.7 ms** (76.7 before); a commit of a full prompt 1.35 s. 2.16 GB of GDDR a card is left.
+With the global attention's shorter lists and one chain a slot (`1798194138`): 262,443 tokens in 180.7 s, 727-731 ms past 66,240.
+
+A step with every slot full is **73.5 ms** (76.7 at first); a commit of a full prompt 1.34 s. 3.03 GB of GDDR a card is left (2.16 before the shorter lists).
 The traces' build was timed at 943 s, block choices measured in it; a warm start at this
 size has not been timed. A chunk past 66,240 attends to all 263,040 positions wherever it starts, so more lengths would
 save time from 66,240 to about 200,000; the traces' GDDR is what they would cost.
@@ -378,9 +381,9 @@ ops would give; below that only fewer passes a token help (drafting, last item).
   16 heads; 2026-12-24, `1798140562`), 40.7-49.2 before units shared their reads in fours, and its trace holds 19.5 MB of
   lists ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0)).
   A round's few query rows a slot read each key once: three slots of five tile rows 5,253 -> 1,203 us
-  ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0)), not yet
-  timed in the model. Next: a reader's copies as one entry each, a shorter exponential.
-- [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card. Each trace keeps its working tensors to itself though one
+  ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0)),
+  half the model's round of 8 at three slots 31.5 -> 27.3 ms. Next: a reader's copies as one entry each, a shorter exponential.
+- [ ] **GDDR margin** at 262,144 positions and four slots: 3.03 GB a card. Each trace keeps its working tensors to itself though one
   runs at a time.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions. (Three facts asked for
   from a prompt of 262,028 tokens are recalled.)
