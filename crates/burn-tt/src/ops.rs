@@ -8275,14 +8275,15 @@ pub mod module {
     /// A segment of [`attention_bounded`]: keys, values and their bias.
     pub(crate) type BoundedTensors = (TtTensor, TtTensor, Option<(TtTensor, BiasKind)>);
 
-    /// [`super::attention_bounded`] on the card: a chain a key/value head and tile row of
-    /// positions, of as many of its query heads as fit L1 beside a block of keys.
+    /// [`super::attention_bounded`] on the card: chains of as many items as fit L1 beside a block of
+    /// keys, an item a query head's tile row of positions. A chain's are of one key/value head, and of
+    /// one tile row where a mask has a column a position.
     pub(crate) fn attention_bounded_rows(
         query: &TtTensor,
         segments: &[BoundedTensors],
         scale: f64,
     ) -> Option<TtTensor> {
-        use tt_kernels::attention_bounded::{shape, Bias, Block, Chain};
+        use tt_kernels::attention_bounded::{shape_of_rows, Bias, Block, Chain};
         /// A card's units, for the shape's estimate only: the session spreads over what there are.
         const UNITS: usize = 120;
         use tt_kernels::tensor::Elem;
@@ -8349,11 +8350,17 @@ pub mod module {
             return refuse("a sequence's own mask beside a shared one");
         }
         let groups = h / kv;
+        // Tile rows that see the same columns of every bias may be one chain's items; a column a
+        // position keeps them apart.
+        let apart = has(Some(BiasKind::Position));
+        let [stacks, deep] = if apart { [t / 32, 1] } else { [1, t / 32] };
         let lengths: Vec<_> = segments.iter().map(|(k, ..)| k.shape()[2]).collect();
-        let rows = b * kv * (t / 32);
-        let Some((g, lb)) = shape([d, dv], groups, rows, &lengths, kv_elem, UNITS) else {
+        let rows = b * kv * stacks;
+        let shape = shape_of_rows([d, dv], [groups, deep], rows, &lengths, kv_elem, UNITS);
+        let Some((deep, g, lb)) = shape else {
             return refuse("no block of its keys fits L1");
         };
+        let (stacks, items) = (t / 32 / deep, groups * deep);
         let Some((queries, heads)) = float::operand_blocks(query, &[b, h]) else {
             return refuse("queries not in blocks it reads");
         };
@@ -8391,9 +8398,9 @@ pub mod module {
             let heads = ks.iter().zip(&vs).map(|(k, v)| (k.at, v.at));
             starts.push(heads.collect::<Vec<_>>());
         }
-        let mut chains = Vec::with_capacity(b * kv * (t / 32) * (groups / g));
+        let mut chains = Vec::with_capacity(b * kv * stacks * (items / g));
         for i in 0..b * kv {
-            for tr in (0..t).step_by(32) {
+            for tr in (0..t).step_by(deep * 32) {
                 let mut blocks = Vec::new();
                 for (segment, (k, _, bias)) in segments.iter().enumerate() {
                     let (k0, v0) = starts[segment][i];
@@ -8411,13 +8418,18 @@ pub mod module {
                         bias: [at, col],
                     }));
                 }
-                for first in (0..groups).step_by(g) {
+                for first in (0..items).step_by(g) {
                     let items = first..first + g;
+                    // Item `n` of the chains here: its tile row, then its head.
+                    let row_of = |n: usize| tr + n / groups * 32;
                     let query = |n: usize| {
-                        let [row, col] = heads[i * groups + n].at;
-                        [row + tr, col]
+                        let [row, col] = heads[i * groups + n % groups].at;
+                        [row + row_of(n), col]
                     };
-                    let result = |n: usize| [i / kv * t + tr, (i % kv * groups + n) * dv];
+                    let result = |n: usize| {
+                        let head = i % kv * groups + n % groups;
+                        [i / kv * t + row_of(n), head * dv]
+                    };
                     chains.push(Chain {
                         q: items.clone().map(query).collect(),
                         o: items.map(result).collect(),

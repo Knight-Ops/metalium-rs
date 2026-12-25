@@ -352,6 +352,15 @@ it.
 - Large entries make it worse. At 16 KiB with 8-12 readers a channel the ends spread by tens of microseconds.
 - It is not worth evening where units alternate reads and kernels, as batched attention does.
 
+### A tensor of few columns lies on few channels
+
+A tensor stored by column with fewer tile columns than channels takes one channel a column, from the channel after the
+last allocation's (`Layout::for_weight`). Which channels it gets then depends on everything allocated before it, and 120
+units reading the same tiles from GDDR feel it: bounded attention over 263,040 keys took 40.7 ms with its keys from
+channel 0, 45.0 from 2 and 48.8 from 3 (`1798117335`, `1798117373`). With one unit in four reading for the rest, 27.5-28.3
+wherever they lay. The cause is not measured. Time an op bound by such reads at more than one start
+(`silicon_bench_attention_bounded` does), or two single runs of the same code can differ by 20%.
+
 ### The movers' per-entry costs
 
 Small moves are bound by the mover's software for each request, not by bytes. Approximate, on silicon:
@@ -519,6 +528,8 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   previous address. Put `datapath::gpr_settled` between them, between two tiles too: without it one output tile in a
   run was occasionally wrong (`step246_dst_subblocks`, row 104). `SETDMAREG` then `WRCFG` needs nothing.
   `matmul::gpr_step` steps two GPRs with no settle; it passes but is not safe by construction.
+- `REPLAY` can record a body without running it, SFPU instructions and `PACR`s in one body, on the pack role
+  (2026-12-25, card 0, `1798225450`). The kernel that did is not in the tree, so no gate covers it.
 - **Configuration published from a tight `REPLAY` body** needs `STALLWAIT(EVERYTHING, CONFIG_BUSY)` between the last
   scalar arithmetic and the `WRCFG`; without it the previous descriptor is published (`step100_scalar_config`).
 - **Completion conditions:** C0 for Scalar Unit requests, C9 for the TDMA mover (`XMOV`), C12 for configuration.
@@ -552,6 +563,10 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
 - `FirstDatum = Z * XDim + X` with a flat descriptor. **Each unpack latches its counters at issue**, so they may
   change straight after an `UNPACR` with no wait. Aiming a run of face rows costs four words, 2.6x less than a
   configuration write (`probe_conv_shift`, `step393_causal_conv`).
+- **Counters can aim both unpackers' tiles**, for `SrcA` and `SrcB`: `FirstDatum = (Z * YDim + Y) * XDim + X`, with `XDim` a slot's
+  datums (1,056 for a 2,112-byte BF16 slot, 1,040 for FP32) and `YDim` a row's tiles. The unpack's own channel 0 increments
+  step to the next tile with nothing drained between. An input `Y` or `Z` takes eight bits, and later programs find the
+  counters as they were left (`step397_attention_bounded`, `1798207222`).
 - Unpack and pack only whole 16-datum rows into `Dst`. Clearing `Dst` drops validity, not data, so writing part of a
   row makes the other columns' old bits visible again.
 - Splitting one operand's X range over two `UNPACR`s does not concatenate it: the second restarts the output address.

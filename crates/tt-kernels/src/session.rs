@@ -3543,7 +3543,11 @@ pub(crate) fn linked_groups(
         })
     };
     let mut cuts: Vec<usize> = (0..chunks).step_by(k).collect();
-    if (0..chunks).any(held) {
+    // Nor by the widest chunk where a job's first is far wider than the rest.
+    let summed = jobs.iter().flatten().any(
+        |step| matches!(step, Step::List { what, .. } if *what == crate::attention_bounded::GATHER),
+    );
+    if summed || (0..chunks).any(held) {
         let entries = |job: &tensor::Job, c: usize| -> usize {
             let lists = job[3 * c..3 * c + 3].iter().map(|step| match step {
                 Step::List { entries, .. } => entries.len(),
@@ -17350,6 +17354,8 @@ impl<T: Transport> Session<T> {
         let g = chains.first().map_or(0, |c| c.q.len());
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * g).sum();
         let units = self.spread_for(blocks * (d / 32 + dv / 32) * lb.div_ceil(32));
+        // Before the chains are cut: a piece is no item of its own.
+        let on = bounded::exp_on(chains.len() * g, units);
         // As many pieces a chain for every chain: the merge takes them together.
         let shortest = chains.iter().map(|c| c.blocks.len()).min().unwrap_or(0);
         let pieces = (units / chains.len().max(1)).min(shortest);
@@ -17412,6 +17418,7 @@ impl<T: Transport> Session<T> {
                     units,
                     pipelined,
                     &tiles,
+                    on,
                 )
             });
             let out = self.execute_on(work?, units, budget)?;

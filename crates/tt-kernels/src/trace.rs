@@ -898,8 +898,11 @@ fn compress_loops_with(
     entries: &[[u32; 8]],
     mut on_verbatim: impl FnMut(usize, usize),
 ) -> Vec<[u32; 8]> {
-    const MAX_BODY_ITEMS: usize = 12;
-    const MAX_BODY_ENTRIES: usize = 24;
+    // A bounded attention's body is two blocks, its halves in turn: 20 items of 44 entries on a unit
+    // that reads three operands and credits three others, 32 of one entry on a unit that copies them.
+    // A body fits a chunk with its header and a delta entry.
+    const MAX_BODY_ITEMS: usize = 36;
+    const MAX_BODY_ENTRIES: usize = 56;
     let max_deltas = dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY;
     let max_block = dm::TRACE_CHUNK_ENTRIES as usize;
 
@@ -1787,6 +1790,36 @@ mod tests {
         // 5. Unprofitable short loop (saves < 16 entries) stays uncompressed.
         let short = copies[..12].to_vec();
         assert_eq!(compress_loops(&short), short);
+    }
+
+    /// Two blocks a turn of 22 entries each, a gather record of five among them, the halves' slots their
+    /// own and the references and counts stepping: one loop, as a bounded attention's reader keeps.
+    #[test]
+    fn a_body_of_two_blocks_folds() {
+        let block = |b: u32| -> Vec<[u32; 8]> {
+            let half = b % 2;
+            let mut p = vec![
+                [op::RELEASED, b + 1, 1, 0, 0, 0, 0, 0],
+                [op::CB, 0, 0, 2, 0, 0, 0, 0],
+                [op::WAIT_CREDIT, 0x1000 + 16 * half, 3 * b, 0, 0, 0, 0, 0],
+            ];
+            for t in 0..3 {
+                let slot = 0x4_0000 + half * 0x1_0000 + t * 0x4000;
+                p.push([record::GATHER, 0x800, 0x2_0000, slot, 0, 1, 0, 4]);
+                p.extend([[7, 0, 0, 0, 0, 0, 0, 0]; 2]);
+                p.push([9 + t, b * 0x4200, 0, 0, 0, 0, 0, 0]);
+                p.push([1, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            p.extend((0..3).map(|r| [op::CREDIT, r, 2, 0x1000, 1, 0, 0, 0]));
+            p.push([op::CB, 0, 2, 2, 0, 0, 0, 0]);
+            p
+        };
+        let flat: Vec<[u32; 8]> = (0..14).flat_map(block).collect();
+        assert_eq!(flat.len(), 14 * 22);
+        let folded = compress_loops(&flat);
+        assert_eq!(folded[0][..3], [op::LOOP, 7, 44]);
+        assert!(folded.len() <= dm::TRACE_CHUNK_ENTRIES as usize);
+        assert_eq!(expand_all(&folded), flat);
     }
 
     #[test]
