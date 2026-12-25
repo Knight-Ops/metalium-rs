@@ -228,8 +228,12 @@ pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argm
 - [x] The round: check, commit, and `tt-serve`'s slots keeping different counts (`--draft <n>`, off by default).
 - [x] The whole model on two cards: tokens a round, ms a round, and the replies against the ones written a token a step
   (`silicon_glimmer_transcripts::glimmer_drafts_its_transcripts`). Blocks of 8.
-- [ ] At 262,144 positions: refused for GDDR with four slots (`1798106066`) and with three (`1798110901`), the last while capturing its
-  tenth trace. A chunk's trace held 232 MB of lists at 12 layers of half the model, long ones of the pulled blocks the card timed
-  (`1798120150`); streamed weights replace those blocks. With them three slots build and a
-  prompt of 262,589 tokens is read in 185.3 s, but 0.116 GB a card is left, none on the fullest channel, and copying the prompt
-  to a slot is refused (`1798125163`). Next: traces that share their scratch.
+- [x] At 262,144 positions, three slots, rounds of 8 (`1798157350`, performance contract, one run): builds with 2.07 GB a card
+  free (0.234 GB on the fullest channel) once traces share their scratch and a chunk's weights stream; a prompt of 262,633
+  tokens is read in 186.1 s, copied to a slot in 1.95 s, and the three facts asked for are recalled. Before: refused for
+  GDDR with four slots (`1798106066`) and three (`1798110901`), then built with 0.116 GB and refused the copy (`1798125163`).
+- [ ] **A round over full caches is dear**: 157.1 ms with three slots, against 73.7 ms for a plain step with four (83.6 against
+  54.1 at 8,192 positions). The reply, which quotes the prompt, took 3.84 tokens a round (119 in 31): 40.9 ms a token.
+  Break-even is 2.13 tokens a round and prose gets 2.3, so by these numbers prose gains about 8% there. A plain step with
+  three slots, and prose itself, were not timed at this length. Next: where the 73 ms over the short round goes. Rows of a
+  slot fill one tile either way, so a check of 8 should cost little more attention than a step's one.
