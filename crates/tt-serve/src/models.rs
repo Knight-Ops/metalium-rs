@@ -383,7 +383,8 @@ pub struct Engine {
 }
 
 /// Whether `e` means that no later call on `devices` can succeed, and why: a failed op's error stays
-/// with its attachment, a refused request's or capture's does not.
+/// with its attachment and a card that can run nothing more says so, where a refused request's or
+/// capture's error leaves nothing.
 fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
     use burn::tensor::backend::Backend;
     let GenerateError::Device(e) = e else {
@@ -400,6 +401,19 @@ fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
     synced.filter_map(Result::err).next().map(|e| e.to_string())
 }
 
+/// Why the traces of `config` were not built, and what needs less memory where that ran out.
+fn unbuilt(config: &EngineConfig, why: &str) -> String {
+    let (slots, len) = (config.slots, config.max_len);
+    let less = match (why.contains("contiguous bytes left on channel"), slots) {
+        (false, _) => String::new(),
+        (true, 1) => format!("a context of {len} positions does not fit the cards: give a shorter --context\n"),
+        (true, _) => format!(
+            "{slots} slots of {len} positions each do not fit the cards: give fewer --slots or a shorter --context\n"
+        ),
+    };
+    format!("{less}building the traces: {why}")
+}
+
 /// Build `model`'s traced generator and run `f` on it.
 fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     model: &M,
@@ -410,7 +424,7 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
 ) -> Result<R, String> {
     let t0 = Instant::now();
     let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &config.shapes(), device)
-        .map_err(|e| format!("building the traces: {e}"))?;
+        .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = match &config.cards {
         Cards::Device(Topology::TensorParallel { .. }) => 0,
@@ -465,7 +479,7 @@ fn qwen4_pipeline<R>(
     let t0 = Instant::now();
     let (halves, shapes) = ([&stages[0], &stages[1]], config.shapes());
     let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(halves, &shapes, devices, config.slots)
-        .map_err(|e| format!("building the traces: {e}"))?;
+        .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, &devices)?;
     let ready = Ready {
@@ -661,7 +675,7 @@ pub fn with_slots<R>(
     let t0 = Instant::now();
     let chunks = config.chunks.as_deref().unwrap_or(&[960]);
     let plan = Plan::for_context(config.max_len, config.slots, chunks);
-    let g = Traced::new(&model, &plan).map_err(|e| format!("building the traces: {e}"))?;
+    let g = Traced::new(&model, &plan).map_err(|e| unbuilt(config, &e.to_string()))?;
     let ready = Ready {
         max_len: plan.max_len,
         load_secs,
@@ -732,13 +746,20 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
 mod tests {
     use super::*;
 
-    /// Takes tensors in; its matmuls fail, or panic.
+    /// Takes tensors in; its matmuls fail, or panic; or no op fails, and its cards are `stopped`.
     struct Failing {
         panics: bool,
+        stopped: bool,
         next: burn_tt::BufferId,
     }
 
     impl burn_tt::Engine for Failing {
+        fn usable(&mut self) -> Result<(), TtError> {
+            match self.stopped {
+                true => Err(TtError::Device("the senders stopped".into())),
+                false => Ok(()),
+            }
+        }
         fn matmul(&mut self, _: &[f32], _: &[f32], _: [usize; 3]) -> Result<Vec<f32>, TtError> {
             Err(TtError::Device("nothing staged here".into()))
         }
@@ -763,6 +784,29 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_does_not_fit_says_what_would_need_less() {
+        let mut config = EngineConfig {
+            model: Model::Inkling2Mini,
+            cards: Topology::single(0).into(),
+            max_len: 512,
+            chunks: None,
+            experts: Format::Bfp8,
+            slots: 1,
+            policy: Policy::default(),
+            keep: None,
+            guess: false,
+        };
+        (config.slots, config.max_len) = (2, 131_072);
+        let full = "device: the capture of Chunk: no 10362560 contiguous bytes left on channel 4: 1157952 free";
+        let said = unbuilt(&config, full);
+        assert!(said.starts_with("2 slots of 131072 positions each do not fit the cards"));
+        assert!(said.contains("fewer --slots") && said.ends_with(full));
+        config.slots = 1;
+        assert!(!unbuilt(&config, full).contains("--slots"));
+        assert_eq!(unbuilt(&config, "refused"), "building the traces: refused");
+    }
+
+    #[test]
     fn a_device_is_lost_once_an_op_failed_on_it_and_not_by_an_error_that_left_nothing() {
         let refused = GenerateError::Refused("no such length".into());
         let device_error = || GenerateError::Device(TtError::Device("some call's".into()));
@@ -770,7 +814,11 @@ mod tests {
             let [well, sick] = [300 + 2 * n, 301 + 2 * n].map(TtDevice::new);
             let _attached = [well, sick].map(|d| {
                 burn_tt::attach(d, move |serve| {
-                    serve.serve(&mut Failing { panics, next: 0 });
+                    serve.serve(&mut Failing {
+                        panics,
+                        stopped: false,
+                        next: 0,
+                    });
                     Ok(())
                 })
                 .unwrap()
@@ -788,6 +836,19 @@ mod tests {
             assert_eq!(lost(&[well], &device_error()), None, "the other device");
             drop(product);
         }
+        // A replay's failure is its caller's alone: the cards say that none can follow it.
+        let stopped = TtDevice::new(310);
+        let _attached = burn_tt::attach(stopped, |serve| {
+            serve.serve(&mut Failing {
+                panics: false,
+                stopped: true,
+                next: 0,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let why = lost(&[stopped], &device_error()).expect("its cards stopped");
+        assert!(why.contains("the senders stopped"), "{why}");
         let gone = TtError::NotAttached {
             device: TtDevice::new(399),
         };

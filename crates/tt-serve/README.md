@@ -86,6 +86,24 @@ api-key-file = "/home/me/.config/tt-serve/key"
 - The unit gives a stop 15 minutes. Without `--weights` the server reads the repository it was built in, which then has to stay.
 - It takes the cards for as long as it runs, and knows nothing of other programs' locks on them.
 
+## Several models behind one address
+
+```bash
+ls ~/.config/tt-serve/models          # inkling-2-mini.toml  muse-glimmer-1.5.toml  qwen4-35b-a3b.toml
+tt-serve-switch --models ~/.config/tt-serve/models
+```
+
+- One model is on the cards at a time. A request for another waits while the first is stopped and the other loaded, which takes minutes
+  (`docs/plans/startup-cache.md`). `GET /v1/models` lists all, the one that is there with `"loaded": true`.
+- Each file has the options of that model's `tt-serve`; try it with `tt-serve --config <file> --check`. The address and the key are the switch's
+  own options.
+- A model gives way once it has been idle for `--hold` seconds (default 300), or once another has waited that long; never within a reply.
+  Agents on two models at once therefore take turns, each losing a load's time at every change: give agents that work together one model.
+- A client that streams gets an event every 15 s while it waits.
+- The switch only ever asks a server to stop, and waits until its cards are closed.
+- As a service: the unit above with `tt-serve-switch --config <file>` in `ExecStart`, no `ExecStartPre`, and `KillMode=control-group`, so that
+  if the switch itself dies, the model's server is asked to stop and not killed with its cards open.
+
 ## How well a model does as an agent
 
 ```bash
@@ -139,7 +157,12 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   it was not shown. Web search that OpenAI would run is not declared to the model; other tools the provider runs are refused.
 - **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
   A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
-  the replies beside it and does not stop them. **Every other model takes one request at a time**, queued.
+  the replies beside it and does not stop them.
+- **Qwen4 answers two requests at once with `--slots 2`** (one by default): one runs on the first card while the other
+  runs on the second. At a context of 65,536 each got a token every 62-73 ms, where one alone gets one in 38-51. More
+  than two take turns. Each slot holds a whole context and its own traces, so the second card's memory bounds the
+  context: two slots of 65,536 positions run, two of 131,072 do not fit, and the server says so as it starts.
+- **Every other model takes one request at a time**, queued.
   A client that leaves a stream cancels its request at the next token.
 - **To stop it:** Ctrl-C or `SIGTERM` (`kill`, `systemctl stop`). It takes no new request, gives the replies under way 30 s
   to finish (`--grace <seconds>`), then ends them with an error; a second signal ends them at once. It then closes the cards
@@ -198,6 +221,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 | `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
 | `record`, `score` | Requests and replies kept as files where asked, and how good a reply is. |
 | `service` | Options from a file, the API key, and what is missing to start. |
+| `switch` | Several models behind one address, one of them on the cards at a time. |
 | `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |
 

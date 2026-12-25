@@ -34,7 +34,7 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 
 # HTTP: OpenAI's JSON over axum, server-sent events for streams.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "process", "signal", "time"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 serde = { workspace = true, features = ["std"] }
 # Maps in their written order, as Python's `json.dumps` writes a template's `tojson`.
@@ -43,6 +43,10 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 # What a reply may say next, by the schemas of its tools (`grammar`).
 llguidance = { version = "1.11", default-features = false, features = ["lark", "referencing", "ahash"] }
 toktrie_hf_tokenizers = { version = "1.11", default-features = false }
+
+# One model's server asked by the one in front of them all (`switch`); axum has both already.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 
 # The server's options from a file (`service::arguments`).
 toml = "1.1"

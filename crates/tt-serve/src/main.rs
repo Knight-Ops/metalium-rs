@@ -101,22 +101,8 @@ fn tokens(s: &str) -> Option<usize> {
     n.parse::<usize>().ok()?.checked_mul(unit)
 }
 
-/// The options, those of a file given with `--config` first: one given on the command line as well is
-/// the one that counts.
-fn with_file(args: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(at) = args.iter().position(|a| a == "--config") else {
-        return Ok(args);
-    };
-    let path = args.get(at + 1).ok_or("--config needs a value")?;
-    let read = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut all = service::arguments(&read).map_err(|e| format!("{path}: {e}"))?;
-    all.extend_from_slice(&args[..at]);
-    all.extend_from_slice(&args[at + 2..]);
-    Ok(all)
-}
-
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut args = with_file(args.collect())?.into_iter();
+    let mut args = service::with_file(args.collect())?.into_iter();
     let mut model = None;
     let mut cards = None;
     let mut max_len = None;
