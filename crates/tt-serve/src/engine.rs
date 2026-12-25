@@ -2,7 +2,8 @@
 //! sequence ([`Decoder`]) as the scheduler of [`crate::slots`] drives it: a decoder of one slot
 //! ([`OneSlot`]).
 
-use std::sync::mpsc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, Arc};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::TracedGenerator;
@@ -433,6 +434,9 @@ pub struct Job {
     /// What the reply is held to, where it has tools; of a decoder that can
     /// [choose again](SlotDecoder::choose_again).
     pub rules: Option<Rules>,
+    /// Told, before the first event, how many of the prompt's tokens did not have to be read: those of an
+    /// earlier one that it goes on from.
+    pub cached: Arc<AtomicUsize>,
     pub events: UnboundedSender<Event>,
 }
 

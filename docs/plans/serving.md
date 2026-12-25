@@ -80,8 +80,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - **Limits and counts** (2026-12-25; `tt_serve::watch`), on the way from the engine to a request's handler: a queue of 32, a reply of
   32,768 tokens where none is given, a reply that only repeats itself ended (`Echo`: a guess at the threshold, high on purpose; no
   model's loop has been measured), a log line a request, `/metrics`. No text is logged. Gates: `watch`'s, `http_api`'s
-  `a_full_queue_refuses_and_the_requests_are_counted`. Open: how much of a prompt was kept from an earlier one, which the scheduler
-  knows; `/health` while a model loads (the port opens after).
+  `a_full_queue_refuses_and_the_requests_are_counted`. How much of a prompt an earlier one had left is in each API's usage, the
+  log line and `/metrics` (`Job::cached`, told by the scheduler). The port opens before the model loads (`api::open`): an address in
+  use is found at once, and until it serves every request gets 503 with `retry-after`, `/health` with the seconds so far.
 - **Agents' protocols** (2026-12-25): `/v1/responses` (Codex) and `/v1/messages` with `count_tokens` (Claude Code). Each
   request becomes the conversation Chat Completions would be sent, so all three give one prompt; a reply is a list of
   parts (`api::reply::Parts`) that each `Protocol` writes as its events or whole.

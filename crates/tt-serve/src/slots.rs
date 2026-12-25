@@ -71,7 +71,9 @@
 //! not always the same, so such a reply can differ in a late token from the one the whole prompt gives.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -286,6 +288,7 @@ struct Request {
     rules: Option<Rules>,
     /// Tokens the reply may still take; at least 1.
     left: usize,
+    cached: Arc<AtomicUsize>,
     events: UnboundedSender<Event>,
 }
 
@@ -310,6 +313,7 @@ impl Request {
             stops: job.stops,
             rules: job.rules,
             left,
+            cached: job.cached,
             events: job.events,
         })
     }
@@ -573,6 +577,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                 at = self.recall(staging, i);
             }
             let request = self.waiting.remove(i).expect("i is in the queue");
+            request.cached.store(at, Ordering::Relaxed);
             self.prefills[staging] = Some(Prefill { request, slot, at });
         }
     }
@@ -594,6 +599,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                 at = self.recall(slot, 0);
             }
             let request = self.waiting.pop_front().expect("one is waiting");
+            request.cached.store(at, Ordering::Relaxed);
             self.prefills[slot] = Some(Prefill { request, slot, at });
         }
     }

@@ -404,6 +404,7 @@ fn text_part(text: &str) -> Value {
 fn usage(used: Used) -> Value {
     json!({
         "input_tokens": used.prompt,
+        "input_tokens_details": {"cached_tokens": used.cached},
         "output_tokens": used.completion,
         "output_tokens_details": {"reasoning_tokens": used.reasoning},
         "total_tokens": used.prompt + used.completion,

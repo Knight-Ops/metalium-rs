@@ -166,6 +166,11 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 - **What it is doing:** a line on standard error as each request ends (how, tokens in and out, seconds to the first, milliseconds
   a token; never its text), and `GET /metrics` in Prometheus' format. `tt_serve_silent_seconds` grows while the
   engine sends nothing with requests to serve: a long prompt, or a hang.
+- **While the model loads** the server already answers, with 503 and `retry-after`: `/health` says
+  `{"status": "loading", "model": .., "seconds": ..}`, and every other route an error of code `model_loading`. `/health` is 200 once it serves.
+- **Cached tokens:** a reply's usage says how much of its prompt was not read again (`prompt_tokens_details.cached_tokens`,
+  `input_tokens_details.cached_tokens`, Anthropic's `cache_read_input_tokens`), as do the line on standard error and
+  `tt_serve_cached_tokens_total`.
 - **Reasoning** goes to `reasoning_content` (Qwen3.5's and Qwen4's `<think>`, Inkling's thinking parts);
   `chat_template_kwargs` and `reasoning_effort` reach the template.
 - **Tool calls:** `tools` declares functions as OpenAI's API does, and a reply's calls come back as `tool_calls`, with

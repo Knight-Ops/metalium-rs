@@ -514,6 +514,7 @@ impl Ask {
             sampler: self.sampler,
             stops: vec![STOP],
             rules: None,
+            cached: Default::default(),
             events,
         };
         (job, rx)
@@ -787,12 +788,24 @@ fn a_prompt_that_goes_on_from_the_last_one_reads_only_what_is_new() {
         ask(4, 21, 5),
     ];
     let d = Script::new(1, 8, &[64], 64);
-    let got = serve(&d, &asks, Policy::default());
-    for (a, got) in asks.iter().zip(got) {
-        assert_eq!(got, alone(a, 64), "{a:?}");
+    let (tx, jobs) = mpsc::channel();
+    let (mut rxs, mut cached) = (Vec::new(), Vec::new());
+    for a in &asks {
+        let (job, rx) = a.job();
+        cached.push(job.cached.clone());
+        tx.send(job).unwrap();
+        rxs.push(rx);
+    }
+    drop(tx);
+    d.serve(jobs, Policy::default());
+    for (a, rx) in asks.iter().zip(&mut rxs) {
+        assert_eq!(drain(rx), alone(a, 64), "{a:?}");
     }
     // Of 16 tokens all shared the last is still read, for the reply's first token.
-    assert_eq!(starts(&d.calls.take()), [0, 16, 16, 16, 8, 0]);
+    let want = [0, 16, 16, 16, 8, 0];
+    assert_eq!(starts(&d.calls.take()), want);
+    let cached = cached.iter().map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(cached.collect::<Vec<_>>(), want, "what each is told");
 }
 
 /// Two conversations taking turns over one cache, by a decoder that keeps earlier prompts: each reads
