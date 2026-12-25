@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
 | [Conversations kept in the host's memory](#conversations-kept-in-the-hosts-memory-2026-12-25-cards-0-and-1) | 2026-12-25 | 5.4-5.9 GB/s each way; a 1,398-token Qwen4 prompt's first token after 0.76 s, not 2.32 |
 | [Traces share their scratch: two Qwen4 slots of 131,072 positions](#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1) | 2026-12-25 | a session's traces hold the union of their scratch, not each its own: two users at 131,072 positions start and run, where the build ran out of GDDR |
 | [Qwen4-35B-A3B: two conversations at once on the pipeline](#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1) | 2026-12-25 | 40 layers over two cards, one conversation in each half: a greedy token every 26.9-28.5 ms for the two together, 46.8-51.0 for one alone |
@@ -776,6 +777,33 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## A refused capture moves no programs on units that had room (2026-12-25, cards 0 and 1)
+
+A capture refused as `ProgramsScattered` was taken again with every unit's program cache cleared. Qwen4's guesses at 131,072
+positions found no room on one unit of 120, and were then packed elsewhere on all of them. The guesses and the round share most
+of their programs, so each put its own back at every replay. Now only the refusing unit is cleared
+(`Session::clear_scattered_programs`), for up to three refusals, then every unit.
+
+Whole model over two cards, performance contract, one conversation, `TT_GEN_GUESS=1`, chunks of 1,024, the block choices of the
+live server (the same file for both), one run each, not profiled
+(`silicon_bench_models::qwen4_pipeline_generation_on_cards`):
+
+| ms | main `d1f6d494` (`1798220671`) | `7603a2c3` (`1798221236`) |
+|---|--:|--:|
+| a greedy token (n 3) | 58.31 | **48.76** |
+| a greedy round (n 83) | 127.58 | **104.62** |
+| its guesses | 21.82 | 11.27 |
+| a sampled token (n 3) | 58.16 | **48.59** |
+| a plain step (n 93), which this does not touch | 55.33 | 55.44 |
+
+- The tokens are the same in both runs.
+- **Programs put back a call on the second card** (dummy cards, two slots): 10.6 MB for one conversation before and 0.28 now;
+  21.2 and 0.56 for two. Four layers give the whole model's figures.
+- The block choices decide whether it happens: the 48.60 ms of `1798153271` were measured with others, where both fit.
+- Gate: `step354_program_segments::a_scattered_capture_moves_no_program_on_a_unit_that_had_room`, simulator and card 0
+  (`1798220476`): a unit with room puts back no program, and nine a round with every unit cleared.
+- Not measured: two conversations served at 131,072 positions with it.
+
 ## Conversations kept in the host's memory (2026-12-25, cards 0 and 1)
 
 Every prompt's new chunks are copied to the host as they are read, and copied back when the cards have dropped them
@@ -852,7 +880,8 @@ guess, and one's pass through the second stage runs beside another's through the
   - **At 131,072 positions it gains nothing** (live server, both cards, with the shared scratch of #267, one run each): two users
     73.1 and 60.6 ms a token, 71.2 and 59.0 before; alone 47-63 in both runs. There one user alone already puts back about 10.5 MB
     a call on the second card, and two what each does alone (dummy cards): its round and its guess do not fit the program cache
-    together, the guess's capture being refused as scattered and retaken in cleared caches. What that costs is not measured.
+    together, the guess's capture being refused as scattered and retaken in cleared caches. Fixed since
+    ([section](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1)).
 
 ## Qwen4-35B-A3B: two tokens guessed a round, on by default (2026-12-24, cards 0 and 1)
 

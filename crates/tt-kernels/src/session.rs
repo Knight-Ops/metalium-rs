@@ -1250,11 +1250,15 @@ pub struct Session<T: Transport> {
     trace_piece_bytes: Option<u64>,
     /// [`Session::set_program_segments`].
     program_segments: bool,
-    /// Every unit's program cache was cleared for the capture in progress, or the next
-    /// ([`Session::clear_unprotected_programs`]): its programs lie as packed as they will get.
-    cleared: bool,
-    /// Why [`Session::cleared`] is false, for a refusal that begins no segment.
+    /// Units whose program cache was cleared for the capture in progress, or the next
+    /// ([`Session::clear_unprotected_programs`], [`Session::clear_scattered_programs`]): its programs
+    /// lie there as packed as they will get.
+    cleared: std::collections::BTreeSet<usize>,
+    /// Why a unit is not in [`Session::cleared`], for a refusal that begins no segment.
     uncleared: &'static str,
+    /// Units that refused a capture as scattered since the last capture that was kept
+    /// ([`Session::clear_scattered_programs`]).
+    scattered: std::collections::BTreeSet<usize>,
     /// Per paused capture ([`Session::paused`]), outermost first, each unit's program addresses it
     /// protects: a capture run while it is paused (a measurement's) ends with
     /// [`ProgramCache::unprotect_all`], and these are protected again, so nothing the paused capture
@@ -4174,7 +4178,8 @@ impl<T: Transport> Session<T> {
             mover_restore: !std::env::var("TT_MOVER_RESTORE").is_ok_and(|v| v == "0"),
             trace_piece_bytes: None,
             program_segments: true,
-            cleared: false,
+            cleared: Default::default(),
+            scattered: Default::default(),
             uncleared: "no clear since the session opened",
             paused_protected: Vec::new(),
             mover_restored_bytes: 0,
@@ -8036,8 +8041,9 @@ impl<T: Transport> Session<T> {
         if queued > 0 {
             return Err(format!("{queued} lists are still queued on the unit"));
         }
-        let cleared = self.cleared && !unrepaired(UNREPAIRED_SCATTERED);
-        let uncleared = match self.cleared {
+        let packed = self.cleared.contains(&u);
+        let cleared = packed && !unrepaired(UNREPAIRED_SCATTERED);
+        let uncleared = match packed {
             true => "the repair is off (`probe_unrepaired`)",
             false => self.uncleared,
         };
@@ -8050,10 +8056,11 @@ impl<T: Transport> Session<T> {
             TensorError::Trace(TraceError::ProgramsScattered(_))
                 if cleared || uc.program_segments > 0 => {}
             TensorError::Trace(TraceError::ProgramsScattered(_)) => {
+                self.scattered.insert(u);
                 return Err(format!(
                     "scattered, the capture has begun none, and its caches were not cleared for \
                      it ({uncleared}): taken again in cleared caches, it begins one"
-                ))
+                ));
             }
             _ => return Err("refused for something other than room".into()),
         }
@@ -9044,7 +9051,10 @@ impl<T: Transport> Session<T> {
     /// on, no longer protected ([`ProgramCache::protect`]).
     pub fn end_trace(&mut self) -> Result<TraceId, TensorError> {
         let result = self.end_trace_inner();
-        self.cleared = false;
+        self.cleared.clear();
+        if result.is_ok() {
+            self.scattered.clear();
+        }
         self.uncleared = "a capture ended since the last clear";
         for unit in &mut self.units {
             unit.programs.unprotect_all();
@@ -19199,7 +19209,8 @@ impl<T: Transport> Session<T> {
         let mover_arena = self.mover_arena;
         // What `f` captures ends with captures of its own, and begins them with the program
         // meters afresh: the paused capture's are put back after it.
-        let (cleared, uncleared) = (self.cleared, self.uncleared);
+        let (cleared, uncleared) = (self.cleared.clone(), self.uncleared);
+        let scattered = self.scattered.clone();
         let meters = program_meters_take();
         let barriers = self.barriers;
         let generations: Vec<Option<u32>> = self
@@ -19225,6 +19236,7 @@ impl<T: Transport> Session<T> {
         let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
         self.paused_protected.pop();
         (self.cleared, self.uncleared) = (cleared, uncleared);
+        self.scattered = scattered;
         program_meters_put(meters);
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);
@@ -19436,15 +19448,37 @@ impl<T: Transport> Session<T> {
     /// is taken again after, so its programs pack from the cache's base. Refused while a capture
     /// is open.
     pub fn clear_unprotected_programs(&mut self) -> Result<(), TensorError> {
+        self.clear_programs_of((0..self.units.len()).collect())
+    }
+
+    /// [`Session::clear_unprotected_programs`] on the units alone that refused a capture as scattered
+    /// since the last one that was kept; whether there were any. The capture taken again then finds
+    /// on every other unit the programs it shares with live traces where they lie: cleared too, they
+    /// were packed elsewhere, and two traces replayed in turn put them back at every replay, on 120
+    /// units for one that had no room (Qwen4's round and guesses at 131,072 positions).
+    pub fn clear_scattered_programs(&mut self) -> Result<bool, TensorError> {
+        let units = self.scattered.clone();
+        let any = !units.is_empty();
+        if any {
+            self.clear_programs_of(units)?;
+        }
+        Ok(any)
+    }
+
+    fn clear_programs_of(
+        &mut self,
+        units: std::collections::BTreeSet<usize>,
+    ) -> Result<(), TensorError> {
         if self.capture.is_some() {
             return Err(TraceError::Capturing.into());
         }
         self.sync()?;
-        for unit in &mut self.units {
-            unit.programs.unpin_all();
-            unit.programs.clear_unprotected();
+        for &u in &units {
+            let programs = &mut self.units[u].programs;
+            programs.unpin_all();
+            programs.clear_unprotected();
         }
-        self.cleared = true;
+        self.cleared = units;
         Ok(())
     }
 

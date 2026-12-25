@@ -93,7 +93,7 @@ let timing = step.step(vec![InputPayload::F32(x), InputPayload::Bits(y)])?;
 | a panic in the closure | an unsupported op, shape or dtype | route the op ([adding an op](adding-an-op.md)), or keep it outside |
 | `NotBatching` | `TT_BATCH=0` | unset it |
 | `NotResident` | one role program over half the program cache | smaller op or block |
-| `ProgramsScattered` | the program cache is fragmented by other traces' programs | handled: burn-tt clears unprotected programs and captures again |
+| `ProgramsScattered` | the program cache is fragmented by other traces' programs | handled: burn-tt clears the refusing unit's cache alone and captures again, so the other units' programs stay where live traces hold them; after three such refusals it clears every unit's |
 | `ProgramsCrowded` | the capture's own programs fill a unit | handled: burn-tt captures again with small ops spread over the units; if refused again, capture a smaller chunk or fewer layers, or pin the blocks with `TT_MATMUL_BLOCK=auto` |
 | `Planned(why)`, `IntoRegion` | the ops are not the residency plan's | handled: planned again, then captured plainly |
 | `Stale` (at replay) | a tile was reset since the capture | capture again |

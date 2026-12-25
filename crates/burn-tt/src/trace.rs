@@ -466,9 +466,10 @@ impl TracedInference {
     }
 
     /// [`Self::capture_pass`], taken again if refused for room in a unit's program cache:
-    /// - its programs lay scattered there ([`TtError::ProgramsScattered`]): every unit's cache
+    /// - its programs lay scattered there ([`TtError::ProgramsScattered`]): the refusing unit's cache
     ///   cleared first, so its programs pack from the base; the traces kept put theirs back when
-    ///   replayed. Seen building the 1.7B's batch-32 traces: a chunk's capture beside four steps'
+    ///   replayed. That unit alone, so that the others' programs stay where those traces hold them;
+    ///   every unit's once [`SCATTERED_ALONE`] such captures were refused too. Seen building the 1.7B's batch-32 traces: a chunk's capture beside four steps'
     ///   refused a 13 KB list with 95 KB free in runs of at most 11 KB (runs `1795456764`,
     ///   `1795474286`).
     /// - its own programs fill the unit ([`TtError::ProgramsCrowded`]): with the session's spread
@@ -506,24 +507,34 @@ impl TracedInference {
     ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
         // The refused capture's own failures (the op refused, and any after it) are forgotten
         // with it (`capture_pass`): the retry takes the whole graph again.
-        let (mut cleared, mut spread, mut outlived) = (false, false, 0);
+        let (mut cleared, mut spread, mut outlived) = (0, false, 0);
         loop {
             let before = server::run(device, |_, ids| ids.first_failure());
             match Self::capture_pass(inputs, state, &mut *f, pass) {
                 // Typed at the capture's end, or under a later op that read the failure.
-                Err(e) if !cleared && matches!(e.root(), TtError::ProgramsScattered { .. }) => {
-                    cleared = true;
+                Err(e)
+                    if cleared <= SCATTERED_ALONE
+                        && matches!(e.root(), TtError::ProgramsScattered { .. }) =>
+                {
+                    cleared += 1;
+                    let alone = cleared <= SCATTERED_ALONE;
                     let detail = e.to_string();
-                    eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
+                    eprintln!("burn-tt: {detail}; its program cache cleared, capturing again");
                     crate::startup::note(
                         "capture refused: scattered",
                         std::time::Duration::ZERO,
                         detail.clone(),
                     );
-                    server::run(device, move |e, ids| {
+                    let alone = server::run(device, move |e, ids| {
                         ids.forget_failures_since(before);
-                        e.clear_unprotected_programs()
+                        if alone && e.clear_scattered_programs()? {
+                            return Ok(true);
+                        }
+                        e.clear_unprotected_programs().map(|()| false)
                     })?;
+                    if !alone {
+                        cleared = SCATTERED_ALONE + 1;
+                    }
                 }
                 Err(e) if !spread && matches!(e.root(), TtError::ProgramsCrowded { .. }) => {
                     spread = true;
@@ -1545,6 +1556,10 @@ pub fn set_residency(device: TtDevice, bytes: u64) -> Result<(), TtError> {
 pub fn probe_captures(device: TtDevice) -> Result<u64, TtError> {
     server::run(device, |e, _| e.probe_captures())
 }
+
+/// How often a capture refused as scattered is taken again with only the units that refused it
+/// cleared (`Session::clear_scattered_programs`), one more a time, before every unit is.
+const SCATTERED_ALONE: u32 = 3;
 
 /// Program bytes `device`'s trace replays have put back in the units' program caches since the
 /// session opened: what paging the traces' programs costs a replay when they do not fit the cache

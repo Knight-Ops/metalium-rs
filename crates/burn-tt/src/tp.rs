@@ -5293,6 +5293,13 @@ where
         }
         Ok(())
     }
+    fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
+        let mut any = false;
+        for c in 0..2 {
+            any |= self.mesh.card(c).clear_scattered_programs()?;
+        }
+        Ok(any)
+    }
     fn set_scratch_sharing(&mut self, on: bool) {
         for c in 0..2 {
             self.mesh.card(c).set_scratch_sharing(on);
