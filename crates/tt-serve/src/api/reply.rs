@@ -134,12 +134,16 @@ pub(super) async fn whole<P: Protocol>(
         // Returning drops `rx`, which ends the engine's run.
         let event = tokio::select! {
             e = rx.recv() => e,
-            () = state.stop.reached(Phase::Cut) => return Err(ApiError::stopping()),
+            () = state.stop.reached(Phase::Cut) => {
+                rx.end("cut");
+                return Err(ApiError::stopping());
+            }
         };
         match p.on(event) {
             Step::More(d) => parts.push(d, &mut |_| ()),
             Step::Done(d, finish) => {
                 parts.push(d, &mut |_| ());
+                rx.end(finish);
                 break finish;
             }
             Step::Failed(e) => return Err(ApiError::server(e)),
@@ -173,11 +177,17 @@ pub(super) fn streamed<P: Protocol>(
             let event = tokio::select! {
                 e = rx.recv() => e,
                 () = tx.closed() => return,
-                () = state.stop.reached(Phase::Cut) => Some(Event::Failed(STOPPING.into())),
+                () = state.stop.reached(Phase::Cut) => {
+                    rx.end("cut");
+                    Some(Event::Failed(STOPPING.into()))
+                }
             };
             let (d, finish) = match p.on(event) {
                 Step::More(d) => (d, None),
-                Step::Done(d, finish) => (d, Some(finish)),
+                Step::Done(d, finish) => {
+                    rx.end(finish);
+                    (d, Some(finish))
+                }
                 Step::Failed(e) => {
                     send(protocol.failed(&e));
                     return;

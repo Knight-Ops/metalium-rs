@@ -11,6 +11,7 @@ use tt_serve::models::Model;
 use tt_serve::scripted::{Pace, Player, Rule};
 use tt_serve::stop::Stop;
 use tt_serve::text::Text;
+use tt_serve::watch::Watch;
 
 const USAGE: &str = "\
 tt-serve-scripted: tt-serve with written replies in place of a model, and no card
@@ -76,6 +77,7 @@ fn run() -> Result<(), String> {
         jobs,
         max_len,
         created: 0,
+        watch: Watch::default(),
         stop: stop.clone(),
     };
     serve(bind, router(Arc::new(state)), engine, stop)

@@ -16,14 +16,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tt_models::generate::{check_sampler, Sampler};
 
@@ -31,6 +32,7 @@ use crate::engine::{room, Event, Finish, Job};
 use crate::stop::{Phase, Stop};
 use crate::text::{Delta, Reply, StopStrings, Text};
 use crate::tools::ToolCall;
+use crate::watch::{Running, Watch};
 
 mod messages;
 mod reply;
@@ -115,6 +117,7 @@ pub struct AppState {
     /// The engine's cache positions: a prompt and its reply fit in them.
     pub max_len: usize,
     pub created: u64,
+    pub watch: Watch,
     /// The server's end: no request is taken from [`Phase::Stopping`] on, and none goes on past
     /// [`Phase::Cut`].
     pub stop: Stop,
@@ -129,6 +132,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let body = DefaultBodyLimit::max((1 << 20) + state.max_len * BODY_BYTES_A_TOKEN);
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -187,6 +191,23 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// Too many requests wait.
+    fn busy(waiting: usize) -> Self {
+        ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            kind: "rate_limit_error",
+            code: Some("rate_limit_exceeded"),
+            ..ApiError::invalid(format!(
+                "{waiting} requests are waiting for this model already: try again later"
+            ))
+        }
+    }
+}
+
+/// When to come again, in seconds, for a client that is refused for the moment.
+const RETRY_AFTER_SECS: &str = "10";
+
 const STOPPING: &str = "the server is stopping";
 
 impl IntoResponse for ApiError {
@@ -197,8 +218,17 @@ impl IntoResponse for ApiError {
             "param": self.param,
             "code": self.code,
         }});
-        (self.status, Json(body)).into_response()
+        later(self.status, (self.status, Json(body)).into_response())
     }
+}
+
+/// `r` with when to come again, where `status` says to.
+fn later(status: StatusCode, mut r: Response) -> Response {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let secs = HeaderValue::from_static(RETRY_AFTER_SECS);
+        r.headers_mut().insert(RETRY_AFTER, secs);
+    }
+    r
 }
 
 fn unix_now() -> u64 {
@@ -221,6 +251,11 @@ fn response_id(prefix: &str) -> String {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn metrics(State(s): State<Arc<AppState>>) -> Response {
+    let kind = [(CONTENT_TYPE, "text/plain; version=0.0.4")];
+    (kind, s.watch.metrics()).into_response()
 }
 
 async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
@@ -569,11 +604,7 @@ impl<'t> Progress<'t> {
 }
 
 /// Queue a request on the engine.
-fn submit(
-    state: &AppState,
-    prompt: &[u32],
-    settings: &Settings,
-) -> Result<UnboundedReceiver<Event>, ApiError> {
+fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Running, ApiError> {
     if room(prompt.len(), state.max_len) == 0 {
         return Err(ApiError {
             code: Some("context_length_exceeded"),
@@ -589,6 +620,8 @@ fn submit(
         return Err(ApiError::stopping());
     }
     let (tx, rx) = unbounded_channel();
+    let running = state.watch.enter(prompt.len(), rx);
+    let running = running.ok_or_else(|| ApiError::busy(state.watch.limits().waiting))?;
     state
         .jobs
         .send(Job {
@@ -599,7 +632,7 @@ fn submit(
             events: tx,
         })
         .map_err(|_| ApiError::server("the engine stopped"))?;
-    Ok(rx)
+    Ok(running)
 }
 
 fn usage(prompt: usize, completion: usize) -> Value {
@@ -712,7 +745,10 @@ async fn whole(
         let event = tokio::select! {
             e = rx.recv() => e,
             // Returning drops `rx`, which ends the engine's run.
-            () = state.stop.reached(Phase::Cut) => return Err(ApiError::stopping()),
+            () = state.stop.reached(Phase::Cut) => {
+                rx.end("cut");
+                return Err(ApiError::stopping());
+            }
         };
         match p.on(event) {
             Step::More(d) => {
@@ -724,6 +760,7 @@ async fn whole(
                 all.content.push_str(&d.content);
                 all.reasoning.push_str(&d.reasoning);
                 all.calls.extend(d.calls);
+                rx.end(finish);
                 break finish;
             }
             Step::Failed(e) => return Err(ApiError::server(e)),
@@ -785,7 +822,10 @@ fn streamed(
             let event = tokio::select! {
                 e = rx.recv() => e,
                 () = tx.closed() => return,
-                () = state.stop.reached(Phase::Cut) => Some(Event::Failed(STOPPING.into())),
+                () = state.stop.reached(Phase::Cut) => {
+                    rx.end("cut");
+                    Some(Event::Failed(STOPPING.into()))
+                }
             };
             match p.on(event) {
                 Step::More(d) => {
@@ -800,6 +840,7 @@ fn streamed(
                     }
                 }
                 Step::Done(d, finish) => {
+                    rx.end(finish);
                     let _ = tx.send(chunk(json!([shape.delta(&d, false, Some(finish))]), None));
                     break;
                 }
@@ -828,7 +869,7 @@ fn streamed(
 async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Response {
     async {
         let r: ChatRequest = parse(body)?;
-        let mut settings = r.common.settings(&state, usize::MAX)?;
+        let mut settings = r.common.settings(&state, state.watch.limits().reply)?;
         if r.messages.is_empty() {
             return Err(ApiError::invalid("messages is empty"));
         }

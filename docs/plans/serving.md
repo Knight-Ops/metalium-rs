@@ -60,6 +60,11 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   (2026-12-25), `SIGTERM` killed the process with its cards open, Ctrl-C waited for replies without a limit, a second Ctrl-C did
   nothing, and either one during a load killed it. Gates: `stop`'s, `tests/signals.rs`, `api`'s, `tests/http_api.rs` (no card).
   - Open: a load cannot be interrupted, nor can a card call (`turn_rows` of a one-sequence decoder is a whole prompt).
+- **Limits and counts** (2026-12-25; `tt_serve::watch`), on the way from the engine to a request's handler: a queue of 32, a reply of
+  32,768 tokens where none is given, a reply that only repeats itself ended (`Echo`: a guess at the threshold, high on purpose; no
+  model's loop has been measured), a log line a request, `/metrics`. No text is logged. Gates: `watch`'s, `http_api`'s
+  `a_full_queue_refuses_and_the_requests_are_counted`. Open: how much of a prompt was kept from an earlier one, which the scheduler
+  knows; `/health` while a model loads (the port opens after).
 - **Agents' protocols** (2026-12-25): `/v1/responses` (Codex) and `/v1/messages` with `count_tokens` (Claude Code). Each
   request becomes the conversation Chat Completions would be sent, so all three give one prompt; a reply is a list of
   parts (`api::reply::Parts`) that each `Protocol` writes as its events or whole.
@@ -229,7 +234,7 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   - [ ] The other models: per-sequence positions and slots ([batched-decode.md](batched-decode.md) P2, P4); trace
     persistence or a longer start (a batch-32 build is 27-44 min).
 - **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits),
-  JSON modes, `strict` tools and a forced tool call (a logit mask a step), authentication, metrics.
+  JSON modes, `strict` tools and a forced tool call (a logit mask a step), authentication.
 
 ## Results
 
