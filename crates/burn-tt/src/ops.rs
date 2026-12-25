@@ -2365,7 +2365,11 @@ fn view_op(
                         return Some(whole(w.src));
                     }
                 }
-                let flat = reshaped(x.clone(), burn_backend::Shape::new(dims));
+                // As every reshape is routed: a matrix made on the device is copied there into its
+                // one row or column.
+                let shape = burn_backend::Shape::new(dims);
+                let flat = float::reshaped_strided(x, &shape)
+                    .unwrap_or_else(|| reshaped(x.clone(), shape));
                 return Some(whole(plain_dram(&flat)));
             }
             // Neither: `x` laid out in the view's own layout by tile copies,
