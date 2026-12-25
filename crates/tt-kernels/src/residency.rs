@@ -5542,6 +5542,31 @@ mod tests {
         assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
     }
 
+    /// A tensor sent in the last exchange out of other traces' scratch and given back before the capture
+    /// ends outlives it there, since the other card may still read it, but nobody holds it: it has no
+    /// serial to wait for. One its caller holds has.
+    #[test]
+    fn what_was_sent_last_from_shared_scratch_outlives_the_capture_unheld() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let n = alloc.channel_count();
+        let lent = 64 * tt_isa::dm::TILE_SLOT;
+        let shared = crate::scratch::Ranges::of((0..n).map(|c| (c, 1 << 20, lent)));
+        alloc.start_log();
+        alloc.start_pool_over(&shared, Default::default());
+        let sent = [0, 1].map(|_| {
+            let part = alloc.alloc(n).unwrap();
+            alloc.note_exchange([&part].into_iter(), true);
+            assert!(alloc.give_to_pool(&part));
+            part
+        });
+        let held = alloc.alloc(n).unwrap();
+        let mut outlived = alloc.take_pool().outlived;
+        outlived.sort_by_key(|o| o.1);
+        // The first is the pool's again: an exchange came after it.
+        let _ = sent;
+        assert_eq!(outlived, [(None, 1), (Some(held.serial()), 2)]);
+    }
+
     /// A capture that reuses its GDDR (`DramAlloc::start_pool`): `a` freed into the pool beside
     /// the tensor before it, `b` allocated over both from the lower base. Grown op by op, the index
     /// names `a` at `a`'s address before `b` is allocated and `b` after; `a`'s extent, which

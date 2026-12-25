@@ -13,6 +13,7 @@
 //!   byte is back at the end.
 //! - **What outlives a capture unforeseen** is refused by name, and right when captured again. While its
 //!   caller holds it no trace replays over it and no capture takes its place; made to be kept (`Session::keep_past_capture`), it lies apart.
+//! - **What another card may still read** when a capture ends, the last exchange's, is never shared (two cards).
 //!
 //! The control: an output kept in other traces' scratch is written over by their replays.
 
@@ -534,6 +535,109 @@ fn what_a_refused_capture_left_is_not_taken_while_it_is_held() {
         s.free(w).unwrap();
         s.sync().unwrap();
         assert_eq!(free_total(s), before, "every byte is back");
+    });
+}
+
+/// Two cards that send each other a tensor and give it back before their capture ends, the last exchange's:
+/// the other card may still read it then, so it lies in no other trace's scratch. No capture is refused for
+/// it, and the traces, replayed in turn, share the rest and leave what they left when run eagerly.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn what_a_last_exchange_sends_is_kept_out_of_shared_scratch() {
+    use tt_isa::eth::Ethernet;
+    use tt_kernels::{link::Link, mesh::Mesh};
+    type M<'a> = Mesh<Transport<'a>>;
+    let open_two = |f: &mut dyn FnMut(&mut M<'_>)| {
+        let run = fork_scope(|| {
+            let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+            let sessions = sim.transports().into_iter().map(|t| {
+                let dev = tt_device::Device::open(t).unwrap();
+                let (roles, tiles) = (tt_firmware_images::ROLES, TileChoice::Count(UNITS));
+                let mut s = Session::open(dev, roles, tiles, |_, _| Ok(None)).unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            });
+            let sessions: Vec<_> = sessions.collect();
+            let t = |x| Ethernet::FULL.tile(x).unwrap();
+            // `bh_x2`'s two links.
+            let links = [(2, 12), (15, 5)].map(|(a, b)| Link { a: t(a), b: t(b) });
+            let sessions = sessions.try_into().ok().unwrap();
+            f(&mut Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap());
+        });
+        run.unwrap_or_else(|e| panic!("{e}"));
+    };
+    // Each card's chain, and the other's to the sum of both.
+    fn ops(m: &mut M<'_>, x: &[DramTensor], w: &[DramTensor]) -> Vec<DramTensor> {
+        // Freed once the sum has its own slots, so that a trace leaves room for the next's.
+        let made = [0, 1].map(|c| chains(m.card(c), &x[c], &w[c]));
+        let sent = [0, 1].map(|c| {
+            let sent = m.card(c).eltwise(op(kind_sfpu::ABS), &made[c], None);
+            sent.unwrap()
+        });
+        let landed = m.exchange([&sent[0], &sent[1]]).unwrap();
+        let each = made.into_iter().zip(sent.into_iter().zip(landed));
+        let sums = each.enumerate().map(|(c, (made, (sent, landed)))| {
+            let s = m.card(c);
+            let y = s.eltwise(op(kind::ADD), &sent, Some(&landed)).unwrap();
+            for t in [made, sent, landed] {
+                s.free(t).unwrap();
+            }
+            y
+        });
+        sums.collect()
+    }
+    fn put(m: &mut M<'_>, seed: u64, [r, c]: [usize; 2]) -> Vec<DramTensor> {
+        let on = |i: usize| m.card(i).upload(&values(seed + i as u64, r * c), r, c);
+        [0, 1].map(on).map(Result::unwrap).into()
+    }
+    fn read(m: &mut M<'_>, y: &[DramTensor]) -> Vec<Vec<u32>> {
+        let on = |(i, y): (usize, &DramTensor)| bits(&m.card(i).download(y).unwrap());
+        y.iter().enumerate().map(on).collect()
+    }
+    fn free(m: &mut M<'_>, y: Vec<DramTensor>) {
+        let each = y.into_iter().enumerate();
+        each.for_each(|(i, y)| m.card(i).free(y).unwrap());
+    }
+    open_two(&mut |m| {
+        for c in 0..2 {
+            m.card(c).set_capture_reuse(true);
+            m.card(c).set_scratch_sharing(true);
+        }
+        let mut traces = Vec::new();
+        for shape in [SHAPES[1], SHAPES[0]] {
+            let (x, w) = (put(m, 1, shape), put(m, 7, SMALL));
+            m.begin_trace_planning().unwrap();
+            let y = ops(m, &x, &w);
+            let pass = m.end_trace().unwrap();
+            free(m, y);
+            m.release(pass).unwrap();
+            assert!(m.begin_trace_planned(key(shape)).unwrap());
+            let y = ops(m, &x, &w);
+            let t = m.end_trace().unwrap_or_else(|e| panic!("{e:?}"));
+            traces.push((shape, x, w, y, t));
+        }
+        for c in 0..2 {
+            let ids = traces.iter().map(|t| t.4.traces()[c]).collect::<Vec<_>>();
+            let s = m.card(c);
+            let of = ids.iter().map(|&id| s.trace_scratch_bytes(id).unwrap());
+            let of: Vec<_> = of.collect();
+            assert!(of[0].0 + of[1].0 > of[0].1, "card {c} shares: {of:?}");
+        }
+        for seed in [3, 5] {
+            for (shape, x, w, y, t) in &traces {
+                let fresh = put(m, seed, *shape);
+                let y0 = ops(m, &fresh, w);
+                let want = read(m, &y0);
+                free(m, y0);
+                for (c, (from, to)) in fresh.iter().zip(x).enumerate() {
+                    m.card(c).copy_into(from, to).unwrap();
+                }
+                free(m, fresh);
+                m.replay(t).unwrap();
+                assert!(read(m, y) == want, "{shape:?}, seed {seed}");
+            }
+        }
     });
 }
 

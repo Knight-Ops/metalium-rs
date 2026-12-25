@@ -261,6 +261,9 @@ Part 2's unsplit baseline and fallback.
       Tensors burn-tt derives and keeps (a kept transpose) are made under `Session::keep_past_capture`; a replay while a
       refused capture's tensor is still held is refused, not run over it, and until it is freed no capture takes that
       scratch and no release gives it back. A paused capture's inner work shares nothing.
+      What the other card reads or writes (`residency::Tensor::agent`, a mesh exchange's) is never lent: a tensor sent in
+      a capture's last exchange may still be read when it ends. Lent, it had Glimmer's two-card captures taken twice and
+      then every replay refused, since it was counted as held though it had been freed (`1798196040`).
     - Gate `step448_shared_scratch` (4 units, ttsim): three traces replayed in turn, every output read after each replay,
       a release mid-capture, every byte back. **Watched failing** with the outputs let into the shared ranges
       (`probe_share_outputs`): written over.

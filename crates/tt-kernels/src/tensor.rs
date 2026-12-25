@@ -450,8 +450,9 @@ pub(crate) struct Pooled {
     /// What it used of other traces' scratch.
     pub(crate) used: Ranges,
     /// The placements still in other traces' scratch, which they outlive the capture in: serial, and place
-    /// in the log.
-    pub(crate) outlived: Vec<(u64, usize)>,
+    /// in the log. No serial for one given back already, that the other card may yet read ([`Exchanges`]):
+    /// nobody frees it again.
+    pub(crate) outlived: Vec<(Option<u64>, usize)>,
 }
 
 /// What a capture's pool keeps of its card's exchanges with another card
@@ -651,8 +652,12 @@ impl DramAlloc {
             return Pooled::default();
         };
         let x = pool.exchanges;
-        let held = x.held.into_iter();
         // One held in other traces' scratch is still borrowed: it outlives the capture.
+        let freed: std::collections::HashSet<u64> = x.held.iter().map(|h| h.3).collect();
+        let outlived = pool.borrowed.iter();
+        let outlived = outlived.map(|(s, &at)| ((!freed.contains(s)).then_some(*s), at));
+        let outlived = outlived.collect();
+        let held = x.held.into_iter();
         let held = held.filter(|h| !pool.borrowed.contains_key(&h.3));
         let kept = x.landed.into_iter().map(|(_, base, bytes)| (base, bytes));
         let kept = kept.chain(held.map(|(_, base, bytes, _)| (base, bytes)));
@@ -666,7 +671,7 @@ impl DramAlloc {
             own: Ranges::of(free),
             exchanged: exchanged.collect(),
             used: pool.used,
-            outlived: pool.borrowed.into_iter().collect(),
+            outlived,
         }
     }
 
