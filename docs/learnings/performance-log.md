@@ -15431,6 +15431,35 @@ In the model's profile (`1797728200`) Qwen4's `gate` over 160 pages takes 1.027 
 |---|---|---|---|
 | `1792298755` | 2026-10-18 | profile, 32 rows, HiFi4, FP32 `A` | ~0.23 us a tile pair |
 
+### Retired plan: Qwen4's prefill to 3 s (2026-12-23)
+
+The plan had three levers and an estimate for each, from 3,558 ms (`1797993997`, 2,048-row chunks). What became of them:
+
+| Lever | Estimate, 8,192 tokens | Outcome |
+|---|--:|---|
+| 1: runtime arguments (`PARAMED`), so that fewer programs are copied in a replay | -200 to -300 ms | Not built: all the copies cost 11-14 ms ([section](#qwen4-35b-a3b-paramed-programs-for-t0t2-bounded-out-four-layers-not-built-2026-12-23-card-1)) |
+| 2: `Tt`'s prefill as fast as `TtBackend`'s | -80 to -120 | Shipped ([section](#qwen4-35b-a3b-on-tt-heads-normed-where-they-lie-there-too-four-layers-kept-2026-12-23-card-1)). "0 derived tensors kept", the plan's main clue, was a symptom |
+| 3A, 3B, 3C: the delta rule in two stages, the experts' pages dealt from the last unit, the norms' uneven ends | -270 to -430 | Shipped: 3,473.5 -> 3,170.7 ms together ([section](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1)) |
+| 3D: `silu` in the convolution's op, DeltaNet's gate inputs as one op | -30 to -45 | The first had shipped the day before; the second is open |
+| 3E: smaller ops, and chunks of uneven size | -100 to -250 | The ops are open; uneven chunks lose by arithmetic ([failed-approaches](failed-approaches.md#model-scale-ideas-rejected-on-arithmetic)) |
+
+Lever 1 was estimated from bytes, not from a measured cost a byte, and was wrong by 20 times. What is open is in
+[prefill.md](../plans/prefill.md).
+
+**The chunk after those changes**, the ops the open items are about: 1,024 rows, four layers, 77.55 ms, performance contract, card 1,
+blocks pinned (`1798097493`, 199 of 299 ops timed):
+
+| Ops | Timed | Sum, us | Floor, us |
+|---|--:|--:|--:|
+| `moe_grouped_fused` | 3 | 13,943 | 12,213 |
+| `hyper_read_mix` with its product and gate | 6 | 4,833 | 2,177 |
+| the delta rule, both stages | 9 | 4,465 | 2,192 |
+| `hyper_write_norm` | 10 | 3,198 | 1,972 |
+| `route_pages` (1,276 us of it on 32 units or fewer) | 48 | 2,387 | 358 |
+| `conv/causal` with DeltaNet's gate inputs | 3 | 1,580 | 461 |
+| `combine_dense` with two products | 2 | 970 | 645 |
+| the opening `float_select` | 1 | 532 | 188 |
+
 ### Retired plans: Traces, runs and startup
 
 #### per-run-overhead.md: the fixed cost of a trace run in decode (2026-12-19, card 0)

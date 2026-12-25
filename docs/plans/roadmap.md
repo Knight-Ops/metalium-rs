@@ -22,8 +22,8 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 
 ## Prefill
 
-The plan, with its own list, is [prefill.md](prefill.md): uneven pipeline chunks, DeltaNet's gate inputs as one op,
-dense `A` multicast from spare units, and smaller items. Also open:
+The plan, with its own list, is [prefill.md](prefill.md): Qwen4's route table, its hyper-connection reads and the experts'
+wait for room, dense `A` multicast from spare units, and smaller items. Also open:
 
 - [ ] A limit an op, not one for the whole trace, for tensors kept in L1 that one unit writes and reads
   ([l1-residency.md](../guide/l1-residency.md)). Needs a gate that no peer's write can land there after a pruned
@@ -110,7 +110,6 @@ dense `A` multicast from spare units, and smaller items. Also open:
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
 - [ ] `presence_penalty` for Qwen4 (its model card recommends 1.5 without thinking), and log probabilities.
-- [ ] `/health` while a model loads; a metric for how much of a prompt was kept.
 - [ ] A silicon gate for Qwen3.5-4B served; `tt-serve-switch` timed with real models.
 
 ## Startup and traces

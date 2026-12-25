@@ -17,9 +17,13 @@ What was tried and lost: [failed-approaches.md](../learnings/failed-approaches.m
 | the same | 3,195.8 ms (`1798065436`) | 1,024-row chunks |
 | Inkling 2 Mini | 42.34 s | tensor parallel, 128-row chunks; **its card work is on hold** |
 
-Qwen4 needs 171 ms more at 2,048 rows, 196 ms at 1,024. With the guessing layer of multi-token prediction a prefill
-takes about 1% longer. The first prefill of a process takes 5.1-6.8 s, because it also puts programs and pages in
-place.
+Qwen4 needs 171 ms more at 2,048 rows, 196 ms at 1,024. Two cards take turns, so `n` equal chunks cost `n + 1` slots of
+a card's 20 layers. **The target is therefore 34 ms a slot at 2,048 rows (5 slots of ~619 ms), 1.7 ms a layer; or 22 ms
+at 1,024 (9 of ~349), 1.1 ms a layer.** Other orders or mixes of chunk sizes do not help
+([failed-approaches](../learnings/failed-approaches.md#model-scale-ideas-rejected-on-arithmetic)).
+
+With the guessing layer of multi-token prediction a prefill takes about 1% longer. The first prefill of a process takes
+5.1-6.8 s, because it also puts programs and pages in place.
 
 ## How to work on it
 
@@ -30,24 +34,37 @@ place.
 
 ## Qwen4: open items
 
-Ordered by expected gain. Estimates are not measurements.
+Times are from a 1,024-row chunk of four layers (77.55 ms), card clock, performance contract, card 1 (`1798097493`; it
+timed 199 of 299 ops). "Floor" is the least time the op's bytes and reads allow. The time above it bounds the gain; it
+is not a forecast.
 
-- [ ] **Uneven chunks, to shorten the pipeline's bubble** (estimate 150-250 ms). Two cards take turns, so `n` chunks
-  cost `n + 1` slots: at 2,048 rows, 5 slots of about 620 ms for 4 chunks of work. Chunks of 1k, 2k, 2k, 2k, 1k put
-  short slots at both ends. `generate::schedule` feeds the largest chunks first, so it needs an order. Both sizes'
-  traces must fit in GDDR beside the weights: check this first.
+| Op | Time | Floor | What stands out |
+|---|--:|--:|---|
+| Route table (`route_pages`), a layer | 0.80 ms | 0.12 | more than half of it on 32 units or fewer |
+| Fused experts (`moe_grouped_fused`), a layer | 4.65 ms | 4.07 | 16% of unit time idle |
+| Hyper-connection read and its gate, each | 0.81 ms | 0.36 | one channel serves 19.9% of the bytes, 12.5% if even |
+| DeltaNet's convolution and gate inputs, a layer | 0.53 ms | 0.15 | 11 kernels in a row, through GDDR |
+| `combine_dense` and two products, each | 0.48 ms | 0.32 | 47% of unit time idle |
+| The opening `float_select`, once a chunk | 0.53 ms | 0.19 | 131,072 reads of 64 bytes, each row read 11 times |
+
+- [ ] **The route table over more units, in fewer ops.** Each layer runs 16 timed groups of small ops. The two longest
+  take 208 us on 9 units and 142 us on 32.
+- [ ] **The hyper-connection read and its gate** (`hyper_read_mix`, product, `div`, `sigmoid`, `mul`). Spread the bytes
+  over the channels, then fold the element-wise tail into the op.
+- [ ] **The fused experts' wait for room in L1.** On the slowest unit the mover waits 1.72 of 4.69 ms for a free slot.
+  Find out first whether reading further ahead, or freeing slots earlier between `gate`, `up` and `down`, would shorten
+  the op: its bytes alone take 4.07 ms.
 - [ ] **DeltaNet's gate inputs as one op** (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`), or inside the delta
-  rule's first stage (`delta_blocks`). Today each is a chain through GDDR.
-- [ ] **The hyper-connection read and its gate** (`hyper_read_mix`, product, `div`, `sigmoid`, `mul`). One channel
-  serves 19.9% of its bytes, against 12.5% if even. Spread them, then fold the element-wise tail into the op.
-- [ ] **`combine_dense`'s deal.** 47% of its unit time is idle: the slowest unit takes 483 us, the median 193.
+  rule's first stage (`delta_blocks`). The convolution already ends in its `silu`.
+- [ ] **`combine_dense`'s deal.** The slowest unit takes 485 us, the median 192.
 - [ ] **The dispatch without its select** of `x` by expert: the fused experts would gather rows by index and tilize
   them on the unit. The select is 3.81 ms of a 144.6 ms four-layer chunk.
 - [ ] **Unused expert pages skipped earlier.** They read no weights, but still cost entries and launches. Probes bound
   the gain at 1.2-2.6%. `SKIP_IF` cannot do it as it is: it refuses a list with `PAIR_CALL`, and a `TILIZE` cannot be
   skipped.
-- [ ] **`route_pages`' small ops merged** (35 ops, 29% of unit time idle), and `float_select` spread over all units
-  (96 today).
+- [ ] **The wait before a chunk's replay.** A trace of several program segments that follows itself waits for the host
+  to queue its first segment again: 6.8 ms (median) in profile mode. Not measured without the profiler, or on two cards.
+  Measure that first.
 
 Not worth starting: computing masks and position grids once a chunk (0.35% on Qwen4), and runtime arguments for
 programs (0.3%). Both have a row in failed-approaches.
@@ -77,7 +94,8 @@ Do not use the cards for these until the hold is lifted.
   a barrier, the time to the slowest unit's end counts.
 - [ ] **Activations kept sharded in L1 between ops**, so that a chunk's products do not write and read them through
   GDDR.
-- [ ] **Programs a replay restores** (about 1.25 ms a MB). Fewer distinct programs, or a cheaper restore.
+- [ ] **Programs the host puts back between traces** (about 1.25 ms a MB). Fewer distinct programs, or a cheaper way
+  back. Programs a replay copies itself, from GDDR, cost only ~5 us a MB.
 - [ ] **`[2048,8192] @ [8192,2048]` through Burn** is 1.7x slower than the same product from a session.
 - [ ] **A GEMM gate:** a floor in TFLOPS for a few shapes, so that a slower kernel fails a test.
 - [ ] **Batched products' blocks measured**, as single ones are. They run Auto's block.
