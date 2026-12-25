@@ -7,11 +7,19 @@ and run IDs. Newest dated sections come first, then the undated baseline section
 (streaming rollout, GDDR6, core path, Ethernet) and the 2026-10-03 reader/writer split.
 The chronology is the [Change log](#change-log).
 
+Sections name plans that were retired on 2026-12-25, with their own step names (P2, G1, "slice 7"). A link with an old
+plan's name now goes to the document that took over its subject; the plan itself is in git history.
+
 ## Index of sections
 
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Conversations kept in the host's memory](#conversations-kept-in-the-hosts-memory-2026-12-25-cards-0-and-1) | 2026-12-25 | 5.4-5.9 GB/s each way; a 1,398-token Qwen4 prompt's first token after 0.76 s, not 2.32 |
+| [Traces share their scratch: two Qwen4 slots of 131,072 positions](#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1) | 2026-12-25 | a session's traces hold the union of their scratch, not each its own: two users at 131,072 positions start and run, where the build ran out of GDDR |
+| [Qwen4-35B-A3B: two conversations at once on the pipeline](#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1) | 2026-12-25 | 40 layers over two cards, one conversation in each half: a greedy token every 26.9-28.5 ms for the two together, 46.8-51.0 for one alone |
+| [Qwen4-35B-A3B: a server's start with a thread a card](#qwen4-35b-a3b-a-servers-start-with-a-thread-a-card-2026-12-25-cards-0-and-1) | 2026-12-25 | warm, ready in 325 -> 219 s, its trace build 242 -> 138 s; the cold pair is no fair comparison (984 and 586 s, the first on a busy host) |
 | [Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm](#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1) | 2026-12-25 | ready in 547 s cold, 416 s with an earlier build's shortlists, 288 s warm; the same text and step |
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
@@ -108,8 +116,8 @@ The chronology is the [Change log](#change-log).
 | [Inkling 2 Mini: C2's first measurement](#inkling-2-mini-c2s-first-measurement-2026-12-08-card-0) | 2026-12-08 | the residual mix's `P S` already on 72 units; `S`'s padding refills bounded at -2.66 ms (-3.34%) one card; to the backlog |
 | [Inkling 2 Mini: C1, planned residency on mesh traces](#inkling-2-mini-c1-planned-residency-on-mesh-traces-2026-12-08-cards-0-and-1) | 2026-12-08 | each card plans its own mesh capture, what the exchanges move kept in GDDR: two cards 90.49 -> 85.38 ms (-5.65%), the same tokens; one card unchanged (digests equal); re-profiled, barrier + control 27.5% |
 | [Inkling 2 Mini: the loop's baseline profile](#inkling-2-mini-the-loops-baseline-profile-2026-12-08-cards-0-and-1) | 2026-12-08 | 79.7 / 90.6 ms profiled and ablated: floors 11%, a coupled valley, the ranked cards in inkling-loop.md |
-| [A trace build cut](#a-trace-build-cut-2026-12-08-cards-0-and-1) | 2026-12-08 | Qwen4's two-card build 388.8 -> 214.7 s and four layers 56.5 -> 36.3 s, every digest unchanged: both cards end captures at once, streams stored by DMA, plan passes not stored, analysis linear and parallel. Fewer warm-ups killed: they change trace words ([trace-build.md](../plans/trace-build.md)) |
-| [A trace build by sub-stage](#a-trace-build-by-sub-stage-2026-12-07-cards-0-and-1) | 2026-12-07 | Qwen4 warm builds taken apart. Store is the BAR at 0.14 GB/s plus host encoding. Analysis is `Dependencies`, roughly linear in entries. Two cards end captures one after the other. Plan passes are stored and dropped. Warm-ups keep nothing. Per-replay host streaming bounded at 8.6-11.6% of a step ([trace-build.md](../plans/trace-build.md)) |
+| [A trace build cut](#a-trace-build-cut-2026-12-08-cards-0-and-1) | 2026-12-08 | Qwen4's two-card build 388.8 -> 214.7 s and four layers 56.5 -> 36.3 s, every digest unchanged: both cards end captures at once, streams stored by DMA, plan passes not stored, analysis linear and parallel. Fewer warm-ups killed: they change trace words ([trace-build.md](../guide/traced-execution.md#what-a-build-costs)) |
+| [A trace build by sub-stage](#a-trace-build-by-sub-stage-2026-12-07-cards-0-and-1) | 2026-12-07 | Qwen4 warm builds taken apart. Store is the BAR at 0.14 GB/s plus host encoding. Analysis is `Dependencies`, roughly linear in entries. Two cards end captures one after the other. Plan passes are stored and dropped. Warm-ups keep nothing. Per-replay host streaming bounded at 8.6-11.6% of a step ([trace-build.md](../guide/traced-execution.md#what-a-build-costs)) |
 | [Startup: a load and a build by stage, choices kept, weights packed on the host](#startup-a-load-and-a-build-by-stage-choices-kept-weights-packed-on-the-host-2026-12-07-card-0) | 2026-12-07 | `burn_tt::startup`: Qwen4's first four layers' build 121.7 s was 64.6 s one-row-tile measurement; kept across processes 120.3 -> 55.7 s; BFP packed on the host and the decode parallel, load 46.0 -> 15.6 s; Inkling one card 251 -> 62.8 s; the same logits' distance |
 | [Serving: `tt-serve` end to end, and Inkling's served context](#serving-tt-serve-end-to-end-and-inklings-served-context-2026-12-04-cards-0-and-1) | 2026-12-04 | OpenAI's chat API over the traced generator: the 1.7B 32 tokens in 0.25-0.26 s a request (one card and two); Inkling 2 Mini on two cards at 2,048 positions, 8-token chunks: decode 90.9 ms, prefill ~16 tokens/s, a sampled step 66.5 s |
 | [G2.2: a convolution's row sum and a column in a chain](#g22-a-convolutions-row-sum-and-a-column-in-a-chain-2026-11-30-card-0) | 2026-11-30 | `tt_kernels::sfpu::chain::SUM_ROWS` and column broadcasts: Inkling 2 Mini decode 80.79 -> 78.92 ms (−2.3%, under the 3% line, landed by the owner), Qwen3.5-4B −0.7%, the 1.7B unchanged; the fuser's lead killed (+9%) |
@@ -227,7 +235,7 @@ The chronology is the [Change log](#change-log).
 | [Why card-wide reads plateau at 469, and what it means for decode](#why-card-wide-reads-plateau-at-469-and-what-it-means-for-decode-2026-10-28-card-0) | 2026-10-28 | `fast-reads`: the 120-tile read loses ~30 GB/s of steady state to too many requests in flight a channel (knee ~32), ~15 to crossing the chip (each tile on its half's channels: ~505 steady, 495 overall) and the rest to an unfair finish; decode's caps re-swept: lowering any of them slows the step (B's own cap 2: +0.45 ms), the defaults stay; `fast-reads` decode 11.05 / 12.39-12.42 ms against the safe image's 11.38 / 12.55 |
 | [One matmul for every format pair, and BFP weights through the model](#one-matmul-for-every-format-pair-and-bfp-weights-through-the-model-2026-10-28-cards-0-and-1) | 2026-10-28 | F1 closed: one builder for every edge-format pair (F1d), BFP weights from burn-tt (F1c), whole tiles for packed formats (H7: pair cost BFP 14.9 -> **22.4** and 11.7 -> **26.6-29.1 TFLOPS** at HiFi4, bit for bit); the default path unchanged within noise (1.7B BF16 decode 11.25 / 11.89 / 12.64 ms); BFP4 weights decode **10.31 / 10.86 / 11.46 ms**, 1.09x BF16: the 1.5x prediction refuted (a one-row product is unpack/math-bound); a tied BFP head widened at every step (37 ms), fixed |
 | [Packed weights on the block-stream path: what bytes buy](#packed-weights-on-the-block-stream-path-what-bytes-buy-2026-10-28-card-1) | 2026-10-28 | BFP8/4/2 weights on BF16's product path, bit for bit (`step239`, card 1); one-row products take ~400-470 us whatever the weight's bytes in the probe's session (entry-bound, not the decode configuration): the 1.5x prediction not borne out there; at prefill BFP is 14.8 TFLOPS against BF16's 22.3 (face order, fidelity-bound), HiFi3 derived and exact 1.17x; next: whole tiles for packed formats (H7) |
-| [Card-1 baselines for the dataflow compiler, and exact fidelity](#card-1-baselines-for-the-dataflow-compiler-and-exact-fidelity-2026-10-28-card-1) | 2026-10-28 | Stage 0 of `docs/completed-plans/dataflow-compiler.md` on card 1: matmul at prefill shapes, ResNet-18 / ViT-Tiny traced (host 38.45 / 26.77 ms), SmolLM2-135M decode **6.92 / 7.46 / 8.13 ms** and 1.7B **11.20 / 11.83 / 12.62** at the scoreboard's conditions (`TT_SPREAD=work:64:4` makes decode 9.9-11.1 and 18.7-21.4: not the decode condition), MNIST 1.398 / 2.882 / 8.290 ms/step; H3 confirmed: BFP8 at 2 phases and BFP4/BFP2 at 1 equal HiFi4 bit for bit (`step238`, `1793150259`) |
+| [Card-1 baselines for the dataflow compiler, and exact fidelity](#card-1-baselines-for-the-dataflow-compiler-and-exact-fidelity-2026-10-28-card-1) | 2026-10-28 | Stage 0 of `dataflow-compiler.md` on card 1: matmul at prefill shapes, ResNet-18 / ViT-Tiny traced (host 38.45 / 26.77 ms), SmolLM2-135M decode **6.92 / 7.46 / 8.13 ms** and 1.7B **11.20 / 11.83 / 12.62** at the scoreboard's conditions (`TT_SPREAD=work:64:4` makes decode 9.9-11.1 and 18.7-21.4: not the decode condition), MNIST 1.398 / 2.882 / 8.290 ms/step; H3 confirmed: BFP8 at 2 phases and BFP4/BFP2 at 1 equal HiFi4 bit for bit (`step238`, `1793150259`) |
 | [The card's GDDR reads over a decode step](#the-cards-gddr-reads-over-a-decode-step-2026-10-27-card-0) | 2026-10-27 | the profile mode now sums every unit's issued GDDR reads into the card's rate in eighths of each op's span (`READ_BYTES` marks), held against the card's 512 GB/s peak (not 469): the 1.7B `Step(64)` reads 3,568 MB at 328 GB/s (64%), at 90%+ for only 1.9 of 10.9 ms; every product starts near the peak and ends in a tail (`gate\|up` 634 -> 89 GB/s, `down` 617 -> 68), `down`'s middle half ~300, the small ops 319; the marks cost tile-sized plain reads ~1% in a `profile` image (~4% while a check sat in the list loop) and the decode step nothing |
 | [F27 probed: bank-local reads, and what does not bind a decode product](#f27-probed-bank-local-reads-and-what-does-not-bind-a-decode-product-2026-10-27-card-0) | 2026-10-27 | the profile mode counts each op's reads by channel and NoC #0 endpoint (`channels.tsv`): the 1.7B's products read every channel evenly (busiest 1.00 of an even share), one endpoint 1.33x; `gddr_readers_by_channel`: a tile reads 2,112-byte entries at ~6.5 GB/s (safe) or ~35 (`fast-reads`), 1-8 tiles a channel at that size reach 51-425 / 89-466 GB/s, today's decode deal 364-449 / 429-491, long entries 505-510 at 2+ readers a channel: **bank-local reads add nothing**; with reads 5x cheaper a step moves 10.82 -> 10.60 ms (`down` 120.8 -> 114.9 us): **a unit's read rate does not bind a product**; F27 stopped, A2 and A3 not built |
 | [The tt-mnist regression found, and RMSNorm's scale in its op](#the-tt-mnist-regression-found-and-rmsnorms-scale-in-its-op-2026-10-27-cards-0-and-1) | 2026-10-27 | the scoreboard's MNIST and transformer rows were 2026-10-03/04 numbers, MNIST since on a 5.3x larger model; the transformer's 9.2 -> 92 ms/step bisected to `c4255c7` (9.2 -> 22.6) and `6d979e7` (-> 329: the embedding gradient's ~20 ops an index); that gradient as one op, **92.5 -> 10.9 ms/step**, the same losses; cross-entropy's gather and scatter-add as one and a few ops: MNIST 784-128-10 **2.0 -> 1.39 ms/step** (`3344db6` 1.4), the transformer **-> 8.21** (`3344db6` 9.2); tt-mnist in `cargo xtask bench`; RMSNorm's scale inside the norm's op, a 1.7B step **11.31 -> 11.18 ms**; a residual sum and its norm as one op, bit for bit but slower (11.18 -> 11.26), opt-in; a ragged RMS statistic of 18-31 rows at 2048 columns hung (its unrolled programs past a program slot), fixed |
@@ -332,6 +340,42 @@ The chronology is the [Change log](#change-log).
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## Qwen4-35B-A3B: a server's start with a thread a card (2026-12-25, cards 0 and 1)
+
+`tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, chunks of 1,024, twenty layers a card, two tokens
+guessed a round), performance contract, release. One server thread for both cards (`6e3171e7`, main) against a thread a
+card (`ac03032c`). Each start ran once, after a reset of both cards, with `TT_PROBE_TRACE_DIGEST=1`; each arm had its own
+`TT_CACHE_DIR`, empty for its cold start. Host times; other sessions' wrapped builds were paused. In the order run:
+
+| | One thread, cold | A thread a card, cold | A thread a card, warm | One thread, warm |
+|---|--:|--:|--:|--:|
+| Ready to serve | 984 s | 586 s | **219 s** | 325 s |
+| Load | 147.9 s | 77.2 s | 71.8 s | 72.3 s |
+| Trace build | 825.4 s | 499.2 s | **137.9 s** | 242.2 s |
+| warm-ups, stage 0 and stage 1 | 87.2, 100.8 s | 55.3, 57.4 s | 52.1, 54.7 s | 85.7, 99.4 s |
+| captures, stage 0 and stage 1 | 682.7, 694.1 s | 441.7, 437.8 s | 84.1, 75.7 s | 138.2, 81.0 s |
+| Load average (1 minute) at the start | 27.5 | 10.2 | 6.2 | 6.9 |
+| Page cache, of 60.2 GB of weights | 17.1 | 38.4 | 38.8 | 38.8 |
+| First text, 248-token prompt | 2.19 s | 2.22 s | 2.22 s | 2.04 s |
+| First text, 10,048-token prompt | 7.10 s | 7.06 s | 7.01 s | 6.98 s |
+| A token after it, mean of 48 | 45.0 ms | 44.5 ms | 44.2 ms | 44.5 ms |
+
+- **Warm, a third off the start and 43% off the build.** Loading gains nothing: it waits on the disk and the packing,
+  not on the server's thread.
+- **The cold pair is not a comparison.** The first start had half the weights in the page cache and a host at a load of
+  up to 30, and candidates are timed by the host's clock (492 s of measuring against 163 and 279 s on two threads that
+  wait for each other's answers).
+- The four starts gave the same text to the same three greedy prompts. A served token costs the same either way.
+- **The arms' blocks differ in 10 of 29 products**, so their traces cannot be compared word for word here; on dummy
+  cards with the choices pinned every digest is the same. Eight are products that earlier one-thread builds also settle
+  differently from one another. Two are not: `[1, 64, 64]` at 4 and 12 rows kept the unshared product by 1.0% and 2.5%, where 33 of 34 earlier
+  choices are the block `[1, 32, 2]`. Whether the other card's work disturbs the timing is open.
+- In both arms stage 0's round is first refused (its programs do not fit the program cache scattered) and captured again
+  packed, warm starts included.
+- The same work on dummy cards, which run nothing: one thread was busy for all of a 173.3 s warm build (94.8 and 77.0 s
+  for the two cards); a thread a card builds it in 104.5 and 89.4 s, and cold in 135.3 s for 228.9.
+- `step296_dp_ethernet` (16) and `step388_layer_pipeline` (14) pass on both cards at `ac03032c`.
+
 ## Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm (2026-12-25, cards 0 and 1)
 
 `tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, chunks of 1,024, twenty layers a card), performance
@@ -360,7 +404,7 @@ weights before each, so a start after a reboot loads slower. Host times; other s
   multi-row ones. 12 of the 14 choices are the full search's. The other two (`[32, 64, 1]`, and the one-row product) are
   ties: the two candidates within 2.5% of each other in both runs.
 - Warm, stage 0's step and chunk traces have the cold start's digests. Stage 1's do not (a chunk 37,512,166 entries for
-  37,511,625), as a cold build's need not ([trace-build.md](../plans/trace-build.md)).
+  37,511,625), as a cold build's need not ([trace-build.md](../guide/traced-execution.md#what-a-build-costs)).
 - What is left of a warm build: the warm-ups 84 s, and the captures 118 s, of which the chunk's is 109 s (encoding
   30 s and analysis 13 s, summed over both cards on one thread).
 - `step12_mnist`'s seven single-card tests pass on card 0 at `c48c9591` (runs `1798158943`, `1798163018`, `1798164822`).
@@ -476,42 +520,42 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
-| 2026-12-23 | `1797998787` (cards 0 and 1), `1798000904` / `1798001088` / `1798001294` / `1798001532` (card 0, four layers, one run a length) | Qwen4-35B-A3B served by `tt-serve` as a layer pipeline, its context configurable; performance contract. What the context costs, every step and chunk attending to the whole cache: contexts of 9,216 / 24,576 / 32,768 / 131,072 | New row: decode 58.16 ms at 9,216 positions, 65.1 ms a token over HTTP at 24,576. Four layers: step 8.78 / 9.09 / 13.40 / 34.80 ms, 8,192-token prefill 763 / 958 / 1,219 / 2,945 ms ([serving.md](../plans/serving.md)) |
-| 2026-12-23 | `tt-serve --context 128k` over HTTP (cards 0 and 1; not an `xtask bench` run, so no run id) | The same server at 131,072 positions; prompt chunks of 64/256/1,024, of 64/1,024, of 1,024; performance contract | Only 1,024 alone fits (the others refused at capture, no room in GDDR), now the default past 24,576: ~320 ms a token, first text 6.14 / 36.84 / 172.23 s after 1,048 / 20,448 / 100,048 tokens, build 1,563.6 s ([serving.md](../plans/serving.md)) |
+| 2026-12-23 | `1797998787` (cards 0 and 1), `1798000904` / `1798001088` / `1798001294` / `1798001532` (card 0, four layers, one run a length) | Qwen4-35B-A3B served by `tt-serve` as a layer pipeline, its context configurable; performance contract. What the context costs, every step and chunk attending to the whole cache: contexts of 9,216 / 24,576 / 32,768 / 131,072 | New row: decode 58.16 ms at 9,216 positions, 65.1 ms a token over HTTP at 24,576. Four layers: step 8.78 / 9.09 / 13.40 / 34.80 ms, 8,192-token prefill 763 / 958 / 1,219 / 2,945 ms ([serving.md](../../crates/tt-serve/README.md)) |
+| 2026-12-23 | `tt-serve --context 128k` over HTTP (cards 0 and 1; not an `xtask bench` run, so no run id) | The same server at 131,072 positions; prompt chunks of 64/256/1,024, of 64/1,024, of 1,024; performance contract | Only 1,024 alone fits (the others refused at capture, no room in GDDR), now the default past 24,576: ~320 ms a token, first text 6.14 / 36.84 / 172.23 s after 1,048 / 20,448 / 100,048 tokens, build 1,563.6 s ([serving.md](../../crates/tt-serve/README.md)) |
 | 2026-12-21 | `adopt-ab.sh` (card 0, 20:31-20:45; A main 59537f6d, B perf/qwen4-flash-online 182cabb7; `TT_QWEN4_LAYERS=4`, cache 9,216, 1,024-row chunks, five 8,192-token prefills an arm, A B B A) | Qwen4's prefill chunks of 512 rows or more run their attention as `burn_tt::attention_online` (performance contract); the chunk mask stays `[1, 1, t, len]`, QSA's skip unrepeated. Filed -3.3% to -4.7%, kill line -2% | 4L steady prefill 1,439.0 -> 1,387.0 ms (**-3.61%**), every B under every A; first prefill -2.98%; decode +0.41% (noise; path unchanged); same tokens. the whole model on two cards in 512-row chunks (silicon_tp_qwen4, the prompt set of 19-27 tokens a prompt, one padded 512-row chunk each, so padding rows ride the online path) top-1 94.53% (floor 94.09), top-5 100%, PCC mean 0.9918 (floor 0.98734), least 0.929 |
-| 2026-12-21 | `1797882482` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `burn_tt::attention_online`: a flash attention's whole rows as one op, the blocks combined in L1 as they come (a chain of two query heads a unit, each block's keys, values and mask read once for both, the running maximum, sum and output kept, the normalized rows written). Performance contract, within its derived bound (`step366_attention_online`). Filed 13-16 ms at 36 blocks, kill line 20 | Qwen4's attention core at a 1,024-row chunk over all 36 blocks: **16.66 ms** against composed 19.72 (the in-model composition adds ~5.5 ms of mask work: ~-8.4 ms a layer-chunk on paper); the partials alone 10.50, so the in-op state and normalization cost ~6 ms. No model number yet: the adoption follows ([plan](../plans/qwen4-flash-attention.md)) |
-| 2026-12-21 | `1797877368` against `1797872768` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `attention_partials` reads a block of keys and values once a job: the items of one block share a job of up to 8 rounds (each unit keeps four jobs), the first round gathering the block. A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at eight groups: 256), each of which read the block again. Bit for bit (`step366_partials_rounds`). Predicted, read-bound: 36 blocks 21.03 -> 7-10 ms, the 20 live 12.58 -> 4-6 | Qwen4's attention core at a 1,024-row chunk, every unit, performance contract: the op over 36 blocks 21.03 -> **10.55 ms** (-50%), the 20 live blocks 12.58 -> **6.25 ms**; composed unchanged (19.79 / 19.63). The live blocks with their combine 15.77 ms: the combine (~9.5 ms) is now the larger part. No model number yet: Qwen4 composes its attention until the adoption ([plan](../plans/qwen4-flash-attention.md)); Inkling's prefill (which runs the op) not rerun, Inkling on hold |
+| 2026-12-21 | `1797882482` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `burn_tt::attention_online`: a flash attention's whole rows as one op, the blocks combined in L1 as they come (a chain of two query heads a unit, each block's keys, values and mask read once for both, the running maximum, sum and output kept, the normalized rows written). Performance contract, within its derived bound (`step366_attention_online`). Filed 13-16 ms at 36 blocks, kill line 20 | Qwen4's attention core at a 1,024-row chunk over all 36 blocks: **16.66 ms** against composed 19.72 (the in-model composition adds ~5.5 ms of mask work: ~-8.4 ms a layer-chunk on paper); the partials alone 10.50, so the in-op state and normalization cost ~6 ms. No model number yet: the adoption follows ([plan](../guide/attention.md)) |
+| 2026-12-21 | `1797877368` against `1797872768` (card 0, the screen `silicon_bench_tensix_ops::qwen4_attention_core_at_a_chunk`, median of 5 replays) | `attention_partials` reads a block of keys and values once a job: the items of one block share a job of up to 8 rounds (each unit keeps four jobs), the first round gathering the block. A chunk's query rows are many tile rows a key/value head (Qwen4's 1,024-row chunk at eight groups: 256), each of which read the block again. Bit for bit (`step366_partials_rounds`). Predicted, read-bound: 36 blocks 21.03 -> 7-10 ms, the 20 live 12.58 -> 4-6 | Qwen4's attention core at a 1,024-row chunk, every unit, performance contract: the op over 36 blocks 21.03 -> **10.55 ms** (-50%), the 20 live blocks 12.58 -> **6.25 ms**; composed unchanged (19.79 / 19.63). The live blocks with their combine 15.77 ms: the combine (~9.5 ms) is now the larger part. No model number yet: Qwen4 composes its attention until the adoption ([plan](../guide/attention.md)); Inkling's prefill (which runs the op) not rerun, Inkling on hold |
 | 2026-12-24 | `1798097154` against `1798098030`; gates step280 (8 of 8) and step305 (three four-layer gates) (card 1) | Qwen4's injection weights (`[t, 8192] @ [8192, 4]`) for 2 to 31 rows as a routed rows product that chooses every block in order, a row a job (`qwen4/hyper.rs` `row_by_row`; a routed rows product takes a weight narrower than a tile), first four layers on one card, performance contract, the profile build | A three-row pass 12.89 -> 12.29 ms (-4.7%): 159 -> 74 us a read, eight reads. One-row step 8.15 ms, unchanged (it does not take the path) |
 | 2026-12-24 | `1798096130` against `1798097154`; 1,024-row chunks `1798097378`, `1798097608` (main) against `1798097493`; gate step280 (card 1, 7 of 7) | A residency plan holds a row on readers of each group of units that reads it alike, not only a row every unit reads (`Tensor::grouped_rows`), Qwen4's first four layers on one card, performance contract, the profile build | A three-row pass 16.44 -> 12.89 ms (-21.6%): the pack of each routed `down`'s rows 896-916 -> 15-16 us. One-row step 8.18 -> 8.15 and 1,024-row chunks 77.54 / 77.56 -> 77.55 ms, unchanged. Bit for bit |
 | 2026-12-21 | `1797865130`, `1797866103` (A, main `0f0e1da1`) against `1797865499`, `1797865869` (B); gates step305 (four layers), step12_mnist on B (card 0); screen profiles `1797860459`, `1797861887` (A) | Integer and Boolean `expand`s are broadcast views, as F32's were (`burn_tt` `broadcast_view`): an element-wise op reads the tensor it repeats as the kernel's row, column or block, any other consumer copies as before. Qwen4's first four layers, cache 9,216, 1,024-row chunks, performance contract: the gated delta rule's causal masks (`[1, 1, 32, 32]` over `[1, h, 32, 32]`) read as blocks, and the cache's chunk mask (`[1, len]` against `[c, 1]`) copies only its row. Predicted from A's own spans of the copies removed: -6.1 ms a chunk (-2.9%), whole model -26 ms of 1,512 (-1.7%) | 8,192-token prefill 1,873.9 -> 1,813.5 ms (**-3.2%**, p10 -3.3%); decode 8.900 -> 8.697 ms (**-2.2%**, not predicted: the step trace runs 23 fewer ops, 388 -> 365, the position mask's one-row `[1, len]` copies); the same tokens |
 | 2026-12-22 | `1797909378`, `1797909811` against `1797909523`, `1797909667` (card 0) | L1 dataflow 1B, what the residency region leaves out kept below it in each op's own room (`9640e9a2`, `TT_RESIDENCY_BELOW=1`, one binary), Qwen4's first four layers on one card, 1,024-row chunks at a cache of 9,216, pinned blocks | 8,192-token prefill -0.31% (1,318.5 -> 1,314.4 ms, A 1,317.1 / 1,319.9, B 1,314.2 / 1,314.7), decode 8.455 -> 8.476 ms (flat); tokens identical. Predicted -2.0%; under the 1% kill line, deleted ([failed-approaches.md](failed-approaches.md)) |
 | 2026-12-20 | `1797794773` (sums off), `1797795006`, `1797796284` (on, 256 rows), `1797795253`, `1797796530` (on, 512), `1797796266` (an entry alone) (card 0, `profile` build) | The profile mode's sums of what the mover does, Qwen4's first four layers: they cost +0.05% of a chunk, +0.12% more with the sum for a busy command register. Scaled to one card's twenty layers, 216.5 ms for every further 256 rows against 210 measured (+3%). Of a 256-row chunk of about 402 ms the mover spends 201 issuing moves and 0.6 finding the command register busy. Alone on an idle card an entry costs (cycles, profiled mover, in no sum): read 396-398 at 64 to 4,160 bytes, L1 read 353, copy 228, credit 251, result slot released 308, wait 196. Between two ops alike the gate's median gap is 326 cycles, 0.24 us an op | None: a measurement |
-| 2026-12-20 | `1797757315`, `1797757643` against `1797757424`, `1797757534` (card 0) | Planned residency puts back what its fit left out where it still fits (`7b1915b0`), Qwen4's first four layers on one card, 256-row chunks at a cache of 8,448 ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md)) | 8,192-token prefill -1.17% (4,490 -> 4,437 ms), decode -0.28%, the same tokens; no whole-model run |
+| 2026-12-20 | `1797757315`, `1797757643` against `1797757424`, `1797757534` (card 0) | Planned residency puts back what its fit left out where it still fits (`7b1915b0`), Qwen4's first four layers on one card, 256-row chunks at a cache of 8,448 ([planned-l1-residency.md](../guide/l1-residency.md)) | 8,192-token prefill -1.17% (4,490 -> 4,437 ms), decode -0.28%, the same tokens; no whole-model run |
 | 2026-12-20 | `1797756559`, `1797757163` against `1797756760`, `1797756961` (cards 0 and 1) | A chunk's host rows made while the chunk before it runs (`0f00e059`), Qwen4's first four layers on two cards, 256-row chunks at a cache of 8,448 | 8,192-token prefill -6.7% (4,134 -> 3,856 ms: 8.7 ms a chunk, whatever the number of layers), decode level, the same tokens |
-| 2026-12-19 | `1797704771` (timing), `1797704822` (multicast probe), `1797704693` (controls) (card 0, `all` job, `perrun/chain` `54c9817f`) | Persistent chain, handoff design 2 (gather to root) and 2b (by grid row, then root) ([per-run-overhead.md](../plans/per-run-overhead.md) §12.7), same chain and contract, bits equal to today's trace in every form: today's trace 171.0 us; design 2 up front **85.9** (handoff 6.99 us a hop: gather 4.73, row multicast and release 2.26), streamed **124.9** (1.37x today, within 1.3x of the 106 us bytes term; handoff past compute 1.62); 2b 91.2 / 127.7. Design 1's multicasts serialise linearly: 2.96 us a round for one sender, 233.4 for 72 (x78.7) | None (experiment) |
+| 2026-12-19 | `1797704771` (timing), `1797704822` (multicast probe), `1797704693` (controls) (card 0, `all` job, `perrun/chain` `54c9817f`) | Persistent chain, handoff design 2 (gather to root) and 2b (by grid row, then root) ([per-run-overhead.md](streaming-dataflow-architecture.md#barriers) §12.7), same chain and contract, bits equal to today's trace in every form: today's trace 171.0 us; design 2 up front **85.9** (handoff 6.99 us a hop: gather 4.73, row multicast and release 2.26), streamed **124.9** (1.37x today, within 1.3x of the 106 us bytes term; handoff past compute 1.62); 2b 91.2 / 127.7. Design 1's multicasts serialise linearly: 2.96 us a round for one sender, 233.4 for 72 (x78.7) | None (experiment) |
 | 2026-12-19 | `1797692455` against `1797665929` (two cards); profile `1797668322`; gates silicon_tp_inkling BFP8 (both), step332 (ttsim) | Inkling 2 Mini's traced lengths rounded to whole flash blocks of 256 (`18e2c882`; cache 8,320 -> 8,448), BFP8, 128-row chunks, performance contract: prefill 8,192 tokens 81.12 -> 73.32 s (-9.6%), 1,016 -9.9%; decode -0.5% | Inkling prefill at 8k |
 | 2026-12-19 | `1797687268` against `1797665929` (two cards); profile `1797655780`; gates step278 + trace_footprint (card 0), silicon_tp_inkling (both) | Inkling 2 Mini's BF16 embedding table and head kept BF16 on the device (`f1987b3e`), BFP8, 128-row chunks at cache 8,320, performance contract: decode 57.75 -> 56.00 ms (-3.0%), prefill flat | Inkling decode over two cards |
 | 2026-12-19 | `1797682641` against `1797665929` (two cards); profile `1797668322`; gates step350 / step278 (card 0), silicon_tp_inkling (both) | A grouped product's page on one unit with its `A` held (`9e9849a0`), Inkling 2 Mini, BFP8, 128-row chunks at cache 8,320, performance contract: prefill 8,192 tokens 81.12 -> 73.22 s (-9.7%), 1,016 -9.6%; decode -0.2% | Inkling prefill at 8k |
-| 2026-12-19 | `1797692246` (timing), `1797692193` (control) (card 0, `all` job, `perrun/chain` `67f16ca3`) | Persistent weight-stream chain, first measure ([per-run-overhead.md](../plans/per-run-overhead.md) §12.4-12.6): 8 dependent one-row products, 2304², BF16 x BFP8, HiFi2, 72 units, performance contract, bits equal to today's trace in every form. Today's trace 171.1 us a chain (21.4 a hop, 8 runs); one launch up front 1,701 / streamed 1,706; pairs with credits 1,724; compute only up front **30.5** (3.8 a hop), streamed **112.4** (bytes term 106: ~425 GB/s); the up-front load 180 us (265 GB/s). The multicast-per-unit handoff costs ~200 us a hop (72 overlapping path-reserved multicasts a hop); a gather-to-root handoff follows before any verdict | None (experiment) |
+| 2026-12-19 | `1797692246` (timing), `1797692193` (control) (card 0, `all` job, `perrun/chain` `67f16ca3`) | Persistent weight-stream chain, first measure ([per-run-overhead.md](streaming-dataflow-architecture.md#barriers) §12.4-12.6): 8 dependent one-row products, 2304², BF16 x BFP8, HiFi2, 72 units, performance contract, bits equal to today's trace in every form. Today's trace 171.1 us a chain (21.4 a hop, 8 runs); one launch up front 1,701 / streamed 1,706; pairs with credits 1,724; compute only up front **30.5** (3.8 a hop), streamed **112.4** (bytes term 106: ~425 GB/s); the up-front load 180 us (265 GB/s). The multicast-per-unit handoff costs ~200 us a hop (72 overlapping path-reserved multicasts a hop); a gather-to-root handoff follows before any verdict | None (experiment) |
 | 2026-12-17 | `1797524959` against `1797486194` (card 0, `sort-spread`); profile `1797524429`; gates `1797524716` (step305 QSA), step279 / step136 on card 0 | Qwen4's QSA top-k sort one op a stage, a stage's passes on as many units as it has (`d8ff868`), four layers, 8,192 cache, chunks of 16, performance contract: decode after 8,000 tokens 18.14 -> 11.68 ms (-35.6%), prefill 25.07 -> 21.71 s (-13.4%), decode at 64 unchanged (8.81 / 8.78). Found by the dummy device's fit (`plan-fit` costing ops no replay measured from the replays' walls: ~2.15 ms a sort) and the profile mode's unit-0 spans (`103e6472`: the chunk's three sorts measured at 2.51 ms each). A/B, single prefill sample; same bits. | Qwen4 row |
-| 2026-12-17 | `1797463477`, `1797464271`, `1797465109`, `1797465891`, `1797472780`; gates `1797466694`, `1797470365` (cards 0 and 1, `qwen4-router`) | Qwen4 chunkwise (WY) delta rule composed of Burn ops ([plan](../plans/qwen4-loop.md) 6.13a), performance contract, two cards, 16-row chunks, A = the token op (`e457027`): blocks of 16 prefill 8,000 / 3,968 / 1,024 tokens -10.8% / -13.5% / -14.2% (188.78 / 71.70 / 17.57 s) but PCC 0.987045 under its 0.98734 floor; blocks of 4 (`91db4b1`) PCC 0.991374, prefill 247.61 s (+17.0%). Killed; the token op stays (211.60 s). Cause on ttsim: the Matrix Unit's group adder against `T = (I + A)^-1` of alike keys at blocks of 8 or more. | None (the token op's numbers stand) |
-| 2026-12-16 | `1797438293`, `1797439108`, `1797439975`, `1797440834`, `1797441802`; `1797443466`, `1797444257`, `1797445101`; gates `1797435093`, `1797437794`, `1797443050`, `1797445957` (cards 0 and 1, `qwen4-router`) | Qwen4 QSA pooled-key cache ([plan](../plans/qwen4-loop.md) 6.12), performance contract, two cards: each attention layer keeps its group keys as cache state, written by the pass that completes them, in place of a pool of the whole prefix each pass. As specified (`0fe8d06`) decode -16.2% / -15.2% after 3,968 / 8,000 tokens, but the short step +1.0-1.5% (the guard, 0.5%); kept as the fallback (`a6d2d61`): only selecting passes write groups, the generator catches the cache up once before the first. Decode **94.75 / 159.58 ms** (from 113.21 / 188.34), short step 59.39 against 59.45, prefill -2.3% / -9.1%; `Chunk{16, 8192}` now fits: 8,000-token prefill 211.6 s against 307.0 s (-31%). Fixed on the way: a capture refused for room retried spread when packing cannot make the run (`0fe8d06`). | Qwen4 long-context decode and prefill |
-| 2026-12-10 | `1796919699`, `1796920039`, `1796920294`, `1796920567`, `1796920784`, `1796920943`; profiles `1796921144`, `1796922099` (cards 0 and 1, `inkling-loop` `20d5481`) | Inkling 2 Mini stall dossier after the loop's stop rule ([plan](../plans/inkling-loop.md) 1.7), performance contract: step 64.087 one card BFP4 / 69.276 two BFP8; weights free -10.38 (-16.2%) / -13.59 (-19.6%); small element-wise ops free -8.96 (-14.0%) / -8.27 (-11.9%); 53.7 / 55.7 ms is not the weight stream, and of it host edges <0.4 ms, exchanges 0.17, unit imbalance 1.2: the rest is ~3,100 ops a step at ~18 us (barrier and control 29.7% / 27.8% of spans). Dispatch density is the first co-design contract | none (probes, timing only) |
-| 2026-12-05 | `1796430918`; `1796433171`, `1796434790`, `1796446713`; `1796436451`; `1796438444` (cards 0 and 1, `qwen4-35b`) | Qwen4-35B-A3B on two cards ([plan](../plans/qwen4-35b-a3b.md) phase 5), performance contract, BFP8 experts dealt by id, traced on `TtBackend`: four layers on two cards bit for bit their one-card oracle (309 s); all 40 layers **81.9-82.0 ms** a decode step (median of 31; `1796446713` the same to the digit), prompts 1.6-1.9 s, top-1 94.53% / top-5 100% against HuggingFace, PCC 0.993082 against burn-flex's emulation; the reference contract's arithmetic on the same stored values 0.992340 (the floor's baseline: routing near-ties, [operating notes](silicon-operating-notes.md#qwen4-35b-a3b-on-two-cards-gddr-the-caches-placement-and-the-distance-from-burn-flex-2026-12-05-cards-0-and-1)). One card, first four layers (`step305_qwen4`): 13.1 ms a step traced, 523 ms a token eager under the reference contract | New row: Qwen4-35B-A3B on two cards |
-| 2026-12-01 | `1796090854`, `1796091605` (profiles); `1796095852`, `1796096354`, `1796096858`, `1796097385` (ABBA); `1796093845`, `1796095055`, `1796098245`, `1796099447` (gates) (cards 0 and 1, `tp-inkling`) | T5's index window in the B mover (experts dealt by expert read only a card's own; `GATHER_INDEXED` windows, zero-filled `B` in L1): profiled first, the step bound by op count (~3,700 ops a card, ~21 us each; routed products 1.32x an op for 1.89x the bytes). ABBA, Inkling BFP8 on two cards, `Tt`, performance contract: **window 92.78 / 92.85 ms against the remap's 91.04 / 90.98 (+1.8 ms)**, predicted -2 to -4, kill below 1.5 ms gain: **killed**, deleted. Multi-slot fills: BFP4 `TtBackend` 106.91 against 105.63, BFP8 `Tt` wrong (not found). `step280` 3/3, `step12_mnist` 8/8 with it ([plan](../plans/tensor-parallelism.md) T5; [failed-approaches](failed-approaches.md)) | None: the T5 row stands at 90.75 |
-| 2026-12-01 | `1796083701`; `1796084511`; `1796082469` (cards 0 and 1, `tp-inkling` `1d68380`) | T5, Inkling 2 Mini on two cards, first form (experts dealt by id as `[E0..63, Z]` / `[E64..127, Z]`, each card's routed `down` a `K` half summed card 0's first, the rest replicated), performance contract, traced: **BFP8 experts on `Tt` 90.75 ms** a step (median of 31) against one card's BFP4 on `Tt` 79.70 (`inkling_traced_generation`, the same day): +13.9%, predicted ~87 (80-95), kill above 110: kept. Quality with BFP8: top-1 99.22%, top-5 100% against HuggingFace, PCC 0.999372 (least 0.9919) against burn-flex's emulated BFP8 model. BFP4 on two cards on `TtBackend` 105.63 ms, its one-card oracle 107.80, every teacher-forced logit row bit for bit. Load ~280 s a run, traces 200-370 s. On `Tt` the oracle differs from two cards (the prelude probe `1796081890`/`1796082099`: a context-dependent sigmoid fusion) ([plan](../plans/tensor-parallelism.md) T5) | New row: Inkling on two cards, BFP8 |
-| 2026-11-30 | `1796074546`, `1796074769`, `1796074937`, `1796075104`, `1796075330`; pre-merge `1796075561`, `1796075729`, `1796075989` (cards 0 and 1, `0356146` and `0ca26bc`) | tp-mesh merged with main (G2.1/G2.2 chain fusion), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, ABBA: **two cards 7.272 / 7.333 ms**, one card 7.628 / 7.612 / 7.610 (**-4.2%**); one card with `TT_ROW_PARALLEL=halves` 8.614. Digests: two cards `c708b02bac699b60` = the halves oracle's; one card `15722c463ea4d37f` (both unchanged by the merge). The pre-merge tree in the same window: one card 7.642, two cards 7.280, so the merge costs nothing; the ~1% above the earlier windows' 7.19 / 7.55 is drift between windows. No element-wise graph fuses on the 1.7B under the performance contract (`fused_counts` empty); each decode step holds 49 exchanges (48 partials, the pick), as before. `silicon_tp_decode` (now metering the exchanges), `silicon_tp_gather`, `step299` 15/15 (`1796073821`); `step285` 7/7, `step12_mnist` 8/8 (`1796071078`); conformance 2,973 of 3,025, 52 expected, 0 unexpected ([plan](../plans/tensor-parallelism.md#status-2026-11-30)) | TP row: 7.30 against 7.62 on the merged tree |
-| 2026-11-30 | `1796025737`, `1796025965`, `1796026192`, `1796026418`, `1796026646`, `1796026871`; profile `1796027044` (cards 0 and 1, `b61c101`) | T4 item 16, the residual's add reading the other card's half dense (no put-back): put back 7.206 / 7.181 ms, read dense 7.215 / 7.107, compute alone 7.181; one card 7.549; every split digest `c708b02bac699b60`. -0.03 ms, predicted -0.12 to -0.2, kill below 0.08: **killed**, deleted. The put-back cost ~0.5 us inside its op (13.0 against 13.5 us), overlapped with the add's reads. **Final: two cards ~7.19 ms against one card's 7.55 (-4.8%)**, bit for bit the one-card halves oracle ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 16) | TP row: 7.19 against 7.55 |
-| 2026-11-30 | `1796022990`, `1796023220`, `1796023447`, `1796023675`, `1796023904`, `1796024132`, `1796024358`; profile `1796024528` (cards 0 and 1, `9fe72ad`) | T4 item 16 (b), the halves' sum fused into the residual add (`kind_sfpu::ADD_ADD`, bit for bit the two ops), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60`: the sum apart 7.504 / 7.466 ms, **fused 7.245 / 7.180**, compute alone 7.564 / 7.089; one card 7.555. -0.27 ms, predicted -0.15 to -0.3: kept; **two cards 4.5% faster than one**. Profile: the residual's add with the sum 13.5 us (was 22.4) ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 16) | TP row updated (7.21 against 7.555) |
-| 2026-11-30 | `1796020150`, `1796020383`, `1796020616`, `1796020846`, `1796021074`, `1796021303`, `1796021533`; profile `1796021707` (cards 0 and 1, `38d98d5`) | T4 item 16 (a), the dense pack dealt as its product (no barrier between them in a trace), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60`: own deal 7.654 / 7.785 ms (drifting up in the window), **dealt 7.522 / 7.485**, compute alone 7.714 / 7.412; one card 7.551. -0.22 ms, predicted -0.15 to -0.25: kept; **two cards slightly faster than one**. Profile: the packs merged into `o`'s and `down`'s ops (18.6 against 15.1 + 5.7 us, 36.6 against 36.0 + 7.3), the dense exchanges 4.9 / 5.7 us, the unpack, sum and add 22.4 us ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 16) | TP row updated (7.50 against 7.55) |
-| 2026-11-30 | `1796016658`, `1796016887`, `1796017117`, `1796017346`, `1796017575`, `1796017801`, `1796018030`; profile `1796018200` (cards 0 and 1, `9197ea5`) | T4 item 15 lever 3, dense partial rows, the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60` (the oracle's): whole tiles (`38be11c`'s step) 8.207 / 8.138 ms (12,484 KiB a sender, span 1,189.6 us); **dense 7.543 / 7.560** (394 KiB, span 157.7); compute alone 7.153 / 7.480; one card 7.562. -0.62 ms (-7.6%), predicted -0.5 to -0.9: kept; **two cards equal one card**. The pack 5.7-7.3 us an op (barrier 2.1-3.4), the unpack ~4 us inside the sum's op: ~0.5 ms a step ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) items 15, 16) | TP row updated (7.55 against 7.56) |
-| 2026-11-30 | `1796011873`, `1796012099`, `1796012327`, `1796012555`, `1796012780`, `1796013003`, `1796013230`, `1796013399`, `1796013580`, `1796013759`; profile `1796013933` (cards 0 and 1, `598b418`) | T4 item 14, the Megatron layout, the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`: columns (V2-13a) 8.485 / 8.497 ms (97 exchanges, span 1,505.5 us, digest `15722c463ea4d37f`); **Megatron 8.093 / 8.186** (49 exchanges, span 1,187.7 us, digest `c708b02bac699b60`, bit for bit its oracle); compute alone 7.085 / 7.113; one card 7.593 / 7.554; one card with `TT_ROW_PARALLEL=halves` 8.585 / 8.544 (+13%, Megatron's digest). -0.35 ms (-4.1%), predicted -0.03 to -0.44: kept, the only layout (v1 and the columns layout deleted); one card keeps its default. Profile: card 0's replay 8,022 us, products 3,295 at 349 GB/s; `o` 64 units 15.0 us (no gain), `down` 64 units 33 us (~285 GB/s, read-bound), the halves' sum with the residual add 17 us twice a layer; the exchanges ~26 us each, the long wait alternating between the cards, the senders' span ~24 us each (256 KiB at ~11 GB/s) ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) items 14, 15) | TP row updated (8.14 against 7.57) |
-| 2026-11-30 | `1796009645` (meter); profiles `1796009724`, `1796010133`, `1796010512`, `1796010914` (card 0, `f89091d`) | T4 item 13d, a decode unit's GDDR read rate: **set by the entry size, not the queue depth** (~0.33 us an entry at any size or cap): 1,152 B 3.0-3.5 GB/s a unit at caps 1-8 (120 units 335-409 card-wide), 4,608 B 10-14 (64 units 420-484), 16 KiB 25-45 (32 units 410-470), 64 KiB 25-56 (32 units 440-470); R1 fires. One card's `Step(64)` replay 7,649 us (products 5,063 at 404 GB/s, barriers 1,635, weights at 264 GB/s); `TT_PROBE_STREAM=skip` 5,355 (barriers 986): the weight reads ~2.3 ms of the step; `TT_STREAM_CAP_BF16=8` 7,587 (-0.8%, noise), `TT_PREFETCH_CAP=4` 8,095 (+5.8%): deeper queues lose or do nothing (failed-approaches row). Multi-tile entries for streamed products bounded as item 13e ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) 13d, 13e) | new unit-read row |
-| 2026-11-30 | `1796007707`, `1796007883`, `1796008107`, `1796008329`, `1796008552`, `1796008779`; profile `1796008950` (cards 0 and 1, `c1e76a4`) | T4 item 13a, one product per projection a card: the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every V2 digest `15722c463ea4d37f`: one card 7.586 / 7.553 ms, split (V2) 8.386 / 8.359 (exchange span 1,502.7 / 1,499.9 us), compute alone (N) 7.091 / 7.008. Against `ff4af98`: V2 -0.96, N -0.94 ms (predicted -1.2, kill below 0.6): **kept**. Profiled N: replay 6,876 us, products 3,363 at 340 GB/s (was 4,527 at 258); `qkv` one product on 96 units 22.3 / 25.5 us (was 41.6), `gate\|up` one on 120 units 29.3 (was 61.8); `o` 12.9 and `down` 32.8 us on 32 units. `silicon_tp_decode`, `step299` 7/7; conformance (ttsim) 2,973 of 3,025, 52 expected, 0 unexpected ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) 13a) | TP row updated (8.37 against 7.57: still slower than one card) |
-| 2026-11-30 | `1796001245`, `1796001415`, `1796001639`, `1796001861`, `1796002082`, `1796002306`, `1796002475`, `1796002707`; profiles `1796002935`, `1796003511`, `1796005006` (cards 0 and 1) | T4 item 12's meter at `ff4af98`, the 1.7B traced decode step, performance contract, digest `15722c463ea4d37f` on every real arm: one card 7.563 / 7.551 ms, split (V2, HEAD) 9.211 / 9.459, compute alone (`TT_TP_EXCHANGES=none`) 8.017 / 7.953, V1 11.430, V1 compute alone 7.825. The exchanges ~1.48 ms a step on card 0 (NoC-in 446, wire 236, remote 737 us). **The compute did not halve** (predicted 5.6-5.9): a card's products 4,527 us for half the bytes (258 GB/s) against one card's 5,064 (404 GB/s): half-width products on fewer units, `qkv` / `gate\|up` as 3 / 2 products a card, fixed costs per product. `silicon_tp_decode` 4/4 ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 13) | TP row updated (still slower than one card) |
-| 2026-11-30 | `1795996025`, `1795996200`, `1795996432`, `1795996666`, `1795996899`, `1795997131` (cards 0 and 1) | T4 ABBA at `4a316d0`: the 1.7B's traced decode step, performance contract, bit for bit (digest `15722c463ea4d37f`): one card ~7.63 ms, v1 (every product gathered) ~11.32, part 1 (results held split) ~10.00; prefill 14.7 / 21.9 / 19.3 ms. v1 predicted 6.9-7.3: missed by ~4 ms; two cards ~31% slower than one; kill criterion 2 fails. Decomposition next ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split)) | none (a regression against one card, not shipped as a default) |
+| 2026-12-17 | `1797463477`, `1797464271`, `1797465109`, `1797465891`, `1797472780`; gates `1797466694`, `1797470365` (cards 0 and 1, `qwen4-router`) | Qwen4 chunkwise (WY) delta rule composed of Burn ops ([plan](../../crates/tt-models/src/qwen4/README.md) 6.13a), performance contract, two cards, 16-row chunks, A = the token op (`e457027`): blocks of 16 prefill 8,000 / 3,968 / 1,024 tokens -10.8% / -13.5% / -14.2% (188.78 / 71.70 / 17.57 s) but PCC 0.987045 under its 0.98734 floor; blocks of 4 (`91db4b1`) PCC 0.991374, prefill 247.61 s (+17.0%). Killed; the token op stays (211.60 s). Cause on ttsim: the Matrix Unit's group adder against `T = (I + A)^-1` of alike keys at blocks of 8 or more. | None (the token op's numbers stand) |
+| 2026-12-16 | `1797438293`, `1797439108`, `1797439975`, `1797440834`, `1797441802`; `1797443466`, `1797444257`, `1797445101`; gates `1797435093`, `1797437794`, `1797443050`, `1797445957` (cards 0 and 1, `qwen4-router`) | Qwen4 QSA pooled-key cache ([plan](../../crates/tt-models/src/qwen4/README.md) 6.12), performance contract, two cards: each attention layer keeps its group keys as cache state, written by the pass that completes them, in place of a pool of the whole prefix each pass. As specified (`0fe8d06`) decode -16.2% / -15.2% after 3,968 / 8,000 tokens, but the short step +1.0-1.5% (the guard, 0.5%); kept as the fallback (`a6d2d61`): only selecting passes write groups, the generator catches the cache up once before the first. Decode **94.75 / 159.58 ms** (from 113.21 / 188.34), short step 59.39 against 59.45, prefill -2.3% / -9.1%; `Chunk{16, 8192}` now fits: 8,000-token prefill 211.6 s against 307.0 s (-31%). Fixed on the way: a capture refused for room retried spread when packing cannot make the run (`0fe8d06`). | Qwen4 long-context decode and prefill |
+| 2026-12-10 | `1796919699`, `1796920039`, `1796920294`, `1796920567`, `1796920784`, `1796920943`; profiles `1796921144`, `1796922099` (cards 0 and 1, `inkling-loop` `20d5481`) | Inkling 2 Mini stall dossier after the loop's stop rule ([plan](#inkling-codesign-loopmd) 1.7), performance contract: step 64.087 one card BFP4 / 69.276 two BFP8; weights free -10.38 (-16.2%) / -13.59 (-19.6%); small element-wise ops free -8.96 (-14.0%) / -8.27 (-11.9%); 53.7 / 55.7 ms is not the weight stream, and of it host edges <0.4 ms, exchanges 0.17, unit imbalance 1.2: the rest is ~3,100 ops a step at ~18 us (barrier and control 29.7% / 27.8% of spans). Dispatch density is the first co-design contract | none (probes, timing only) |
+| 2026-12-05 | `1796430918`; `1796433171`, `1796434790`, `1796446713`; `1796436451`; `1796438444` (cards 0 and 1, `qwen4-35b`) | Qwen4-35B-A3B on two cards ([plan](../../crates/tt-models/src/qwen4/README.md) phase 5), performance contract, BFP8 experts dealt by id, traced on `TtBackend`: four layers on two cards bit for bit their one-card oracle (309 s); all 40 layers **81.9-82.0 ms** a decode step (median of 31; `1796446713` the same to the digit), prompts 1.6-1.9 s, top-1 94.53% / top-5 100% against HuggingFace, PCC 0.993082 against burn-flex's emulation; the reference contract's arithmetic on the same stored values 0.992340 (the floor's baseline: routing near-ties, [operating notes](../../crates/tt-models/src/qwen4/README.md)). One card, first four layers (`step305_qwen4`): 13.1 ms a step traced, 523 ms a token eager under the reference contract | New row: Qwen4-35B-A3B on two cards |
+| 2026-12-01 | `1796090854`, `1796091605` (profiles); `1796095852`, `1796096354`, `1796096858`, `1796097385` (ABBA); `1796093845`, `1796095055`, `1796098245`, `1796099447` (gates) (cards 0 and 1, `tp-inkling`) | T5's index window in the B mover (experts dealt by expert read only a card's own; `GATHER_INDEXED` windows, zero-filled `B` in L1): profiled first, the step bound by op count (~3,700 ops a card, ~21 us each; routed products 1.32x an op for 1.89x the bytes). ABBA, Inkling BFP8 on two cards, `Tt`, performance contract: **window 92.78 / 92.85 ms against the remap's 91.04 / 90.98 (+1.8 ms)**, predicted -2 to -4, kill below 1.5 ms gain: **killed**, deleted. Multi-slot fills: BFP4 `TtBackend` 106.91 against 105.63, BFP8 `Tt` wrong (not found). `step280` 3/3, `step12_mnist` 8/8 with it ([plan](../guide/multi-card.md#tensor-parallelism) T5; [failed-approaches](failed-approaches.md)) | None: the T5 row stands at 90.75 |
+| 2026-12-01 | `1796083701`; `1796084511`; `1796082469` (cards 0 and 1, `tp-inkling` `1d68380`) | T5, Inkling 2 Mini on two cards, first form (experts dealt by id as `[E0..63, Z]` / `[E64..127, Z]`, each card's routed `down` a `K` half summed card 0's first, the rest replicated), performance contract, traced: **BFP8 experts on `Tt` 90.75 ms** a step (median of 31) against one card's BFP4 on `Tt` 79.70 (`inkling_traced_generation`, the same day): +13.9%, predicted ~87 (80-95), kill above 110: kept. Quality with BFP8: top-1 99.22%, top-5 100% against HuggingFace, PCC 0.999372 (least 0.9919) against burn-flex's emulated BFP8 model. BFP4 on two cards on `TtBackend` 105.63 ms, its one-card oracle 107.80, every teacher-forced logit row bit for bit. Load ~280 s a run, traces 200-370 s. On `Tt` the oracle differs from two cards (the prelude probe `1796081890`/`1796082099`: a context-dependent sigmoid fusion) ([plan](../guide/multi-card.md#tensor-parallelism) T5) | New row: Inkling on two cards, BFP8 |
+| 2026-11-30 | `1796074546`, `1796074769`, `1796074937`, `1796075104`, `1796075330`; pre-merge `1796075561`, `1796075729`, `1796075989` (cards 0 and 1, `0356146` and `0ca26bc`) | tp-mesh merged with main (G2.1/G2.2 chain fusion), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, ABBA: **two cards 7.272 / 7.333 ms**, one card 7.628 / 7.612 / 7.610 (**-4.2%**); one card with `TT_ROW_PARALLEL=halves` 8.614. Digests: two cards `c708b02bac699b60` = the halves oracle's; one card `15722c463ea4d37f` (both unchanged by the merge). The pre-merge tree in the same window: one card 7.642, two cards 7.280, so the merge costs nothing; the ~1% above the earlier windows' 7.19 / 7.55 is drift between windows. No element-wise graph fuses on the 1.7B under the performance contract (`fused_counts` empty); each decode step holds 49 exchanges (48 partials, the pick), as before. `silicon_tp_decode` (now metering the exchanges), `silicon_tp_gather`, `step299` 15/15 (`1796073821`); `step285` 7/7, `step12_mnist` 8/8 (`1796071078`); conformance 2,973 of 3,025, 52 expected, 0 unexpected ([plan](../guide/multi-card.md#tensor-parallelism)) | TP row: 7.30 against 7.62 on the merged tree |
+| 2026-11-30 | `1796025737`, `1796025965`, `1796026192`, `1796026418`, `1796026646`, `1796026871`; profile `1796027044` (cards 0 and 1, `b61c101`) | T4 item 16, the residual's add reading the other card's half dense (no put-back): put back 7.206 / 7.181 ms, read dense 7.215 / 7.107, compute alone 7.181; one card 7.549; every split digest `c708b02bac699b60`. -0.03 ms, predicted -0.12 to -0.2, kill below 0.08: **killed**, deleted. The put-back cost ~0.5 us inside its op (13.0 against 13.5 us), overlapped with the add's reads. **Final: two cards ~7.19 ms against one card's 7.55 (-4.8%)**, bit for bit the one-card halves oracle ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) item 16) | TP row: 7.19 against 7.55 |
+| 2026-11-30 | `1796022990`, `1796023220`, `1796023447`, `1796023675`, `1796023904`, `1796024132`, `1796024358`; profile `1796024528` (cards 0 and 1, `9fe72ad`) | T4 item 16 (b), the halves' sum fused into the residual add (`kind_sfpu::ADD_ADD`, bit for bit the two ops), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60`: the sum apart 7.504 / 7.466 ms, **fused 7.245 / 7.180**, compute alone 7.564 / 7.089; one card 7.555. -0.27 ms, predicted -0.15 to -0.3: kept; **two cards 4.5% faster than one**. Profile: the residual's add with the sum 13.5 us (was 22.4) ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) item 16) | TP row updated (7.21 against 7.555) |
+| 2026-11-30 | `1796020150`, `1796020383`, `1796020616`, `1796020846`, `1796021074`, `1796021303`, `1796021533`; profile `1796021707` (cards 0 and 1, `38d98d5`) | T4 item 16 (a), the dense pack dealt as its product (no barrier between them in a trace), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60`: own deal 7.654 / 7.785 ms (drifting up in the window), **dealt 7.522 / 7.485**, compute alone 7.714 / 7.412; one card 7.551. -0.22 ms, predicted -0.15 to -0.25: kept; **two cards slightly faster than one**. Profile: the packs merged into `o`'s and `down`'s ops (18.6 against 15.1 + 5.7 us, 36.6 against 36.0 + 7.3), the dense exchanges 4.9 / 5.7 us, the unpack, sum and add 22.4 us ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) item 16) | TP row updated (7.50 against 7.55) |
+| 2026-11-30 | `1796016658`, `1796016887`, `1796017117`, `1796017346`, `1796017575`, `1796017801`, `1796018030`; profile `1796018200` (cards 0 and 1, `9197ea5`) | T4 item 15 lever 3, dense partial rows, the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60` (the oracle's): whole tiles (`38be11c`'s step) 8.207 / 8.138 ms (12,484 KiB a sender, span 1,189.6 us); **dense 7.543 / 7.560** (394 KiB, span 157.7); compute alone 7.153 / 7.480; one card 7.562. -0.62 ms (-7.6%), predicted -0.5 to -0.9: kept; **two cards equal one card**. The pack 5.7-7.3 us an op (barrier 2.1-3.4), the unpack ~4 us inside the sum's op: ~0.5 ms a step ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) items 15, 16) | TP row updated (7.55 against 7.56) |
+| 2026-11-30 | `1796011873`, `1796012099`, `1796012327`, `1796012555`, `1796012780`, `1796013003`, `1796013230`, `1796013399`, `1796013580`, `1796013759`; profile `1796013933` (cards 0 and 1, `598b418`) | T4 item 14, the Megatron layout, the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`: columns (V2-13a) 8.485 / 8.497 ms (97 exchanges, span 1,505.5 us, digest `15722c463ea4d37f`); **Megatron 8.093 / 8.186** (49 exchanges, span 1,187.7 us, digest `c708b02bac699b60`, bit for bit its oracle); compute alone 7.085 / 7.113; one card 7.593 / 7.554; one card with `TT_ROW_PARALLEL=halves` 8.585 / 8.544 (+13%, Megatron's digest). -0.35 ms (-4.1%), predicted -0.03 to -0.44: kept, the only layout (v1 and the columns layout deleted); one card keeps its default. Profile: card 0's replay 8,022 us, products 3,295 at 349 GB/s; `o` 64 units 15.0 us (no gain), `down` 64 units 33 us (~285 GB/s, read-bound), the halves' sum with the residual add 17 us twice a layer; the exchanges ~26 us each, the long wait alternating between the cards, the senders' span ~24 us each (256 KiB at ~11 GB/s) ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) items 14, 15) | TP row updated (8.14 against 7.57) |
+| 2026-11-30 | `1796009645` (meter); profiles `1796009724`, `1796010133`, `1796010512`, `1796010914` (card 0, `f89091d`) | T4 item 13d, a decode unit's GDDR read rate: **set by the entry size, not the queue depth** (~0.33 us an entry at any size or cap): 1,152 B 3.0-3.5 GB/s a unit at caps 1-8 (120 units 335-409 card-wide), 4,608 B 10-14 (64 units 420-484), 16 KiB 25-45 (32 units 410-470), 64 KiB 25-56 (32 units 440-470); R1 fires. One card's `Step(64)` replay 7,649 us (products 5,063 at 404 GB/s, barriers 1,635, weights at 264 GB/s); `TT_PROBE_STREAM=skip` 5,355 (barriers 986): the weight reads ~2.3 ms of the step; `TT_STREAM_CAP_BF16=8` 7,587 (-0.8%, noise), `TT_PREFETCH_CAP=4` 8,095 (+5.8%): deeper queues lose or do nothing (failed-approaches row). Multi-tile entries for streamed products bounded as item 13e ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) 13d, 13e) | new unit-read row |
+| 2026-11-30 | `1796007707`, `1796007883`, `1796008107`, `1796008329`, `1796008552`, `1796008779`; profile `1796008950` (cards 0 and 1, `c1e76a4`) | T4 item 13a, one product per projection a card: the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every V2 digest `15722c463ea4d37f`: one card 7.586 / 7.553 ms, split (V2) 8.386 / 8.359 (exchange span 1,502.7 / 1,499.9 us), compute alone (N) 7.091 / 7.008. Against `ff4af98`: V2 -0.96, N -0.94 ms (predicted -1.2, kill below 0.6): **kept**. Profiled N: replay 6,876 us, products 3,363 at 340 GB/s (was 4,527 at 258); `qkv` one product on 96 units 22.3 / 25.5 us (was 41.6), `gate\|up` one on 120 units 29.3 (was 61.8); `o` 12.9 and `down` 32.8 us on 32 units. `silicon_tp_decode`, `step299` 7/7; conformance (ttsim) 2,973 of 3,025, 52 expected, 0 unexpected ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) 13a) | TP row updated (8.37 against 7.57: still slower than one card) |
+| 2026-11-30 | `1796001245`, `1796001415`, `1796001639`, `1796001861`, `1796002082`, `1796002306`, `1796002475`, `1796002707`; profiles `1796002935`, `1796003511`, `1796005006` (cards 0 and 1) | T4 item 12's meter at `ff4af98`, the 1.7B traced decode step, performance contract, digest `15722c463ea4d37f` on every real arm: one card 7.563 / 7.551 ms, split (V2, HEAD) 9.211 / 9.459, compute alone (`TT_TP_EXCHANGES=none`) 8.017 / 7.953, V1 11.430, V1 compute alone 7.825. The exchanges ~1.48 ms a step on card 0 (NoC-in 446, wire 236, remote 737 us). **The compute did not halve** (predicted 5.6-5.9): a card's products 4,527 us for half the bytes (258 GB/s) against one card's 5,064 (404 GB/s): half-width products on fewer units, `qkv` / `gate\|up` as 3 / 2 products a card, fixed costs per product. `silicon_tp_decode` 4/4 ([plan](../guide/multi-card.md#the-layout-and-its-exchanges) item 13) | TP row updated (still slower than one card) |
+| 2026-11-30 | `1795996025`, `1795996200`, `1795996432`, `1795996666`, `1795996899`, `1795997131` (cards 0 and 1) | T4 ABBA at `4a316d0`: the 1.7B's traced decode step, performance contract, bit for bit (digest `15722c463ea4d37f`): one card ~7.63 ms, v1 (every product gathered) ~11.32, part 1 (results held split) ~10.00; prefill 14.7 / 21.9 / 19.3 ms. v1 predicted 6.9-7.3: missed by ~4 ms; two cards ~31% slower than one; kill criterion 2 fails. Decomposition next ([plan](../guide/multi-card.md#the-layout-and-its-exchanges)) | none (a regression against one card, not shipped as a default) |
 | 2026-11-30 | `1795995944` (cards 0 and 1) | E1's small-request rate (`ping_pong_pieces`): ~430 ns a strided piece, flat over 32-256 pieces, 32 or 64 B; the row form by pieces killed ([failed-approaches](failed-approaches.md)) | new row |
-| 2026-11-29 | `silicon_tp_decode` at `7925d8e` (598 s) and `4a316d0` (484 s), cards 0 and 1 | T4: the 1.7B's decode split over two cards, v1 (every product gathered) and v2 part 1 (results held split, `silu * up` on alike splits): every logit row bit for bit one card's, tokens `[504, 3575, 282, 4649, 314, 7042, 30, 2, 198, 2, 1, 9690, 198, 2, 198, 1]`, burn-flex F32 top-1 17/17; the doubled-half control bites; the withheld gather reported 3.0 s after the park. `silicon_tp_gather` 3/3. Correctness only: the bench is staged ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split)) | none yet |
+| 2026-11-29 | `silicon_tp_decode` at `7925d8e` (598 s) and `4a316d0` (484 s), cards 0 and 1 | T4: the 1.7B's decode split over two cards, v1 (every product gathered) and v2 part 1 (results held split, `silu * up` on alike splits): every logit row bit for bit one card's, tokens `[504, 3575, 282, 4649, 314, 7042, 30, 2, 198, 2, 1, 9690, 198, 2, 198, 1]`, burn-flex F32 top-1 17/17; the doubled-half control bites; the withheld gather reported 3.0 s after the park. `silicon_tp_gather` 3/3. Correctness only: the bench is staged ([plan](../guide/multi-card.md#the-layout-and-its-exchanges)) | none yet |
 | 2026-11-29 | `tt-mnist` at `9704020` (cards 0 and 1) | The batch from a resident set (`--resident-data`): one card 1.05 ms (-4.5%), data-parallel over Ethernet 1.62 ms (-9%), ~1.29x. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `tt-mnist` at `05835e6` (cards 0 and 1) | Data-parallel over Ethernet with the W9 sync fix: MNIST 1.82 ms per 128 images (~1.23x one card's 1.12), the transformer 4.25 per 8 (~1.76x one card's 3.73). [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `1795967663`, `1795967676`, `tt-mnist` (cards 0 and 1) | Data-parallel over Ethernet, bucketed, one trace a card: MNIST 2.92 ms per 128 images, the transformer 4.45 per 8. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
@@ -769,9 +813,87 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Conversations kept in the host's memory (2026-12-25, cards 0 and 1)
+
+Every prompt's new chunks are copied to the host as they are read, and copied back when the cards have dropped them
+(`Session::slots_to_host`, `slots_from_host`; #272). Release, bytes checked.
+
+- 1.11 GB on card 0 goes to the host at 5.7-5.9 GB/s and comes back at 5.4-5.5; the first trip, into fresh memory, 1.6
+  GB/s (`1798180428`).
+- Qwen4 over both cards, performance contract, one run (`1798190465`): 1,024 positions back in 0.02 s, and the first token
+  of a 1,398-token prompt 0.76 s later, against 2.32 s read from its start. Longer conversations are not timed.
+
+## Traces share their scratch: two Qwen4 slots of 131,072 positions (2026-12-25, cards 0 and 1)
+
+`Session::set_scratch_sharing` ([long-context.md](../guide/traced-execution.md#working-gddr) 1.G, G4), on for `TracedInference` and the pair's traces.
+
+- **GDDR**, Qwen4's first four layers as two stages on dummy cards, two slots of 131,072 positions, release, `TT_SCRATCH_SHARING` 0 / 1:
+  the second card has **23.55 / 24.95 GB** free after the build, the first 29.71 / 30.18. The second's two chunk traces take
+  3.23 / 2.01 GB. No capture was refused for what outlived it.
+- **The whole model** (`tt-serve --context 131072 --slots 2`, merged tree `a8af9312`, one run, over HTTP, greedy, 400 tokens a short prompt):
+  without sharing it ended after 789 s, out of GDDR on the second card; with it, it serves. Alone 55.4, 46.8 and 62.4 ms a token;
+  two users 71.2 and 59.0; three 76.4, 58.9 and 63.6, the third's first text after 27.6 s. A 100,057-token prompt: first text 50.4 s
+  alone, 77.5 beside a reply, which runs at 114.7 ms a token meanwhile. Two conversations of 100,377 and 100,134 tokens go on
+  at once, first text after 2.5 and 1.3 s. Every reply compared with the one it is alone is the same.
+- Loaded in 86.6 s, traces built in 994.0 (a first start of this build: nothing kept from an earlier one).
+- **Speed is unchanged** (card 1, release, Qwen4's first four layers, 9,216 positions, chunks of 256 and 1,024, pinned blocks, performance
+  contract, `TT_SCRATCH_SHARING` 1 / 0 / 0 / 1; runs `1798186464`, `1798186515`, `1798186575`, `1798186626`): a decode step 7.958 / 7.970 /
+  7.957 / 7.936 ms, a prefill of 8,192 tokens 680.3 / 680.7 / 679.9 / 679.8 ms. GDDR free after the build 27.57 GB shared, 27.23 not.
+- **Models with sharing on, card 0**: SmolLM2-1.7B and Qwen3.5-4B traced against eager and burn-flex, SmolLM2 at its native 8,192
+  positions too: all pass (`1798186465`, `1798187672`).
+- Not measured: the GDDR left at 131,072 positions.
+
+## Qwen4-35B-A3B: two conversations at once on the pipeline (2026-12-25, cards 0 and 1)
+
+`TracedPipeline::with_slots` (`--slots`): each conversation has its own caches and its own traces of a step, a round and a
+guess, and one's pass through the second stage runs beside another's through the first
+([layer-pipeline.md](../guide/multi-card.md#layer-pipeline)). `silicon_pipeline_qwen4::the_whole_model_in_two_slots_decodes_as_each_alone`
+(`1798165537`): 40 layers, 4,096 positions, two tokens guessed a round, `TtBackend`, performance contract; prompts of 2,600,
+700 and 300 tokens, 64 tokens each, one run. ms a token, the first four calls of each run left out:
+
+| conversations | greedy: alone | greedy: each of the two | the two together | drawn: alone | drawn: each of the two | the two together |
+|---|--:|--:|--:|--:|--:|--:|
+| 0 and 1 | 50.03, 46.79 | 55.36 | 27.68 | 53.01, 54.61 | 61.74 | 30.87 |
+| 1 and 2 | 46.79, 50.98 | 53.74 | 26.87 | 54.61, 58.55 | 65.41 | 32.71 |
+| 2 and 0 | 50.98, 50.03 | 57.03 | 28.52 | 58.55, 53.01 | 64.59 | 32.30 |
+
+- Every reply is the one its conversation gets alone, greedy and drawn.
+- **Overlap costs nothing on either card.** Medians: the first stage 42.3 ms and the second 43.4 at once, in 43.8 ms; alone, 41.8
+  and 43.0. With the guesses (9.9 ms, the second card only) a beat is 54 ms, one conversation's round; alone a round is 96 ms.
+  The first card is idle for the guesses.
+- **Going from one conversation's traces to another's is free where all of them were captured before the chunks'.** A probe
+  that captured one whole set after another (steps, rounds and chunks, then the next's) took 128.9 ms a round in turn against
+  96.4 for either alone (`1798162112`), with every program shared and none put back; its cause was not found, and this order of capture does
+  not have it.
+- A prompt's copy into its slot: 63-160 ms (300 to 2,600 tokens). A slot's traces: 0.19 GB on the first card, 0.22 on the second.
+- **Prompts read in the slot's own cache** (`65e37e36`, merged with main at `27228c7c`), so no copy and no cache beside the slots':
+  the same gates pass (`1798173548` four layers, `1798173624` the whole model, `1798174093` served to two users, `1798174835` to one).
+  Greedy, ms a token: 46.8-50.8 alone, 54.0-57.2 for each of two; drawn, 53.6-59.1 and 62.0-65.8. Both stages at once 43.8 ms,
+  the guesses 9.9. GDDR free after the build at 4,096 positions: 9.68 GB on the first card, 7.64 on the second.
+- **Served at 65,536 positions with two slots** (`tt-serve` at `27228c7c`, `users.py`, one run, over HTTP, greedy, 400 tokens a short
+  prompt): alone 45.2, 38.2 and 50.9 ms a token; two users 73.2 and 62.3, the first reply waiting 1.8 s once for the second's prompt;
+  three users 85.2, 65.4 and 56.8, the third's first text after 30.7 s, when a slot is free. A 50,057-token prompt: first text 23.5 s
+  alone, 46.1 beside a reply, which runs at 95.1 ms a token meanwhile. Two conversations of 50,377 tokens go on at once, first text after
+  2.8 and 1.7 s. Every reply is the one it is alone. Loaded in 130.1 s, traces built in 531.5.
+- **Two slots of 131,072 positions did not fit** (`tt-serve --context 131072 --slots 2`; they do since traces share their scratch, above): the second card ran out in the capture of a
+  slot's chunk, 1.1-1.5 MB a channel left.
+- Served (`silicon_serve::qwen4_serves_two_users_on_two_cards`, 9,216 positions, chunks of 64, 256 and 1,024, one run each): four
+  replies asked for at once, 925 tokens, each the one it is alone, and so beside a long prompt. **22.95 s** (40.3 tokens a second;
+  43-50 ms a token each of two at once, 38-44 alone) with each step captured for every slot in turn (`1798202616`), 35.96 s before
+  (`1798174093`, 70-82 ms, the same block choices, builds running on the host) and 25.45 s with prompts read apart (`1798165948`).
+  - **Why it was slow**: captured a slot after a slot, the second slot's steps did not find the first's programs in place where a
+    capture had been refused as scattered and taken again in cleared caches. Decoded in turn, the second card then put
+    10.7-12.7 MB of programs back a call, against 0.06 for one user; now 0.11, what the two put back alone (whole model on dummy
+    cards, those block choices). Gate: `plan_models::qwen4_slots_in_turn_put_back_what_one_does`, which fails on the old order.
+  - The served figures at 65,536 positions above are from before this.
+  - **At 131,072 positions it gains nothing** (live server, both cards, with the shared scratch of #267, one run each): two users
+    73.1 and 60.6 ms a token, 71.2 and 59.0 before; alone 47-63 in both runs. There one user alone already puts back about 10.5 MB
+    a call on the second card, and two what each does alone (dummy cards): its round and its guess do not fit the program cache
+    together, the guess's capture being refused as scattered and retaken in cleared caches. What that costs is not measured.
+
 ## Qwen4-35B-A3B: two tokens guessed a round, on by default (2026-12-24, cards 0 and 1)
 
-The checkpoint's own guessing layer (`mtp.*`) and rounds of three rows ([qwen4-mtp.md](../plans/qwen4-mtp.md)).
+The checkpoint's own guessing layer (`mtp.*`) and rounds of three rows ([qwen4-mtp.md](../../crates/tt-models/src/qwen4/README.md#how-it-runs-on-the-cards)).
 `qwen4_pipeline_generation_on_cards`, 40 layers over two cards, `burn_tt::Tt`, performance contract, 4,096 positions,
 128 tokens after each prompt of the set (four chats), the median over the chats, host clock:
 
@@ -861,13 +983,13 @@ clock, no profile; runs `1798057787`, `1798057983`, `1798058174`, `1798058238`, 
 | 9,216 | 769 / 777 ms | 931 / 848 ms | slower: masked again since, below |
 | 131,072 | 2,952 ms | **1,026 ms** | -65% |
 
-**A chunk's replay, card clock** (`--profile`): the table is in [sparse-attention.md](sparse-attention.md#measured). Reading chosen
+**A chunk's replay, card clock** (`--profile`): the table is in [sparse-attention.md](#sparse-attentionmd). Reading chosen
 blocks costs 99 to 100 ms from 9,216 to 32,768 positions and 118 at 131,072; the mask costs 91, 101, 114 and 374 at 9,216,
 16,384, 24,576 and 131,072.
 
 **The whole model over HTTP at 131,072 positions**, both cards, one request each: the first text after 1,048, 20,448 and 100,048 tokens
 comes at 3.43, 12.84 and **53.49 s**, 5.82, 37.30 and 174.52 before. At 262,144 positions, not run before, it comes 151.29 s after a
-240,048-token prompt, then 63.1 ms a token ([serving.md](../plans/serving.md)).
+240,048-token prompt, then 63.1 ms a token ([serving.md](../../crates/tt-serve/README.md)).
 
 **First regressed, then switched by the cache's length:** the new form lost 9% at 9,216 positions. Qwen4 now lays a cache by block from
 16,384 positions on, where the two are level, and masks a shorter one as before.
@@ -956,7 +1078,7 @@ wrong statistic, the split without its decay masks. **Kept.**
 
 M2 plan, lever 3B. **What was wrong:** `moe_grouped_fused` deals `ceil(t k / 32) + E` = 512 pages to 120 units in turn, so units 0-30 (and
 119, the last page's) held five and the rest four. Units are numbered from the grid's top row, and with every unit reading GDDR serves the top
-rows slowest ([operating notes](silicon-operating-notes.md#units-reading-gddr-together-are-served-unevenly-two-in-flight-evens-them-2026-10-22-cards-0-and-1)):
+rows slowest ([operating notes](silicon-operating-notes.md#units-reading-gddr-together-are-served-unevenly)):
 over seven earlier card 0 profiles (`1797967378` to `1797993618`) a page took ~1,000 us in row 0 and ~740 in row 9. The fifth page sat on the
 slowest units. An unused page reads no weights but still gathers and tilizes its rows, runs its kernels and writes, so it costs time too.
 
@@ -1036,7 +1158,7 @@ the stream runs, so an operation whose heads turn out not to be blocks norms the
 
 Performance contract, 1,024-row chunks, a prompt of 8,192 tokens, traced. The design is
 [ADR 0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md); how a model takes it up and each operation's times,
-[sparse-attention.md](sparse-attention.md).
+[sparse-attention.md](../guide/attention.md#sparse-attention-over-chosen-keys).
 
 **A decode step of four layers, one of them attention** (`silicon_bench_models::qwen4_traced_generation`, card 1, medians):
 
@@ -1048,7 +1170,7 @@ Performance contract, 1,024-row chunks, a prompt of 8,192 tokens, traced. The de
 | 131,072 | 34.789 (`1798043725`) | 8.549 (`1798046035`) |
 
 **The whole model over HTTP at 131,072 positions**, both cards: 61.0 to 61.3 ms a token after prompts of
-1,048, 20,448 and 100,048 tokens (319.7 to 320.8 before), one request each ([serving.md](../plans/serving.md)). The first
+1,048, 20,448 and 100,048 tokens (319.7 to 320.8 before), one request each ([serving.md](../../crates/tt-serve/README.md)). The first
 text is not faster: 174.5 s after 100,048 tokens (172.2 before), since a prompt chunk still sorts and masks the cache.
 
 **Its predictions are not worse.** The gathered attention sums the masked one's terms without the zeros between them, so its
@@ -1067,7 +1189,7 @@ positions, `1798040040`, against 89 at 9,216).
 
 Contract: performance (BF16 activations, BFP8 weights, BF16 keys and values, HiFi2; the stream and every sum F32), release
 builds, branch `glimmer/serving`. Agreement with the base model after every change of arithmetic:
-[muse-glimmer.md](../plans/muse-glimmer.md#phase-2-results-2026-12-23-cards-0-and-1). Each number is one run's median
+[muse-glimmer.md](../../crates/tt-models/src/glimmer/README.md#checks). Each number is one run's median
 (8 chunks, 64 steps).
 
 **Half the model, 4 layers (3 sliding, 1 global) and the head, card 0, four slots of 8,192 positions**
@@ -1404,7 +1526,7 @@ bytes floor. Code removed; row in failed-approaches.
 
 After stages 1-2 (below) the combine was eight dense selects (`Session::select_dense`, ~114 us each: B tilized each
 pick's rows in software, 32 copies a unit, over a 43% uneven deal) and seven adds (~44 us each). Stage 3 makes it one
-op, `Session::combine_dense` (`docs/plans/row-layout.md` Phase 2): a block is 32 tokens by up to `w` tile columns of
+op, `Session::combine_dense` (`row-layout.md` Phase 2): a block is 32 tokens by up to `w` tile columns of
 one dense slot; B reads each pick's 32 rows in one read a row into an L1 row-major block, the unpacker tileizes it into
 `Dst` (step367), T1 adds the picks in pick order with `kind::ADD`'s own SFPU program (pick 0 a copy), and the packer
 packs the sum in face order once (step369); NC writes the sum's tiles. No pick is written out. The same bits as the
@@ -1440,7 +1562,7 @@ combine's. Next: `down`'s rows as whole 4 KB slot rows (its +0.33 ms from stages
 
 The routed experts' combine picked each token's `k` = 8 rows of `down`'s tiled `[p32, 2,048]` F32 result by face rows:
 two 64-byte reads a tile column a pick, 131,072 reads a select, eight selects at ~245 us each, then seven adds
-(`docs/plans/row-layout.md` Phase 2). Now `down` (`tensor::matmul_grouped` with `dense`) writes its result as Phase 1's
+(`row-layout.md` Phase 2). Now `down` (`tensor::matmul_grouped` with `dense`) writes its result as Phase 1's
 dense rows: on the card its pack role untilizes each run's tile row (`matmul::PackLayout::Rows`, step369's packer
 untilize) and NC writes each row's piece of a slot. Each pick is read from there in one read of up to 2 KB
 (`Session::select_dense`), with no copy, then added in pick order as before: the same bits. One card's experts only
@@ -1762,7 +1884,7 @@ At 40 layers, taking the once-a-chunk part as the plan's share (0.503), that is 
 
 Qwen4 was the one model still benchmarked and gated on plain `TtBackend` (Inkling, SmolLM2 and Qwen3.5 run on `Tt`,
 burn-fusion over `TtBackend` with burn-tt's fusers). Its last `Tt` measurement was decode in December
-(`docs/plans/qwen4-loop.md` §1.7, Q8). A dummy-card plan of origin/main `9554c722` showed the 1,024-row chunk builds and
+(`qwen4-loop.md` §1.7, Q8). A dummy-card plan of origin/main `9554c722` showed the 1,024-row chunk builds and
 captures on `Tt` today (557 -> 553 barrier groups, 1,004 -> 982 Burn ops, plan estimate -3.5 ms).
 
 Prediction (filed before the run): the chunk -2.5 to -4.5 ms (-2 to -3%), ~-4 groups, -20 to -45 Burn ops; the
@@ -2452,12 +2574,12 @@ cache 8,448, Auto blocks, host-timed, one build (`bdb269d8`), two prefills and 9
 
 512-row chunks over 8,704 positions, once: 14.09 s and 84.54 ms (`1797766069`). Predicted 13.0 s (12.3 to 14.2). Agreement with the reference model: top-1 94.53%, top-5 100%, mean PCC 0.992206
 (`1797763148`; floors 94.09% and 0.987340). Overlapped chunks are the chunks one at a time bit for bit at 2,048 and 8,192 tokens (`1797773680`); over 2,048 positions of a real text the mean
-negative log-likelihood is 1.94794 nats against today's 1.94881, SE 0.00381 (`1797774744`). Design, slots, limits and the four-layer runs: [layer-pipeline.md](../plans/layer-pipeline.md).
+negative log-likelihood is 1.94794 nats against today's 1.94881, SE 0.00381 (`1797774744`). Design, slots, limits and the four-layer runs: [layer-pipeline.md](../guide/multi-card.md#layer-pipeline).
 
 ## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
 
 A grouped product reads an expert weight stored by column in pieces of up to 16 KiB, where it read a tile a request, and a page's id
-once ([operand-reuse.md](../plans/operand-reuse.md) §4.3, PR #134).
+once ([operand-reuse.md](../guide/mixture-of-experts.md#the-grouped-form-prompt-chunks) §4.3, PR #134).
 
 Release, performance contract, card 0, first four layers, 2,048-position cache, 256-row chunks, Auto blocks. B is `0a4612a1`, A the main
 before it (`5a159e96`). Each prefill is the median of 5, host-timed.
@@ -2515,7 +2637,7 @@ Branch +0.23%; the branch against itself 0.24%, main against itself 0.00%. The t
 ## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
 
 A grouped product reads an expert weight stored by column in pieces of up to 16 KiB, where it read a tile a request, and a page's id
-once ([operand-reuse.md](../plans/operand-reuse.md) §4.3, PR #134).
+once ([operand-reuse.md](../guide/mixture-of-experts.md#the-grouped-form-prompt-chunks) §4.3, PR #134).
 
 Release, performance contract, card 0, first four layers, 2,048-position cache, 256-row chunks, Auto blocks. B is `0a4612a1`, A the main
 before it (`5a159e96`). Each prefill is the median of 5, host-timed.
@@ -2627,7 +2749,7 @@ Conditions:
 
 **Why the planner said 2.1 ms a chunk and the card 16.4.** These runs were not profiled, so no op row shows it. What
 follows is inferred from the dummy's op rows and from the card-to-estimate ratios measured on Inkling
-([operand-reuse.md](../plans/operand-reuse.md) §4.1, `1797668322`). Net ops removed a chunk, by kind:
+([operand-reuse.md](../guide/mixture-of-experts.md#the-grouped-form-prompt-chunks) §4.1, `1797668322`). Net ops removed a chunk, by kind:
 
 | Kind | Ops removed | Listed entries | Estimate | Measured ratio | Estimate x ratio |
 |---|--:|--:|--:|--:|--:|
@@ -2732,7 +2854,7 @@ Conditions:
 
 `attention_partials` refused more than 32 key blocks, so at an 8k cache (33 blocks of 256) the full-attention layers ran the
 composed path. The limit is the 32 registers of a chosen-block index and now applies to chosen blocks alone
-([operand-reuse.md](../plans/operand-reuse.md) R0; #111).
+([operand-reuse.md](../guide/mixture-of-experts.md#the-grouped-form-prompt-chunks) R0; #111).
 
 Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks, cache 8,320 (8,448 after rounding), card 0's host timing, one
 run an arm, 2 prefills each. A is main `5918d67b` (`1797712380`); B is `6dc43c01`, the same plus R0 (`1797714040`).
@@ -2759,7 +2881,7 @@ run an arm, 2 prefills each. A is main `5918d67b` (`1797712380`); B is `6dc43c01
 ## Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept (2026-12-19, cards 0 and 1)
 
 `expand` of an F32 device tensor became a copy: every broadcast operand was materialized (a row gather, then a block
-copy) before an element-wise op read it. R1 (`docs/plans/compute-bound-prefill.md` Q12) makes it a `Strided` view with
+copy) before an element-wise op read it. R1 (`compute-bound-prefill.md` Q12) makes it a `Strided` view with
 a zero stride on each repeated dimension (`Strided::broadcast`). An element-wise op whose operand is such a view reads
 the tensor it repeats as the kernel's own row, column or block broadcast (`unbroadcast_operands`); every other consumer
 materializes the view with the copy `expand` always made (`expanded`, cached in the cell).
@@ -2860,7 +2982,7 @@ agreement and BFP4 two cards against one card bit for bit (both cards).
 
 ## A face row's cost: the 64-byte read, not the list entry; R2's record not built (2026-12-19, card 0)
 
-[compute-bound-prefill.md](../plans/compute-bound-prefill.md) Q12, R2 (a tile assembled from rows as one mover
+[compute-bound-prefill.md](../plans/prefill.md) Q12, R2 (a tile assembled from rows as one mover
 record). Its first question was whether the B mover's per-entry work or the 64-byte NoC read bounds a gathered
 face row. Gate `step357_face_row_issue` moves the same rows three ways:
 
@@ -2910,7 +3032,7 @@ three ways:
 
 ## Inkling 2 Mini: the router's logits as one op, kept (2026-12-18, cards 0 and 1)
 
-[compute-bound-prefill.md](../plans/compute-bound-prefill.md) Q9a. `moe::sigmoid_routing` took one product and sum a
+[compute-bound-prefill.md](../plans/prefill.md) Q9a. `moe::sigmoid_routing` took one product and sum a
 row a layer visit for the router's logits; it now calls `burn_tt::row_products`, bit for bit the composition it
 replaces (the row loop stays where `row_products` declines). On the dummy (two cards, BFP8, 128-row chunks) a chunk's
 ops fall 22,035 -> 9,839.
@@ -2939,7 +3061,7 @@ Trace item 2 (owner 2026-12-18: "build now", no spec). A prefill chunk trace's l
 grouped by kind, and stored as one body a kind; the chunk called each layer's body (`CALL_LAYER`, op `0x4F`) with
 up to 448 patched registers, 64 words of patches a 64-entry chunk. Decode stayed flat (failed-approaches row
 "Layer sub-traces"). Branch `trace/chunk-layers` (`3964cb6a`, never merged; its plan
-`docs/plans/inkling-codesign-loop/trace-chunk-layers.md` there), probe `TT_PROBE_FOLD_LAYERS`.
+`trace-chunk-layers.md` there), probe `TT_PROBE_FOLD_LAYERS`.
 
 Every kind folded (none refused for registers, layout or a call): a 48-layer chunk trace keeps ~2.7M of its ~3.6M
 layered entries in bodies, about 825 to 404 MB of chunk traces a card. Performance contract, BFP8 experts,
@@ -2970,7 +3092,7 @@ Runs: fold-ab2 B A A B `1797582424`-`1797584158`; fold-ab3 B A A B `1797598818`,
 ## Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed (2026-12-18, cards 0 and 1)
 
 D1 (trace item 3, owner 2026-12-18: "build now", no spec; S10.4 of the
-[slice 10 spec](../plans/inkling-codesign-loop/slice-10-trace-entries.md)). A repack's copies (`tensor::repack_many`,
+[slice 10 spec](../guide/attention.md)). A repack's copies (`tensor::repack_many`,
 `bf16::repack_tiles`) are folded by `tensor::fold_copies`: single datums a constant step apart on both sides become
 one strided `COPY_WORDS` / `COPY_HALFWORDS`, which B already ran (level 1, host only). Level 2 also repeated a copy
 by a further step (`reps` and `rep_strides` in words 6 and 7, a new loop in B). The probe `TT_PROBE_COPY_FOLD`
@@ -3019,7 +3141,7 @@ samples an arm, B C A A C B: level 2 and level 1 on `428ee95b`, main `e566690e`.
 
 ## Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept (2026-12-17, cards 0 and 1)
 
-Loop 2's slice 10 ([spec](../plans/inkling-codesign-loop/slice-10-trace-entries.md)), `9a641627`, three parts. S10.1
+Loop 2's slice 10 ([spec](../guide/attention.md)), `9a641627`, three parts. S10.1
 builds the position bias as a band: a Toeplitz table of the profiles, built once; one product a pass gives every
 distance tile, and one row select reads each key's column. S10.2 folds the flash combine over the blocks as they lie
 (`attention_sinks.rs`, shared with Qwen4). S10.3 computes the block attention residual over a chunk's rows as one
@@ -3051,7 +3173,7 @@ an arm. B ran first, then A (slice 9's `2bc8c960`).
 
 ## Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure (2026-12-17, cards 0 and 1)
 
-Loop 2's slice 9 ([spec](../plans/inkling-codesign-loop/slice-9-grouped-experts.md)): a prompt chunk's routed experts
+Loop 2's slice 9 ([spec](../guide/mixture-of-experts.md)): a prompt chunk's routed experts
 grouped by expert in pages of up to 32 picks (`burn_tt::route_pages`, `matmul_grouped`, per-expert F32 partials summed
 in a fixed order; ADR 0008). Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 32-row chunks, one B then
 one A (`TT_GROUPED_ROWS=32` against unset, `ddd75b6`). Tokens identical in both (504: `154554`; 1,016: `200001`).
@@ -3088,7 +3210,7 @@ silicon_tp_inkling `1797528557`, two-card serving `1797529667`, step12_mnist 8/8
 
 ## Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept (2026-12-15, cards 0 and 1)
 
-Loop 2's slice 7 ([record](../plans/inkling-codesign-loop/slice-7-batch.md)), the first batched slice: three items,
+Loop 2's slice 7 ([record](#inkling-codesign-loopmd)), the first batched slice: three items,
 one two-card B A A B with all on against all off, leave-one-out where the batch missed. Performance contract, BFP8
 experts, `tp:0,1`; tokens identical in every run (`aff9739b`).
 
@@ -3109,8 +3231,8 @@ experts, `tp:0,1`; tokens identical in every run (`aff9739b`).
 
 ## Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept (2026-12-15, cards 0 and 1)
 
-Loop 2's slice 6 (`narrow-columns`, [spec and result](../plans/inkling-codesign-loop/slice-6-narrow-columns.md), row
-N4b of [inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). A unit pays ~0.33 us a GDDR read entry whatever
+Loop 2's slice 6 (`narrow-columns`, [spec and result](#inkling-codesign-loopmd), row
+N4b of [inkling-codesign-loop.md](#inkling-codesign-loopmd)). A unit pays ~0.33 us a GDDR read entry whatever
 its depth, so a product's read rate is its entry size. The message gates' `z D` (`z = [rms(x); rms(m)] D`, 95 a step
 on two units) read their `D`, `[144, 2]` BFP8 tiles, **one 1,152 B tile an entry, 288 an op**: `Layout::for_weight`
 kept a weight of fewer columns than channels interleaved, since by column on all 8 channels it would hold 4x its
@@ -3138,8 +3260,8 @@ tile at a time from `cols` channels rather than 8: +0.23%, under the 0.5% line. 
 
 ## Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept (2026-12-14, cards 0 and 1)
 
-Loop 2's slice 5 (`slot-gap`, [spec and result](../plans/inkling-codesign-loop/slice-5-slot-gap.md), row N3 of
-[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). Planned residency's first fit lets two classes share
+Loop 2's slice 5 (`slot-gap`, [spec and result](#inkling-codesign-loopmd), row N3 of
+[inkling-codesign-loop.md](#inkling-codesign-loopmd)). Planned residency's first fit lets two classes share
 bytes when one's lifetime ends just before the other's starts. The op writing the second then waits on a barrier
 for the first one's last readers on other units: a write-after-read hazard that the GDDR round trip used to hide. In the
 decode trace, 463 of the 477 barriers held only by a reused slot were such L1 pairs (1,322 pairs one op apart in the
@@ -3168,8 +3290,8 @@ Qwen4's four layers (`1797276732`); the full gate set on `964b759`: passes: `ste
 
 ## Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept (2026-12-13, cards 0 and 1)
 
-Loop 2's fourth co-design slice ([slice-4-mix-softmax.md](../plans/inkling-codesign-loop/slice-4-mix-softmax.md), row
-N4a of [inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)): `attention_residual`'s scores,
+Loop 2's fourth co-design slice ([slice-4-mix-softmax.md](#slice-4-the-mixes-short-softmax), row
+N4a of [inkling-codesign-loop.md](#inkling-codesign-loopmd)): `attention_residual`'s scores,
 `softmax(q S^T h^-0.5)` with 1-3 query rows, as one short softmax that runs its element-wise programs (`SUB_EXP`, `DIV`,
 the scale) over one 4-row group's live rows and takes the scale in L1 (`tt-kernels`), the product's `mul_scalar` joined
 into it by a `SCALED_SOFTMAX` chain pattern (`burn-tt`). The reductions keep whole-tile programs, so no program is
@@ -3189,8 +3311,8 @@ to one group, 217,504 B (`1797188255`). Qwen3.5-4B -0.04% / -0.01% (`1797184493`
 
 ## Inkling 2 Mini: slice 3, a gate's cat read by its product from the pieces' twins, killed (2026-12-12, cards 0 and 1)
 
-Loop 2's third co-design slice ([slice-3-gate-cat.md](../plans/inkling-codesign-loop/slice-3-gate-cat.md), row N6 of
-[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)): a one-row product whose `A` is `cat([a, b], -1)` reads
+Loop 2's third co-design slice ([slice-3-gate-cat.md](#inkling-codesign-loopmd), row N6 of
+[inkling-codesign-loop.md](#inkling-codesign-loopmd)): a one-row product whose `A` is `cat([a, b], -1)` reads
 its packed `A` from `a`'s and `b`'s packed twins, so the cat is never made. Performance contract, `TT_CAT_PRODUCT` B = 1,
 A = 0, one build (`7783a99`):
 
@@ -3206,8 +3328,8 @@ has the retry condition.
 
 ## Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept (2026-12-11, cards 0 and 1)
 
-Loop 2's second co-design slice ([slice-2-norm-rows.md](../plans/inkling-codesign-loop/slice-2-norm-rows.md), row N1 of
-[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). Three parts: a visit's gates share one `unit(h)`
+Loop 2's second co-design slice ([slice-2-norm-rows.md](#slice-2-norm-rows-moved-not-repacked), row N1 of
+[inkling-codesign-loop.md](#inkling-codesign-loopmd)). Three parts: a visit's gates share one `unit(h)`
 (`tt-models`); one row of a multi-row result (`attention_residual`'s per-query `narrow`) materialised as a row move
 (`burn-tt`, `View::row_split` of one row), not a per-element repack; and the move writing the one-row result's packed
 twin in the same jobs (`tt-kernels`, `tensor::split_row`), as the repack did, so the norm's statistic reads it rather
@@ -3234,7 +3356,7 @@ half lost its chain (four SFPU parts, the gate's joined op 37.4 -> 49.9 us) and 
 
 ## Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept (2026-12-11, cards 0 and 1)
 
-Loop 2's Phase B after B3 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). Each attention
+Loop 2's Phase B after B3 ([inkling-codesign-loop.md](#inkling-codesign-loopmd) section 4). Each attention
 layer's position bias was a `[heads, extent]` table (`rs x proj`, 24 x 1,024), transposed to `[extent, heads]` rows,
 row-selected at each key's distance and permuted back to `[heads, len]`: B2's profile (`1796963263`) puts three ops a
 layer on it, the product with its transpose 24 us, the select, permute and mask 35 us (13 units at 2.5 GB/s, a
@@ -3263,7 +3385,7 @@ makes it. Phase B ended at 5 cards (2 kept). The stall dossier after it (`dossie
 
 ## Inkling 2 Mini: card B3, a pass's message inputs made once, killed (2026-12-11, cards 0 and 1)
 
-Loop 2's Phase B after B2 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). In passes 2 and 3
+Loop 2's Phase B after B2 ([inkling-codesign-loop.md](#inkling-codesign-loopmd) section 4). In passes 2 and 3
 each looped layer's visit concatenated its four message queries from two parameters (24 `cat`s a step, the same values
 every step) and stacked the previous pass's states again (the same stack in all 12 visits of a pass). Card B3 made the
 queries one parameter a layer at `Inkling::prepared()` and stacked the states once a pass (`stack_states`,
@@ -3280,7 +3402,7 @@ boundary before a norm. The code stays on `opt/card-b3` (`fbe8bc0`).
 
 ## Inkling 2 Mini: card B2, head splits as a row move, kept (2026-12-11, cards 0 and 1)
 
-Loop 2's Phase B after slice 1 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). **Card B1**, the
+Loop 2's Phase B after slice 1 ([inkling-codesign-loop.md](#inkling-codesign-loopmd) section 4). **Card B1**, the
 pick's sum, `+eps`, division and scale as one `sfpu::chain` kernel (a `SUM_COLS` link, the staged `DIV` made linkable),
 bit for bit, measured -0.28% one card (`1796958539`-`1796959203`) and -0.16% two (`1796959421`-`1796960443`): killed
 (failed-approaches; branch `opt/card-b1`). **Card B2** retried E3a (killed 2026-12-09 at -0.88% of a 79 ms step, its
@@ -3307,7 +3429,7 @@ cards (`1796972205`) and Burn conformance (no unexpected result).
 
 ## Inkling 2 Mini: slice 1, the router joined, kept (2026-12-11, cards 0 and 1)
 
-Inkling loop 2's first co-design slice ([spec and build log](../plans/inkling-codesign-loop/slice-1-router.md)). A
+Inkling loop 2's first co-design slice ([spec and build log](../guide/mixture-of-experts.md)). A
 visit's router was ~142 us profiled (`1796944004`): x's column copy 21.6, `x W` in F32 ~16 (64-96 units), the column
 sum + sigmoid + bias 54.1 (4 units), top-k + pick + normalisation 50.1 (1 unit). The slice:
 - **The scores as one op** (`Session::sum_products_rows`, burn-tt's `fusion::chain::SUM_PRODUCTS`): each unit sums
@@ -3336,7 +3458,7 @@ gain as one). The full gate set on `5c404aa` passes: step278_inkling 12/12 (`179
 
 ## Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if (2026-12-10, cards 0 and 1)
 
-Loop 2's row 0 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)), measured before its first slice: no
+Loop 2's row 0 ([inkling-codesign-loop.md](#inkling-codesign-loopmd)), measured before its first slice: no
 code changed (`0ee7c81`). Barrier pruning (decode-small-ops A1) turned off puts back every barrier with no dependence
 behind it: 1,701-1,821 a decode trace on one card, 1,989-2,123 on two. Performance contract, ABBA
 (`perfloop.py abba barrier-prune-calibration`, `TT_BLOCK_CHOICES` pinned, `TT_PROBE_TRACE_DIGEST=1`):
@@ -3438,7 +3560,7 @@ ttsim and card 0). Performance contract, release, ABBA, measured on a base witho
 
 ## Inkling 2 Mini: P0, split-phase barriers, kept (2026-12-09, cards 0 and 1)
 
-The per-entry floor attacked directly ([inkling-loop.md](../plans/inkling-loop.md) P0). From P1 (`1796827025`):
+The per-entry floor attacked directly ([inkling-loop.md](#inkling-loopmd) P0). From P1 (`1796827025`):
 barrier 14.19 ms a step (imbalance 9.16; the release's latency, each entry's smallest wait, a median 1.42 us, ~4.2 ms),
 control 7.95. **Split-phase barriers** (`tt_isa::dm::SPLIT_BARRIERS`, `mover.rs`): RISCV B arrives at an
 `op::BARRIER` at once and waits only before the first later entry that is not its own control (pair start, the reader
@@ -3458,7 +3580,7 @@ the same floor: a cheaper release (~4.2 ms of latency, needs a meter) and the wr
 
 ## Inkling 2 Mini: E1, every one-row result writes its packed twin, kept (2026-12-09, cards 0 and 1)
 
-From the entry census ([inkling-loop.md](../plans/inkling-loop.md) 1.6). A product's packed `A` and a norm's statistic
+From the entry census ([inkling-loop.md](#inkling-loopmd) 1.6). A product's packed `A` and a norm's statistic
 read a one-row operand's packed twin (C4's registry); four producers wrote none, so a `pack_row` entry stood before
 each such reader. E1 (`tensor::row_twins`): a native repack's one-row result, a reducing chain's (its twin sized by the
 result's rows) and, in a capture, a constant one-row `A` (packed once before the capture, kept as its twin) write it.
@@ -3477,7 +3599,7 @@ The off runs are the first measurement of the kept cards together: **75.29 ms on
 
 ## Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed (2026-12-09, cards 0 and 1)
 
-From the entry census traced to code ([inkling-loop.md](../plans/inkling-loop.md) 1.6). **E2'**
+From the entry census traced to code ([inkling-loop.md](#inkling-loopmd) 1.6). **E2'**
 (`tensor::row_statistic_apply`): a norm or L2 clip of up to 32 rows and 256 columns as one op, a job a tile row
 computing its statistic and applying the divide or multiply, `γ` and an optional BF16 pack, with no barrier between a
 one-unit statistic and a multi-unit apply. Bit for bit (`step311_row_stat_apply`, ttsim). **E3a**
@@ -3494,7 +3616,7 @@ for bit (`step312_split_row`) but under the line. Performance contract, release,
 
 ## Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept (2026-12-09, cards 0 and 1)
 
-[inkling-loop.md](../plans/inkling-loop.md) C4: the MoE visit's glue (the activation over `[.., k, w]` column blocks,
+[inkling-loop.md](#inkling-loopmd) C4: the MoE visit's glue (the activation over `[.., k, w]` column blocks,
 the routing weight spread across its block, `down`'s packed row) as one element-wise op over the product's result as
 it lies, and a one-row routed product reading its `A`'s packed twin. The first version regressed (+1.5%): its split
 reshape alias took the query and key L2 clips away from their own fuser (G2.2's pattern; failed-approaches row). The
@@ -3509,7 +3631,7 @@ Bit for bit (`step308_moe_glue_chain`, ttsim). Performance contract, release, AB
 | `1796802652`, `1796803288` / `1796802883`, `1796803085` | Qwen3.5-4B, card 0 | 32.827 / 32.827 against 32.771 / 32.812 ms (+0.11%), 1,082 entries either way |
 ## Qwen4-35B-A3B: the long-context baseline (2026-12-16, cards 0 and 1)
 
-[qwen4-loop.md](../plans/qwen4-loop.md) 6.11. Performance contract, two cards, router op on, `qwen4_traced_generation`
+[qwen4-loop.md](../../crates/tt-models/src/qwen4/README.md) 6.11. Performance contract, two cards, router op on, `qwen4_traced_generation`
 with a prompt of each length cycled from the prompt set and 128 greedy tokens, `qwen4-router` `85e6cc7`:
 
 | Run | Cache, chunk | Prompt | Prefill | Decode step |
@@ -3527,9 +3649,9 @@ mesh card's program-room refusal typed, so two cards retry it).
 
 ## Qwen4-35B-A3B: the delta rule as one op, kept (slice A) (2026-12-15, cards 0 and 1)
 
-[qwen4-loop.md](../plans/qwen4-loop.md) section 6. Performance contract (BFP8 experts dealt by id over cards 0 and 1),
+[qwen4-loop.md](../../crates/tt-models/src/qwen4/README.md) section 6. Performance contract (BFP8 experts dealt by id over cards 0 and 1),
 release, `silicon_bench_models::qwen4_traced_generation` through the loop tool
-([qwen4-codesign-loop](../plans/qwen4-codesign-loop/)), block choices pinned, three 56-token prefills a run. Tree
+(qwen4-codesign-loop), block choices pinned, three 56-token prefills a run. Tree
 `e08d521` (`qwen4-chunk`: `21e9d34` + the C2' constants fix + slice A + the n-gram host path).
 
 | Run | What | Result |
@@ -3558,7 +3680,7 @@ release, `silicon_bench_models::qwen4_traced_generation` through the loop tool
 
 ## Qwen4-35B-A3B: a prompt's n-gram rows prefetched, kept (2026-12-15, cards 0 and 1)
 
-[qwen4-loop.md](../plans/qwen4-loop.md) 6.7, the owner's replacement for the late input (slice B). When a prefill
+[qwen4-loop.md](../../crates/tt-models/src/qwen4/README.md) 6.7, the owner's replacement for the late input (slice B). When a prefill
 starts, the host hashes the prompt's n-gram ids and four detached threads read the rows from the SSD-resident table
 (ADR 0007), so each chunk's lookup finds them in the page cache; the uploaded bytes are unchanged. Performance
 contract, two cards, `qwen4_traced_generation` (three 56-token prefills a run), the rows evicted before each sample
@@ -3578,7 +3700,7 @@ in both arms (`TT_PROBE_NGRAM_COLD=1`), ABBA through the loop tool on `5bb5363`:
 
 ## Qwen4-35B-A3B: the loop's baseline profile (2026-12-09, cards 0 and 1)
 
-[qwen4-loop.md](../plans/qwen4-loop.md) applies the optimization skill to Qwen4's decode and prefill. Performance
+[qwen4-loop.md](../../crates/tt-models/src/qwen4/README.md) applies the optimization skill to Qwen4's decode and prefill. Performance
 contract (every matrix BFP8, routed experts BFP8 dealt by id over cards 0 and 1, router F32), release,
 `silicon_bench_models::qwen4_traced_generation` (32-token greedy runs, `Shapes::new(64, &[8, 16])`, block choices
 pinned, `TT_PROBE_TRACE_DIGEST=1`), tree `c68c980` (inkling-loop C3) unless stated.
@@ -3608,7 +3730,7 @@ pinned, `TT_PROBE_TRACE_DIGEST=1`), tree `c68c980` (inkling-loop C3) unless stat
 
 ## Inkling 2 Mini: the vertical slice's first proof, kept (2026-12-09, cards 0 and 1)
 
-[inkling-vertical-slice.md](../plans/inkling-vertical-slice.md): a joined op keeps its ordered parts (L2: checked at
+[inkling-vertical-slice.md](../guide/mixture-of-experts.md): a joined op keeps its ordered parts (L2: checked at
 submission and at a capture's end), and `moe::routed_experts` runs each half's routed `gate` and `up` as one joined
 op (`burn_tt::matmul_routed_pair`, L3), 4 routed calls a visit instead of 6. Bit for bit (`step310_joined_ops`, ttsim,
 with a negative control). Performance contract, release, ABBA, host-timed decode step, the slice's branch (C3, before
@@ -3624,7 +3746,7 @@ oracle and whole-model gates run with the landing.
 
 ## Inkling 2 Mini: C6, the KV write as one op, kept (2026-12-09, cards 0 and 1)
 
-Killed on 2026-12-08 under the 3% line, reopened under the owner's 1% line ([inkling-loop.md](../plans/inkling-loop.md)
+Killed on 2026-12-08 under the 3% line, reopened under the owner's 1% line ([inkling-loop.md](#inkling-loopmd)
 C6), rebased onto C3. A decode step's keys and values, a head a stored row as their per-head norm or RoPE leaves them,
 are written into the position-major cache's row by one segment scatter (`Session::scatter_row_segments_into`), with no
 BF16 repack into the row first. Bit for bit (`step309_kv_write_segments`, ttsim). Performance contract, release, ABBA,
@@ -3639,7 +3761,7 @@ host-timed decode step:
 
 ## Inkling 2 Mini: C3, a chunk's rows through the MoE together (2026-12-08, cards 0 and 1)
 
-[inkling-loop.md](../plans/inkling-loop.md) card C3, release, performance contract (BFP4 one card, BFP8 two),
+[inkling-loop.md](#inkling-loopmd) card C3, release, performance contract (BFP4 one card, BFP8 two),
 `inkling_traced_generation` with `TT_GEN_PREFILLS=10` (a 56-token prompt, seven chunks of 8), block choices pinned,
 `TT_PROBE_TRACE_DIGEST=1`. One routed op over a chunk's rows (`tensor::matmul_routed_rows`, each row the jobs its
 one-row product makes, bit for bit), one exchange of `down`'s halves a visit; a row at a time (`TT_ROUTED_ROWS=0`,
@@ -3660,7 +3782,7 @@ against 14.5 M planned), a prefill item in the loop's backlog.
 
 ## Inkling 2 Mini: C3's whole chunk, and C6 killed (2026-12-08, cards 0 and 1)
 
-[inkling-loop.md](../plans/inkling-loop.md) cards C3 and C6, release, performance contract (BFP4 one card, BFP8 two),
+[inkling-loop.md](#inkling-loopmd) cards C3 and C6, release, performance contract (BFP4 one card, BFP8 two),
 `inkling_traced_generation`, block choices pinned, `TT_PROBE_TRACE_DIGEST=1`. New: `TT_GEN_PREFILLS=n`, n timed
 prefills of a 56-token prompt (seven chunks of 8).
 
@@ -3674,7 +3796,7 @@ prefills of a 56-token prompt (seven chunks of 8).
 
 ## Inkling 2 Mini: C2's first measurement (2026-12-08, card 0)
 
-Card C2 of [inkling-loop.md](../plans/inkling-loop.md), git `56ba619`, release, performance contract, BFP4 experts,
+Card C2 of [inkling-loop.md](#inkling-loopmd), git `56ba619`, release, performance contract, BFP4 experts,
 `inkling_traced_generation`, block choices pinned, `TT_PROBE_TRACE_DIGEST=1`. The profile's entries (`1796754853`)
 split a residual mix visit into the scores and softmax on one unit (69-82 us), a refill of the stacked states' padding
 on 64 units (~25 us) and `P S` on 72 units (~12 us): the card's lever (`P S` across units) was already in place. Upper
@@ -3690,7 +3812,7 @@ the 3% line. Backlogged with its promotion condition (a fast row-only `FILL`); t
 
 ## Inkling 2 Mini: C1, planned residency on mesh traces (2026-12-08, cards 0 and 1)
 
-Card C1 of [inkling-loop.md](../plans/inkling-loop.md): each card plans L1 residency over its own mesh capture (a plan
+Card C1 of [inkling-loop.md](#inkling-loopmd): each card plans L1 residency over its own mesh capture (a plan
 pass, then a planned capture; a kept plan applied in one), and every tensor an exchange declares (`OpDesc::agent`,
 E1 moves it in GDDR) stays in GDDR (`residency::Reason::Agent`). Git `b732a93` + C1, release, performance contract
 (BFP4 experts on card 0, BFP8 on cards 0 and 1), `silicon_bench_models::inkling_traced_generation`, block choices
@@ -3718,7 +3840,7 @@ two-card bench now takes 1,007 s, past `cargo xtask bench`'s 900 s default: its 
 
 ## Inkling 2 Mini: the loop's baseline profile (2026-12-08, cards 0 and 1)
 
-The measurements behind [inkling-loop.md](../plans/inkling-loop.md), git `d3f9633`, performance contract (BFP4 experts
+The measurements behind [inkling-loop.md](#inkling-loopmd), git `d3f9633`, performance contract (BFP4 experts
 on card 0, BFP8 on cards 0 and 1), release, `silicon_bench_models::inkling_traced_generation`, block choices pinned
 (`TT_BLOCK_CHOICES`), `TT_PROBE_TRACE_DIGEST=1`.
 
@@ -3745,7 +3867,7 @@ spans, 2,233 entries under 20 us) with greedy sub-spans; the cards are in the pl
 
 ## A trace build cut (2026-12-08, cards 0 and 1)
 
-Items (m), (a), (p) and (b) of [trace-build.md](../plans/trace-build.md) built and measured, and (c) measured and
+Items (m), (a), (p) and (b) of [trace-build.md](../guide/traced-execution.md#what-a-build-costs) built and measured, and (c) measured and
 killed. Release, performance contract, block choices warm, `TT_PROBE_TRACE_DIGEST=1`.
 
 | | Four layers, card 0 | Whole model, two cards |
@@ -3784,7 +3906,7 @@ killed. Release, performance contract, block choices warm, `TT_PROBE_TRACE_DIGES
 
 ## A trace build by sub-stage (2026-12-07, cards 0 and 1)
 
-[trace-build.md](../plans/trace-build.md) has the full tables and the plan. The setup:
+[trace-build.md](../guide/traced-execution.md#what-a-build-costs) has the full tables and the plan. The setup:
 
 - **Meter:** `burn_tt::startup`, with `Analyse`, `Plan` and `Store` split into sub-stages, a line per stored trace
   and, under `TT_PROBE_TRACE_DIGEST=1`, a digest of its words.
@@ -3820,7 +3942,7 @@ killed. Release, performance contract, block choices warm, `TT_PROBE_TRACE_DIGES
 ## Startup: a load and a build by stage, choices kept, weights packed on the host (2026-12-07, card 0)
 
 Qwen4-35B-A3B's first four layers, performance contract, card 0, `step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`
-([startup-cache.md](../plans/startup-cache.md)). Times are host-measured by `burn_tt::startup` (exclusive seconds a
+([startup-cache.md](../guide/traced-execution.md#kept-on-disk)). Times are host-measured by `burn_tt::startup` (exclusive seconds a
 thread; the caller and the card's server thread run at once).
 
 | Run | What | Load | Build | Decode step |
@@ -3869,7 +3991,7 @@ Every run: max |flex - device| 1.1771e-2 against a largest logit of 4.7563, top-
 
 ## Serving: `tt-serve` end to end, and Inkling's served context (2026-12-04, cards 0 and 1)
 
-`crates/tt-serve` ([serving.md](../plans/serving.md)), performance contract, release builds, host-timed through the
+`crates/tt-serve` ([serving.md](../../crates/tt-serve/README.md)), performance contract, release builds, host-timed through the
 HTTP router (streamed requests, prefill included).
 
 | Run | Model, cards, cache | Result |
@@ -3892,7 +4014,7 @@ HTTP router (streamed requests, prefill included).
 
 ## G2.2: a convolution's row sum and a column in a chain (2026-11-30, card 0)
 
-[G2.2](../plans/kernel-ceiling-and-l2-graph.md#g22-chains-reach-the-rest-a-row-sum-as-a-link-the-convolutions-broadcasts-a-lead):
+[G2.2](../guide/kernel-fusion.md#the-fusers):
 G2.1's chains past one shape. A depthwise convolution at a decode row, `(window taps).sum_dim(1)` then its tail, is
 one chain op (`tt_kernels::sfpu::chain::SUM_ROWS`, the separate sum's own program, as a link); a two-operand chain
 takes its second operand as a column (a softmax's `exp(x - max)`); the graph fuser outscores a fixed pattern where
@@ -3923,7 +4045,7 @@ residuals' softmaxes 9.24 -> 8.70 ms. Under the 3% line; the owner landed it (bi
 
 ## G2.1: element-wise chains as single ops (2026-11-29, card 0)
 
-[G2.1](../plans/kernel-ceiling-and-l2-graph.md#g21-element-wise-chains-one-sfpu-op-where-it-pays-found-by-a-burn-fusion-fuser):
+[G2.1](../guide/kernel-fusion.md#the-fusers):
 burn-fusion's blocks of element-wise ops on plain F32 tensors of one shape, found by `burn_tt::fusion::dag` and run as
 `tt_kernels::sfpu::chain` kinds. Each link is its kind's own program, handing over in `Dst`, so a chain is the
 separate F32 ops bit for bit (`step285`, the unit gate `sfpu::chain`). `TT_CHAIN_FUSION=0` turns it off (A arms).
@@ -3952,7 +4074,7 @@ recorded refusal instead of letting the capture be taken again. Fixed in the sam
 
 ## G2.0: small-op families bounded by the free-op probe (2026-11-29, card 0)
 
-The review's G2.0 ([plan](../plans/kernel-ceiling-and-l2-graph.md#g20-fusion-bounded-a-family-at-a-time-epilogues-and-small-op-chains-owner-2026-11-29-before-g1))
+The review's G2.0 ([plan](../guide/kernel-fusion.md))
 bounds each fusion family before any is built. **The meter:** `burn_tt::probe_free` / `TT_PROBE_FREE_OPS=<labels>`
 (dev-only, timing only). An outermost Burn op with a named label is not run. Its result is its last operand of the
 same shape, dtype and device, else a zero stand-in. Index labels are refused. Gate: `step284_probe_free`. It
@@ -4018,7 +4140,7 @@ ops.
 
 ## F3: the writer's drain bounded (2026-11-28, card 0)
 
-The review's D3 left F3 open ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)):
+The review's D3 left F3 open ([plan](failed-approaches.md)):
 an op would finish when its reader and kernels are done, and the next op's barrier would wait for its writes only
 where it reads them. The writer-wait phase is 5.0% / 4.7% / 5.9% of a step (D3a), so its whole was over the line.
 
@@ -4056,7 +4178,7 @@ pro rata:
 **Verdict: killed for decode, not built** (failed-approaches row "F3"). D3, and with it Phase D, is closed.
 ## Data-parallel training on two cards, host-staged (2026-11-29, cards 0 and 1)
 
-Roadmap W10 (B14), [data-parallel-training.md](../plans/data-parallel-training.md). Release, `tt-mnist`,
+Roadmap W10 (B14), [data-parallel-training.md](../guide/multi-card.md#data-parallel-training). Release, `tt-mnist`,
 every tile of each card, a step after the first; the owner's runs, the host quiet but for ttsim work. A
 replica a card, 64 images (4 sequences) a card a step, the gradients all-reduced in card order:
 downloaded, written to the other card, folded there (`burn_tt::distributed`), as two traces a card
@@ -4090,7 +4212,7 @@ downloaded, written to the other card, folded there (`burn_tt::distributed`), as
   over the cards' Ethernet (`tt_kernels::mesh`), plan "Stage 2".
 ## Data-parallel training over the cards' Ethernet (2026-11-29, cards 0 and 1)
 
-[data-parallel-training.md](../plans/data-parallel-training.md) Stage 2. Tree `5d40530` (`dp-training`, `tp-mesh` at
+[data-parallel-training.md](../guide/multi-card.md#data-parallel-training) Stage 2. Tree `5d40530` (`dp-training`, `tp-mesh` at
 `bd26a7d`: E1 on NoC #1), release, every tile of each card, cards reset first; the owner's runs. A replica a card,
 the gradients exchanged card to card as their tiles (`Mesh::exchange_many`, one exchange a step), folded on each card,
 the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
@@ -4148,7 +4270,7 @@ the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
 
 ## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
 
-Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started
+Roadmap W10, `tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started
 by a doorbell (E1's own word, or a Tensix credit word E1 reads over the NoC) with no host write, the receiver signalling
 by a NoC atomic. **Conditions:** tree `6b23252`, release, cards 0 and 1 (two p150a, two links), AICLK 1350 MHz, E1
 counter 1350 MHz, GDDR 16000 MT/s x 8; run by the owner; the host was building and running ttsim for another agent at
@@ -4355,7 +4477,7 @@ cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchang
 
 ## W9: a replay's start and its sync, metered (2026-11-29, card 0)
 
-Roadmap W9, "The replay's start"; plan [replay-start.md](../plans/replay-start.md). `w9-replay-start` at `fb04df3`,
+Roadmap W9, "The replay's start"; plan [replay-start.md](../guide/traced-execution.md#replay). `w9-replay-start` at `fb04df3`,
 release, card 0 (cards reset first; the coordinating session ran them). `silicon_probe_trace_replay::replay_start`: a
 one-`relu` trace a tile a unit, 31 replays a case, medians. Runs `1795976190` (unprofiled) and `1795976201`
 (`--feature profile`, which adds the skew).
@@ -4379,7 +4501,7 @@ one-`relu` trace a tile a unit, 31 replays a case, medians. Runs `1795976190` (u
   caught up. Since corrected (unsynced) in the bench.
 - **Built from it** (silicon pending): the poll reads `QUEUE_DONE` alone for a drained queue (a read a unit, not five);
   and a replay's units started by the card's go: start records in pinned host memory and one `START_GO` on unit 0's
-  B, multicast to the others, each B reading its own record (`docs/plans/replay-start.md` Phase 2). Predicted at 120
+  B, multicast to the others, each B reading its own record (`replay-start.md` Phase 2). Predicted at 120
   units: issue ~10-15 us, skew ~3-5 us, sync ~80 us.
 
 ## W9: the card's go and the sync's read on silicon (2026-11-29, card 0)
@@ -4444,7 +4566,7 @@ and without the go: DP MNIST **1.74-1.80 ms against 2.26** at `3215cf9` (-20 to 
 
 ## A sync, a read a unit (2026-11-29, card 0)
 
-Roadmap W9 (`w9-replay-start`, `docs/plans/replay-start.md` there). `silicon_probe_trace_replay::replay_start` (runs
+Roadmap W9 (`w9-replay-start`, `replay-start.md` there). `silicon_probe_trace_replay::replay_start` (runs
 `1795976190`, `1795976201`) found a sync after a replay growing **2.8 us a unit** (341 us at 120 units for a one-`relu`
 trace): the host's completion poll. A drained queue cost five uncached reads, ~0.56 us each: `DataMover::refresh` read
 `QUEUE_ERROR` then `QUEUE_DONE`, and `wait_for` read `TRACE_PROGRESS` and refreshed again before its first test. Now
@@ -4482,7 +4604,7 @@ backends a run, 23 steps, medians); the merged tree (`inkling-2-mini` with main 
   a 120-byte `static` in L1, keyed by (usable channels, tile, ID). Every `run_record` loaded the key and copied the
   26-word table into its sink, and a decode product's records are short (a row of `B` is one or two tiles at batch
   1), so that per-record cost outweighed the per-tile gain. B's L0 data cache is 64 bytes
-  ([riscv-guide-review](riscv-guide-review.md) X2), so the table does not stay there.
+  ([riscv-guide-review](silicon-operating-notes.md#baby-risc-v-cores) X2), so the table does not stay there.
 - **The fix:** the table is the endpoints alone (they depend only on the usable channels, which `firmware_main`
   reads once), built at start in B's local data RAM (`.local`), read in place by reference; the reply address and
   ID come from the `ReadPlan`, `ReadPlan::read_from(&table, ..)`. Read for read and refusal for refusal
@@ -4507,7 +4629,7 @@ backends a run, 23 steps, medians); the merged tree (`inkling-2-mini` with main 
 
 ## `SILU` on a decode row's rows (2026-11-28, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) 4f. Release, card 1, the performance contract, traced, batch 1, 32
+[inkling-speed.md](#inkling-speedmd) 4f. Release, card 1, the performance contract, traced, batch 1, 32
 greedy tokens; `qwen35_traced_generation` (32- and 256-token prompts, chunks of 16, steps 64-512, a 512-position
 cache); before the merge of main (`a1a5c8a` plus the change).
 
@@ -4532,7 +4654,7 @@ cache); before the merge of main (`a1a5c8a` plus the change).
 
 ## Inkling 2 Mini: broadcasts left to the kernels (2026-11-28, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) phase 4d. Conditions as phase 1's.
+[inkling-speed.md](#inkling-speedmd) phase 4d. Conditions as phase 1's.
 
 - **Before** (`1795840706`): 451 lone `broadcast/expand` entries a step (11.3 us each, row-gather and block-copy
   lists, no kernel), 5.1 ms: the model's explicit `expand`s (the dynamic key and value convolutions' lags, the
@@ -4547,7 +4669,7 @@ cache); before the merge of main (`a1a5c8a` plus the change).
 
 ## Inkling 2 Mini: long lanewise programs built for a decode row (2026-11-28, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) phase 4c. Conditions as phase 1's.
+[inkling-speed.md](#inkling-speedmd) phase 4c. Conditions as phase 1's.
 
 - **Before** (`1795828937`): the experts' activation chain 47 entries of 106.7 us a step (5.0 ms), kernels 52.6 us,
   push 66.0; `tanh`, `div_scalar` and the other long lanewise programs ran all four row groups of a one-row tile
@@ -4562,7 +4684,7 @@ cache); before the merge of main (`a1a5c8a` plus the change).
 
 ## Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op (2026-11-28, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) phase 4. Conditions as phase 1's (performance contract, BFP4 experts
+[inkling-speed.md](#inkling-speedmd) phase 4. Conditions as phase 1's (performance contract, BFP4 experts
 routed, traced, batch 1, 24 greedy tokens, card 1); each run logs one residency-planned capture refused and captured
 plainly, before and after.
 
@@ -4579,7 +4701,7 @@ plainly, before and after.
 
 ## D1: one-tile-row products in streamed blocks (2026-11-28, card 0)
 
-The review's D1 ([kernel-ceiling-and-l2-graph.md](../plans/kernel-ceiling-and-l2-graph.md#d1-streamed-k-and-prefetch-for-a-multi-row-a-roadmap-w3-batched-decodemds-deferred-lever)).
+The review's D1 ([kernel-ceiling-and-l2-graph.md](../guide/matmul.md#how-the-block-is-chosen)).
 A product with one tile row of `A` and 2-32 live rows (batched decode) shared nothing or pulled `A` from holders.
 Every unit read all of `A`. Its measured choice (`Session::measure_thin`, in the capture) now also times blocks
 `[1, kq, nb]` (`tensor::THIN_BLOCKS`: `kq` 16 / 32 / 64, `nb` 2 / 4). One chunk of `A` then serves `nb` columns, so
@@ -4621,7 +4743,7 @@ B `1795825572`, B `1795841171`, A `1795841561`.
 
 ## D3b: edge credits at batch 32 and on Qwen3.5-4B, deleted (2026-11-28, card 0)
 
-H4's revisit, the review's D3b ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)).
+H4's revisit, the review's D3b ([plan](failed-approaches.md)).
 Kept barriers were lowered to per-producer credits at fan 8 (`TT_EDGE_CREDITS=8`). ABBA off, fan 8, fan 8, off, on the
 D1 build, performance contract, safe image, host-timed medians of 9 after 2 warm-ups. Runs: Qwen3.5-4B
 (`qwen35_traced_generation`, defaults) `1795825995` `1795826751` `1795827649` `1795828536`; the 1.7B at batch 32
@@ -4650,7 +4772,7 @@ D1 build, performance contract, safe image, host-timed medians of 9 after 2 warm
 
 ## Inkling 2 Mini: attention with a bias and sinks, one op (2026-11-27, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) phase 3. Conditions as phase 1's.
+[inkling-speed.md](#inkling-speedmd) phase 3. Conditions as phase 1's.
 
 - **Before** (`1795799810`): the attention core composed, ~194 us a visit (~9.3 ms a step) in 16 ops: seven
   broadcasts (~70 us), `max_pair` composed (28 us), the scale, bias, mask, `exp`, sum and division a few each.
@@ -4663,12 +4785,12 @@ D1 build, performance contract, safe image, host-timed medians of 9 after 2 warm
 
 ## Inkling 2 Mini: the routed products measured (2026-11-27, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) phase 2. Conditions as phase 1's.
+[inkling-speed.md](#inkling-speedmd) phase 2. Conditions as phase 1's.
 
 - **A visit's routed products** (after phase 1, `1795799810`): `gate` 52.3 us, `up` 51.9, `down` 68.8 (96, 96 and 72
   units), three packs of their `A` ~24 us: ~197 us a visit, ~9.5 ms a step, for 39.8 MB (~85 us at 470 GB/s). Every
   entry on unit 0 (`1795802009`): reads at the card's rate, then the kernel's wait and the barrier's for the slowest
-  unit; the math role pushing at ~185 cycles a word ([operating notes](silicon-operating-notes.md#a-routed-bfp4-product-is-bound-by-its-units-compute-and-its-ops-fixed-costs-2026-11-27-card-1)).
+  unit; the math role pushing at ~185 cycles a word ([operating notes](#silicon-operating-notesmd)).
 - **`gate` and `up` as one op** (`x` packed once, one launch, one barrier): **121.47 ms** against 122.50
   (`1795804142`), bit for bit by `step280`; not kept: planned residency reads stale data in the toy model's trace
   (`1795803465`, `1795804870`; passes with residency off, `1795804060`). Reverted (`c4ba976`, `da70208`).
@@ -4676,7 +4798,7 @@ D1 build, performance contract, safe image, host-timed medians of 9 after 2 warm
 
 ## Inkling 2 Mini: the router found once (2026-11-27, card 1)
 
-[inkling-speed.md](../plans/inkling-speed.md) phase 1. BFP4 experts, routed, traced, batch 1, performance contract;
+[inkling-speed.md](#inkling-speedmd) phase 1. BFP4 experts, routed, traced, batch 1, performance contract;
 release, card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on, the residency region above
 `DATA`; one process a run, 23 timed steps a run, medians.
 
@@ -4700,7 +4822,7 @@ release, card 1, every tile, steps attending to 64 positions, chunks of 8, captu
 
 ## Inkling 2 Mini: a residency region above `DATA` (2026-11-27, card 1)
 
-[residency-region.md](../plans/residency-region.md). BFP4 experts, routed, traced, batch 1, performance contract; release,
+[residency-region.md](../guide/l1-residency.md#the-regions-size). BFP4 experts, routed, traced, batch 1, performance contract; release,
 card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on; one process a run.
 
 - **Why the region was 0 bytes:** every high need in the captures is a choice sized from the arena: the `K` = 2304
@@ -4758,7 +4880,7 @@ order: `1795730251` `1795730655` `1795733495` (safe), `1795734261` `1795734665` 
 
 ## Residency's planner scaled, and Inkling 2 Mini with residency (2026-11-26, card 1)
 
-[residency-scaling.md](../plans/residency-scaling.md). The planner (`residency::Plan::make_rows`) now sorts the
+[residency-scaling.md](../guide/l1-residency.md). The planner (`residency::Plan::make_rows`) now sorts the
 leaving-out order once, skips the fits a live-bytes lower bound rules out, and first-fits through op buckets: the same
 plans, field for field (random graphs and every recorded capture against the old planner, kept test-only).
 
@@ -4775,13 +4897,13 @@ plans, field for field (random graphs and every recorded capture against the old
 off 146.26 / 146.23 ms (`1795719064`, `1795720545`), on **143.13 / 143.23 ms** (`1795719446`, `1795719993`): -3.1 ms,
 the same tokens, traced bit for bit. On the card 153.8 ms a replay (`1795720978`) against 157.3: 99 ops fewer and the
 elementwise chains faster, the products' classes +6.3 ms (the activation chain's ops joining the products' runs as barriers go, not slower
-products: [residency-region.md](../plans/residency-region.md) 1b). The plan holds **nothing** resident here (its budget is 0:
+products: [residency-region.md](../guide/l1-residency.md#the-regions-size) 1b). The plan holds **nothing** resident here (its budget is 0:
 some products' layouts need the whole arena); the gain is the planned capture's **dropped writes** (2,502 tensors of the
 step's 14,650 made and never read). Trace build ~287 s against ~120 s. Now the model's default.
 
 ## Inkling 2 Mini routed: the experts chosen on the card, read alone (2026-11-26, card 1)
 
-[sparse-moe.md](../completed-plans/sparse-moe.md): the router's top `k` ids chosen on the card (`burn_tt::top_k_ids`, one
+[sparse-moe.md](../guide/mixture-of-experts.md): the router's top `k` ids chosen on the card (`burn_tt::top_k_ids`, one
 op), and each token's expert products reading only those experts' blocks of a layer's whole matrices
 (`burn_tt::matmul_routed`, `record::GATHER_INDEXED`), bit for bit the dense form (`step278_inkling`,
 `1795710623`). Release, card 1 (p150a), every tile, traced (steps attending to 64 positions, chunks of 8), capture
@@ -4921,11 +5043,11 @@ over more senders (two a row lost at `[7,4,9]`-era blocks, when the senders' rea
 
 ## G1: the multicast's own rate, and deep-`kq` blocks at large sides (2026-11-26, card 0)
 
-G1's first two measurements (`docs/plans/kernel-ceiling-and-l2-graph.md` G1).
+G1's first two measurements (`kernel-ceiling-and-l2-graph.md` G1).
 
 **1. The multicast's own rate** (`silicon_probe_multicast_rate`, a new dev probe, `Session::probe_multicast`; runs
 `1795721120`, `1795721315`; the facts in
-[silicon-operating-notes](silicon-operating-notes.md#riscv-ncs-l1-to-l1-writes-cost-a-request-each-a-rows-multicast-is-two-2026-11-26-card-0)):
+[silicon-operating-notes](silicon-operating-notes.md#moving-l1-between-tiles)):
 NC pays ~0.47 us a request whatever its size up to 16 KiB, so one stream tops out near 34 GB/s; a column's multicast
 (one rectangle) runs 25 GB/s a receiver, a row's 13.7, because a 10x12 rectangle's rows straddle the non-Tensix columns
 and every piece goes as two requests. The product's sender (G1 step 0: ~6.6 us a 135 KB strip, ~20 GB/s) sits between
@@ -4952,7 +5074,7 @@ sender's gather of strip `c + 1` overlapping its multicast of `c` (W2's (2)) rem
 
 ## G1 step 0: single-sender multicast at deep-`kq` blocks (2026-11-26, card 0)
 
-`docs/plans/kernel-ceiling-and-l2-graph.md` G1: K0 found LoFi multicast losing because the kernel outran its senders;
+`kernel-ceiling-and-l2-graph.md` G1: K0 found LoFi multicast losing because the kernel outran its senders;
 a deep `kq` (four chunks a product, not ~21) cuts the handshakes a byte. Does the single sender keep up there?
 
 **Conditions.** `TT_OPERAND_REUSE=mcast TT_CONTRACT_GRID=10x12`, the block fixed (`TT_MATMUL_BLOCK`), BF16 `A`, BF16 `B`
@@ -5044,7 +5166,7 @@ contract. Like the deep `kq` itself, it reaches a model only with its operands s
 K2 put the kernel's ceiling in its reload (T0) and its FP32 packs a chunk (T2), both once every `kq` `K` tiles. K1's
 packer L1 accumulation would remove the reload and free the second FP32 set for a deeper `kq`; its read-modify-write
 costs 2-5x a plain 128-bit write (`WormholeB0/TensixTile/L1.md`, shared by Blackhole). First, what a deeper `kq` buys
-with neither change (`docs/plans/kernel-ceiling-and-l2-graph.md` K1 step 1).
+with neither change (`kernel-ceiling-and-l2-graph.md` K1 step 1).
 
 **Conditions.** H1 `[2048,2048]@[2048,16384]`, BF16 `A`, BF16 `B` HiFi2 and BFP8 `B` LoFi, the block fixed
 (`TT_MATMUL_BLOCK`; operand reuse off), card 0, release, safe image with `profile`, tree `f2045e7`; runs
@@ -5081,7 +5203,7 @@ with neither change (`docs/plans/kernel-ceiling-and-l2-graph.md` K1 step 1).
 ## Review K2: the instruction census; the reload and the packs bind, not the feed (2026-11-26, card 0)
 
 K0 found the block kernel's T0 and T2 pushing ~15 and ~11 words a K-tile pair for ~90% of the pipe at its ceiling
-(`docs/plans/kernel-ceiling-and-l2-graph.md` K2). Which words, and whether removing words buys time.
+(`kernel-ceiling-and-l2-graph.md` K2). Which words, and whether removing words buys time.
 
 **The census** (host-side, `matmul::tests::block_kernel_census`; words the runner pushes a K-tile pair, a continuing
 chunk, by mnemonic): H1 HiFi2 `[8,3,9]` T0 **14.7** (a first chunk 4.9: the reload's `SETDMAREG` 3.8, `WRCFG` 2.9 and
@@ -5117,7 +5239,7 @@ bank) would remove most of the reload's words under either contract. Both pay en
 
 ## Review K0: the GEMM kernel's roles metered; its feed binds (2026-11-26, card 0)
 
-The external review's #2 (`docs/plans/kernel-ceiling-and-l2-graph.md` K0): which of the roles, the reload, the
+The external review's #2 (`kernel-ceiling-and-l2-graph.md` K0): which of the roles, the reload, the
 batches' lockstep retirement and drains binds a prefill product once its operands are free. The meter is new
 (`ddcc09e`): each role's run totals (push, drain, words, stream wait, `retire_batch`) in the pipeline detail.
 
@@ -5172,7 +5294,7 @@ kernel turns HiFi2 multicast into a loss as well.
 
 ## Review D0: batch-1 decode at BFP8, what binds now (2026-11-26, card 0)
 
-The external review's #3 (`docs/plans/kernel-ceiling-and-l2-graph.md` D0): batch-1 decode reads its weights at
+The external review's #3 (`kernel-ceiling-and-l2-graph.md` D0): batch-1 decode reads its weights at
 ~245-262 GB/s, ~50% of GDDR, so its products are "request-starved". The quoted figure was the F32 era's
 (2026-10-19); the bound named for the products ("reads in flight", 2026-11-02) was metered under BF16 weights, never
 under BFP8.
@@ -5209,7 +5331,7 @@ is D3 (the per-op floor) and fusion's (G2, `kernel-fusion.md`). Product-read sch
 
 ## Inkling 2 Mini on card 1: traced, a dense MoE, and where its step goes (2026-11-25, card 1)
 
-The Inkling 2 Mini lane ([inkling-2-mini.md](../plans/inkling-2-mini.md)): a 24-layer looped
+The Inkling 2 Mini lane ([inkling-2-mini.md](../../crates/tt-models/src/inkling/README.md)): a 24-layer looped
 mixture-of-experts decoder (48 layer visits a token, 128 experts, top 8), on card 1 with every expert
 computed and the unrouted ones weighted zero (no device-selected expert reads yet). Release, card 1
 (p150a), every tile, traced (`TracedGenerator`, steps attending to 64 positions, chunks of 8), capture
@@ -5254,7 +5376,7 @@ and the profile's `ops.tsv`.
 **What the next steps are worth, by these numbers:**
 
 - **The sparse MoE** (device-selected expert reads,
-  [proposal](../proposals/moe-device-selected-expert-reads.md)): the products read 8 of 128 experts
+  [proposal](../guide/mixture-of-experts.md)): the products read 8 of 128 experts
   (1.9 GB, ~5 ms at the measured rate), the activation chains and the scaling run 1/16 of the width:
   **~156 ms** of the 324 (from 166.7 to ~10.4), a step of ~168 ms. Without it, laying a chunk's
   `[1, 36864]` activations as `[32, 1152]` before its elementwise ops (the chains now compute 32
@@ -5267,7 +5389,7 @@ and the profile's `ops.tsv`.
   roadmap.md`), not GDDR. The model's bandwidth floor with routed experts is ~7 ms (BFP4 experts, BFP8
   rest, at 460 GB/s).
 
-**What did not fit, and why** (each recorded in [inkling-2-mini.md](../plans/inkling-2-mini.md)):
+**What did not fit, and why** (each recorded in [inkling-2-mini.md](../../crates/tt-models/src/inkling/README.md)):
 
 - One product over a layer's 128 experts: two layers filled a unit's program cache (244 of 246 KB);
   chunks of 32 of one shape share their programs (the whole model's traces fit).
@@ -5284,7 +5406,7 @@ and the profile's `ops.tsv`.
 
 ## W3: attention's read rate metered; the mask read once a unit (2026-11-24, card 0)
 
-The batched-decode plan's box after A2 (`docs/plans/batched-decode.md`, P1, "attention's read rate"; results in
+The batched-decode plan's box after A2 (`batched-decode.md`, P1, "attention's read rate"; results in
 its Results, "P1: attention's read rate"). A2 left the batched decode attention at batch 32's Step(512) as its reads,
 said to move 134 MB a layer at ~294 GB/s with the slowest unit's reads 1.44x the mean's. The decision rules were
 written before any run.
@@ -5402,7 +5524,7 @@ inside the capture it retries, and no earlier one (`Ids::forget_failures_since`,
 
 ## W3: A2 bounded, the next job's reads ahead: killed before building (2026-11-24, card 0)
 
-The batched-decode plan's box A2 (`docs/plans/batched-decode.md`, Results, "P1: A2 bounded"): at batch 32 a unit of
+The batched-decode plan's box A2 (`batched-decode.md`, Results, "P1: A2 bounded"): at batch 32 a unit of
 the fused decode attention reads job `j + 1` only after job `j`'s kernels are packed (each block's gather waits for
 every earlier batch packed, `Release::Packed`, depth 1). Before any design, how much could reading ahead save?
 
@@ -5461,7 +5583,7 @@ Tree `b642b83` + the probe, release, card 0, the performance contract's operands
 
 ## W3: batched decode attention, several heads a job (2026-11-24, card 0)
 
-The batched-decode plan's P1 box "the attention kernel itself" (`docs/plans/batched-decode.md`, Results). At batch 32
+The batched-decode plan's P1 box "the attention kernel itself" (`batched-decode.md`, Results). At batch 32
 the fused decode attention (`attention::attention_rows`) runs 1,024 items, one (sequence, kv head) each, on 120 units.
 Each item is a job of seven blocks (`qk`, scale and mask, max, `SUB_EXP`, sum, `DIV`, `pv`), each block a gather, a
 kernel and a scatter.
@@ -5616,7 +5738,7 @@ untested.
 
 ## W3: several prompts in one prefill chunk (2026-11-23, card 0)
 
-The batched-decode plan's box "several prompts in one chunk" (`docs/plans/batched-decode.md`, Results). A batched chunk
+The batched-decode plan's box "several prompts in one chunk" (`batched-decode.md`, Results). A batched chunk
 is `tokens [B, c]` at one start. The products run on `B c` rows. Attention is an item a (sequence, kv head) over each
 sequence's own block of the batch's cache. The cache write scatters each sequence's rows into its block in place.
 Each sequence keeps its batch-1 chunk schedule, so it is bit for bit its batch-1 prefill.
@@ -5830,7 +5952,7 @@ P0's probe paid the same reads, so its 9.34 ms was not an `A`-free bound.
 
 The bound, every product's `A` gathers skipped (`tensor::probe_skip_a_reads`; timing only, the products wrong), tree
 `2d657ac` + W3 P1, release, card 0. The rule was fixed beforehand in
-[batched-decode.md](../plans/batched-decode.md): build a pull of `A` only if the bound saves >= 3% of the batch-32
+[batched-decode.md](../../crates/tt-models/README.md#several-sequences-at-once): build a pull of `A` only if the bound saves >= 3% of the batch-32
 step.
 
 **Per product** (`silicon_probe_performance_contract::decode_products`, `TT_CONTRACT_DECODE_SKIP_A=1`, run
@@ -6060,7 +6182,7 @@ Findings:
 
 ## W3 P0: the 1.7B's products at 1, 8, 16 and 32 rows (2026-11-19, card 0)
 
-P0 of [batched-decode.md](../plans/batched-decode.md): before any batched build, what the 1.7B's products cost at the
+P0 of [batched-decode.md](../../crates/tt-models/README.md#several-sequences-at-once): before any batched build, what the 1.7B's products cost at the
 rows a batch of 8, 16 or 32 sequences gives them. `silicon_probe_performance_contract::decode_products`, card 0,
 release, every unit, each op the slope of a trace of 8 copies against one, summed as a step's (24 layers and the head);
 `A` BF16, `B` BFP8 (the performance contract's operands); run `1795119556`, tree `2d657ac`
@@ -6097,7 +6219,7 @@ release, every unit, each op the slope of a trace of 8 copies against one, summe
 
 ## W2: `A` laid by row killed: the card's products no faster, its elementwise ops slower (2026-11-19, card 0)
 
-P4 of [a-by-row.md](../completed-plans/a-by-row.md) (the roadmap box "`A` laid by row"): activations of at least 8 tile
+P4 of [a-by-row.md](../guide/matmul.md) (the roadmap box "`A` laid by row"): activations of at least 8 tile
 rows and two tile columns laid by row (`TT_ACT_ROWS=1`), so a product reads its `A` a row a request. P0-P3 had passed
 (the strip probe 239.1 -> 57.9 cycles a tile at a model's row length; ttsim gates in all three read modes, `step276`
 and `step12_mnist` on card 0, conformance under `TT_ACT_ROWS=all` with no unexpected failure). Performance contract,
@@ -6924,7 +7046,7 @@ Both reverted ([failed-approaches](failed-approaches.md)). **Next:** why a sende
 ## W2: a sender-side meter, and what holds the multicast product back (2026-11-13, card 0)
 
 The owner's call on the W2 probe below: measure why a strip is late, not guess. Plan:
-[prefill-operand-reuse.md](../plans/prefill-operand-reuse.md) (P5); design reference
+[prefill-operand-reuse.md](../guide/matmul.md) (P5); design reference
 [dataflow-compiler.md](dataflow-compiler.md) (the meter's section).
 
 **Built** (profiling only, compiled in with the firmware's `profile` feature, on with the profile mode's pipeline
@@ -6993,7 +7115,7 @@ list.
 
 ## W2: the 2-D operand-multicast probe (2026-11-13, card 0)
 
-Roadmap W2's first box ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W2), after its ceiling (the entry below):
+Roadmap W2's first box ([tt-metal-parity.md](tt-metal-comparison.md) §5 W2), after its ceiling (the entry below):
 `A` multicast along grid rows and `B` down grid columns, one sender a strip, credit-gated. Performance contract, release,
 safe image, slope-timed traced replays (`silicon_probe_performance_contract::prefill_products`, every plain product
 checked bit for bit against exact integer sums).
@@ -7079,7 +7201,7 @@ still multicasting from.
 
 ## W2 bounded: the kernel's ceiling at the performance contract, before multicast (2026-11-13, card 0)
 
-Roadmap W2's first box ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W2): before any multicast is built, what
+Roadmap W2's first box ([tt-metal-parity.md](tt-metal-comparison.md) §5 W2): before any multicast is built, what
 the products would run at with their operands delivered for free. `silicon_probe_performance_contract::prefill_products`
 gained a third variant, every gather skipped (`tensor::probe_skip_block_gathers`), each product's GDDR reads and units
 from a trace of one, and its time a K-tile pair a unit; `TT_CONTRACT_UNITS` caps a product's units (`Spread::Fixed`).
@@ -7501,7 +7623,7 @@ runner's 900 s; `TT_GEN_FLEX_SAMPLES=1` as the baselines ran.
 
 ## W1: native BF16 arithmetic bounded before building (2026-11-11, card 0)
 
-Roadmap W1's next box, native BF16 arithmetic ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W1), taken through
+Roadmap W1's next box, native BF16 arithmetic ([tt-metal-parity.md](tt-metal-comparison.md) §5 W1), taken through
 the 1.7B on a BF16 activation stream. The big-bet rule asks for its end-to-end prediction first. Release, safe image,
 every tile, `0fb93a4` plus this change.
 
@@ -7545,7 +7667,7 @@ The performance contract's weights and today's fidelity, `A` FP32 (today's strea
 
 ## W1: the one-row path for a BF16 `A`, its decode products at the FP32 `A`'s step (2026-11-10, cards 0 and 1)
 
-Roadmap W1's next box ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W1). A one-row product over a long `K`
+Roadmap W1's next box ([tt-metal-parity.md](tt-metal-comparison.md) §5 W1). A one-row product over a long `K`
 packs an FP32 `A` `[K / 32, 32]` (`tensor::pack_row`), and only a packed row takes the weight prefetch, the busy
 prefetch and the streamed `K`. A BF16 `A` took none of them and read its `K / 32` tiles whole on every unit: decode
 products 1.4x the FP32 `A`'s ("W1 bounded", below). Release, safe image, every tile.
@@ -7611,7 +7733,7 @@ should write a BF16 packed twin. Today a BF16 `A` is packed again at every produ
 
 ## W1: a packed tile whole in `SrcB`, a BF16 `A` past the FP32 `A`'s rate (2026-11-10, card 0)
 
-Roadmap W1's second box ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W1). A BF16 or BFP `A` sits in `SrcB`, where
+Roadmap W1's second box ([tt-metal-parity.md](tt-metal-comparison.md) §5 W1). A BF16 or BFP `A` sits in `SrcB`, where
 a packed tile was not measured whole, so `PairOrder::Auto` gave every packed-`A` product the faces order (twelve
 unpacks a pair, not two): prefill at HiFi4 1.4-2.0x slower than an FP32 `A` ("W1 bounded", below). Release, safe image,
 every tile, card 0 throughout (gates and benches).
@@ -7674,7 +7796,7 @@ read slower without it, so noise is about that size), and nothing on the 512-row
 
 ## W1: BFP8 weights the inference default, behind the contract switch and a model gate (2026-11-10, cards 0 and 1)
 
-Roadmap W1's first box ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W1; ADR 0006). The box needed the contract
+Roadmap W1's first box ([tt-metal-parity.md](tt-metal-comparison.md) §5 W1; ADR 0006). The box needed the contract
 switch and a model gate, since BFP8 weights' tokens are not the reference's. Release, safe image, every tile. Gates on
 card 0, benches on card 1 (the W0 parity card).
 
@@ -7743,7 +7865,7 @@ card 0, benches on card 1 (the W0 parity card).
 
 ## W1 bounded: the performance contract on this stack, before any plumbing (2026-11-09, cards 0 and 1)
 
-Roadmap W1's first box ([tt-metal-parity.md](../plans/tt-metal-parity.md) §5 W1; ADR 0006), which absorbs H13 (the
+Roadmap W1's first box ([tt-metal-parity.md](tt-metal-comparison.md) §5 W1; ADR 0006), which absorbs H13 (the
 fast-prefill contract, [dataflow-compiler.md](dataflow-compiler.md)). Card 1 (the card of the 9.90 ms baseline and of
 tt-metal's table), release, safe image, every tile, `b438b9a` plus this change.
 
@@ -7963,7 +8085,7 @@ measurement of tt-metal against this stack.
 - **Ours, batch 1:** 9.90 / 10.95 ms at 32 / 256 tokens, bit for bit the F32 model.
   - That is faster than every tt-metal mode at batch 1, including BFP4/BFP8 at a fraction of the bytes.
   - Ours has no batch 32.
-- **Prefill.** tt-metal's 18.3 ms for ~120 tokens is ~6,600 tokens/s, against our 3,040 at 128 tokens (H15, `1793549551`), or ~2,150 in the runs since 2026-11-03 ([tt-metal-parity.md](../plans/tt-metal-parity.md) §6, issue 1).
+- **Prefill.** tt-metal's 18.3 ms for ~120 tokens is ~6,600 tokens/s, against our 3,040 at 128 tokens (H15, `1793549551`), or ~2,150 in the runs since 2026-11-03 ([tt-metal-parity.md](tt-metal-comparison.md) §6, issue 1).
 - **All-BF16 with an FP32 `Dst` does not fit.** HiFi2 and HiFi4 with fp32 accumulation on the MLP overflow L1 in prefill warm-up: "circular buffers ... grow to 1618816 B which is beyond max L1 size of 1572864 B".
 
 **Decode products, M = 32, SmolLM2-1.7B shapes.**
@@ -7995,7 +8117,7 @@ How they are timed:
   - BF16-HiFi4 0.999999;
   - BFP8 0.99997 (HiFi2) / 0.99989 (LoFi);
   - BFP4 0.9937.
-- **What W1 can expect.** BFP8-LoFi products are a 4.2 ms floor for this model on tt-metal's schedule, against 7.3 in BF16-HiFi2. This is the size of W1's prize at batch 1 ([tt-metal-parity.md](../plans/tt-metal-parity.md) W1).
+- **What W1 can expect.** BFP8-LoFi products are a 4.2 ms floor for this model on tt-metal's schedule, against 7.3 in BF16-HiFi2. This is the size of W1's prize at batch 1 ([tt-metal-parity.md](tt-metal-comparison.md) W1).
 
 **Prefill GEMMs** (DRAM-interleaved, BF16 out, packer L1 accumulation; TFLOPS from the slope between 1- and 6-op replays; the
 best explicit 2-D multicast config of a sweep, ttnn's auto config in brackets):
@@ -8010,7 +8132,7 @@ best explicit 2-D multicast config of a sweep, ttnn's auto config in brackets):
 - **At the same HiFi4,** tt-metal's BF16 products run 2.4-8.8x ours. Its operands are BF16, 2-D multicast, on 110 cores.
 - **At its default fidelities** the gap is 4-22x.
 
-This is W2's and W1's case ([tt-metal-parity.md](../plans/tt-metal-parity.md)).
+This is W2's and W1's case ([tt-metal-parity.md](tt-metal-comparison.md)).
 
 **Microbenchmarks** (`ttnn_reference.py`, host-timed medians of 15; eager sync / eager batched a op / traced):
 
@@ -8027,7 +8149,7 @@ F32 embedding is refused: `weights.dtype() == DataType::BFLOAT16`.
 **Card health afterwards.** `cargo xtask silicon --release --device 1 --filter step12_mnist` passed 7 of 8 (`1794198015`). The
 eighth, `the_mlp_trains_sharded_over_two_chips_matching_the_golden`, opens both cards whatever `--device` says, and failed
 with "transfer 1 was not acknowledged". This is the known link state after tt-metal has run
-([silicon-operating-notes.md](silicon-operating-notes.md#running-tt-metal-after-this-repos-gates-2026-10-13-card-1)). Reset
+([silicon-operating-notes.md](silicon-operating-notes.md#running-tt-metal-after-this-repos-gates)). Reset
 both boards before the next mesh gate.
 
 ## Qwen3.5-4B's step on the card: a third of it is the greedy pick; the even deal's 0.4% is the head (2026-11-08, cards 0 and 1)
@@ -8115,7 +8237,7 @@ card, +190 us of the wall in both pairs, +149 / +165 us of it in covered spans.
 
 ## The even deal, the default: a 1.7B decode step 10.14 -> 9.90 ms (2026-11-07, cards 0 and 1)
 
-Roadmap Track 2 item 2b ([plan](../plans/decode-bytes-in-flight.md#the-even-deal-the-default-2026-11-07-cards-0-and-1)).
+Roadmap Track 2 item 2b ([plan](../guide/matmul.md#reads)).
 X10's even form (below) was killed narrowly by its rule (`gate|up`'s slowest unit 1.094x against 1.10x). Run-time
 column claims' ceiling with whole columns (105.4 us) matched the even deal's measured `gate|up` (106.5 us), so claims
 are not built. The owner's call: the even deal becomes the default instead (`Session::set_even_deal`,
@@ -8149,7 +8271,7 @@ column's sum stays on one unit, so the result is bit for bit.
 
 ## X10, a deal sized to each unit's rate: bounded, killed (H18) (2026-11-07, cards 0 and 1)
 
-Roadmap Track 2 item 2b, `gate|up`'s evenness ([plan](../plans/decode-bytes-in-flight.md#x10-evenness-opened-2026-11-07)).
+Roadmap Track 2 item 2b, `gate|up`'s evenness ([plan](../guide/matmul.md#reads)).
 Card 1, release, every tile, the 1.7B with BF16 weights; card 0 for `step205` (`1794016170`, 9 of 9).
 
 - **The meter** (`cargo xtask pipeline-report`, `1794015328`): `gate|up`'s slowest unit 116.2 us, its mean 71.7. The
@@ -8218,7 +8340,7 @@ caps 2-3. `down`: C1's 64 units 485.2 GB/s, 2 a channel 504.0, 3 a channel 502.5
 ## Weights laid by column, one copy: a 1.7B decode step 11.00 -> 10.06 ms, the default (2026-11-04, cards 0 and 1)
 
 Roadmap 2b, Phase C1, "the scalable form"
-([plan](../plans/decode-bytes-in-flight.md#c1-final-the-rules-on-the-code-as-built-2026-11-04-card-1)).
+([plan](../guide/storage-formats.md#how-a-weight-is-laid-out)).
 
 **The layout.** A stored weight's column `j` is contiguous in channel `j % 8` (`tensor::Layout::ByColumn`,
 `record::REF_BY_COLUMN`). It is the same bytes as interleaved and the default for stored weights (`TT_WEIGHT_COLUMNS=0`
@@ -8260,7 +8382,7 @@ committed `1ff07dc`, built in its own worktree.
 
 ## X9's weight layout back to opt-in: a default must hold the weights once (2026-11-03, cards 0 and 1)
 
-Roadmap Track 2 follow-ups, item 2b ([plan](../plans/decode-bytes-in-flight.md)), after Phase C0 closed one copy in
+Roadmap Track 2 follow-ups, item 2b ([plan](../guide/matmul.md#reads)), after Phase C0 closed one copy in
 its first form (below).
 
 **The decision (owner).** X9's two-copy layout is a speed-up only for the test model. The 1.7B leaves most of a card
@@ -8269,7 +8391,7 @@ free, but a model that fills a card, or is split across both, has no room for a 
 before the first capture, turns it on. Off, a read ahead's cap is the mover's 2 again. No code was removed: the
 layout, its gates (`step267`, still in `--smoke`) and the C0 probes stay, for later uses such as prefill and decode on
 different cards. The rule is now on the roadmap
-([constraint](../plans/roadmap.md#standing-constraints)) and in the design
+([constraint](../plans/roadmap.md)) and in the design
 reference's §6: a default holds a weight's bytes once.
 
 **Conditions.** Card 1, release, safe image, every tile (`TT_TILES=all`), `traced_generation_stream_ceiling`, the
@@ -8290,7 +8412,7 @@ flipped. Runs were default / on / default.
 
 ## One copy of a relaid weight, bounded: the kill fires (2026-11-03, cards 0 and 1)
 
-Roadmap Track 2 follow-ups, item 2b, Phase C0 ([plan](../plans/decode-bytes-in-flight.md#c0-the-bound-a-bit-exact-probe-timing-decides)).
+Roadmap Track 2 follow-ups, item 2b, Phase C0 ([plan](failed-approaches.md)).
 The question was whether X9's layout can be a weight's only storage, giving back the ~3.4 GB the second copy takes on
 the 1.7B. The bound: what every other reader of a relaid weight pays to read the regions instead of the weight as it
 lies.
@@ -8339,7 +8461,7 @@ lies.
 
 ## X9's weight layout, bit for bit: a 1.7B decode step 11.08 -> 9.90 ms (2026-11-03, cards 0 and 1)
 
-Roadmap Track 2 follow-ups, item 2b, Phase B ([plan](../plans/decode-bytes-in-flight.md)), after [Phase
+Roadmap Track 2 follow-ups, item 2b, Phase B ([plan](../guide/matmul.md#reads)), after [Phase
 A](#h11s-then-step-contiguous-weights-in-16-kib-reads-2026-11-02-card-1)'s kill did not fire.
 `Session::set_weight_layout`; on by default for part of 2026-11-03, **opt-in since** (`TT_WEIGHT_LAYOUT=1`; [the
 revert](#x9s-weight-layout-back-to-opt-in-a-default-must-hold-the-weights-once-2026-11-03-cards-0-and-1): a second copy does not scale).
@@ -8406,7 +8528,7 @@ revert](#x9s-weight-layout-back-to-opt-in-a-default-must-hold-the-weights-once-2
 
 ## H11's then step: contiguous weights in 16 KiB reads (2026-11-02, card 1)
 
-Roadmap Track 2 follow-ups, item 2b, Phase A ([plan](../plans/decode-bytes-in-flight.md), rules fixed before any
+Roadmap Track 2 follow-ups, item 2b, Phase A ([plan](../guide/matmul.md#reads), rules fixed before any
 measurement). The [entry below](#a-decode-products-pipeline-metered-from-inside-read-bound-by-its-reads-in-flight-2026-11-02-cards-0-and-1)
 found the decode products bound by each unit's bytes in flight.
 
@@ -8484,7 +8606,7 @@ three rows reproduce exactly.
 
 ## A decode product's pipeline metered from inside: read-bound by its reads in flight (2026-11-02, cards 0 and 1)
 
-Roadmap Track 2 follow-ups, item 2; plan and decision rules in [decode-product-meter.md](../completed-plans/decode-product-meter.md),
+Roadmap Track 2 follow-ups, item 2; plan and decision rules in [decode-product-meter.md](profiling.md),
 fixed before the measurement. The design reference's H11 had shown the deal's reads alone reach ~499 GB/s on 96 units, so
 the products' 233-306 GB/s in their spans (F27) is lost inside the product. Until now no meter showed a unit's reads
 and kernel over time.
@@ -8498,7 +8620,7 @@ and kernel over time.
 - Its gates: the credit protocol's own order shows in every batch on card 0, and a ring of two is told from a ring of
   one (192 of 256 batches granted ahead, against 0). The detail costs a product's span 0.3% on card 0.
 - Found while building it: the timestamper repeats and drops events in a burst ([operating
-  notes](silicon-operating-notes.md#the-timestamper-repeats-and-drops-events-in-a-burst-2026-11-02-cards-0-and-1)), so
+  notes](silicon-operating-notes.md#the-timestamper)), so
   the tables go through L1, not stamps.
 
 **The runs.** SmolLM2-1.7B-Instruct, BF16 weights, every tile, 512-position cache, release, card 1,
@@ -8936,7 +9058,7 @@ pass (X9, parked).
 
 ## F6.0: register fusion and spatial pipelining bounded on the card (2026-10-31, card 1)
 
-Stage F6 of [the dataflow-compiler plan](../completed-plans/dataflow-compiler.md) opened at `3613d8f`; its two hypotheses (H10,
+Stage F6 of [the dataflow-compiler plan](dataflow-compiler.md) opened at `3613d8f`; its two hypotheses (H10,
 register fusion; H5, spatial pipelining) bounded before any build, as F4a.0 bounded H4. Release, safe image, card 1,
 every tile, SmolLM2-1.7B-Instruct with BF16-stored weights, 512-position cache, chunks of 64, 2 warmups and 9 samples,
 host-timed medians.
@@ -9045,7 +9167,7 @@ samples, host-timed medians.
 
 ## F4a.1-F4a.3: the idle lists pumped, edge credits, and the three schedules (2026-10-30, card 1)
 
-Lane A of the F4a/F5 split ([plan](../completed-plans/dataflow-compiler.md) F4a, H4 in the
+Lane A of the F4a/F5 split ([plan](dataflow-compiler.md) F4a, H4 in the
 [design reference](dataflow-compiler.md#13-hypotheses-register)), branch `f4a-channels` from `715ef1b`. SmolLM2-1.7B-Instruct,
 BF16 weights, `TT_TILES=all`, release, safe image, card 1 (shared with two other agents; every model-scale run under
 the host-memory lock), `silicon_bench_models::traced_generation_stream_ceiling` (2 warmups, 9 samples, medians);
@@ -9090,7 +9212,7 @@ unchanged (`1793393729`); `step260` / `step261` 3 of 3 with A0's figures digit f
 
 ## F5: `Dst` subblocks and half-sync (2026-10-30, card 0)
 
-[Plan](../completed-plans/dataflow-compiler.md) F5, H2. The blocked product's kernel holds up to four FP32 output tiles a half of
+[Plan](dataflow-compiler.md) F5, H2. The blocked product's kernel holds up to four FP32 output tiles a half of
 `Dst`, the math role in one half while the pack role drains the other, `A`'s tile held in `SrcB` across a subblock
 (`tile_op::dst`, `matmul::block_stream_kernel_subblocked`, the default; `TT_DST_SUBBLOCKS=0` off), and the measured
 blocks re-swept for it. Bit for bit the one-tile kernel (`step246`). All on card 0, release, every tile, HiFi4.
@@ -9138,7 +9260,7 @@ Geometric mean 1.12x (0.96-1.35x); an FP32 `B` 1.08x. Through Burn (`matmul_thro
   a reload): 137 -> 88 unpack words a subblock at `[8,2,9]`; +0-3% (`1793338897` -> `1793344423`).
 - **A direct reload, refuted on silicon:** the unpack role taking a half from the packer (`free`) and reloading it while
   the math role still accumulated the other half was wrong in every `step246` case on card 0 (`1793339454`), right in
-  the host model and on ttsim; retired ([notes](silicon-operating-notes.md#dst-in-two-halves-math-pack-and-reloads-side-by-side-2026-10-30-card-0-and-ttsim)).
+  the host model and on ttsim; retired ([notes](silicon-operating-notes.md#dst-and-the-matrix-unit)).
 - **A missing settle:** stepping `B`'s base between a subblock's tiles without `gpr_settled` before its `WRCFG` made one
   tile a run read the tile before's `B` at the first `K` step after a reload (`step246::probe_wrong_tiles`,
   `1793338674`-`1793338787`; 0 in 60 with it, `1793338835`).
@@ -9170,7 +9292,7 @@ the joins the brief keeps are all but one a job.
 
 ## Qwen3.5-4B traced: the first decode step, and where it goes (2026-10-30, card 1)
 
-`docs/plans/new-architectures.md`, the performance item. Qwen3.5-4B (`qwen35`, 24 Gated DeltaNets and 8 gated
+`new-architectures.md`, the performance item. Qwen3.5-4B (`qwen35`, 24 Gated DeltaNets and 8 gated
 attention layers) with every matrix but the embedding table stored BF16 (F32 arithmetic; the tied head reads the F32
 table, 2.54 GB), traced through `TracedGenerator` over `qwen35::HybridCache`. Release, safe image, every tile, card 1,
 branch `qwen35-traced`. Gate `step263_qwen35_traced` (`1793339453`) checks the traced tokens and logits bit for bit
@@ -9208,7 +9330,7 @@ its op count (not located: ptrace and perf are not permitted on this host).
 
 ## F4a.0: what overlap can buy a decode step; the tails split by unit (2026-10-29, card 1)
 
-H4 ([design reference §13](dataflow-compiler.md#13-hypotheses-register), [plan](../completed-plans/dataflow-compiler.md) F4a): with
+H4 ([design reference §13](dataflow-compiler.md#13-hypotheses-register), [plan](dataflow-compiler.md) F4a): with
 per-edge credits and data-independent reads started as units free up, the 1.7B decode step reads ≥ 400 GB/s and takes
 ≤ 9.5 ms on the card (from 328 and 10.9). Sparse waits alone had been measured at 0.070 ms
 ([which barriers a decode step needs](#which-barriers-a-decode-step-needs-2026-10-26-card-0)), so F4a opened by
@@ -9276,7 +9398,7 @@ outputs written into their readers' L1 above `DATA`), above the ring's base but 
 
 ## F4b.2: a block measured on the card, `A` pulled where it gains (2026-10-29, card 1)
 
-H9 ([design reference §13](dataflow-compiler.md#13-hypotheses-register), [plan](../completed-plans/dataflow-compiler.md) F4b.2): D5 left the
+H9 ([design reference §13](dataflow-compiler.md#13-hypotheses-register), [plan](dataflow-compiler.md) F4b.2): D5 left the
 block and the pull shape-dependent, and the re-weighed model refuted, so the block is chosen by timing candidates on the
 card. **The default since (2026-10-29):** `TT_MATMUL_BLOCK` unset is `measured`, `TT_OPERAND_REUSE` unset is `auto`.
 
@@ -9389,7 +9511,7 @@ then eager) eager does not slow. Not found; the model workloads above do not sho
 
 ## D5 decided: `A` pulled from a few holders; a packed `B`'s block is the next lever (2026-10-29, card 1)
 
-F4b.1's schemes side by side ([plan](../completed-plans/dataflow-compiler.md), "Decide D5"), through the session
+F4b.1's schemes side by side ([plan](dataflow-compiler.md), "Decide D5"), through the session
 (`silicon_probe_pair_cost::pair_cost`, HiFi4, traced replay, median of 7, every product checked against exact
 integer arithmetic, every run PASS). `TT_OPERAND_REUSE` is read when the session opens, so each scheme runs every `B`
 format. TFLOPS:
@@ -9447,7 +9569,7 @@ serving seven copies of a 72 KiB strip a chunk. The flag was retired: firmware, 
 
 ## F4b.1: larger GDDR blocks; the planner's block, not reads, binds a packed `B` (2026-10-29, card 1)
 
-The third of D5's options ([plan](../completed-plans/dataflow-compiler.md) F4b.1): each operand re-read from GDDR fewer times
+The third of D5's options ([plan](dataflow-compiler.md) F4b.1): each operand re-read from GDDR fewer times
 by a larger block, no code. `TT_MATMUL_BLOCK=mb,kq,nb` at H1's shape `[2048,2048]@[2048,16384]` (64 x 64 x 512 tiles).
 
 **FP32 `B` through Burn** (`matmul_throughput`, `1793237539`-`1793237622`): the planner's `[8,2,9]` (19.10 TFLOPS, 2,062
@@ -9509,7 +9631,7 @@ the winner cached, which costs build time, not step time.
 
 ## F4b.1: `B` pulled too, the reads clause met and the rate lost (2026-10-29, cards 0 and 1)
 
-The second scheme of D5 ([plan](../completed-plans/dataflow-compiler.md) F4b.1): `A`'s pull, and `B` shared along the
+The second scheme of D5 ([plan](dataflow-compiler.md) F4b.1): `A`'s pull, and `B` shared along the
 other axis. The row groups are one size (the units past them run nothing), so member `m` of every group takes the
 same column blocks in the same rounds; the members `m` are a column group, and its first members hold `B`'s strips
 (`distribute::Shared::b_holder_of`). A gather that copies `B` is marked `record::GATHER_B_RESIDENT` (bit 2, the retired
@@ -9588,7 +9710,7 @@ holder's. Then H1's product on every tile is the unshared one bit for bit (13,56
 
 ## F4b.0: what operand reuse can buy, the reads-free ceiling at prefill shapes (2026-10-28, card 1)
 
-Stage F4b of [dataflow-compiler.md](../completed-plans/dataflow-compiler.md) opens with its baseline at `f60b228`. H1's prediction
+Stage F4b of [dataflow-compiler.md](dataflow-compiler.md) opens with its baseline at `f60b228`. H1's prediction
 (`[2048,2048]@[2048,16384]` from 18.2 to ≥ 35 TFLOPS) used a card-0 number from before P4, and the only reads-free
 ceiling measured was at 1,024 rows. The owner chose to measure that ceiling at H1's own shape first, and to restate the
 prediction against it before anything is built.
@@ -9647,7 +9769,7 @@ differently there.
 
 ## F3: the tile-generic op, pointwise and reduction ported, before and after (2026-10-28, cards 0 and 1)
 
-Stage F3 of [dataflow-compiler.md](../completed-plans/dataflow-compiler.md). The pointwise SFPU family (`tile_op::eltwise`,
+Stage F3 of [dataflow-compiler.md](dataflow-compiler.md). The pointwise SFPU family (`tile_op::eltwise`,
 `33d3562`) and the reduction (`tile_op::reduce`, `0bfb79e`) are built through `TileOp`, and their old builders are
 deleted. Both reproduce their job goldens word for word (`tile_op::golden`, `050cbbd`), so their device work is
 unchanged by construction; what the port can change is the host's time to build the jobs.
@@ -9729,7 +9851,7 @@ profile can come out unbalanced. The sweep now falls back to host time there, as
 
 ## A cross-core credit against the barrier (H8) (2026-10-28, card 1)
 
-F2 of [dataflow-compiler.md](../completed-plans/dataflow-compiler.md): what a channel's credit (`op::CREDIT`, a NoC atomic
+F2 of [dataflow-compiler.md](dataflow-compiler.md): what a channel's credit (`op::CREDIT`, a NoC atomic
 increment after the mover's own requests have completed, and `op::WAIT_CREDIT`, a fenced local poll) costs against the
 op barrier, on the same two units. `cargo xtask bench --device 1 --filter silicon_bench_channel_credit`, run
 `1793200301` at `22bf51f` plus the bench (`2f29d9f`), release, AICLK 1,350 MHz, one warm-up and nine samples.
@@ -9812,7 +9934,7 @@ From 16 tiles up the same within noise; at 4 tiles the packet's credit handoff a
 
 ## One matmul for every format pair, and BFP weights through the model (2026-10-28, cards 0 and 1)
 
-F1 of [dataflow-compiler.md](../completed-plans/dataflow-compiler.md), closed: one matmul builder whose operand formats are edge
+F1 of [dataflow-compiler.md](dataflow-compiler.md), closed: one matmul builder whose operand formats are edge
 data (F1d), BFP weights routed from burn-tt (F1c), and whole tiles for packed formats (H7). Every gate ran on card 0. The
 benches ran on card 1, the same set before (`aa04c20`) and after (`28ed325`; the BFP decode rows at `7daa887`), release,
 validated output, warmups, medians.
@@ -9860,7 +9982,7 @@ step was 296-329 ms in both sets.
 
 ## Card-1 baselines for the dataflow compiler, and exact fidelity (2026-10-28, card 1)
 
-Stage 0 of [dataflow-compiler.md](../completed-plans/dataflow-compiler.md): the numbers its stages are held to, on card 1 (the
+Stage 0 of [dataflow-compiler.md](dataflow-compiler.md): the numbers its stages are held to, on card 1 (the
 owner's card for this work), release, at `4f545b2`-`b9ba4c2` (format plumbing that changes no product's bits, gated
 bit-for-bit on ttsim and card 1 before the runs it shares).
 
@@ -9886,7 +10008,7 @@ reloads. BFP8 at 1 phase differs (the control).
 
 ## Packed weights on the block-stream path: what bytes buy (2026-10-28, card 1)
 
-F1c of [dataflow-compiler.md](../completed-plans/dataflow-compiler.md) puts a BFP8/4/2 weight on the product path a BF16 weight
+F1c of [dataflow-compiler.md](dataflow-compiler.md) puts a BFP8/4/2 weight on the product path a BF16 weight
 takes (`SrcRoute::Tf32WithB`). Gate `step239_packed_weight_products` passes on ttsim and card 1 (`1793152118`): eight
 product paths for each format, bit for bit the FP32 product of the decoded values, and TF32 beside BFP at the derived phase
 count (three) equal to HiFi4. That is H3 for mixed pairs.
@@ -9915,7 +10037,7 @@ format, in us:
 
 ## The card's GDDR reads over a decode step (2026-10-27, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 10, A4: the meter F27 left wanting. A unit's read rate
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 10, A4: the meter F27 left wanting. A unit's read rate
 does not bind a product, nor does compute alone; what does is the card's traffic over time, which nothing measured.
 
 **The meter** (the profile mode, `profile` images only): B counts the GDDR bytes it issues (`tt_firmware::noc::read_bytes`)
@@ -9982,7 +10104,7 @@ step's decision.
 
 ## F27 probed: bank-local reads, and what does not bind a decode product (2026-10-27, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 10 (F27 of [tt-metal-comparison.md](tt-metal-comparison.md)).
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 10 (F27 of [tt-metal-comparison.md](tt-metal-comparison.md)).
 The question: inside their own spans, a 1.7B BF16 decode step's products read only ~230-300 GB/s, while one tile
 beside each channel reads 511 (the adjacent gate). Is that where the products' reads land, or how many read a channel?
 SmolLM2-1.7B-Instruct, BF16 weights, `TT_TILES=all`, release, card 0.
@@ -10188,7 +10310,7 @@ card 1) merged into `traced-generation`, measured together on card 0 at `aa1a492
 
 ## Which barriers a decode step needs (2026-10-26, card 0)
 
-[decode-small-ops.md](../completed-plans/decode-small-ops.md) S5. SmolLM2-135M and 1.7B-Instruct, BF16 weights, `TT_TILES=all`,
+[decode-small-ops.md](../guide/kernel-fusion.md) S5. SmolLM2-135M and 1.7B-Instruct, BF16 weights, `TT_TILES=all`,
 512-position cache, release, safe image, card 0, `Step(64)`. Before: 135M **7.35 / 7.85 / 8.52 ms** at 32 / 128 / 256
 tokens (`1793034872`), 1.7B **11.76 / 12.23 / 12.95** (`1793035290`).
 
@@ -10257,7 +10379,7 @@ tests watched failing.
 
 ## Compact BF16 slots, and where a BF16 decode step goes (2026-10-26, cards 0 and 1)
 
-[bf16-weight-storage.md](../completed-plans/bf16-weight-storage.md) A5b. Asked: why half the weight bytes did not halve a step
+[bf16-weight-storage.md](../guide/storage-formats.md) A5b. Asked: why half the weight bytes did not halve a step
 (16.80 -> 11.72 ms), and whether the `fast-reads` image helps now that small ops are a larger share. SmolLM2-1.7B-Instruct,
 weights stored BF16, `TT_TILES=all`, 512-position cache, release.
 
@@ -10388,7 +10510,7 @@ comparison, above), and card 0.
 
 ## Re-tuned for BF16 weights (2026-10-26, card 0)
 
-[bf16-weight-storage.md](../completed-plans/bf16-weight-storage.md) A5. With a stored weight's reads half the bytes, the decode
+[bf16-weight-storage.md](../guide/storage-formats.md) A5. With a stored weight's reads half the bytes, the decode
 stream's unit count and in-flight cap were swept again (`traced_generation_stream_ceiling`, SmolLM2-1.7B-Instruct, its
 weights stored BF16, `TT_TILES=all`, 512-position cache, release, card 0; decode step at 32 / 256-token prompts):
 
@@ -10414,7 +10536,7 @@ weights stored BF16, `TT_TILES=all`, 512-position cache, release, card 0; decode
 
 ## A K-tile pair's order: each tile whole in its `Src` (2026-10-26, card 1)
 
-[prefill-operand-reuse.md](../plans/prefill-operand-reuse.md) P4. `matmul::PairOrder` (`TT_PAIR_ORDER`): the faces
+[prefill-operand-reuse.md](../guide/matmul.md) P4. `matmul::PairOrder` (`TT_PAIR_ORDER`): the faces
 order (twelve face unpacks a pair, a block's phases back to back), the phases outer (the same unpacks, each `SrcB`
 half's phases interleaved with the other's), and an operand's whole tile in its `Src` (1,024 datums, rows 0-63, the
 `MVMUL`s' rows stepped by address modifiers): `B` in `SrcA` (five unpacks), `A` in `SrcB` (five), both (`Tiles`, two).
@@ -10439,7 +10561,7 @@ replays, median of 7, each product exact against integer sums), TFLOPS at HiFi4,
 - **The phases outer** win in the kernel for both formats, and lose with an F32 `B` while gathering: not the fused
   form (every case fused; the same with `TT_TTINSN=0`, `1793038277`), and a faster kernel loses there in the faces order
   too (its LoFi and HiFi2 below its HiFi4); the kernel against its gathers
-  ([notes](silicon-operating-notes.md#a-whole-tile-in-each-src-rows-reached-through-the-rwcs-2026-10-26-ttsim-and-card-1)).
+  ([notes](silicon-operating-notes.md#whole-tiles-transposes-and-formats)).
 - **The block model re-fitted** (`BLOCK_PAIR_US` 0.4 -> 0.2): blocks that read less now pay. `down` at 1,024 rows, tiles,
   HiFi4, F32 / BF16 `B` (`1793039350`-`1793039358`): `[4, 4, 6]` (the old model's) 15.06 / 18.48, `[6, 4, 6]` 16.96 /
   **22.23**, `[8, 4, 6]` 18.38 / 18.48, `[6, 4, 8]` 18.42 / 18.58. `gate|up`'s `[8, 2, 9]` is at L1's limit.
@@ -10467,7 +10589,7 @@ replays, median of 7, each product exact against integer sums), TFLOPS at HiFi4,
 
 ## Where a K-tile pair goes (2026-10-26, card 1)
 
-[prefill-operand-reuse.md](../plans/prefill-operand-reuse.md) P4. `silicon_probe_pair_cost` (`cargo xtask bench --filter
+[prefill-operand-reuse.md](../guide/matmul.md) P4. `silicon_probe_pair_cost` (`cargo xtask bench --filter
 silicon_probe_pair_cost`): a blocked product traced on every tile, 2 warm replays and the median of 7, each variant's
 product checked against exact integer arithmetic (but the no-drain variant's). Runs `1792996556`, `1792996863`, card 1.
 TFLOPS:
@@ -10495,7 +10617,7 @@ TFLOPS:
 
 ## Attention's batched products as 2-D blocks (2026-10-26, card 0)
 
-[prefill-operand-reuse.md](../plans/prefill-operand-reuse.md) P6. A batched product (`Session::matmul_dram_batched`:
+[prefill-operand-reuse.md](../guide/matmul.md) P6. A batched product (`Session::matmul_dram_batched`:
 attention's `P V` and `Q K^T`, a head an item) now takes the K-streamed 2-D blocks a head at a time where the model
 beats its old plan on the units a head gets (`tensor::matmul_dram_batched_limited`, `TT_MATMUL_BLOCK` as for the 2-D
 products). At a chunk of 512 over 8,192 positions a head's `P V` is `[512, 8192] @ [8192, 64]`: one output tile a job
@@ -10515,7 +10637,7 @@ GDDR; now a few blocks a head, each operand strip read once a block, the partial
 
 ## BF16 weight storage: half the bytes a decode step reads (2026-10-26, card 0)
 
-[bf16-weight-storage.md](../completed-plans/bf16-weight-storage.md). Every 1.7B weight but the embedding table stored BF16
+[bf16-weight-storage.md](../guide/storage-formats.md). Every 1.7B weight but the embedding table stored BF16
 (`Llama::with_bf16_weights`, `TT_WEIGHT_STORAGE=bf16`), read by each product as its `B` from BF16 slots
 (`record::GATHER_B_BF16`) and unpacked as BF16 (`SrcRoute::Tf32WithBf16B`): bit for bit the F32 step, since the
 checkpoint is BF16 widened at load (gates `step232`-`step234`; SmolLM2-135M traced, all 30 layers, logits equal bit for
@@ -10550,7 +10672,7 @@ and 9 samples, the run's tokens checked against the logits path; burn-flex 1 sam
 
 ## The long-prompt softmax: a column read once a run, the statistics in the passes that make their input (2026-10-26, card 0)
 
-Roadmap Track 1, "Next for long prompts: the data passes"; plan: [long-context.md](../plans/long-context.md), 1.H.
+Roadmap Track 1, "Next for long prompts: the data passes"; plan: [long-context.md](../guide/attention.md#long-contexts), 1.H.
 All runs: SmolLM2-1.7B-Instruct, `traced_generation_stream_ceiling`, `TT_TILES=all`, `TT_GEN_MAX_LEN=8192`,
 `TT_GEN_PROMPTS=1000,7992`, `TT_GEN_NEW=4`, `TT_GEN_SAMPLES=3`, release, card 0.
 
@@ -10574,7 +10696,7 @@ The scale and softmax were 55.4 of a 125.9 ms chunk-of-64 replay (44%) and 141 o
 - **The maximum and sum were full passes.** At 256 tiles a row is past one reduction run (219), so each streamed
   through GDDR in 16-tile continuations, one job a tile row (64 units at `c` = 64), with its clamp as an op of its own.
 
-**What was built** (bit for bit; gates in [long-context.md](../plans/long-context.md) 1.H):
+**What was built** (bit for bit; gates in [long-context.md](../guide/attention.md#long-contexts) 1.H):
 1. **A column read once a run** (`tensor::row_runs`, `TT_COL_ONCE=0` turns it off): a column broadcast's runs each
    keep to one tile row and read that row's one tile of `B` once into one slot (`kernel::Layout::b_once`). They are
    taken where a model of the busiest unit's transfers says they are cheaper than the runs they replace.
@@ -10611,7 +10733,7 @@ The scale and softmax were 55.4 of a 125.9 ms chunk-of-64 replay (44%) and 141 o
 
 ## Fused `.ttinsn` push from the host, the default (2026-10-25, card 0)
 
-[ttinsn-push.md](../completed-plans/ttinsn-push.md). The math role's programs of 256 pushed words or more run as fused
+[ttinsn-push.md](../guide/kernel-fusion.md#the-fused-ttinsn-push). The math role's programs of 256 pushed words or more run as fused
 `.ttinsn` code the host made, validated and ran against the program's expansion, placed in the program
 cache; the runner invalidates its instruction cache once a run and calls it (`Session::set_ttinsn`, on by
 default since this measurement, `TT_TTINSN=0` off). Bit for bit: gate `step231_ttinsn_push` (card 0,
@@ -10724,7 +10846,7 @@ under the profile's stamping): `attention/softmax` 78.2 ms (48%), `float_matmul`
 
 ## Residency plans over reused GDDR (2026-10-24, card 0)
 
-[long-context.md](../plans/long-context.md) 1.G G2. A capture that reuses its own tensors' GDDR is planned for L1
+[long-context.md](../guide/traced-execution.md#working-gddr) 1.G G2. A capture that reuses its own tensors' GDDR is planned for L1
 residency again: the planner charges each access to the tensor its address held at that op. Before, a chunk capture
 that reused was not planned. `traced_generation_stream_ceiling`, 1.7B, `TT_TILES=all`, `TT_GEN_MAX_LEN=8192`,
 `TT_GEN_PROMPTS=1000,7992`, `TT_GEN_NEW=4`, 2 warmups and 9 samples, release, after the blocked products (`5ae40a2`).
@@ -10757,7 +10879,7 @@ before G2.
 
 ## Prefill products that reuse their operands (2026-10-24, card 0)
 
-[prefill-operand-reuse.md](../plans/prefill-operand-reuse.md) Step 1: a job owns an `mb x nb` block of output tiles and
+[prefill-operand-reuse.md](../guide/matmul.md) Step 1: a job owns an `mb x nb` block of output tiles and
 streams `K` in chunks of `kq` tiles, its FP32 partials in L1 between chunks, each chunk's reads under the chunk before's
 compute; each output's block of each role is stored once and repeated by the runner (P1b). Bit for bit the other
 paths (`step229`, ttsim and card 0, `1792855491`, `1792857062`). All runs release, every tile, TF32/HiFi4.
@@ -10807,7 +10929,7 @@ the eager product, which equals exact integer arithmetic on a grid). Off `179285
 
 ## GDDR reused within a capture (2026-10-24, card 0)
 
-[long-context.md](../plans/long-context.md) 1.G. `traced_generation_stream_ceiling`, 1.7B, `TT_TILES=all`,
+[long-context.md](../guide/traced-execution.md#working-gddr) 1.G. `traced_generation_stream_ceiling`, 1.7B, `TT_TILES=all`,
 `TT_GEN_MAX_LEN=8192`, `TT_GEN_PROMPTS=1000,7992`, `TT_GEN_NEW=4`, 2 warmups and 3 samples, release.
 
 | | No reuse, chunks of 64 (`1792816593`) | Chunk captures reuse (`TT_CHUNK_REUSE=1`, the default since), 64 (`1792817025`) | Reuse, chunks of 512 (`1792817342`) |
@@ -10864,7 +10986,7 @@ Asked: with prefill chunks this large, is the card's compute saturated? No. Peak
 
 ## A long prompt's prefill: chunks attend to a prefix, the GQA mask read as a block (2026-10-24, card 0)
 
-[long-context.md](../plans/long-context.md) D2 and D3. `traced_generation_stream_ceiling`, 1.7B, `TT_TILES=all`,
+[long-context.md](../guide/attention.md#long-contexts) D2 and D3. `traced_generation_stream_ceiling`, 1.7B, `TT_TILES=all`,
 `TT_GEN_MAX_LEN=8192`, chunks of 64, `TT_GEN_PROMPTS=1000,4000,7992`, `TT_GEN_NEW=4`, release, 2 warmups and 3 samples
 (`TT_GEN_SAMPLES=3`; the conditions line prints the default 9), host time of `generate_tokens`' first token (the
 prompt's chunks and the token read back).
@@ -10905,7 +11027,7 @@ the whole cache through the composition (D2 and flash prefill are open), which a
 
 ## The 1.7B at its native 8,192 positions (2026-10-23, card 0)
 
-[long-context.md](../plans/long-context.md): `traced_generation_stream_ceiling`, `TT_TILES=all`, `TT_GEN_MAX_LEN=8192`,
+[long-context.md](../guide/attention.md#long-contexts): `traced_generation_stream_ceiling`, `TT_TILES=all`, `TT_GEN_MAX_LEN=8192`,
 `TT_GEN_PROMPTS=32,1000`, `TT_GEN_NEW=16`, release, 2 warmups and 9 samples, run `1792793709` (before: refused at
 2,048 and 8,192, `1792789393`, `1792789257`).
 
@@ -10921,7 +11043,7 @@ the whole cache through the composition (D2 and flash prefill are open), which a
 
 ## Flash-decode's probe: a head's positions in two halves (2026-10-23, card 0)
 
-[split-k-and-flash-decode.md](../proposals/split-k-and-flash-decode.md), P0 of its plan: before any exchange is built,
+[split-k-and-flash-decode.md](failed-approaches.md), P0 of its plan: before any exchange is built,
 time each head's attention as two halves of its positions on two units, with nothing exchanged between them
 (`tt_kernels::attention::probe_split`; the result is then wrong, its time is the point). Release, every tile
 (`TT_TILES=all`), 2 warmups and 9 samples.
@@ -10957,7 +11079,7 @@ time each head's attention as two halves of its positions on two units, with not
 
 ## A product's units metered, and a balanced deal (2026-10-23, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "A product's longest unit". 1.7B, every tile
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, "A product's longest unit". 1.7B, every tile
 (`TT_TILES=all`), release, `traced_generation_stream_ceiling`, 2 warmups and 9 samples, validated.
 
 - **The meter** (no behaviour change): `trace::OpRecord::unit_bytes` (each unit's `OpBytes`, its own entries and its
@@ -10995,7 +11117,7 @@ time each head's attention as two halves of its positions on two units, with not
 
 ## Layer sub-traces: stored bodies and calls (2026-10-23, card 0)
 
-[layer-sub-traces.md](../completed-plans/layer-sub-traces.md). Every tile (`TT_TILES=all`), release, the defaults otherwise, 2
+[layer-sub-traces.md](failed-approaches.md). Every tile (`TT_TILES=all`), release, the defaults otherwise, 2
 warmups and 9 samples, validated; off and on (`TT_SUB_TRACES=1`) in the same build.
 
 | Workload | Off | On | Runs |
@@ -11035,11 +11157,11 @@ warmups and 9 samples, validated; off and on (`TT_SUB_TRACES=1`) in the same bui
 - **Found by the first card run:** a unit that runs none of the repeated ops was given an empty body, which the mover
   refuses, and every unit then waited at a barrier for its arrival (now `NoBody::Empty`; the host's emulation of the
   stored layout refuses what the mover refuses). The operating notes say how it was read
-  ([silicon-operating-notes.md](silicon-operating-notes.md#a-stalled-replay-what-to-read-2026-10-23-card-0)).
+  ([silicon-operating-notes.md](silicon-operating-notes.md#a-stalled-replay-what-to-read)).
 
 ## Room for a second job's `B`: the trace arena and second jobs (2026-10-23, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, P3 and R1-R2. 1.7B, every tile (`TT_TILES=all`),
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, P3 and R1-R2. 1.7B, every tile (`TT_TILES=all`),
 release, `traced_generation_stream_ceiling`, 2 warmups and 9 samples, validated; decode step at 32 / 256-token prompts.
 
 | Configuration | Step | Run |
@@ -11061,7 +11183,7 @@ release, `traced_generation_stream_ceiling`, 2 warmups and 9 samples, validated;
 
 ## The mailboxes packed: the L1 map before room for a second `B` (2026-10-22, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "Room for a second job's `B`", H0 and M2. Every tile
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, "Room for a second job's `B`", H0 and M2. Every tile
 (`TT_TILES=all`), release, the defaults, 2 warmups and 9 samples, validated.
 
 | Workload | Before (`1792702009`) | After (`1792711476`, `1792711624`, `1792711671`) |
@@ -11082,7 +11204,7 @@ release, `traced_generation_stream_ceiling`, 2 warmups and 9 samples, validated;
 
 ## Each unit's own prefetch anchor (2026-10-22, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "The GDDR idle before `o`". 1.7B, every tile
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, "The GDDR idle before `o`". 1.7B, every tile
 (`TT_TILES=all`), release, the defaults, `traced_generation_stream_ceiling`, 2 warmups and 9 samples, validated; decode
 step at 32 / 256-token prompts.
 
@@ -11125,7 +11247,7 @@ step at 32 / 256-token prompts.
 
 ## A column's `K` chain handed between two units (2026-10-22, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "The stream's rate", the lever after `down` prefetched.
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, "The stream's rate", the lever after `down` prefetched.
 1.7B, every tile (`TT_TILES=all`), release, the defaults otherwise, `traced_generation_stream_ceiling`, 2 warmups and 9
 samples, validated; decode step at 32 / 256-token prompts.
 
@@ -11164,7 +11286,7 @@ samples, validated; decode step at 32 / 256-token prompts.
 
 ## `down` prefetched, and the unit counts re-swept (2026-10-22, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "The stream's rate", Step 2 levers 3, 3a and 4. 1.7B,
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, "The stream's rate", Step 2 levers 3, 3a and 4. 1.7B,
 every tile (`TT_TILES=all`), release, the defaults (residency, busy prefetch cap 2, stream cap 2),
 `traced_generation_stream_ceiling`, 2 warmups and 9 samples, validated; decode step at 32 / 256-token prompts.
 
@@ -11219,7 +11341,7 @@ every tile (`TT_TILES=all`), release, the defaults (residency, busy prefetch cap
 
 ## The weight stream metered: what is read ahead, the prefetch's wait, and each unit's own time (2026-10-22, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, "The stream's rate", Step 1. The profile mode now
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, "The stream's rate", Step 1. The profile mode now
 charges what a product's units read ahead (an idle unit's `PREFETCH`, a busy unit's moved `BUSY_PREFETCH`) to the product
 (`OpBytes::ahead`; before, a moved list was no op's), stamps B's prefetch `WAIT` (`trace_mode::PREFETCH_WAIT`, a
 `prefetch` column), and times every unit at every op from its own stamps (`skew.tsv`: its work from its last barrier's
@@ -11285,7 +11407,7 @@ the defaults (residency, busy prefetch at cap 2), `--profile`, run `1792629809`.
 
 ## Phase 4 re-scoped and a trace's reader sections read ahead: the small ops shorter, the step not (2026-10-21, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) Phases 4 and 5a. Conditions as the entry below (1.7B, every
+[planned-l1-residency.md](../guide/l1-residency.md) Phases 4 and 5a. Conditions as the entry below (1.7B, every
 tile, `TT_TILES=all`, release, residency and busy prefetch at cap 2 on, `traced_generation_stream_ceiling`, 2 warmups and
 9 samples, validated). The bench needs `TT_TILES=all`: on one tile its traces hold 200 KB of programs and attention's
 next list does not fit the 240 KB cache (`1792619251`, refused by name).
@@ -11316,8 +11438,8 @@ next list does not fit the 240 KB cache (`1792619251`, refused by name).
 
 ## Busy prefetch held back by a shared transaction count, and fixed (2026-10-21, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) 3b; [operating
-notes](silicon-operating-notes.md#a-transaction-ids-outstanding-count-is-the-tiles-not-the-cores-2026-10-21-card-0).
+[planned-l1-residency.md](../guide/l1-residency.md) 3b; [operating
+notes](silicon-operating-notes.md#a-transaction-ids-outstanding-count-is-the-tiles).
 Conditions as the entry below (1.7B, every tile, release, residency on, `traced_generation_stream_ceiling`).
 
 - **The add's 70.5 us under busy prefetch (cap 2), split** by the profile mode's new `fetch` and `writer` stamps
@@ -11346,7 +11468,7 @@ Conditions as the entry below (1.7B, every tile, release, residency on, `traced_
 
 ## The products' outputs in their readers' L1 (2026-10-21, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) Phase 3. A product's `SCATTER` now counts as a plain write,
+[planned-l1-residency.md](../guide/l1-residency.md) Phase 3. A product's `SCATTER` now counts as a plain write,
 so its output goes into the L1 of the units that read it (`WRITE_L1`, unicast to at most four readers), and a plan whose
 period pinning loses tensors for room is planned unpinned too. Conditions: every tile, release, F32, 512-position cache,
 `traced_generation_stream_ceiling`, decode-step medians at 32 / 256-token prompts, 2 warmups and 9 samples, validated.
@@ -11378,7 +11500,7 @@ period pinning loses tensors for room is planned unpinned too. Conditions: every
 
 ## Residency on by default, its region sized under the products' cliff (2026-10-21, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) 2h.
+[planned-l1-residency.md](../guide/l1-residency.md) 2h.
 
 **The cliff, probed** (`silicon_probe_region_cliff`, every tile, release, `1792546337`, `1792546573`): one-row products
 under a region swept past each one's predicted limit, every point bit for bit against no region.
@@ -11419,7 +11541,7 @@ in the same runs, first then a second in one process):
 
 ## Rows held by a few of their readers, and never-read writes dropped (2026-10-20, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) 2f and 2g. First a probe of three ways to deliver a row
+[planned-l1-residency.md](../guide/l1-residency.md) 2f and 2g. First a probe of three ways to deliver a row
 many units read whole (`silicon_probe_row_delivery`, 120 tiles, `--profile`, `1792533708`; per-op span medians, 8
 deliveries a trace, idle / under a GDDR stream on the idle units, us): through GDDR 9.0-17 / 23-80; Phase 2's
 multicast from every producer 140-780, unchanged with a producer's acknowledgements counted once (2f (c),
@@ -11452,7 +11574,7 @@ Note: the bench needs `TT_TILES=all` for the 1.7B; on one tile its attention's p
 
 ## Planned residency applied: replicated rows by multicast, then sharded only (2026-10-20, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) Phase 2: a planned capture's lists rewritten so its resident
+[planned-l1-residency.md](../guide/l1-residency.md) Phase 2: a planned capture's lists rewritten so its resident
 tensors move between units' L1 (`TT_RESIDENCY=1`, a 96 KiB region). SmolLM2-1.7B-Instruct, F32, every tile,
 `traced_generation_stream_ceiling` (`TT_PROBE_STREAM=off`), decode step, 32 / 256-token prompts; bit for bit throughout
 (`step188` traced against eager with residency on, `1792526703`).
@@ -11475,7 +11597,7 @@ better: the residual add still reads the product's output (`SCATTER`) from GDDR 
 
 ## What an empty persistent region costs the step (2026-10-20, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) Phase 2a: the top `TT_L1_REGION` bytes of each unit's arena
+[planned-l1-residency.md](../guide/l1-residency.md) Phase 2a: the top `TT_L1_REGION` bytes of each unit's arena
 kept from every captured op, nothing in them. SmolLM2-1.7B-Instruct, F32, every tile,
 `traced_generation_stream_ceiling` (`TT_PROBE_STREAM=off`), decode step, 32 / 256-token prompts:
 
@@ -11492,7 +11614,7 @@ Past ~96-128 KB the products take narrower `K`-whole blocks (`matmul::plan_in`, 
 
 ## A decode step's L1 residency plan, reported (2026-10-20, card 0)
 
-[planned-l1-residency.md](../completed-plans/planned-l1-residency.md) Phase 1: what a static plan could keep in L1 between ops,
+[planned-l1-residency.md](../guide/l1-residency.md) Phase 1: what a static plan could keep in L1 between ops,
 with nothing made resident. SmolLM2-1.7B-Instruct, F32, every tile, `traced_generation_stream_ceiling` with
 `TT_PROBE_RESIDENCY=1` (`1792517890`, `1792518158`). The step is unchanged: 20.98 / 22.24 ms (32 / 256-token prompt).
 
@@ -11507,7 +11629,7 @@ with nothing made resident. SmolLM2-1.7B-Instruct, F32, every tile, `traced_gene
 
 ## Busy-unit prefetch and the prefetch pump (2026-10-20, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8, Steps 3-5 and the pump. SmolLM2-1.7B-Instruct, F32,
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8, Steps 3-5 and the pump. SmolLM2-1.7B-Instruct, F32,
 every tile, `silicon_bench_models::traced_generation_stream_ceiling` with `TT_PROBE_STREAM=off`.
 
 | Decode step, ms (32 / 256-token prompt), card 0 | |
@@ -11524,11 +11646,11 @@ every tile, `silicon_bench_models::traced_generation_stream_ceiling` with `TT_PR
 `Step(64)` profiles (card 1): off (`1792470407`) products 15.24 ms, the rest 4.63; on, issued with its record
 (`1792470019`) products 11.66 (1.7 GB of `B` read ahead), the residual add 0.67 -> 5.15 ms (14 -> 107 us each), RoPE 0.81
 -> 1.55; on, the pump (`1792504522`) products 11.59, the add 4.77 (99 us each). The add waits for its own reads behind
-the prefetch at GDDR, not for the prefetch's issue: see the [operating notes](silicon-operating-notes.md#gddr-reads-are-one-queue-prefetch-traffic-is-paid-by-the-small-ops-2026-10-20-cards-0-and-1).
+the prefetch at GDDR, not for the prefetch's issue: see the [operating notes](silicon-operating-notes.md#what-gddr-delivers).
 
 ## The Phase 8 feasibility probe: the step without its weight stream, and under one (2026-10-20, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 8. SmolLM2-1.7B-Instruct, F32, every tile (`TT_TILES=all`),
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 8. SmolLM2-1.7B-Instruct, F32, every tile (`TT_TILES=all`),
 a 512-position cache, one 64-token chunk; `silicon_bench_models::traced_generation_stream_ceiling` with
 `TT_PROBE_STREAM` (timing only: under the probe the products read no weights). Timed on card 0, profiled (`--profile`)
 on card 1.
@@ -11560,7 +11682,7 @@ on card 1.
 
 ## The token on the card, RoPE as one op, and three copies gone (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 7.
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 7.
 
 - **A row's argmax as one native op** (`Session::argmax_row`, `tt_kernels::sfpu::select`; burn-tt's `float_argmax` and
   `float_argmin` on one row). Two ops: each unit's run of tiles to a partial (canonical keys compared as sign-magnitude
@@ -11609,7 +11731,7 @@ burn-flex in the last runs: 1.7B 296.5 / 307.7 / 326.4 ms, 135M 27.3 / 29.5 / 32
 
 ## RMSNorm as one op, and one region a job (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phases 6b and 7.
+[decode-to-bandwidth.md](../guide/matmul.md) Phases 6b and 7.
 
 - **One region a job** (`tensor::share_semaphore_init`). Consecutive blocks join one ownership region only when their
   semaphore initialisations are equal (`execution_groups`). The matmul's, SFPU's and reduction's plans number their
@@ -11637,7 +11759,7 @@ burn-flex in the last runs: 1.7B 296.5 / 307.7 / 326.4 ms, 135M 27.3 / 29.5 / 32
 
 ## Decode attention as one op (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 6 (the 2026-10-19 review's first lever). A decode
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 6 (the 2026-10-19 review's first lever). A decode
 step's attention for a few query rows a key/value head (`Session::attention_rows`, `tt_kernels::attention`; burn-tt's
 `module::attention_rows`) is one op: each head's `Q K^T`, scale and mask, maximum, `SUB_EXP`, sum, `DIV` and `P V`
 on one unit, seven kernels in one job, the intermediates in L1. It replaces ten ops a layer (the products, their
@@ -11685,7 +11807,7 @@ time; runs `1792424226`-`1792425322`):
 
 ## Packed twins, a released barrier, and weights stored transposed (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 3.
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 3.
 
 - **Packed twins** (`Session::set_packed_twins`): a one-row element-wise result over a long `K` also writes its
   row packed, in its own scatter, so products and RMSNorm's statistic run no packing op. 121 fewer ops a step; each
@@ -11706,7 +11828,7 @@ time; runs `1792424226`-`1792425322`):
 
 ## The prefetch keeps its units (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 3. In a capture, once a one-row product has streamed,
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 3. In a capture, once a one-row product has streamed,
 every op but a product runs on at most that product's units, so the units past them stay idle for the next product's
 prefetch. At 512 positions attention had spread to 120 units and taken `o`'s.
 
@@ -11729,7 +11851,7 @@ prefetch. At 512 positions attention had spread to 120 units and taken `o`'s.
 
 ## Row gathers dealt by rows (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 3. A decode attention's stacked outputs (`[32, 64]`, 2
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 3. A decode attention's stacked outputs (`[32, 64]`, 2
 tiles) were gathered a tile a unit: 64 face-row reads on each of 2 units, 22.3 us. With fewer output tiles than units,
 `gather_rows` now deals rows (at least 4 a unit), each one 1,088-byte read and two 64-byte writes.
 
@@ -11746,7 +11868,7 @@ tiles) were gathered a tile a unit: 64 face-row reads on each of 2 units, 22.3 u
 
 ## RMSNorm's statistic from the packed row (2026-10-19, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 3, "The small ops". A decode row's statistic read its
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 3, "The small ops". A decode row's statistic read its
 64 tiles on one unit, ~0.33 us an entry (30.1 us a norm). Packed (`pack_row`, `[K / 32, 32]`), the same squares sum in
 the same order down two tiles' rows, bit for bit.
 
@@ -11819,7 +11941,7 @@ for bit the mover's tile.
 
 ## Decode products: their rows, a packed `A`, a streamed `K`, prefetched weights (2026-10-18, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phases 4 and 5: three of the four larger changes compared
+[decode-to-bandwidth.md](../guide/matmul.md) Phases 4 and 5: three of the four larger changes compared
 there (the fourth, the position-major cache, is the section below). Each is bit for bit, in the backend, for any
 one-row product.
 
@@ -11850,9 +11972,9 @@ one-row product.
 
 ## A position-major key/value cache (2026-10-18, cards 0 and 1)
 
-[decode-attention.md](../completed-plans/decode-attention.md) A-layout (in-place-cache-write D5, decode-small-ops S1d). It is the
+[decode-attention.md](../guide/matmul.md) A-layout (in-place-cache-write D5, decode-small-ops S1d). It is the
 first of the four larger changes compared in
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md#the-larger-changes-compared-2026-10-18).
+[decode-to-bandwidth.md](../guide/matmul.md).
 
 **What changed:**
 - **The layout:** `FixedCache` stores each layer's keys and values as `[1, 1, L, kv d]` when `head_dim` is a
@@ -11877,7 +11999,7 @@ first of the four larger changes compared in
 
 ## The cache write's and the embedding's moves spread (2026-10-18, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 1. Profile `1792293993`, `Step(64)`, showed the
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 1. Profile `1792293993`, `Step(64)`, showed the
 cache write's 96 ops at 3.06 ms, each on 2 units, and the embedding's row select at 253 us on 3. Three changes, each
 bit for bit:
 - **`repack_many`:** up to 32 source tiles are read into slots of their own before any copy. The reads used to run one
@@ -11899,8 +12021,8 @@ bit for bit:
 
 ## Thin products on 64 units; attention's scale and mask as one op (2026-10-18, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 4 ("The deal") and
-[decode-attention.md](../completed-plans/decode-attention.md) A4b.
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 4 ("The deal") and
+[decode-attention.md](../guide/matmul.md) A4b.
 - **The deal:** a one-tile-row product with `K` of at least 32 tiles runs on at most 64 units
   (`session::THIN_STREAM_UNITS`): 64 units saturate the weight stream, and more only add their own `A` reads and an
   uneven last round. Each output column keeps its `K` chain, so the bits are unchanged. It touches every 1.7B product
@@ -11916,7 +12038,7 @@ bit for bit:
 
 ## RoPE's sum as one op (2026-10-18, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 3.
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 3.
 - **The change:** `x cos + rotate(x) sin`'s second product and its sum run as one pass (`MUL_ADD`, the `MulAdd`
   chain fuser), bit for bit.
 
@@ -11927,7 +12049,7 @@ bit for bit:
 
 ## Attention's softmax in four ops (2026-10-18, cards 0 and 1)
 
-[decode-attention.md](../completed-plans/decode-attention.md) A4a.
+[decode-attention.md](../guide/matmul.md) A4a.
 - **The change:** `exp(x - max)` is one pass (`SUB_EXP`), and each clamp rides on its reduction
   (`Session::reduce_then`), bit for bit the seven ops.
 
@@ -11938,7 +12060,7 @@ bit for bit:
 
 ## The bound on a decode product's `A` reads (2026-10-18, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 4.
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 4.
 - **The probe:** `silicon_probe_decode_stream`, with `tensor::probe_skip_a_reads` making every product block
   `A`-resident, so blocks read only `B`. The products are wrong; only the time counts. Run `1792283215`.
 - **The bound:** without `A`'s reads a 1.7B layer's products are ~143 us faster, ~3.4 ms a step:
@@ -11953,7 +12075,7 @@ bit for bit:
 
 ## A stacked product's tail rows left unread (2026-10-17, cards 0 and 1)
 
-[decode-attention.md](../completed-plans/decode-attention.md) A2a.
+[decode-attention.md](../guide/matmul.md) A2a.
 - **The cost:** the batched product gathers each head's left block into a tile row of its own, and read its 31
   tail rows as zeros, 64 bytes at a time. At `Step(512)` a 1.7B step's `pv` gather was 32,768 read entries (3.06 ms,
   profile `1792278468`).
@@ -11966,14 +12088,14 @@ bit for bit:
 | SmolLM2-1.7B-Instruct | 37.24 / 38.66 / 40.50 | **36.89 / 37.30 / 38.36** (`1792279829`) | — |
 | SmolLM2-135M | 17.10 / 17.52 / 18.25 | **16.05 / 16.48 / 17.29** (`1792280238`) | 28.0 / 29.2 / 31.2 |
 
-**Then the batched product's padding off `K`, used as it is** ([A1](../completed-plans/decode-attention.md)): no fill of
+**Then the batched product's padding off `K`, used as it is** ([A1](../guide/matmul.md)): no fill of
 `Q`'s padding rows before `q k^T`.
 - 1.7B: **36.39 / 37.02 / 37.98 ms** (`1792280991`).
 - 135M: **15.33 / 15.79 / 16.47** (`1792281384`, burn-flex 26.9 / 29.3 / 31.5).
 
 ## A transposed `B` transposed by the unpacker (2026-10-17, cards 0 and 1)
 
-[decode-attention.md](../completed-plans/decode-attention.md) A0-A0b.
+[decode-attention.md](../guide/matmul.md) A0-A0b.
 - **What A0 found:** at `Step(512)` a 1.7B step's `q @ K^T` took 144 us a layer for ~11 read entries a unit. The
   mover transposed each key tile it read, one datum at a time (`READ_TRANSPOSED`, ~10 us a tile).
 - **The change:** the mover reads the tiles as they lie (`record::GATHER_B_UNPACK_TRANSPOSE`). Unpacker 0
@@ -11990,7 +12112,7 @@ bit for bit:
 
 ## Element-wise ops on a decode row's row groups (2026-10-17, cards 0 and 1)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 3. A lanewise SFPU kind on a single tile row of
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 3. A lanewise SFPU kind on a single tile row of
 fewer than 32 rows runs its programs over only the row groups its rows occupy: one of eight for a decode step's
 `[1, W]`. RMSNorm's statistic already did this. The output's padding is claimed `Undefined`.
 - **Kinds:** add, subtract, multiply, divide, the scalar add and multiply, sigmoid, `silu(gate) * up`.
@@ -12008,7 +12130,7 @@ fewer than 32 rows runs its programs over only the row groups its rows occupy: o
 
 ## Captured barriers on the units an op ran on (2026-10-17, cards 0 and 1)
 
-[replay-fixed-cost.md](../completed-plans/replay-fixed-cost.md) P1.
+[replay-fixed-cost.md](../guide/traced-execution.md#barriers) P1.
 - **The change:** a captured op's barrier counts the units it ran on. A unit that sat ops out waits (a wait-only
   `BARRIER` in its stream) before its next op and at the trace's end, and a replay adds the arrivals the capture
   counted.
@@ -12027,12 +12149,12 @@ fewer than 32 rows runs its programs over only the row groups its rows occupy: o
   took the stream's waits from the card's catch-up state, so its streams had none. The 1.7B and 135M traced
   generations then gave garbage tokens.
   - **Fixed:** the capture counts its own barriers, and each wait says how many it stands for, for the profile
-    window ([replay-fixed-cost.md](../completed-plans/replay-fixed-cost.md) P1).
+    window ([replay-fixed-cost.md](../guide/traced-execution.md#barriers) P1).
 
 ## A traced cache written in place (2026-10-17, cards 0 and 1)
 
-[in-place-cache-write.md](../completed-plans/in-place-cache-write.md) D1-D4, Phase 1 of
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md).
+[in-place-cache-write.md](../guide/attention.md#written-in-place) D1-D4, Phase 1 of
+[decode-to-bandwidth.md](../guide/matmul.md).
 - **The change:** a `SharedStateTraces` capture donates its state before the step runs, and a row scatter into a
   donated cache writes the cache's own buffer. That removes the scatter's tile copy of the cache and the write-back
   after the step.
@@ -12059,7 +12181,7 @@ fewer than 32 rows runs its programs over only the row groups its rows occupy: o
 
 ## Decode products against their weight stream (2026-10-17, card 0)
 
-[decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md) Phase 0. `silicon_probe_decode_stream`, card 0, release,
+[decode-to-bandwidth.md](../guide/matmul.md) Phase 0. `silicon_probe_decode_stream`, card 0, release,
 every tile (120), runs `1792261830` (first), `1792261878` (repeat, within ~1%), `1792261957` (the unit sweep) and
 `1792262011` (with the heads).
 - **Method:**
@@ -12155,7 +12277,7 @@ All four run on 120 units, one op each. Eager, the same products take 1.56 / 5.0
 
 ## A decode step in bytes, and the activation once a unit (2026-10-17, cards 0 and 1)
 
-[decode-step-bandwidth.md](../completed-plans/decode-step-bandwidth.md) B0 and B1.
+[decode-step-bandwidth.md](../guide/matmul.md) B0 and B1.
 
 **B0: the count.** With the profile mode on, each captured op's GDDR traffic is counted when its trace is stored:
 - every unit's stream and both sections of each `PAIR_CALL`;
@@ -12209,7 +12331,7 @@ run.
 
 ## RMSNorm's statistic over a decode row's row groups (2026-10-16, cards 0 and 1)
 
-[decode-small-ops.md](../completed-plans/decode-small-ops.md) S3, "next if it pays". Bench: `TT_TILES=all TT_GEN_MODEL=<model>
+[decode-small-ops.md](../guide/kernel-fusion.md) S3, "next if it pays". Bench: `TT_TILES=all TT_GEN_MODEL=<model>
 TT_GEN_FLEX_SAMPLES=1 cargo xtask bench --device 1 --filter silicon_bench_models::traced_generation`, release, card 1,
 2 warmups, 9 samples, burn-flex in the same run; profiles the same with `--profile` (1.7B, `Step(64)`, unit 0).
 
@@ -12243,8 +12365,8 @@ ttsim; Burn conformance (`norm`, `rms`) plain and `--fusion`, no unexpected resu
 
 ## Decode fusers: sigmoid, SiLU and RMSNorm (2026-10-16, cards 0 and 1)
 
-[decode-small-ops.md](../completed-plans/decode-small-ops.md) F0 (decode on `Tt`), S2b, S3;
-[kernel-fusion.md](../plans/kernel-fusion.md) Phases 2 and 4.
+[decode-small-ops.md](../guide/kernel-fusion.md) F0 (decode on `Tt`), S2b, S3;
+[kernel-fusion.md](../guide/kernel-fusion.md) Phases 2 and 4.
 
 **Gates:**
 - On card 0: `step194_fused_sigmoid_silu` 4 of 4 (BF16 included, `1792186176`), `step195_fused_rms_norm` 3 of 3
@@ -12278,7 +12400,7 @@ now runs on `Tt` (`TT_GEN_FUSION=0` gives `TtBackend`).
 
 ## Block views: RoPE and SiLU without repacks or copies (2026-10-16, cards 0 and 1)
 
-[decode-small-ops.md](../completed-plans/decode-small-ops.md) S1 and S2a; gate `step192_block_views` (ttsim; card 0 runs
+[decode-small-ops.md](../guide/kernel-fusion.md) S1 and S2a; gate `step192_block_views` (ttsim; card 0 runs
 `1792168902`, `1792174393`); `step188` on card 0 (`1792170465`); `--smoke` 1,096 of 1,096 (`1792175641`); Burn
 conformance on ttsim with no unexpected result; the MNIST training regression (`step12`, `e2e`) matches its golden. Bench: `TT_TILES=all TT_GEN_MODEL=<model> TT_GEN_FLEX_SAMPLES=1 cargo xtask bench
 --device 1 --filter silicon_bench_models::traced_generation`, release, card 1, 2 warmups, 9 samples, burn-flex in the
@@ -12344,7 +12466,7 @@ same run.
 ## Decode matmuls read only the activation rows they use (2026-10-16, cards 0 and 1)
 
 Roadmap Track 1, SmolLM2-1.7B "Next, by that profile": the matmuls' bandwidth
-([decode-matmul-bandwidth.md](../completed-plans/decode-matmul-bandwidth.md), P0-P2). They were 59.5% of a 1.7B decode step,
+([decode-matmul-bandwidth.md](../guide/matmul.md), P0-P2). They were 59.5% of a 1.7B decode step,
 33.8 of 56.8 ms (`1792110380`).
 
 **What the jobs read** (P0, host only, `tt-kernels` test `decode_products_jobs_rounds_and_bytes`, 120 units). Every
@@ -12557,7 +12679,7 @@ The first model past 1B parameters (Track 1; `tt_models::llama::SMOLLM2_1_7B_INS
 
 ## Decode length and trace size (2026-10-15, cards 0 and 1)
 
-Plan and full tables: [decode-length-cost.md](../completed-plans/decode-length-cost.md). The setup:
+Plan and full tables: [decode-length-cost.md](../guide/attention.md). The setup:
 
 - **Benches:** `traced_generation` and `smollm2_replay_profile`, SmolLM2-135M F32 30 layers, card 1, release, every
   tile, default spread, burn-flex in the same run.
@@ -12637,7 +12759,7 @@ length) is the next step for any LLM, not only this one.
 
 ## A traced replay's fixed cost (2026-10-15, cards 0 and 1)
 
-Roadmap Track 2 item 6, next step 1; plan and full tables: [replay-fixed-cost.md](../completed-plans/replay-fixed-cost.md).
+Roadmap Track 2 item 6, next step 1; plan and full tables: [replay-fixed-cost.md](../guide/traced-execution.md#barriers).
 Release, every tile (`TT_TILES=all`), default spread, burn-flex in the same run; every replay checked bit for bit against
 the eager step by the bench.
 
@@ -12765,7 +12887,7 @@ against the eager fixed step, burn-flex in the same run (`smollm2_decode_traced`
 
 ## ViT-Tiny traced (2026-10-15, card 1)
 
-Roadmap Track 2 item 6, after [attention-jobs.md](../completed-plans/attention-jobs.md) cut ViT's attention to 10 jobs
+Roadmap Track 2 item 6, after [attention-jobs.md](../guide/attention.md) cut ViT's attention to 10 jobs
 a call. `vit_tiny_forward_traced` makes one eager forward, captures one, then times replays: each writes the image
 and reads the logits back with no op submitted by the host. It shares `traced_image_forward` with
 `resnet18_forward_traced`. Release, card 1, two warm-ups and nine timed replays, burn-flex in the same run:
@@ -12789,7 +12911,7 @@ and reads the logits back with no op submitted by the host. It shares `traced_im
 
 ## Attention scores kept in tile rows, and a kept causal mask (2026-10-15, cards 0 and 1)
 
-P2b and P3 of [attention-jobs.md](../completed-plans/attention-jobs.md).
+P2b and P3 of [attention-jobs.md](../guide/attention.md).
 
 - **ViT's scores.** After P1-P2 they were stacked after `Q K^T` and gathered back into whole tile rows for `P V`.
   Now `padded_attention` keeps them a head per whole tile rows throughout:
@@ -12821,7 +12943,7 @@ Release, card 1, two warm-ups and nine timed passes, burn-flex in the same run:
 
 ## Attention products in one job (2026-10-14, cards 0 and 1)
 
-P0-P2 of [attention-jobs.md](../completed-plans/attention-jobs.md). Before this, a batched matmul whose `m` was not whole tile rows
+P0-P2 of [attention-jobs.md](../guide/attention.md). Before this, a batched matmul whose `m` was not whole tile rows
 (decode m = 1, ViT m = 197, a prefill's m = t) ran one head at a time: two element repacks and a matmul a head, then a row
 gather, so 28 of a decode call's 64 attention jobs for each product. Now `Session::matmul_dram_batched`
 does three things, and the whole product is one server job:
@@ -12862,7 +12984,7 @@ the gates ran on card 0 at the same time), two warm-ups and nine timed passes, b
 
 ## Slices and swaps as views (2026-10-14, card 0)
 
-P2 of [decode-host-cost.md](../completed-plans/decode-host-cost.md). Three changes:
+P2 of [decode-host-cost.md](../guide/traced-execution.md). Three changes:
 - **Slices are views.** A slice whose steps are all positive is a view of the same buffer (`sliced_native`) and
   queues no job.
 - **A swap of a view stays a view.** `float_swap_dims` uploads only a tensor with no device copy, where it used to
@@ -12895,7 +13017,7 @@ conditions as "Native `cat`".
 
 ## Cache writes as a tile copy and written rows (2026-10-14, card 0)
 
-P3 of [decode-host-cost.md](../completed-plans/decode-host-cost.md). A `slice_assign` whose region writes the last dimension whole and in
+P3 of [decode-host-cost.md](../guide/traced-execution.md). A `slice_assign` whose region writes the last dimension whole and in
 order (a key/value cache's positions) is now `Session::assign_rows`: a tile copy of the destination (`Session::copy`, a few run
 records) with the value's rows written over it (`write_rows`, entries for the written rows only). A destination that is a view is one
 row gather; anything else keeps the element map. The destination is never written in place. Same conditions as "Native `cat`".
@@ -12913,7 +13035,7 @@ this 64-position cache) grow with the cache's length; the tile copy's do not. On
 
 ## Native `cat` (2026-10-14, card 0)
 
-P1 of [decode-host-cost.md](../completed-plans/decode-host-cost.md). `float_cat`, `int_cat`, `bool_cat` and the three `repeat_dim`s are
+P1 of [decode-host-cost.md](../guide/traced-execution.md). `float_cat`, `int_cat`, `bool_cat` and the three `repeat_dim`s are
 overridden (`crates/burn-tt/src/ops/region.rs`):
 - A `cat` along any dimension but the last, of pieces that are whole rows of their buffers, is **one row gather**
   (`gather_rows`). The host names one source row per output row.
@@ -12954,7 +13076,7 @@ Server-thread time and jobs on every tile, one reported pass:
 
 ## Decode step: where the host time goes (2026-10-14, card 0)
 
-P0 of [decode-host-cost.md](../completed-plans/decode-host-cost.md). The model benchmarks' reported pass now also counts the
+P0 of [decode-host-cost.md](../guide/traced-execution.md). The model benchmarks' reported pass now also counts the
 **jobs each Burn op queues on the server thread** (`OpStat::jobs`, charged to the innermost op on the calling thread)
 and the **server thread's wall time per op** (`burn_tt::server_report`), so a view no longer counts as device work
 and a slow op can be told from a slow device. Release build, `0ba8d00` plus the counters, card 0, nothing else on
@@ -13179,7 +13301,7 @@ capability word), fast 24,832, fast + guard 24,992; `dm_nc` unchanged.
 selection, one card, one boot each: safe 606 of 607 pass, fast 611 of 612 (the five extra are step173 and the new step172 gates); the one
 failure in both is the two-card Ethernet gate `step76 bf16_mesh_product`, which needs both cards and the Ethernet link in a known
 state: it failed on `--device all` too, and passed on both cards after `tt-smi -r` of both boards
-([silicon-operating-notes](silicon-operating-notes.md#running-tt-metal-after-this-repos-gates-2026-10-13-card-1)), so it is link state
+([silicon-operating-notes](silicon-operating-notes.md#running-tt-metal-after-this-repos-gates)), so it is link state
 and not the movers. Neither build refused a list.
 
 **Traced execution, with the traces left plain (2026-10-14, card 0; the capture-time encoding of a trace's reads was built, measured and
@@ -13746,7 +13868,7 @@ model flow needs the row writers. This is a tally of gates, not of production fl
 ## Firmware image budget and core-assignment (2026-10-13, card 0)
 
 Why: `dm_b` had 172 bytes left of its 24,576 (silicon-operating-notes, "RISCV B's image has little room
-left"). Review and design space: [firmware-architecture-review.md](../proposals/firmware-architecture-review.md).
+left"). Review and design space: [firmware-architecture-review.md](#firmware-image-budget-and-core-assignment-2026-10-13-card-0).
 Conditions: card 0, AICLK 1350 MHz, release, branch `fw-architecture-review` on `7f18dde`; the benches are
 `silicon_perf::mover_read_shapes` and `silicon_bench_path::null_kernel`, medians as those tests report them.
 Not measured here: live tt-metal/ttnn timings (the installed ttnn 0.72 needs SFPI 7.52.0 and the machine has
@@ -13971,7 +14093,7 @@ that needs CPU-order accuracy, not for training.
 
 ## `.ttinsn` push fusion, precise `gelu` (2026-10-10, card 0)
 
-`probe_ttinsn_push` (`docs/completed-plans/ttinsn-push-experiment.md`), release, card 0, the gate tile (3, 4),
+`probe_ttinsn_push` (`ttinsn-push-experiment.md`), release, card 0, the gate tile (3, 4),
 built with `--feature ttinsn-experiment`. One image, `ttinsn_t1` (the T1 runner with two hooks), run
 several ways per repetition: the runner's own push (`lw`/`sw`, sixteen words at a time), the same
 program pushed as fused `.ttinsn` words built into the image ("baked"), and the same program
@@ -14315,7 +14437,7 @@ Ordinary benchmarks now use one card; test both for actual cross-card behavior.
 
 ## Streaming ownership rollout
 
-The current architecture paragraph moved to [performance-scoreboard.md](performance-scoreboard.md#current-architecture-streaming-ownership);
+The current architecture paragraph moved to [performance-scoreboard.md](../guide/architecture.md);
 everything below is the rollout evidence.
 
 After consolidation, slot reuse waits only for the earlier batch's pack where
@@ -14886,8 +15008,830 @@ The goal and analysis cells below were cut to their current pointer; their prose
 #### SmolLM2-1.7B-Instruct decode step (Model ladder), Target and Roadmap item
 
 - at or below burn-flex: **met**; next, GDDR's bound (~14.6 ms at 469 GB/s; now 123-138 GB/s). Planned L1 residency, **on by default** since 2026-10-21 (2h: rows held by 2 readers, never-read writes dropped, the region sized under the products' cliff; `TT_RESIDENCY=0` turns it off): 21.00 / 22.25 -> **20.07 / 21.28 ms** at 32 / 256 tokens on card 0 (`1792556241`, `1792554892`); Phase 3, the products' outputs in their readers' L1: **19.50 / 20.71 ms** (`1792595329`, off 21.02 / 22.21 in the same session, `1792593062`); with busy prefetch, once NC stopped draining B's prefetch ID, **on by default** at a prefetch cap of 2: **18.39 / 19.90 ms** (`1792615740`; 19.51 / 20.76 with `TT_BUSY_PREFETCH=0`, `1792615881`); Phase 4 re-scoped and the reader sections read ahead (`dm::TXN_FETCH`): 18.32-18.44 / 19.78-19.83 ms, unchanged at the default (`1792619550`, `1792619858`): the small ops 5.00 -> 4.47 ms and the products 12.92 -> 13.46 (profile `1792620146`), the weight stream taking what they gave up; 19.27 / 20.48 with `TT_BUSY_PREFETCH=0` (`1792620919`); the stream's rate (2026-10-22, card 0, decode-to-bandwidth Phase 8): the prefetch `WAIT` drained at B's read cap 18.28 / 19.84 (`1792631901`), then a weight stream's reads at 2 in flight (`record::GATHER_STREAM`, `dm::STREAM_CAP`), which serves the product's units evenly: **17.27 / 18.71 ms** (`1792637346`; the 135M unchanged), the step's weights at 416 GB/s over its spans (389 before, profiles `1792629809`, `1792638075`); then `down` prefetched (each of 40 idle units reading a streamed column's first two chunks ahead, `Session::set_stream_prefetch`), which also ends `qkv`'s wait for its prefetch: **16.87 / 18.30 ms** (`1792679220`; 17.29 / 18.72 with `TT_STREAM_PREFETCH=0`, `1792679522`), 426 GB/s (profile `1792678073`); the unit counts re-swept and kept at 40 / 64 / 40; the 135M, ResNet-18 and ViT-Tiny unchanged; then each unit's prefetch anchored at the last product it took part in (`Session::set_prefetch_anchor`, on by default): **16.79 / 18.20 ms** (`1792695341`; 16.87 / 18.29 with `TT_PREFETCH_ANCHOR=last`, `1792695646`), 429 GB/s with the same 3.48 GB read ahead (profile `1792696105`: L1 holds one job's `B` a unit), the 135M 0.01-0.03 ms slower
-- in bytes (profile `1792210770`, [decode-step-bandwidth.md](../completed-plans/decode-step-bandwidth.md)): the step moves 9.3 GB, 19.8 ms at 469 GB/s, the weights 14.8 ms; products 22.8 of 41.2 ms at 351 GB/s (`gate\|up` 384, `o` 295, `down` 324: not at GDDR's ceiling), `A` 0.94 GB, the cache copies 0.83 GB, the other 1,007 ops 17.4 ms at 70 GB/s; earlier, matmuls 24.0 of 44.7 ms (`1792171171`, [decode-matmul-bandwidth.md](../completed-plans/decode-matmul-bandwidth.md)); the other ~20.7 ms small ops (RMSNorm ~2.8 up to its scale, `1792190118`: the statistic 26.5 us and `DIV` 30.9 a norm; cache write ~5.9 with the key's repack, attention ~4.4; RoPE 1.4, was 4.9: [decode-small-ops.md](../completed-plans/decode-small-ops.md))
+- in bytes (profile `1792210770`, [decode-step-bandwidth.md](../guide/matmul.md)): the step moves 9.3 GB, 19.8 ms at 469 GB/s, the weights 14.8 ms; products 22.8 of 41.2 ms at 351 GB/s (`gate\|up` 384, `o` 295, `down` 324: not at GDDR's ceiling), `A` 0.94 GB, the cache copies 0.83 GB, the other 1,007 ops 17.4 ms at 70 GB/s; earlier, matmuls 24.0 of 44.7 ms (`1792171171`, [decode-matmul-bandwidth.md](../guide/matmul.md)); the other ~20.7 ms small ops (RMSNorm ~2.8 up to its scale, `1792190118`: the statistic 26.5 us and `DIV` 30.9 a norm; cache write ~5.9 with the key's repack, attention ~4.4; RoPE 1.4, was 4.9: [decode-small-ops.md](../guide/kernel-fusion.md))
 
 #### SmolLM2-1.7B-Instruct prefill at long context (Model ladder), Roadmap item
 
 - chunk captures reuse their GDDR and keep their residency plans (G2: 17.70 / 15.07 GB free after the build at 64 / 512); what is left at 7,992 tokens is mostly attention over the prefix (`pv` 27% of a chunk of 512 before this work, `1792968733`; the softmax's mask read once a head); nothing in it pushes at the runner's rate any more (the profile mode's push table, `1792956684`)
+
+## Results moved from retired plans (2026-12-25)
+
+Plans, proposals and older learnings were retired on 2026-12-25. These are the measurements they held and this log
+did not. Each heading names the document a block came from; the documents are in git history before that date.
+
+### Retired plans: Inkling 2 Mini
+
+All under the performance contract, release, tokens identical between arms unless said otherwise. "One card": BFP4 experts on
+card 0. "Two cards": BFP8 experts, `tp:0,1`. Bench: `silicon_bench_models::inkling_traced_generation`, a 64-position cache.
+The loop's run ledger (`.agents/skills/optimization/workloads/inkling/runs.tsv`) holds each A/B's single runs.
+
+#### inkling-dspark.md
+
+- 2026-12-14, host (burn-flex, F32, greedy, no cards), `dspark_acceptance_over_the_prompt_set`, 96 tokens a prompt, 7 drafts: **2.68
+  tokens a target pass** over 145 rounds, 52 of which accept nothing. By prompt: 2.88 (33 rounds), 2.72 (36), 3.16 (32), 2.16 (44).
+  Estimated from the same rounds for shorter drafts: 2.50 (4 drafts), 2.32 (3), 2.06 (2), 1.64 (1).
+
+#### inkling-speed.md
+
+- `1795774871`, `1795775412`, 2026-11-27, card 1: 139.0 ms a step with the residency region above `DATA`, the speed lane's baseline.
+- `1795816965`, `1795817480`, `1795818516`, `1795819548`, 2026-11-28, card 1, `Tt` / `TtBackend` in each run: 101.6 against 108.5 ms.
+- `1795911541`, `1795912050`, 2026-11-29, Burn conformance on ttsim: 2,973 of 3,025 pass (52 listed) by default, 2,970 (55 listed)
+  with `--fusion`; no unexpected result.
+
+#### inkling-loop.md
+
+- `1796827025` (one card), `1796827487` (two), 2026-12-09, profiles after C1, C6, the joined `gate` and `up`, C4, E2' and E1: 2,979 entries and
+  79.02 ms of spans; 3,051 / 3,070 entries and 84.39 / 84.16 ms. Barrier and control 28.1% and 26.4%.
+- `1796856054` (one card), `1796856509` (two), 2026-12-09, profiles after P0, C8 and C2': 3,054 entries and 76.06 ms; 3,150 entries and
+  81.27 / 81.16 ms.
+- `1796876120` (one card), `1796876578` (two), 2026-12-10, profiles after C2r and C2s: 3,045 entries, 73.22 ms, barrier and control 29.7%;
+  3,141 entries, 78.35 ms, 28.0%. Norms 9.35 ms and lone products 11.81 ms were the largest classes on one card.
+- `1796875628`, `1796875798`, 2026-12-10: 65.11 ms one card and 70.04 ms two with C2r and C2s, full gate set passed.
+- `1796857471`-`1796858336`, 2026-12-09, two cards, C7 (an index window instead of zero blocks): 73.144 / 73.146 against 73.461 / 73.460 ms,
+  -0.43%, killed.
+- `1796838662`-`1796839537`, 2026-12-09, shared-input projections: first -0.48%, joined +0.56%, killed.
+- `1796775580`-`1796776145`, profile `1796780216`, 2026-12-09, C4's first form (every split reshape an alias): +1.20 ms (+1.5%), entries 3,691
+  to 3,394; the L2 clips lost their fusion.
+- `1796819652`, 2026-12-09, `step278_inkling::trace_footprint`, card 0: the fullest unit's program cache 200,056 of 245,760 bytes.
+- C2t, 2026-12-10, never built: attention's scale folded into the short softmax is bounded at 0.62 ms (0.95%) with its batch free.
+- `1796847968`, 2026-12-09, one card, `TT_PROFILE_DETAIL=release`: where another unit arrives last (2,252 ops), wait 3.761 ms, drain 0.777,
+  arrival 0.794, sight 1.938, tail 0.264 a step; unit 0's detection lag 0.173, acknowledgement wait 0.177, multicast issue 0.820.
+
+#### inkling-codesign-loop.md
+
+Bounds, each an upper limit from a timing-only probe (results wrong, or an op left out), one card unless said:
+
+- `1796989983` against `1796986690`, 2026-12-11: every RMSNorm free, 50.916 against 58.659 ms, **-13.2%**.
+- `1797033743` against `1797033090`, 2026-12-12: small one-tile products free, -3.95 ms (-6.8%).
+- `1797033526` against `1797033090`, 2026-12-12: the message gates' `cat` left out, -2.03 ms (-3.49%); two cards `1797034338` against
+  `1797034000`, -2.00 ms (-3.14%). After slice 6 (`1797311883` / `1797312268`, two cards): -1.693 ms (-2.80%).
+- `1797033308`, 2026-12-12: the router's `x` read as a row, its column copy left out, -0.87 ms (-1.49%).
+- `1797095262`-`1797095795`, 2026-12-12: the mixes' short softmax left out, -2.10 ms (-3.61%).
+- `1797096369`-`1797096904`, count `1797096019`, 2026-12-12: the 468 of 2,807 kept barriers held only by a reused slot pruned, -1.34 ms (-2.31%).
+- `1797285921`-`1797287674`, 2026-12-14: one-tile products' weight reads free, -2.233 ms (-3.97%) one card, -2.086 (-3.39%) two.
+  The residual mixes' scores alone (`1797288315`-`1797288871`): -1.105 ms (-1.96%). Profile `1797284812`.
+
+Also:
+
+- `1796929004`, 2026-12-10, one card: the fullest unit holds 166 KB of its 240 KB program cache in the decode traces, 204 KB in the
+  prefill chunks. After slice 2 (`1797025881`): 217.7 KB.
+- `1797304838` (one card), `1797305012` (two), 2026-12-15, slice 6 with main merged: 55.02 and 60.37 ms.
+- `1796976085`, `1796983086`, 2026-12-11, one card: card B4's position bias from gathered rows; its profile leaves a 13.3 us copy before each
+  attention.
+- `1797029788`-`1797031326` (one card), `1797030355`-`1797031827` (two), 2026-12-11, and `1796986690`-`1796988171`, `1796987250`-`1796988674`:
+  the runs of the two dossiers.
+
+#### Slice 1, the router joined
+
+- `1796943505` against `1796944004`, 2026-12-10, one card, profiled, the first build: a router visit ~157 against ~142 us. The joined scores op
+  took 87.7 us on 4 units, because the multiply and `x`'s broadcast moved onto them.
+- `1796946157`, 2026-12-11: chunked and double-buffered, the scores run 61.8 us and a visit ~131.
+- Eager micro-harness, card 0, 2026-12-11 (no run id recorded): the scores op 73 us unchunked, 46.6 in chunks of 24 tile rows, 50.3 of 12, 56.7 of 8;
+  38.9 with runs of consecutive slots read whole; 33.0 with no reads. Reading only faces 0 and 2 of `x`'s tiles was slower than whole tiles.
+- `1796946770`-`1796947319`, 2026-12-11, one card: -0.814 ms (-1.27%).
+
+#### Slice 2, norm rows moved, not repacked
+
+- 2026-12-11, one card, base 58.638 / 58.695 ms (`1797005051`, `1797006159`). Gates sharing a unit norm: 58.194 / 58.201 (`1797005298`,
+  `1797005943`), -0.80%. With one-row splits as row moves that make no packed twin: 58.368 / 58.394 (`1797005514`, `1797005729`), -0.49%:
+  the norm then packs the row itself (profile `1797004537`). The twin written in the move is what was kept.
+
+#### Slice 4, the mixes' short softmax
+
+- `1797179488`-`1797180034` (one card), `1797180234`-`1797181162` (two), 2026-12-13, the first build: -1.36% and -1.28%, but the fullest unit's
+  program cache at 237,820 of 245,760 bytes (`1797179216`; off 217,716, `1797181578`; rows alone 237,488, `1797181817`). A row limit
+  for every group count made a program a shape.
+- `1797182478`-`1797183061` (one card), `1797183297`-`1797184183` (two), after limiting it to one group: -1.44% and -1.40%, 217,504 bytes
+  (`1797182242`). Qwen3.5-4B decode flat (`1797184718`, `1797184936`).
+
+#### Slice 5, residency classes near in ops in separate bytes
+
+- `1797202140`-`1797202657` (one card), `1797202829`-`1797203700` (two), 2026-12-13, the repair pass as a probe: -2.06% and -2.03%.
+- Barriers held only by a reused slot, of all kept, one card: 477 of 2,816 (`1797195384`, `1797195643`, `1797197648`); repair within 1 op, held rows
+  only, 295 (`1797201454`); within 1 op, 132 (`1797201123`); **within 2 ops, 90 of 2,429** (`1797201801`). Region unchanged at 95,680 bytes.
+- The same gap asked of the fit itself changed nothing (`1797196022`-`1797196544`, `1797197225`, `1797198083`, `1797198412`, `1797198797`,
+  `1797199771`, `1797200098`): it needs 137 KB, over the budget, and the plan fell back to the plain fit. The applied plan: `1797200512`, `1797200797`.
+
+#### Slice 6, narrow weights laid by column
+
+- `1797290416`-`1797290937` (one card), `1797291162`-`1797292058` (two), 2026-12-14, as a probe: -2.06% and -1.96%.
+- `1797289251`-`1797289798`: the weight read from a contiguous scratch, +0.06%; the probe leaves reads made ahead alone, and all of these are.
+- `1797283990`-`1797284543`: small products free after slices 4 and 5, -6.69%.
+
+#### Slice 8, attention in blocks of keys
+
+2026-12-15 and 16, two cards, 8-token chunks unless said.
+
+- **Before it, a 4,096-position cache** (`1797348718`): a 4,080-token prefill 280.4 s, an 8-token chunk 550 ms (297 at 64 positions), a decode step
+  60.4 ms at the start and **104.9 ms** at position ~4,080, the build 22.5 minutes. Repeated at `1797365467`: 104.80 ms and 280.57 s.
+  Profile `1797356496`: attention ~970 us of a ~2,110 us visit.
+- **Before it, an 8,192-position cache** (`1797359862`): traces built in 3,152 s, stopped by the 3,600 s limit during the prefill.
+- **With it** (`1797384041`, with the start unit hashed, which moves every trace): decode at 4,096 positions **90.13 ms (-14.0%)**, the 4,080-token
+  prefill **205.5 s (-26.8%)**, the build 1,039 s.
+- **Two builds refused for program cache on the way** (`1797364311`, `1797379872`; count `1797382910`): 245,616 of 245,760 bytes on the unit that runs a
+  part of every op.
+- **Blocks at every length against one softmax up to 512** (`1797368563`, `1797370147`, `1797371696`, `1797373261`, a 1,024 cache): decode attending to 64 / 128 /
+  256 / 512 positions **76.93 / 77.39 / 78.39 / 81.46 ms against 60.32 / 61.01 / 61.98 / 64.53 (+27%)**; prefill +5.2% at 56 tokens to
+  +1.4% at 1,016. A fixed ~16.5 ms a step: the trace's ops 4,737 to 5,841.
+- **The 64-position bench is unchanged**: 60.298 ms (`1797363988`), 60.187 (`1797379551`).
+- **The mover with indexed, transposed keys is no slower** (`1797375169`, `1797377201` against `1797376222`, `1797378174`, card 0): `mover_read_sweep`
+  -0.03%, `mover_gather_rate` -0.10%, `mover_overhead` -0.13%. Inkling's step 60.265 against 60.310 ms (`1797375862`, `1797377850` against `1797376877`,
+  `1797378823`).
+
+#### Slice 9, prefill experts grouped by expert
+
+- The routed form by chunk size, 2026-12-16, two cards, a 1,024 cache, prompts of 56 / 504 / 1,016 tokens: 8 rows 2.46 / 22.06 / 44.28 s
+  (`1797453217`), 16 rows 2.39 / 18.91 / 37.64 (`1797429538`), 32 rows 1.96 / 15.46 / 30.74 (`1797453933`). A chunk costs ~145 ms and
+  ~25.5 ms a row.
+- A visit of a 32-row chunk before grouping, ~20.3 ms: routed experts 37%, attention's glue 32%, dense products 13%, router sums 9%.
+- Trace size at 32 rows (`1797473792`): 178.7M entries, 5.76 GB a card.
+
+#### sparse-moe.md
+
+- `1795710240`, `1795711926`, `1795708998`, `1795711095`, 2026-11-26, card 1: 146.3 ms a step routed against 312.1 dense (`1795647097`), 198.4 with the router's
+  weights scattered; top-1 92.19%, top-5 99.22%, PCC 0.99969 (BFP8 eager: 99.22%, 100%, 0.99928).
+- `1795708438`, 2026-11-26, card 1: the whole model's routed form bit for bit its dense form; loaded in 251 s, traces built in 123 s.
+
+### Retired plans: Served models and other architectures
+
+#### serving.md
+
+Performance contract, release, greedy, one request a row unless said. Times are the client's, over HTTP.
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| (no id) | 2026-12-23 | Qwen4 layer pipeline, cards 0 and 1, `--context 24k`; loaded 108.8 s, traces 419.6 s; a chunk then still masked the cache | first text after 1,041 / 10,041 / 20,441 tokens 2.22 / 6.73 / 10.84 s, then ~65 ms a token |
+| (no id) | 2026-12-23 | Qwen4, `--context 256k`, 1,024-row chunks; loaded 154.1 s, traces 515.5 s | first text after 20,448 / 240,048 tokens 14.46 / 151.29 s, then 62.8 / 63.1 ms a token; the word placed in the prompt was found |
+| (no id) | 2026-12-23 | Qwen4 at 131,072 positions with other chunk sizes | 64+256+1,024 refused (the 256-row chunk: 581,919,104 B free, largest run 252,204,544); 64+1,024 refused (no 39 MB run for the 1,024-row chunk) |
+| (no id) | 2026-12-24 | Qwen4 at 131,072, three turns of one conversation, then the third from 0 | 8,039 / 8,068 / 8,087 tokens: 6.57, 2.08, 1.06 s, from 0 5.68; 100,039 / 100,068 / 100,086: 49.55, 1.23, 1.23 s, from 0 49.51 |
+| (no id) | 2026-12-24 | The same server, two conversations taking turns, kept pages (room for 286,720 positions) | 100,039 / 100,068 / 100,086 tokens: 53.72, 2.75, 2.72 s; 8,039 / 8,068 / 8,087: 6.41, 1.16, 1.15 s; replies as when alone |
+| (no id) | 2026-12-23 | Muse Glimmer 1.5, 262,144 positions, four slots, HiFi2 build of `1798024120`; loaded 74.7 s, traces 1,504 s, 0.47 GB a card left | one user, 159-token prompt: first token 1.12 s, 13.4 tokens/s; four users: 2.1-5.8 s, 12.0-13.4 each, 38.8 together; a 27,353-token prompt beside three users: 51.5 s, then 12.5, the others 6.6 each while it is read |
+| `1798000023` | 2026-12-23 | `silicon_serve::qwen4_serves_on_two_cards`, 9,216 positions, `reasoning_effort: "off"`, 829 s | 32 tokens in 2.14-2.20 s a request; loaded 124.2 s, traces 607.0 s |
+| `1798039220` | 2026-12-23 | Muse Glimmer served, 8,640 positions a slot, four slots | a repeated prompt's first token 13.57 s, then 10.82 s from its last chunk |
+| `1798075476` | 2026-12-24 | Qwen4, 9,216 positions, second turn of 1,398 tokens | first token 0.84 s from position 1,024, against 2.48 s from 0; SmolLM2-1.7B's of 202 tokens 0.08 against 0.11 s |
+| `1798177884`, `1798182197` | 2026-12-25 | A refused token chosen again under a grammar's mask | SmolLM2-1.7B, one card: 0.67 ms a choice; Qwen4, two cards, two slots: 3.40 ms |
+| `1796346037` | 2026-12-04 | Inkling 2 Mini, BFP8 experts, two cards | loaded in 290 s, 17.23 GiB of GDDR free on card 0 |
+| `1796418992`, `1796418658` | 2026-12-04 | SmolLM2-1.7B, seeded sampled request (0.8, top-p 0.95), choice still eager | 7 tokens in 0.14 s on one card, 0.23 s on two, against 0.08 s greedy |
+
+#### muse-glimmer.md
+
+Muse Glimmer 1.5, performance contract, cards 0 and 1 unless said.
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| `1798013771` | 2026-12-23 | Agreement, 116 teacher-forced positions, HiFi4 | top-1 99.14%, top-5 100%, PCC 0.999827 (least 0.998637) |
+| `1798022992` | 2026-12-23 | The same, HiFi2 | 99.14%, 100%, 0.999781 (0.997760) |
+| `1798025677` | 2026-12-23 | The same, HiFi2, fused sandwich norm, `q\|k\|v\|gate` one product | 99.14%, 100%, 0.999806 (0.998226) |
+| `1798035252` | 2026-12-23 | The same, longer attention blocks, weights read ahead | 100%, 100%, 0.999807 (0.998339) |
+| `1798038561` | 2026-12-23 | Four layers, a prompt of 4,797 tokens (past the window), against burn-flex | correlation at least 0.999894 over seven rows |
+| `1798085597`, `1798085758` | 2026-12-24 | `silicon_probe_performance_contract::prefill_products`, card 0, one card's half, 960 rows; us as it runs / every read skipped / and no partial reloaded / multicast | `gate\|up` 2,334 / 1,758 / 1,344 / 2,292; `down` 1,149 / 1,055 / 781 / 1,239; `q\|k\|v\|gate` 571 / 366 / 314 / 627; `o` 288 / 268 / 213 / 260. Skipping the reloads alone gains nothing |
+| (no id) | 2026-12-19 | Host: burn-flex against `transformers` 5.24.1, top-10 logits | four layers at most 3.3e-5 off, 52 layers streamed 2.8e-5; 12 of 12 greedy tokens |
+
+#### qwen4-35b-a3b.md, qwen4-flash-attention.md, qwen4-loop.md, qwen4-mtp.md
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| `1797363581` | 2026-12-15 | Qwen4 four layers, card 0, eager, reference contract, a 64-token attention budget, 100-token prompt | at most 1.5e-2 from burn-flex's logits, every top-1 equal |
+| `1797363730` | 2026-12-15 | The same traced, performance contract, 128 positions | 2.3e-2, every top-1 equal, 12.6 ms a selecting step |
+| `1797358919` | 2026-12-15 | The dense gates, 17 tokens | 1.2e-2 |
+| `1797294458` | 2026-12-15 | Qwen4 four layers, card 0, `TtBackend`, warm n-gram rows, the delta rule as one op | decode 9.946 ms (10.687 before) |
+| `1797380944`, `1797381482`, `1797381986`, `1797382409` | 2026-12-16 | Qwen4 as tensor parallel on two cards, every capture dealt spread against from unit 0, A B B A | decode 59.398 / 59.074 against 58.939 / 58.851 ms (+0.58%); 56-token prefill 1,157.5 / 1,155.5 against 1,159.5 / 1,159.7; unit 0's entries -11%, programs on the fullest unit -31%. Kept only for captures that do not fit otherwise |
+| `1797382910`, `1797384041` | 2026-12-16 | Inkling, one card, an 8-row chunk attending to 4,096 positions | refused dealt from unit 0 (238,864 B of its own programs on one unit); fits spread: decode 90.13 ms, 4,080-token prefill 205.5 s |
+| `1797719367` | 2026-12-19 | Qwen4 layer screen, card 0, 8,192 tokens, 128-row chunks, 8,320 positions; projected, 11% above the measured 47.76 s | an attention layer ~2,171 ms of the prefill, a DeltaNet layer ~1,018 ms |
+| `1798154609`, `1798159123` | 2026-12-24 | Qwen4 whole, steps against steps after a prompt read in other chunk sizes | texts part as rounds and steps do: probability gaps 0.50 at token 10; 0.57 at token 2, 0.82 at token 6 |
+| `1798104007` | 2026-12-24 | Rounds on card 1, four layers | a kept token's logits are the same bits whatever was refused, and at most 3.9e-3 from a step's |
+| `1798159741` | 2026-12-24 | Rounds of the whole model | 316 of 320 tokens are a step's choice |
+
+#### new-architectures.md
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| `1793320075` | 2026-10-30 | `step260_qwen35`, F32, card 0, eager | largest logit difference from burn-flex 8.6e-2 of 33.1; ~4 s a token |
+
+Dropped as pass/fail gate runs with no figure (30): `1796448371`, `1796449918`, `1796450009`, `1796445498`, `1796449441`, `1796445147`,
+`1796448967`, `1796441854`, `1797297845`, `1797347779`, `1797348000`, `1797352340`, `1797359106`, `1797379190`, `1797393718`,
+`1797394121`, `1797414185`, `1797415011`, `1797434871`, `1797485680`, `1798104105`, `1798113205`, `1798118968`, `1798152536`,
+`1798153752`, `1796360476`, `1798092056`, `1798092257`, `1796418651`, `1796421571`.
+
+### Retired plans: Decode, residency and long context
+
+#### decode-to-bandwidth.md
+
+SmolLM2-1.7B traced decode step, F32 weights, reference contract, 32 / 256-token prompts.
+
+- 2026-10-23, card 0, every tile. The products' `B` rings past `DATA` (trace arena on), other models: 135M 7.57 / 9.08 ms
+  on (`1792719910`) against 7.62 / 9.09 off; ResNet-18 14.15 and ViT-Tiny 9.22 ms on (`1792719944`). Neutral, as on the 1.7B: 16.78 / 18.15 on (`1792719606`), 16.78 / 18.16 off (`1792719760`).
+- 2026-10-23, card 0, profile with each unit's bytes in a product's span (`1792762439`): `gate|up` 231.9 us a layer against
+  172.6 for its 80.9 MB at 469 GB/s; units 0-47 read 5 columns each (1.33 MB, ~6.0 GB/s) while the 40 prefetching units end in
+  13 us; `down` 172.0 against 99.9; the head 830.5 against 767.3.
+- 2026-10-19, card 1, profile of `Step(64)` before the position-major cache: replay 32.32 ms; its small gathers ~96 entries a
+  unit at ~0.3 us each (`1792298755`).
+
+#### decode-matmul-bandwidth.md
+
+- 2026-10-17, 1.7B step with a mover started at 16, 32 or 128 requests in flight (the tile cap is 8): 47.94 / 47.96 / 48.20 ms
+  against 47.90 (`1792163344`, `1792163754`, `1792164166`). Neutral; not kept.
+
+#### planned-l1-residency.md
+
+- 2026-10-21, card 0, every tile, 1.7B step, 32 / 256-token prompts: residency off 20.97 / 22.21 ms (`1792546706`); region
+  sized by the plan 20.04 / 21.29 (`1792546841`); region fixed at 96 KiB 20.03 / 21.28 (`1792546985`).
+- 2026-10-21, card 0, the 1.7B generator's build, first / second in one process: residency off 45.6 / 8.76 s (`1792546706`) and
+  54.4 / 8.68 s (`1792556241`); on, the lists' index rebuilt every op 64.2 / 11.3 s (`1792546841`); on, the index grown and only
+  touched lists rewritten 63.2 / 10.2 s (`1792548011`); on, each op also checked before it is queued 65.0 / 11.1 s
+  (`1792554892`).
+
+#### a-by-row.md
+
+- 2026-11-18, card 1, profile image, `silicon_bench_memory::mover_gather_rate`, BF16 tiles, cycles a tile, interleaved / laid by
+  row (`1795029525`, `1795029592`): `A` alone, 7 rows of 4 tiles 301.9 / 143.1; `A` beside `B` read a column a request 191.3 /
+  115.8; `A` alone, 2 rows of 48 tiles 239.1 / 57.9.
+
+#### residency-region.md
+
+The region above `DATA` against at `DATA`'s top; 2026-11-26, release, card 1, every tile, performance contract, batch 1.
+
+- Inkling 2 Mini (BFP4 experts, routed, steps attending to 64 positions, chunks of 8), median decode of 23 (p10-p90), ABBA by
+  process, the same tokens in all: above, products' rings past `DATA` 139.04 ms (138.97-139.13, `1795757530`) and 139.02
+  (`1795758068`); above, rings in `DATA` 139.04 (`1795768287`) and 139.08 (`1795769897`); at the top, 0 bytes 143.14
+  (`1795756979`), 143.15 (`1795758605`), 143.15 (`1795768818`), 143.12 (`1795769352`). With the rule as the default 139.05
+  (`1795774871`) and 138.99 (`1795775412`). Both captures plan in 96 KiB (`1795756896`). GDDR free after the traces 9.33 GB
+  against 9.38.
+- SmolLM2-1.7B (512-position cache; decode at 32 / 128 / 256 tokens; first token at the same), medians of 9: at the top
+  7.775 / 8.202 / 8.695 and 18.52 / 27.06 / 44.36 ms (`1795764648`); 7.797 / 8.188 / 8.659 and 18.44 / 27.18 / 44.13
+  (`1795765455`); above, rings past `DATA` 7.781 / 8.207 / 8.703 and 18.43 / 27.48 / 44.18 (`1795763828`); 7.791 / 8.219 /
+  8.672 and 18.36 / 27.64 / 44.17 (`1795766270`); above, rings in `DATA` 7.758 / 8.212 / 8.679 and 18.43 / 28.27 / 44.24
+  (`1795770433`). No difference in decode; the 128-token first token moves with the programs a generation restores (1.2-2.2 MB).
+- Qwen3.5-4B, build / prefill at 32 and 256 tokens / decode at 32 and 256: at the top 116.3 s, 401.6 / 3213.2, 33.52 / 34.01 ms
+  (`1795767620`); above 116.3 s, 401.6 / 3214.7, 33.48 / 34.04 (`1795767080`) and 401.5 / 3213.2, 33.47 / 33.98 (`1795767888`).
+
+#### row-layout.md
+
+- 2026-12-22, card 0, `step367_unpack_tilize` (`1797901562`, `1797901747`): tileize into `Dst` costs 1.00x a plain unpack for FP32
+  and 1.38x for BF16 (57.0 and 56.1 cycles a tile), bit for bit.
+
+#### long-context.md
+
+Synthetic decoders, card 0, 2026-10-24 (`step224_long_context`).
+
+- Program bytes a unit holds and build time once the roles loop (`1792793599`): `head_dim` 128 at 8,192 positions 155 KB, 3.3 s;
+  `head_dim` 256 at 8,192 125 KB, 2.4 s, at 32,768 177 KB, 5.8 s. With programs paged (`1792796637`): `head_dim` 128 at 8,192 in
+  2.8 s and at 32,768 in 7.9 s; `head_dim` 256 in 1.9 / 4.1 s.
+- A traced prompt of 32,568 tokens at 32,768 positions (`1792799289`): 11.8 s at `head_dim` 128, 6.2 s at 256.
+- 2026-10-24: a planned chunk capture that reuses its GDDR moves 1,482,624 B against 3,387,264 (`1792870184`); a four-unit chain
+  663,552 B moved against 2,248,704 unplanned and 299,520 B held against 965,120 (`1792870177`). The 1.7B at its native context
+  leaves 16.91 GB free after its build (`1792870439`).
+
+#### sparse-attention.md
+
+Qwen4-35B-A3B's first four layers (one of them attention), card 1, 2026-12-23, performance contract.
+
+- A 1,024-row prompt chunk, card clock (`--profile`), median. Masked, whole cache: 90.67 ms at 9,216 positions (`1798058916`),
+  101.44 at 16,384 (`1798059158`), 113.50 at 24,576 (`1798059441`), 374 at 131,072 (`1798040040`). Chosen blocks read: 99.36 at
+  9,216 (`1798056944`), 99.95 at 32,768 (`1798056689`), 117.63 at 131,072 (`1798056400`).
+- At 9,216 positions, a decode step's attention layer: the attention reads 119 us less, two gathers cost 45 us each (before their
+  tiles were shared evenly) and the choice 68 us (profiles `1798044979`, `1798045202`).
+- `step434_wide_top_k`, `step435_select_blocks`, one row, `k` = 512: a choice among 2,304 scores 77 us; 6,144 123; 8,192 167;
+  32,768 205; 65,536 243; 262,144 411. A gather of 2,080 rows of 512 BF16 columns in blocks of 4 takes 36 us from 8,192 rows or
+  131,072 (45 before its tiles were shared evenly over the units); the same rows one by one 134 us (878 before).
+
+### Retired plans: Matrix products and prefill
+
+#### compute-bound-prefill.md and streaming-prefill.md
+
+Performance contract, BFP8 experts unless a row says otherwise. "4 layers" is Qwen4-35B-A3B's first four, card 0.
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| `1797543458` | 2026-12-17 | Qwen4 agreement, 8/16-row chunks | top-1 94.53% (121 of 128), PCC 0.9931 |
+| `1797559702` | 2026-12-18 | Qwen4 whole, two cards, 8-row chunks, profiled | 8,000 tokens in ~260 s; glue 26%, token-by-token delta rule 21%, routed experts 15%, dense products 13%, norms 11%, attention 7.5%, router sort 6%; 57% of op spans is barrier |
+| `1797561436` | 2026-12-18 | Inkling, 1,016 tokens, 128-row chunks | 9.38 s (~108 tokens/s) |
+| `1797566700`, `1797567178` | 2026-12-18 | Qwen4 whole, 56 tokens | 1.14-1.16 s |
+| `1797380944`-`1797382409` | 2026-12-16 | Chunk products' deal, decode with the change against without | decode +0.58% |
+| `1797580740`-`1797582053` | 2026-12-18 | Compute-bound prefill item 6a, A/B | no gain; deleted |
+| `1797584899`-`1797585769` | 2026-12-18 | 4 layers, 64 rows, hyper-connection column slices, B A A B | chunk 126.3 -> 109.5 ms (-13.3%), decode 8.47 -> 8.42 ms |
+| `1797586141` | 2026-12-18 | Qwen4 agreement, 32-row chunks, delta rule in blocks | top-1 93.75% (120 of 128), top-5 100%, PCC 0.9926 |
+| `1797587448`-`1797588137` | 2026-12-18 | 4 layers, 64 rows, delta rule in blocks (`T` leaf 4), B A A B | chunk 109.8 -> 76.1 ms (-30.7%), decode 8.49 -> 8.50 ms |
+| `1797588510`, `1797589102` | 2026-12-18 | 4 layers, 512 rows, delta rule token by token | 581 ms host-timed; 542.5 ms on the card, profiled |
+| `1797589814` | 2026-12-18 | The same, 128 rows, profiled | 183 ms |
+| `1797597913` | 2026-12-18 | 4 layers, 512 rows, delta rule in blocks, profiled | ~262 ms a chunk |
+| `1797602479`, `1797604098` | 2026-12-18 | Delta rule with accurate products, `T` leaf 4 | top-1 93.75%, PCC 0.992971 (least 0.9290); 4,510 ms |
+| `1797608132`, `1797608705` | 2026-12-18 | 4 layers, 512 rows, every unit's `CALL` queued before the segment copies' bookkeeping | 2,040 tokens 1,186.2 -> 1,098.6 ms; 1,016 tokens 614.0 -> 556.4 ms; decode 8.289 -> 8.292 ms |
+| `1797609245` | 2026-12-18 | Inkling, two cards, 128-row chunk, profiled | 1,253.6 ms; 131.45 GB read and 14.66 written a card (experts 89.4, router 13.0, dense products 11.6, glue 14.3); units 47.1% busy, 34.5% unused by the op, 18.4% waiting at a run's slowest |
+| `1797628779` | 2026-12-18 | 4 layers, 512 rows, one card, profiled | 182.2 ms; 68.1% busy, 12.8% unused, 19.1% waiting; 25.8 GB read, 6.15 written, ~4 needed; barriers 6.5% of op spans; 117 runs under 20 us are 0.7% of the time |
+| `1797630001` | 2026-12-18 | The same shape without the copy record | 190.6 ms; busiest unit works 141 of 177 ms; mean unit wait 37.8 ms |
+| `1797649586` | 2026-12-19 | 4 layers, 512 rows, one card, profiled | 177.5 ms a chunk |
+| `1797650470` | 2026-12-19 | Qwen4, sync by dependency only, bound | 1.3-1.6% of a chunk; killed |
+| `1797651069` | 2026-12-19 | Inkling, two cards, 128-row chunk, profiled | 852.4 ms; 143.8 GB read, 15.4 written; data-moving ops 28.7% of the chunk at 43 GB/s, the rest at 245 GB/s; dependency-only sync bounds at 1.5-1.6%, killed; decode `Step(64)` 62.5 ms on the card |
+| `1797659433` | 2026-12-19 | Inkling whole, 256-row chunks | the capture did not fit (L1 and program cache) |
+
+Delta rule at large chunks, 4 layers, card 0, cache 2,048, medians of three prefills, 2026-12-18:
+
+| Chunk | Prompt | Token by token | In blocks | Runs |
+|--:|--:|--:|--:|---|
+| 512 | 1,016 / 2,040 | 1,169 / 2,328 ms | 597 / 1,170 ms | `1797596631`, `1797596056` |
+| 128 | 1,016 / 2,040 | 1,454 / 2,885 ms | 911 / 1,779 ms | `1797597532`, `1797597193` |
+
+#### decode-bytes-in-flight.md
+
+SmolLM2-1.7B, BF16 weights, every tile, card 1, release; decode step after 32 / 256 tokens, prefill of 32 / 256 tokens.
+
+**A second copy of each weight laid out for its reader** (`TT_WEIGHT_LAYOUT`, since deleted), 2026-11-02 and 03:
+
+| Run | Arm | Decode, ms | Prefill, tokens/s |
+|---|---|--:|--:|
+| `1793661878`, `1793663219` | off | 11.068 / 12.229, 11.038 / 12.264 | 1,091 / 2,084, 1,085 / 2,075 |
+| `1793662104` | off, read-ahead cap 1 | 11.521 / 12.790 | 1,085 / 2,074 |
+| `1793662331` | on, read-ahead cap 2 | 11.142 / 12.165 | 1,050 / 2,008 |
+| `1793662552`, `1793662994` | on, read-ahead cap 1 | 10.621 / 11.625, 10.609 / 11.641 | 1,035 / 1,981 |
+| `1793662771` | on, read-ahead cap 1, stream cap 2 | 10.566 / 11.599 | 1,049 / 2,010 |
+
+**Weights laid by column** (`TT_WEIGHT_COLUMNS`, the default), 2026-11-04:
+
+| Run | Arm | Decode at 32 / 128 / 256, ms | Prefill at 32 / 128 / 256, tokens/s |
+|---|---|--:|--:|
+| `1793761260`, `1793761943`, `1793762211`, `1793762886` | off | 11.21-11.26 / 11.71-11.78 / 12.37-12.45 | 1,065-1,072 / 2,090-2,110 / 2,033-2,052 |
+| `1793761504`, `1793761723` | whole columns in turn, read-ahead cap 2 | 11.784 / 12.341 / 12.967, 11.768 / 12.345 / 12.977 | 1,054-1,060 / 2,072-2,081 / 2,018-2,026 |
+| `1793762453`, `1793762670` | the same, read-ahead cap 1 | 11.114 / 11.583 / 12.174, 11.156 / 11.573 / 12.174 | 1,053-1,059 / 2,073-2,080 / 2,017-2,025 |
+| `1793764793`, `1793765473` | off | 11.256 / 11.747 / 12.423, 11.235 / 11.768 / 12.442 | 1,064-1,071 / 2,091-2,105 / 2,035-2,048 |
+| `1793765041`, `1793765257` | the built form: columns' pieces in turn, cap 1 | 10.101 / 10.628 / 11.266, 10.066 / 10.590 / 11.232 | 1,064-1,065 / 2,085-2,088 / 2,030-2,032 |
+
+| Run | Conditions | Result |
+|---|---|---|
+| `1793760911`, `1793760944` | eager products by column against interleaved, host-timed, medians of 7 | one row: `qkv` -7.1 to -8.5%, `o` -4.4 to -6.3%, `gate|up` -6.3 to -8.5%, `down` -6.5 to -8.3%; 64-512 rows within -0.8 to +1.9% |
+| `1793763203`, `1793763811`, `1793765738` | profiled slowest unit: off, whole columns in turn, pieces in turn, us | `qkv` 36.3 / 18.7 / 18.5; `o` 17.7 / 12.6 / 12.6; `gate|up` 380.6 / 418.2 / 350.8; `down` 495.9 / 365.4 / 359.1; head 3,559.5 / 3,972.3 / 3,542.0 (whole columns made a channel hot spot) |
+| `1793769996`, `1793772933` / `1793771014`, `1793771974` | 7,992-token prompt, 512-row chunks, off / on | prefill 5,956.0, 5,953.7 / 5,958.4, 5,959.1 ms; decode 47.94, 47.99 / 46.54, 46.60 ms |
+| `1793773961`-`1793776432` | Qwen3.5-4B, off / on / on / off | decode at 32 tokens 65.48 / 63.41 / 63.45 / 65.46 ms; prefill unchanged |
+| `1793777272`-`1793777433` | SmolLM2-135M, off / on / on / off | decode at 32 tokens 7.190 / 7.239 / 7.143 / 7.228 ms |
+| `1793777487`-`1793777688` | ResNet-18 traced, off / on / on / off | 12.97 / 12.97 / 12.98 / 13.01 ms |
+| `1793777755`-`1793777800` | ViT-Tiny traced, off / on / on / off | 7.97 / 7.94 / 8.00 / 7.93 ms |
+
+**The off path's cost and the built form**, 2026-11-04:
+
+| Run | Conditions | Result |
+|---|---|---|
+| `1793778018`, `1793778978` / `1793778338`, `1793778662` | the tree before the layout / the first build with it off | 1.7B decode 11.00 / 11.50 / 12.18 against 11.22 / 11.77 / 12.44 ms |
+| `1793777945`, `1793778904` / `1793778256`, `1793778581` | the same pair, ResNet-18 and ViT-Tiny traced | 12.54, 12.56 / 12.93, 12.99 ms; 7.66, 7.49 / 7.74, 7.74 ms |
+| `1793780198`, `1793780286` | profiles of the pair | gathers 2-4% slower, fused element-wise groups 5-8%, compute cores' push cycles a word +8-12%: a branch in the movers' per-tile loop |
+| `1793781126`-`1793781431` | by-column walk out of line, layout off | ResNet-18 12.56 / 12.58, ViT-Tiny 7.50 / 7.56 ms (baseline 12.56 / 12.56, 7.68 / 7.67) |
+| `1793788972`-`1793797887` | a walk for `A` too, dispatched inside the `GATHER` arm | ViT-Tiny 7.80-7.89 against 7.48-7.72 ms, ResNet-18 up to +1.5%, 1.7B off +1.0-1.4% |
+| `1793797995`-`1793798606` | the same with `TT_PREFETCH_CAP=2` | unchanged: the cap is not the cause |
+| `1793799184`, `1793799228` | profiles of that pair | element-wise groups' push cycles a word +10-12% |
+| `1793799852`-`1793800085` | the built form: one dispatch at the top of `GATHER` | ViT-Tiny 7.680 / 7.681 (baseline 7.612 / 7.719), ResNet-18 12.545 / 12.547 ms (12.358 / 12.545) |
+| `1793797728`, `1793797781` | 135M, GDDR free with its 18-column weights by column / interleaved | 33.197 / 33.235 GB: such weights stay interleaved |
+| `1793807793`, `1793808461` | 1.7B, built form off | decode 11.054 / 11.605 / 12.247, 11.090 / 11.571 / 12.244 ms; prefill 1,071 / 2,109 / 2,052, 1,087 / 2,139 / 2,082 tokens/s |
+| `1793809900`, `1793810840` | 7,992-token prompt, built form on | prefill 5,897.3, 5,898.2 ms; decode 45.85, 45.94 ms |
+
+**Position weights in the column deal** (a measured table, a bound only), 1.7B, card 1, 2026-11-07: weighted `gate|up` slowest unit
+104.7 / 104.5 us and head 447.6 / 455.1 us (`1794020364`, `1794020942`); decode even 9.826 / 10.989 (`1794021520`) and
+9.762 / 10.968 ms (`1794022130`), weighted 9.890 / 11.018 (`1794021723`) and 9.876 / 11.044 ms (`1794021927`).
+
+**The two-copy layout on other models**, card 1, 2026-11-03, off / on / on / off: SmolLM2-135M decode at 32 tokens 7.024 / 6.996 / 6.987 /
+7.044 ms (`1793670594`-`1793670752`); ResNet-18 12.37 / 12.73 / 12.54 / 12.66 ms (`1793670307`-`1793670481`); ViT-Tiny 7.68 / 7.48 / 7.66 /
+7.66 ms (`1793670540`-`1793670581`).
+
+#### kernel-ceiling-and-l2-graph.md
+
+Performance contract, card 0, release.
+
+**One-tile-row blocks at 32 rows**, SmolLM2-1.7B's products, BF16 x BFP8, HiFi4, 2026-11-27, `1795801332`-`1795801564`; us a product
+(GB of `A` left out):
+
+| Product | Before | `[1,32,1]` | `[1,32,2]` | `[1,32,4]` | `[1,16,2]` | `[1,64,2]` |
+|---|--:|--:|--:|--:|--:|--:|
+| `qkv` | 69.2 | 92.8 | 61.5 | 49.2 | 62.4 | 64.1 |
+| `o` | 34.4 | 29.2 | 23.8 | 29.1 | 28.6 | 23.9 |
+| `gate\|up` | 134.2 | 249.6 | 166.6 | 127.7 | 168.6 | 177.7 |
+| `down` | 140.8 | 121.8 | 83.0 | 91.9 | 103.7 | 84.9 |
+| head | 312.9 | 745.4 | 495.7 | 373.4 | 503.6 | 529.3 |
+
+**A traced step by the mover's phase**, one replay, unit 0, 2026-11-27: 1.7B batch 1 `Step(64)` (`1795805153`, 7.86 ms) and Qwen3.5-4B
+`Step(512)` (`1795806049`, 21.38 ms, 685 of 1,080 ops covered):
+
+| Phase | 1.7B, ms (%) | Qwen3.5-4B, ms (%) |
+|---|--:|--:|
+| Mover control (descriptors, launch, pair start, patch, fetch) | 0.43 (5.5) | 1.09 (5.1) |
+| Read ahead issued | 0.26 (3.3) | 0.86 (4.0) |
+| Writer wait | 0.39 (5.0) | 1.01 (4.7) |
+| Stream credits | 1.23 (15.6) | 2.38 (11.1) |
+| Kernels' wait | 0.73 (9.3) | 1.57 (7.4) |
+| Barrier | 1.68 (21.4) | 3.61 (16.9) |
+| Data | 3.06 (38.9) | 10.71 (50.1) |
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| `1795795856` | 2026-11-27 | 1.7B batch 32, `Step(64)`, profiled | 19.14 ms: products 14.04, other ops 5.35, barriers 1.46 (7.6%); other ops' writer wait 1.13, kernels' wait 1.36, barrier 0.62, data 1.39 |
+| `1795800039` | 2026-11-27 | Qwen3.5-4B decode, profiled | barriers 3.64 ms over 685 of 1,080 ops covered |
+| `1795801609`, `1795802385` | 2026-11-27 | barriers an edge credit could lower at fan 1 / 2 / 4 / 8 | 1.7B batch 32: 25-48 / 25-48 / 26-49 / 51-122 of 272; Qwen3.5-4B: 57-81 / 112-136 / 402-449 / 548-595 of 1,081 |
+| `1795914349` | 2026-11-29 | 1.7B decode, residual adds left out | 7.489 ms against 7.774 / 7.812 |
+| `1795999107` | 2026-11-30 | Inkling decode `Step(64)`, profiled, chain fusion off / on | 92.71 / 87.76 ms on the card |
+| `1796062181` | 2026-11-30 | Inkling agreement with `transformers`, on `Fusion<Tt>` with chains that reach broadcasts and row sums | top-1 92.19%, top-5 99.22%, PCC 0.99969 |
+| `1796136756`, `1796138030` / `1796137190`, `1796137608` | 2026-12-01 | 1.7B decode, before / with barriers checked against declared tensors | 7.563, 7.503 / 7.506, 7.523 ms: flat |
+
+#### operand-reuse.md
+
+Card 0 unless noted, performance contract, 2026-12-19 and 20.
+
+**One unit, one page of a grouped product** (`gate` + `up` + `down`, Inkling's shapes), `1797717840`, ms:
+
+| | F32 `A`, HiFi4 | F32, HiFi2 | BF16, HiFi4 | BF16, HiFi2 |
+|---|--:|--:|--:|--:|
+| Compute, no reads | 0.544 | 0.525 | 0.543 | 0.433 |
+| Skipped page | 0.681 | 0.663 | | |
+| Whole, with its reads | 2.292 | 2.274 | | |
+
+**How pages are read**, HiFi4, F32 `A`; ms a page (GB/s of the card). Inkling's shapes `1797732712`, Qwen4's `1797737273`:
+
+| Form | Inkling, 1 unit | 64 | 120 | Qwen4, 1 unit | 8 | 64 | 120 | 256-row visit |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| A tile a request, an id a job | 2.028 | 2.118 (300) | 3.484 (342) | 0.927 | 0.927 | 0.973 | 1.689 | 3.188 |
+| Rotated start | 2.028 | 2.067 | 3.432 | 0.928 | 0.928 | 0.938 | 1.551 | 2.639 |
+| Rotated, read while the job before computes | 1.560 | 1.641 (387) | 3.225 (370) | | | | | |
+| By column, up to 16 KiB a request | 0.861 | 1.683 (378) | 3.040 (392) | 0.370 | 0.389 | 0.768 | 1.339 | 2.274 |
+| By column, rotated | 0.861 | 1.679 | 3.044 | 0.371 | 0.372 | 0.707 | 1.313 | 2.031 |
+| By column, a page's id read once (built) | 0.804 | 1.587 (392) | 2.914 (400) | 0.349 | 0.365 | 0.742 | 1.295 | 2.213 |
+| All of it | 0.474 | 1.530 (407) | 2.809 (415) | | | | | |
+
+In the model's profile (`1797728200`) Qwen4's `gate` over 160 pages takes 1.027 ms; alone, 1.101 ms.
+
+**Chunk size**, Inkling's first six layers, two cards, 8,192 tokens, cache 9,216, 2026-12-19:
+
+| Rows a chunk | Run | Sliding layer | Full layer | Whole model, projected |
+|--:|---|--:|--:|--:|
+| 128 | `1797720142` | 687 ms | 1,302 ms | 38.4 s |
+| 512 | `1797720631` | 469 ms | 985 ms | 26.9 s |
+| 1,024 | `1797721289` | 459 ms | 1,042 ms | 26.9 s |
+
+#### batched-decode.md
+
+| Run | Date | Conditions | Result |
+|---|---|---|---|
+| `1792298755` | 2026-10-18 | profile, 32 rows, HiFi4, FP32 `A` | ~0.23 us a tile pair |
+
+### Retired plans: Traces, runs and startup
+
+#### per-run-overhead.md: the fixed cost of a trace run in decode (2026-12-19, card 0)
+
+- Qwen4, first four layers, `Step(64)`, one card, profile image (`1797630001`): 258 runs, 8.57 ms on the card. Means a run:
+  span 33.4 us, barrier 4.77, kernels 3.21, CB 3.81, writer 2.19, data 16.8; outside data 16.7. Inkling's covered 795 of
+  2,450 runs (profile `1797655780`, ids already in the log): span 25.1 us, outside data 11.55 in the profile image, ~10.7 shipped.
+- What a run costs a unit at least, from the same profiles: ~4-6 us of pair mechanics plus ~1.4 us of barrier release. The
+  last unit's work ends in NC's drain in 97% (Inkling) and 100% (Qwen4) of runs.
+- Products by own reads a run, same profiles: runs of at least 4 MB stream at a steady 374 GB/s (Inkling) and 290 (Qwen4);
+  runs under 4 MB are bound by latency (~28-33 GB/s, ~25 us of fixed cost each: 1,094 runs and 29 ms a step on Inkling,
+  520 and 22 ms on Qwen4).
+- Runs a step: 2,450 on Inkling (51 a layer visit), ~2,460 on Qwen4 (~61 a layer).
+- Persistent chain, controls and results: already in the log (`1797692193` ... `1797704822`).
+
+#### startup-cache.md and trace-build.md (2026-12-08, card 0)
+
+- Block choices measured twice from empty choice files, Qwen4's first four layers: 3 of 18 one-row tile choices differed
+  between the runs, no block choice did (`1796695350`, `1796695590`); with one choice file pinned, all three stored traces had
+  the baseline's digests (`1796695804`). Hence `TT_BLOCK_CHOICES` for A/B runs.
+
+#### trace-records.md: what an eager chunk costs the host (2026-12-19, two dummy cards, no run id)
+
+- Inkling BFP8, a 512-row chunk run eagerly, third pass: 18,429 ops a card, 204.7 s, 11.1 ms an op: 1.8 ms queueing (program
+  placement 1.06), ~9.3 ms routing, lowering and job building above the session. To keep a card busy it would have to be
+  under 23-40 us an op.
+
+#### replay-fixed-cost.md (2026-10-15, card 0)
+
+- One layer's replay after the first three changes (barrier participants, catch-up waits, K padding): 1,643 us, the head about 200 us
+  (`1792035570`).
+- A step's logits untilized by the card instead of the host: read 0.95 -> 0.47 ms (`1792036250`).
+
+#### layer-sub-traces.md (card 0, SmolLM2-1.7B)
+
+- What a trace is made of (2026-10-20, `1792467415`): `Step(64)` ~635 K entries, `Chunk(64)` ~3.3 M; 365 of 388 ops equal the op 16
+  later. 17.8% of their words differ, 86% of those tensor references.
+- What storing one body a layer would save (2026-10-23, `1792727515`): 5.6x fewer entries for `Step(64)`, 8.4x for `Chunk(64)`.
+  The built form was 0.15 ms a step slower and was retired (failed approaches).
+
+#### ttinsn-push-experiment.md (2026-10-11, cards 0 and 1)
+
+- Instruction gathering is off in the shipped images, read back from T1's own `cfg0` on both cards (`1791685705`; also in the
+  operating notes).
+
+#### dataflow-compiler.md
+
+- BFP weights unpacked as whole tiles (2026-10-28), gate on card 0 `1793160473`; rates on card 1 (`1793162109` -> `1793167801`): HiFi4 1.51x at
+  `[1024,2048]@[2048,8192]` (22.4 TFLOPS, BF16's rate), 2.3-2.5x at `[1024,8192]@[8192,2048]` (26.6-29.1, above BF16's 22.1).
+- Idle units' read-ahead lists moved early and pumped (`TT_IDLE_AHEAD_EARLY=1`), 1.7B step, card 1, 2026-10-30, ABBA
+  `1793338877`, `1793339191`, `1793342802`, `1793345003`: 0.24 / 0.17 ms slower at 32 / 256 tokens.
+- Three decode schedules on the same tree (2026-10-30, card 1; off 10.891 / 12.103 and 10.938 / 12.140 ms, `1793386897`,
+  `1793390634`): K-chain handoff 10.900 / 12.164 and 10.861 / 12.145 (`1793387662`, `1793389927`), within noise; a second
+  prefetched job 0.23 / 0.25 slower; a balanced deal 0.16 / 0.19 slower. All three retired.
+
+#### streaming-dataflow-architecture.md (condensed; the document stays)
+
+- Stress, 120 s each, against burn-flex (2026-10-03, card 0, `1791067124`): 80,740 one-tile and 147,549 eight-tile rounds of mixed
+  fresh and traced matmul, addition and reduction.
+- Overlap thresholds (2026-10-03, card 0, serial against overlapped): one-tile reductions `1791079325`, `1791079341`; the fresh sweep
+  after the retune `1791079877`; tile sweeps `1791079466`, `1791079480`. Fresh adds on 8 tiles lost 1.03-1.20 up to 1,152 tiles a unit
+  and gained from 1,568 (0.97; 0.87 at 2,048); on 32 tiles they lost 1.37-1.44 at 32 to 1,152 a unit; on one tile they gained from
+  49. Captured ops gained from 32 tiles a unit (0.77-0.95) and lost 1.6% at 8.
+- The profile export cannot time a sweep with NC running: "event 19: an entry began outside a list or inside one"
+  (`1791079283`).
+- Two cards' captures on one thread, before `claim_thread` (2026-12-24, cards 0 and 1): a row select read indices overwritten in L1
+  (`DOMAIN`, `1798119300`), or the build was refused "into the persistent region" (`1798112760`, `1798118581`).
+- What barriers cost a prefill chunk (2026-12-19, performance contract; barrier dump and profile of one run, replayed with each
+  unit's measured work):
+
+| Workload | Runs | Kept barriers: sparse / full | Modelled / measured chunk | Sparse barriers as waits | Every barrier as a wait |
+|---|--:|--:|--:|--:|--:|
+| Qwen4 4 layers, one card, 128 rows (`1797650470`) | 799 | 709 / 89 | 83.8 / 83.4 ms | -1.3 to -1.4% | -1.5 to -1.6% |
+| Inkling 2 Mini, two cards, BFP8, 128 rows (`1797651069`, card 0) | 9,796 | 8,816 / 979 | 857.7 / 852.4 ms | -1.5 to -1.6% | -1.5 to -1.7% |
+
+- Ops that only move data, same day: 28.7% of Inkling's 128-row chunk, at 43 GB/s against 245 for the ops that compute; ~72 of
+  177.5 ms (41%) of Qwen4's 512-row chunk (four layers, one card, `1797649586`). Row gathers: 38.5 ms of it, 1.14 GB at 29.7 GB/s;
+  106 ms on Inkling, 3.76 GB at 35.5 GB/s.
+
+### Retired plans: Two cards
+
+#### tensor-parallelism.md
+
+- 2026-11-29, `1795986110`, cards 0 and 1, SmolLM2-1.7B traced decode, performance contract, the first layout (every
+  product gathered): every logit row bit for bit one card's over a chat prompt and 16 greedy steps; top-1 equal to
+  burn-flex's F32 run 17 of 17. A withheld exchange was reported 3.06 s after its card was parked.
+
+(Seven development runs that only passed, failed on a since-fixed fault or were refused are dropped: `1795981347`,
+`1795983709`, `1795984701`, `1795995621`, `1796078445`, `1796079362`, `1796421571`.)
+
+#### layer-pipeline.md
+
+Qwen4-35B-A3B, first four layers, 8,192-token prompt, performance contract, cards 0 and 1, one run an arm (good to
+about 7%), 2026-12-20.
+
+- 256-row chunks over 8,448 positions, prefill / decode step: tensor parallel 4,165 ms / 11.66 ms (`1797750088`), one card
+  4,429 / 11.11 (`1797750306`), two-stage pipeline 2,529 / 13.00 (`1797750474`). The same 32 tokens in all three. A full
+  slot: card 0's 50.3 ms inside card 1's 75.1, the hop 1.2 ms; a decode hop 0.40 ms; about 0.8 ms of the decode step
+  unexplained.
+- Longer cache and chunks, the pipeline: 256 rows over 8,704 positions 2,778 ms (`1797767377`) against 2,499 over 8,448
+  (`1797767522`), card 1 going from 74 to 82 ms a chunk with 5,806 -> 10,627 program restores; 512 rows over 8,704
+  2,336 ms (`1797767667`).
+- Four layers on one card holding every expert take 1.04x the time of tensor parallelism on two (`1797730011`,
+  `1797730364`).
+
+(One gate run dropped: `1797748403`. Three of data-parallel-training.md's: `1795961031`, `1795961046`, `1795961060`.)
+
+### Retired plans: Bring-up and plan costs
+
+#### crates/tt-dummy/README.md: the plan's cost fit, checked against card 0 (2026-12-17)
+
+Qwen4's first four layers, 8,192-position cache, chunks of 16, the token-at-a-time delta rule.
+
+- Profile `1797485680` (card 0) against plan `fit4-token` (`3959a993`): 918 ops joined by sequence, 27 classes on eight
+  features, R^2 0.995 (rms 17 us of a mean span of 68 us; one pooled fit 0.53). With entries, bytes and FLOPs only
+  (`51f6afa`) R^2 was 0.978 and decode ~20% high. Sums of joined ops, card / fit / the prior of that day: 16-row chunk
+  44.0 / 44.0 / 10.1 ms; `Step(64)` 9.1 / 9.5 / 3.2 ms; `Step(8192)` 7.7 / 7.9 / 1.6 ms.
+- Same profile, whole traces, fit against the card's median replay: 16-row chunk 50.8 / 51.6 ms; `Step(8192)` 20.0 / 19.1;
+  `Step(64)` 9.5 / 9.1. The QSA top-k's sort (3,118 stamps, more than a window of 928 holds) is in no profile row; costed
+  from the replays' walls it is 2.15 ms a sort, three a four-layer trace.
+- Held out, the WY delta rule (plans costed with that fit; the card is 40 layers on two cards, 8,000 tokens):
+
+  | 16-row chunk | dummy, 4 layers | card |
+  |---|--:|--:|
+  | WY, blocks of 64 (`ae3eae8`) | 46.26 ms (-8.9%) | 188.78 s (-10.8%) |
+  | token op | 50.80 ms | 211.60 s |
+  | WY, blocks of 4 (`91db4b1`) | 57.53 ms (+13.2%) | 247.61 s (+17.0%) |
+
+  Two terms a class (`--terms 2`) fits as well in sample and worse held out (0.875 and 1.073 of the token op).
+- Digests: card 0's `1797486194` and plan `fit1-token` (`615b3ce`) agree on all four traces (entries 605,606 / 815,798 /
+  5,085,517 / 371,483). Run `1797443050` (`a6d2d61`) agrees with its plan on every structural column of six records.
+- Plan time: the four layers in ~41 s on one card and ~51 s on two, ~10 GB of host memory; 1,024-row chunks at 8,192
+  positions in 9 min, the first chunk refused (245,680 of 245,760 bytes of unit (7, 5)'s program cache).
+
+#### phases-0-10-roadmap.md: the first Ethernet path (2026-09-30, card 0 to card 1, 128 KiB, medians of 20, no run ids)
+
+| Path | Time | Rate |
+|---|--:|--:|
+| Host PCIe TLB write, for comparison | 7.2 ms | 18 MB/s |
+| Mover, first version (whole-buffer checksum at both ends) | 669 us | 196 MB/s |
+| Host drives TT-link, 4 KiB commands | 168 us | 0.78 GB/s |
+| Host drives TT-link, one 128 KiB command | 14.4 us | 9.1 GB/s |
+| Mover, landing wait instead of the checksum, staged to landed | 11.5 us | 11.4 GB/s |
+| Mover, Tensix to Tensix across cards | 14.0 us | 9.4 GB/s |
+
+- Posted host writes racing the link's RX queue: a zero-fill lost an incoming transfer's tail 57 times in 480, and 0 in
+  480 once the fill was read back.
+
+#### phases-0-10-checklist.md: MNIST, one card, by stage of the bring-up (2026-09-30 to 2026-10-03, release, card 0, no run ids)
+
+Accuracy 91.96% throughout, against 91.97% for burn-flex on the host (0.5 ms a step).
+
+| After | ms a step, 1 tile | 8 tiles | Host writes a step |
+|---|--:|--:|--:|
+| Baseline, every op staged through PCIe | 224 | | |
+| Resident role firmware, no reset a run | 38.5 | | |
+| Tensors in GDDR | 16.8 | | |
+| Unrolled element-wise, programs compared by word | 9.9 | | |
+| Dataset preloaded, batches as views | 5.8 | | 193,524 B |
+| Many tiles, in waves | 5.8 | 4.1 (5.0 on 120) | 349,372 B on 4 tiles |
+| One launch an op a tile | 5.7 | 3.8 | 250 calls |
+| Op records expanded on the tile | 5.8 | 3.7 | 155 KB |
+| Resident program cache | 5.1 | 2.5 | 35 KB |
+
+A two-card mesh staged through the host took 233 ms a step.
+
+### Retired plans: Simulator rows, operating notes and test tiers
+
+#### ttsim-divergence.md: measured rows retired to this log (2026-10-01 to 2026-10-04)
+
+All on card 0 unless noted, release build. MNIST is `tt-mnist`, a full epoch, 91.96% accuracy unless noted. These rows
+had no run ids.
+
+- **Row O, one tile's device time in reduced MNIST** (`TT_PROFILE`, before element-wise ops moved to the SFPU): of 117.4 ms in mover lists, `ELTWISE` 68.4 ms (320 records), `GATHER` 29.9, `KERNEL` 8.0 (256), `SUM` 7.4, `SCATTER` 3.4.
+- **Row Q, element-wise cost by unit** (`silicon_perf::eltwise_unit_sweep`, medians of 7, timed without a sync): one unit, mover 9.5 us fixed + 7.9 us a tile for `ADD` and 22.4 for `RELU`; SFPU 26 us fixed + 3.0 and 2.4. Eight units: fixed 24 us (mover) and 57 us (SFPU). The mover's FP32 unit was removed on 2026-10-02.
+- **Row R, MNIST after S1:** 3.8 ms/step on 1 tile, 2.4 on 8, 2.3 on 32 (from 5.1 / 2.5 / 2.7). Reduced run's mover-list time 117 -> 71 ms.
+- **Row S, a device softmax** on `[512, 128]`, one tile (`silicon_perf::softmax_parts`): max 166 us, broadcast subtract 860, `exp` 1,036, sum 139, broadcast divide 1,478; 3.7 ms in all, against 0.23 ms on the host after a 12 ms download. `log_softmax` of MNIST's two-tile logits on the device took a step from 3.8 to 7.9 ms.
+- **Row U, MNIST with session batching (X4c)**, ms/step batched / unbatched: 1 tile 2.9 / 3.8 (card 0), 3.0 / 3.9 (card 1); 4 tiles 1.9 / 2.5, 2.0 / 2.4; 8 tiles 2.3 / 2.4, 2.1 / 2.4.
+- **Row V, MNIST once a step moves only the loss (P1a)**, batched / unbatched: 1 tile 2.8 / 3.7 (card 0), 2.8 / 3.6 (card 1); 4 tiles 1.6 / 2.0, 1.7 / 2.2; 8 tiles 1.8 / 2.2, 1.9 / 2.2.
+- **Row W, a mover's GDDR read** (`silicon_perf::mover_read_shapes`, medians of 9, 1 MiB): 256 x 4 KiB 221 us (4.8 GB/s, 0.86 us an entry); 64 x 16 KiB 55 us (19 GB/s); 16 x 64 KiB 24 us (44 GB/s). A `WAIT` entry 0.48 us.
+- **Row X, MNIST inference** (`--infer`, one tile, untrained): batch 64 0.73 ms (87,700 images/s) against 0.148 on burn-flex; batch 1,000 45.9 ms.
+- **Row Y, firmware at `opt-level` 3 instead of `s`:** `WAIT` 0.48 -> 0.31 us, a 4 KiB read 0.86 -> 0.46 us, 64 KiB reads 44 -> 51 GB/s; MNIST 1 tile 2.8 -> 2.2 ms/step, 4 tiles 1.6 -> 1.4; inference 0.73 -> 0.71 ms.
+- **Row Z, an inference batch's host time** (batch 64, 0.71 ms): bias uploads 270 us, download 198, three element-wise calls 106, two matmuls 98, Burn 41, the view 21. With the biases' device copies reused: 0.61 ms.
+- **Row AB, a role runner's push rate** (`silicon_perf::role_push_rate`, 4,000 NOPs on T1): 7.6 cycles a word one at a time, 3.5 in eights, 2.8 in sixteens. A 1x8x1-tile LoFi unpack 3,957 -> 1,499 cycles.
+- **Row AC, face blocks replayed:** unpack 514 -> 116 words, LoFi math 269 -> 53, HiFi4 math 653 (2,762 cycles). MNIST 2.1 ms/step on 1 tile, 1.6 on 4; inference 0.53-0.55 ms a batch (was 0.61).
+- **Row AD, HiFi4 math in loops:** 653 -> 75 words, done 2,288 cycles after its pushes; MNIST 2.0 ms/step; inference 0.45 ms a batch (about 142,000 images/s).
+- **Row AE, the `MOP` on a matmul role** (batch 64 inference, three runs): on math 0.456-0.470 ms, none 0.469-0.472; before a mover fix, on unpack 0.500 and on pack 0.528 against 0.487. Training 2.0 ms/step either way.
+- **Row AF, code layout:** a trace `CALL` added to the mover took `WAIT` 0.31 -> 0.35 us and a 4 KiB read 0.46 -> 0.52; after placing the hot path 0.29 and 0.44.
+- **Row AG, traces:** a one-layer forward replay writes 40 bytes a unit over PCIe against the capture's 5,616 (one tile). MNIST inference traced 2.59 ms a batch (input write 2.1, replay and sync 0.26, download 0.16) against 0.46 untraced.
+- **Rows AI, AJ, AK, MNIST by activation**, ms/step at 1 / 4 tiles, accuracy, inference ms a batch of 64:
+
+  | Activation | On the host (AI) | On the card (AJ, AK) |
+  |---|---|---|
+  | relu | 2.0 / 1.6, 91.96%, 0.465 | 2.0 / 1.7, 91.96%, 0.469 |
+  | leaky-relu | 6.8 / 6.1, 91.90%, 2.033 | 3.1 / 2.8, 91.90%, 0.474 |
+  | gelu | 5.6 / 4.9, 91.10%, 2.032 | 2.4 / 1.5, 91.09%, 0.695 |
+  | tanh | 4.4 / 4.0, 91.53%, 2.094 | 2.3 / 1.9, 91.53%, 0.548 |
+  | sigmoid | 5.4 / 4.9, 88.58%, 2.074 | 2.2 / 1.8, 88.58%, 0.565 |
+  | silu | 5.6 / 5.2, 90.74%, 2.032 | 2.3 / 1.8, 90.75%, 0.585 |
+  | hard-sigmoid | 5.4 / 4.9, 87.65%, 2.058 | 2.2 / 2.1, 87.65%, 0.472 |
+
+- **Row AL, transcendentals** (both cards within 2%, `silicon_perf::sfpu_transcendental_cost`, one unit, medians of 7), us a tile from 32 to 64 tiles: `exp` 9.2, `tanh` 14.1, `atan` 15.0, `acos` 17.0, `asin` 17.8, `sin` 23.3, `cos` 23.7, `tan` 28.0, `gelu` 29.5.
+- **Row AM, streaming ownership after consolidation** (against `1791060004`): traced 2048 x 2048 add 2,418.7 -> 2,260.5 us on 1 tile, 343.9 -> 325.1 on 8, 239.3 -> 228.6 on 32; fresh 64 x 64 add 18.86 -> 17.15; fresh 32-tile 256^3 matmul 239.6 -> 239.7. MNIST 1.4 ms/step on 1 tile, 0.9 on 4; the transformer 8.8 (burn-flex 4.35).
+- **Row M, host MMIO** (`silicon_perf::{pcie_l1, pcie_dram}`): stores of 4 / 16 / 32 bytes 19 / 76 / 152 MB/s into L1, 226 into GDDR; reads 5 / 19 / 38 MB/s. The card's DMA about 20 GB/s up, 27 down.
+
+#### silicon-operating-notes.md
+
+- **Matmul modes** (2026-10-11/12, card 0): the 300 to 500 LU tests under `MatmulMode::Exact` took 95-579 s (`1791758996`), 1,000x to 22,000x the fast matmul.
+- **Semaphore polling** (2026-10-10, card 0): 34.7 M polls/s on the Sync Unit window, 32.8 M on an L1 word.
+- **Whole-tile unpacks and phase order** (2026-10-26, card 1, TFLOPS): kernel alone, tiles 23.7-28.8 against faces 15.4-15.9 (F32 `B`, HiFi4, `1793037314`). Phases outer with gathers: F32 `B` 15.3 -> 13.7 and 14.9 -> 13.2, BF16 `B` 17.5 -> 18.1 and 15.3 -> 18.9 (`1793036200`, `1793036219`-`1793036229`, `1793038281`); without gathers F32 15.96 -> 19.92 and 15.50 -> 21.34, BF16 17.75 -> 23.41 and 15.51 -> 21.72 (`1793038270`).
+- **By-column code in the `GATHER` arm** (2026-11-04, card 1): ViT-Tiny 7.50-7.72 -> 7.80-7.89 ms, push cycles a word up 8-12% (`1793799184` against `1793799228`).
+- **Kernel tail of a decode product** (2026-10-17, card 0, `1792298755`): 0.23 us a `K`-tile pair + 0.5 us; `o` 15.0 us, `down`'s last block 15.3, `gate|up`'s last job 29.6. A 32-row repack 38 -> 31-33 us with its reads in flight together.
+- **Small-move entries** (2026-12-21, card 0, `1797843062`, `row_moves_per_face_row`): face-row write in a record 325 cycles, the record 2,200, whole-tile-row form 255 a write, plain 64-byte `WRITE` 426, `SELECT_ROWS` read 220.
+- **SFPU kinds** (2026-10-19, card 0): `SUB_EXP` of 16 tiles on one unit 153.3 us against `MUL` 21.7 (`1792424868`, `1792424899`); row-limited 15.0 against 13.5 (`1792425322`, `1792424459`). Row-limited `DIV` 29.4-29.6 us over 16 tiles whatever the divisor.
+- **Prefetch stalls** (2026-10-20, card 0, `1792468449`): a 128-tile prefetch at cap 8 on its own transaction ID stalled 0 times; a plain gather at cap 1 stalled 127.
+- **Reset orders and the next exchange** (2026-12-20): two calls in either order stall 6 of 6 (`1797744325`-`1797745488`); one call 8 of 8 right (`1797744407`-`1797745977`); two pairs of calls 2 of 2 (`1797744810`, `1797745902`).
+- **A window retargeted by another card's reset** (2026-12-19, reads through one held window for 60 s): unclaimed 34,009 of 56,325 reads wrong after 23.78 s; claimed 0 of 56,300 and 0 of 56,314.
+- **Opening a card** (2026-10-29, card 0, `strace`): map BAR4 twice 116 + 115 ms, busy settle 72, hugepage 52, idle settle 36, unmap 182 + 190; 0.76 s of a 0.79 s gate.
+- **Sender list as a ring** (2026-12-18, cards 0 and 1, `1797634396`): 4 slots, 15 refills, E1 stalled 18.3 us / 0; with a 2 ms host delay 4.8 / 4.4 us; 2,000 exchanges in 307 slots, 11 refills, 50 entries ahead, no stall.
+- **SSD wake** (2026-12-18, host): 16 cold 4 KiB reads 1.75 ms back to back, 5.0 after 10 ms idle, 7.9 after 120. Qwen4 host inputs 6.4 ms a profiled step at 8,192 tokens against 0.08 warm (`1797559068`, `1797559458`, `1797559702`). Four layers, cold / warm rows: 9.86 / 8.68 ms at 64 positions, 12.01 / 11.61 after 8,000 tokens (`1797564394`, `1797559348`). A cold 8,192-token prompt's 131,072 rows: first of 32 chunks after 31-51 ms with four threads by quarters, 14-16 ms in chunk order with 16; all after 295 ms.
+- **Unpack aiming** (2026-12-22, card 0, `1797901341`, T0 cycles a tile): kernel 4 window by counters 306.1, by configuration 799.5; shift 1 by counters 114.2, replayed 62.8, retired each time 214.1, by configuration 272.1; whole tile 75.2 (configuration), 51.5 (counters).
+- **Unpack tileize** (2026-12-22, card 0, `1797901747`, cycles a tile): FP32 57.0 against 57.0 plain, BF16 56.1 against 40.6.
+- **Pack row orders** (2026-12-22, card 0, `1797907341`-`1797907353`, cycles a tile): plain 186.0, face order from a row-major block 109.2, untilize 218.6.
+- **Capture spread** (2026-12-16): Qwen4's four-layer chunk and Inkling's `Chunk{c:8,len:4096}` (238,864 B) refused unspread, fit spread (`1797382910`, `1797384041`, `1797393718`); spreading every capture costs Qwen4's decode 0.58%.
+- **Late clears** (2026-12-25, card 0, `1798175327`, `1798175328`): with the clear restored and `SFPNOP`s before it, 0 datums lost at 850, 1,376-1,472 of 6,144 at 900, all from 1,250. Before the fix 63 of 147 BFP8 weights differed between two builds of SmolLM2-1.7B (`1798166868`).
+- **Qwen4 exact products** (2026-12-05): `TT_EXACT_MATMUL=1` timed out at 3,000 s with 6 layers (`1796438824`, `1796441854`).
+- **Qwen4's distance from its emulation by layer** (2026-12-05, card 0, eager, 24 layers, `1796438444`): layer 0 moves the four streams by about 9.5e-4 relative, layers 1 and 3 add about 4e-5 each, then held steps at 5, 17-19 and 21-23 to 3.5e-2 by layer 24 (logits' PCC there 0.99963). The two contracts' runs have the same low positions (0.9838 / 0.9839 and 0.9710 / 0.9709).
+- **Barriers and pages** (card 1, `1793200301`): two-unit barrier 2.66 us polled, 2.59 released; credited 64-byte handoff 1.81; 4 KiB page at depth 2 9.39.
+
+#### test-tiers.md
+
+- **Simulator suite** (2026-10-29, release, binaries in sequence): 290 binaries, 1,189 s. Slowest: `step209` order control 191 s, `step211` 85, `step160` 76, `step155` 58, `step56` 56, `step163` 41.
+- **Smoke run** `1793244532` (2026-10-29, card 0): 1,252 tests in 1,683 s, median 0.81 s, p10 0.76, p90 1.56. Slowest: `step168` BF16 weights 104 s, `step240` 50, `step105` 38, `step114` 26.
+
+### Retired plans: Scoreboard and failed approaches
+
+#### performance-scoreboard.md
+
+- `1795976122`, `1795976136` (2026-11-29, cards 0 and 1): a slotted ring over E1 (`silicon_bench_eth_ring`): the pull form 18.7 GB/s, the push form up to 23.2.
+- `1796875798` (2026-12-10, cards 0 and 1): Inkling 2 Mini decode, two cards, BFP8 experts, performance contract, after the full gate set with the residual and router changes of 2026-12-10: 70.04 ms a step.
+- `1796875628` (2026-12-10, card 0): the same on one card, BFP4 experts: 65.11 ms a step.
+- `1798071513` (2026-12-23, cards 0 and 1): Muse Glimmer 1.5 served (`tt-serve`), three sampled replies at once: 47.1 tokens/s together.
+- `1795711926` (2026-11-26, card 1): Inkling 2 Mini with dense MoE, BFP4 experts: top-1 92.19%, top-5 99.22% against HuggingFace, PCC 0.99969 against its emulated values (the format's own top-1 91.41%).
+- `1793129414` (2026-10-27, card 0, `38f87a6`): ResNet-18 forward, 224x224, traced, F32, every tile: 12.72 ms.
+- Qwen4-35B-A3B served over HTTP on two cards, one request each (2026-12-23, no run id): 24,576 positions 65.1 ms a token, first text 10.84 s after a 20,441-token prompt; 131,072 positions 61.8 to 65.3 ms a token (320 before the chosen-key gather).
+
+#### failed-approaches.md
+
+The rows whose run ids the log lacks, their approach and result as they were written (the table keeps a short form).
+
+- **A small pass's hyper-connection and n-gram work by the chunk path's sliced forms, from 2 rows (`TT_PROBE_SLICED`, probed on `probe/small-pass`, never merged, 2026-12-24).** Qwen4, four layers, a pass of 3 rows on card 1: 14.71 -> 15.66 ms a replay (runs 1798074456, 1798074531)
+- **Hyper-connection `down_inject` weight join (`[W_down \| W_inj]`, `[8192, 256+4]` = `[8192, 260]`, 9 tile columns; Slice 2, 2026-12-22).** Qwen4 4L decode step (`Step(9216)`, Card 0, `Numerics::Performance`) regressed `8.261 -> 8.502 ms` (**+0.241 ms, +2.9%**, runs `1797967112`/`1797967378`); `op 9` `35.7 -> 80.9 us` and `op 33` `33.0 -> 76.8 us`
+- **Muse Glimmer's one-tile-row products (4 rows, BF16 `A`, BFP8 `B`): each unit starting its reads of `A` at a tile of its own, so 72 units do not ask one channel at once.** Four layers, half the model, performance contract, card 0: a step 7.219 ms against 7.189 (`1798044041`, `1798043685`), a chunk of 960 37.51 against 37.27
+- **The same products on 120 units, not the 72-96 the deal gives them.** 7.239 against 7.211 ms a step (`1798040883`)
+- **The same products on fewer units with wider blocks (`[1, 32, 10]` and its neighbours among the candidates).** 7.168 against 7.193 ms a step (`1798044532` and its control `1798044767`): 0.3%
+- **Timing the same products' blocks with their first two chunks of `B` already in L1 (`TT_PROBE_AHEAD`'s default, never merged), as a step's read-ahead leaves them, so that `gate\|up` takes `[1, 64, 4]` (41.7 MB ahead) over `[1, 8, 7]` (11.5 MB).** Four layers, half the model, performance contract, card 0, three pairs against plain timing, ms a step: 6.517 / 6.397, 6.485 / 6.475, 6.650 / 6.687 (`1798059474` / `1798059710`, `1798068191` / `1798067867`, `1798068429` / `1798068405`). The chosen product is faster in the profile (351 -> 320 us) and the one before it slower (`o` 32 -> 52) (runs 1798060070, 1798062519)
+- **Taller blocks for a prompt chunk's products (10 or 15 of its 30 tile rows, to read the weights fewer times).** Card 0, 960 rows, BFP8, HiFi2: at best 81.5 TFLOPS (`[10, 4, 8]`, `gate\|up`) against 98.0 for `[6, 5, 9]` and 105 for the block a chunk runs; the other three products alike, 52-62 against 77-93 (`1798053394`, `1798053421`, `1798053433`, `1798053441`)
+- **F3, the writer's drain off the critical path (the next op's barrier waits for an op's writes only where it reads them; bounded 2026-11-28, re-bounded on Inkling 2026-12-09, not built).** Ceiling, % of a decode step (upper bound / pro rata): the 1.7B batch 1 0.8-1.1% / 0.6-0.9%, batched 1.2-1.6% / 0.7-1.1%, Qwen3.5-4B decode 1.9-2.2% / 0.9-1.1%; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5% (`1795884839`, `1795885871`, `1795887300`). Inkling 2 Mini, after split barriers: meter 3.2% / 1.8% (last unit), but what an early arrival saves now is 0.06-0.16 ms pro rata with the next pair's start waiting for NC, 0.45-0.59 ms (0.57-0.74%) pro rata, 1.0-1.24 upper bound, with NC's last pop un-drained and the next entry's whole control under the drain (`1796827025`; two cards `1796827487` alike)
+- **An index window in the B mover for experts dealt by expert (T5: `GATHER_INDEXED` words 5-6 `[base, zero_at]`; an id outside a card's window read `A` alone and filled `B`'s slots from zero tiles in the tile's own L1 with `op::READ_L1`, no GDDR read; the per-card id remap ops gone; `TT_TP_EXPERT_WINDOW`; **deleted 2026-12-01**, code at `335b064`/`9819c83`).** Inkling 2 Mini, BFP8 experts on two cards, `Tt`, performance contract, ABBA in one build: window 92.78 / 92.85 ms against the remap's 91.04 / 90.98 (+1.8 ms; `1796095852`, `1796096354`, `1796096858`, `1796097385`), predicted -2 to -4, kill below 1.5 ms gain. Fills in runs of up to 11 BFP8 slots (three zero tiles): BFP4 on `TtBackend` 106.91 against the remap's 105.63 (`1796098245`, bit for bit its oracle) and BFP8 on `Tt` **wrong** (top-1 7.81%, PCC 0.19, `1796099447`; per-slot fills had been right), not found before deleting. **Found 2026-12-09 (inkling-loop C7): ours, not the card's.** The three zero tiles were read whole, and `metadata` writes only their datums: their headers and slot pads held stale GDDR (zero on ttsim), which runs spanning the tiles copied into BFP8 slots 3 and 7's datums beside exponent 0, decoded through the exponent's wrap to ~2^127, NaN or `-inf` (reproduced on ttsim with the bytes soiled; `silicon-operating-notes.md`, "GDDR keeps stale bytes")
+- **Shared-input projections first, and joined as one op (inkling-loop, 2026-12-09: `burn_tt::matmul_shared`, `Session::matmul_dram_many`, `TT_SHARED_A`; branch `worktree-agent-a80c96248ba40877e`, never merged).** One card BFP4, performance contract: off 73.101 / 73.046, projections first 72.739 / 72.697 (**-0.48%**), first and joined 73.457 / 73.505 ms (**+0.56%**) (`1796838662`-`1796839537`)
+- **The MoE glue as the joined routed op's epilogue (inkling vertical slice L1, 2026-12-09: `Session::matmul_routed_epilogue`, `barriers::check_local_parts`, `TT_MOE_EPILOGUE`, gate `step314_moe_epilogue`; branch `worktree-agent-a14b0b7768a5aa8a6` at `7215044`, never merged).** Performance contract: one card BFP4 72.853 / 72.863 against 73.073 / 73.101 ms (**-0.31%**, `1796842358`-`1796842887`); two cards BFP8 78.337 / 78.417 against 78.316 / 78.340 (**+0.06%**, `1796843061`-`1796843927`)
+- **What a pass's message mixes read made once (Inkling loop 2, card B3, 2026-12-11: each looped layer's four message queries one `Param` made at `prepared()` instead of 24 `cat`s a step, and the previous pass's states stacked once a pass instead of in each of its 12 visits; branch `opt/card-b3`, `fbe8bc0`, never merged).** Bit for bit (a `cat` is a copy; tt-models' Inkling tests, card 0 step278's toy tests `1796973264`). BAAB: one card 59.590 against 59.821 ms, **-0.39%** (`1796973382`-`1796974043`); two cards -0.35% (`1796974262`-`1796975277`): ~46 `cat`s a step at ~5 us each, not B2's ~19 us an op
+- **Slice 3's cat product with every piece begun on a tile (Inkling loop 2, slice 7 item N6, 2026-12-15: `PackedRow::gap` / `tensor::pieces_gap`, the gate's second piece laid from packed row 96, the product naming `K` tile `kk` past the gap in its blocked and streamed programs; branch `opt/slice-7-killed`, `b752ac2`, never merged).** Two cards **-0.53 ms (-0.87%)** (B A A B `1797314130`-`1797315003`, with the chunk items; their decode share nil), bit for bit, tokens identical; bound after slice 6 -1.69 ms (-2.80%, `TT_PROBE_CACHE=lastcat`, `1797311883`/`1797312268`). Profile `1797315378`: the gates' cats gone (10-14 us each), `cat_matmul` 20.9 us against the plain product's 19.3
+- **A repeated copy record for the repacks that stay copies (step 3's lever 1, 2026-12-20: a copy entry's words 6 and 7 as a repeat count and two steps, so equal-shaped runs at an even step fold into one entry; host reading and a dummy plan, never built).** Sized on Qwen4's prefill once the DeltaNet repacks become views: the other repacks are 110 ops and 7,395 copy entries a 256-row chunk, whose whole entry overhead is 0.15 s a stage (243 cycles an entry), so halving it is **0.075 s a stage** (est.) (runs 1797817326)
+- **Every split reshape (`[.., k w]` to `[.., k, w]`) an alias in the element-wise graph fuser (inkling-loop C4's first version, for column-block operands).** Inkling 2 Mini decode +1.20 ms (one card, BFP4, performance contract: 79.70 -> 80.91 ms, `1796775580`-`1796776145`): the MoE glue folded as designed, but the QK L2 clips (`tt_l2_clip`, 96 entries) ran as their ops, ~+4 ms
+- **Tall blocks (10 and 15 tile rows of 30) for a 960-row chunk's products, so that each weight is read 2-3 times and not 5 (Muse Glimmer's half-model shapes, BF16 x BFP8, HiFi2, card 0, 2026-12-23).** `gate\|up` `[30,208,624]` tiles: the best tall one `[10,4,8]` 2,936 us against the measured choice `[6,5,9]`'s **2,334**; `down` `[30,312,208]`: `[10,6,6]` 1,836 against `[6,4,10]`'s ~1,170; `q\|k\|v\|gate` `[30,208,136]`: `[10,4,7]` 818 against `[6,8,6]`'s **576** (runs 1798029162)
+- **`gate\|up`'s result in BF16, not F32, into `silu_mul` (Muse Glimmer's 960-row chunk; 78 MB fewer read back a layer).** Four layers, half the model, performance contract, card 0, 2026-12-24: a chunk 34.30 ms (`1798093708`) against 34.11-34.64 before (`1798082603`, `1798068429`); `silu_mul` 423 us against 430 (`1798094025`), the product 2,329 against 2,334 (`1798085597`). Predicted ~1%
+- **Two half chunks taking turns, one's exchange crossing while the other computes (Muse Glimmer over two cards, tensor parallel, performance contract; screened 2026-12-23, never built).** Half the model, 4 layers, card 0: a chunk of 480 rows 24.86 ms, two of them **49.7 ms** against **37.28 ms** for one of 960 (+33%). The exchanges it could hide are ~12% of a chunk (~70 of 582 ms at 52 layers, by a profile's 0.68 ms each) (runs 1798027376, 1798027544)
+- **64-row (`page_tiles = 2`) MoE expert pages + strip-fused `gate/up/swiglu*wp` (Slice 5B, 2026-12-22).** Qwen4 4L Card 0 (`Numerics::Performance`, 8,192-token prompt): `C = 1,024` steady `757.3 -> 803.3 ms` (**+46.0 ms, +6.1%**, `1797980693` vs `1797971140`), `C = 2,048` `662.1 -> 669.4 ms` (**+7.3 ms, +1.1%**, `1797980868` vs `1797972155`). Trace entries grew `6.47M -> 7.12M` (1k) and `11.86M -> 12.60M` (2k). Code reverted
+- **The online attention's 10 combine steps a block merged into one kernel (fewer kernel steps a block job, Qwen4 1,024-row chunks; 2026-12-22).** **Killed on paper, never built.** Default-detail profile `1797916337` (four layers, 512-row chunks): the attention op's (op 448) math role was pushing 645.5 of 805.3 us at 439 cycles a word, so the compute was busy, not idle between steps. The fixed parts visible at step boundaries are at most 15% of the op, so a merge saves at most ~1.0-1.5 ms a four-layer 1,024-row chunk (runs 1797900339)
+- **The online attention's gather pipelined (G3): each block's keys, values and mask read during the block before it on its unit, the kernels marked with alternating halves (two batches in flight), the next block's reads at batch 5 (under `SUB_EXP`) and its values in three pieces at batches 12-14; jobs that write (a chain's or piece's last) one batch at a time; a host check that no slot's next write lands while its reader can still run (Qwen4 prefill, 2026-12-22).** **Killed.** Filed -3.0 to -4.5 ms a four-layer 1,024-row chunk, on a wrong premise. Card-timed screen (card 1, op 448, four layers, 512-row chunks, cache 512, on #200's balance): serial 619.8 us, pipelined 624.0 (**+4.3 us**, spreads 0.4-0.5%). Two batches were in flight where the layout allowed: on the busiest unit B's wait on the kernels fell 378.4 -> 346.3 us (-32), but control rose 11.5 -> 28.7, output room 57.9 -> 64.1 and B's issue 77.4 -> 82.7 (launches 136 -> 240 op-wide). Bit for bit on ttsim (step366 pipelined = serial; each slot's early write changed the bits) (runs 1797935722, 1797936015, 1797936523, 1797935868, 1797936166, 1797936672, 1797935722, 1797935868)
+- **A grouped product's pages rotated (page `p` starts at its job `p`), and read while they compute (two sets of `B` and result slots beside the held `A`); operand-reuse.md R1b, 2026-12-20.** Card 0, `1797732712`, Inkling's shapes, every product exact. Rotated: 2.118 to 2.067 ms a page at 64 units, 3.484 to 3.432 at 120. Both: 1.641 and 3.225. With larger requests and ids read once as well: 1.530 and 2.809, 0.588 ms saved at 64 units against a line of 0.69 set before the run. Rotation again at Qwen4's shapes (`1797737273`), where every page's job `j` reads the same two channels: 1.9% off a full round of 120 units on top of reading by column, against a line of 10% set before the run. A whole 256-row visit timed 2.031 ms with it against 2.274 without, which the line did not count
+- **Qwen4's grouped expert products' `B` gathers at a lower in-flight cap, to even the units' GDDR service by position (2026-12-22; screened with `TT_IN_FLIGHT_CAP`, never built).** Card 1, four layers, 1,024-row chunks of a 9,216 cache, profiled; caps 8 / 2 / 3 / 8: the chunk's 12 grouped ops 20.74 / 20.80 / 20.76 / 20.73 ms, slowest unit against the mean 1.39 / 1.21 / 1.28 / 1.40, the chunk 141.8 / 149.8 / 145.5 / 141.8 ms (`1797932984`, `1797933185`, `1797933387`, `1797933587`). Predicted -15 to -30% on the 12 ops
+- **Qwen4's grouped expert products' slot reuse waiting for the pack, not NC's write-back: `l1_footprint` modelling `GATHER_INDEXED` as the `GATHER` it expands to (and a gather's `COPY_WORDS`), so `streaming_segments` stops treating every grouped gather as landing on an older batch's scatter (2026-12-22, branch `perf/grouped-pack-waits`, deleted).** Card 1, four layers, 1,024-row chunks, profiled (`1797937458` against `1797932984`): the chunk's 12 grouped ops 20.74 to 20.32 ms (-2.0%). Their slowest unit's write-back waits 4.09 to 0.19 ms, but pack waits 0 to 2.98 and room for reads 9.66 to 10.28; the chunk's write-back waits 4.67 to 0.77. Gates passed (step305's three 4L gates, step350, step381, step383). Predicted -8 to -15%
+- **A gather's reads as one tight loop a tensor row (`record::Sink::row`, B's `planned_row`; **retried and landed 2026-11-26**, `c8ec5e5`: with the endpoints looked up once (`dm::ReadTable`) a tile read 265.9 -> 214.8 safe, 246.1 -> 181.6 `fast-reads`, [PL](performance-log.md#a-gather-row-in-one-small-loop-2026-11-26-card-0)).** 253-264 cycles a 2,112-byte tile against 260 per tile (`1794610582`, `1794610619`); its code overflowed the `profile` + `fast-reads` B image by 408 bytes
+- **Sparse sync for prefill chunks: kept barriers that only some units need replaced by waits on the units each one depends on (factor 5's sync half, `streaming-prefill.md` §1.8; never built, bounded 2026-12-19).** Qwen4 4 layers, one card, 128-row chunk, performance contract, main `88a53ca0`: `perfloop.py whatif` from each unit's measured work, 799 runs (709 sparse, 89 full kept barriers), modelled 83.8 ms against a measured 83.4 ms. Sparse barriers as waits -1.05 ms (1.3%) at a 1.81 us wait, -1.14 ms at 2.66 us; every barrier as a wait -1.24 to -1.36 ms (1.5-1.6%). Inkling 2 Mini, two cards, BFP8, 128-row chunk, same main: 9,796 runs (8,816 sparse, 979 full), modelled 857.7 ms against 852.4 measured; sparse as waits -12.7 to -14.0 ms (1.5-1.6%) (runs 1797650470, 1797651069)
+- **The aged capture pool: a capture's freed GDDR waits `POOL_AGE` = 4 placements before the capture prefers it again (aged ranges, then young, then the free lists), so an op's output stops landing on what the op before it just read and freed (a write-after-read overlap that keeps a barrier; 2026-12-21, `perf/aged-pool` 56aec07b, local, deleted).** Host plans, Qwen4 4 layers, 1,024-row chunk, cache 9,216: 73 of 635 kept barriers were only that (reuse on against off, the same ops); the pool dropped ~58 of them, chunk 144,831 -> 143,132 us planned (-1.17%), 8 layers -1.44%, capture GDDR +20 / 0 MiB. Card 0, performance contract, A/B on #163 (fb30e780): prefill 1,736.7 / 1,744.3 -> 1,749.1 / 1,741.0 ms, decode 8.940 / 8.955 -> 8.988 / 8.892 ms, tokens identical: **flat** (filed -0.7 to -1.2%, kill under -1.0%)
+- **A prompt chunk's router logits as one matmul on the Matrix Unit, `MatmulMode::Accurate`, under the performance contract from 32 rows (review fix 3, `perf/router-matmul`, 2026-12-21, deleted), in place of the SFPU's row products (`burn_tt::row_products`: x's transpose by `block copy list` and a `products gather`, ~2.6 ms a layer a 1,024-row chunk in profile `1797866606`).** Qwen4 4 layers, card 0, 8k prefill in 1,024-row chunks, blocks pinned, ABBA in one binary: SFPU 1,490.9 / 1,500.6 ms, matmul 1,568.2 / 1,568.7 (**+4.9%**); decode 8.54 / 8.56 against 8.61 / 8.62 ms (`1797894978`, `1797895148`, `1797895311`, `1797895466`). Exact enough: 0 of 1,024 rows' top-8 expert sets changed in all four layers, largest logit difference 1.2-2.1e-4 (eager probe `1797895637`)
+- **`ElementwiseMode::Matrix` for the model's light ops: `float_mul` / `float_add` on the FPU (ELWMUL / ELWADD; TF32 Src for F32, BF16 Src for BF16, HiFi4) instead of the SFPU. **Measured 2026-12-22, card 1; not adopted**.** `[1024, 4096]` on 120 units, mul and add, equal and row RHS, replay-timed, routes S M M S (benches `1797937709`, `1797937724`, `1797937741`, `1797937758`) and profiled (`1797937774` SFPU, `1797937793` Matrix). F32: Matrix +9 to +13% (~200-206 us span and ~103 us of work a unit, against the SFPU's ~146-151 and ~41-47). BF16: Matrix's result is F32 cast back, a second ~78 us op; equal shapes +10 to +23%. Only BF16 row broadcasts gain (-8.5 / -17%), because the SFPU has no BF16 row form and widens both operands first. Matrix is within step90's bound but not flex's bits (3.97-4.14 M of 4.19 M F32 elements differ).
+- **`attention_bounded`'s reads overlapped with the kernel before, each unit still reading its own keys and values (Muse Glimmer's global attention, 960 rows, BF16, performance contract, card 0, 2026-12-24).** ms at 17,280 / 66,240 / 263,040 keys: old kernel 3.17 / 11.66 / 49.11 (`1798081462`, older base) and 3.35 / 12.64 / 40.65 (three runs on `4754d1c7`, the last in doubt); overlapped 3.43 / 12.11 / 46.92 (`1798085952`) and 3.39 / 12.15 / 46.93 (`1798094379`)
+- **`attention_bounded`'s shared reads (groups of 2, 4, 8) with BFP8 keys and values (the same op and day; the BFP8 kernel is not in the tree).** One run each, alone (`1798094442`) against fours (`1798094452`): 24.84 -> 26.01 ms at 263,040 keys (+4.7%), 6.53 -> 6.82 at 66,240 (+4.4%), 2.00 -> 2.02 at 17,280 (+1.2%), 0.796 -> 0.780 at 4,800; twos and eights alike (`1798094460`, `1798094470`)
+- **`opt-level = s / z`; again 2026-12-16 for the profiling set alone (`--features profile`, to win back its room: B 36 -> 7,272 bytes free).** Mover 1.5-1.7x slower per entry, roles' push ~7x. The profiling set at `s` (two cards, B A B A against `1ec2a2e` at 3): a profiled Inkling decode step 296.9 against 272.0 ms (+9.2%), a unit read 50.8 against 24.8 us, `copy_pipeline` 93.3 against 77.2 (runs 1797407686, 1797408344, 1797410494, 1797411143, 1797409107, 1797409765, 1797411878, 1797412527)
+- **A cheaper barrier release (inkling-loop P0b, 2026-12-09; bounded, never built): the multicast's registers precomputed once a list, a stateful command buffer, no prefetch pump in the barrier waits.** Release meter (`TT_PROFILE_DETAIL=release`, profile `1796847968`, Inkling one card, BFP4): the firmware-side release a step is 1.084 ms of multicast issue (~0.36 us a barrier, mostly `registers_to` and its rects, the NIU's MMIO ~25 cycles a rect), 0.235 of acknowledgement wait, ~0.22 of poll lag; flight ~1.1 ms is the NoC's. Net of what split barriers already hide (model calibrated to their measured -2.0 ms): precomputed registers 0.56-0.70 ms a step, a stateful command buffer 0.50-0.62, no issue at all 0.72-0.91
+- **Decode's per-run sync, three variants bounded from profiles (per-run-overhead.md, 2026-12-19; nothing built): (a) sparse barriers as waits on the units each depends on, in decode; (b) the last unit to arrive releasing the barrier itself (the atomic's return value names it); (c) the roles' acks or `KERNEL_WAIT` made cheaper or deferred.** (a) perfloop's barrier what-if on the Qwen4 4-layer decode proxy (profile `1797630001`, dump `barriers-1.tsv` of `probe2-qwen4-barriers`, 258 runs, 173 sparse / 84 full kept; modelled 8.555 ms against 8.566 measured): -0.163 ms (1.9%) only if a wait cost what a release does (1.4 us); at a credited handoff's 1.81 us, ~0.06 ms (0.7%). (b) a round trip (~0.27 us) replaces a one-way flight and unit 0's ~0.06 us detect lag: slower by construction. (c) the last unit's work ends in a writer wait in 97% of Inkling runs (`1797655780`) and 100% of the Qwen4 proxy's: the kernels' tail is off the path
+- **Card-side causes for the 512-row "hangs" (2026-12-18/19; "descriptor N did not finish (last finished: 0)", unit (1, 2), Qwen4 and Inkling): program-cache bookkeeping after eviction or a refused capture; operand address / scratch churn (Q11 (a)); a list script overrunning its program slot; NC issuing on NoC0; the X6 NIU fast path; the SYS-1419 split-endpoint hang; a residency-region packer overrun; a mover restart zeroing DONE.** Every stall dump read QUEUE_DONE equal to the descriptor the host gave up on (51,746 / 63,300 / 355 / 53,394), every unit's queue drained and its coordinates intact; a `[DEBUG-hang]` loop hung with the block search on (2 of 3) and off (2 of 7); each hang came 25-56 s after `tt-smi -r` of the other card (runs 1797647419)
+- **A replay's host inputs written in one upload (`Session::write_many`, trace review item 6a, 2026-12-18), instead of one `dma_upload` a tensor.** Paired B A A B on card 0, main e566690e with and without it, performance contract: Qwen4 four layers decode 8.416 against 8.427 ms (−0.1%), 56-token prefill 143.96 against 143.73 ms (+0.2%); whole model on two cards decode 58.83 against 58.87 ms (−0.07%), prefill 1158.3 against 1158.6 ms; Inkling decode (two cards, BFP8 experts) 60.21 against 60.11 ms (+0.16%). Tokens identical (runs 1797580740, 1797582053)
+- **Qwen4 prefill Q3's wide part (the blocked delta rule's `A`, `T` and `W`/`U` products) under `MatmulMode::Accurate` (`burn_tt::accurate_matmul`, integer slices at `Fidelity::Lo`), leaf 4, instead of the fast products (compute-bound-prefill.md Q3, 2026-12-18).** Card 0, performance contract, four layers, 512-row chunks: 2,040-token prefill 4,509.6 ms against fast's 1,170 ms and 2,328 ms with no Q3 at all (1,016 tokens: 2,278 against 597 ms), decode 8.40 ms (flat). Whole model on two cards against HuggingFace at 32-row chunks: top-1 93.75% (floor 94.09%), PCC mean 0.992971, least 0.929; partings from the emulated model at 3 positions, all near ties (logit leads 0.08-0.67), against fast's 5 (one a 3.08-logit lead); prompts 1,242 against 422 ms (runs 1797602479, 1797604098, 1797601192, 1797596056, 1797597532)
+- **A planned write path for NC's row scatters (`SCATTER_ROWS` decoded once a record, each face row's request from the plan, as B's `dm::ReadPlan`), to make Qwen4's MoE combine rows written by `down` (row-layout Phase 2) cheap: screened before building, 2026-12-21.** one unit, card 0, `1797843062` (`silicon_bench_memory::row_moves_per_face_row`): NC's scattered face-row write 0.246 us (~325 cycles; the record ~2,200 a record), a 4 KiB whole-tile write ~255 cycles, B's planned face-row read 0.163 us
+
+#### profiling.md
+
+- **The profile image's cost an entry, stamping compiled in but no trace** (card 0, `step403_mover_totals::what_an_entry_costs_alone`, 2026-12-22; `1797922948`-`1797922952`): a GDDR read 216 cycles, 194 with the stamping out of the loop (two out-of-line calls); a copy 303 against 285. In a traced run those calls cost 12-18 cycles an entry more than inline code, so they were not kept. Moving the stamping's state to local data RAM alone changed nothing (`1797927018`-`1797927022`).
+- **The cost model's prior refitted with the mover's value-by-value work priced** (fitted to profile `1797911835`, Qwen4, four layers, cache 9,216): the 1,024-row chunk 149.3 ms against the card's 149.0, the decode step 9.02 against 9.02; R^2 0.954 -> 0.986 on the chunk's ops, 0.992 on the step's. Held out, 1B's change -0.87% against -0.31% measured; R1g stage 1's `deltanet.rule` +1.36 ms against +1.84 and the chunk -0.86% against -0.86%.
+
+#### dataflow-compiler.md
+
+- **H3 for mixed pairs** (2026-10-28, ttsim and card 0, `1793163275`): the phases derived from the edge formats give HiFi4's bits for every pair of FP32, BF16 and BFP8/4/2 edges, until a product overflows FP32 (operands of `1e30`), where they differ.
+- **H7, a packed weight unpacked whole** (2026-10-28, card 0, `1793160473`): `step239::whole_tile_orders_give_a_packed_weights_bits` run alone passes: the whole-tile order gives the decoded FP32 product's bits for BFP8, BFP4 and BFP2 `B`.
+
+### Retired plans: Burn conformance
+
+#### Burn conformance suites on silicon (from conformance-to-feature.md and crates/burn-tt-conformance/README.md; 2026-10-12, card 0)
+
+- `1791833700`: F32 and F16 suites, `--strict`, default (fast) matmul: 3,001 of 3,025 pass, 24 listed (19 Matrix Unit precision, 5 F64), nothing downloaded or staged.
+- `1791827110`: first run of the BF16 suites (948 + 239 tests), 2,690 s: 1,097 pass, 90 fail (22 Matrix Unit matmul, 63 BF16 resolution, 2 CTC, 2 F64, 1 `grid_sample_2d`, since fixed).
+- `1791829833`, `1791830481`: the 22 BF16 tests attributed to the matmul pass under `--accurate` with the same binary.
+- `1791827087`: the 63 attributed to BF16's resolution also fail on burn-flex in BF16 (`--reference-flex`).
+- `1791830816`: BF16 suites again, `--strict`, after the `grid_sample_2d` fix: 1,098 of 1,187 pass, 89 listed, none unexpected.
+- `1791811392`: the 15 F16 tests that time out on ttsim all pass on the card.
+- `1791725576`: the long CTC losses that time out on ttsim take 4 to 8 s on the card (400 time steps, ~40 small eager ops a step).
+
+### Retired plans: Achievements record and roadmap
+
+#### Achievements record and the roadmap
+
+**The SmolLM2-1.7B traced decode step, change by change.** Batch 1, at a 32-token prompt unless noted, bit for bit the
+step before. F32 weights until 2026-10-26, BF16 since (the reference contract).
+
+| Date | Change | ms a step | Run ID |
+|---|---|--:|---|
+| 2026-10-15 | First traced generation (13.6 tokens/s) | ~74 (74-79) | `1792082994` |
+| 2026-10-16 | Cache write as one row scatter at resident indices (`step189`) | 73.65 -> 57.21 | `1792109477` |
+| 2026-10-16 | `m = 1` products read only used rows; fused `q\|k\|v`, `gate\|up` (`step190`, `step191`) | 47.90 | `1792161623` |
+| 2026-10-16 | Element-wise ops in place; RoPE in the projection's layout (S1, S2a, `step192`) | 45.23 | `1792174499` |
+| 2026-10-16 | Three burn-fusion fusers: sigmoid, `silu_mul`, RMSNorm statistic | 43.42 | `1792186180` |
+| 2026-10-16 | RMSNorm statistic over only occupied row groups (`step196`) | 42.97 | `1792189445` |
+| 2026-10-17 | `A` read once a unit (`GATHER_A_RESIDENT`, B1, `step198`) | 41.83 | `1792209913` |
+| 2026-10-17 | In-place cache write, no whole-cache copies (D1-D4, `step199`) | 38.97 | `1792263398` |
+| 2026-10-18 | Position-major cache, streamed `K`, packed `A`, next weights prefetched | 33.02 -> 26.47 | `1792364210` |
+| 2026-10-19 | Small ops: SFPU column broadcast, row gathers by rows, packed twins | 24.04 | `1792383988` |
+| 2026-10-19 | Decode attention as one op (`Session::attention_rows`, `step209`) | 22.78 | `1792425331` |
+| 2026-10-19 | One region a job; RMSNorm statistic and `DIV` as one op (`step210`) | 22.24 | `1792432143` |
+| 2026-10-20 | Token on the card, RoPE as one op, three copies gone (`step211`-`step213`) | 20.95 | `1792444936` |
+| 2026-10-21 | L1 residency on by default (planned capture, `step217`-`step220`) | 20.07 | `1792556241` |
+| 2026-10-21 | Products scatter into readers' L1 (residency Phase 3) | 19.50 | `1792595329` |
+| 2026-10-21 | Busy prefetch on by default (only B drains the prefetch transaction ID) | 18.39 | `1792615740` |
+| 2026-10-22 | Weight stream at 2 reads in flight (`GATHER_STREAM`) | 17.27 | `1792637346` |
+| 2026-10-22 | `down` prefetched by 40 idle units | 16.87 | `1792679220` |
+| 2026-10-22 | Prefetch anchored at a unit's last product | 16.79 | `1792695341` |
+| 2026-10-26 | BF16 weight storage (`step232`-`step234`) | 12.95 | `1792990193` |
+| 2026-10-26 | BF16 stream on 96 units, 3 in flight (A5a) | 11.76 | `1793002379` |
+| 2026-10-26 | Compact 2,112-byte BF16 slots (`GATHER_B_BF16`) | 11.68 | profile `1793023409` |
+| 2026-10-26 | Barriers the data does not need pruned (S5, `step235`) | 11.59 | (card 0) |
+| 2026-10-27 | S5 merged with prefill P4 | 11.32 | (log) |
+| 2026-10-27 | RMSNorm's scale inside the norm's op | 11.18 | `1793114653` |
+| 2026-10-29 | F4a.2: a product's units read the next weights before their arrival | 10.95 | (log) |
+| 2026-10-30 | F5 `Dst` subblocks merged | 10.93 | `1793396168` |
+| 2026-11-03 | Interleaved baseline on the day | 10.96 | `1793723839` |
+| 2026-11-04 | C1: weights laid by column, one copy, 16 KiB reads | 10.06 | `1793808030` |
+| 2026-11-07 | The even deal: `gate\|up`'s columns over its prefetching units too | **9.90** | `1794024329`-`1794025917` |
+
+After it, under the performance contract: BFP8 weights 7.52 ms (2026-11-10), one tied BF16 table 7.68 (2026-11-12), a BF16
+KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
+
+- **Conformance, first full silicon pass of F32 and F16** (2026-10-12, `--strict`, card 0, `1791833700`): 3,025 tests, 3,001
+  pass, 24 listed (5 F64, 19 `precision`). BF16 (`1791830816`): 1,187 tests, 1,098 pass, 89 listed.
+- **Accurate matmul** (2026-10-12, card 0, `1791818525`, `1791818535`): error ~1e-7 of the largest entry against the fast
+  mode's 1e-3, at 19-64x the fast matmul. **Exact matmul** (2026-10-11, `1791761930`): ~0.5 us a product, 1,000-22,000x.
+- **32,768 positions** (2026-10-23, synthetic GQA models, `1792799289`): traced equal to eager.
+- **Inkling 2 Mini, two decode mixes cards together** (2026-12-10, C2r and C2s): 65.11 ms a step on one card
+  (`1796875628`), 70.04 on two (`1796875798`), performance contract.
+- **Qwen4-35B-A3B, four layers, a chunk of 1,024 rows at 131,072 positions** reading its chosen blocks (2026-12-23,
+  `1798056400`): 118 ms a replay, 374 before.
+- **Short traces stall at random** (2026-12-23, card 1, `1798042740`, `step434_wide_top_k`'s probe): replays of 1.5-3.5 ms
+  traces take 2-3 ms more, often every other one, plain sums' too; not seen under 1.5 ms.
+- **Plan fitting** (2026-12-17, profile `1797485680`): per-class costs on eight features, R^2 0.995; two held-out
+  configurations ranked as on the card, each ratio within 3.5%.

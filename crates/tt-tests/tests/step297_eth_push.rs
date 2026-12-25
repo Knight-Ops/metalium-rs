@@ -1,4 +1,4 @@
-//! Z0 (d) of `docs/proposals/zero-copy.md`: a Tensix NC writes into an
+//! The push into an Ethernet tile (`docs/guide/multi-card.md`): a Tensix NC writes into an
 //! enabled Ethernet tile's L1 and credits it, on NoC #1 -- how producers will
 //! fill an E1 ring's TX slots and ring its doorbell (`tt_isa::eth::mover::ring`).
 //! ttsim and silicon (card 0 alone: one chip, no link used, every target's E1

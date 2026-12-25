@@ -1,4 +1,4 @@
-//! The meter of a mesh trace's exchanges (`docs/plans/tensor-parallelism.md` T4 item 12):
+//! The meter of a mesh trace's exchanges (`docs/guide/multi-card.md`):
 //! what each exchange of one replay moved, and where its time went on the E1s.
 //!
 //! A capture records each exchange's transfers, pieces and bytes a sender, labelled with card

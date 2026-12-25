@@ -13,7 +13,7 @@ use crate::generate::{
 };
 
 /// How the model's products run on a card: the two phases that take all of a BFP8 weight and all of a
-/// BF16 activation but its last bit (`docs/plans/muse-glimmer.md` has what that costs in agreement).
+/// BF16 activation but its last bit (the model's README has the agreement it is held to).
 pub const FIDELITY: burn_tt::Fidelity = burn_tt::Fidelity::HiFi2;
 
 /// The shortest length [`Plan::for_context`] attends to is at least this.

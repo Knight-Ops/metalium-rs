@@ -1,5 +1,5 @@
 //! Two cards joined by their Ethernet, each its own Burn device: data-parallel training's
-//! all-reduce off the host (`docs/plans/data-parallel-training.md`, "Stage 2").
+//! all-reduce off the host (`docs/guide/multi-card.md`).
 //!
 //! **What it is.** A [`tt_kernels::mesh::Mesh`] (the tensor-parallel lane's: a session on each
 //! card, a link each way, card-to-card transfers the cards start themselves) owns both cards'
@@ -100,6 +100,8 @@ pub trait PairOps {
     /// ops spread over the units or not (`Session::set_spread_capture`).
     fn repack_programs(&mut self, spread: bool) -> Result<(), TtError>;
     fn set_spread_capture(&mut self, on: bool);
+    /// [`crate::server::Engine::set_scratch_sharing`], on both cards.
+    fn set_scratch_sharing(&mut self, on: bool);
     /// Close it: the pair's trace number.
     fn end_trace(&mut self) -> Result<u64, TtError>;
     /// Write each card's inputs, replay both cards' traces with their exchanges, wait for
@@ -137,6 +139,9 @@ struct TurnState {
     alone: bool,
     /// Card 0's thread holds both cards, or waits to.
     both: bool,
+    /// Why the mesh runs nothing more (`Mesh::usable`), as the last job of both cards left it:
+    /// either card may ask, and neither reads the mesh itself for it.
+    stopped: Option<TtError>,
 }
 
 impl Turns {
@@ -189,7 +194,7 @@ struct Pair<T: Bus> {
 /// The pair, both cards held for one of its jobs ([`MeshCard::both`]).
 struct Both<'a, T: Bus> {
     pair: &'a mut Pair<T>,
-    _turn: Turn<'a>,
+    turn: Turn<'a>,
 }
 
 impl<T: Bus> Drop for Both<'_, T> {
@@ -198,6 +203,8 @@ impl<T: Bus> Drop for Both<'_, T> {
         for c in 0..2 {
             self.pair.mesh.card(c).unclaim();
         }
+        let stopped = self.pair.mesh.usable().map_err(mesh_err).err();
+        self.turn.0.set(|s| s.stopped = stopped);
     }
 }
 
@@ -246,7 +253,7 @@ impl<T: Bus> MeshCard<T> {
             // SAFETY: the pair outlives its engines (`serve_pair`); card 1's thread runs no job
             // while `turn` is held, and this one runs this job, so no other reference is live.
             pair: unsafe { &mut *self.pair },
-            _turn: turn,
+            turn,
         }
     }
 }
@@ -270,6 +277,10 @@ impl<T: Bus> DerefMut for MeshCard<T> {
 impl<T: Bus + Send> SessionSlot for MeshCard<T> {
     fn mesh_pair(&mut self) -> Option<&mut dyn PairOps> {
         Some(self)
+    }
+    fn usable(&mut self) -> Result<(), TtError> {
+        let state = self.turns.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.stopped.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -417,6 +428,13 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
                 .map_err(TtError::from)?;
         }
         Ok(())
+    }
+
+    fn set_scratch_sharing(&mut self, on: bool) {
+        let both = self.both();
+        for c in 0..2 {
+            both.pair.mesh.card(c).set_scratch_sharing(on);
+        }
     }
 
     fn set_spread_capture(&mut self, on: bool) {
@@ -1407,8 +1425,13 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
                 Ok(())
             })?;
         }
+        self.on_pair(|p| {
+            p.set_scratch_sharing(crate::trace::shares_scratch());
+            Ok(())
+        })?;
         let taken = self.capture_passes(plan, inputs, &mut f);
         let unspread = self.on_pair(|p| {
+            p.set_scratch_sharing(false);
             p.set_spread_capture(false);
             Ok(())
         });
@@ -1465,11 +1488,11 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
     fn capture_packed(
         &self,
         inputs: [&[TtTensor]; 2],
-        begin: Begin,
+        mut begin: Begin,
         f: &mut impl FnMut() -> PairStep,
     ) -> Result<Option<(PairTrace, [Vec<OutputPayload>; 2])>, TtError> {
         let donated: Vec<TtTensor> = self.state.iter().flatten().cloned().collect();
-        let (mut packed, mut spread) = (false, false);
+        let (mut packed, mut spread, mut outlived) = (false, false, 0);
         loop {
             let before = self
                 .devices
@@ -1505,6 +1528,14 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
                 server::try_run(d, move |_, ids| ids.forget_failures_since(before))?;
             }
             match e.root() {
+                TtError::Outlived { .. } if outlived < 4 => {
+                    outlived += 1;
+                    // Its plan held, and is kept under its key.
+                    if let Begin::Planned(key) = begin {
+                        begin = Begin::Cached(key);
+                    }
+                    continue;
+                }
                 TtError::ProgramsScattered { .. } if !packed => packed = true,
                 TtError::ProgramsCrowded { .. } if !spread => spread = true,
                 _ => return Err(e),

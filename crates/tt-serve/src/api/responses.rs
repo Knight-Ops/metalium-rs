@@ -53,6 +53,9 @@ fn tools(r: &Request) -> Result<(Vec<Value>, Vec<String>), ApiError> {
             ));
         }
         let mut f = json!({"name": joined(namespace, name)});
+        if t["strict"] == true {
+            f["strict"] = true.into();
+        }
         for key in ["description", "parameters"] {
             if let Some(v) = t.get(key).filter(|v| !v.is_null()) {
                 f[key] = v.clone();
@@ -247,23 +250,12 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
             ));
         }
     }
-    let format = r.text.as_ref().and_then(|t| t["format"]["type"].as_str());
-    if format.is_some_and(|f| f != "text") {
-        return Err(ApiError::unsupported(
-            "text",
-            "only a text.format of {\"type\": \"text\"} is served",
-        ));
-    }
+    let format = r.text.as_ref().map(|t| &t["format"]);
+    settings.format = json_format("text.format", format, |f| &f["schema"])?;
     let (declared, namespaces) = tools(r)?;
-    match r.tool_choice.as_ref().map(|c| (c, c.as_str())) {
-        None | Some((Value::Null, _) | (_, Some("auto"))) => settings.tools = declared,
-        Some((_, Some("none"))) => {}
-        Some((c, _)) => {
-            return Err(ApiError::unsupported(
-                "tool_choice",
-                format!("tool_choice {c}: only \"auto\" and \"none\", a call cannot be forced"),
-            ))
-        }
+    let named = |c: &Value| Some(joined(c["namespace"].as_str(), c["name"].as_str()?));
+    if let Some(choice) = tool_choice(r.tool_choice.as_ref(), named)? {
+        (settings.tools, settings.choice) = (declared, choice);
     }
     settings.one_call = r.parallel_tool_calls == Some(false);
     let effort = r.reasoning.as_ref().and_then(|v| v.get("effort"));

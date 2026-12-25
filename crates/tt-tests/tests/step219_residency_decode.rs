@@ -1,4 +1,4 @@
-//! Phase 2 of `docs/completed-plans/planned-l1-residency.md`: a planned capture keeps its graph's tensors
+//! `docs/guide/l1-residency.md`: a planned capture keeps its graph's tensors
 //! in the units' L1 between the ops that make and read them (`Session::set_residency`,
 //! `Session::begin_trace_planned`, `tt_kernels::residency::Applied`).
 //!
@@ -12,22 +12,22 @@
 //!   on: a planned capture of another graph.
 //! - **The negative control:** the plan with one resident tensor moved onto another still to be
 //!   read is refused by `Plan::check`, and, applied anyway, gives other bits than the ops run fresh.
-//! - **Never-read writes dropped** (2g): the tensors the step makes and never reads are written
+//! - **Never-read writes dropped**: the tensors the step makes and never reads are written
 //!   nowhere, bit for bit, fewer GDDR bytes written; a plan dropping a read tensor is refused.
 //! - **A product half never read:** a resident product's output tiles that no op reads are written
 //!   nowhere; a unit that made only those writes nothing, and the planned trace is bit for bit.
-//! - **A row read whole, held by two of its readers** (2f, `Rows::Held(2)`): a multiply's packed
+//! - **A row read whole, held by two of its readers** (`Rows::Held(2)`): a multiply's packed
 //!   twin, read by the one-row product on each of its units, is held by two of them; the planned
 //!   trace equals the ops run fresh bit for bit and moves fewer GDDR bytes. A reader sent to a unit
 //!   that holds nothing is refused by `Plan::check` and, applied anyway, by the rewrite.
-//! - **The region sized by its plan** (2h): the plan pass keeps no region, the planned capture
+//! - **The region sized by its plan**: the plan pass keeps no region, the planned capture
 //!   what its plan uses, under `residency::cap` (what leaves every op laid out as in the plan
 //!   pass). Bit for bit at the plan's region and at exactly the cap; 64 bytes past the cap, a
 //!   product's blocks narrow and the capture is refused by name.
 //! - **Two cards' captures on one thread:** another session's capture opened and ended while a
 //!   planned one is open leaves it as it was where each claims the thread
 //!   (`Session::claim_thread`); unclaimed, an op planning into the region is refused before it runs.
-//! - **Plans cached by key** (2h): a plan kept under its graph's key is applied in one capture,
+//! - **Plans cached by key**: a plan kept under its graph's key is applied in one capture,
 //!   bit for bit; another graph under the key is refused by name and the key forgotten. Through
 //!   Burn, a second build captures each trace once.
 //! - **Plans kept by name** (`tt_kernels::plan_store`): a later process's session applies the plan an
@@ -202,7 +202,7 @@ fn a_planned_capture_keeps_the_residual_stream_in_l1_bit_for_bit() {
     });
 }
 
-/// A plan pass only to plan (`Session::begin_trace_planning`, trace-build.md (p)), as burn-tt's
+/// A plan pass only to plan (`Session::begin_trace_planning`), as burn-tt's
 /// planned capture takes it: its plan made, its capture is not stored (no unit has a stream) and
 /// refuses a replay by name, and the planned capture after its release is the planned capture
 /// after a stored pass's release: its regions where that one's were, byte for byte, and its
@@ -390,7 +390,7 @@ fn a_planned_capture_of_another_graph_is_refused() {
 }
 
 /// `y = x + a`, `z = y * gamma`, `z @ w`: the multiply writes `z` and its packed twin, which the
-/// one-row product reads whole on each of its units (2f's row).
+/// one-row product reads whole on each of its units.
 fn into_product<T: tt_device::Transport>(
     s: &mut Session<T>,
     x: &DramTensor,
@@ -419,7 +419,7 @@ fn into_product<T: tt_device::Transport>(
     out
 }
 
-/// 2f: the packed twin the product reads whole on its units is held by two of them
+/// The packed twin the product reads whole on its units is held by two of them
 /// (`Rows::Held(2)`): bit for bit, fewer GDDR bytes than the plain trace, and the negative control
 /// -- a reader sent to a unit that holds nothing -- refused by the check and, applied anyway, by
 /// the rewrite, which finds no copy there to read: the planned capture is refused by name.
@@ -721,7 +721,7 @@ fn products_under_busy_prefetch_are_bit_for_bit() {
     });
 }
 
-/// 2h: the region is sized by the plan pass, never more than leaves every op laid out as in it
+/// The region is sized by the plan pass, never more than leaves every op laid out as in it
 /// (`residency::cap`), nor than the 96 KiB ceiling. Here a product whose `K` = 2048 and whose
 /// columns outnumber its units twice over, so a narrower block is a different deal: its widest
 /// block's probe leaves 110,464 bytes of `DATA`, which is the graph's cap. The planned capture of
@@ -970,7 +970,7 @@ fn there<T: tt_device::Transport + Send, R: Send>(
     })
 }
 
-/// 2h: a plan kept under a key (`Session::begin_trace_planned_as`) is applied with no plan pass
+/// A plan kept under a key (`Session::begin_trace_planned_as`) is applied with no plan pass
 /// (`Session::begin_trace_cached`), bit for bit. **The negative controls:** another graph captured
 /// under the same key is refused by name, and the key forgotten; a graph rewired at its fourth op
 /// is refused before that op is queued, and the session runs on bit for bit.
@@ -1297,8 +1297,8 @@ fn half_read<T: tt_device::Transport>(
 
 /// A resident product's output tile that no op reads is written nowhere, so a unit whose output
 /// tiles are all in the unread half writes nothing: its streamed pair's writer section keeps only
-/// its credits, and the planned trace equals the ops run fresh, bit for bit. Found by F6.0's
-/// probe (`docs/completed-plans/dataflow-compiler.md`), where such a unit's scatter left `apply_plan`'s
+/// its credits, and the planned trace equals the ops run fresh, bit for bit. Found by a
+/// timing probe, where such a unit's scatter left `apply_plan`'s
 /// `WAIT` in NC's writer section and the capture was refused ("breaks the ownership rules").
 #[test]
 fn a_product_half_never_read_is_bit_for_bit() {
@@ -1343,7 +1343,7 @@ fn written<T: tt_device::Transport>(s: &mut Session<T>, id: tt_kernels::trace::T
     s.trace_ops(id).unwrap().iter().map(|o| o.bytes.write).sum()
 }
 
-/// 2g: the step's never-read tensors (a row's packed twin no op reads, beside its tiles) are
+/// The step's never-read tensors (a row's packed twin no op reads, beside its tiles) are
 /// written nowhere in the planned trace: bit for bit, fewer GDDR bytes written than the same plan
 /// with the drops off. The negative control: a plan dropping a tensor that is read is refused by
 /// its check and, applied anyway, by the rewrite, which finds the read; the planned capture is
@@ -1433,7 +1433,7 @@ mod ladder_support;
 
 /// Each planned trace moves fewer GDDR bytes than its plain capture, by trace key: a chunk's
 /// capture, which reuses its own GDDR on more than one unit (`TracedGenerator`,
-/// `docs/plans/long-context.md` 1.G), is planned over the reused slots (G2).
+/// `docs/guide/l1-residency.md`), is planned over the reused slots.
 fn planned_moves_less(plain: &[(String, u64)], planned: &[(String, u64)]) {
     for ((key, p), (k2, q)) in plain.iter().zip(planned) {
         assert_eq!(key, k2);
@@ -1518,7 +1518,7 @@ fn a_traced_decoder_keeps_its_planned_traces_bit_for_bit() {
         let planned_bytes = bytes(&planned);
         planned_moves_less(&plain_bytes, &planned_bytes);
         drop(planned);
-        // 2h: the plans are kept by their steps' keys, so a second build captures each trace
+        // The plans are kept by their steps' keys, so a second build captures each trace
         // once, under its plan, and generates the same, bit for bit, moving the same bytes.
         let traces = planned_bytes.len() as u64;
         assert_eq!(

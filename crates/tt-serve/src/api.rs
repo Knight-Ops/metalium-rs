@@ -2,9 +2,9 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, penalties and `min_p` other than their neutral values, a `tool_choice` that
-//! forces a call, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
-//! strings.
+//! log probabilities, penalties and `min_p` other than their neutral values, `echo`, `suffix`,
+//! `best_of`, a prompt of several strings; and, for a model whose replies cannot be held to a
+//! grammar, a `tool_choice` that forces a call and JSON modes.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -29,6 +29,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
+use crate::grammar::{Choice, Rules};
 use crate::stop::{Phase, Stop};
 use crate::stuck::{circle, Circle};
 use crate::text::{Delta, Reply, StopStrings, Text};
@@ -117,6 +118,8 @@ pub struct AppState {
     pub jobs: mpsc::Sender<Job>,
     /// The engine's cache positions: a prompt and its reply fit in them.
     pub max_len: usize,
+    /// The engine can hold a reply to its tools' schemas, or to one of its own ([`Rules`]).
+    pub chooses_again: bool,
     pub created: u64,
     pub watch: Watch,
     /// The server's end: no request is taken from [`Phase::Stopping`] on, and none goes on past
@@ -360,6 +363,10 @@ struct Settings {
     include_usage: bool,
     /// The tools declared to the model, whose calls are read.
     tools: Vec<Value>,
+    /// Whether the reply has to call.
+    choice: Choice,
+    /// The JSON schema of the reply's text.
+    format: Option<Value>,
     /// The reply ends at its first call.
     one_call: bool,
     /// The calls the conversation ends in, made again and again.
@@ -457,13 +464,107 @@ impl Common {
                 .as_ref()
                 .is_some_and(|o| o.include_usage),
             tools: Vec::new(),
+            choice: Choice::Auto,
+            format: None,
             one_call: false,
             circle: None,
         })
     }
 }
 
+/// OpenAI's `tool_choice`, `None` where no tool may be called; `named` reads a function's name in it.
+fn tool_choice(
+    given: Option<&Value>,
+    named: impl Fn(&Value) -> Option<String>,
+) -> Result<Option<Choice>, ApiError> {
+    let Some(c) = given.filter(|c| !c.is_null()) else {
+        return Ok(Some(Choice::Auto));
+    };
+    match c.as_str() {
+        Some("auto") => Ok(Some(Choice::Auto)),
+        Some("none") => Ok(None),
+        Some("required") => Ok(Some(Choice::Required)),
+        _ if c["type"] == "function" => named(c)
+            .map(|n| Some(Choice::Named(n)))
+            .ok_or_else(|| ApiError::invalid("a tool_choice of a function has its name")),
+        _ => Err(ApiError::unsupported(
+            "tool_choice",
+            format!("tool_choice {c}: \"auto\", \"none\", \"required\" or a function by name"),
+        )),
+    }
+}
+
+/// The JSON schema that an output's format asks for, `schema` being where it has one.
+fn json_format(
+    param: &'static str,
+    format: Option<&Value>,
+    schema: impl Fn(&Value) -> &Value,
+) -> Result<Option<Value>, ApiError> {
+    let Some(f) = format.filter(|f| !f.is_null()) else {
+        return Ok(None);
+    };
+    match f["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(json!({"type": "object"}))),
+        Some("json_schema") if schema(f).is_object() => Ok(Some(schema(f).clone())),
+        Some("json_schema") => Err(ApiError::invalid(format!(
+            "{param} of type json_schema has a schema"
+        ))),
+        _ => Err(ApiError::unsupported(
+            param,
+            format!(
+                "a {param} of type {}: text, json_object or json_schema",
+                f["type"]
+            ),
+        )),
+    }
+}
+
 impl Settings {
+    /// What the reply after `prompt` is held to: valid calls where it has tools, a call where it must make
+    /// one, JSON where that was asked for. `None` where nothing was asked that the engine cannot promise.
+    fn rules(&self, state: &AppState, prompt: &[u32]) -> Result<Option<Rules>, ApiError> {
+        let must = self.choice != Choice::Auto;
+        let param = match must {
+            true => "tool_choice",
+            false => "response_format",
+        };
+        let asked = must || self.format.is_some();
+        if self.tools.is_empty() && !asked {
+            return Ok(None);
+        }
+        let made = state.text.grammars().filter(|_| state.chooses_again);
+        let made = match made {
+            None if asked => {
+                return Err(ApiError::unsupported(
+                    param,
+                    "a reply of this model cannot be held to a call or a format",
+                ))
+            }
+            None => return Ok(None),
+            Some(g) => g.map_err(|e| ApiError::server(e.to_string()))?,
+        };
+        // One function by name is one call of it.
+        let one = self.one_call || matches!(self.choice, Choice::Named(_));
+        let reasoning = state.text.reply(prompt).in_reasoning();
+        let format = self.format.as_ref();
+        match made.rules(&self.tools, &self.choice, one, reasoning, format) {
+            Ok(rules) => Ok(Some(rules)),
+            Err(e) if asked || self.strict() => Err(ApiError {
+                param: Some(if asked { param } else { "tools" }),
+                ..ApiError::invalid(e.to_string())
+            }),
+            Err(e) => {
+                eprintln!("tt-serve: a reply's calls are not held to its tools: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    fn strict(&self) -> bool {
+        self.tools.iter().any(|t| t["function"]["strict"] == true)
+    }
+
     /// What the request does not say of its sampler as the model's makers suggest it for `prompt`.
     fn suggest(&mut self, state: &AppState, prompt: &[u32]) {
         let s = state.text.suggested(prompt);
@@ -637,6 +738,7 @@ fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Runni
             });
         }
     }
+    let rules = settings.rules(state, prompt)?;
     let (tx, rx) = unbounded_channel();
     let running = state.watch.enter(prompt.len(), rx);
     let running = running.ok_or_else(|| ApiError::busy(state.watch.limits().waiting))?;
@@ -647,6 +749,7 @@ fn submit(state: &AppState, prompt: &[u32], settings: &Settings) -> Result<Runni
             max_tokens: settings.max_tokens,
             sampler: settings.sampler,
             stops: state.text.stops().to_vec(),
+            rules,
             events: tx,
         })
         .map_err(|_| ApiError::server("the engine stopped"))?;
@@ -898,26 +1001,15 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Body) -> Res
                 "tool calls are not served for this model",
             ));
         }
-        match r.tool_choice.as_ref().map(|c| (c, c.as_str())) {
-            None | Some((Value::Null, _) | (_, Some("auto"))) => settings.tools = tools,
-            // A tool that is not declared is not called.
-            Some((_, Some("none"))) => {}
-            Some((c, _)) => {
-                return Err(ApiError::unsupported(
-                    "tool_choice",
-                    format!("tool_choice {c}: only \"auto\" and \"none\", a call cannot be forced"),
-                ))
-            }
+        // A tool that is not declared is not called.
+        let named = |c: &Value| c["function"]["name"].as_str().map(str::to_owned);
+        if let Some(choice) = tool_choice(r.tool_choice.as_ref(), named)? {
+            (settings.tools, settings.choice) = (tools, choice);
         }
         settings.one_call = r.parallel_tool_calls == Some(false);
-        if let Some(f) = &r.response_format {
-            if f.get("type").and_then(Value::as_str) != Some("text") {
-                return Err(ApiError::unsupported(
-                    "response_format",
-                    "only response_format {\"type\": \"text\"} is served",
-                ));
-            }
-        }
+        settings.format = json_format("response_format", r.response_format.as_ref(), |f| {
+            &f["json_schema"]["schema"]
+        })?;
         let mut vars = Map::new();
         if let Some(e) = r.reasoning_effort.filter(|e| !e.is_null()) {
             state.text.set_effort(&e, &mut vars);

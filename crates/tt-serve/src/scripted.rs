@@ -169,6 +169,32 @@ impl Decoder for Player {
         Ok(Some(self.played(0)))
     }
 
+    /// The written reply gone on with from its next token that is allowed: a text before a call that must
+    /// come first is not said.
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        _: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        let at = position + 1 - self.prompt.get();
+        let mut reply = self.reply.borrow_mut();
+        let left = reply.get(at..).unwrap_or_default();
+        let end = self.text.stops().first().copied().unwrap_or(0);
+        let next = left.iter().position(|&t| allowed(t as usize));
+        match next {
+            Some(n) => drop(reply.drain(at..at + n)),
+            None if allowed(end as usize) => reply.truncate(at),
+            None => {
+                return Err(GenerateError::Refused(
+                    "nothing left of the written reply is what the request asks for".into(),
+                ))
+            }
+        }
+        drop(reply);
+        Ok(self.played(at))
+    }
+
     fn next(&self, token: i32, position: usize, _: Pick<'_>) -> Result<i32, GenerateError> {
         wait(1, self.pace.write);
         let mut held = self.held.borrow_mut();

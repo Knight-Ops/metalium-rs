@@ -1,6 +1,6 @@
 //! Muse Glimmer as served, at the length it is served for: a prompt that fills the caches, three
 //! facts in it asked for at its end, and what its chunks and the steps after it cost
-//! (docs/plans/muse-glimmer.md).
+//! (crates/tt-models/src/glimmer/README.md).
 //!
 //! `cargo xtask bench --release --filter glimmer_reads_a_prompt_that_fills_its_caches`, on both cards.
 //! `TT_GEN_MAX_LEN` (262144) positions, `TT_GEN_SLOTS` (4). The filler is this repository's performance log.
@@ -83,6 +83,7 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             slots: env("TT_GEN_SLOTS", m.default_slots()),
             policy: Default::default(),
             keep: None,
+            keep_host: None,
             guess: m.guesses(),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
@@ -166,10 +167,10 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                     .unwrap();
                 times.push(t.elapsed().as_secs_f64() * 1e3);
                 assert!(
-                    next.iter().all(|&t| t == next[0]),
+                    next.iter().all(|t| *t == next[0]),
                     "slots that hold the same go on alike: {next:?}"
                 );
-                reply.push(next[0]);
+                reply.extend(&next[0]);
             }
             report(
                 &format!("{name}, decode step, every slot full"),

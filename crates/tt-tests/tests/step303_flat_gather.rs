@@ -1,5 +1,5 @@
 //! `gather` in host work linear in its table and indices (`burn_tt::ops::gather_flat`;
-//! `docs/plans/serving.md`, where a sampled token on Inkling 2 Mini spent 95% of its 27 s staging
+//! before it a sampled token on Inkling 2 Mini spent 95% of its 27 s staging
 //! gathers on the host: the staged path builds `outputs x shape[dim]` addresses).
 //!
 //! The claims, against burn-flex bit for bit (values with signed zeros, infinities and NaNs, which

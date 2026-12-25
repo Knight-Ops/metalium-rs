@@ -1,4 +1,4 @@
-//! G0, the L2 graph from the capture (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G,
+//! The L2 graph from the capture (`docs/guide/traced-execution.md`,
 //! `tt_kernels::graph`): every captured op says what it is and which tensors it touches
 //! (`graph::OpDesc`, which no submission can leave out), and the graph built from those
 //! descriptions agrees, op by op, with the residency graph built from the lowered words

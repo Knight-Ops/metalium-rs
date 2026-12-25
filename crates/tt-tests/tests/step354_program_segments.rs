@@ -1,5 +1,5 @@
-//! A trace whose programs outgrow a unit's program cache (`docs/plans/compute-bound-prefill.md`
-//! Q2, `Session::set_program_segments`): the capture begins a program segment where its own
+//! A trace whose programs outgrow a unit's program cache (`docs/guide/traced-execution.md`,
+//! `Session::set_program_segments`): the capture begins a program segment where its own
 //! programs fill the unit, instead of being refused, and the trace's stream copies back, by the
 //! unit's B mover from the trace's program store in GDDR, each program it runs from there on that
 //! a replay will not have left in the cache.
@@ -618,8 +618,8 @@ fn without_the_copies_a_replay_runs_an_earlier_segment_s_programs() {
     }
 }
 
-/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`, trace-records.md
-/// T-S): each copy's `READ` names its program's piece, each piece of the stream its own `CALL`.
+/// The program store and the stream in pieces (`Session::set_trace_piece_bytes`): each copy's
+/// `READ` names its program's piece, each piece of the stream its own `CALL`.
 /// The replays are still the eager ops, bit for bit.
 #[test]
 fn in_pieces_the_trace_still_replays_as_the_eager_ops() {

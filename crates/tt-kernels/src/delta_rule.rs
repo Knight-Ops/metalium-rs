@@ -1,7 +1,7 @@
 //! The Gated DeltaNet's delta rule for a decode step's token or a prompt chunk's tokens, as one
 //! op: each value head's recurrent state read into L1 once, carried through the rule's six steps
-//! for every token in order there, and written back once (`docs/plans/qwen4-loop.md` section
-//! 6.4, slice A).
+//! for every token in order there, and written back once (Qwen4's and Qwen3.5's
+//! Gated DeltaNet).
 //!
 //! For value head `h` with state `S` (`[kd, vd]` F32), its key head's `q` and `k` (`[kd]`), its
 //! `v` (`[vd]`), decay `a` and write strength `b`, the op is the composition

@@ -635,7 +635,7 @@ impl NgramRows for NgramTable {
 const RAM_HEADROOM: u64 = 8 << 30;
 
 /// The host's available memory (`MemAvailable`), if `/proc/meminfo` says.
-fn available_memory() -> Option<u64> {
+pub fn available_memory() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;

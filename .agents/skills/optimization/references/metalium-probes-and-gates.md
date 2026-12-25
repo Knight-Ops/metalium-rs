@@ -12,7 +12,7 @@ Run the built-in roofline estimator (stdlib-only) to compute theoretical floors 
 python3 crates/tt-models/reference/roofline.py
 ```
 
-Key Blackhole p150a reference ceilings (verify current measured numbers in `docs/learnings/performance-scoreboard.md`):
+Key Blackhole p150a reference ceilings (current measured numbers are in `docs/learnings/performance-scoreboard.md`):
 - **GDDR6 card bandwidth:** 512 GB/s peak (8 × 64 GB/s channels); ~488 GB/s measured streaming read ceiling.
 - **NoC link:** 86.4 GB/s per NIU per direction (64 B/cycle @ 1350 MHz).
 - **Matrix Unit (120 Tensix tiles @ 1350 MHz):** 166 TFLOPS (HiFi4), 332 TFLOPS (HiFi2), 664 TFLOPS (LoFi).
@@ -43,7 +43,7 @@ cargo xtask profile op latest <index|label> --trace Step     # one op in full
 cargo xtask profile rows latest skew --trace Step --where index=9 --sort work_us   # any file, filtered
 ```
 Use these before `awk` or Python: they name the columns, say when a trace was timed only in part, and never read a missing
-column as 0. `--tsv` gives plain rows for a script. More: `docs/learnings/profiling.md`, "Start here".
+column as 0. `--tsv` gives plain rows for a script. More: `docs/learnings/profiling.md`.
 
 ### Detail Levels (`TT_PROFILE_DETAIL`)
 - **Default (`ops`):** Produces `summary.md`, `ops.tsv`, and `trace.json`. Splits each op span into barrier, kernels, control, stream/section fetches, waits, and inferred data movement, plus card-wide GDDR read rates in `READ_BINS` bins. Uses rotating stamp windows (`dm::TRACE_WINDOW`) for long traces.
@@ -99,34 +99,14 @@ real cache and chunk (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`), where a whole-model ru
 - **It screens a change and never replaces the whole model's number.** A few layers' programs fit a unit's program cache
   where the whole model's are paged or refused, and they leave L1 and GDDR the whole model does not. Inkling's looped
   layers also take messages that its first six do not.
-- **How good it is** (8,192-token prefill, 128-row chunks, two cards, one run each, 2026-12-19):
+- **How good it is:** checked against whole-model 8,192-token prefills, a screen was 8-10% low for Inkling and 11% high for
+  Qwen4, and its *saving* for one Inkling change was within 5% in seconds. So use it to rank changes worth 5% or more of a
+  prefill, compare **seconds saved** rather than percentages, and take no absolute time from it.
+- **Do not use its decode split:** the differences between prefixes are a few ms, the size of the steps' noise.
 
-  | | Projected | Whole model | Off |
-  |---|--:|--:|--:|
-  | Inkling, before R0 (`1797718455`) | 46.21 s | 50.06 s | -7.7% |
-  | Inkling, R0 (`1797718925`) | 38.11 s | 42.34 s | -10.0% |
-  | Inkling, R0's saving | 8.10 s (-17.5%) | 7.72 s (-15.4%) | 5% in seconds |
-  | Qwen4 (`1797719367`) | 53.22 s | 47.76 s | **+11.4%**, not explained |
+## 5. Verification Gates Before Landing
 
-  So rank changes worth 5% or more of a prefill with it, compare **seconds saved** rather than percentages, and take no
-  absolute time from it. Only Inkling's saving has been checked against the whole model.
-- **Do not use its decode split.** Qwen4's two cards projected 66.5 and 84.7 ms a step from the same run: the differences
-  between prefixes are a few ms and the steps' noise is of that order.
-
-## 5. Mandatory Verification Gates Before Landing
-
-Choose every gate touched by your change:
-
-```bash
-# Formatting, lints, workspace tests, and boundary checks
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test --workspace --features tt-tests/silicon --no-run
-cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
-cargo xtask check-no-sim-in-ship
-cargo xtask check-no-flex-in-backend
-```
+The formatting, clippy, workspace-test and ship checks every change needs are in `AGENTS.md`, "Build and check".
 
 Layer-specific required gates:
 - **Any firmware change (`crates/tt-firmware`):**
@@ -145,8 +125,7 @@ Layer-specific required gates:
 - **Arithmetic, routing, or execution-order changes:**
   - Training regression on card 0: `cargo xtask silicon --release --device 0 --filter step12_mnist`
   - Smoke suite: `cargo xtask silicon --smoke --release --device 0`
-- **`tt-kernels` changes** (in scope for tactical cards and approved slices, owner 2026-12-11; `tt-isa` and
-  `tt-firmware` are not):
+- **`tt-kernels` changes:**
   - `cargo test -p tt-kernels --lib`.
   - Every ttsim gate in `crates/tt-tests/tests` that exercises what changed, found with Scryer's `find_references` on
     each changed function (or its name grepped there): `cargo test -p tt-tests --test <gate>`.
@@ -154,11 +133,9 @@ Layer-specific required gates:
     layout, or the path it replaces), with a negative control (a `#[doc(hidden)]` probe) the gate is shown to catch.
   - If `mover.rs` changed: step172/step173 (above). Barrier, graph-join or scheduler changes: the workload's own
     silicon gate on card 0 as well, before any timing.
-  - The silicon clippy build (`cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings`;
-    the commit hooks run it).
 - **Burn op/routing changes (`crates/burn-tt`):**
   - `cargo xtask conformance --release` (must match `crates/burn-tt-conformance/expected-failures.toml`).
-- **Generated files:** Never hand-edit; regenerate via `cargo xtask gen-cfg|gen-isa|gen-burn-ops|burn-coverage` and verify with `--check`.
+- **Generated files:** never hand-edit; regenerate via `cargo xtask gen-cfg|gen-isa|gen-burn-ops|burn-coverage` and verify with `--check`.
 - **No host fallbacks:** Verify zero unexpected intermediate downloads or host compute (only ADR 0007's declared host n-gram lookup upload is permitted).
 
 ---
@@ -170,7 +147,7 @@ Before finalizing a Regime 3 generalization, verify:
 - **ADR 0002:** Diagnostics extend `profile_mode` behind the `profile` feature with zero off-cost.
 - **ADR 0003:** Cross-op optimizations live as L1/L2 dataflow transforms, not op-specific hacks.
 - **ADR 0004:** Formats stay edge attributes (`TileFormat`), converted only at unpack/pack; no format names inside generic transforms or cost-model passes.
-- **ADR 0005 / 0006:** Deterministic Kahn semantics preserved; numeric contract explicitly named and gated.
+- **ADR 0005 / 0006 / 0008:** Deterministic; numeric contract explicitly named and gated.
 
 ---
 
@@ -185,6 +162,4 @@ Run this bundle whenever Regime 1 candidates drop below the kill line while `Roo
 5. **Barrier & L1 pressure audit:** Capture `TT_PROBE_BARRIERS=<dir>` and `TT_SPACE_REPORT=1` to confirm whether L1 caps are forcing spills or small blocks.
 6. **Firmware budget check (mandatory for any L3 co-design slice):** Run `cargo xtask fw-size` before and after any change touching `tt-firmware` or fused `.ttinsn` generation.
 
-### Runner and ledger: `scripts/perfloop.py`
-
-`python3 -I .agents/skills/optimization/scripts/perfloop.py --loop <loop dir> <command>` runs this bundle (`dossier`), ABBAs (`abba`, B A A B with the kill-line verdict), single runs, profile reductions, decode-small-ops S5's barrier what-if from a barrier dump and a profile (`whatif`, no cards), gate sets and `fw-size` for one workload described by `<loop dir>/loop.toml`, and appends every run to `<loop dir>/runs.tsv` and every dossier to `<loop dir>/dossiers.tsv`. It holds the shared card lock and resets the cards around failures. Example workload: `docs/plans/inkling-codesign-loop/` (plan: `docs/plans/inkling-codesign-loop.md`). A new workload is a new directory with its own `loop.toml`; the script stays generic.
+`scripts/perfloop.py dossier` runs this bundle; see `perfloop.md`.

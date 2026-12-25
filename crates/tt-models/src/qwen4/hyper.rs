@@ -51,7 +51,7 @@ impl<B: Backend> GroupedNorm<B> {
     ///
     /// From [`SLICED_ROWS`] rows each group is a column slice of `x`, not a reshape to
     /// `[n, t, groups, group]`: that reshape puts the groups down the rows, so a device stores
-    /// it as a repacked copy that grows with the rows (compute-bound-prefill.md, Q2: 59% of a
+    /// it as a repacked copy that grows with the rows (59% of a
     /// 128-row chunk's trace entries on four layers). Below it the reshape is the cheaper.
     pub(crate) fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [n, t, width] = x.dims();

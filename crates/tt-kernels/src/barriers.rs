@@ -1,4 +1,4 @@
-//! Which of a capture's barriers its data needs (`docs/completed-plans/decode-small-ops.md` S5): a host-only
+//! Which of a capture's barriers its data needs (`docs/guide/traced-execution.md`): a host-only
 //! analysis of the captured streams, made as a capture ends.
 //!
 //! Every captured op ends in a barrier its units arrive at, and every unit that runs the next op
@@ -405,7 +405,7 @@ pub struct Analysis {
     floor_of: Vec<Option<u32>>,
     /// Each unplaced move's floor: the latest op of every unit then ([`NONE`] for a unit that had
     /// run none), the unit that moved it at its own op. Kept once and named by the ops after it,
-    /// not merged into each of their units' dependencies (trace-build.md (b): merged, it was most
+    /// not merged into each of their units' dependencies (merged, it was most
     /// of a two-card Qwen4 build's 78 s of `Dependencies`).
     floors: Vec<Vec<u32>>,
     /// Per op `k > 0`, the class of the barrier between op `k - 1` and op `k` (index `k - 1`).
@@ -418,7 +418,7 @@ pub struct Analysis {
     /// Per op `k`, per unit `u` it ran on: whether op `k + 1`, on any unit (`u` too), touches
     /// nothing that op `k` wrote on `u` ([`unread`]). Where it does not, `u`'s writer need not
     /// drain before the next op starts: what F3 (the writer's drain off the critical path,
-    /// `docs/plans/kernel-ceiling-and-l2-graph.md` D3) could save. The last op's is `false`.
+    /// `docs/learnings/failed-approaches.md`) could save. The last op's is `false`.
     pub unread: Vec<BTreeMap<u16, bool>>,
 }
 
@@ -1300,7 +1300,7 @@ fn footprint(
 /// nothing, nor does the seam between two that meet, and their order within the op does not
 /// matter (a write's `(unit, op)` already orders whatever a read of it by the same would). A
 /// gather whose rows are chosen on the card (`matmul_grouped`'s pages) reads its whole source a
-/// page: unmerged, each of those reads walked every segment of it again (slice 9's 87x build).
+/// page: unmerged, each of those reads walked every segment of it again (an 87x slower build).
 fn coalesce(accs: &mut Vec<Access>) {
     if accs.len() < 2 {
         return;
@@ -1898,8 +1898,8 @@ fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
     })
 }
 
-/// A joined op's parts held to its moves (`docs/plans/inkling-vertical-slice.md`, the L2 half of
-/// G0b's "ordering inside one op"): one message per op of capture `c` made of ordered parts
+/// A joined op's parts held to its moves (`docs/guide/mixture-of-experts.md`,
+/// the ordering inside one op): one message per op of capture `c` made of ordered parts
 /// ([`crate::graph::OpDesc::parts`]) in which one unit reads or writes GDDR bytes that another
 /// unit of the same op writes. Nothing inside an op orders its units (a barrier ends it; its units
 /// run together), so such parts race: they need a barrier between them, as separate ops. Within
@@ -2071,7 +2071,7 @@ pub fn probe_mesh_words_local(on: bool) {
 
 static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
-/// A timing bound (`docs/completed-plans/dataflow-compiler.md` F6.4, H5): the barriers on either side of
+/// A timing bound (`docs/learnings/dataflow-compiler.md`, H5): the barriers on either side of
 /// every captured op labelled in `labels` are dropped, needed or not, so each unit runs into the
 /// op, and on into the next, as soon as its own earlier work is done: how much a pipeline of those
 /// ops could overlap with today's placement. **Timing only: the results are wrong.**
@@ -2124,8 +2124,8 @@ pub struct Pruned {
     pub entries: usize,
 }
 
-/// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/completed-plans/decode-small-ops.md`
-/// S5, A1). The ops between two kept barriers become one op (a run): every unit that ran any of
+/// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/guide/traced-execution.md`).
+/// The ops between two kept barriers become one op (a run): every unit that ran any of
 /// them arrives once, after its last, at the run's barrier; its earlier arrivals in the run go. A
 /// wait-only entry waits for the last kept barrier at or before the one it waited for (none: it
 /// goes), and stands for the runs since the unit's last count; one that stands for none goes. The
@@ -2444,7 +2444,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     Ok(out)
 }
 
-/// Today's analysis as it stood before trace-build.md (b) (2026-12-08), kept for the tests to hold
+/// The analysis as it stood before it was made cheaper, kept for the tests to hold
 /// [`analyse`] to field by field: every dependency, class, unseen tensor and unread flag.
 #[cfg(test)]
 pub(crate) mod reference {
@@ -2913,7 +2913,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 
@@ -3788,7 +3789,7 @@ mod tests {
         c
     }
 
-    /// [`analyse`] against [`reference::analyse`], today's analysis before trace-build.md (b), on
+    /// [`analyse`] against [`reference::analyse`], the analysis before it was made cheaper, on
     /// `c`: every field the same, each op's dependencies whole.
     fn same_as_reference(c: &Capture, n: usize, what: &str) {
         let at = coords(n);
@@ -3804,7 +3805,7 @@ mod tests {
         assert_eq!(a.unread, r.unread, "{what}: unread writes");
     }
 
-    /// The analysis made cheaper (trace-build.md (b)) is today's, field by field, over random
+    /// The cheaper analysis is the reference one, field by field, over random
     /// captures of every size and the sweep's shapes. Watched failing (2026-12-08) by each of: an
     /// unplaced move's floor naming the wrong unit, a class that ignores the floor, and an extent
     /// search that counts a move starting at an extent's end as reaching it.
@@ -4131,8 +4132,8 @@ mod tests {
         }
     }
 
-    /// How barrier analysis and pruning grow with a capture's ops, by stage (startup-cache
-    /// Phase 4, `docs/plans/trace-build.md`): host-only, so the growth of each loop is read without
+    /// How barrier analysis and pruning grow with a capture's ops, by stage
+    /// (`docs/guide/traced-execution.md`): host-only, so the growth of each loop is read without
     /// a card. A chain of ops on 120 units, each unit reading a weight of its own and the
     /// activation its own unit wrote, and every eighth op the next unit's (a barrier kept), or
     /// never (one run pruned whole); each also with one move that cannot be placed early on. `TT_SWEEP_OPS=500,1000,2000` sets the

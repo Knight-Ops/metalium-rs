@@ -1,54 +1,97 @@
 # tt-kernels
 
-Host-side Tensix kernels and everything that runs them: instruction streams for the
-three Tensix roles (unpack on T0, math on T1, pack on T2, as tt-metal's LLK splits
-them), the runner, the chip session, GDDR-resident tensors, the L1 planner, and the
-on-tile and chip-to-chip data movers. Shippable; depends on `tt-isa`, `tt-device`,
-`tt-layout`, `tt-kmd`, never on the simulator.
+Tensix kernels and everything on the host that runs them: the instruction streams for the three compute roles (unpack
+on T0, math on T1, pack on T2), the L1 planner, the chip session, tensors in GDDR, traces, and moves between chips.
+
+Shippable. Depends on `tt-isa`, `tt-device`, `tt-layout` and `tt-kmd`, never on the simulator or a firmware image: the
+caller passes the images in. `burn-tt` is its main user.
+
+```rust
+let mut s = Session::open_card(0, ROLES, TileChoice::All)?;   // resets the tiles, starts the roles
+s.enable_dram(DM_B.1, DM_NC.1)?;                              // the movers' images; GDDR ops need both
+let a = s.upload(&x, m, k)?;
+let c = s.matmul_dram(&a, &b, /* ... */)?;
+let host = s.download(&c)?;
+```
+
+How it works, by subject: [streaming dataflow](../../docs/learnings/streaming-dataflow-architecture.md) (the packet a
+GDDR op becomes), [matmul](../../docs/guide/matmul.md), [attention](../../docs/guide/attention.md), [storage
+formats](../../docs/guide/storage-formats.md), [traced execution](../../docs/guide/traced-execution.md), [L1
+residency](../../docs/guide/l1-residency.md), [kernel fusion](../../docs/guide/kernel-fusion.md),
+[multi-card](../../docs/guide/multi-card.md). To add a kernel, follow [adding an
+op](../../docs/guide/adding-an-op.md).
 
 ## Modules
 
-| Module | What it holds |
+**Running work**
+
+| Module | Holds |
 |---|---|
-| `session` | `Session<T>`: owns a chip for compute. Bring-up order, per-tile reset, resident roles. `TileChoice::{Exactly, First, Count(n), All}`; `Session::open_card(index, ROLES, choice)` for silicon. `enable_dram`, `upload`/`download`/`free`, `matmul_dram`, `eltwise`, `sum_rows`. Also `matmul_on`, the reset-per-run host-staged matmul. |
-| `tensor` | `DramTensor`: row-major `[rows, cols]` FP32 stored as 32x32 tiles interleaved over the usable GDDR channels. `DramAlloc`. The GDDR matmul, element-wise and column-sum ops, built as `Work` (jobs) dealt over the session's tiles. |
-| `bf16` | `Bf16Tensor`: separate two-byte storage in 2112-byte aligned slots. Raw upload/download, native bit copies/views, device ties-even narrowing and SrcA/MOVA2D widening, compact packed gathers and K-block matmul with F32 accumulation. Allocation and trace holds retain the physical slot size. |
-| `bfp` | `BfpFormat::{Bfp8, Bfp4, Bfp2}` and distinct `BfpTensor`: shared exponents, native pack/unpack and packed K-block matmul. Format participates in cache keys and physical allocation/ownership. |
-| `fpu` | Opt-in 16×16 GMPOOL/GAPOOL block max/sum/mean, and BF16 window sums with F32 continuation and explicit mean divisors. General F32 reductions keep their SFPU semantics. |
-| `dm` | `DataMover`: the `dm_b` image (a pure GDDR reader) on RISCV B of one tile, or the `dm_nc` image (a pure writer) on RISCV NC. `read`/`write`, `run_list`/`submit_list`/`wait`, and `enqueue`, which checks a list as the mover will before writing it. Lists carry op records (`tt_isa::dm::record`), `KERNEL`/`LAUNCH` entries that drive the resident roles, and `PAIR` packets: a reader and a writer section joined by circular-buffer credits, one host commit. |
-| `runtime` | `Kernel` (three role programs + `Schedule`), `run` (stage, start, wait, collect), `Resident` (role images left running between kernels), `Profile`. |
-| `program_cache` | `ProgramCache`: the host's mirror of one tile's resident programs in `tt_isa::l1::PROGRAM_CACHE` (exact-word keys, first fit, LRU, pinned while a list names them, programs over half the region bypassed, cleared on reset). A `KERNEL` entry names each role's resident program, so one list runs kernels of any shape. `Session::program_cache_stats` gives hits, misses, uploads and evictions per tile. |
-| `l1` | The L1 planner. A kernel declares `Requirements` (buffers: scratch or circular buffers with pages and one producer/consumer; live stages; semaphores). `Requirements::plan` places them in `tt_isa::l1::DATA`, sharing bytes between buffers never live together; `check` verifies a plan independently; `Requirements::fuse` merges two kernels, unifying producer and consumer buffers. |
-| `matmul` | The Matrix Unit datapath: `Src` staging, role preludes, `Fidelity` (`Lo`, `HiFi2..4`), `SrcRoute` (`Tf32FromFp32`, `Bf16FromFp32`, `Bf16FromBf16`, `Bfp(format)`), chunk planning (`plan`, `chunk_fits`), `matmul_requirements`, `tilize_f32` / `detilize_packed`. |
-| `adc_copy` | `Session::copy_rect_adc`: exact F32 rectangular copies using unpacker XY counters and Dst (16-column boundaries). `Session::copy_planes_adc`: arbitrary nonempty F32 Y/X planes selected from `[W,Z,Y,X]` using Z/W counters and bounded staging. Both preserve raw bits and produce zero padding. |
-| `datapath` | Unpacker/packer configuration for flat FP32 runs; thread state reset. |
-| `link` | `Link`, `Mover`, `discover`: chip-to-chip moves over Ethernet with the `eth_e1` image. |
-| `shard` | `Fabric`, `Chip`: a matmul split along `N` across cabled chips, bit-identical to one chip. |
-| `sfpu` | SFPU program builders and the interpreter (`sfpu::interp`): element-wise `ops` (including exact `rem`), `scan`, `reduce`, `round`, device `sort`, `approx` (`MathMode::{Precise, Approx}`), and the `SFPLOADMACRO` schedule model `macro_sched`. |
-| `fp16` | `Fp16Tensor`: IEEE binary16 in BF16's two-byte slots, with exact SFPU casts to and from F32 and the packer's own conversion kept only as a measurement. |
-| `prng` | Seeded random on the device: the host model of the hardware stream, the tile kernels and `Session::random_*`. |
-| `atomics` | The guarded runner for mutexes and L1 atomics: bounded deadline, blocked status and host release. |
-| `mesh_trace` | Capture and replay of a trace across chips, with the Ethernet transfers replayed in capture order. |
-| `graph` | The L2 graph (G0): every captured op's `OpDesc` (what it reads and writes by allocation serial, and the tile ops it was built from), mandatory at submission; `Graph::from_records`, its edges the dataflow; `check_against` the residency graph (`TT_PROBE_L2_GRAPH=1` checks every capture); `Decisions` for the planned capture, keyed by op and tile op and held to the plan pass's layout hash. |
-| `barriers` | Which of a capture's barriers its data needs: every captured op's moves read off the streams as byte ranges of GDDR and of other tiles' L1, each barrier classed unneeded, sparse or full (`analyse`, `TT_PROBE_BARRIERS=<dir>`), and the unneeded ones dropped from the streams as the capture ends (`prune`, `Session::set_barrier_prune`). |
+| `session` | `Session<T>` owns a chip: bring-up, reset, the queue, GDDR ops, captures and replays, recovery. `TileChoice::{Exactly, First, Count, All, ..}` picks its tiles; one *unit* (three roles, two movers) runs on each |
+| `runtime` | `Kernel` (three role programs and a `Schedule`), `Resident` (roles left running between kernels) |
+| `dm` | `DataMover`: lists for the B (reader) and NC (writer) movers, checked before they are written; `check_pair` |
+| `program_cache` | the host's mirror of each tile's resident programs: exact-word keys, holds for traces, LRU |
+| `l1` | `Requirements`: a kernel declares buffers, lifetimes and semaphores, and `plan` places them; `check` verifies a plan independently |
+| `channel`, `code`, `loops`, `kind` | credits between tiles; a role program with its loops, and its fused form; element-wise op ids |
 
-A feature module adds its own `impl Session` block (`fp16`, `prng`, `mesh_trace`, `sfpu::sort`); `session.rs` keeps the core bring-up and the BF16 methods.
+**Tensors and storage**
 
-## Many tiles
+| Module | Holds |
+|---|---|
+| `tensor` | `DramTensor` (rows and columns of 32x32 tiles interleaved over the GDDR channels), `DramAlloc`, jobs, block planning and measuring |
+| `bf16`, `fp16`, `bfp` | two-byte and block-float tensors, separate types so none enters an F32 transfer by accident |
+| `index`, `block_cache`, `route` | row selects and scatters by an index on the card; a KV cache laid by block; a mixture of experts' route table |
+| `adc_copy`, `local_movement` | bit-preserving copies by the unpacker's counters, and L1 to L1 by T0 (silicon only). Explicit APIs; Burn does not route to them |
 
-BF16 narrowing is silicon-only with the pinned simulator, which refuses late
-pack mode `0x105`. Raw BF16 storage/copy, packed matmul and BF16 pooling window
-staging have simulator gates. Device conversion rounds ties-even, quiets NaNs
-while retaining sign/high payload and flushes BF16 subnormals to signed zero;
-raw storage/copies preserve every bit. See `step74`–`step78` and
-[the implementation record](../../docs/completed-plans/tensix-next-features.md).
+**Operations**
 
-A session with `TileChoice::Count(n)` or `All` runs one unit (resident roles + data
-mover) per surviving tile. A GDDR op is a set of independent jobs dealt round-robin
-over the units, each unit's work queued as one packet (B reads, the roles compute, NC
-writes); no job's arithmetic depends on where it runs, so results are the
-same bits for any tile count. Callers pick the count through `burn_tt::Topology`
-(`TT_TILES`, `tt-mnist --tiles`).
+| Module | Holds |
+|---|---|
+| `tile_op` | the tile-generic op: a domain, tile maps, a body and a deal, lowered to jobs by passes (`distribute`, `lower`, `allocate`, `channels`, `dst`, `ahead`, `reuse`, `multicast`). Matmul, reductions and the SFPU ops are built on it |
+| `matmul`, `matmul_order`, `datapath` | the Matrix Unit: `Fidelity`, `SrcRoute`, `Src` staging; accumulation order read off the instruction stream; unpacker and packer setup |
+| `sfpu` | SFPU programs and their host interpreter (`interp`): element-wise, reductions, scans, rounding, sort, top-k, chains |
+| `attention`, `attention_bounded`, `chosen_attention`, `softmax` | attention as one op, for steps, chunks and chosen keys; long softmax rows |
+| `delta_rule`, `delta_blocks`, `causal_conv` | Gated DeltaNet's recurrence and convolution |
+| `moe_fused`, `hyper_fused`, `sandwich`, `wide_top_k` | fused stages of mixture-of-experts and residual blocks; wide top-k |
+| `fpu`, `matrix_eltwise`, `prng` | opt-in reduced-precision pooling and element-wise ops; seeded random numbers |
+
+**Traces and startup**
+
+| Module | Holds |
+|---|---|
+| `trace`, `barriers`, `graph`, `residency` | the captured streams; which barriers the data needs; the graph of a capture; what stays in L1 |
+| `cache`, `shortlist`, `plan_store`, `startup` | what is kept on disk between processes; where startup time goes |
+| `profile`, `profile_mode` | device timestamps, and the profile mode ([profiling](../../docs/learnings/profiling.md)) |
+
+**Several chips**
+
+| Module | Holds |
+|---|---|
+| `link`, `mesh` | moves over Ethernet; two cards as one mesh |
+| `shard`, `mesh_trace` | `Fabric`: a matmul split along its columns over cabled chips, and its traces |
+
+`atomics` and `source_banks` are guarded runners for diagnostics. Most feature modules add their own `impl Session`
+block.
+
+## Rules
+
+- **Open a chip through `Session`.** It asks the ARC for the grid before it touches a tile, refuses a tile the chip
+  lacks, registers the driver's cleanup write, and resets cores, backend and per-thread state. Accessing a harvested
+  tile hangs the NoC and can reboot the host; state left in `Config` or `Dst` leaks into the next run.
+- **Kernels never name an address in `tt_isa::l1::DATA`.** Declare it through `l1::Requirements`. A kernel that does
+  not fit is a planning error, never an overlap.
+- **A job's result must not depend on its tile.** Ops are dealt over units, and every deal, depth and tile count must
+  give the same bits under the reference contract.
+- **Declare padding.** Tiles past a tensor's edge are undefined unless its `Pad` says otherwise. Repairing a view does
+  not change its parent's claim.
+- **State survives.** Silicon keeps `Dst`, `Config` and mailboxes between programs and processes, so set everything a
+  program reads and write whole descriptors.
+- Encoder `unwrap`s in the builders mark bugs in this crate. Failures on the device come back as `RunError` or
+  `TensorError`; after one the session restarts the tile, and earlier traces are stale (`Session::broken` if the
+  restart failed).
+- Any change to this crate's or `tt-isa`'s sources misses the measured-block and plan caches once, so the next model
+  build is slower.
+- `TT_*` variables read here are listed in [configuration](../../docs/guide/configuration.md).
 
 ## Test
 
@@ -56,84 +99,6 @@ same bits for any tile count. Callers pick the count through `burn_tt::Topology`
 cargo test -p tt-kernels
 ```
 
-Unit tests here: the L1 planner, op-record expansion against the list builders it
-replaced, job dealing over units, list batching, matmul planning. Device gates
-are in `tt-tests`; the BFP extension is covered by step92–96. The active
-inventory and silicon evidence are in `docs/completed-plans/hardware-coverage.md`.
-
-## Gotchas
-
-- **Open a chip through `Session`.** It reads the Tensix grid from the ARC before
-  touching any tile, refuses a tile the chip lacks (`SessionError::NoSuchTile`),
-  registers the driver's cleanup write, and resets each tile's cores, backend and
-  per-thread state. Skipping any of these has cost silicon runs (a fused-off tile
-  hangs the NoC; stale `Config` and `Dst` leak between runs).
-- Kernels never name L1 addresses in `tt_isa::l1::DATA`; they go through `l1`.
-  A fused kernel that does not fit is a planning error, never an overlap.
-- Encoder `unwrap`s in the builders are bugs in this crate, not caller errors. The
-  runner returns `runtime::RunError`.
-- `Topology::Cards` (via `shard`) computes on one tile per card. After
-  `Fabric::enable_resident` each chip holds a `Session` and `DramTensor`s in its
-  own GDDR, and `matmul_resident` splits output columns across the chips,
-  moving whole tile slots over Ethernet (relayed through intermediate chips when
-  a chip is not adjacent to chip 0). Operands enter and results leave through
-  chip 0, and the per-chip steps are issued one after another, not
-  concurrently. The legacy `Fabric::matmul`, which stages operands from the
-  host per matmul, remains for a fabric without resident sessions and is
-  refused on a resident one. `mesh_trace` captures and replays inference work
-  (transfers replayed in capture order); there is no all-reduce or
-  data-parallel training.
-
-## General reductions and K blocking
-
-`Session::repack` constructs a matrix from source-coordinate metadata using
-aligned B reads, local word copies and NC writes, preserving bits and parent
-padding claims. Ragged output padding is undefined. Burn uses it for general
-axis reductions and materializing non-tile-coherent views. Long column sums
-and row/column maxima preserve an unfolded accumulator across bounded chunks.
-
-Resident ordinary and supported tile-aligned batched matmuls automatically
-split K when necessary. Each output tile stays on one unit, with FP32 prior
-accumulators reloaded in product order. `set_matmul_k_block_limit` optionally
-forces a maximum K tile count; `None` restores automatic planning. Existing
-unsplit pipelining remains. `step67`/`step68` cover simulator and both-card
-execution (`1791145571`); BFP K reloads are covered separately by step94.
-Release BFP measurements are recorded in `docs/learnings/performance-log.md`.
-
-## Current extension status
-
-Inclusive min/max scans use raw F32 total ordering. Integer reductions use
-wrapping sum/product and signed min/max without F32 conversion. Hardware BF16/
-TF32 precision modes are opt-in and preserve documented Blackhole rounding
-behavior; ordinary BF16 casts retain their separate contract. Checked integer
-division/remainder is enabled and validated by step82 on both cards. See
-[the current handoff](../../docs/completed-plans/tensix-next-features.md).
-
-## Resident BFP storage
-
-After `enable_dram`, `Session::bfp_from_f32` packs an F32 `DramTensor` into
-`BfpTensor`; `bfp_to_f32` widens on device. `download_bfp` returns decoded F32,
-`download_bfp_raw` returns diagnostic physical tile images, and `free_bfp`
-preserves trace holds/deferred frees. Conversion repairs dirty input padding
-without changing a parent view's padding claim.
-
-Each 32×32 tile carries a 16-byte header and 64 exponent bytes. BFP8/4/2 image
-sizes are 1104/592/336 bytes; aligned GDDR slots are 1152/640/384 bytes. B/NC
-perform transfers only. `bfp_matmul` consumes same-format nontransposed operands
-directly, with F32 accumulation and bounded K reloads; mixed/transposed inputs
-widen on device. `copy_into_bfp` retains physical bytes and exponent groups.
-Initial execution is single-card; packed mesh transport remains deferred.
-
-Step92/94 cover independent encoding/arithmetic oracles, special values,
-ragged padding, physical sizes and changed-input replay on simulator and both
-cards. Pinned ttsim refuses direct BFP2 matmul; that arm is silicon-only. See
-[the delivered contract and validation](../../docs/completed-plans/mixed-bfp-storage.md)
-and [conversion/matmul release medians](../../docs/learnings/performance-log.md).
-
-`Session::copy_xmov` / `zeros_xmov` and `copy_bf16_xmov` / `zeros_bf16_xmov`
-are explicit single-card, bit-preserving Tensix L1 movement APIs. They support
-whole tile-row views and initialize all output padding to zero. B gathers,
-T0 moves (XMOV plus scalar tails), a T2 semaphore shell guards output ownership,
-and NC writes payloads. These APIs are silicon-only because ttsim refuses the
-memory instructions/setup. Native copy and automatic Burn routing are unchanged;
-large/ragged XMOV copies are slower end to end in the initial release benchmark.
+These run on the host: the planner, record expansion, dealing, matmul planning, SFPU programs through the interpreter,
+and golden job lists (`golden/`; re-bless with `TT_BLESS=1` only for an intended change). Gates that run kernels are
+in [`tt-tests`](../tt-tests/README.md), on ttsim and on silicon.

@@ -17,7 +17,7 @@
 //! op says what it needs of its inputs' and what it leaves in its output's
 //! ([`OpPadding`]), and the session refills edge tiles -- only those, so the
 //! cost is the perimeter, never the area -- when a need and a pad differ
-//! (`hardware-coverage.md` F0, `tt-metal-concepts-review.md` G1). Upload
+//! (`docs/learnings/tt-metal-comparison.md`, G1). Upload
 //! writes zeros.
 
 use std::collections::BTreeMap;
@@ -34,6 +34,7 @@ use tt_isa::isa::Instruction;
 use crate::dm::DmError;
 use crate::matmul::{self, Fidelity, SrcRoute, Staging};
 use crate::runtime::RunError;
+use crate::scratch::{Range, Ranges};
 
 /// Why a DRAM tensor operation failed.
 #[derive(Debug)]
@@ -120,7 +121,7 @@ pub enum Layout {
     /// Tile `t` (row-major) on channel `t % n` at slot `t / n`: every tensor's, by default.
     #[default]
     Interleaved,
-    /// A weight laid by column (`docs/plans/decode-bytes-in-flight.md` Phase C1,
+    /// A weight laid by column (`docs/guide/storage-formats.md`,
     /// [`tt_isa::dm::record::REF_BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
     /// from slot `(c / n) * rows` there, `n` the placement's channels: the chip's, or for a
     /// weight of fewer columns than the chip has channels, one channel a column
@@ -147,7 +148,7 @@ impl Layout {
     /// A weight of fewer columns than channels is laid by column too: on one channel a column
     /// ([`DramAlloc::alloc_laid`]), `rows` slots on each of `cols` channels, its bytes once. A
     /// one-row product then reads each column in large pieces where it read a tile an entry
-    /// (Inkling's message gates' `[144, 2]`-tile `D`: 288 entries an op, the loop's row N4b).
+    /// (Inkling's message gates' `[144, 2]`-tile `D`: 288 entries an op).
     pub fn for_weight(wanted: Layout, [rows, cols]: [usize; 2], n: usize) -> Layout {
         let fits = || {
             let by_column = cols.div_ceil(n).checked_mul(rows)?;
@@ -351,7 +352,7 @@ impl FreeSnapshot {
     /// until the trace's release, so it was not, or its slots would not have come back. Without
     /// that, a slot in use at a trace's end and freed and reused since would be the trace's for
     /// good, and every eager op beside live traces would leak its buffers into them
-    /// (`docs/plans/long-context.md`: an eager 32K prefill beside 13 traces filled 31 GB).
+    /// (`docs/learnings/performance-log.md`: an eager 32K prefill beside 13 traces filled 31 GB).
     pub(crate) fn was_free(&self, p: &Placement) -> bool {
         if p.serial >= self.serial {
             return true;
@@ -385,6 +386,8 @@ pub struct DramAlloc {
     serial: u64,
     /// A capture's own freed slots, while it reuses them ([`DramAlloc::start_pool`]).
     pool: Option<Pool>,
+    /// How many callers now make what outlives an open capture ([`DramAlloc::keep_past_capture`]).
+    keeping: u32,
     /// The channel the next narrow weight laid by column starts on ([`DramAlloc::alloc_laid`]):
     /// each starts where the last ended, so narrow weights spread over every channel.
     narrow_next: usize,
@@ -397,7 +400,7 @@ pub(crate) struct Suspended {
     pool: Option<Pool>,
 }
 
-/// The slots a capture's own tensors gave back during it (`docs/plans/long-context.md` 1.G):
+/// The slots a capture's own tensors gave back during it (`docs/guide/l1-residency.md`):
 /// later allocations of the capture take them first, and the trace keeps what is left of them
 /// when it ends ([`DramAlloc::take_pool`]). Kept apart from the free lists, so nothing allocated
 /// outside the capture (or after it, while the trace lives) lands in slots a replay writes.
@@ -413,7 +416,43 @@ struct Pool {
     /// Set while an upload allocates: it never takes the pool's slots, since the host writes it
     /// at once, ahead of the queued ops that may still read them.
     bypass: bool,
+    /// Other traces' scratch (`Session::set_scratch_sharing`), what is free of it now a channel, taken
+    /// before `free`: their replays write it, so nothing that outlives the capture may lie there.
+    shared: Vec<BTreeMap<u64, u64>>,
+    /// What the capture took of `shared`: its replays write that too.
+    used: Ranges,
+    /// The placements that lie in `shared` now: their places in the log, by serial.
+    borrowed: std::collections::HashMap<u64, usize>,
+    /// The allocations that never take `shared`, by their place in the log.
+    apart: std::collections::HashSet<usize>,
     exchanges: Exchanges,
+}
+
+impl Pool {
+    /// The capture's placement `serial` is given back, `at` its ranges: to the pool it came from.
+    fn give(&mut self, serial: u64, at: impl Iterator<Item = Range>) {
+        let to = match self.borrowed.remove(&serial) {
+            Some(_) => &mut self.shared,
+            None => &mut self.free,
+        };
+        at.for_each(|(i, at, bytes)| release(&mut to[i], at, bytes));
+    }
+}
+
+/// What a capture's pool held at its end ([`DramAlloc::take_pool`]).
+#[derive(Debug, Default)]
+pub(crate) struct Pooled {
+    /// Free, and the capture's own: allocated during it.
+    pub(crate) own: Ranges,
+    /// Its own as well, but another card may still read or write it when the trace ends: no other
+    /// trace's scratch.
+    pub(crate) exchanged: Vec<Range>,
+    /// What it used of other traces' scratch.
+    pub(crate) used: Ranges,
+    /// The placements still in other traces' scratch, which they outlive the capture in: serial, and place
+    /// in the log. No serial for one given back already, that the other card may yet read ([`Exchanges`]):
+    /// nobody frees it again.
+    pub(crate) outlived: Vec<(Option<u64>, usize)>,
 }
 
 /// What a capture's pool keeps of its card's exchanges with another card
@@ -441,8 +480,8 @@ struct Exchanges {
     landed: Vec<(u64, Vec<u64>, u64)>,
     /// The count when each tensor was last sent, by its serial.
     sent: std::collections::HashMap<u64, u64>,
-    /// Sent tensors given back too early to reuse: from which count, and as `landed`.
-    held: Vec<(u64, Vec<u64>, u64)>,
+    /// Sent tensors given back too early to reuse: from which count, as `landed`, and the serial.
+    held: Vec<(u64, Vec<u64>, u64, u64)>,
 }
 
 impl DramAlloc {
@@ -460,18 +499,39 @@ impl DramAlloc {
             log: None,
             serial: 0,
             pool: None,
+            keeping: 0,
             narrow_next: 0,
         }
     }
 
     /// Keep the slots of the capture's own tensors freed from now on for its later allocations
     /// ([`DramAlloc::give_to_pool`]), until [`DramAlloc::take_pool`].
+    #[cfg(test)]
     pub(crate) fn start_pool(&mut self) {
+        self.start_pool_over(&Ranges::default(), Default::default());
+    }
+
+    /// [`DramAlloc::start_pool`] with `shared` to take as well, other traces' scratch, for all the
+    /// capture's allocations but the `apart`th of its log.
+    pub(crate) fn start_pool_over(
+        &mut self,
+        shared: &Ranges,
+        apart: std::collections::HashSet<usize>,
+    ) {
+        let none = || vec![BTreeMap::new(); self.channels.len()];
+        let mut lent = none();
+        for (c, at, len) in shared.iter() {
+            lent[c].insert(at, len);
+        }
         self.pool = Some(Pool {
             from: self.serial,
-            free: vec![BTreeMap::new(); self.channels.len()],
+            free: none(),
             uploads: Default::default(),
             bypass: false,
+            shared: lent,
+            used: Ranges::default(),
+            borrowed: Default::default(),
+            apart,
             exchanges: Exchanges::default(),
         });
     }
@@ -524,10 +584,9 @@ impl DramAlloc {
             .into_iter()
             .partition::<Vec<_>, _>(|h| h.0 <= made);
         x.held = held;
-        for (_, base, bytes) in due {
-            for (f, at) in pool.free.iter_mut().zip(base) {
-                release(f, at, bytes);
-            }
+        for (_, base, bytes, serial) in due {
+            let every = base.into_iter().enumerate();
+            pool.give(serial, every.map(|(i, at)| (i, at, bytes)));
         }
     }
 
@@ -569,39 +628,51 @@ impl DramAlloc {
                 return false;
             }
             if x.made < at + 2 {
-                x.held.push((at + 2, p.base.clone(), bytes));
+                x.held.push((at + 2, p.base.clone(), bytes, p.serial));
                 return true;
             }
         }
-        for (c, &b) in p.channels.iter().zip(&p.base) {
-            let i = self
-                .channels
-                .iter()
-                .position(|k| k == c)
-                .expect("a placement's channel is the allocator's");
-            release(&mut pool.free[i], b, bytes);
-        }
+        let channels = &self.channels;
+        let at = p.channels.iter().zip(&p.base).map(|(c, &b)| {
+            let i = channels.iter().position(|k| k == c);
+            (
+                i.expect("a placement's channel is the allocator's"),
+                b,
+                bytes,
+            )
+        });
+        pool.give(p.serial, at);
         true
     }
 
-    /// Stop pooling: the slots the pool still holds, `(channel index, offset, bytes)`, which the
-    /// trace keeps until it is released ([`DramAlloc::free_ranges`]).
-    pub(crate) fn take_pool(&mut self) -> Vec<(usize, u64, u64)> {
+    /// Stop pooling: the slots the pool still holds, which the trace keeps until it is released
+    /// ([`DramAlloc::free_ranges`]).
+    pub(crate) fn take_pool(&mut self) -> Pooled {
         let Some(pool) = self.pool.take() else {
-            return Vec::new();
+            return Pooled::default();
         };
         let x = pool.exchanges;
-        let kept = x.landed.into_iter().chain(x.held);
-        let kept = kept.flat_map(|(_, base, bytes)| {
+        // One held in other traces' scratch is still borrowed: it outlives the capture.
+        let freed: std::collections::HashSet<u64> = x.held.iter().map(|h| h.3).collect();
+        let outlived = pool.borrowed.iter();
+        let outlived = outlived.map(|(s, &at)| ((!freed.contains(s)).then_some(*s), at));
+        let outlived = outlived.collect();
+        let held = x.held.into_iter();
+        let held = held.filter(|h| !pool.borrowed.contains_key(&h.3));
+        let kept = x.landed.into_iter().map(|(_, base, bytes)| (base, bytes));
+        let kept = kept.chain(held.map(|(_, base, bytes, _)| (base, bytes)));
+        let exchanged = kept.flat_map(|(base, bytes)| {
             let base = base.into_iter().enumerate();
             base.map(move |(i, at)| (i, at, bytes))
         });
-        pool.free
-            .into_iter()
-            .enumerate()
-            .flat_map(|(i, f)| f.into_iter().map(move |(at, len)| (i, at, len)))
-            .chain(kept)
-            .collect()
+        let free = pool.free.into_iter().enumerate();
+        let free = free.flat_map(|(i, f)| f.into_iter().map(move |(at, len)| (i, at, len)));
+        Pooled {
+            own: Ranges::of(free),
+            exchanged: exchanged.collect(),
+            used: pool.used,
+            outlived,
+        }
     }
 
     /// The chip's channel indices, by the channel numbers [`DramAlloc::take_pool`] gives.
@@ -610,8 +681,8 @@ impl DramAlloc {
     }
 
     /// Give back ranges [`DramAlloc::take_pool`] returned.
-    pub(crate) fn free_ranges(&mut self, ranges: &[(usize, u64, u64)]) {
-        for &(i, at, len) in ranges {
+    pub(crate) fn free_ranges(&mut self, ranges: impl IntoIterator<Item = Range>) {
+        for (i, at, len) in ranges {
             release(&mut self.free[i], at, len);
         }
     }
@@ -635,6 +706,14 @@ impl DramAlloc {
     pub(crate) fn resume(&mut self, s: Suspended) {
         self.log = s.log;
         self.pool = s.pool;
+    }
+
+    /// [`Session::keep_past_capture`](crate::session::Session::keep_past_capture).
+    pub(crate) fn keep_past_capture(&mut self, on: bool) {
+        self.keeping = match on {
+            true => self.keeping + 1,
+            false => self.keeping.saturating_sub(1),
+        };
     }
 
     /// What was allocated since [`DramAlloc::start_log`], so far.
@@ -820,19 +899,21 @@ impl DramAlloc {
                 return Ok(self.placed(base, slots, slot_bytes, tiles));
             }
         } else if let Some(pool) = self.pool.as_mut().filter(|p| !p.bypass) {
-            let found: Vec<Option<u64>> = pool
-                .free
-                .iter()
-                .map(|f| f.iter().find(|(_, &len)| len >= bytes).map(|(&at, _)| at))
-                .collect();
-            if found.iter().all(Option::is_some) {
-                let base: Vec<u64> = found.into_iter().flatten().collect();
-                for (f, &at) in pool.free.iter_mut().zip(&base) {
-                    let len = f.remove(&at).expect("found above");
-                    if len > bytes {
-                        f.insert(at + bytes, len - bytes);
-                    }
-                }
+            // Unlogged, nothing says whether it outlives the capture.
+            let place = self
+                .log
+                .as_ref()
+                .map(Vec::len)
+                .filter(|_| self.keeping == 0);
+            let place = place.filter(|k| !pool.apart.contains(k));
+            let lent = place.and_then(|k| Some((k, take_on_each(&mut pool.shared, bytes)?)));
+            if let Some((place, base)) = lent {
+                let every = base.iter().enumerate();
+                every.for_each(|(i, &at)| pool.used.add((i, at, bytes)));
+                pool.borrowed.insert(self.serial, place);
+                return Ok(self.placed(base, slots, slot_bytes, tiles));
+            }
+            if let Some(base) = take_on_each(&mut pool.free, bytes) {
                 return Ok(self.placed(base, slots, slot_bytes, tiles));
             }
         }
@@ -925,6 +1006,19 @@ impl DramAlloc {
     }
 }
 
+/// `bytes` on every channel of `free`, first fit; nothing taken unless each has room.
+fn take_on_each(free: &mut [BTreeMap<u64, u64>], bytes: u64) -> Option<Vec<u64>> {
+    let fits = |f: &BTreeMap<u64, u64>| f.iter().find(|(_, &len)| len >= bytes).map(|(&at, _)| at);
+    let base: Vec<u64> = free.iter().map(fits).collect::<Option<_>>()?;
+    for (f, &at) in free.iter_mut().zip(&base) {
+        let len = f.remove(&at).expect("found above");
+        if len > bytes {
+            f.insert(at + bytes, len - bytes);
+        }
+    }
+    Some(base)
+}
+
 fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
     let (mut at, mut len) = (at, len);
     if let Some((&p, &plen)) = free.range(..at).next_back() {
@@ -965,14 +1059,14 @@ pub enum PadNeed {
 /// An op's padding rules, as data: what it needs of each input's padding and
 /// what it leaves in its output's, from the op's algebra (`f(0) == 0` is a
 /// fact about `f`). Part of every device op's definition
-/// (`new-op-definition-of-done.md`, item 7).
+/// (`docs/guide/adding-an-op.md`, "Padding declared").
 pub trait OpPadding {
     fn requires(&self, input: usize) -> PadNeed;
     /// The output's padding, given the inputs' tensors (their pads and shapes).
     fn produces(&self, inputs: &[&DramTensor]) -> Pad;
 }
 
-/// What a tensor's 32-bit datums are (`hardware-coverage.md` D3). The device
+/// What a tensor's 32-bit datums are (`isa-coverage.md` D3). The device
 /// moves all three alike -- the FP32-coded unpack to `Dst` and pack back carry
 /// every bit pattern unchanged (`step26_sfpu_isa`'s `INT32` pass-through
 /// case) -- so the tag says only what an op may compute on.
@@ -985,7 +1079,7 @@ pub trait OpPadding {
 ///   denormal and would flush it).
 ///
 /// `Packed` is the exception: a weight stored in fewer bytes than FP32, tiles of its
-/// [`TileFormat`] in slots of that format's size (BF16, `docs/completed-plans/bf16-weight-storage.md`; or
+/// [`TileFormat`] in slots of that format's size (BF16, `docs/guide/storage-formats.md`; or
 /// BFP8/4/2), which only a product reads, as its `B` ([`SrcRoute::Tf32WithB`]); every other op
 /// refuses it by its elem. The format is the edge's (`docs/learnings/dataflow-compiler.md` §4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1389,7 +1483,7 @@ impl DramTensor {
     /// several cards keeps each card's columns in its view of one whole-width tensor, which a
     /// product writes (`Session::matmul_dram_into`) and an exchange fills
     /// (`crate::mesh::Mesh::exchange_into`): the whole row is then there, with no join op
-    /// (`docs/plans/tensor-parallelism.md` T4).
+    /// (`docs/guide/multi-card.md`).
     ///
     /// `first_col` must start a tile column and the view end at one or at this tensor's last
     /// column; the tensor must be interleaved (a tensor laid by column names its tiles by its own
@@ -1903,6 +1997,88 @@ pub fn host_packed_upload_jobs(
         .collect()
 }
 
+/// Whole tile slots moved between GDDR and host memory as they lie, header and all, so of any storage
+/// format, layout and mix of sizes: slot `k` at `host` plus the bytes of the slots before it. As
+/// [`host_dma_jobs`], a contiguous share a unit in batches of [`HOST_DMA_BATCH`]: an upload is a
+/// transfer (B brings a batch in from the host, NC writes its slots), a download a list on B. What
+/// a download brought, an upload puts back in slots of the same sizes, wherever they are. The data
+/// arena must be free of other work, as for [`host_dma_jobs`].
+pub fn host_slot_jobs(slots: &[DramRange], upload: bool, host: u64, units: usize) -> Vec<Job> {
+    use tt_isa::dm::op;
+    let mut starts = Vec::with_capacity(slots.len() + 1);
+    let mut end = 0u64;
+    for s in slots {
+        assert!(
+            s.offset() % 64 == 0 && s.len() % 64 == 0 && s.len() <= TILE_SLOT,
+            "a tile's slot: {s:?}"
+        );
+        starts.push(end);
+        end += s.len();
+    }
+    starts.push(end);
+    let len = slots.len();
+    let units = units.max(1).min(len.max(1));
+    let half = |b: usize| tt_isa::l1::DATA.base + ((b % 2) * HOST_DMA_BATCH) as u64 * TILE_SLOT;
+    (0..units)
+        .map(|u| {
+            let run = u * len / units..(u + 1) * len / units;
+            let batches: Vec<([u32; 8], Vec<[u32; 8]>)> = run
+                .clone()
+                .step_by(HOST_DMA_BATCH)
+                .enumerate()
+                .map(|(b, first)| {
+                    let last = (first + HOST_DMA_BATCH).min(run.end);
+                    let (h, l1) = (host + starts[first], half(b));
+                    let bytes = (starts[last] - starts[first]) as u32;
+                    let kind = [op::HOST_WRITE, op::HOST_READ][usize::from(upload)];
+                    let whole = [kind, h as u32, (h >> 32) as u32, 0, l1 as u32, bytes, 0, 0];
+                    let each = (first..last).map(|k| {
+                        let s = &slots[k];
+                        [
+                            [op::READ, op::WRITE][usize::from(upload)],
+                            s.channel().index() as u32,
+                            0,
+                            s.offset() as u32,
+                            (l1 + starts[k] - starts[first]) as u32,
+                            s.len() as u32,
+                            0,
+                            0,
+                        ]
+                    });
+                    (whole, each.collect())
+                })
+                .collect();
+            if upload {
+                let batches = batches.into_iter().map(|(whole, each)| TransferBatch {
+                    read: vec![whole],
+                    write: each,
+                });
+                return vec![Step::Transfer {
+                    what: "host slots upload",
+                    depth: 2,
+                    batches: batches.collect(),
+                }];
+            }
+            // Batch `b + 1` comes in while batch `b` goes out.
+            let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+            let mut entries = Vec::new();
+            let mut out = None;
+            for (whole, each) in batches {
+                entries.extend(out.take());
+                entries.extend(each);
+                entries.push(wait);
+                out = Some(whole);
+            }
+            entries.extend(out);
+            entries.push(wait);
+            vec![Step::List {
+                what: "host slots download",
+                entries,
+            }]
+        })
+        .collect()
+}
+
 /// One run of bytes [`host_bytes_upload_jobs`] writes: `len` bytes of pinned host memory at NoC
 /// address `host` to `offset` on GDDR channel `channel`, both 64-byte aligned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2297,7 +2473,7 @@ pub fn pipelining_pays(
         return false;
     };
     // Both plans decide; a smaller arena that narrowed either could change the answer
-    // (`docs/completed-plans/planned-l1-residency.md` 2h).
+    // (`docs/guide/l1-residency.md`).
     crate::l1::note_planned(crate::l1::Planned {
         top: 0,
         need: floors.get(),
@@ -2355,7 +2531,7 @@ pub fn matmul_dram(
     )
 }
 
-/// A development probe (`docs/completed-plans/decode-to-bandwidth.md` Phase 4, the bound on reading `A` once a
+/// A development probe (`docs/guide/matmul.md`, the bound on reading `A` once a
 /// product): every GDDR matmul block is gathered [`record::GATHER_A_RESIDENT`], reading only `B`.
 /// **The products are wrong** (`A`'s slots hold whatever they held); only their time means anything.
 static PROBE_SKIP_A: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2366,7 +2542,7 @@ pub fn probe_skip_a_reads(on: bool) {
     PROBE_SKIP_A.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// A development probe (`docs/plans/prefill-operand-reuse.md` P4, `silicon_probe_pair_cost`): a
+/// A development probe (`docs/guide/matmul.md`, `silicon_probe_pair_cost`): a
 /// blocked product's chunks gather nothing (a `WAIT` stands in), so its kernels compute on whatever
 /// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
 /// gathers go too, their index's read with them ([`route_gathers`], `step382`). **The products are
@@ -2445,7 +2621,7 @@ pub(crate) fn probing_skip_a() -> bool {
             && LOWERING_BATCHED.with(std::cell::Cell::get))
 }
 
-/// A development probe (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, the stream fully ahead of the
+/// A development probe (`docs/guide/matmul.md`, the stream fully ahead of the
 /// products): a product with a packed `A` gathers nothing, so it reads no `B` (its `GATHER` reads
 /// only `B`, [`record::GATHER_A_RESIDENT`]), and the session prefetches nothing. What is left of a
 /// step is its products' compute, control and barriers and the small ops: the step with its weight
@@ -2480,8 +2656,8 @@ pub(crate) fn probe_gather(
     gather
 }
 
-/// A development probe (`docs/plans/decode-bytes-in-flight.md`, roadmap Track 2 follow-ups item
-/// 2b, H11's "then" step): each one-row product's weight stream (a `GATHER` with
+/// A development probe (`docs/guide/matmul.md`, the bound of reading a weight
+/// in larger pieces): each one-row product's weight stream (a `GATHER` with
 /// [`record::GATHER_STREAM`] and `A` resident, so it reads only `B`) reads its bytes from a scratch
 /// region of their size, contiguous in one channel (unit `u`'s in channel `u % 8`, X9's layout),
 /// in plain `READ`s of this many bytes, landing in the same slots. A read ahead
@@ -2759,7 +2935,7 @@ impl std::str::FromStr for Reuse {
 
 /// Whether a GDDR product of at least two tile rows runs as `[mb, nb]` blocks of output tiles,
 /// each job streaming `K` in chunks of at most `kq` tiles and reading its `A` and `B` strips once
-/// (`tile_op::matmul::Schedule::BlockStream`, `docs/plans/prefill-operand-reuse.md`). Bit for bit the
+/// (`tile_op::matmul::Schedule::BlockStream`, `docs/guide/matmul.md`). Bit for bit the
 /// other paths: each output tile's `K` chain is the same, in the same order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlockStream {
@@ -3439,8 +3615,8 @@ pub fn split_row(
     Ok(Work { out, jobs, desc })
 }
 
-/// The most live rows a dense form carries ([`rows_to_dense`], `docs/plans/tensor-parallelism.md`
-/// T4 item 15, lever 3): at 16 a tile's rows 0..16 of faces 0 and 1 are already half its bytes,
+/// The most live rows a dense form carries ([`rows_to_dense`]):
+/// at 16 a tile's rows 0..16 of faces 0 and 1 are already half its bytes,
 /// so past it whole tiles are sent (a prompt chunk's 32 rows fill them).
 pub const DENSE_ROWS_MAX: usize = 16;
 
@@ -3520,8 +3696,8 @@ fn dense_check(t: &DramTensor, dense: &DramTensor, what: &str) -> Result<(usize,
 /// Tiles a dense move's batch takes: two shares a tile, in a staging run of at most 32 slots.
 const DENSE_GROUP: usize = 64;
 
-/// The jobs of `t`'s rows into a dense form (`docs/plans/tensor-parallelism.md` T4 item 15, lever
-/// 3): tile `kk`'s rows `0..m'` of faces 0 and 1 (two reads of `64 m'` bytes) end to end at byte
+/// The jobs of `t`'s rows into a dense form:
+/// tile `kk`'s rows `0..m'` of faces 0 and 1 (two reads of `64 m'` bytes) end to end at byte
 /// `128 m' kk` of `dense` ([`dense_at`]; one write a tile). Data movement only (B reads, NC
 /// writes, no kernel), so bit for bit; rows past `t`'s live ones are moved as they lie. A decode
 /// row's partial of `[1, 2048]` FP32, 256 KiB of whole tiles, is 8 KiB (2 slots) this way.
@@ -3787,7 +3963,7 @@ pub(crate) fn matmul_dram_limited(
 pub const PREFETCH: &str = "weight prefetch";
 
 /// What a list that reads a product's `B` ahead on a unit that runs the ops before the product
-/// is called (`docs/completed-plans/decode-to-bandwidth.md` Phase 8): its `GATHER` carries
+/// is called (`docs/guide/matmul.md`): its `GATHER` carries
 /// [`record::GATHER_PREFETCH`], so the ops' own drains leave its reads in flight, and the job's
 /// gather list ends with the `WAIT` that drains them. The capture moves it back in the unit's
 /// stream to just after the last weight-streaming product, or towards the last one the unit took
@@ -4054,7 +4230,7 @@ pub(crate) fn matmul_dram_prefetching_into(
     // The plan's block is what runs, so the arena must keep it (`matmul::plan_floor`) -- except
     // where a packed `A`'s `K` is blocked: its blocks are `packed_k_block`'s, noted where they are
     // placed (`tile_op::allocate`), and its jobs a column each, whatever the plan's width; and a smaller arena keeps `K`
-    // blocked (`docs/completed-plans/planned-l1-residency.md` 2h-i: `down` at 8192, 8960 and 14,336 laid
+    // blocked (`docs/guide/l1-residency.md`: `down` at 8192, 8960 and 14,336 laid
     // out and timed alike past the plan's floor).
     if !(reads.packed_a.is_some() && kc < kt) {
         crate::l1::note_planned(crate::l1::Planned {
@@ -4183,8 +4359,8 @@ pub(crate) fn matmul_dram_prefetching_into(
     Ok((Work { out: c, jobs, desc }, prefetching.then_some(spread)))
 }
 
-/// What the session measures of a one-tile-row product of several rows (W3 P1,
-/// `docs/plans/batched-decode.md`): whether its units pull `A` from holders, and from how many
+/// What the session measures of a one-tile-row product of several rows (a batch's,
+/// `docs/guide/matmul.md`): whether its units pull `A` from holders, and from how many
 /// ([`thin_share`]), or stream `K` in one-tile-row blocks ([`ThinChoice::Block`], review D1). Each unit reads all of such a product's `A` (its rows are every unit's), so
 /// at 32 rows `A`'s reads cost as much as the weights' (the 1.7B's batch-32 step, `A` made free,
 /// 24.06 -> 19.30 ms, `1795227763`).
@@ -4390,7 +4566,7 @@ pub fn thin_runs(
     Some(out)
 }
 
-/// X10's probe (`docs/plans/decode-bytes-in-flight.md`, "X10: evenness"): a one-row product with
+/// The even deal's probe (`docs/guide/matmul.md`): a one-row product with
 /// prefetching units and `K` whole deals its in-span columns over its own units **and** its
 /// prefetching ones ([`dealt_runs`]), each unit's share by its weight (indexed by unit, a missing
 /// weight 1; none: even). Set, it takes precedence over the session's even deal
@@ -4760,7 +4936,7 @@ impl JoinedWork {
 }
 
 /// Several routed products of one `a` (`t` rows, `1..=`[`ROUTED_ROWS_MAX`]) against matrices `bs`
-/// of one shape and format, as **one op** (`docs/plans/inkling-vertical-slice.md`): a
+/// of one shape and format, as **one op** (`docs/guide/mixture-of-experts.md`): a
 /// mixture-of-experts layer's `gate` and `up`. Product `p`'s result is the one a routed product of
 /// `a` and `bs[p]` alone makes ([`matmul_routed`], [`matmul_routed_rows`]), by its own jobs (the
 /// same tile op, schedule, `K` chains and fidelity: bit for bit, ADR 0005), each product's jobs
@@ -4925,7 +5101,7 @@ pub(crate) fn matmul_routed_joined(
     })
 }
 
-/// A **grouped** product (slice 9, `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`):
+/// A **grouped** product (`docs/guide/mixture-of-experts.md`):
 /// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
 /// by the block of `b` that `pid`'s row `p` names on the card (an `[P, 1]` I32 tensor). `Columns`:
 /// `[32, K] @ [K, block 32]`, a mixture-of-experts layer's `gate` or `up` for the page's expert,
@@ -4937,7 +5113,7 @@ pub(crate) fn matmul_routed_joined(
 /// index at or past `b`'s blocks stops the mover (`DOMAIN`) before it reads: a page of no tokens
 /// names a block the caller keeps zero, or any valid one (its rows are never read).
 ///
-/// With `skip` (`docs/plans/operand-reuse.md` R1), a page whose id is that block or past it holds
+/// With `skip` (`docs/guide/mixture-of-experts.md`), a page whose id is that block or past it holds
 /// no tokens (`route::Unused::ZeroBlock`'s id): it reads neither `A` nor `B`
 /// ([`record::GATHER_INDEXED`]'s skip word) and its rows of the result are undefined, its kernels
 /// run on what their slots hold. The last page, always unused, is still read and computed as named:
@@ -4945,7 +5121,7 @@ pub(crate) fn matmul_routed_joined(
 /// Unless `skip` is `b`'s blocks (`route::Unused::Skipped`: one card, no zero block, no pick off
 /// the card): then its id names no block and it is skipped as the others are.
 ///
-/// With `dense` (`docs/plans/row-layout.md` Phase 2), the result is not tiles but its rows laid
+/// With `dense` (`docs/guide/storage-formats.md`), the result is not tiles but its rows laid
 /// dense, as [`crate::index::dense_rows_jobs`] lays a table's (`[pages 32, ceil(N / 1024)]`
 /// slots of 1,024 datums, row `r`'s datums in order in tile row `r`'s slots), for
 /// [`crate::index::select_dense_jobs`] to pick rows from with no copy: each page's 32 rows are
@@ -5053,7 +5229,7 @@ fn grouped_runs(
     };
     // A page's blocks all on one unit, in a row, its `A` held across them
     // (`record::GATHER_A_RESIDENT`, `K` whole): the page reads its `A` once and its block once.
-    // Its blocks dealt over the units instead read its `A` once a block (slice 9's first form:
+    // Its blocks dealt over the units instead read its `A` once a block (the first form:
     // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
     // `1797668322`). Pages go to units in turn but the last ([`page_unit`]), a unit's pages one
     // after another.
@@ -5061,7 +5237,7 @@ fn grouped_runs(
     // A `B` laid by column is read by column, each of a job's columns in pieces of up to 16 KiB
     // where it read a tile a request, and the page's id once, by its first job: 0.38 (one unit
     // reading) to 0.77 (120) of a page's time at Qwen4's shapes (card 0, `1797737273`;
-    // `docs/plans/operand-reuse.md` §4.3).
+    // `docs/guide/mixture-of-experts.md`).
     // `K` whole only: a `K` block is a part of a column.
     let by_column = b.placement.layout() == Layout::ByColumn && kc == kt;
     if dense.is_some() && (out != matmul::Out::Fp32 || kc < kt) {
@@ -5192,7 +5368,7 @@ pub enum RowsWrite {
     /// The kernel packs its tiles as ever ([`matmul::PackLayout::Tiles`]); the writer writes
     /// each tile's 32 rows as their two 64-byte face rows: 64 writes a tile. What ttsim runs (it
     /// refuses the untilize), and on the card the untilize's cross-check; 64-byte writes are
-    /// slow there (`docs/plans/row-layout.md` §1).
+    /// slow there (`docs/learnings/performance-log.md`).
     FaceRows,
     /// The kernel packs a run's tile row as 32 row-major rows, the packer's untilize
     /// ([`matmul::PackLayout::Rows`]), and the writer writes each row's piece of a slot in one
@@ -5301,7 +5477,7 @@ pub(crate) fn dense_row_writes(
 /// What a grouped product's jobs ([`matmul_grouped`]) read and write, unit by unit, with the
 /// pages' ids `pid` as the card would find them: each [`record::GATHER_INDEXED`] resolved by its
 /// index (a skipped page's to nothing), each list counted as the movers expand it
-/// ([`crate::profile_mode::OpBytes`]). The host's count of `docs/plans/operand-reuse.md` R1: a capture's own count reads every index as 0.
+/// ([`crate::profile_mode::OpBytes`]). The host's count: a capture's own count reads every index as 0.
 pub(crate) fn grouped_bytes(
     jobs: &[Job],
     units: usize,
@@ -5776,7 +5952,7 @@ pub(crate) fn k_block_size(mut kc: usize, route: SrcRoute, fidelity: Fidelity) -
 /// What [`block_stream_plan`]'s model takes a unit to spend on a K-tile pair, on an output tile's
 /// reload and pack a chunk, and on a chunk's batch (its launch, credits and retire), in us; and
 /// GDDR's read rates, a card's and one unit's, in bytes a us. From card 0's sweeps
-/// (`docs/plans/prefill-operand-reuse.md`, "Measured": a `kq` sweep of a `4 x 6` block of `down`,
+/// (`docs/guide/matmul.md`; a `kq` sweep of a `4 x 6` block of `down`,
 /// `1792857249`-`1792857286`, ~3-5 us a chunk of 24 outputs; blocks of 24-64 outputs, 0.4-0.6 us a
 /// pair at HiFi4). The card's rate is what a product reading under its compute reached: shapes
 /// that asked ~400 GB/s ran slower than their compute, none of the fast ones read more than ~315.
@@ -6670,7 +6846,7 @@ pub fn product_question(
 }
 
 /// The blocks [`BlockStream::Measured`] times first, `[mb, kq, nb]` and whether `A` is pulled:
-/// re-swept for the subblocked kernel (`docs/completed-plans/dataflow-compiler.md` F5, B2;
+/// re-swept for the subblocked kernel (`docs/guide/matmul.md`;
 /// `silicon_probe_block_sweep`, card 0, 2026-10-30, `1793346207`-`1793351145`) over the four F4b
 /// shapes with an FP32, BF16 and BFP8 `B` and three model shapes (the MOSS-Image DiT's qkv and
 /// down projections at 1,024 tokens, Qwen3.5's gate at 512) with an FP32 and BF16 `B`: the fewest
@@ -6923,7 +7099,7 @@ pub(crate) fn block_stream_plan(
         m => m,
     };
     // One tile row (a batch's decode, W3) only as a gate or a sweep asks (`Fixed`): `Auto`'s model
-    // was fitted to products of several (review D1, `docs/plans/kernel-ceiling-and-l2-graph.md`).
+    // was fitted to products of several (`docs/guide/matmul.md`).
     let one_row = mt == 1 && matches!(mode, BlockStream::Fixed(_));
     if mode == BlockStream::Off || (mt < 2 && !one_row) || kt < 2 {
         return None;
@@ -7212,7 +7388,7 @@ pub(crate) fn matmul_dram_batched_limited(
             [ba.transposed, bb.transposed],
         ));
     }
-    // Each product as 2-D blocks with `K` streamed (`docs/plans/prefill-operand-reuse.md`), where
+    // Each product as 2-D blocks with `K` streamed (`docs/guide/matmul.md`), where
     // the mode asks for them and the model beats this plan's on the units each product gets:
     // attention's `P V` over a long prefix otherwise reads `P` once an output column and `V` once
     // an output row, with every partial through GDDR (one output tile a job, `Schedule::KBlocks`).
@@ -7295,7 +7471,7 @@ pub(crate) fn matmul_dram_batched_limited(
         fidelity,
         allow_mop,
         // Whole tiles: attention's products are not the decode weights' reads
-        // (decode-matmul-bandwidth P1), and their padding claims stay as they were.
+        // (`docs/guide/matmul.md`), and their padding claims stay as they were.
         thin: 0,
         resident_a: false,
         b_by_column: false,
@@ -8561,7 +8737,7 @@ pub fn sfpu_row_statistic(
         .map(|k| {
             // As a reduction over columns gathers and scatters a run of one output. Whole
             // tiles even for a decode row: reading only its rows (`1024 + 64 r` bytes a tile)
-            // measured slower, 21.0 us a 2048-wide row against 19.2 (decode-small-ops.md S3).
+            // measured slower, 21.0 us a 2048-wide row against 19.2 (`docs/learnings/performance-log.md`).
             let gather = [
                 [
                     record::READ_RUN,
@@ -9381,7 +9557,7 @@ fn combine_blocks([ort, ct]: [usize; 2], units: usize, wmax: usize) -> Vec<Vec<C
         .collect()
 }
 
-/// The fused MoE combine (`docs/plans/row-layout.md` Phase 2, stage 3): `output[i]` the sum, in
+/// The fused MoE combine (`docs/guide/mixture-of-experts.md`): `output[i]` the sum, in
 /// pick order from the first, of the rows `picks[i][0..k]` of a table laid dense (`dense`, its
 /// slots, [`crate::index::dense_rows_jobs`]' layout; `rows` the table's, which no pick may
 /// reach). Bit for bit the composed combine -- each pick's rows selected
@@ -10307,7 +10483,7 @@ pub fn row_statistic_apply_from(
 /// holds every `n`th tile of the row in consecutive slots, so the row is `n` runs, read in pieces
 /// of up to 16 KiB as a weight laid by column is (`record::BSpan`), against one request a tile
 /// today, which a weight stream's two reads in flight hold to ~0.24 us each
-/// (`docs/plans/inkling-loop.md` C2s: Inkling's residual mixes' scores, 72 FP32 tiles in 18.7 us
+/// (`docs/learnings/performance-log.md`: Inkling's residual mixes' scores, 72 FP32 tiles in 18.7 us
 /// on one unit). The kernel names the same pairs in the same `K` order at the runs' slots
 /// (`tile_op::matmul`'s `Mma::b_runs`), so the sum is the same. Kept 2026-12-10 (-1.19% one card,
 /// -1.03% two); on, off only for gates' comparisons ([`set_channel_runs`]). Read as a product is built.
@@ -10392,7 +10568,7 @@ pub fn softmax_short_mask_words(rows: usize, cols: usize) -> Vec<u32> {
 
 /// Burn's plain softmax over each row of `x` (F32 `[rows, cols]`, `ActivationOps::softmax`'s
 /// default: the row maximum, `exp(x - max)`, its row sum, the division), as one op, its padding
-/// written as zeros (the result claims `Pad::Zero`; `docs/plans/inkling-loop.md` C2r).
+/// written as zeros (the result claims `Pad::Zero`; `docs/guide/kernel-fusion.md`).
 ///
 /// One job a tile row, on one unit: the mover reads the tile row once, then four kernels run on
 /// it where it lies in L1 -- the maximum over columns (the reduction's own programs,
@@ -10503,7 +10679,7 @@ pub fn softmax_short_rows(
         .ok_or_else(|| TensorError::Shape("no MUL_SCALAR program for a softmax".into()))
     };
     let scale_code = scale.map(|s| scaled(s, 32)).transpose()?;
-    // A tile row with padding rows (masked) computes its live rows only (slice 4 `mix-softmax`),
+    // A tile row with padding rows (masked) computes its live rows only,
     // rounded up to the SFPU's 4-row group, in its element-wise kernels: the scale, `SUB_EXP` and
     // `DIV` by their row-limited programs (`sfpu::ops::row_limited_programs_keep_the_computed_rows`).
     // The padding rows' results are left as `Dst` held them and `MASK_WHERE`, whole-tile, writes
@@ -10818,7 +10994,7 @@ pub fn probe_pick_normalize_scale_first(on: bool) {
     PROBE_PICK_NORMALIZE_SCALE_FIRST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A router's weights from its picks (`docs/plans/inkling-loop.md` C2u): `p = x[r, ids[r, j]]`,
+/// A router's weights from its picks (`docs/guide/mixture-of-experts.md`): `p = x[r, ids[r, j]]`,
 /// then `p / (sum_j p + eps)`, then that times `scale` -- Burn's `x.gather(1, ids)`, `sum_dim(1)`,
 /// `add_scalar(eps)`, the division by that column and `mul_scalar(scale)`, each step optional but
 /// the pick, the sum and the division -- as one op. Inkling's router (`tt_models::inkling::route`,
@@ -11149,7 +11325,7 @@ pub fn rope_blocks(
 /// [`rope_blocks`] with its result written into `into` where given (a tensor the caller holds or
 /// a column view of one, `DramTensor::cols_view`), of `x`'s block's dims and the element `out`:
 /// tensor parallelism's RoPE on each card's heads into its columns of a whole-width tensor
-/// (`docs/plans/tensor-parallelism.md` T4 v2). The work's `out` then owns none of `into`'s slots.
+/// (`docs/guide/multi-card.md`). The work's `out` then owns none of `into`'s slots.
 #[allow(clippy::too_many_arguments)]
 pub fn rope_blocks_into(
     alloc: &mut DramAlloc,
@@ -11937,7 +12113,7 @@ pub fn top_k_pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
 /// normalised ([`pick_normalize_rows`]: `p / (sum p + eps) * scale`) -- bit for bit those two
 /// ops, the pick reading the top-k's indices from the tile its packer wrote and `source`'s tiles
 /// from the slots its gather filled, where the two ops round-trip both through GDDR
-/// (`docs/plans/inkling-codesign-loop/slice-1-router.md` L3). `select` is `source` (one read) for
+/// (`docs/guide/mixture-of-experts.md`). `select` is `source` (one read) for
 /// a softmax router (`tt_models::moe::softmax_routing`), `source` plus the selection bias for a
 /// sigmoid router's (`sigmoid_routing`, Inkling's). The indices are written as [`top_k_ids`]
 /// writes them, for the routed products. Refused unless [`top_k_pick_normalize_fits`].
@@ -12652,7 +12828,7 @@ fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8
 /// column tiles read into one half of L1 while the last chunk's kernel works on the other
 /// ([`crate::sfpu::reduce::roles_products`]), the running sums carried between them in L1.
 /// Refused unless [`sum_products_fits`] (the caller composes the two ops). A router's scores
-/// (`docs/plans/inkling-codesign-loop/slice-1-router.md`).
+/// (`docs/guide/mixture-of-experts.md`).
 pub fn sum_products_rows(
     alloc: &mut DramAlloc,
     w: &DramTensor,
@@ -12673,7 +12849,7 @@ pub fn sum_products_rows(
 /// `[32 n, w.cols]` (`[1, w.cols]` for one column), each other row zero. One job a run of
 /// (column, output tile column) pairs, each the one-column jobs' steps with column `j` broadcast
 /// ([`crate::sfpu::reduce::accumulate_products_of_column`]): a router's `t` rows of logits as one
-/// op, `x` its hidden rows transposed (`docs/plans/qwen4-loop.md` Q4). Refused as
+/// op, `x` its hidden rows transposed (`docs/guide/mixture-of-experts.md`). Refused as
 /// [`sum_products_rows`] is.
 pub fn sum_products_columns(
     alloc: &mut DramAlloc,
@@ -12830,7 +13006,7 @@ pub const PRODUCTS_LANES: usize = 16;
 /// [`sum_products_columns`] at many columns, the same result bit for bit: each job a run of up to
 /// [`PRODUCTS_LANES`] columns of one `x` tile column against one output tile column, chunk by
 /// chunk, each chunk's matrix and column tiles read once for all of the job's columns (not once a
-/// column: 2.18 GB at Qwen4's 512-row router, compute-bound-prefill.md Q9) and each column's
+/// column: 2.18 GB at Qwen4's 512-row router) and each column's
 /// running sum carried in its own L1 slot. Each column's kernels are the one-column jobs' (the
 /// same inputs in the same order), so only the order of the work changes. The tiles land in their
 /// rows' order, so a kernel's program depends on its chunk and column alone. `None` where the
@@ -13366,7 +13542,7 @@ pub fn copy_blocks(
 /// `dims` and `t`'s type), and with `partial`, blocks that need not cover the output: the tiles
 /// no block names are left as they are (unwritten in a new tensor). Tensor parallelism's copy of
 /// each card's blocks of a tensor whose cards hold different parts of it
-/// (`docs/plans/tensor-parallelism.md` T4 v2). No tile is written twice either way.
+/// (`docs/guide/multi-card.md`). No tile is written twice either way.
 pub fn copy_blocks_with(
     alloc: &mut DramAlloc,
     t: &DramTensor,
@@ -13486,7 +13662,7 @@ pub fn copy_blocks_with(
 /// With `twin` (a one-row result's packed twin, [`packed_row_tensor`]'s `[cols / 32, 32]` F32),
 /// each output tile's last batch also writes the tile's data row into it, from the slot its own
 /// `WRITE_RUN` writes out ([`packed_twin_writes`]): a product's packed `A` then reads the row with
-/// no packing op (`docs/plans/inkling-loop.md` E1).
+/// no packing op (`docs/learnings/performance-log.md`).
 pub fn repack(
     alloc: &mut DramAlloc,
     t: &DramTensor,
@@ -13502,7 +13678,7 @@ pub fn repack(
 /// together.
 const REPACK_SLOTS: usize = 32;
 
-/// Whether element-wise ops take column-block operands (`docs/plans/inkling-loop.md` C4): an
+/// Whether element-wise ops take column-block operands (`docs/learnings/performance-log.md`): an
 /// element-wise graph reads `x.reshape([.., k, w]) (op) s.reshape([.., k, 1])` as one op over `x`
 /// as it lies, `s` spread ([`spread_cols`]), and a one-row routed product reads its `A`'s packed
 /// twin where it has one. On, kept on 2026-12-09 (-3.18% one card, -3.46% two); off only through
@@ -13520,8 +13696,8 @@ pub fn set_column_blocks(on: bool) {
 
 static COLUMN_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether every one-row result writes its packed twin (`docs/plans/inkling-loop.md` E1, kept
-/// 2026-12-09): a native repack's one-row result ([`repack_many`]), a reducing chain's one-row
+/// Whether every one-row result writes its packed twin (`docs/learnings/performance-log.md`;
+/// on): a native repack's one-row result ([`repack_many`]), a reducing chain's one-row
 /// result (its twin sized by the result's rows, not its operand's), and, in a capture, a product's
 /// one-row `A` that the capture neither made nor wrote (a constant: its pack made once, outside the
 /// capture, and kept as the operand's twin). On; [`set_row_twins`] turns it off for gates
@@ -14118,7 +14294,7 @@ pub fn repack_many(
 pub const GATHER_HOLE: usize = usize::MAX;
 
 /// Whether a row gather zeroes its output's padding rows and declares them zero
-/// (`docs/plans/inkling-loop.md` C2'): each edge tile's rows past the last read, as two or three
+/// (`docs/learnings/performance-log.md`): each edge tile's rows past the last read, as two or three
 /// contiguous ranges, from a kept all-zero row ([`gather_rows`]'s `zero`), so a product whose `K`
 /// is the gathered rows (attention over a stack of states, `softmax(q S^T) S`) or a reduction
 /// over them finds nothing to refill (`Session::meet`'s `fill-pad list`). On (kept 2026-12-09:
@@ -14682,7 +14858,7 @@ fn row_run_pieces(runs: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> 
 /// `d..d + n` `src` rows `s..s + n`, every other row of `dst` untouched. A short (causal
 /// depthwise) convolution's state advanced by a step: `[state, x]`'s last `kernel - 1` rows over
 /// the state's own, with no copy of them and no write-back after the step
-/// (`docs/plans/inkling-loop.md`, the short convolution with its state in place).
+/// (`crates/tt-models/src/inkling/README.md`, the short convolution with its state in place).
 ///
 /// As [`write_rows`], each face-row is read into a staging slot at its own offset in a tile
 /// (B) and written from there to its place in `dst` (NC), a batch to a credit
@@ -15924,7 +16100,7 @@ mod tests {
     }
 
     /// What a decode step's `m = 1` products ask of GDDR, from the jobs
-    /// `matmul_dram` builds (decode-matmul-bandwidth P0): jobs, the rounds the
+    /// `matmul_dram` builds (`docs/guide/matmul.md`): jobs, the rounds the
     /// busiest unit runs, and the bytes its gathers read of `A` and of `B`.
     /// `cargo test -p tt-kernels decode_products -- --nocapture` prints the table.
     #[test]
@@ -15993,7 +16169,7 @@ mod tests {
         }
     }
 
-    /// A grouped product written as dense rows (`RowsWrite`; `docs/plans/row-layout.md` Phase 2)
+    /// A grouped product written as dense rows (`RowsWrite`; `docs/guide/storage-formats.md`)
     /// on the host, for both writers, at Qwen4's `down` (`[32, 512] @ [512, 2048]`, BFP8, two
     /// slots a row) and a width whose runs may cross a slot (33 tile columns):
     /// - its reads are the tiled product's, list for list and entry for entry, and its kernels
@@ -16538,7 +16714,7 @@ mod tests {
         assert!(m.contains("zeroed"), "{m}");
     }
 
-    /// What a grouped product (slice 9) reads, by unit, at Inkling 2 Mini's shapes on one of two
+    /// What a grouped product reads, by unit, at Inkling 2 Mini's shapes on one of two
     /// cards (64 experts and the zero block, `ff` 1152, hidden 2304, a 128-token chunk's 96
     /// pages): each page's `A` once a unit, `B` its block once. `cargo test -p tt-kernels
     /// grouped_products_read -- --nocapture` prints the table.
@@ -16640,7 +16816,7 @@ mod tests {
         }
     }
 
-    /// What skipping the pages that hold no picks saves (`docs/plans/operand-reuse.md` R1): the three
+    /// What skipping the pages that hold no picks saves (`docs/guide/mixture-of-experts.md`): the three
     /// products' jobs built at Inkling 2 Mini's shapes, and at twice its experts, on one of two
     /// cards, each page's id as a route table of uniform and of skewed picks names it, counted unit
     /// by unit (`grouped_bytes`). Beside it, R2's next design, counted and not built: runs of `W`
@@ -18036,7 +18212,7 @@ mod block_stream_tests {
     }
 
     /// A looped block's programs are one output's block a role, whatever the block
-    /// (`docs/plans/prefill-operand-reuse.md` P1b); unrolled, the unpack role grows ~130 words an
+    /// (`docs/guide/matmul.md`); unrolled, the unpack role grows ~130 words an
     /// output.
     #[test]
     fn looped_block_programs_do_not_grow_with_the_block() {
@@ -18221,7 +18397,7 @@ mod batched_questions {
     }
 }
 
-/// The contiguous-weight probe's rewrite (`docs/plans/decode-bytes-in-flight.md`).
+/// The contiguous-weight probe's rewrite (`docs/guide/matmul.md`).
 #[cfg(test)]
 mod contiguous_b {
     /// [`super::contiguous_b_reads`]: a weight stream's span moved to plain reads covers its slots
@@ -18339,7 +18515,7 @@ mod by_column_tests {
     use super::*;
     use tt_isa::dram::Dram;
 
-    /// Phase C1's placement (`docs/plans/decode-bytes-in-flight.md`): a grid laid by column puts
+    /// The by-column placement (`docs/guide/storage-formats.md`): a grid laid by column puts
     /// tile `(r, c)` on channel `c % n` at slot `(c / n) * rows + r` of the region there (the
     /// layout's definition, the oracle here), every tile in a slot of its own inside the regions,
     /// which are each `cols.div_ceil(n) * rows` slots: the bytes of the interleaved grid but for

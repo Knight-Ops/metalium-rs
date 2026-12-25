@@ -1,5 +1,5 @@
 //! SFPU programs: a builder whose output is correct by construction, and an
-//! interpreter that says what any program computes (`hardware-coverage.md` F2,
+//! interpreter that says what any program computes (`isa-coverage.md` F2,
 //! F5).
 //!
 //! The builder ([`Program`]) is where the Vector Unit's hazards live, as code:
@@ -621,7 +621,7 @@ impl Program {
     /// takes both its value and its predication from lanes 0..8 alone. Every
     /// program writes the constants it reads: the interpreter starts these
     /// registers unknown, so a program relying on one an earlier program left
-    /// (concepts review G11) is refused there.
+    /// (`tt-metal-comparison.md` G11) is refused there.
     pub fn constant(&mut self, c: ConfigLReg, bits: u32) {
         assert_eq!(
             self.depth, 0,

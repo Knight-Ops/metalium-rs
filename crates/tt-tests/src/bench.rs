@@ -405,7 +405,7 @@ pub const UNIT_STREAM_CHANNELS: usize = 8;
 
 /// One decode product's weight share on each of `units` units, as the per-unit GDDR read meter
 /// streams it (`silicon_bench_memory::decode_unit_read_rate`, its mechanics gated on ttsim by
-/// `step301_unit_read_meter`; `docs/plans/tensor-parallelism.md` T4 item 13d).
+/// `step301_unit_read_meter`; `docs/guide/multi-card.md`).
 ///
 /// Unit `t`'s share is `entries` plain `READ`s of `len` bytes, contiguous in channel
 /// `(t + shift) % 8`, as a weight laid by column keeps column `j` in channel `j % 8`; the units
@@ -641,7 +641,7 @@ pub fn wait_for_links<T: tt_device::Transport, U: tt_device::Transport>(
             let up: Vec<(u8, u8)> = links.iter().map(|l| (l.a.x(), l.b.x())).collect();
             panic!(
                 "only {} of {want} links up after {timeout:?} ({up:?}, as (card 0 X, card 1 X)): \
-                 a link that stays down needs a card reset (`tt-smi -r`)",
+                 a link that stays down needs both cards reset (`cargo xtask card-reset`)",
                 links.len()
             );
         }

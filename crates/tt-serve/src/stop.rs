@@ -7,8 +7,8 @@
 //! cards that may still be reading it (docs/learnings/silicon-operating-notes.md).
 //!
 //! The signals are taken from the process's start, for a model loads for minutes and a process killed
-//! within them leaves its cards as badly. What is loading cannot be interrupted; the server then stops
-//! as soon as it is loaded.
+//! within them leaves its cards as badly. Stopped while it loads, the server ends after the step of
+//! loading under way.
 
 use std::time::Duration;
 

@@ -51,8 +51,8 @@ fn traces_of<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
 
 /// [`finish_plan`]; with `held`, also the same build by the residency fit alone
 /// (`residency::probe_put_back`), to whose estimate every trace is held: bytes spared are not time,
-/// and a plan that spares more can be slower (`docs/completed-plans/planned-l1-residency.md`, "The
-/// put-back").
+/// and a plan that spares more can be slower (see
+/// `docs/guide/l1-residency.md`).
 fn finish_plan_held<'m, M: tt_models::generate::FixedShapeDecoder<B> + 'm, B: TracedBackend>(
     bench: &str,
     held: bool,
@@ -274,6 +274,105 @@ fn qwen4_pipeline_generation() {
     eprint!("{}", g.fit_report().unwrap());
 }
 
+/// Two conversations decoded in turn on Qwen4's pipeline, built as the server builds it, put no more programs
+/// back into a card's caches than one does: a call of `step_slots` runs a pass of each through a stage, so at
+/// most what a round of one alone, two calls, puts back. Slots whose traces hold a program at different places
+/// put it back at every turn, 10-13 MB a call on the second card where one capture was refused as scattered
+/// (`docs/guide/multi-card.md`). `TT_QWEN4_LAYERS` (default 4), `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`; the
+/// whole model fills the caches as the cards do only with their block choices (`TT_BLOCK_CHOICES`).
+#[test]
+#[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored qwen4_slots"]
+fn qwen4_slots_in_turn_put_back_what_one_does() {
+    use tt_models::generate::{Draws, Sampler, Shapes};
+    use tt_models::pipeline::TracedPipeline;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let list = |key: &str, or: &str| -> Vec<usize> {
+        let v = std::env::var(key).unwrap_or(or.into());
+        v.split(',').map(|s| s.parse().unwrap()).collect()
+    };
+    let layers = list("TT_QWEN4_LAYERS", "4")[0];
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let config = QWEN4_35B_A3B.with_layers(layers);
+    let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let (contract, zeros) = (burn_tt::Numerics::Performance, burn_tt::Zeros::Last);
+        Qwen4::<burn_tt::Tt>::stage_for_inference(
+            &config, span, weights, files, contract, zeros, &d,
+        )
+        .unwrap()
+        .0
+    });
+    tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &config, weights, files, &d[1]).unwrap();
+    let shapes = Shapes::new(
+        list("TT_GEN_MAX_LEN", "9216")[0],
+        &list("TT_GEN_CHUNKS", "64,256,1024"),
+    )
+    .with_prefixes(&[])
+    .with_steps(&[]);
+    let t0 = Instant::now();
+    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots([&stages[0], &stages[1]], &shapes, d, 2);
+    eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!("{}", burn_tt::startup::report());
+    let g = g.unwrap();
+    eprint!("{}", g.fit_report().unwrap());
+    let put_back = || {
+        d.map(|d| burn_tt::probe_restored_bytes(d).unwrap())
+            .map(|(h, m)| h + m)
+    };
+    let mut rounds = Vec::new();
+    for of in [&[0][..], &[1], &[0, 1]] {
+        let mut at = [None; 2];
+        for &s in of {
+            let pick = (&Sampler::Greedy, &mut Draws::new(0));
+            let first = g.prefill_slot(s, &[9; 40], 0, Some(pick)).unwrap();
+            at[s] = Some((first.unwrap(), 40));
+        }
+        let mut each = Vec::new();
+        for _ in 0..16 {
+            let before = put_back();
+            let mut draws = [Draws::new(0), Draws::new(0)];
+            let mut draws = draws.iter_mut();
+            let mut picks = at.map(|a| a.and(draws.next().map(|d| (&Sampler::Greedy, d))));
+            let next = g.step_slots(&at, &mut picks).unwrap();
+            for (a, next) in at.iter_mut().zip(next) {
+                if let (Some(a), Some(&last)) = (a, next.last()) {
+                    *a = (last, a.1 + next.len());
+                }
+            }
+            let after = put_back();
+            each.push([0, 1].map(|c| after[c] - before[c]));
+        }
+        eprintln!("PUT BACK slots {of:?}, bytes a call [card 0, card 1]: {each:?}");
+        // The first calls put back what the prompts' chunks took. One slot's round is two calls.
+        let settled = each[4..].chunks(3 - of.len());
+        let round = |c: usize| {
+            settled
+                .clone()
+                .map(move |r| r.iter().map(|b| b[c]).sum::<u64>())
+        };
+        rounds.push([0, 1].map(|c| round(c).max().unwrap()));
+    }
+    let [a, b, both] = rounds[..] else {
+        unreachable!("three runs")
+    };
+    for c in 0..2 {
+        assert!(
+            both[c] <= a[c].max(b[c]),
+            "card {c}: {both:?} bytes a round, alone {a:?} and {b:?}"
+        );
+    }
+}
+
 /// `step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`'s
 /// build: Qwen4-35B-A3B's first four layers on `TtBackend` under the performance contract, every
 /// tile, its traces built as the gate builds them (`Shapes::new(64, &[8, 16])`, no prefixes,
@@ -406,7 +505,7 @@ fn inkling_on(held: bool) {
     });
 }
 
-/// What an eager prefill chunk costs the host, by stage (`docs/plans/trace-records.md` §6, option A):
+/// What an eager prefill chunk costs the host, by stage (`docs/learnings/failed-approaches.md`):
 /// Inkling 2 Mini as `inkling_traced_generation` loads it, then `TT_EAGER_PASSES` (default 3) eager
 /// chunks of `TT_GEN_CHUNKS`'s first size (default 512) over a `TT_GEN_MAX_LEN` cache (default
 /// 1,024), each synced. Prints each pass's wall time and the session's host stages
