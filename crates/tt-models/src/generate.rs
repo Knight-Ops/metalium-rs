@@ -2176,6 +2176,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })?;
             }
             for &len in shapes.steps.iter().filter(|_| model.held_rows() > 0) {
+                burn_tt::may_build()?;
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Round(len)), || {
                     let t = model.held_rows();

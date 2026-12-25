@@ -1211,6 +1211,13 @@ pub trait Engine {
             "this engine keeps no program cache to spread",
         ))
     }
+    /// Whether captures begun from now that reuse their own GDDR share the live traces' scratch, for a
+    /// caller that captures again on [`TtError::Outlived`] (`Session::set_scratch_sharing`). Nothing
+    /// where the engine keeps no traces.
+    fn set_scratch_sharing(&mut self, _on: bool) {}
+    /// While `on`, what is made is kept past the open capture, if there is one
+    /// (`Session::keep_past_capture`).
+    fn keep_past_capture(&mut self, _on: bool) {}
     /// Start capturing a trace that, with residency on, plans the next and is kept only if it
     /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
     /// stored and can only be released); otherwise [`Engine::begin_trace`].
@@ -4858,6 +4865,17 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
     try_run(device, job).ok()
 }
 
+/// [`Engine::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is queued after
+/// it. Nothing for a device that is not attached or has stopped, whose next op says so.
+pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
+    if !is_attached(device) {
+        return;
+    }
+    if let Ok((sender, _)) = handle(device) {
+        let _ = sender.send(tagged(Box::new(move |e, _| e.keep_past_capture(on))));
+    }
+}
+
 /// Wait for everything queued on `device`, and report the first failure, if
 /// there was one. Nothing to do, and no error, for a device that is not
 /// attached.
@@ -8393,6 +8411,12 @@ where
     }
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
+    }
+    fn set_scratch_sharing(&mut self, on: bool) {
+        self.session.set_scratch_sharing(on);
+    }
+    fn keep_past_capture(&mut self, on: bool) {
+        self.session.keep_past_capture(on);
     }
     fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
         self.session.set_spread_capture(on);

@@ -2913,7 +2913,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 

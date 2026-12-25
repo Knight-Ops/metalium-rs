@@ -2103,6 +2103,8 @@ binds the next model this size:
   (`burn_tt::set_capture_reuse`), and a one-row decode tensor is whole 32-row tiles: a `[1, 36864]`
   activation is 4.7 MB. A ~6,600-op step filled GDDR by its 301st op without reuse; with it the
   step and an 8-row chunk trace hold 8.6 GB.
+  Traces that reuse share that memory with each other too (`Session::set_scratch_sharing`, 2026-12-25), but only those
+  captured under a residency plan, which says what outlives them.
 - **A lazily initialised `Param` is never made on the card if its shape is read with
   `lazy_shape()`**: reading `val().dims()` made a 1.85 GB random tensor that the checkpoint's then
   replaced, and its hole fragmented the channels.

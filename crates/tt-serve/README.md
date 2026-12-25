@@ -157,7 +157,12 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   it was not shown. Web search that OpenAI would run is not declared to the model; other tools the provider runs are refused.
 - **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
   A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
-  the replies beside it and does not stop them. **Every other model takes one request at a time**, queued.
+  the replies beside it and does not stop them.
+- **Qwen4 answers two requests at once with `--slots 2`** (one by default): one runs on the first card while the other
+  runs on the second. At a context of 65,536 each got a token every 62-73 ms, where one alone gets one in 38-51. More
+  than two take turns. Each slot holds a whole context and its own traces, so the second card's memory bounds the
+  context: two slots of 131,072 positions run (59-71 ms a token each). A server whose slots do not fit says so as it starts.
+- **Every other model takes one request at a time**, queued.
   A client that leaves a stream cancels its request at the next token.
 - **To stop it:** Ctrl-C or `SIGTERM` (`kill`, `systemctl stop`). It takes no new request, gives the replies under way 30 s
   to finish (`--grace <seconds>`), then ends them with an error; a second signal ends them at once. It then closes the cards

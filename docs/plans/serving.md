@@ -33,7 +33,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     (`SlotDecoder::recalls`, below); without, another's prompt in between starts it over.
   - Muse Glimmer 1.5 goes on from its staging cache, or from a slot (below); with one slot, whose cache the staging
     cache is, it does not.
-- **Several requests at once:** Muse Glimmer 1.5, four slots by default.
+- **Several requests at once:** Muse Glimmer 1.5, four slots by default; Qwen4 with `--slots`, one by default, two of them
+  overlapped on its pipeline, one in each stage ([layer-pipeline.md](layer-pipeline.md#several-conversations-at-once)).
   `slots::run` serves any `SlotDecoder`: prompts go a chunk at a time through a staging cache, are committed
   into a slot, and one step feeds every slot its own token at its own position, each sampled from its own
   request's draws. The policy (`slots::Policy`, stated in the module's documentation):
@@ -47,6 +48,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     and reply, kept past the reply's end (`SlotDecoder::keeps_slots`, `reload`). Only the tokens after the last whole
     chunk they share are read. A free slot that is gone on from is used again, any other prompt takes the free slot
     unused longest, so up to as many conversations as slots can take turns without one reading its past again.
+  - A decoder may read each slot's prompts in the slot's own cache (`SlotDecoder::in_place`; Qwen4's): no staging cache, no
+    copy into a slot or out of one, and prompts in several slots take turns. A slot then goes on from its last prompt's
+    chunk boundaries, not from its reply's.
   - A failed chunk or commit fails its request; a failed step fails every live reply (none got a token, and nothing says
     which caches it wrote), not the waiting ones.
   - A card that is lost ends the server (`slots::run`'s `is_lost`): after a failed call the engine asks each device for its

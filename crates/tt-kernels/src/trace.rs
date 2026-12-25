@@ -85,6 +85,9 @@ pub enum TraceError {
     /// there fill it (`why`). Nothing was kept; taken again with `Session::set_spread_capture`
     /// on, the ops between products put their programs on other units.
     ProgramsCrowded(String),
+    /// Tensors that outlive the capture lie in other traces' scratch, which those traces' replays write
+    /// (`Session::set_scratch_sharing`; how many). Nothing was kept; the next capture keeps them out of it.
+    Outlived(usize),
     /// A joined op whose parts race (`crate::barriers::check_parts`): a part reads or writes, on
     /// one unit, what another part wrote on another, with no barrier between them (why). Nothing
     /// was kept.
@@ -131,6 +134,11 @@ impl core::fmt::Display for TraceError {
             TraceError::ProgramsScattered(why) | TraceError::ProgramsCrowded(why) => {
                 f.write_str(why)
             }
+            TraceError::Outlived(n) => write!(
+                f,
+                "{n} tensors that outlive the capture lie in other traces' scratch: nothing was kept; \
+                 taken again, they are kept out of it"
+            ),
             TraceError::UnorderedParts(why) => {
                 write!(f, "a joined op's parts are not ordered: {why}")
             }
@@ -581,8 +589,10 @@ pub(crate) struct Capture {
     /// The tensors it freed into its pool, in order: its own, never given back by the trace (their
     /// slots are in `pool`, or another of its tensors').
     pub(crate) pooled: Vec<Placement>,
-    /// What its pool held free when it ended (`DramAlloc::take_pool`): the trace's to give back.
-    pub(crate) pool: Vec<(usize, u64, u64)>,
+    /// What its pool held when it ended (`DramAlloc::take_pool`): the trace's to give back.
+    pub(crate) pool: crate::tensor::Pooled,
+    /// Whether it began while another was paused (`Session::paused`): it shares nothing.
+    pub(crate) within: bool,
 }
 
 impl Capture {
@@ -767,9 +777,14 @@ pub(crate) struct Trace {
     pub(crate) free_at_end: FreeSnapshot,
     /// Frees of what it holds, deferred to its release.
     pub(crate) freed: Vec<Placement>,
-    /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`): its
-    /// replays write them, and its release gives them back.
-    pub(crate) pool: Vec<(usize, u64, u64)>,
+    /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`), and those it
+    /// took of other traces': its replays write them before reading them. Its release gives back what no
+    /// other trace's scratch covers.
+    pub(crate) scratch: crate::scratch::Ranges,
+    /// The same, but another card may write or read them when it does: nobody else's, given back with it.
+    pub(crate) exchanged: Vec<crate::scratch::Range>,
+    /// [`Capture::within`].
+    pub(crate) within: bool,
     pub(crate) ops: Vec<OpRecord>,
     /// Per unit, its barriers in stream order, for the profile mode's per-unit times; empty
     /// unless the trace was stored in the profile mode.
@@ -1331,7 +1346,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 

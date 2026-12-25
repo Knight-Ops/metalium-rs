@@ -5537,7 +5537,8 @@ mod tests {
             "{parts:?} {lands:?}"
         );
         // The trace keeps every slot it took.
-        let kept: u64 = alloc.take_pool().iter().map(|&(_, _, len)| len).sum();
+        let kept = alloc.take_pool();
+        let kept = kept.own.bytes() + kept.exchanged.iter().map(|r| r.2).sum::<u64>();
         assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
     }
 
@@ -5755,7 +5756,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled,
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 

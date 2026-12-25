@@ -60,6 +60,13 @@
 //! conversation keeps one; the slot of a request that goes on from none is the one unused longest. A
 //! live slot can be gone on from as well: two readers of one document share its reading.
 //!
+//! # Prompts read into their slots
+//!
+//! A decoder may have no staging cache: each slot's prompts are read [in place](SlotDecoder::in_place), which
+//! saves a context's memory and both copies. Each free slot then is a staging cache as above says of them, of
+//! the slot of its own number: a prompt takes the one that leaves it least to read, else the one unused longest,
+//! and prompts in several slots take turns.
+//!
 //! The reply's own positions were written by steps, not by a prompt's chunks. The two round alike but
 //! not always the same, so such a reply can differ in a late token from the one the whole prompt gives.
 
@@ -98,10 +105,18 @@ pub trait SlotDecoder {
     fn chunk_rows(&self) -> usize;
     /// The most prompt tokens [`Self::chunk`] is given in one call, a multiple of
     /// [`Self::chunk_rows`]: one chunk, the default, lets the other requests and a client that left be
-    /// seen between any two. A decoder of one slot whose chunks gain by being given together takes
-    /// more; `usize::MAX` is the whole prompt.
-    fn turn_rows(&self) -> usize {
+    /// seen between any two. A decoder whose chunks gain by being given together takes more, the more
+    /// where no reply is `decoding` meanwhile; `usize::MAX` is the whole prompt.
+    fn turn_rows(&self, decoding: bool) -> usize {
+        let _ = decoding;
         self.chunk_rows()
+    }
+    /// Whether each slot's prompts are read into the slot's own cache: `staging` is then the slot itself
+    /// wherever it is named, a slot is gone on from ([`Self::resumes_slot`]) without being copied, and
+    /// [`Self::commit`] has nothing to do. A step must then write to no slot whose pick is `None`: a prompt may
+    /// be part-way into it, or it holds one that a later prompt goes on from.
+    fn in_place(&self) -> bool {
+        false
     }
     /// Prompts that can be part-way through prefill at once; at least 1. One is enough. A second,
     /// which may be much shorter ([`Self::staging_len`]), lets a short prompt through while a long
@@ -182,8 +197,11 @@ pub trait SlotDecoder {
     /// holds its slot from its first chunk, so the slot is then never live during a chunk.
     fn commit(&self, staging: usize, slot: usize, len: usize) -> Result<(), GenerateError>;
     /// Feed `tokens[s]` at `positions[s]` to every slot `s`, and return the tokens that follow it in
-    /// each, at least one, chosen by `picks[s]`, a draw a token. Where there are several (a decoder that
-    /// drafts), the slot has been fed all of them but the last. A slot whose pick is `None` is idle: its
+    /// each, chosen by `picks[s]`, a draw a token. Where there are several (a decoder that drafts), the
+    /// slot has been fed all of them but the last. Where there are none, the slot's pass is still under
+    /// way (a pipeline, whose stages work on different slots at once): the next step is given the same
+    /// token and position for it again, unless its request has ended. Every slot's come within
+    /// [`Self::slots`] steps. A slot whose pick is `None` is idle: its
     /// cache may be written from the position given on, and what is returned for it is ignored. A step
     /// writes to no staging cache (but see [`Self::commit`] for one slot).
     fn step(
@@ -368,14 +386,18 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         now: &'d dyn Fn() -> Duration,
         is_lost: IsLost<'d>,
     ) -> Self {
+        let stagings = match decoder.in_place() {
+            true => decoder.slots(),
+            false => decoder.stagings(),
+        };
         Scheduler {
             is_lost,
             decoder,
             policy,
             now,
             waiting: VecDeque::new(),
-            prefills: (0..decoder.stagings()).map(|_| None).collect(),
-            held: vec![Vec::new(); decoder.stagings()],
+            prefills: (0..stagings).map(|_| None).collect(),
+            held: vec![Vec::new(); stagings],
             live: (0..decoder.slots()).map(|_| None).collect(),
             kept: vec![Vec::new(); decoder.slots()],
             used: vec![0; decoder.slots()],
@@ -453,6 +475,9 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
     /// has least left to read in, of those the smallest that holds its prompt; and what a slot holds
     /// copied there, where that leaves it less.
     fn admit(&mut self) {
+        if self.decoder.in_place() {
+            return self.admit_in_place();
+        }
         let mut i = 0;
         while i < self.waiting.len() {
             let Some(mut slot) = self.free_slot() else {
@@ -496,6 +521,27 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             }
             let request = self.waiting.remove(i).expect("i is in the queue");
             self.prefills[staging] = Some(Prefill { request, slot, at });
+        }
+    }
+
+    /// [`Self::admit`] where a prompt is read into its slot: the free one that leaves it least to read, of
+    /// those alike the one unused longest.
+    fn admit_in_place(&mut self) {
+        while let Some(request) = self.waiting.front() {
+            let prompt = &request.prompt;
+            let free = (0..self.live.len()).filter(|&s| self.is_free(s));
+            let Some((mut at, mut slot)) = free
+                .map(|s| (self.start(&self.held[s], Some(s), prompt), s))
+                .max_by_key(|&(at, s)| (at, std::cmp::Reverse((self.used[s], s))))
+            else {
+                return;
+            };
+            if self.decoder.recalls(prompt, prompt.len() - 1) > at {
+                slot = self.free_slot().expect("one is free");
+                at = self.recall(slot, 0);
+            }
+            let request = self.waiting.pop_front().expect("one is waiting");
+            self.prefills[slot] = Some(Prefill { request, slot, at });
         }
     }
 
@@ -577,7 +623,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
 
     fn prefill_chunk(&mut self, staging: usize, mut p: Prefill) {
         let n = p.request.prompt.len();
-        let end = n.min(p.at.saturating_add(self.decoder.turn_rows()));
+        let end = n.min(p.at.saturating_add(self.decoder.turn_rows(self.decoding())));
         let tokens = p.request.prompt[p.at..end].to_vec();
         let last = (end == n).then(|| p.request.pick());
         let is_last = last.is_some();
@@ -606,6 +652,8 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         if !p.request.take(token) || p.request.gone() {
             return;
         }
+        // Its prompt is the last read of those the slots hold.
+        self.used[p.slot] = self.turns;
         self.kept[p.slot].clear();
         if let Err(e) = self.decoder.commit(staging, p.slot, n) {
             p.request.fail("moving the prompt into its slot", &e);
@@ -621,7 +669,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         });
     }
 
-    /// One step of every live request: a token, or as many as the decoder drafted right.
+    /// One step of every live request: a token, as many as the decoder drafted right, or none yet.
     fn step(&mut self) {
         let t0 = (self.now)();
         let n = self.live.len();
@@ -640,27 +688,30 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             .collect();
         let next = self.decoder.step(&tokens, &positions, &mut picks);
         drop(picks);
-        let next = next.and_then(|v| {
-            let each = v.iter().zip(&self.live);
-            let none = each.filter(|(v, l)| l.is_some() && v.is_empty()).count();
-            match v.len() {
-                got if got == n && none == 0 => Ok(v),
-                got => Err(GenerateError::Refused(format!(
-                    "a step of {n} slots gave {got} slots' tokens, {none} of them none"
-                ))),
-            }
+        let next = next.and_then(|v| match v.len() {
+            got if got == n => Ok(v),
+            got => Err(GenerateError::Refused(format!(
+                "a step of {n} slots gave {got} slots' tokens"
+            ))),
         });
         self.turns += 1;
         for s in (0..n).filter(|&s| self.live[s].is_some()) {
             self.used[s] = self.turns;
             match &next {
+                Ok(next) if next[s].is_empty() => {}
                 Ok(next) if self.decoder.keeps_slots() => {
                     self.kept[s].push(tokens[s]);
                     // Those after the reply's end too: they were fed.
                     self.kept[s].extend(&next[s][..next[s].len() - 1]);
                 }
+                Ok(_) => self.kept[s].clear(),
                 // Nothing says what a failed step wrote.
-                _ => self.kept[s].clear(),
+                Err(_) => {
+                    self.kept[s].clear();
+                    if self.decoder.in_place() {
+                        self.held[s].clear();
+                    }
+                }
             }
             // A full slot has no position after its sequence for a dummy, nor room to go on in.
             if self.kept[s].len() >= self.decoder.max_len() {
@@ -672,8 +723,8 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                 for (l, next) in self.live.iter_mut().zip(next) {
                     // Those that end here leave their slots, and what was chosen after their end.
                     l.take_if(|l| !next.iter().all(|&token| l.request.take(token)));
-                    if let Some(l) = l {
-                        l.token = next[next.len() - 1];
+                    if let (Some(l), Some(&last)) = (l, next.last()) {
+                        l.token = last;
                         l.position += next.len();
                     }
                 }
@@ -718,7 +769,8 @@ fn run_by<D: SlotDecoder + ?Sized>(
     assert!(
         decoder.slots() > 0
             && decoder.chunk_rows() > 0
-            && (0..decoder.stagings()).any(|s| decoder.staging_len(s) >= max_len),
+            && (decoder.in_place()
+                || (0..decoder.stagings()).any(|s| decoder.staging_len(s) >= max_len)),
         "a decoder has a slot, a chunk size and a staging cache of its {max_len} positions"
     );
     let mut s = Scheduler::new(decoder, policy, now, is_lost);

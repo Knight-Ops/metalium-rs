@@ -245,6 +245,27 @@ Part 2's unsplit baseline and fallback.
     planned steps and no more for the chunks until G2. One rule (`Session::reuses_captures`: asked for and more than one unit)
     decides both whether a capture reuses and whether a plan is refused for it; before it, a one-unit chunk ran a plan
     pass every build, refused its plan and captured plainly again.
+  - [x] G4 (2026-12-25): **a session's traces share their scratch** (`Session::set_scratch_sharing`; `TT_SCRATCH_SHARING=0`
+    off). G1's pool is one capture's; every trace still held its own, and a server's decode, guess and chunk traces, a set
+    a user, held gigabytes of slots that only one of them can be using.
+    - **Why it is safe on the card**: a replay's units each wait for every op queued before it, so two traces never run at
+      once, and a trace writes its scratch before it reads it. Whatever a trace leaves for a reader (outputs, state,
+      tensors its caller keeps) must therefore lie elsewhere, and so must what another card may still read or write when
+      it ends (`Pooled::exchanged`).
+    - **What there is to share** is the union of the live traces' scratch, no arena: a capture takes from it first, then
+      from its own pool, then fresh slots, and each trace keeps the ranges it uses. A release gives back what no other
+      live trace covers, at the capture's end if one is open (`scratch::Ranges`).
+    - **What outlives a capture is known before it starts**: its residency plan says so (`residency::Tensor::internal`), a
+      plan kept on disk too, so sharing costs no capture. A capture with no plan shares nothing. A tensor the plan did not
+      foresee is refused by name (`TraceError::Outlived`) with the plan kept, and burn-tt captures again with it apart.
+      Tensors burn-tt derives and keeps (a kept transpose) are made under `Session::keep_past_capture`; a replay while a
+      refused capture's tensor is still held is refused, not run over it, and until it is freed no capture takes that
+      scratch and no release gives it back. A paused capture's inner work shares nothing.
+    - Gate `step448_shared_scratch` (4 units, ttsim): three traces replayed in turn, every output read after each replay,
+      a release mid-capture, every byte back. **Watched failing** with the outputs let into the shared ranges
+      (`probe_share_outputs`): written over.
+    - Result: two Qwen4 slots of 131,072 positions, which ran the second card out of GDDR, run
+      ([log](../learnings/performance-log.md#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1)).
   - [ ] Larger default chunks at long context (`TT_GEN_CHUNKS` 128-512 at 8,192 fit now); worth little until the
     products reuse their operands (1.22x / 1.09x at 512).
 

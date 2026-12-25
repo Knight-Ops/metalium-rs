@@ -387,6 +387,17 @@ pub fn probe_row_misroute(on: bool) {
     PROBE_ROW_MISROUTE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+static PROBE_SHARE_OUTPUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The negative controls of [`Session::set_scratch_sharing`]. 1: a planned capture's outputs may lie in
+/// other traces' scratch, as if its plan did not say they outlive it. 2: and such a capture is kept and
+/// replayed over. 0: off.
+/// Process-wide; dev-facing.
+#[doc(hidden)]
+pub fn probe_share_outputs(how: u32) {
+    PROBE_SHARE_OUTPUTS.store(how, std::sync::atomic::Ordering::SeqCst);
+}
+
 static PROBE_PAUSE_UNREBASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1085,6 +1096,10 @@ enum Deferred {
     },
 }
 
+/// How many captures in turn may be refused for what outlived them ([`TraceError::Outlived`]) before one
+/// shares nothing.
+const OUTLIVED_CAPTURES: u32 = 3;
+
 /// A chip opened for compute on one or more Tensix tiles, in the order the
 /// module documentation gives.
 pub struct Session<T: Transport> {
@@ -1214,6 +1229,21 @@ pub struct Session<T: Transport> {
     residency_region: u64,
     /// [`Session::set_capture_reuse`].
     capture_reuse: bool,
+    /// [`Session::set_scratch_sharing`].
+    scratch_sharing: bool,
+    /// What the next capture shares other traces' scratch for: all its tensors but these, by their place in
+    /// its allocations. `None` where nothing says which outlive it: it shares nothing.
+    lend: Option<std::collections::HashSet<usize>>,
+    /// The tensors that lay there when captures were refused for it ([`TraceError::Outlived`]), and how many
+    /// captures in turn.
+    outlived: (std::collections::HashSet<usize>, u32),
+    /// What refused captures left there and is still held, by serial: those traces', not to be freed. Until the
+    /// last is, no trace is replayed, no capture shares and no scratch is given back: each would write over it.
+    left_in_scratch: std::collections::HashSet<u64>,
+    /// Whether the open capture, or the paused one, took other traces' scratch to share.
+    lent: bool,
+    /// Scratch of traces released while a capture that may have taken it was open: given back at its end.
+    scratch_due: crate::scratch::Ranges,
     /// [`Session::set_mover_restore`].
     mover_restore: bool,
     /// The largest piece a trace's stream or program store is cut into where it does not fit one
@@ -4132,6 +4162,12 @@ impl<T: Transport> Session<T> {
             },
             residency_fixed: residency_region_from_env().is_some(),
             capture_reuse: std::env::var("TT_CAPTURE_REUSE").is_ok_and(|v| v == "1"),
+            scratch_sharing: false,
+            lend: None,
+            outlived: Default::default(),
+            left_in_scratch: Default::default(),
+            lent: false,
+            scratch_due: Default::default(),
             mover_restore: !std::env::var("TT_MOVER_RESTORE").is_ok_and(|v| v == "0"),
             trace_piece_bytes: None,
             program_segments: true,
@@ -6512,6 +6548,13 @@ impl<T: Transport> Session<T> {
             let (_, twin) = self.volatile_twins.swap_remove(i);
             self.free_placement(twin.placement)?;
         }
+        if self.left_in_scratch.remove(&p.serial()) {
+            // The last of them: what waited for it. An open capture that shares waits for its own end.
+            if !self.lent {
+                self.free_scratch_due();
+            }
+            return Ok(());
+        }
         // A trace's: its replays read or write it (`crate::trace`). One the capture made itself
         // (not an upload) it may take again, where the capture reuses: every op after its last
         // reader runs after that reader's barrier (`Session::set_capture_reuse`).
@@ -8612,7 +8655,8 @@ impl<T: Transport> Session<T> {
             index: Default::default(),
             reuse: self.reuses_captures(),
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: !self.paused_protected.is_empty(),
         });
         self.captures += 1;
         if let Some(background) = probing_background() {
@@ -8625,7 +8669,19 @@ impl<T: Transport> Session<T> {
         // The capture's own tensors, for its residency plan (`crate::residency`).
         self.dram_state()?.alloc.start_log();
         if self.capture.as_ref().is_some_and(|c| c.reuse) {
-            self.dram_state()?.alloc.start_pool();
+            // Within a paused capture nothing is shared: its tensors may lie in that scratch now.
+            let outer = self.paused_protected.is_empty();
+            let free = outer && self.left_in_scratch.is_empty();
+            let lend = self.lend.take().filter(|_| self.scratch_sharing && free);
+            let shared = match &lend {
+                Some(_) => self.shared_scratch(),
+                None => Default::default(),
+            };
+            if outer {
+                self.lent = shared.bytes() > 0;
+            }
+            let alloc = &mut self.dram_state()?.alloc;
+            alloc.start_pool_over(&shared, lend.unwrap_or_default());
         }
         // Its ops plan below the persistent region, if it keeps one. A region above `DATA` (in the
         // trace arena, `Session::set_trace_arena`) narrows nothing: every layout, the products' `B`
@@ -8641,6 +8697,11 @@ impl<T: Transport> Session<T> {
                 if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
                     self.capture = None;
                     crate::graph::leave_planned();
+                    // Nothing was allocated yet: what the pool holds is other traces'.
+                    let alloc = &mut self.dram_state()?.alloc;
+                    alloc.take_log();
+                    alloc.take_pool();
+                    self.end_sharing();
                     return Err(e);
                 }
             }
@@ -8912,6 +8973,10 @@ impl<T: Transport> Session<T> {
             .as_mut()
             .map(|d| d.alloc.take_pool())
             .unwrap_or_default();
+        let within = capture.within;
+        let outlived = capture.pool.outlived.clone();
+        // Not the allocator's to take back, whoever frees them.
+        self.left_in_scratch.extend(outlived.iter().map(|o| o.0));
         // Ops after the capture plan in the whole arena again, their lists in `DATA`, and what the
         // capture's own run left in the program slots is not what the eager runtime last wrote there.
         crate::l1::set_arena_end(tt_isa::l1::DATA.end);
@@ -9064,7 +9129,9 @@ impl<T: Transport> Session<T> {
         });
         // A failed, refused, or unordered capture is never stored: skip barrier analysis,
         // pruning, digesting, stamps, traffic accounting, and GDDR writes.
-        let discarding = capture.failed.is_some() || refused.is_some() || unordered.is_some();
+        let refuse = !outlived.is_empty() && PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) != 2;
+        let discarding =
+            capture.failed.is_some() || refused.is_some() || unordered.is_some() || refuse;
         // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
         // analysed nor stored ([`Session::begin_trace_planning`]).
         let park = capture.discard_if_planned && !discarding && self.last_plan.is_some();
@@ -9169,7 +9236,8 @@ impl<T: Transport> Session<T> {
         let reject = refused
             .clone()
             .map(TraceError::Planned)
-            .or_else(|| unordered.clone().map(TraceError::UnorderedParts));
+            .or_else(|| unordered.clone().map(TraceError::UnorderedParts))
+            .or_else(|| refuse.then_some(TraceError::Outlived(outlived.len())));
         let at = std::time::Instant::now();
         let measured = capture.measured;
         let result = crate::startup::timed(crate::startup::Stage::Store, || {
@@ -9200,6 +9268,10 @@ impl<T: Transport> Session<T> {
                         }
                     }
                 }
+                // The plan holds: the same capture again, some of its tensors elsewhere.
+                (Some(applied), Err(TensorError::Trace(TraceError::Outlived(_)))) => {
+                    self.plans.insert(key, applied);
+                }
                 _ => {
                     self.drop_plan(key);
                     // Another graph's: the next process should not try it either. A capture
@@ -9214,6 +9286,17 @@ impl<T: Transport> Session<T> {
         }
         if let (Some(base), Ok(_), None) = (planned_base, &result, &refused) {
             self.planned_base = Some(base);
+        }
+        if !within {
+            match &result {
+                // Taken again, it keeps these apart as well.
+                Err(TensorError::Trace(TraceError::Outlived(_))) => {
+                    self.outlived.0.extend(outlived.iter().map(|o| o.1));
+                    self.outlived.1 += 1;
+                }
+                _ => self.outlived = Default::default(),
+            }
+            self.end_sharing();
         }
         if result.is_err() {
             for (u, held) in held.iter().enumerate() {
@@ -9320,15 +9403,19 @@ impl<T: Transport> Session<T> {
             crowded,
             region_base,
             pool,
+            within,
             ..
         } = capture;
+        let mut scratch = pool.own.clone();
+        pool.used.iter().for_each(|r| scratch.add(r));
         // What the capture deferred is the session's to give back now.
         let give_back = |s: &mut Self, freed: Vec<tensor::Placement>| {
             for p in freed {
                 let _ = s.free_placement(p);
             }
             if let Ok(d) = s.dram_state() {
-                d.alloc.free_ranges(&pool);
+                let pool = pool.own.iter().chain(pool.exchanged.iter().copied());
+                d.alloc.free_ranges(pool);
             }
         };
         if let Err(e) = synced {
@@ -9525,8 +9612,8 @@ impl<T: Transport> Session<T> {
                 .flat_map(|p| p.extents())
                 .map(|(c, at, len)| (u64::from(c) << 40 | at, len))
                 .chain(
-                    pool.iter()
-                        .map(|&(i, at, len)| (channels[i] << 40 | at, len)),
+                    (scratch.iter().chain(pool.exchanged.iter().copied()))
+                        .map(|(i, at, len)| (channels[i] << 40 | at, len)),
                 )
                 .map(|(at, len)| (at, at + len))
                 .collect();
@@ -9551,7 +9638,9 @@ impl<T: Transport> Session<T> {
                     barriers,
                     free_at_end,
                     freed,
-                    pool,
+                    scratch,
+                    exchanged: pool.exchanged,
+                    within,
                     ops,
                     unit_barriers,
                     unstored: Some(held),
@@ -9653,7 +9742,9 @@ impl<T: Transport> Session<T> {
                 barriers,
                 free_at_end,
                 freed,
-                pool,
+                scratch,
+                exchanged: pool.exchanged,
+                within,
                 ops,
                 unit_barriers,
                 unstored: None,
@@ -10271,6 +10362,23 @@ impl<T: Transport> Session<T> {
         let t = &self.traces[&id.0];
         if t.epoch != self.epoch {
             return Err(TraceError::Stale.into());
+        }
+        // A tensor a refused capture's caller still holds would be written over, with nothing said.
+        let probing = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 2;
+        if !self.left_in_scratch.is_empty() && !probing {
+            return Err(TensorError::Shape(format!(
+                "trace {} replayed while {} tensors of refused captures, still held, lie in the traces' \
+                 scratch: drop them first, or make what is kept under `Session::keep_past_capture`",
+                id.0,
+                self.left_in_scratch.len()
+            )));
+        }
+        // A paused capture's tensors may lie in this trace's scratch.
+        if self.lent && !t.within && !self.paused_protected.is_empty() {
+            return Err(TensorError::Shape(format!(
+                "trace {} replayed while a capture is paused that shares its scratch",
+                id.0
+            )));
         }
         let calls: Vec<Option<(Vec<[u32; 3]>, u32)>> = t
             .units
@@ -11270,9 +11378,77 @@ impl<T: Transport> Session<T> {
             self.free_placement(p)?;
         }
         if let Some(d) = self.dram.as_mut() {
-            d.alloc.free_ranges(&t.pool);
+            d.alloc.free_ranges(t.exchanged);
+        }
+        t.scratch.iter().for_each(|r| self.scratch_due.add(r));
+        // A capture that is open, or paused, may have taken some of it.
+        if self.capture.is_none() && self.paused_protected.is_empty() {
+            self.free_scratch_due();
         }
         Ok(())
+    }
+
+    /// The live traces' scratch: what a capture may take beside its own.
+    fn shared_scratch(&self) -> crate::scratch::Ranges {
+        let of = |t: &trace::Trace| t.scratch.clone();
+        let traces = self
+            .traces
+            .values()
+            .filter(|t| t.epoch == self.epoch && !t.within);
+        crate::scratch::Ranges::of(traces.map(of).flat_map(|r| r.iter().collect::<Vec<_>>()))
+    }
+
+    /// Give back the released traces' scratch, but for what another's covers: that one's to give back.
+    /// None while a refused capture's tensor lies there.
+    fn free_scratch_due(&mut self) {
+        if !self.left_in_scratch.is_empty() {
+            return;
+        }
+        let due = std::mem::take(&mut self.scratch_due);
+        let held = self.traces.values().flat_map(|t| t.scratch.iter());
+        let free = due.minus(&crate::scratch::Ranges::of(held));
+        if let Some(d) = self.dram.as_mut() {
+            d.alloc.free_ranges(free.iter());
+        }
+    }
+
+    /// The capture that may have shared other traces' scratch is over: give back what waited for its end.
+    fn end_sharing(&mut self) {
+        self.lent = false;
+        self.free_scratch_due();
+    }
+
+    /// Let captures from here on that reuse their own GDDR ([`Session::set_capture_reuse`]) and apply a plan
+    /// take the live traces' scratch as well, so that a session's traces hold their largest's scratch between
+    /// them, not each its own. Traces run one after another, and each writes its scratch before reading it.
+    ///
+    /// What outlives a capture (its outputs, whatever its caller keeps) may not lie there. The plan says which
+    /// tensors do ([`crate::residency::Tensor::internal`]), so a capture with none shares nothing. One that
+    /// keeps a tensor its plan does not name is refused ([`TraceError::Outlived`]) with its plan kept; the next
+    /// under that plan keeps the tensor apart too, or after [`OUTLIVED_CAPTURES`] refusals in turn shares
+    /// nothing. Off by default: the caller must capture again then.
+    pub fn set_scratch_sharing(&mut self, on: bool) {
+        self.scratch_sharing = on;
+    }
+
+    /// While `on`, a capture's tensors are kept past it, whatever its plan says: none lies in other traces'
+    /// scratch. Counted, so nested uses hold.
+    pub fn keep_past_capture(&mut self, on: bool) {
+        if let Some(d) = self.dram.as_mut() {
+            d.alloc.keep_past_capture(on);
+        }
+    }
+
+    /// [`Session::set_scratch_sharing`].
+    pub fn scratch_sharing(&self) -> bool {
+        self.scratch_sharing
+    }
+
+    /// The GDDR bytes of trace `id`'s scratch, and of all the live traces' together: what they would hold
+    /// apart is the sum of the first over them.
+    pub fn trace_scratch_bytes(&self, id: TraceId) -> Result<(u64, u64), TensorError> {
+        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
+        Ok((t.scratch.bytes(), self.shared_scratch().bytes()))
     }
 
     /// Name the ops queued from here on, for a capture's records
@@ -19668,6 +19844,13 @@ impl<T: Transport> Session<T> {
         // The region its plan sized (`plan_of`), whatever this session would keep now: an op the
         // region changed is laid out unlike the plan pass's, and refused by its shape.
         let base = applied.region_base;
+        self.lend = None;
+        if self.scratch_sharing && self.outlived.1 < OUTLIVED_CAPTURES {
+            let tensors = applied.graph.tensors.iter().enumerate();
+            let told = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 0;
+            let outlive = tensors.filter(|(_, t)| told && !t.internal).map(|(i, _)| i);
+            self.lend = Some(outlive.chain(self.outlived.0.iter().copied()).collect());
+        }
         self.begin_capture(Some(base), false)?;
         let writes = crate::dm::L1Writes {
             tiles: self
