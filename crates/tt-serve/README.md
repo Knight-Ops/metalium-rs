@@ -54,6 +54,11 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
   A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
   the replies beside it and does not stop them. **Every other model takes one request at a time**, queued.
   A client that leaves a stream cancels its request at the next token.
+- **To stop it:** Ctrl-C or `SIGTERM` (`kill`, `systemctl stop`). It takes no new request, gives the replies under way 30 s
+  to finish (`--grace <seconds>`), then ends them with an error; a second signal ends them at once. It then closes the cards
+  and exits, which waits for the card call under way: a long prompt on a one-request model is one call, up to minutes. **Do not
+  `kill -9` it**, and give a supervisor a stop timeout that covers this: a process killed with its cards open can leave them needing a
+  reset. Stopped while a model loads, it exits once the model is loaded.
 - **If a card is lost the server exits** with an error (status 1), after failing every request it holds: an error of the
   device stays until a new process attaches it. Run it under something that starts it again; it listens once its traces
   are built.
@@ -89,6 +94,7 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
 | `slots` | `SlotDecoder` and the loop: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them; a reply ends on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
 | `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
+| `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. |
 
 ## Tests

@@ -53,6 +53,12 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     those waiting too, and the process exits with an error, for a supervisor to start again. An engine that panics ends it
     the same way. Before, the server went on listening, refused every request, and answered `/health` with "ok".
     A card call that never returns is not seen by this: the device layer's own time limits must end it.
+- **Stopping** (`tt_serve::stop`): `SIGINT` and `SIGTERM` alike, taken from the process's start. The first ends the taking of
+  requests (503) and leaves the replies under way `--grace` seconds (30); a second, or their end, cuts them with an error. A client
+  that does not read holds the server 5 s more at most. The cards are always closed first, by the engine's thread. Before
+  (2026-12-25), `SIGTERM` killed the process with its cards open, Ctrl-C waited for replies without a limit, a second Ctrl-C did
+  nothing, and either one during a load killed it. Gates: `stop`'s, `tests/signals.rs`, `api`'s, `tests/http_api.rs` (no card).
+  - Open: a load cannot be interrupted, nor can a card call (`turn_rows` of a one-sequence decoder is a whole prompt).
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
   benches load it (`tt_serve::models::with_decoder`, which the gates call too).
 - **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;

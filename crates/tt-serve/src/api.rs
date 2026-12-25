@@ -7,7 +7,6 @@
 //! strings.
 
 use std::convert::Infallible;
-use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -29,14 +28,19 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tt_models::generate::{check_sampler, Sampler};
 
 use crate::engine::{room, Event, Finish, Job};
+use crate::stop::{Phase, Stop};
 use crate::text::{Delta, Reply, StopStrings, Text};
 use crate::tools::ToolCall;
 
-/// How long clients have to read how their replies ended, once the engine has.
+/// How long clients have to read how their replies ended, once the engine has or they were cut.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 
 /// Serve `routes` at `bind` until `stop` or the engine's own end, then return once the engine's thread
 /// has ended.
+///
+/// A stopped server lets the replies under way finish until [`Phase::Cut`]; handlers end them there. A
+/// client that does not read its own, or never sends the rest of its request, holds the server for
+/// [`LAST_WORDS`] more at most.
 ///
 /// An engine that ends by itself has lost its cards or panicked. That is an error: a server that went
 /// on would refuse every request, and look alive to whoever should start it again. The replies under way
@@ -49,7 +53,7 @@ pub fn serve(
     bind: SocketAddr,
     routes: Router,
     engine: JoinHandle<Result<(), String>>,
-    stop: impl Future<Output = ()> + Send + 'static,
+    stop: Stop,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -61,17 +65,20 @@ pub fn serve(
         ended_tx.send_replace(true);
         r
     });
-    let mut over = ended.clone();
+    let (mut over, cut) = (ended.clone(), stop.clone());
     let stop = async move {
         tokio::select! {
-            () = stop => {}
+            () = stop.reached(Phase::Stopping) => {}
             _ = ended.wait_for(|&e| e) => {
                 eprintln!("tt-serve: the engine ended by itself: stopping");
             }
         }
     };
     let late = async move {
-        let _ = over.wait_for(|&e| e).await;
+        tokio::select! {
+            _ = over.wait_for(|&e| e) => {}
+            () = cut.reached(Phase::Cut) => {}
+        }
         tokio::time::sleep(LAST_WORDS).await;
     };
     let served = rt.block_on(async move {
@@ -104,6 +111,9 @@ pub struct AppState {
     /// The engine's cache positions: a prompt and its reply fit in them.
     pub max_len: usize,
     pub created: u64,
+    /// The server's end: no request is taken from [`Phase::Stopping`] on, and none goes on past
+    /// [`Phase::Cut`].
+    pub stop: Stop,
 }
 
 /// Bytes of a request's body a position of the context: a token's text is a few, six times as many
@@ -160,7 +170,17 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    /// The server is being stopped: another may be there soon.
+    fn stopping() -> Self {
+        ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            ..ApiError::server(STOPPING)
+        }
+    }
 }
+
+const STOPPING: &str = "the server is stopping";
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -521,6 +541,9 @@ fn submit(
             ))
         });
     }
+    if state.stop.phase() >= Phase::Stopping {
+        return Err(ApiError::stopping());
+    }
     let (tx, rx) = unbounded_channel();
     state
         .jobs
@@ -642,7 +665,12 @@ async fn whole(
     let mut p = Progress::new(&state, &prompt, raw, &settings);
     let mut all = Delta::default();
     let finish = loop {
-        match p.on(rx.recv().await) {
+        let event = tokio::select! {
+            e = rx.recv() => e,
+            // Returning drops `rx`, which ends the engine's run.
+            () = state.stop.reached(Phase::Cut) => return Err(ApiError::stopping()),
+        };
+        match p.on(event) {
             Step::More(d) => {
                 all.content.push_str(&d.content);
                 all.reasoning.push_str(&d.reasoning);
@@ -713,6 +741,7 @@ fn streamed(
             let event = tokio::select! {
                 e = rx.recv() => e,
                 () = tx.closed() => return,
+                () = state.stop.reached(Phase::Cut) => Some(Event::Failed(STOPPING.into())),
             };
             match p.on(event) {
                 Step::More(d) => {
@@ -868,10 +897,22 @@ mod tests {
         (routes, engine, closed)
     }
 
+    fn stopped(at: Phase) -> Stop {
+        let (end, stop) = Stop::channel();
+        end.send_replace(at);
+        stop
+    }
+
     #[test]
     fn a_stopped_server_returns_once_the_cards_are_closed() {
         let (routes, engine, closed) = slow_to_close();
-        serve(([127, 0, 0, 1], 0).into(), routes, engine, async {}).unwrap();
+        serve(
+            ([127, 0, 0, 1], 0).into(),
+            routes,
+            engine,
+            stopped(Phase::Stopping),
+        )
+        .unwrap();
         assert!(closed.load(Ordering::SeqCst), "left before its cards");
     }
 
@@ -879,7 +920,7 @@ mod tests {
     fn an_address_in_use_still_closes_the_cards() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (routes, engine, closed) = slow_to_close();
-        let stop = std::future::pending();
+        let stop = Stop::never();
         let e = serve(taken.local_addr().unwrap(), routes, engine, stop).unwrap_err();
         assert!(e.contains("binding"), "{e}");
         assert!(closed.load(Ordering::SeqCst), "left before its cards");
@@ -890,7 +931,7 @@ mod tests {
         let engine = std::thread::spawn(|| panic!("the test's own panic"));
         let bind = ([127, 0, 0, 1], 0).into();
         // Nobody stops the server: the engine's end does.
-        let stop = std::future::pending();
+        let stop = Stop::never();
         let e = serve(bind, Router::new(), engine, stop).unwrap_err();
         assert!(e.contains("engine thread panicked"), "{e}");
     }
@@ -899,19 +940,36 @@ mod tests {
     fn a_server_ends_with_the_error_its_engine_ended_with() {
         let engine = std::thread::spawn(|| Err("the cards are lost".to_string()));
         let bind = ([127, 0, 0, 1], 0).into();
-        let stop = std::future::pending();
+        let stop = Stop::never();
         let e = serve(bind, Router::new(), engine, stop).unwrap_err();
         assert_eq!(e, "the cards are lost");
+    }
+
+    /// An address that is free: a server says its own to nobody.
+    fn free_address() -> SocketAddr {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap()
+    }
+
+    /// A client that asks for `path` at `at`, once there is a server, and stays until it is let go.
+    fn stays(at: SocketAddr, path: &'static str) -> JoinHandle<()> {
+        use std::io::{Read, Write};
+        std::thread::spawn(move || {
+            let mut s = loop {
+                match std::net::TcpStream::connect(at) {
+                    Ok(s) => break s,
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+            let _ = s.read(&mut [0]);
+        })
     }
 
     /// A reply that never ends, its client still there, does not keep a server whose engine is gone.
     #[test]
     fn a_client_that_stays_does_not_hold_a_server_whose_engine_ended() {
-        use std::io::{Read, Write};
-        // An address that is free: the server says its own to nobody.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = free.local_addr().unwrap();
-        drop(free);
+        let at = free_address();
         let (asked_tx, asked) = mpsc::channel::<()>();
         let engine = std::thread::spawn(move || {
             asked.recv().unwrap();
@@ -924,21 +982,44 @@ mod tests {
                 std::future::pending::<&'static str>()
             }),
         );
-        let client = std::thread::spawn(move || {
-            let mut s = loop {
-                match std::net::TcpStream::connect(at) {
-                    Ok(s) => break s,
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            };
-            s.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
-                .unwrap();
-            let _ = s.read(&mut [0]);
-        });
+        let client = stays(at, "/health");
         let t0 = std::time::Instant::now();
-        let e = serve(at, routes, engine, std::future::pending()).unwrap_err();
+        let e = serve(at, routes, engine, Stop::never()).unwrap_err();
         assert_eq!(e, "the cards are lost");
         assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
+        client.join().unwrap();
+    }
+
+    /// A handler that does not see the server's end, its client still there, does not keep a server
+    /// that was cut; until then it does.
+    #[test]
+    fn a_client_that_stays_holds_a_stopped_server_until_it_is_cut() {
+        let at = free_address();
+        let (asked_tx, asked) = mpsc::channel::<()>();
+        let (routes, engine, closed) = slow_to_close();
+        // The engine lives as long as the server's routes do.
+        let held = routes.route(
+            "/held",
+            get(move || {
+                asked_tx.send(()).unwrap();
+                std::future::pending::<&'static str>()
+            }),
+        );
+        let client = stays(at, "/held");
+        let (end, stop) = Stop::channel();
+        let server = std::thread::spawn(move || serve(at, held, engine, stop));
+        asked.recv().unwrap();
+        end.send_replace(Phase::Stopping);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !server.is_finished(),
+            "a reply under way was not let finish"
+        );
+        let t0 = std::time::Instant::now();
+        end.send_replace(Phase::Cut);
+        server.join().unwrap().unwrap();
+        assert!(t0.elapsed() < LAST_WORDS + Duration::from_secs(5));
+        assert!(closed.load(Ordering::SeqCst), "left before its cards");
         client.join().unwrap();
     }
 }
