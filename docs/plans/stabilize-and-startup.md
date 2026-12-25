@@ -106,8 +106,9 @@ added) and pruned barriers are in the run that passed too, so neither hangs by i
 
 - [x] A reproducer on one card, the stuck tile named (`TT_STALL_DUMP=1`), the fix in
   [mover.rs](../../crates/tt-firmware/src/mover.rs), `step172`, `step173`, `step218`, `step274` and `step12_mnist`.
-- [ ] The reproducer kept as a stress test with `#266` (it needs weight streaming), run for at least 10,000 replays.
-- [ ] `step445_weight_stream` and `step398_glimmer::four_sequences` on `#266` with the fix.
+- [x] The reproducer kept as a stress test, `stress_glimmer` (chunks and decode steps): 16,645 replays on card 0, no hang
+  (`1798231629`).
+- [x] `step445_weight_stream` (`1798231548`) and `step398_glimmer::four_sequences` (`1798232852`) on `#266` with the fix.
 - [ ] A **30-minute** `tt-serve-soak` against Muse Glimmer 1.5 with `#266` and `#268`; then merge `#266`, and `#268` after
   it. After merging, rebase `glimmer/drafting` onto `main` for Phase 4.
 
