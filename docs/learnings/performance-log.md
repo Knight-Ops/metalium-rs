@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Qwen4-35B-A3B: two conversations at once on the pipeline](#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1) | 2026-12-25 | 40 layers over two cards, one conversation in each half: a greedy token every 26.9-28.5 ms for the two together, 46.8-51.0 for one alone |
+| [Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm](#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1) | 2026-12-25 | ready in 547 s cold, 416 s with an earlier build's shortlists, 288 s warm; the same text and step |
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
 | [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: 12.64 -> 7.22 ms over 66,240 keys, 27.86 over 263,040 (the old kernel's time there in doubt: 40.65 or 49.11); a race in the sharing found and gated; BFP8 keys and values measured, not built |
@@ -331,6 +332,39 @@ The chronology is the [Change log](#change-log).
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm (2026-12-25, cards 0 and 1)
+
+`tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, chunks of 1,024, twenty layers a card), performance
+contract, release, `df5031e3` (main with #241, #242 and #245). Each start ran once, after a reset of both cards, with
+`TT_PROBE_TRACE_DIGEST=1` (1-3 s of the build) and its own `TT_CACHE_DIR`. The page cache held 39 of the 60.2 GB of
+weights before each, so a start after a reboot loads slower. Host times; other sessions' wrapped builds were paused.
+
+- **Cold:** an empty cache folder.
+- **New build:** the cold start's shortlists alone, no choices and no plans: what the first start after a kernel change
+  reads. The binary was the same, so no candidate's time had moved for a reason in the code.
+- **Warm:** all the cold start kept.
+
+| | Cold | New build | Warm |
+|---|--:|--:|--:|
+| Ready to serve | 547 s | 416 s | **288 s** |
+| Load | 79.8 s | 68.0 s | 67.7 s |
+| Trace build | 449.6 s | 331.7 s | **204.4 s** |
+| of which measuring block candidates | 166.0 s | 46.3 s | 0 |
+| warm-ups, a stage | 84.7 s | 84.5 s | 84.2 s |
+| First text, 248-token prompt | 2.32 s | 2.31 s | 2.31 s |
+| First text, 10,048-token prompt | 6.90 s | 6.88 s | 6.85 s |
+| A token after it, mean of 47 | 57.0 ms | 56.9 ms | 57.2 ms |
+
+- The three starts gave the same text to the same three greedy prompts.
+- The shortlists answered all 14 products and none was searched in full: 123 candidates timed for 506 over the 13
+  multi-row ones. 12 of the 14 choices are the full search's. The other two (`[32, 64, 1]`, and the one-row product) are
+  ties: the two candidates within 2.5% of each other in both runs.
+- Warm, stage 0's step and chunk traces have the cold start's digests. Stage 1's do not (a chunk 37,512,166 entries for
+  37,511,625), as a cold build's need not ([trace-build.md](../plans/trace-build.md)).
+- What is left of a warm build: the warm-ups 84 s, and the captures 118 s, of which the chunk's is 109 s (encoding
+  30 s and analysis 13 s, summed over both cards on one thread).
+- `step12_mnist`'s seven single-card tests pass on card 0 at `c48c9591` (runs `1798158943`, `1798163018`, `1798164822`).
 
 ## Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept (2026-12-24, cards 0 and 1)
 

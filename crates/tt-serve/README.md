@@ -86,6 +86,24 @@ api-key-file = "/home/me/.config/tt-serve/key"
 - The unit gives a stop 15 minutes. Without `--weights` the server reads the repository it was built in, which then has to stay.
 - It takes the cards for as long as it runs, and knows nothing of other programs' locks on them.
 
+## Several models behind one address
+
+```bash
+ls ~/.config/tt-serve/models          # inkling-2-mini.toml  muse-glimmer-1.5.toml  qwen4-35b-a3b.toml
+tt-serve-switch --models ~/.config/tt-serve/models
+```
+
+- One model is on the cards at a time. A request for another waits while the first is stopped and the other loaded, which takes minutes
+  (`docs/plans/startup-cache.md`). `GET /v1/models` lists all, the one that is there with `"loaded": true`.
+- Each file has the options of that model's `tt-serve`; try it with `tt-serve --config <file> --check`. The address and the key are the switch's
+  own options.
+- A model gives way once it has been idle for `--hold` seconds (default 300), or once another has waited that long; never within a reply.
+  Agents on two models at once therefore take turns, each losing a load's time at every change: give agents that work together one model.
+- A client that streams gets an event every 15 s while it waits.
+- The switch only ever asks a server to stop, and waits until its cards are closed.
+- As a service: the unit above with `tt-serve-switch --config <file>` in `ExecStart`, no `ExecStartPre`, and `KillMode=control-group`, so that
+  if the switch itself dies, the model's server is asked to stop and not killed with its cards open.
+
 ## How well a model does as an agent
 
 ```bash
@@ -163,6 +181,8 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   The choice runs on the card and is captured as a trace after each step trace's first sampled
   pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,
   from every slot's logits read back once any of them samples.
+- **An agent that goes round in a circle** (the same calls in a row, with the same results) is named in the log at 4 times, 8, 16 and so on, and
+  counted (`tt_serve_repeated_calls_total`). With `--same-calls <n>` its request is refused (400) from the n-th on, which ends the agent's run.
 - **Limits:** a reply without `max_tokens` ends at 32,768 tokens (`--reply`), on every route but `/v1/completions` (16). 32 requests may wait for their first
   token (`--queue`); one more is a 429 with `retry-after`. A reply that repeats the same up to 256 tokens exactly, 8 times over and for at
   least 2,048 tokens, is ended there as one of full length (`length`).
@@ -192,9 +212,11 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 | `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `scripted` | Written replies in place of a model, in its own markup, with no card. |
+| `stuck` | An agent that makes the same calls again and again. |
 | `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
 | `record`, `score` | Requests and replies kept as files where asked, and how good a reply is. |
 | `service` | Options from a file, the API key, and what is missing to start. |
+| `switch` | Several models behind one address, one of them on the cards at a time. |
 | `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |
 
