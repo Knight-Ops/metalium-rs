@@ -1,4 +1,4 @@
-//! F2 (`docs/plans/tensor-parallelism.md` T1): one Ethernet hop between the
+//! F2 (`docs/guide/multi-card.md`): one Ethernet hop between the
 //! two cards with the E1 movers' queue mode, no host in the loop, and a
 //! two-card exchange -- the go/no-go for tensor parallelism's latency use
 //! (kill: an exchange above 15 us at 4-16 KiB).
@@ -49,7 +49,7 @@ const CHAINS: usize = 7;
 /// Round trips in the E1-counter-timed chain (the trace ring holds 1,024
 /// events, nine a round trip at card 0's end).
 const TRACED: u32 = 100;
-/// The kill line for an exchange (`tensor-parallelism.md`, kill criterion 1).
+/// The kill line for an exchange: above it, tensor parallelism gains nothing.
 const KILL_US: f64 = 15.0;
 
 const CREDIT: u32 = tt_isa::dm::CREDITS as u32;
@@ -589,7 +589,7 @@ fn gddr_hop() {
 /// ping-pong running concurrently (each its own E1 pair). Host-timed over
 /// `ROUND_TRIPS` round trips. The striped round is the slower link's: the
 /// cross-link wait (a consumer waiting for two signals) is not in it.
-/// (`tensor-parallelism.md`, "Striping over both links".)
+/// (A symmetric exchange gains nothing from it: each E1 moves the same bytes.)
 #[test]
 #[ignore = "benchmark"]
 fn ping_pong_striped() {
@@ -690,7 +690,7 @@ fn ping_pong_striped() {
 }
 
 /// Pieces in the small-request meter's lists, and their sizes: a decode row's half as its face
-/// rows (`docs/plans/tensor-parallelism.md` T4 item 7, "the row form") is two runs a tile, 32
+/// rows (the row form) is two runs a tile, 32
 /// bytes each in BF16 and 64 in F32.
 const PIECE_COUNTS: [u32; 3] = [32, 128, 256];
 const PIECE_LENS: [u32; 2] = [32, 64];
@@ -728,7 +728,7 @@ fn strided_entry(
     }
 }
 
-/// The meter of E1's small-request rate (T4 item 7: the row form waits for it). A one-link
+/// The meter of E1's small-request rate (what the row form costs). A one-link
 /// ping-pong whose transfers are `n` strided pieces of 32 or 64 bytes each way (one vectored
 /// entry: a NoC read a piece on the sender, a write a piece on the receiver), against the same
 /// bytes as one transfer. The slope over `n` is a piece's cost on the critical path: the row form

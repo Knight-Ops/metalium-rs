@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::{Draws, GenerateError, Sampler};
+use tt_models::pipeline::Prompted;
 
 use crate::engine::{budget, Event, Finish, Job};
 use crate::grammar::Rules;
@@ -194,6 +195,20 @@ pub trait SlotDecoder {
         start: usize,
         last: Option<Pick<'_>>,
     ) -> Result<Option<i32>, GenerateError>;
+    /// [`Self::chunk`] as long as `go_on` says so, by a decoder that takes several chunks in a call
+    /// ([`Self::turn_rows`]): asked between two, and once it does not, the rest are not read. What was is
+    /// in the cache, as after a call of those tokens alone.
+    fn chunk_while(
+        &self,
+        staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let _ = go_on;
+        self.chunk(staging, tokens, start, last).map(Prompted::All)
+    }
     /// Copy the `len` positions prefilled into `staging` to `slot`. Nothing `slot` held before
     /// may be seen by a later step: idle slots have been written to ([`Self::step`]).
     ///
@@ -684,12 +699,19 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         let n = p.request.prompt.len();
         let end = n.min(p.at.saturating_add(self.decoder.turn_rows(self.decoding())));
         let tokens = p.request.prompt[p.at..end].to_vec();
+        let client = p.request.events.clone();
         let last = (end == n).then(|| p.request.pick());
         let is_last = last.is_some();
         // What the cache holds past `p.at` is this prompt's from here on, once the chunk is written.
         self.held[staging].truncate(p.at);
-        let first = match self.decoder.chunk(staging, &tokens, p.at, last) {
-            Ok(t) => t,
+        let go_on = || !client.is_closed();
+        let read = self
+            .decoder
+            .chunk_while(staging, &tokens, p.at, last, &go_on);
+        let first = match read {
+            Ok(Prompted::All(t)) => t,
+            // Nobody waits for the rest, but the next may go on from what was read.
+            Ok(Prompted::Part(n)) => return self.held[staging].extend(&tokens[..n]),
             Err(e) => {
                 // Nothing says what a failed chunk wrote.
                 self.held[staging].clear();

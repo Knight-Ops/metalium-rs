@@ -1,6 +1,6 @@
 //! Tensor parallelism's gates over a [`Mesh`], shared by the dual-chip simulator
 //! (`step291_mesh_gather`) and silicon (`silicon_tp_gather`, cards 0 and 1):
-//! `docs/plans/tensor-parallelism.md` T4 step 2.
+//! `docs/guide/multi-card.md`.
 //!
 //! A product split along `N` over two cards, each card writing its columns into its view of one
 //! whole-width tensor ([`DramTensor::cols_view`], `Session::matmul_dram_into`) and the exchange

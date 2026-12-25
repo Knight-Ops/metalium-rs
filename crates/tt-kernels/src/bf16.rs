@@ -62,6 +62,10 @@ impl Bf16Tensor {
     pub fn slot(&self, tile: usize) -> DramRange {
         self.placement.slot(tile)
     }
+
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
 }
 
 pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
@@ -149,7 +153,7 @@ fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(compress);
     if compress {
         unpack.extend(sync::take(s.free, Before::UNPACKER));
         let mut words = ConfigWords::new();
@@ -597,6 +601,16 @@ fn repack_tiles(
 
 #[cfg(test)]
 mod tests {
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        assert!(!super::roles(&layout, true)[1].contains(&clear));
+    }
+
     #[test]
     fn quantization_preserves_zero_and_rounds_ties_even() {
         let values: Vec<_> = (0..1024)

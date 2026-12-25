@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md, compute under the reads (its first step): a product's last tile row
+//! `docs/guide/matmul.md`, compute under the reads: a product's last tile row
 //! computes only the rows it holds (`tt_kernels::matmul::LiveRows`). An `m = 1` decode product
 //! multiplied all four faces of every tile pair (64 `MVMUL`s at HiFi4) for one row: rows 0-7
 //! need `A`'s faces `(0, k)` and the first half of `SrcB`, 16; rows 0-15 need both halves.
@@ -60,7 +60,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -80,7 +80,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {

@@ -7,8 +7,8 @@
 //! list's time, per tile, on NoC #1 (NC's writes, `WRITE_NOC`), for N = 64, 256 and 448 tiles of a tensor
 //! spread over the eight channels. Before every repetition the destination range is filled with poison and
 //! afterwards each tile's datums are compared with the L1 slot they came from, so a write that is cheap
-//! because it moved nothing, or the wrong bytes, fails. It decides the scope of the NC write fast path
-//! (`docs/plans`, phase 5): what a plain write entry costs against a record tile.
+//! because it moved nothing, or the wrong bytes, fails. It decides the scope of the NC write fast path:
+//! what a plain write entry costs against a record tile.
 //!
 //! `gddr_aggregate_nocs` (silicon_bench_memory) cannot do this: every one of its lists begins with a
 //! `BARRIER`, which only B runs, so NC answers `DIRECTION`; a fleet-wide start for NC would need another

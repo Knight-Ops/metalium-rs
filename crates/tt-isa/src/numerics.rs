@@ -19,7 +19,7 @@
 //!   against prose written independently of the code it describes, not just against
 //!   itself.
 //! * Where the C looks wrong, it is reproduced anyway. `Miscellaneous/FMA/README.md`
-//!   and the checklist both say the documented models faithfully reproduce the
+//!   says that the documented models faithfully reproduce the
 //!   hardware's bugs and must be matched rather than fixed.
 
 pub mod sfpu;

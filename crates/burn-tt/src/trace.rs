@@ -314,6 +314,12 @@ enum Pass {
     Cached(u64),
 }
 
+/// Whether a device's traces share their scratch where they reuse it (`Session::set_scratch_sharing`):
+/// yes, unless `TT_SCRATCH_SHARING=0`.
+pub(crate) fn shares_scratch() -> bool {
+    std::env::var("TT_SCRATCH_SHARING").map_or(true, |v| v != "0")
+}
+
 impl TracedInference {
     /// Capture inference over arbitrary inputs and outputs.
     pub fn capture(
@@ -352,7 +358,7 @@ impl TracedInference {
 
     /// [`TracedInference::capture_with_state`] of a step whose state is named before it runs:
     /// `state`, each tensor owning its buffer, is the capture's to write in place
-    /// (`docs/completed-plans/in-place-cache-write.md`). A row scatter into one (`scatter_nd` with
+    /// (`docs/guide/attention.md`). A row scatter into one (`scatter_nd` with
     /// `Assign`, a cache write) then writes the state's own buffer instead of a copy of it,
     /// and a `(new, state)` pair over one buffer needs no write-back. A read of a state tensor
     /// after its write, or of a view of it taken before, is refused by name: the step must
@@ -367,7 +373,7 @@ impl TracedInference {
     }
 
     /// [`TracedInference::capture_donating`], twice where the device plans captures for L1
-    /// residency (`crate::set_residency`, `docs/completed-plans/planned-l1-residency.md`): the plain
+    /// residency (`crate::set_residency`, `docs/guide/l1-residency.md`): the plain
     /// capture plans, and a second run of `f` is captured applying the plan, its trace kept in
     /// the plain one's place. The step runs twice, so it must be one whose second run leaves what
     /// its first did: it writes its state, as a decoder's cache row, and does not accumulate
@@ -375,7 +381,7 @@ impl TracedInference {
     /// printed, and `f` is captured plainly once more: its trace is kept, and the state is what a
     /// plain run leaves.
     ///
-    /// `key` names the graph `f` captures (`docs/completed-plans/planned-l1-residency.md` 2h): a plan kept
+    /// `key` names the graph `f` captures (`docs/guide/l1-residency.md`): a plan kept
     /// under it from an earlier capture is applied in one capture, with no plan pass; if the
     /// session refuses it (the graph is not the plan's), it is forgotten and `f` captured twice as
     /// without one.
@@ -469,8 +475,10 @@ impl TracedInference {
     ///   capture on (`Session::set_spread_capture`), the ops between products dealt from other
     ///   units than the first, which held a part of every op; kept on for the graph's later passes
     ///   and captures ([`crowded_graphs`]). Seen on Qwen4's traced selection past 2,051 tokens:
-    ///   refused at 245,504 of unit 0's 245,760 bytes, it fits spread (`docs/plans/qwen4-loop.md`
-    ///   6.9). Captures that fit stay unspread: spread, Qwen4's decode step is 0.58% slower.
+    ///   refused at 245,504 of unit 0's 245,760 bytes, it fits spread (`docs/guide/traced-execution.md`,
+    ///   Programs). Captures that fit stay unspread: spread, Qwen4's decode step is 0.58% slower.
+    /// - tensors that outlive it lay in the scratch it shared with the device's other traces
+    ///   ([`TtError::Outlived`]): the next capture keeps them out of it.
     fn capture_pass_packed(
         inputs: &[&TtTensor],
         state: &[&TtTensor],
@@ -482,9 +490,23 @@ impl TracedInference {
             .first()
             .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
             .device;
+        server::run(device, |e, _| e.set_scratch_sharing(shares_scratch()));
+        let taken = Self::capture_pass_again(device, inputs, state, f, pass, key);
+        server::run_if_attached(device, |e, _| e.set_scratch_sharing(false));
+        taken
+    }
+
+    fn capture_pass_again(
+        device: TtDevice,
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        f: &mut impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+        mut pass: Pass,
+        key: u64,
+    ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
         // The refused capture's own failures (the op refused, and any after it) are forgotten
         // with it (`capture_pass`): the retry takes the whole graph again.
-        let (mut cleared, mut spread) = (false, false);
+        let (mut cleared, mut spread, mut outlived) = (false, false, 0);
         loop {
             let before = server::run(device, |_, ids| ids.first_failure());
             match Self::capture_pass(inputs, state, &mut *f, pass) {
@@ -522,6 +544,19 @@ impl TracedInference {
                         detail,
                     );
                     crowded_graphs().insert(key);
+                }
+                Err(e) if outlived < 4 && matches!(e.root(), TtError::Outlived { .. }) => {
+                    outlived += 1;
+                    crate::startup::note(
+                        "capture refused: outlived",
+                        std::time::Duration::ZERO,
+                        e.to_string(),
+                    );
+                    // Its plan held, and is kept under its key.
+                    if let Pass::Planned(key) = pass {
+                        pass = Pass::Cached(key);
+                    }
+                    server::run(device, move |_, ids| ids.forget_failures_since(before));
                 }
                 // Refused for good: by name, with what can be done, whoever unwraps it.
                 Err(cause)
@@ -776,7 +811,7 @@ impl TracedInference {
 
     /// The ops the capture recorded, in order: each one's Burn op (or part) as
     /// `label`, and its range of every unit's stream. What a replay runs, op by
-    /// op; for profiling a replay (`docs/completed-plans/replay-fixed-cost.md`).
+    /// op; for profiling a replay (`docs/guide/traced-execution.md`).
     pub fn ops(&self) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let id = self.id;
         server::run(self.device, move |e, _| e.trace_ops(id))
@@ -1018,7 +1053,7 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
 
     /// Name what the steps belong to (a model), for the residency plans the device keeps for them:
     /// a plan is reused only by a step of the same key, scope and input and state shapes
-    /// (`docs/completed-plans/planned-l1-residency.md` 2h). Two sets of steps that could share a key and
+    /// (`docs/guide/l1-residency.md`). Two sets of steps that could share a key and
     /// shapes, two models on one device, keep apart by scope. A plan reused by another graph is
     /// refused by the device before any op the graph differs at, and planned again; giving the
     /// scope spares that.
@@ -1179,6 +1214,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         // What is kept on the host from what was written is stale.
         server::written_in_place(if out { p.buffer.id } else { s.buffer.id });
         copied
+    }
+
+    /// `rows` rows of state tensor `i`'s matrix from row `at` on, as [`Self::copy_state_rows`] names them,
+    /// for [`crate::rows_to_host`] and back.
+    pub fn state_rows(&self, i: usize, at: usize, rows: usize) -> Result<crate::TileRows, TtError> {
+        let state = self
+            .state
+            .get(i)
+            .ok_or_else(|| TtError::Device(format!("no state tensor {i}")))?;
+        crate::TileRows::of(state, at, rows)
     }
 
     /// Overwrite block `index` of each state tensor along its first dimension with `values`, one
@@ -1424,7 +1469,7 @@ impl<K> SetFootprint<K> {
 }
 
 /// GDDR bytes free on `device`, on its fullest channel and in all, once what is queued has run.
-/// Dev-facing: what a run leaves (`docs/plans/long-context.md`).
+/// Dev-facing: what a run leaves (`docs/guide/attention.md`).
 #[doc(hidden)]
 pub fn gddr_free_bytes(device: TtDevice) -> Result<(u64, u64), TtError> {
     server::run(device, move |e, _| e.gddr_free_bytes())
@@ -1456,9 +1501,9 @@ pub fn set_count_trace_bytes(device: TtDevice, on: bool) -> Result<(), TtError> 
 }
 
 /// Let the traces captured on `device` from here on reuse their own tensors' GDDR
-/// (`Session::set_capture_reuse`, `docs/plans/long-context.md` 1.G): an intermediate freed during
+/// (`Session::set_capture_reuse`, `docs/guide/l1-residency.md`): an intermediate freed during
 /// a capture gives its slots to the capture's later ops, so a trace holds about what one layer's
-/// intermediates take, not every layer's. A capture that reuses is not planned for L1 residency.
+/// intermediates take, not every layer's. Such a capture is planned for L1 residency too.
 /// Returns the previous setting. Dev-facing.
 #[doc(hidden)]
 pub fn set_capture_reuse(device: TtDevice, on: bool) -> Result<bool, TtError> {
@@ -1477,7 +1522,7 @@ pub fn clear_unprotected_programs(device: TtDevice) -> Result<(), TtError> {
 /// Keep `bytes` at the top of each unit's L1 arena for a persistent region in every trace captured
 /// on `device` from here on (`Session::set_l1_region`; 0 keeps none): the captured ops plan below
 /// it, and a capture with an op that does not is refused by name.
-/// `docs/completed-plans/planned-l1-residency.md` Phase 2. Dev-facing.
+/// `docs/guide/l1-residency.md`. Dev-facing.
 #[doc(hidden)]
 pub fn set_l1_region(device: TtDevice, bytes: u64) -> Result<(), TtError> {
     server::run(device, move |e, _| e.set_l1_region(bytes))
@@ -1485,7 +1530,7 @@ pub fn set_l1_region(device: TtDevice, bytes: u64) -> Result<(), TtError> {
 
 /// Plan captures on `device` from here on for L1 residency, in a region of at most `bytes` a unit
 /// (0 turns it off; on when the device attaches, unless `TT_RESIDENCY=0`;
-/// `Session::set_residency`, `docs/completed-plans/planned-l1-residency.md`). A capture that can run its
+/// `Session::set_residency`, `docs/guide/l1-residency.md`). A capture that can run its
 /// step twice ([`SharedStateTraces::capture`]) then keeps the planned trace, whose tensors move
 /// between units' L1 where the plan says, and its plan, so a later capture of the same step runs
 /// it once. Dev-facing.

@@ -21,8 +21,8 @@ use crate::{Block, BlockMove};
 static SPLIT_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether a view is materialised as a spread row move or a read view where it is one
-/// ([`Strided::row_split`], [`Strided::row_prefix`]): on, kept on 2026-12-11
-/// (`docs/plans/inkling-codesign-loop.md` card B2, E3a retried: Inkling 2 Mini -4.28% one card,
+/// ([`Strided::row_split`], [`Strided::row_prefix`]): on
+/// (`docs/learnings/performance-log.md`: Inkling 2 Mini -4.28% one card,
 /// -4.16% two). Off only through [`set_split_row`], for gates comparing against the per-element
 /// repack (and the whole-tile copy of a prefix). Bit for bit either way: a move is bytes.
 pub(crate) fn split_row_on() -> bool {

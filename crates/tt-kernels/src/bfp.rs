@@ -157,7 +157,7 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     unpack.extend(datapath::clear_unpacker0_adcs());
     unpack.extend(sync::take(s.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(compress);
     math.extend(sync::take(s.unpacked, Before::MATRIX));
     if compress {
         datapath::tile_unpack_config(&mut words, layout.a_at);
@@ -375,4 +375,20 @@ pub(crate) fn copy_into(src: &BfpTensor, dst: &BfpTensor) -> Result<Vec<Job>> {
             }]
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        assert!(!roles(&layout, BfpFormat::Bfp8, true)[1].contains(&clear));
+        assert!(roles(&layout, BfpFormat::Bfp8, false)[1].contains(&clear));
+    }
 }

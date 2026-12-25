@@ -1,4 +1,4 @@
-//! decode-matmul-bandwidth P1: a GDDR matmul reads only the rows of `op(A)`'s
+//! `docs/guide/matmul.md`: a GDDR matmul reads only the rows of `op(A)`'s
 //! last tile row it uses (`tt_isa::dm::record::gather_rows`, at most 16), not
 //! whole tiles. A decode step's products are `m = 1`, so each `A` tile was 32
 //! rows read for one used.
@@ -69,7 +69,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -94,7 +94,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -469,7 +469,7 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
     });
 }
 
-/// decode-matmul-bandwidth P2: a one-tile-row product's columns are dealt so no
+/// `docs/guide/matmul.md`: a one-tile-row product's columns are dealt so no
 /// unit holds more than its share (`tensor::thin_runs`): `[1, 2048] @ [2048,
 /// 192]` on two units, whose plan is two columns a job, was three jobs of two
 /// (unit 0 four columns) and is two of two and two of one (three each). Each

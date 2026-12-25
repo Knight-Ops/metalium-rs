@@ -1,4 +1,4 @@
-//! A grouped-query mask read as a block (`docs/plans/long-context.md` D3): an element-wise op
+//! A grouped-query mask read as a block (`docs/guide/attention.md`): an element-wise op
 //! whose second operand is `[1, 1, R, C]` against `[1, kv_heads, R, C]` (each key/value head's
 //! scores, the query heads of a group folded into their rows), `R` whole tiles, reads that
 //! operand's tiles again for each head (`tt_kernels::sfpu::ops::Broadcast::Block`: plain runs over

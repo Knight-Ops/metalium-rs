@@ -5345,6 +5345,8 @@ dependencies = [
  "burn",
  "burn-tt",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "llguidance",
  "minijinja",
  "minijinja-contrib",

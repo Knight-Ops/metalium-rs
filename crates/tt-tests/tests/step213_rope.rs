@@ -1,5 +1,5 @@
-//! Rotary position embedding as one op (`burn_tt::rope`, `Session::rope`; decode-to-bandwidth
-//! Phase 7): `x cos + rotate_half(x) sin` in one job a run of tiles, `rotate_half` read as `x`'s
+//! Rotary position embedding as one op (`burn_tt::rope`, `Session::rope`; `docs/guide/kernel-fusion.md`):
+//! `x cos + rotate_half(x) sin` in one job a run of tiles, `rotate_half` read as `x`'s
 //! own tiles across each head's halves, where the composition was a `cat` copy, a product and
 //! `MUL_ADD` (burn-fusion's block ends at the `cat`, so no fuser saw the three together).
 //!

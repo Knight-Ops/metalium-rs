@@ -1,4 +1,4 @@
-//! What Muse Glimmer's passes cost on a card (docs/plans/muse-glimmer.md).
+//! What Muse Glimmer's passes cost on a card (crates/tt-models/src/glimmer/README.md).
 //!
 //! `glimmer_half_layers` times shard 0 of two alone (`glimmer::sharded::Echo`: the shapes, the
 //! arithmetic and the cost of a card of the pair without the other, **not the model's results**), at
@@ -81,7 +81,7 @@ fn pick(draws: &mut Draws) -> (&'static Sampler, &mut Draws) {
     (&Sampler::Greedy, draws)
 }
 
-/// As the model's authors advise (docs/plans/muse-glimmer.md).
+/// As the model's authors advise (crates/tt-models/src/glimmer/README.md).
 const ADVISED: Sampler = Sampler::Sample {
     temperature: 1.0,
     top_k: Some(64),

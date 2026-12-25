@@ -5,7 +5,7 @@ status: "accepted"
 amends: 5
 affected_paths:
   - "docs/learnings/dataflow-compiler.md"
-  - "docs/plans/tt-metal-parity.md"
+  - "docs/learnings/tt-metal-comparison.md"
   - "crates/burn-tt/src/registry.rs"
   - "crates/burn-tt/src/matmul_mode.rs"
   - "crates/burn-tt/src/ops.rs"
@@ -24,7 +24,7 @@ ADR 0005 gave every op a numeric contract. Its default fixes:
 
 Every other choice is a separately named opt-in contract.
 
-**What the review found (2026-11-09, [tt-metal-parity.md](../plans/tt-metal-parity.md)).** This default binds performance more than any schedule left to tune:
+**What the review found (2026-11-09, [tt-metal comparison](../learnings/tt-metal-comparison.md)).** This default binds performance more than any schedule left to tune:
 - **BF16 is storage only.** BF16 and F16 arithmetic widens to F32 through separate cast ops (`burn-tt/src/ops.rs`, `cast_native`). So activations move as 4 KiB F32 tiles, and every matmul output packs to an FP32 slot.
 - **Prefill sits far below the card.** Its products reach at best ~30 TFLOPS. On p150, tt-metal reaches:
   - 168 TFLOPS at HiFi4;
@@ -79,6 +79,11 @@ The inference default. Its per-op rule:
 - **Softmax and attention:**
   - flash-style rescaling allowed, its block size fixed per op;
   - statistics in FP32.
+
+**What of this is in the code (2026-12-25).** BFP8 weights, a BF16 KV cache, BF16 activations into products, and
+attention ops that add in another order. Products still run at HiFi4 (Muse Glimmer asks for HiFi2 itself; derived
+fidelity is `TT_DERIVED_FIDELITY=1`), and packer L1 accumulation is not built: it measured below its line. The rule
+allows both. What runs today is in [storage-formats.md](../guide/storage-formats.md).
 
 ### Validation of the performance contract
 1. **Each op has its own specification model:**
@@ -148,4 +153,4 @@ made **for a large improvement, with the owner's approval**, when the case is re
 - the new token digests, recorded beside the old ones in the plan that made the change.
 
 Inside the new arithmetic ADR 0005 holds again: every later schedule is bit-equivalent to it. The first use: Inkling
-2 Mini's attention with sinks as flash-style blocks (`docs/plans/inkling-codesign-loop/slice-8-attention.md`).
+2 Mini's attention with sinks as flash-style blocks ([Inkling's README](../../crates/tt-models/src/inkling/README.md)).

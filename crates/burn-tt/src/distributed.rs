@@ -1,6 +1,6 @@
 //! Data-parallel collectives across cards: an all-reduce in a fixed order.
 //!
-//! **The contract** (`docs/plans/data-parallel-training.md`). [`all_reduce`] takes one tensor a
+//! **The contract** (`docs/guide/multi-card.md`). [`all_reduce`] takes one tensor a
 //! rank, each on its own card (ranks are distinct [`TtDevice`]s, in the order given), and leaves
 //! every card holding the same result:
 //!

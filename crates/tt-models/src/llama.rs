@@ -644,20 +644,20 @@ impl<B: Backend> Llama<B> {
     }
 
     /// Each projection dealt over a tensor-parallel device's cards (`burn_tt::tp::place_split`,
-    /// `docs/plans/tensor-parallelism.md` T4): a fused `q|k|v` and `gate|up` by their segments
+    /// `docs/guide/multi-card.md`): a fused `q|k|v` and `gate|up` by their segments
     /// (each card its share of each), the unfused projections, `o` and `down` by their `K` (below),
     /// an untied head by vocabulary. On one card it does nothing. Call it after [`Llama::fused`] and before
     /// a [`crate::quant`] plan stores the weights, which then stores each card's parts. The
     /// embedding table stays on both cards (its lookup reads any row); a tied head reading it is
     /// dealt by the engine itself. Model-generic: it names `Linear`s and their fused widths.
     ///
-    /// `q`, `k` and `v` are dealt by heads (T4 v2, attention by head): `k` and `v` in whole
+    /// `q`, `k` and `v` are dealt by heads (attention by head): `k` and `v` in whole
     /// `head_dim`s and `q` in whole groups of a key/value head's query heads (`groups head_dim`),
     /// so each card holds whole key/value heads and their query heads, as the cache placed by
     /// heads ([`FixedCache`]) does: RoPE, the cache's writes and attention then run on each card's
     /// heads with no exchange. Where `head_dim` is not whole tiles, by tile columns.
     ///
-    /// `o` and `down` are named **row-parallel** (`dim` 0, T4 item 14), their `K` split exactly
+    /// `o` and `down` are named **row-parallel** (`dim` 0), their `K` split exactly
     /// where their `A`'s producer deals its columns: `o`'s by `q`'s units (each card's heads'
     /// context is its `K` half), `down`'s by `gate|up`'s tile columns (each card's `silu * up`
     /// columns). The engine decides what that means: two cards deal their rows (the Megatron
@@ -1006,7 +1006,7 @@ impl<B: Backend> Llama<B> {
     /// Over a batched cache (`n` sequences, [`Self::fixed_batched_cache_as`]), `x` is `[n, 1,
     /// hidden]`, a token of each sequence, every one at `position`, and the logits are `[n,
     /// vocab]`: each sequence's row bit for bit its own step's alone, since every op keeps a row
-    /// to itself and attention reads each sequence's own block (`docs/plans/batched-decode.md`).
+    /// to itself and attention reads each sequence's own block (`crates/tt-models/README.md`).
     pub fn fixed_step_within(
         &self,
         mut x: Tensor<B, 3>,
@@ -1415,7 +1415,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
     /// ([`Llama::untied`], [`crate::quant::Plan::bf16_weights`]): half the bytes a decode step
     /// reads, and for a BF16 checkpoint widened to F32 ([`Precision::F32`]) the same logits **bit
     /// for bit**, since BF16 storage holds those values exactly and burn-tt multiplies them as it
-    /// multiplies F32 (`docs/completed-plans/bf16-weight-storage.md`). Apply after [`Llama::fused`], so the
+    /// multiplies F32 (`docs/guide/storage-formats.md`). Apply after [`Llama::fused`], so the
     /// fused matrices are the ones stored.
     pub fn with_bf16_weights(self) -> Self {
         self.with_stored_weights(crate::quant::Format::Bf16Stored)
@@ -1425,7 +1425,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
     /// head untied first ([`crate::quant::Plan::stored_weights`]). Each product reads its weight in
     /// that format where it lies and computes the values it decodes to in F32, so the logits equal
     /// the F32 model's whose weights hold those values, bit for bit
-    /// (`docs/completed-plans/dataflow-compiler.md` F1c). Apply after [`Llama::fused`].
+    /// (`docs/guide/storage-formats.md`). Apply after [`Llama::fused`].
     pub fn with_stored_weights(self, format: crate::quant::Format) -> Self {
         crate::quant::apply(
             self.untied(),

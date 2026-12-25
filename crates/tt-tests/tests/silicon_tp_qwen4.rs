@@ -1,4 +1,4 @@
-//! Qwen4-35B-A3B on two cards (`docs/plans/qwen4-35b-a3b.md` phase 5): its routed experts dealt by
+//! Qwen4-35B-A3B on two cards (`crates/tt-models/src/qwen4/README.md`): its routed experts dealt by
 //! expert id (`Qwen4::pretrained_for_inference` with `halves`: experts 0-127 on card 0, 128-255 on
 //! card 1, each card's routed products over its own, `down`'s two halves summed card 0's first),
 //! everything else replicated, traced, under the performance contract (ADR 0006: BFP8 experts and
@@ -184,7 +184,7 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
 
 /// The same claims, floors and prompts with each prompt one 32-row chunk: from
 /// `qwen35::DELTA_BLOCK_ROWS` rows the DeltaNets run the chunkwise delta rule
-/// (compute-bound-prefill.md Q3), which 8- and 16-row chunks never reach. The prompts are 19 to 27
+/// (`tt_kernels::delta_blocks`), which 8- and 16-row chunks never reach. The prompts are 19 to 27
 /// tokens, so each chunk has padding rows.
 #[test]
 #[cfg_attr(
@@ -198,8 +198,8 @@ fn the_whole_model_in_chunks_of_32_rows_agrees_with_transformers() {
 
 /// The same claims, floors and prompts with each prompt one 512-row chunk over a cache of 1,024:
 /// from `qwen35::ONLINE_ROWS` rows the full-attention layers run the online attention
-/// (`burn_tt::attention_online`, its key blocks combined as they come, `docs/plans/qwen4-flash-
-/// attention.md`), which 32-row chunks never reach. Each chunk is mostly padding rows.
+/// (`burn_tt::attention_online`, its key blocks combined as they come,
+/// `docs/guide/attention.md`), which 32-row chunks never reach. Each chunk is mostly padding rows.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -371,7 +371,7 @@ fn the_whole_model_agrees_on<B: tt_models::generate::TracedBackend>(
     }
 }
 
-/// The whole model as a layer pipeline (`docs/plans/layer-pipeline.md`), layers 0-19 on card 0 and
+/// The whole model as a layer pipeline (`docs/guide/multi-card.md`), layers 0-19 on card 0 and
 /// 20-39 on card 1, held to the same floors as the tensor-parallel model: each prompt one 32-row
 /// chunk, which takes the chunkwise delta rule, then teacher-forced steps. One chunk a prompt, so no
 /// two overlap: overlapped chunks are `silicon_pipeline_qwen4`'s claim, bit for bit.
@@ -415,7 +415,7 @@ fn the_whole_model_as_two_stages_agrees_with_transformers() {
     });
 }
 
-/// The same two stages by rounds of guessed tokens (`docs/plans/qwen4-mtp.md`), held to the same floors:
+/// The same two stages by rounds of guessed tokens (`crates/tt-models/src/qwen4/README.md`), held to the same floors:
 /// after each prompt, passes of three rows with the reference's tokens given, all of them kept, then one
 /// to three of them, other tokens in the refused places, whose own number the kept rows do not show.
 #[test]

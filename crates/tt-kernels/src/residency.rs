@@ -1,4 +1,4 @@
-//! Planned L1 residency (`docs/completed-plans/planned-l1-residency.md`): which of a captured graph's tensors
+//! Planned L1 residency (`docs/guide/l1-residency.md`): which of a captured graph's tensors
 //! could live in a persistent region at the top of each unit's `DATA` arena, from the op that makes
 //! them to the last op that reads them, instead of going through GDDR in between.
 //!
@@ -41,7 +41,7 @@ pub const ALIGN: u64 = tt_isa::dram::ALIGN;
 static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PLANS: std::sync::Mutex<Vec<(Graph, Plan)>> = std::sync::Mutex::new(Vec::new());
 
-/// A development probe (`docs/completed-plans/planned-l1-residency.md` Phase 1): every capture plans its
+/// A development probe (`docs/guide/l1-residency.md`): every capture plans its
 /// graph as it ends, with an L1 path assumed for every op, prints the plan (`RESIDENCY ...`) and
 /// keeps it for [`take_plans`]. Nothing is made resident. Process-wide; dev-facing.
 #[doc(hidden)]
@@ -361,7 +361,7 @@ pub struct Graph {
     pub unattributed: u64,
 }
 
-/// A development probe (`docs/plans/residency-scaling.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
+/// A development probe (`docs/guide/l1-residency.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
 /// every graph [`Plan::make_rows`] plans, with its budget and row delivery, to `<dir>` as it starts
 /// ([`Graph::write_text`]), and prints how long the plan took; a host-only bench replays them
 /// ([`Graph::read_text`]).
@@ -681,7 +681,7 @@ impl ChannelIndex {
 
 /// Which GDDR slots belong to which of a capture's tensors: each address, the latest allocation
 /// that holds it. A capture that reuses its tensors' GDDR allocates a tensor over the slots of one
-/// it freed, whose last reader was already queued (`docs/plans/long-context.md` 1.G); grown op by
+/// it freed, whose last reader was already queued (`docs/guide/l1-residency.md`); grown op by
 /// op ([`Index::extend`] to [`crate::trace::OpRecord::allocs`]), it names the tensor an address
 /// held at each op.
 #[derive(Default)]
@@ -1060,7 +1060,7 @@ fn op_alloc_prefixes(c: &Capture, allocs_len: usize) -> Vec<usize> {
 /// Whether move `w`, plain or expanded from the record `head`, is one [`Applied::rewrite`]
 /// redirects: a plain `READ` or `WRITE`, or a `READ_RUN` without flags, a `WRITE_RUN` or a
 /// `SCATTER`. A product's `SCATTER` expands to whole-tile writes as a `WRITE_RUN` does, so its
-/// output can go straight into its consumers' L1 (`docs/completed-plans/planned-l1-residency.md` Phase 3).
+/// output can go straight into its consumers' L1 (`docs/guide/l1-residency.md`).
 fn plain(head: Option<[u32; 8]>, w: [u32; 8]) -> bool {
     match head {
         None => matches!(w[0], op::READ | op::WRITE),
@@ -1346,7 +1346,7 @@ enum LeaveOut {
 }
 
 /// How a plan delivers a resident row that an op reads whole on many units ([`Tensor::replicated`]:
-/// a product's packed `A`, RMSNorm's twin), `docs/completed-plans/planned-l1-residency.md` 2f.
+/// a product's packed `A`, RMSNorm's twin), `docs/guide/l1-residency.md`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Rows {
     /// Not at all: such a row stays in GDDR.
@@ -1354,14 +1354,14 @@ pub enum Rows {
     /// Phase 2's: a copy on every unit that reads it, written by each producer to itself and by
     /// multicast to every rectangle of the others. ~250 us a multiply on the 1.7B (2e).
     Multicast,
-    /// 2f (a): a copy on `h` of its readers ([`holders`]), each producer writing its tiles to each
+    /// A copy on `h` of its readers ([`holders`]), each producer writing its tiles to each
     /// by unicast, each reader pulling what it reads from its holder (`op::READ_L1`). Only for a
     /// row every reader reads alike ([`Tensor::read_alike`]), so a holder's copy serves each, or
     /// rows a few groups of units read, each alike ([`Tensor::grouped_rows`]), `h` holders a group.
     Held(usize),
 }
 
-/// What 2f measured best on the 1.7B's decode step (card 0, `1792537293`: 20.06 ms, against 20.18
+/// What measured best on the 1.7B's decode step (card 0, `1792537293`: 20.06 ms, against 20.18
 /// with 4 and 21.03 without residency). Delivering one row alone, 4 were best
 /// (`silicon_probe_row_delivery`, `1792533708`: 8-10 us a `[1, 2048]` row to 32-104 readers
 /// against 9-17 through GDDR); in a step the other rows have fewer readers, and 2 holders cost
@@ -1412,7 +1412,7 @@ pub struct Plan {
     /// tensor is held by each unit that reads it.
     pub held: BTreeMap<usize, Held>,
     /// Tensors made inside the graph that nothing reads ([`Reason::NeverRead`]), every write of
-    /// them a plain move: a planned capture writes them nowhere (2g; a row written both as tiles
+    /// them a plain move: a planned capture writes them nowhere (a row written both as tiles
     /// and as its packed twin, where the next op reads one).
     pub dropped: BTreeSet<usize>,
 }
@@ -1516,7 +1516,7 @@ fn classes(g: &Graph, period: Option<Period>) -> Vec<Vec<usize>> {
 /// The most a region at the top of an arena ending at `data_end` can take with every op of `g`
 /// laid out as it was: `data_end` less the highest of the ops' needs
 /// ([`crate::trace::OpRecord::l1_need`], the lowest arena end each op's layouts stand at), in whole
-/// [`ALIGN`]s (`docs/completed-plans/planned-l1-residency.md` 2h). At the 1.7B, the `K` = 2048 products'
+/// [`ALIGN`]s (`docs/guide/l1-residency.md`). At the 1.7B, the `K` = 2048 products'
 /// widest blocks set it: 110,464 bytes.
 pub fn cap(g: &Graph, data_end: u64) -> u64 {
     let (_, need) = neediest(g);
@@ -1535,7 +1535,7 @@ impl Plan {
     /// (`Session::set_residency`), every op planned below it.
     ///
     /// The period's pinning (one address for the tensor at one place of every repeat) is what
-    /// lets a layer's repeats share a body (`docs/completed-plans/layer-sub-traces.md`), not what makes
+    /// lets a layer's repeats share a body (retired: `docs/learnings/failed-approaches.md`), not what makes
     /// a plan correct. Where it costs tensors (a repeat's two tensors live at once, one stays in
     /// GDDR, or a class finds no room), the graph is planned without it too, and the plan that
     /// spares more GDDR bytes is kept (the periodic one on a tie). Where a class finds no room,
@@ -2261,7 +2261,7 @@ impl Plan {
     }
 }
 
-/// A plan applied to a capture of the same graph (`docs/completed-plans/planned-l1-residency.md` Phase 2):
+/// A plan applied to a capture of the same graph (`docs/guide/l1-residency.md`):
 /// what the planned capture's ops' lists become, op by op, so its resident tensors move between
 /// units' L1 and never through GDDR.
 ///
@@ -3077,7 +3077,7 @@ pub fn rectangles(tiles: &[(u8, u8)]) -> Vec<((u8, u8), (u8, u8))> {
     out
 }
 
-/// How a row that many units read whole reaches them (`docs/completed-plans/planned-l1-residency.md` 2f):
+/// How a row that many units read whole reaches them (`docs/guide/l1-residency.md`):
 /// a product's packed `A`, RMSNorm's twin. Its producers each hold a few of its face rows; every
 /// reader needs all of them. [`crate::session::Session::probe_row_delivery`] measures each.
 #[doc(hidden)]
@@ -3090,13 +3090,13 @@ pub enum RowScheme {
     /// multicasts it to every rectangle of the other readers (2e: ~250 us a multiply, the
     /// rectangles' multicasts serialized).
     Multicast,
-    /// 2f (c): [`RowScheme::Multicast`], its multicasts marked as runs
+    /// [`RowScheme::Multicast`], its multicasts marked as runs
     /// ([`tt_isa::dm::MCAST_RUN_ACKS`]): a producer's acknowledgements counted once, after its last.
     MulticastRunAcks,
-    /// 2f (a): each producer writes each face row to `h` holders among the readers ([`holders`]);
+    /// Each producer writes each face row to `h` holders among the readers ([`holders`]);
     /// each reader pulls the row whole from its holder, one `READ_L1` a request.
     Held(usize),
-    /// 2f (b): each producer writes each face row to one gatherer (the middle reader); an op of its
+    /// Each producer writes each face row to one gatherer (the middle reader); an op of its
     /// own then multicasts the row whole from there, a request at a time, to every rectangle of the
     /// other readers, which read their own copy.
     Relay,
@@ -3278,8 +3278,8 @@ fn first_fit(
     (offsets, region)
 }
 
-/// Ops within which two classes' lifetimes are near (slice 5, `slot-gap`, row N3 of
-/// `docs/plans/inkling-codesign-loop.md`): a class whose bytes another one's last read left fewer
+/// Ops within which two classes' lifetimes are near
+/// (`docs/guide/l1-residency.md`): a class whose bytes another one's last read left fewer
 /// than this many ops before is written by an op that waits for that read on every unit that made
 /// it (a write-after-read barrier the GDDR round trip used to hide). 2 measured -0.1 ms ahead of 1.
 const NEAR_OPS: usize = 2;
@@ -3290,7 +3290,7 @@ fn near(a: &[(usize, usize)], b: &[(usize, usize)], near: usize) -> bool {
         .any(|&(sa, ea)| b.iter().any(|&(sb, eb)| sa <= eb + near && sb <= ea + near))
 }
 
-/// The repair after a fit that fits (slice 5): the classes `kept`, earliest first (then first), each
+/// The repair after a fit that fits: the classes `kept`, earliest first (then first), each
 /// sharing bytes with a class whose lifetimes come within `near` ops of its own, move to the lowest
 /// place that shares bytes with none of the classes within `near` ops of it -- those it overlaps in
 /// time among them -- where that place ends within `budget`. A class with no such place stays where
@@ -3381,7 +3381,7 @@ fn lowest_free(conflicts: &mut [(u64, u64)], bytes: u64) -> u64 {
         .expect("past every conflict fits")
 }
 
-/// The planner as it was before `docs/plans/residency-scaling.md` (one class left out a fit, each
+/// The planner in its first, slow form (one class left out a fit, each
 /// fit quadratic in the classes): the reference the new one is held to, plan for plan.
 #[cfg(test)]
 impl Plan {
@@ -3606,7 +3606,7 @@ impl Plan {
 /// and its first fit as they are, a class's bytes read once, and a fit skipped only where the bytes
 /// live at one op already exceed the budget (a fit puts classes live at one op in disjoint ranges, so
 /// its region is at least their sum; every fit it does make is checked against that bound). The new
-/// planner is held to it where the reference itself takes hours (`docs/plans/residency-scaling.md`).
+/// planner is held to it where the reference itself takes hours (`docs/guide/l1-residency.md`).
 #[cfg(test)]
 impl Plan {
     pub(crate) fn make_rows_certified(
@@ -3959,7 +3959,7 @@ mod tests {
     /// The recorded graphs in `TT_RESIDENCY_GRAPHS` (a directory of [`Graph::write_text`] files:
     /// `TT_PROBE_RESIDENCY_GRAPHS` writes them), each planned as the session plans it, timed; and
     /// what the plan is. Host only; `cargo test -p tt-kernels --release --lib bench_recorded --
-    /// --ignored --nocapture` (`docs/plans/residency-scaling.md`).
+    /// --ignored --nocapture` (`docs/guide/l1-residency.md`).
     #[test]
     #[ignore = "a bench over recorded graphs: TT_RESIDENCY_GRAPHS=<dir>"]
     fn bench_recorded_graphs() {
@@ -4631,7 +4631,7 @@ mod tests {
         );
         assert_ne!(xs[0], hs[0]);
         // At most three live at once (x, y and h at the first add): the fit takes three slots,
-        // and with room the repair gives each of a layer's five classes its own (slice 5).
+        // and with room the repair gives each of a layer's five classes its own.
         assert_eq!(p.region, 5 * ONE);
         let plain = Plan::make_within(&g, 3 * ONE, |_, _| true);
         plain.check(&g).expect("the plan keeps its rules");
@@ -4729,7 +4729,7 @@ mod tests {
         n
     }
 
-    /// Slice 5: two tensors one op apart (`a` read by op 1, `b` written by op 2) share a slot in the
+    /// Two tensors one op apart (`a` read by op 1, `b` written by op 2) share a slot in the
     /// fit, beside `c`, which `b`'s last reader writes. With room for three slots the repair moves
     /// `a` off `b`'s; with room for two (the fit) they stay together, and nothing leaves the region
     /// for it. Either plan keeps the rules.
@@ -4758,7 +4758,7 @@ mod tests {
         assert!(near_sharing(&tight, &g) > 0);
     }
 
-    /// Slice 5 over random graphs: every plan's region stays within its budget, every plan that
+    /// Over random graphs: every plan's region stays within its budget, every plan that
     /// keeps the fit's classes keeps the rules, and with room no tensor shares bytes with one near
     /// it in ops.
     #[test]
@@ -5412,7 +5412,7 @@ mod tests {
         assert_eq!(held.plan.check(&held.graph), Ok(()));
     }
 
-    /// 2g: a tensor the graph makes and never reads (tensor 1, beside a held twin) has its writes
+    /// A tensor the graph makes and never reads (tensor 1, beside a held twin) has its writes
     /// dropped: they leave the list, the twin's are rewritten as before. A read of it is refused
     /// by the rewrite, and a plan dropping a tensor that is read by the check.
     #[test]
@@ -5537,8 +5537,34 @@ mod tests {
             "{parts:?} {lands:?}"
         );
         // The trace keeps every slot it took.
-        let kept: u64 = alloc.take_pool().iter().map(|&(_, _, len)| len).sum();
+        let kept = alloc.take_pool();
+        let kept = kept.own.bytes() + kept.exchanged.iter().map(|r| r.2).sum::<u64>();
         assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
+    }
+
+    /// A tensor sent in the last exchange out of other traces' scratch and given back before the capture
+    /// ends outlives it there, since the other card may still read it, but nobody holds it: it has no
+    /// serial to wait for. One its caller holds has.
+    #[test]
+    fn what_was_sent_last_from_shared_scratch_outlives_the_capture_unheld() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let n = alloc.channel_count();
+        let lent = 64 * tt_isa::dm::TILE_SLOT;
+        let shared = crate::scratch::Ranges::of((0..n).map(|c| (c, 1 << 20, lent)));
+        alloc.start_log();
+        alloc.start_pool_over(&shared, Default::default());
+        let sent = [0, 1].map(|_| {
+            let part = alloc.alloc(n).unwrap();
+            alloc.note_exchange([&part].into_iter(), true);
+            assert!(alloc.give_to_pool(&part));
+            part
+        });
+        let held = alloc.alloc(n).unwrap();
+        let mut outlived = alloc.take_pool().outlived;
+        outlived.sort_by_key(|o| o.1);
+        // The first is the pool's again: an exchange came after it.
+        let _ = sent;
+        assert_eq!(outlived, [(None, 1), (Some(held.serial()), 2)]);
     }
 
     /// A capture that reuses its GDDR (`DramAlloc::start_pool`): `a` freed into the pool beside
@@ -5755,7 +5781,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled,
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 

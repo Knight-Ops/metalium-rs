@@ -1,4 +1,4 @@
-//! Qwen4's multi-token-prediction layer (`mtp.*` in the checkpoint; `docs/plans/qwen4-mtp.md`): a
+//! Qwen4's multi-token-prediction layer (`mtp.*` in the checkpoint; `README.md` here): a
 //! guess at the token after the next one, from what the model computed for the last.
 //!
 //! At position `p` it takes the model's four streams there (as they leave its last layer, before the
@@ -44,7 +44,7 @@ pub struct Mtp<B: Backend> {
     pub(crate) layer: Qwen4<B>,
 }
 
-/// The tokens guessed a round. Measured over real chats (`docs/plans/qwen4-mtp.md`): two give 2.26 tokens
+/// The tokens guessed a round. Measured over real chats: two give 2.26 tokens
 /// a round greedily and 2.12 sampled; a third guess, made from two guesses, costs more than it adds.
 pub const GUESSES: usize = 2;
 

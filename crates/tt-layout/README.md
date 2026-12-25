@@ -1,25 +1,25 @@
 # tt-layout
 
-Host-side tilization: a strided row-major tensor to the L1 image the unpacker
-reads, and back. Shippable, `#![forbid(unsafe_code)]`, depends only on `tt-isa`.
+Converts between a strided row-major tensor and the tile images the unpacker reads, on the host. Shippable,
+`#![forbid(unsafe_code)]`, depends only on `tt-isa`.
 
-The tile shape is not decided here. `tt_isa::tile::TileDescriptor` decides it, and
-this crate walks the tensor in whatever order the descriptor implies. The familiar
-32x32 tile of four 16x16 faces is one descriptor, `Layout::tt_metal_32x32`.
+`tt_isa::tile::TileDescriptor` decides what a tile looks like; this crate walks the tensor in the order the descriptor
+implies. The usual 32x32 tile of four 16x16 faces is `Layout::tt_metal_32x32`.
 
 ## API
 
 | Item | What it is |
 |---|---|
-| `tilize(&TensorView, &Layout) -> Vec<u8>` | Tensor to a contiguous run of tile images, row-major tile order. |
-| `detilize(...)` | The inverse into a `TensorViewMut`; drops padding. |
-| `Layout` | A `[batch, rows, cols]` tensor mapped onto a grid of tile images. |
-| `TensorView` / `TensorViewMut` | Strided views over host buffers (the shape Burn hands tensors in). |
-| `HostDtype` | `F32`, `Bf16`, `F16`. |
-| `PadValue` | What ragged edges are padded with (`Zero`). |
+| `tilize(&TensorView, &Layout) -> Vec<u8>` | A tensor to a contiguous run of tile images, tiles in row-major order |
+| `detilize(..)` | The inverse, into a `TensorViewMut`; drops the padding |
+| `Layout` | A `[batch, rows, cols]` tensor mapped onto a grid of tiles |
+| `TensorView`, `TensorViewMut` | Strided views of host bytes, the shape in which Burn hands tensors over |
+| `HostDtype` | `F32`, `Bf16`, `F16` |
+| `PadValue` | What fills a ragged edge. Only `Zero`: right for a sum, wrong for a minimum |
+| `bfp::{pack_tile, pack_tiles}` | FP32 to BFP8, BFP4 or BFP2, bit for bit as the card's packer does it, so that a weight can be uploaded packed |
 
-Used by `tt_kernels::matmul` (`tilize_f32`) to stage operands, including every
-`DramTensor` upload.
+There is no host BFP *unpacking* here: packed tensors are widened on the card. Formats and slot sizes:
+[storage-formats.md](../../docs/guide/storage-formats.md).
 
 ## Test
 
@@ -27,16 +27,12 @@ Used by `tt_kernels::matmul` (`tilize_f32`) to stage operands, including every
 cargo test -p tt-layout
 ```
 
-- `tests/roundtrip.rs` (G1): tilize then detilize is the identity over a proptest
-  corpus of shapes.
-- `tests/placement.rs` (G2): every datum lands at the byte the unpacker would fetch
-  it from.
+- `tests/roundtrip.rs`: tilize then detilize is the identity, over generated shapes.
+- `tests/placement.rs`: every datum lands on the byte the unpacker would fetch it from. The round trip cannot see a
+  transposed face order, because both directions would agree on it.
 
-## Gotchas
+## Rules
 
-- This host layout crate converts FP32, BF16 and FP16; it has no BFP encoder.
-  Native BFP8/4/2 pack/unpack lives in `tt-kernels::bfp` and runs on Tensix;
-  see [the storage contract](../../docs/completed-plans/mixed-bfp-storage.md).
-- The device does not read every FP16 bit pattern the way the host writes it (see
-  `HostDtype::F16`'s doc).
-- `PadValue` has only `Zero`: right for accumulation, wrong for a min-reduction.
+- The device does not read every FP16 bit pattern as the host wrote it; see `HostDtype::F16`.
+- `bfp` follows the packer *as measured*, including its rounding and its special values. A change needs the card's gate
+  (`step92_bfp_formats`), not only the host tests.

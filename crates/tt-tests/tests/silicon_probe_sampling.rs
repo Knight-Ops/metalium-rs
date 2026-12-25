@@ -1,5 +1,5 @@
 //! What choosing a decode step's token on the card costs, against downloading its logits
-//! (decode-to-bandwidth Phase 7): a `[1, 49152]` row of logits, traced on every tile, replayed
+//! (`docs/guide/kernel-fusion.md`): a `[1, 49152]` row of logits, traced on every tile, replayed
 //! with the logits downloaded or with only the chosen token.
 //!
 //! `cargo xtask bench --device 0 --filter silicon_probe_sampling`

@@ -1,4 +1,4 @@
-//! Qwen4-35B-A3B's text model (`qwen4_moe`), the plan in `docs/plans/qwen4-35b-a3b.md`.
+//! Qwen4-35B-A3B's text model (`qwen4_moe`), described in `README.md` here.
 //!
 //! The model is a Qwen3.5-style hybrid with four additions. Its token mixers are the Qwen3.5 ones
 //! ([`crate::qwen35`]): three Gated DeltaNet layers, then one gated softmax attention, repeated.
@@ -16,7 +16,7 @@
 //!
 //! The reference is `transformers`' `modeling_qwen4_moe.py` at
 //! `08641c5b43aff7e606734299c606e3a62171bc5f`. These are its details the configuration does not
-//! state (`docs/plans/qwen4-35b-a3b.md`, Phase 0):
+//! state:
 //! - Every RMSNorm is zero-centred (`1 + w`, in F32), the stream norms grouped per `hidden`
 //!   features. The exception is the DeltaNet's output norm: plain `w`, gated by `sigmoid(z)`.
 //! - There is no final norm: the hyper-connection mixer's read goes straight to the head.
