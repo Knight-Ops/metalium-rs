@@ -2,12 +2,14 @@
 //! or the server's protocols against a client (`tt_serve::scripted`).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::engine;
 use tt_serve::models::Model;
+use tt_serve::record::recorded;
 use tt_serve::scripted::{Pace, Player, Rule};
 use tt_serve::stop::Stop;
 use tt_serve::text::Text;
@@ -28,11 +30,12 @@ OPTIONS:
   --context <n>     the context in tokens (default 131072)
   --read <n>        prompt tokens read a second (default 100000)
   --write <n>       reply tokens written a second (default 1000)
+  --record <dir>    as tt-serve's
   --bind <addr>     the address to listen on (default 127.0.0.1:8000)
 ";
 
 fn run() -> Result<(), String> {
-    let (mut model, mut script) = (None, None);
+    let (mut model, mut script, mut record) = (None, None, None);
     let (mut max_len, mut pace) = (
         131_072,
         Pace {
@@ -53,6 +56,7 @@ fn run() -> Result<(), String> {
         match a.as_str() {
             "--model" => model = Some(Model::from_name(&v).ok_or_else(bad)?),
             "--script" => script = Some(v),
+            "--record" => record = Some(PathBuf::from(v)),
             "--context" => max_len = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
             "--read" => pace.read = speed()?,
             "--write" => pace.write = speed()?,
@@ -80,7 +84,11 @@ fn run() -> Result<(), String> {
         watch: Watch::default(),
         stop: stop.clone(),
     };
-    serve(bind, router(Arc::new(state)), engine, stop)
+    let mut routes = router(Arc::new(state));
+    if let Some(dir) = &record {
+        routes = recorded(routes, dir)?;
+    }
+    serve(bind, routes, engine, stop)
 }
 
 fn main() {
