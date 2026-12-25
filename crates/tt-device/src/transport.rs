@@ -252,7 +252,7 @@ pub trait Transport {
     /// another) are configured through the same array. A window this process took without the
     /// driver's knowledge can be handed to that process and retargeted under this one's shadow: every
     /// read through it then returns another address's words until something forces a retarget
-    /// (silicon-operating-notes, 2026-12-19: four false 512-row timeouts, each just after the other
+    /// (silicon-operating-notes, "Another process's window": four false 512-row timeouts, each just after the other
     /// card's `tt-smi -r`). Off where nothing else exists: the simulator and the dummy.
     fn arbitrates_windows(&self) -> bool {
         false

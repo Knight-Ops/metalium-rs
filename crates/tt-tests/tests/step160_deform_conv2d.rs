@@ -378,8 +378,8 @@ fn border_samples_match_flex() {
 ///
 /// In `MatmulMode::Exact` the products are the SFPU's, so the result must equal Flex's NaN for NaN:
 /// that isolates the gathers and the bilinear arithmetic. In the default mode the Matrix Unit's
-/// unpack turns a NaN into an infinity and `inf * 0` into zero (silicon-operating-notes, the 17-pair
-/// special corpus), so the poisoned cells take other non-finite values; what must still hold is that
+/// unpack turns a NaN into an infinity and `inf * 0` into zero (silicon-operating-notes,
+/// "Element-wise operations"), so the poisoned cells take other non-finite values; what must still hold is that
 /// every cell Flex leaves finite is equal, so the poison went no further.
 #[test]
 fn non_finite_x_reaches_only_its_samples() {

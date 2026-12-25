@@ -1,4 +1,4 @@
-//! C2r of `docs/plans/inkling-loop.md`: **Burn's plain softmax over short rows as one op**
+//! (`docs/guide/kernel-fusion.md`) **Burn's plain softmax over short rows as one op**
 //! (`tt_kernels::tensor::softmax_short_rows`, `Session::softmax_short`; burn-tt routes to it
 //! eagerly and from `Tt`'s fusion stream, `fusion::chain::SOFTMAX`, on by default; the gates
 //! compare it with the composition through `burn_tt::set_softmax_short`). Inkling's attention
@@ -32,7 +32,7 @@
 //! - **Negative control:** the zeros skipped (`tensor::probe_softmax_short_unzeroed`) while the
 //!   claim stays: the padding is not zero, and the product of two short softmaxes along their
 //!   columns is wrong.
-//! - **Slice 4 (`mix-softmax`):** the programs limited to a tile row's live rows
+//! - **The row limit:** the programs limited to a tile row's live rows
 //!   are the composition bit for bit, and one 4-row group short is caught (the negative control,
 //!   `tensor::probe_softmax_short_rows_short`); the scale (`softmax_short(x, Some(s))`) is the
 //!   separate `MUL_SCALAR` then the composition bit for bit, on one card and on two; traced,
@@ -329,7 +329,7 @@ fn negative_control_unzeroed_padding_breaks_the_product() {
     });
 }
 
-/// Slice 4 (`mix-softmax`) rows: a tile row's live rows 1 to 33 (a ragged last tile row) at
+/// The row limit's rows: a tile row's live rows 1 to 33 (a ragged last tile row) at
 /// columns 2 to 64, ordinary values and the special patterns.
 const LIVE_ROWS: [(usize, usize, usize); 14] = [
     (1, 2, 0),
@@ -348,7 +348,7 @@ const LIVE_ROWS: [(usize, usize, usize); 14] = [
     (28, 2, 7),
 ];
 
-/// Slice 4: the programs built for a tile row's live rows (one 4-row group, where it has 1 to 4)
+/// The row limit: the programs built for a tile row's live rows (one 4-row group, where it has 1 to 4)
 /// give the composition's bits and zero padding, as the whole-tile programs do.
 #[test]
 fn row_limited_programs_are_the_composition() {
@@ -418,7 +418,7 @@ fn negative_control_one_group_short_is_caught() {
     });
 }
 
-/// Slice 4's scales: Inkling 2 Mini's `h^-0.5` (`h` = 2304, as `f64` rounded to `f32`, as
+/// The scales: Inkling 2 Mini's `h^-0.5` (`h` = 2304, as `f64` rounded to `f32`, as
 /// `float_mul_scalar` converts it), 1, `h^-0.5` at `h` = 1024, a negative one and a small one.
 const SCALES: [f32; 5] = [0.020_833_334, 1.0, 0.031_25, -1.75, 3.0e-3];
 
@@ -440,7 +440,7 @@ fn scaled_composed(s: &mut Session<LibTtsim<'_>>, x: &DramTensor, scale: f32) ->
     p
 }
 
-/// Slice 4's scale: `softmax_short(x, Some(scale))` is `MUL_SCALAR` then the composition, bit
+/// The scale: `softmax_short(x, Some(scale))` is `MUL_SCALAR` then the composition, bit
 /// for bit, its padding zero, the row limit where it applies; and the scale is applied
 /// (the result differs from the unscaled one's on ordinary rows).
 #[test]
@@ -793,7 +793,7 @@ fn traced_softmaxes_fuse_bit_for_bit() {
                     old_refills,
                     "n = {n}: P's refill before P S gone: {entries:?}"
                 );
-                // Slice 4: `SCALED_SOFTMAX` takes the scores' scale into the one op, so no
+                // `SCALED_SOFTMAX` takes the scores' scale into the one op, so no
                 // element-wise part (the scale's gather) precedes the softmax's row gather.
                 assert!(
                     !entries
@@ -889,7 +889,7 @@ fn two_cards_run_it_as_the_composition() {
             for b in [x, max, ex, sum, want, got] {
                 e.free(b);
             }
-            // Slice 4's scale: `MUL_SCALAR` then the composition.
+            // With a scale: `MUL_SCALAR` then the composition.
             let scale = SCALES[0];
             let x = e
                 .upload(&matrix(rows, cols, first, 91), rows, cols)
@@ -972,7 +972,7 @@ fn footprint_shapes() -> Vec<(usize, usize)> {
 }
 
 /// The same columns at other live rows of the same classes (a tile row of one 4-row group, which
-/// slice 4 limits, and one of more rows, which runs whole tiles): a second pass that may place
+/// the row limit takes, and one of more rows, which runs whole tiles): a second pass that may place
 /// no program the first did not.
 fn footprint_shapes_again() -> Vec<(usize, usize)> {
     shapes_of_rows([3, 4, 13, 24])
@@ -992,7 +992,7 @@ fn shapes_of_rows(rows: [usize; 4]) -> Vec<(usize, usize)> {
 /// No program a shape (a zeroing program a shape filled a unit's program cache on the card, run
 /// `1796861221`): a second pass over other live rows of the same classes and the same columns
 /// places no program the first pass did not; and over the units each runs on, the one op keeps no
-/// more programs, nor bytes, than the composition. (Slice 4's row-limited element-wise programs,
+/// more programs, nor bytes, than the composition. (The row-limited element-wise programs,
 /// a fixed set a kind and tile width, put more on the one op's unit than the composition puts on
 /// that unit, which spreads over eight: the model's space report is the per-unit gate, the
 /// fullest unit 217,504 of 245,760 bytes at `1797182242`.)

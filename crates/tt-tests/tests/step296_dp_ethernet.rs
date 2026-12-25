@@ -1,5 +1,5 @@
 //! Data-parallel training's all-reduce over the cards' Ethernet (`burn_tt::mesh_pair`,
-//! `docs/plans/data-parallel-training.md`, Stage 2): two Burn devices as the two cards of the
+//! `docs/guide/multi-card.md`): two Burn devices as the two cards of the
 //! tensor-parallel lane's mesh, each card's gradient copied to the other as its stored tiles
 //! (`Mesh::exchange`), folded on each card in rank order.
 //!

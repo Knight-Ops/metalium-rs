@@ -1,6 +1,6 @@
 //! Which of the tensor operations `tt_models::inkling`'s formulations lean on run natively on
 //! burn-tt, each against burn-flex: one test an operation, so a refusal names it. A probe of the
-//! backend's coverage for the Inkling 2 Mini lane (`docs/plans/inkling-2-mini.md`), silicon only.
+//! backend's coverage for the Inkling 2 Mini lane (`crates/tt-models/src/inkling/README.md`), silicon only.
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};

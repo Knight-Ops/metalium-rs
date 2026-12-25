@@ -45,8 +45,8 @@ use crate::cfg::generated::thcon;
 /// are known for all of them.
 ///
 /// The numeric `InDataFormat`/`OutDataFormat` encoding is deliberately absent: it
-/// appears in neither the specification tree nor `cfg_defines.h`. See the module
-/// note in `docs/completed-plans/phases-0-10-checklist.md` open question 9.
+/// appears in neither the specification tree nor `cfg_defines.h`. The codes this
+/// stack uses, as measured, are in [`crate::format`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum L1Format {
     /// IEEE754 FP32.

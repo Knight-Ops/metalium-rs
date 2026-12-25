@@ -7,8 +7,8 @@ license.workspace = true
 description = "Blackhole ISA: instruction encoders, register maps, coordinate spaces. no_std, no dependencies."
 
 [features]
-# The L1 layout of firmware that can stamp its work (`l1::roles::SLOT`). Turned on only by the images'
-# own `profile`, so that host and firmware agree.
+# Passed on by the images' own `profile`. Selects nothing here: the L1 layout is the same in every
+# build.
 profile = []
 
 [dependencies]

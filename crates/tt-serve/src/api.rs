@@ -2,9 +2,9 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, penalties and `min_p` other than their neutral values, a `tool_choice` that
-//! forces a call, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
-//! strings.
+//! log probabilities, penalties and `min_p` other than their neutral values, `echo`, `suffix`,
+//! `best_of`, a prompt of several strings; and, for a model whose replies cannot be held to a
+//! grammar, a `tool_choice` that forces a call and JSON modes.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

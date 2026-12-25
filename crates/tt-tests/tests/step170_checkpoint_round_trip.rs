@@ -1,6 +1,6 @@
 //! A training run interrupted by a checkpoint continues exactly as an uninterrupted one.
 //!
-//! B15's checkpoint gate (`burn-backend-parity.md` 3.4). Burn's `Learner` saves a model through a
+//! The checkpoint gate. Burn's `Learner` saves a model through a
 //! `FileRecorder`; this uses the same recorder (`BinFileRecorder` at full precision) directly. A
 //! `TinyTransformer` trains on the device: once for `BEFORE + AFTER` steps straight through, and
 //! once for `BEFORE` steps, saved, loaded into a *fresh* model, and trained `AFTER` more on the

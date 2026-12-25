@@ -1,6 +1,6 @@
 //! Attention's scale, mask and softmax over rows of any length as one op
-//! (`Session::softmax_rows`, `tt_kernels::softmax`; roadmap Track 1, "Then the long-context
-//! softmax"): each tile row streamed through L1 in three passes, its statistics kept in L1.
+//! (`Session::softmax_rows`, `tt_kernels::softmax`;
+//! `docs/guide/attention.md`): each tile row streamed through L1 in three passes, its statistics kept in L1.
 //!
 //! The claims:
 //! - **The model's bits.** The device equals `sfpu::softmax::reference` (the same programs run by
@@ -19,7 +19,7 @@
 //!   first built), each against its model and both against the composition, including rows longer
 //!   than one reduction run (`per` > 219 tiles, where the composition's maximum and sum stream
 //!   through GDDR in continuations and take their clamp as an op of its own): the rows burn-tt
-//!   routes here by default (`docs/plans/long-context.md`, "Long-prompt softmax passes").
+//!   routes here by default (`docs/guide/attention.md`).
 //!
 //! Watched failing: the pass-1 accumulate reading the wrong column half (unit gate), and on the
 //! card with the accumulator carried between chunks dropped (the second chunk starting fresh);

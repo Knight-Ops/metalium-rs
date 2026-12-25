@@ -1,5 +1,5 @@
 //! Two cards joined by their Ethernet, each its own Burn device: data-parallel training's
-//! all-reduce off the host (`docs/plans/data-parallel-training.md`, "Stage 2").
+//! all-reduce off the host (`docs/guide/multi-card.md`).
 //!
 //! **What it is.** A [`tt_kernels::mesh::Mesh`] (the tensor-parallel lane's: a session on each
 //! card, a link each way, card-to-card transfers the cards start themselves) owns both cards'

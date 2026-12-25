@@ -1,5 +1,5 @@
-//! E1 of `docs/plans/inkling-loop.md`: **every one-row result writes its packed twin**
-//! (`tt_kernels::tensor::row_twins`, kept 2026-12-09). A packed twin is the row as
+//! Packed twins (`docs/learnings/performance-log.md`): **every one-row result writes its packed twin**
+//! (`tt_kernels::tensor::row_twins`, on by default). A packed twin is the row as
 //! `tensor::pack_row` lays it out, what a product's packed `A` and a norm's statistic read
 //! (`step207_packed_twin`). Before E1 four producers wrote none, so a `pack_row` entry followed
 //! each before its product: a native repack's one-row result (a `cat` of rows, a row view of a

@@ -10,7 +10,7 @@ fn dtype_capabilities_advertise_what_the_device_computes_and_no_more() {
     let d = TtDevice::new(304);
     let float = TtBackend::dtype_usage(&d, DType::F32);
     assert!(float.contains(DTypeUsage::Arithmetic) && float.contains(DTypeUsage::Accelerated));
-    // Integer arithmetic is native (the wrapping ALU, comparisons, reductions: burn-op-notes S5), so
+    // Integer arithmetic is native (the wrapping ALU, comparisons, reductions), so
     // I32 can be a default dtype; there is no integer matmul, so it is not `Accelerated`.
     let int = TtBackend::dtype_usage(&d, DType::I32);
     assert!(

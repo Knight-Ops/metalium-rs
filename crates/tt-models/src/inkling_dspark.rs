@@ -1,5 +1,5 @@
 //! DSpark, Inkling 2 Mini's own draft for speculative decoding (`mtp.safetensors` in the
-//! checkpoint's repository, `config.json`'s `mtp_config`; `docs/plans/inkling-dspark.md`).
+//! checkpoint's repository, `config.json`'s `mtp_config`; `crates/tt-models/src/inkling/README.md`).
 //!
 //! Transcribed from SGLang, the reference serving implementation (`models/inkling2_mtp.py`,
 //! `kernels/ops/speculative/inkling2_mtp.py`, `speculative/dspark_components/dspark_draft.py`,

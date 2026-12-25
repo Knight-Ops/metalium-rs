@@ -329,7 +329,7 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         on_request: true,
     },
     // Its DSpark draft (`tt_models::inkling_dspark`): three dense layers reading the target's states,
-    // for speculative decoding. docs/plans/inkling-dspark.md.
+    // for speculative decoding. crates/tt-models/src/inkling/README.md.
     WeightFile {
         model: "inkling-2-mini",
         repo: "thinkingmachines/Inkling-2-Mini",
@@ -377,7 +377,7 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         on_request: true,
     },
     // Qwen4-35B-A3B, Qwen's FP8 release: E4M3 with [128,128] block scales where quantized, BF16
-    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). docs/plans/qwen4-35b-a3b.md.
+    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). crates/tt-models/src/qwen4/README.md.
     WeightFile {
         model: "qwen4-35b-a3b",
         repo: "Qwen/Qwen4-35B-A3B-FP8",
@@ -705,7 +705,7 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         on_request: true,
     },
     // Muse Glimmer 1.5 (30B), Meta's BF16 release: a dense decoder of local and global attention with
-    // an output gate (`tt_models::glimmer`, docs/plans/muse-glimmer.md). The vision tower shares the
+    // an output gate (`tt_models::glimmer`, crates/tt-models/src/glimmer/README.md). The vision tower shares the
     // last shard and is not read.
     WeightFile {
         model: "muse-glimmer-1.5",

@@ -1010,7 +1010,7 @@ mod tests {
 
     /// A program reading a constant another program wrote is refused: the
     /// interpreter starts `LReg[11..15]` unknown, so each program must write
-    /// the constants it reads (concepts review G11). Written, it reads back
+    /// the constants it reads (`tt-metal-comparison.md` G11). Written, it reads back
     /// in every lane, `SFPCONFIG` having taken lanes 0..8's value.
     #[test]
     fn a_constant_is_known_only_to_the_program_that_writes_it() {

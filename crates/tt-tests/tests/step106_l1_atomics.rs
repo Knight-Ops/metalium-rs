@@ -6,7 +6,7 @@
 //! (`WormholeB0/TensixTile/TensixCoprocessor/AT{CAS,SWAP,INCGET,INCGETPTR}.md`),
 //! the generated layouts are `WormholeOnly`, and ttsim refuses all four
 //! (divergence row 77), so nothing below is evidence until the silicon gates
-//! have run. The silicon request order is in `docs/completed-plans/hardware-coverage-closeout.md`:
+//! have run. They are to be run on silicon in this order:
 //! `ATINCGET`, `ATSWAP`, `ATCAS` with its compare already met, then the blocking
 //! forms with a producer on another thread and the deadline active.
 //!

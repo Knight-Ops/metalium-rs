@@ -1,4 +1,4 @@
-//! The L2 graph (G0, `docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): a capture's ops as
+//! The L2 graph (`docs/guide/traced-execution.md`): a capture's ops as
 //! nodes, each with what it is ([`OpDesc`]: a [`TileOp`]'s domain, maps, edge formats and deal, or
 //! an opaque op's name), and its edges from tensor identity, the allocation serial a tensor and
 //! its views share (`tensor::Placement`). Built from the enriched [`OpRecord`]s as a capture ends
@@ -145,7 +145,7 @@ impl Declared {
 /// residency plan, which both take an op's boundary as what orders, are right for a joined op only
 /// where no part reads or overwrites what an earlier part wrote (or overwrites what it read) on
 /// another unit. Parts that need that are separate ops, with a barrier between them. Two checks
-/// hold it (`docs/plans/inkling-vertical-slice.md`): the declarations at submission
+/// hold it (`docs/guide/mixture-of-experts.md`): the declarations at submission
 /// ([`OpDesc::part_conflict`]) and the moves at the capture's end (`crate::barriers::check_parts`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpDesc {

@@ -1,4 +1,4 @@
-//! A layer pipeline over two cards (`docs/plans/layer-pipeline.md`): which chunk of a prompt each
+//! A layer pipeline over two cards (`docs/guide/multi-card.md`): which chunk of a prompt each
 //! card works on, slot by slot ([`Schedule`], which knows nothing of the model), and a decoder in
 //! two stages run that way ([`TracedPipeline`]).
 //!
@@ -1751,7 +1751,7 @@ mod tests {
 
     /// Qwen4: layers 0-19, then 20-39.
     const QWEN4: &[usize] = &[0, 1];
-    /// Inkling 2 Mini, whose middle layers run three times (`docs/plans/layer-pipeline.md`).
+    /// Inkling 2 Mini, whose middle layers run three times (`docs/guide/multi-card.md`).
     const LOOPED: &[usize] = &[0, 0, 1, 0, 1, 0, 1, 1];
 
     fn visit(chunk: usize, stage: usize) -> Option<Visit> {

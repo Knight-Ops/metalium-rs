@@ -1,4 +1,4 @@
-//! A traced step's state written in place (`docs/completed-plans/in-place-cache-write.md` D1-D3).
+//! A traced step's state written in place (`docs/guide/attention.md`).
 //!
 //! A [`SharedStateTraces`] capture names its state before the step runs (a decoder's key/value
 //! cache), so a row scatter into a state tensor (`scatter_nd` with `Assign`, the cache write)
@@ -18,7 +18,7 @@
 //!   tensor copies it and leaves it as it was;
 //! - **a decoder's generation:** a synthetic Llama's traced decode steps write their caches in
 //!   place, and its traced generation equals the copying one's token for token and bit for bit;
-//! - **the position-major cache** (`decode-to-bandwidth.md`, the A-layout): a step writes its
+//! - **the position-major cache** (`docs/guide/attention.md`, the A-layout): a step writes its
 //!   projection's row as it is, with no repack (the head-major cache's repacks are the negative
 //!   control), and generates the head-major cache's tokens and logits bit for bit.
 //!

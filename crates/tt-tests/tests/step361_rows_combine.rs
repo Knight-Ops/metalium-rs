@@ -1,5 +1,5 @@
-//! A mixture of experts' combine from a `down` written as dense rows (`docs/plans/row-layout.md`
-//! Phase 2): `Session::matmul_grouped_dense` writes the grouped product's result with its rows
+//! A mixture of experts' combine from a `down` written as dense rows (`docs/guide/mixture-of-experts.md`):
+//! `Session::matmul_grouped_dense` writes the grouped product's result with its rows
 //! laid dense (`index::dense_rows_jobs`' layout, a slot of 1,024 datums for every 32 tile columns
 //! of a row) and `Session::select_dense` picks each token's rows from it with no copy, one read of
 //! up to 2 KB a pick where the tiles' face rows took two 64-byte reads a tile column.
