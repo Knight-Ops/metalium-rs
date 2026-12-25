@@ -4844,6 +4844,17 @@ pub(crate) fn run_if_attached<R: Send + 'static>(
     try_run(device, job).ok()
 }
 
+/// [`Engine::keep_past_capture`] in the queue's order, without waiting: `on` holds for what is queued after
+/// it. Nothing for a device that is not attached or has stopped, whose next op says so.
+pub(crate) fn keep_past_capture(device: TtDevice, on: bool) {
+    if !is_attached(device) {
+        return;
+    }
+    if let Ok((sender, _)) = handle(device) {
+        let _ = sender.send(tagged(Box::new(move |e, _| e.keep_past_capture(on))));
+    }
+}
+
 /// Wait for everything queued on `device`, and report the first failure, if
 /// there was one. Nothing to do, and no error, for a device that is not
 /// attached.

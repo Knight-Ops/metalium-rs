@@ -365,10 +365,10 @@ impl TtTensor {
         struct Keep(TtDevice);
         impl Drop for Keep {
             fn drop(&mut self) {
-                server::run_if_attached(self.0, |e, _| e.keep_past_capture(false));
+                server::keep_past_capture(self.0, false);
             }
         }
-        server::run_if_attached(self.device, |e, _| e.keep_past_capture(true));
+        server::keep_past_capture(self.device, true);
         let t = {
             let _keep = Keep(self.device);
             make(self)

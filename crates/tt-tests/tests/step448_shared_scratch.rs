@@ -7,7 +7,8 @@
 //!
 //! The claims, on a session of four units, against the same chains run eagerly, bit for bit:
 //! - **Same bits, in any order.** Traces of three shapes replayed in turn, and **every** trace's output read
-//!   after **each** replay: no replay writes what another trace left for a reader.
+//!   after **each** replay: no replay writes what another trace left for a reader. The same with replays queued
+//!   behind one another, nothing waited for between.
 //! - **Less held** than the same traces apart, with no capture refused; a capture with no plan shares nothing.
 //! - **What is given back is nobody's.** Traces released in any order, one of them while a capture is open
 //!   that took its scratch: tensors allocated after keep their values through the others' replays, and every
@@ -218,12 +219,17 @@ fn capture(s: &mut S<'_>, shape: [usize; 2], planned: bool) -> (Traced, u32) {
 
 impl Traced {
     fn replay(&mut self, s: &mut S<'_>, seed: u64) {
+        self.write(s, seed);
+        s.replay(self.id).unwrap();
+    }
+
+    /// `seed`'s values into its input, and what its replay should leave.
+    fn write(&mut self, s: &mut S<'_>, seed: u64) {
         let [r, c] = self.shape;
         self.want = eager(s, self.shape, seed);
         let fresh = s.upload(&values(seed, r * c), r, c).unwrap();
         s.copy_into(&fresh, &self.x).unwrap();
         s.free(fresh).unwrap();
-        s.replay(self.id).unwrap();
     }
 
     fn holds_what_it_should(&self, s: &mut S<'_>) -> bool {
@@ -258,6 +264,34 @@ fn all_hold(s: &mut S<'_>, traces: &mut [Traced]) -> bool {
     for (seed, i) in (2..).zip([0, 1, 2, 1, 0, 0, 2, 2, 1]) {
         let Some(t) = traces.get_mut(i) else { continue };
         t.replay(s, seed);
+        for t in traces.iter() {
+            held &= t.holds_what_it_should(s);
+        }
+    }
+    held
+}
+
+/// Every input written, then the replays queued behind one another with nothing waited for between, each order's
+/// last over what the others left: whether every trace's output was its own at the end.
+fn hold_back_to_back(s: &mut S<'_>, traces: &mut [Traced]) -> bool {
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut held = true;
+    for (seed, order) in (20..).zip(orders) {
+        for (t, seed) in traces.iter_mut().zip(seed * 3..) {
+            t.write(s, seed);
+        }
+        s.sync().unwrap();
+        // Each twice: a trace straight after itself too.
+        for i in order.into_iter().chain(order).chain([order[2]]) {
+            s.replay(traces[i].id).unwrap();
+        }
         for t in traces.iter() {
             held &= t.holds_what_it_should(s);
         }
@@ -316,6 +350,10 @@ fn planned_traces_share_their_scratch_and_replay_as_they_ran() {
         assert!(own[0].1 < sum && own[0].1 >= largest, "{own:?}");
         assert!(held < held_apart, "{held} of {held_apart}");
         assert!(all_hold(s, &mut traces), "shared");
+        assert!(
+            hold_back_to_back(s, &mut traces),
+            "queued behind one another"
+        );
 
         // The one with the most scratch goes: what no other took of it is anyone's.
         traces.remove(1).release(s);
