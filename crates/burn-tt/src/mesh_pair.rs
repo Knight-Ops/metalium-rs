@@ -1045,6 +1045,7 @@ impl PairTrace {
         training: bool,
         f: impl FnOnce() -> ([Vec<TtTensor>; 2], Vec<(TtTensor, TtTensor)>),
     ) -> Result<Option<(Self, [Vec<OutputPayload>; 2])>, TtError> {
+        crate::trace::may_build()?;
         if card_of(devices[0])? != Some(0) || card_of(devices[1])? != Some(1) {
             return Err(TtError::Device(format!(
                 "a pair trace needs card 0 then card 1 of one mesh pair: {} and {}",

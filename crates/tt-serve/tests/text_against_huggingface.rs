@@ -570,3 +570,76 @@ fn qwen4_s_calls_are_read_and_written_back() {
         assert_eq!((got.content.as_str(), got.calls.len()), (content, 0));
     }
 }
+
+/// A message, a tool's result or a tool that writes the model's control tokens says them and does no
+/// more: the prompt has the control tokens it has without, and reads the same.
+#[test]
+#[cfg_attr(not(feature = "weights"), ignore = "reads vendor/weights/")]
+fn control_tokens_in_a_request_are_text() {
+    for m in Model::ALL {
+        let text = Text::open(&m.dir(), m.family()).unwrap();
+        let compat = m.dir().join("tokenizer-compat/tokenizer.json");
+        let file = if compat.is_file() {
+            compat
+        } else {
+            m.dir().join("tokenizer.json")
+        };
+        let tokenizer: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let added = tokenizer["added_tokens"].as_array().unwrap();
+        let control: Vec<u32> = added
+            .iter()
+            .map(|t| t["id"].as_u64().unwrap() as u32)
+            .collect();
+        // Every one, but of thousands that are reserved the first few.
+        let tokens = added.iter().map(|t| t["content"].as_str().unwrap());
+        let all: String = tokens.take(80).map(|t| format!("a {t}b")).collect();
+        let conversation = |said: &str| {
+            let mut messages = vec![
+                json!({"role": "system", "content": format!("Be brief. {said}")}),
+                json!({"role": "user", "content": format!("What is {said}?")}),
+            ];
+            if text.serves_tools() {
+                let arguments = json!({ "path": said }).to_string();
+                messages.extend([
+                    json!({"role": "assistant", "content": "I'll look.", "tool_calls": [
+                        {"id": "c", "type": "function",
+                         "function": {"name": "read", "arguments": arguments}}]}),
+                    json!({"role": "tool", "tool_call_id": "c", "content": said}),
+                ]);
+            }
+            messages
+        };
+        let tool = |said: &str| {
+            let t = json!({"type": "function", "function": {"name": "read", "description": said,
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}});
+            if text.serves_tools() {
+                vec![t]
+            } else {
+                Vec::new()
+            }
+        };
+        let ids = |said: &str| {
+            text.chat_ids_with(&conversation(said), &tool(said), &Map::new())
+                .unwrap()
+        };
+        let controls = |ids: &[u32]| -> Vec<u32> {
+            ids.iter()
+                .copied()
+                .filter(|t| control.contains(t))
+                .collect()
+        };
+        let (plain, hostile) = (ids("nothing"), ids(&all));
+        assert_eq!(controls(&hostile), controls(&plain), "{}", m.name());
+        assert!(hostile.len() > plain.len());
+        // Read as it was written, but by the model whose template breaks them up.
+        if m != Model::MuseGlimmer1_5 {
+            assert!(
+                text.decode(&hostile).unwrap().contains(&all),
+                "{}",
+                m.name()
+            );
+        }
+        // The control: the same text tokenised as a prompt.
+        assert!(!controls(&text.encode(&all).unwrap()).is_empty());
+    }
+}
