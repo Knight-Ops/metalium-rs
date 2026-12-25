@@ -714,9 +714,21 @@ fn glimmer_on_two_cards() {
         &list("TT_GEN_CHUNKS").unwrap_or(vec![960]),
     );
     plan.rounds = rounds;
+    plan.checks = list("TT_GEN_CHECKS").unwrap_or_default();
+    // `TT_GEN_FIRST`: another plan's traces first, of one slot, made and dropped.
+    if number("TT_GEN_FIRST", 0) > 0 {
+        let one = Plan::for_context(plan.max_len, 1, &plan.chunks);
+        drop(Traced::new(&model, &one).unwrap());
+    }
     let g = Traced::new(&model, &plan).unwrap();
     for (what, bytes) in g.taken() {
         eprintln!("TAKEN {what}: {:.1} MB a card", *bytes as f64 / 1e6);
     }
     free("built");
+    // The host's checks of a replay: nothing kept may lie where another trace writes.
+    g.chunk_logits(&[1; 40], 0).unwrap();
+    assert!(
+        !burn_tt::startup::report().to_string().contains("outlived"),
+        "a capture whose tensors outlived it"
+    );
 }
