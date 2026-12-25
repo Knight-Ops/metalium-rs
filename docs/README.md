@@ -65,6 +65,10 @@ listed in [tt-models](../crates/tt-models/README.md).
 ## Plans and proposals
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
-- [prefill.md](plans/prefill.md): the one active plan, an 8,192-token prompt in 3 s.
+- [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang, `profile` firmware headroom, and on-disk trace snapshots.
+- [configurable-multi-card.md](plans/configurable-multi-card.md): Phase 2 — ring-based N-card extension point, configurable 1- and 2-card layouts, and cross-model generalization.
+- [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): Phase 3 — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption, BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq`).
+- [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, active model polish, and `session.rs` cleanup.
+- [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.
