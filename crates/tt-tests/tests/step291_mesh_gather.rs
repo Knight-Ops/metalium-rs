@@ -855,6 +855,7 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
                 let got = mesh.card(c).download(&cur[c]).unwrap();
                 assert_eq!(bits(&got), bits(&x[c]), "card {c}");
             }
+            mesh.usable().unwrap();
             probe_stream(Some(4), Some(StreamFault::NoAdvance), 0);
             match mesh.replay(&trace) {
                 Err(MeshError::Stream { card, why }) => {
@@ -870,7 +871,9 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
                 );
             }
             probe_stream(None, None, 0);
-            // The senders stopped: a later replay is refused by name at once, not waited out.
+            // The senders stopped: a later replay is refused by name at once, not waited out, and
+            // who asks is told so.
+            assert!(matches!(mesh.usable(), Err(MeshError::Stopped { .. })));
             match mesh.replay(&trace) {
                 Err(MeshError::Stopped { why }) => assert!(why.contains("sent nothing"), "{why}"),
                 other => panic!("a replay after a failed stream: {other:?}"),
