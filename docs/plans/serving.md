@@ -65,6 +65,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
     `silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after` (one card).
   - Open: Muse Glimmer's weights, whose loader cannot fail midway, are read to their end; a card call cannot be interrupted
     (`turn_rows` of a one-sequence decoder is a whole prompt).
+- **One address for several models** (2026-12-25; `tt_serve::switch`, `tt-serve-switch`): a `tt-serve` process for each, one at a time, swapped by
+  the request's `model` with a `--hold` against swapping at every turn (README). Tested with scripted servers; no swap of real models has been timed.
 - **Record, score, replay** (2026-12-25; `tt_serve::record`, `tt_serve::score`, `tt-serve-replay`): `--record <dir>` keeps every request and reply;
   the replay asks them again of a running server and scores both by what needs no judge (README). Tested on scripted replies to Codex, Claude Code
   and opencode; no model has been scored yet. All three clients send a model's reasoning back after a tool call (`tests/clients.rs`).

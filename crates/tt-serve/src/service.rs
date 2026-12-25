@@ -1,4 +1,4 @@
-//! What running the server unattended needs: its options from a file ([`arguments`]), a key its clients
+//! What running the server unattended needs: its options from a file ([`with_file`]), a key its clients
 //! have to give ([`guarded`]), and a look at whether it can start before it takes minutes to
 //! ([`missing`]).
 
@@ -35,6 +35,20 @@ pub fn arguments(toml: &str) -> Result<Vec<String>, String> {
         out.extend([format!("--{name}"), value]);
     }
     Ok(out)
+}
+
+/// The options, those of a file given with `--config` first: one given on the command line as well is
+/// the one that counts.
+pub fn with_file(args: Vec<String>) -> Result<Vec<String>, String> {
+    let Some(at) = args.iter().position(|a| a == "--config") else {
+        return Ok(args);
+    };
+    let path = args.get(at + 1).ok_or("--config needs a value")?;
+    let read = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut all = arguments(&read).map_err(|e| format!("{path}: {e}"))?;
+    all.extend_from_slice(&args[..at]);
+    all.extend_from_slice(&args[at + 2..]);
+    Ok(all)
 }
 
 /// The key in a file that only its owner should read: its one line.
