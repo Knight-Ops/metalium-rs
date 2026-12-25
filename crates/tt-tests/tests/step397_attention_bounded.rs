@@ -11,8 +11,8 @@
 //! Cases: two segments of keys (a cache with a mask row, its first keys masked; the chunk's own,
 //! causal), three query heads of one key/value head by two tile rows of positions; whole chains and
 //! chains cut in pieces; keys and values in BF16 and in F32. The same with
-//! chains of one head, on units that share their reads in fours; and in a trace whose plan keeps the
-//! queries in L1.
+//! chains of one head, on units that share their reads in fours; in a trace whose plan keeps the
+//! queries in L1; and with both tile rows of positions, seeing the same keys, in one chain.
 //!
 //! On `Tt` (`burn_tt::attention_bounded`), as a model writes it: two key/value heads of three query
 //! heads each, queries a projection's columns, keys and values a cache's rows with the heads side by
@@ -20,6 +20,9 @@
 //! softmax and of the op's own composition; refused, and named, for rows that are not whole tiles.
 //!
 //! The units that read the same blocks share them (`copies` counts them).
+//!
+//! An op of six tile rows of queries on two and six units has the pack role exponentiate, on more the math role
+//! (`exp_on`; `check` reads which one did).
 //!
 //! **Negative controls:** copies taken from a unit that holds other keys, or before the holder has
 //! read them, give other bits (and copies taken late do not); every result is nearer the exact softmax in `f64` than the one of a key
@@ -29,7 +32,8 @@ use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::Tt;
 use tt_device::tlb::WindowKind;
 use tt_kernels::attention_bounded::{
-    copies, cut, probe_copies, reference, Bias, Block, Chain, CopyFault, Segment, MASKED,
+    copies, cut, ops_on, probe_copies, reference, Bias, Block, Chain, CopyFault, ExpOn, Segment,
+    MASKED,
 };
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
@@ -44,8 +48,10 @@ const CACHE: usize = 576;
 const OWN: usize = 64;
 const T: usize = 64;
 const HEADS: usize = 3;
-/// The column of the cache's bias each of the two chains takes: of either face, of either tile.
-const ONE: [usize; 2] = [1, 32 + 21];
+/// The column of the cache's bias each of the two rows of chains takes, of either face: of either
+/// tile, where each unit reads the bias itself, and of one, where it is shared with the keys.
+const APART: [usize; 2] = [1, 32 + 21];
+const TOGETHER: [usize; 2] = [1, 21];
 const BUDGET: u64 = 200_000_000;
 
 fn values(seed: u64, n: usize, amplitude: f32) -> Vec<f32> {
@@ -83,6 +89,8 @@ struct Operands {
     k: Vec<f32>,
     v: Vec<f32>,
     seen: Vec<bool>,
+    /// [`APART`] or [`TOGETHER`].
+    one: [usize; 2],
 }
 
 fn operands() -> Operands {
@@ -103,6 +111,7 @@ fn operands() -> Operands {
         k: values(2, keys * D, 1.0),
         v: values(3, keys * DV, 2.0),
         seen,
+        one: APART,
     }
 }
 
@@ -175,7 +184,9 @@ fn run<T: tt_device::Transport>(s: &mut Session<T>, x: &Operands, kv: Elem, lb: 
     })
 }
 
-/// `with` the queries and the op over them, its chains of `g` heads, the rest of `x` uploaded.
+/// `with` the queries and the op over them, its chains of `g` items, the rest of `x` uploaded. An item
+/// is a head's tile row of positions, the heads of the first before those of the second: a chain of
+/// more than the heads reads the masks of its first.
 fn with_op<T: tt_device::Transport, R>(
     s: &mut Session<T>,
     x: &Operands,
@@ -206,7 +217,7 @@ fn with_op<T: tt_device::Transport, R>(
     let one: Vec<f32> = bias(0..CACHE, 1)
         .iter()
         .flat_map(|&b| {
-            (0..64).map(move |c| match ONE.contains(&c) {
+            (0..64).map(move |c| match x.one.contains(&c) {
                 true => b,
                 false => beside_it[c % 4],
             })
@@ -228,12 +239,15 @@ fn with_op<T: tt_device::Transport, R>(
             bias: Some((&ob, Bias::Each)),
         },
     ];
-    let chains: Vec<Chain> = (0..crate::T / 32)
-        .flat_map(|r| (0..HEADS).step_by(g).map(move |first| (r, first)))
-        .map(|(r, first)| {
-            let rows: Vec<[usize; 2]> = (first..first + g)
-                .map(|h| [h * crate::T + 32 * r, 0])
-                .collect();
+    let items: Vec<[usize; 2]> = (0..crate::T / 32)
+        .flat_map(|r| (0..HEADS).map(move |h| [r, h]))
+        .collect();
+    let chains: Vec<Chain> = items
+        .chunks(g)
+        .map(|items| {
+            let r = items[0][0];
+            let row = |&[r, h]: &[usize; 2]| [h * crate::T + 32 * r, 0];
+            let rows: Vec<[usize; 2]> = items.iter().map(row).collect();
             let block = |segment, key: usize, col| Block {
                 segment,
                 keys: lb.min([CACHE, OWN][segment] - key),
@@ -241,7 +255,7 @@ fn with_op<T: tt_device::Transport, R>(
                 v: [key, 0],
                 bias: [key, col],
             };
-            let cache = (0..CACHE).step_by(lb).map(|c| block(0, c, ONE[r]));
+            let cache = (0..CACHE).step_by(lb).map(|c| block(0, c, x.one[r]));
             let own = (0..OWN).step_by(lb).map(|c| block(1, c, 32 * r));
             Chain {
                 q: rows.clone(),
@@ -288,9 +302,9 @@ fn credits<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u32> {
 
 /// Six chains of a head each, cut in two, on twelve units: a piece's six units read the same keys, a
 /// group of four and one of two.
-fn check_groups<T: tt_device::Transport>(s: &mut Session<T>) {
+fn check_groups<T: tt_device::Transport>(s: &mut Session<T>, one: [usize; 2]) {
     const LB: usize = 128;
-    let x = operands();
+    let x = Operands { one, ..operands() };
     let want = bits(&model(s, &x, Elem::BF16, [2, LB]));
     let run = |s: &mut Session<T>| {
         with_op(s, &x, Elem::BF16, [1, LB], |s, q, op| {
@@ -327,9 +341,9 @@ fn check_groups<T: tt_device::Transport>(s: &mut Session<T>) {
 
 /// The op between two others in a trace whose plan keeps tensors in L1: every replay is the eager
 /// result, units sharing as without a plan, and follows the trace's input.
-fn check_planned<T: tt_device::Transport>(s: &mut Session<T>, g: usize) {
+fn check_planned<T: tt_device::Transport>(s: &mut Session<T>, g: usize, one: [usize; 2]) {
     const LB: usize = 128;
-    let x = operands();
+    let x = Operands { one, ..operands() };
     let negated: Vec<f32> = x.q.iter().map(|q| -q).collect();
     let neg = tt_kernels::tensor::Eltwise {
         kind: tt_kernels::sfpu::ops::kind_sfpu::NEG,
@@ -464,10 +478,16 @@ fn model<T: tt_device::Transport>(
     out
 }
 
-fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) {
-    let (x, masked) = (operands(), without_heaviest());
+fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2], by: ExpOn) {
+    let ops = [ExpOn::Math, ExpOn::Pack].map(ops_on);
+    let (mut x, masked) = (operands(), without_heaviest());
     let [want, other] = [&x, &masked].map(exact);
-    for kv in [Elem::BF16, Elem::F32] {
+    for (kv, one) in [
+        (Elem::BF16, APART),
+        (Elem::BF16, TOGETHER),
+        (Elem::F32, TOGETHER),
+    ] {
+        x.one = one;
         let before = copies();
         let got = run(s, &x, kv, lb);
         assert!(copies() > before, "no unit shared its reads");
@@ -489,6 +509,36 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) 
     let got = run(s, &masked, Elem::BF16, lb);
     let [near, far] = [&other, &want].map(|w| worst(&got, w));
     assert!(near < far, "a masked key still weighs: {near} {far}");
+    let ran = [ExpOn::Math, ExpOn::Pack].map(|on| ops_on(on) - ops[on as usize] > 0);
+    assert_eq!(ran, [by == ExpOn::Math, by == ExpOn::Pack], "not {by:?}");
+}
+
+/// Both tile rows of positions behind the same columns of every mask: as items of one chain, which one
+/// unit reads the keys of, and as a chain each.
+fn check_rows_together<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) {
+    let [x, masked] = [operands(), without_heaviest()].map(|mut x| {
+        x.one = [1, 1];
+        for key in x.seen.chunks_mut(crate::T) {
+            let (first, second) = key.split_at_mut(32);
+            second.copy_from_slice(first);
+        }
+        x
+    });
+    let [want, other] = [&x, &masked].map(exact);
+    let model = bits(&model(s, &x, Elem::BF16, [pieces, lb]));
+    for (g, shares) in [(2 * HEADS, false), (2 * HEADS, false), (HEADS, true)] {
+        let before = copies();
+        let got = with_op(s, &x, Elem::BF16, [g, lb], |s, q, op| {
+            let y = op(s, q);
+            let got = s.download(&y).unwrap();
+            s.free(y).unwrap();
+            got
+        });
+        assert!(bits(&got) == model, "chains of {g} items are off the model");
+        assert_eq!(copies() > before, shares, "chains of {g} items");
+        let e = worst(&got, &want);
+        assert!(e < worst(&got, &other), "nearer one key fewer: {e}");
+    }
 }
 
 #[cfg(not(feature = "silicon"))]
@@ -535,35 +585,44 @@ fn on(units: usize, check: impl FnOnce(&mut Card)) {
 
 #[test]
 fn whole_chains_are_their_model_bit_for_bit() {
-    on(2, |s| check(s, [1, 128]));
+    on(2, |s| check(s, [1, 128], ExpOn::Pack));
 }
 
 #[test]
 fn chains_in_pieces_are_their_model_bit_for_bit() {
-    on(6, |s| check(s, [3, 128]));
+    on(6, |s| check(s, [3, 128], ExpOn::Pack));
     // The longest block a caller's shape takes, no power of two.
-    on(6, |s| check(s, [3, 288]));
+    on(6, |s| check(s, [3, 288], ExpOn::Pack));
 }
 
 /// More pieces than are added in turn: side by side and accumulated, in one level and in two.
 #[test]
 fn chains_in_many_pieces_are_their_model_bit_for_bit() {
-    on(12, |s| check(s, [6, 128]));
-    on(40, |s| check(s, [20, 32]));
+    on(12, |s| check(s, [6, 128], ExpOn::Math));
+    on(40, |s| check(s, [20, 32], ExpOn::Math));
+}
+
+#[test]
+fn tile_rows_behind_one_mask_are_one_chain_s_items() {
+    // A block a piece, their sums added in one level and in two.
+    on(12, |s| check_rows_together(s, [6, 128]));
+    on(40, |s| check_rows_together(s, [20, 32]));
 }
 
 #[test]
 fn units_in_groups_of_four_are_the_model_and_a_bad_copy_is_not() {
-    // The function itself is not general over the simulator's lifetime, as `on` asks.
-    #[allow(clippy::redundant_closure)]
-    on(12, |s| check_groups(s));
+    for one in [APART, TOGETHER] {
+        on(12, |s| check_groups(s, one));
+    }
 }
 
 #[test]
 fn a_planned_trace_shares_and_replays_the_eager_bits() {
     // Whole chains, the quotient in their lists; pieces and their merge, in groups of four.
-    on(2, |s| check_planned(s, HEADS));
-    on(12, |s| check_planned(s, 1));
+    for one in [APART, TOGETHER] {
+        on(2, |s| check_planned(s, HEADS, one));
+        on(12, |s| check_planned(s, 1, one));
+    }
 }
 
 /// `[n, l, kv d]` as each key/value head's rows, `[n, kv, l, d]`.
@@ -679,8 +738,17 @@ fn a_model_s_attention_is_one_op_within_the_products_fidelity() {
 /// sequence. Each sequence's rows are the exact softmax over the keys it sees, and not the other's.
 #[test]
 fn a_step_masks_each_sequence_s_keys_by_its_own_column() {
+    step_by_sequence::<32>();
+}
+
+/// Four tile rows a sequence are its chain's four items: no two units read the same keys.
+#[test]
+fn a_sequence_s_tile_rows_read_its_keys_once() {
+    step_by_sequence::<128>();
+}
+
+fn step_by_sequence<const ROWS: usize>() {
     const SEQUENCES: usize = 3;
-    const ROWS: usize = 32;
     let config = Config {
         budget: BUDGET,
         tiles: Some(burn_tt::TileChoice::Count(8)),
@@ -736,10 +804,12 @@ fn a_step_masks_each_sequence_s_keys_by_its_own_column() {
                 ))),
             };
             let queries = upload(q.clone(), [SEQUENCES, 1, ROWS, D], DType::F32);
+            let before = copies();
             let y = burn_tt::attention_bounded(&queries, &[keys], 1.0).expect("the card's op");
             assert_eq!(y.dims(), [SEQUENCES, 1, ROWS, DV]);
             let got: Vec<f32> = y.into_data().to_vec().unwrap();
             assert_eq!(burn_tt::attention_fallbacks_named(), Vec::<String>::new());
+            assert_eq!(copies(), before, "units read the same keys");
             let e = worst(&got, &want(0));
             println!("three sequences: within {e:e} of the exact softmax");
             let other = worst(&got, &want(1));

@@ -11,7 +11,7 @@
 //! key/value head) is one launch of the three roles, in two phases:
 //!
 //! 1. `P = exp((q K^T + bias) scale)`: the products of a tile of `P` accumulate in `Dst`, the SFPU
-//!    exponentiates them there ([`exp_code`]), and the tile is packed to L1. The bias (a mask:
+//!    exponentiates them there ([`exp_code`], in the role [`exp_on`] names), and the tile is packed to L1. The bias (a mask:
 //!    zero for a key seen, [`MASKED`] for one that is not) is one more `K` tile of the same
 //!    product: `S += E M^T`, `E` ones in column 0 where column 0 of `M` serves every row, or the
 //!    identity where each row has its own.
@@ -89,12 +89,40 @@ const MAGIC: LReg = LReg::L7;
 const C1: ConfigLReg = ConfigLReg::L11;
 const C2: ConfigLReg = ConfigLReg::L12;
 const C3: ConfigLReg = ConfigLReg::L13;
+const FLOOR: ConfigLReg = ConfigLReg::L14;
+
+/// The role that exponentiates a block's scores. The results are the same bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExpOn {
+    /// The math role, after a subblock's products.
+    Math,
+    /// The pack role, before it packs them, while the math role multiplies into the other half of
+    /// `Dst`; and in fewer instructions ([`Program::interleaved`], the floor in a register).
+    Pack,
+}
+
+/// Where an op of `items` tile rows of queries, over all heads, exponentiates on `units` units. A row
+/// whose keys are cut in pieces for several units is one item.
+///
+/// `Pack` makes the arithmetic shorter: 960 rows of 16 heads (480 items) over 4,800 to 263,040 keys
+/// take 11 to 14% less. But a round's 15 items, whose units each read keys of their own, get slower,
+/// by 7% from 66,240 keys (card 0, 120 units, 2026-12-25; `1798209515`..`1798209654`), at every block
+/// length tried. Nothing between was timed: only an op with an item a unit or more takes `Pack`.
+pub fn exp_on(items: usize, units: usize) -> ExpOn {
+    match items >= units {
+        true => ExpOn::Pack,
+        false => ExpOn::Math,
+    }
+}
 
 /// The registers [`exp_code`] reads, set once a kernel: nothing between two tiles writes them.
-fn exp_constants(p: &mut Program, scale: f32) {
+fn exp_constants(p: &mut Program, scale: f32, on: ExpOn) {
     p.constant(C1, EXP_C[0]);
     p.constant(C2, EXP_C[1]);
     p.constant(C3, EXP_C[2]);
+    if on == ExpOn::Pack {
+        p.constant(FLOOR, score_floor(scale).to_bits());
+    }
     p.loadi_bits(MAGIC, EXP_MAGIC);
     p.loadi(SCALE, log2_scale(scale));
 }
@@ -114,8 +142,11 @@ fn score_floor(scale: f32) -> f32 {
 /// `Dst` rows `at..at + 64`, `e^(x scale)` in place: `y = x scale log2 e`, `n = round(y)`, `g = n - y`,
 /// `2^-g` by its cubic and `n` added to the exponent. Two row groups in turn, so that the
 /// second's instruction fills the cycle the first's takes to land.
-fn exp_rows(p: &mut Program, scale: f32, at: u32) {
+fn exp_rows(p: &mut Program, scale: f32, at: u32, on: ExpOn) {
     let floor = score_floor(scale);
+    if on == ExpOn::Pack {
+        p.interleaved();
+    }
     p.for_each_two_row_groups(64, |p, o| {
         let both = |p: &mut Program, step: &dyn Fn(&mut Program, u32, [LReg; 3])| {
             for (o, r) in [at + o, at + o + 2].into_iter().zip(GROUPS) {
@@ -124,9 +155,14 @@ fn exp_rows(p: &mut Program, scale: f32, at: u32) {
         };
         both(p, &|p, o, [x, t, _]| {
             p.load(x, Format::Fp32, o);
-            p.loadi(t, floor);
+            if on == ExpOn::Math {
+                p.loadi(t, floor);
+            }
         });
-        both(p, &|p, _, [x, t, _]| p.min_max(t, x));
+        both(p, &|p, _, [x, t, _]| match on {
+            ExpOn::Math => p.min_max(t, x),
+            ExpOn::Pack => p.at_least(x, FLOOR),
+        });
         both(p, &|p, _, [x, t, _]| p.mad(x, SCALE, MAGIC, t));
         both(p, &|p, _, [_, t, g]| p.sub(t, MAGIC, g));
         // `n` into the exponent field: the magic number's own bits leave at the top.
@@ -142,10 +178,10 @@ fn exp_rows(p: &mut Program, scale: f32, at: u32) {
 
 /// The exponential of a tile at `Dst` rows 0..64 as one program, constants and rows: what a gate
 /// interprets.
-pub fn exp_code(scale: f32) -> Code {
+pub fn exp_code(scale: f32, on: ExpOn) -> Code {
     let mut p = Program::new();
-    exp_constants(&mut p, scale);
-    exp_rows(&mut p, scale, 0);
+    exp_constants(&mut p, scale, on);
+    exp_rows(&mut p, scale, 0, on);
     p.finish_code()
 }
 
@@ -275,6 +311,7 @@ struct Slots {
     eye: u64,
     /// Keys (their bias's tiles after them) and values, a half a block in turn.
     k: [u64; 2],
+    /// The tile of ones, both halves of the values in the slots after it.
     ones_b: u64,
     v: [u64; 2],
     p: u64,
@@ -304,8 +341,7 @@ fn plan([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
     let eye = take("bounded identity", 1, TILE_SLOT);
     // The bias's tiles follow the keys'.
     let k = [0; 2].map(|_| take("bounded k", (kt + 1) * nt, kv_slot));
-    let ones_b = take("bounded ones as values", 1, kv_slot);
-    let v = [0; 2].map(|_| take("bounded v", nt * dvt, kv_slot));
+    let v = take("bounded ones and values", 1 + 2 * nt * dvt, kv_slot);
     let p = take("bounded p", g * nt.max(dvt), TILE_SLOT);
     let o = take("bounded o", g * dvt, TILE_SLOT);
     let l = take("bounded l", g, TILE_SLOT);
@@ -321,8 +357,8 @@ fn plan([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
         first: plan.addr(first),
         eye: plan.addr(eye),
         k: k.map(|k| plan.addr(k)),
-        ones_b: plan.addr(ones_b),
-        v: v.map(|v| plan.addr(v)),
+        ones_b: plan.addr(v),
+        v: [0, 1].map(|half| plan.addr(v) + (1 + half * nt * dvt) as u64 * kv_slot),
         p: plan.addr(p),
         o: plan.addr(o),
         l: plan.addr(l),
@@ -402,25 +438,67 @@ pub fn shape(
         .min_by_key(|&(g, lb)| cycles(g, lb))
 }
 
-const A_BASE: u32 = matmul::A_BASE_GPR;
-const B_BASE: u32 = matmul::B_BASE_GPR;
-const A_STRIDE: u32 = matmul::A_STRIDE_GPR;
+/// Keys a block of [`shape_of_rows`]'s chains where each has blocks enough for its units.
+const SHORT_BLOCK: usize = 96;
+/// Pieces a chain, and keys over all chains' rows, from which and up to which tile rows are left a
+/// chain each ([`shape_of_rows`]).
+const APART_PIECES: usize = 12;
+const APART_KEYS: usize = 2 * 17_280;
+
+/// How `rows` stacks of `deep` tile rows, a stack's all behind the same columns of every mask, are
+/// made chains: `(tile rows a chain, items a chain, lb)`, an item a query head's tile row.
+///
+/// One chain a stack reads its keys once. A chain a tile row leaves them to be read by a unit in
+/// [`SHARED`] of those that want them, but cuts a short cache into fewer pieces to add up. Rounds of
+/// five tile rows of one head, `d = dv = 128`, BF16, 120 units, performance contract (card 0,
+/// 2026-12-25, us, one run a shape; `1798166917`, `1798168649`..`1798169111`):
+///
+/// | keys, stacks | a chain a tile row | one a stack, 384 keys a block | 96 |
+/// |---|--:|--:|--:|
+/// | 4,800 x 2, x 3 | 102, 170 | 117, 123 | |
+/// | 17,280 x 1, x 2, x 3 | 144, 185, 417 | 142, 193, 278 | 190, 205, 244 |
+/// | 66,240 x 1, x 3 | 304, 1,374 | 305, 520 | 268, 433 |
+/// | 263,040 x 1, x 3 | 890, 5,266 | 607, 1,523 | 524, 1,198 |
+///
+/// So a chain a stack, but where a chain a row has [`APART_PIECES`] and the keys are few. Its blocks
+/// are the longest where those leave it units without one, for there are fewer pieces then;
+/// where every unit has several, short ones, whose reads and arithmetic overlap sooner.
+/// Where L1 does not hold a stack's items at once, [`shape`]'s chains of one tile row.
+pub fn shape_of_rows(
+    [d, dv]: [usize; 2],
+    [groups, deep]: [usize; 2],
+    rows: usize,
+    segments: &[usize],
+    kv: Elem,
+    units: usize,
+) -> Option<(usize, usize, usize)> {
+    let (g, lb) = shape([d, dv], groups, rows * deep, segments, kv, units)?;
+    let apart = Some((1, g, lb));
+    let chains = rows * deep * (groups / g);
+    let keys: usize = segments.iter().sum();
+    let few = units / chains.max(1) >= APART_PIECES && rows * keys <= APART_KEYS;
+    if deep == 1 || few || rows > units {
+        return apart;
+    }
+    let items = groups * deep;
+    let holds = |lb: &usize| fits([d, *lb, dv], items, kv);
+    let Some(longest) = BLOCKS.into_iter().find(holds) else {
+        return apart;
+    };
+    let blocks: usize = segments.iter().map(|l| l.div_ceil(longest)).sum();
+    let lb = match blocks < units / rows.max(1) {
+        true => longest,
+        false => longest.min(SHORT_BLOCK),
+    };
+    Some((deep, items, lb))
+}
+
 const SLOT: u32 = 28;
 const A_ROW: u32 = 29;
 const A_ROW_STEP: u32 = 30;
-const B_COL: u32 = 31;
 const O_PRIOR: u32 = 40;
-const ZERO: u32 = 41;
 const L_PRIOR: u32 = 42;
-const B_SLOT: u32 = 43;
 const FIXED: u32 = 44;
-/// `B`'s step from a subblock's last column to its first a row on, a subblock width each.
-const B_KSTEP: [u32; 2] = [45, 46];
-const B_WIDTH: [u32; 2] = [47, 48];
-/// The step between the keys of a score's neighbours; the bias's tile, and its step a subblock.
-const K_SLOT: u32 = 27;
-const BIAS: u32 = 49;
-const BIAS_WIDTH: [u32; 2] = [50, 51];
 /// The pack role's.
 const OUT: u32 = 40;
 const OUT_L: u32 = 41;
@@ -472,11 +550,11 @@ fn block_roles(
     scale: f32,
     first: bool,
     bias: Bias,
+    on: ExpOn,
 ) -> Result<LoopedRoles> {
     let slots = route.slots();
     let fmts = route.src_formats();
     let slot = units(TILE_SLOT);
-    let b_slot = units(slots.b);
     let (at_k, at_v) = (at.k[half], at.v[half]);
     let dst = DstPlan::HALF;
     let add = |d: u32, a: u32, b: u32| encode::adddmareg(d, a, b).unwrap();
@@ -484,119 +562,178 @@ fn block_roles(
         |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
     let lowered = |items: Vec<Item>| crate::loops::lower_with(&items, false).words;
     let scores = matmul::pair_code((at.q, at_k), fmts, fidelity, true, LiveRows::All);
-    let values = matmul::pair_code((at.p, at_v), fmts, fidelity, false, LiveRows::All);
+    let values = matmul::pair_code((at.p, at.ones_b), fmts, fidelity, false, LiveRows::All);
+    // Ones have no low bits: one phase is their whole product, on the same address modifiers.
+    let ones = matmul::pair_code((at.p, at.ones_b), fmts, Fidelity::Lo, false, LiveRows::All);
+    assert_eq!(ones.math_mods, values.math_mods);
     let (keys, columns) = (subblocks(nt), subblocks(dvt));
 
-    // Unpack. `A`'s tile, then `B`'s `w`, `B`'s base on by `step` between them.
-    let strip = |ub: &[Instruction], w: usize, step: u32| -> Vec<Instruction> {
-        let [a, b] = ub else {
-            panic!("a pair of whole tiles is two unpacks")
+    // Unpack. Both unpackers' `X` steps a slot, so their counters name the tile:
+    // `FirstDatum = (Z YDim + Y) XDim + X`. An unpack latches them as it issues, so the next is aimed
+    // with nothing drained and no configuration written. `A`'s row is its base's, its tile `Y`;
+    // `B`'s row is `Z`, its tile in the row `Y`, `row` tiles a row.
+    let aimed = |from: &tt_isa::backend::ConfigWords, row: usize| {
+        let mut words = *from;
+        let datums = |slot: u64| (slot / ((slot - TILE_DATA) / 1024)) as u32;
+        let of = |x: u32, y: usize, format| {
+            tt_isa::tile::TileDescriptor::zeroed()
+                .with_x_dim(x)
+                .with_y_dim(y as u32)
+                .with_is_uncompressed(true)
+                .with_in_data_format_raw(format)
         };
-        let mut p = vec![*a, *b];
-        for _ in 1..w {
-            p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-            p.push(add(B_BASE, step, B_BASE));
-            p.push(crate::datapath::gpr_settled());
-            let base = thcon::THCON_SEC0_REG3_Base_address.addr32();
-            p.push(backend::write_word(B_BASE, base).unwrap());
-            p.push(tt_isa::sfpu::nop());
-            p.push(
-                backend::stallwait(
-                    backend::block::UNPACKER | backend::block::CONFIG,
-                    backend::cond::CONFIG_BUSY,
-                )
-                .unwrap(),
-            );
-            p.push(*b);
+        let code = |f: tt_isa::tile::L1Format| f.code().expect("a measured format");
+        words
+            .set(thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, datums(slots.b))
+            .unwrap();
+        for (at, d) in [
+            (
+                thcon::THCON_SEC0_REG0_TileDescriptor,
+                of(datums(slots.b), row, code(fmts.b)),
+            ),
+            (
+                thcon::THCON_SEC1_REG0_TileDescriptor,
+                of(datums(slots.a), 1, code(fmts.a)),
+            ),
+        ] {
+            for (i, w) in d.words().iter().enumerate().take(2) {
+                words.seed(at.addr32() + i as u16, *w).unwrap();
+            }
         }
-        p
+        let mut changed = tt_isa::backend::ConfigWords::new();
+        for (&(a, new), &(b, old)) in words.words().iter().zip(from.words()) {
+            assert_eq!(a, b, "a word `pair_code` writes");
+            if new != old {
+                changed.seed(a, new).unwrap();
+            }
+        }
+        (words, crate::datapath::config_program(&changed))
     };
-    let settle = |p: &mut Vec<Instruction>| {
+    let configured = || {
+        backend::stallwait(
+            backend::block::UNPACKER | backend::block::CONFIG,
+            backend::cond::CONFIG_BUSY,
+        )
+        .unwrap()
+    };
+    const Y: u32 = 1;
+    const Z: u32 = 2;
+    // `B`'s next tile: row `z`, tile `y`.
+    let aim_b = |p: &mut Vec<Instruction>, z: usize, y: usize| {
+        assert!(z < 256 && y < 256, "the input address takes eight bits");
+        for (which, v) in [(Z, z), (Y, y)] {
+            let to = encode::Setadc::ZERO.u0(1).xyzw(which).new_value(v as u32);
+            p.push(to.encode().unwrap());
+        }
+    };
+    let first_a = encode::Setadcxy::ZERO.u1(1).y0(1).encode().unwrap();
+    // `A`'s row at the base in `gpr`, once unpacker 1 has read the one before.
+    let row_a = |p: &mut Vec<Instruction>, gpr: u32| {
+        p.push(backend::wait_for_unpacker1(Before::CONFIG).unwrap());
         p.push(crate::datapath::gpr_settled());
-        p.extend(matmul::write_bases());
+        let base = thcon::THCON_SEC1_REG3_Base_address.addr32();
+        p.push(backend::write_word(gpr, base).unwrap());
+        p.push(tt_isa::sfpu::nop());
+        p.push(configured());
+        p.push(first_a);
     };
-    let drained = |p: &mut Vec<Instruction>, before: Before| {
-        p.push(backend::wait_for_unpacker0(before).unwrap());
-        p.push(backend::wait_for_unpacker1(before).unwrap());
+    let one = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let (a, _) = tt_isa::matrix::Banks::after_reset()
+        .unpack_b(one.ch0_y_inc(1))
+        .unwrap();
+    let b =
+        |by: encode::UnpacrRegular| tt_isa::matrix::Banks::after_reset().unpack_a(by).unwrap().0;
+    let (next_row, next_tile) = (b(one.ch0_z_inc(1)), b(one.ch0_y_inc(1)));
+    let both = b(one.ch0_z_inc(1).ch0_y_inc(1));
+    let back = |rows: bool| {
+        use tt_isa::adc::{self, Coordinates, Targets, Xy, Zw, ZwCoordinates};
+        let u = Targets::UNPACKER0;
+        match rows {
+            true => adc::advance_cursor_zw(
+                u,
+                ZwCoordinates {
+                    z0: true,
+                    w0: false,
+                    z1: false,
+                    w1: false,
+                },
+                Zw::default(),
+            ),
+            false => adc::advance_cursor(
+                u,
+                Coordinates {
+                    x0: false,
+                    y0: true,
+                    x1: false,
+                    y1: false,
+                },
+                Xy::default(),
+            ),
+        }
+        .unwrap()
     };
-    // `n` steps from the bases in `A_BASE` and `B_BASE`: a strip, `A` on by its stride and `B` by
-    // `kstep`.
-    let run = |n: usize, ub: &[Instruction], w: usize, step: u32, kstep: u32| {
-        let mut body = strip(ub, w, step);
-        drained(&mut body, Before::CONFIG);
-        body.push(add(A_BASE, A_STRIDE, A_BASE));
-        body.push(add(B_BASE, kstep, B_BASE));
-        settle(&mut body);
+    // `n` steps: `A`'s next tile, then `B`'s `w` from where its counters are, down its rows or along
+    // one; the next step's `w` one tile, or one row, on.
+    let run = |n: usize, w: usize, down: bool| {
+        let within = if down { next_row } else { next_tile };
+        let mut body = vec![a];
+        body.extend(vec![within; w - 1]);
+        body.push(both);
+        body.push(back(down));
         lowered(vec![Item::Repeat {
             times: n as u32,
             body: body.into_iter().map(Item::I).collect(),
         }])
     };
-    let bases = |p: &mut Vec<Instruction>, a: u32, b: u32| {
-        drained(p, Before::CONFIG);
-        p.push(add(A_BASE, ZERO, a));
-        p.push(add(B_BASE, ZERO, b));
-        settle(p);
+    let drained = |p: &mut Vec<Instruction>, before: Before| {
+        p.push(backend::wait_for_unpacker0(before).unwrap());
+        p.push(backend::wait_for_unpacker1(before).unwrap());
     };
-    // The steps of subblocks of whole width, and of the last where it is narrower: `B`'s tiles
-    // `within` a strip apart, a strip's first tile `across` past the one before's (the sum of a
-    // GPR wraps, so a step back is one).
-    let widths = |p: &mut Vec<Instruction>, within: u32, across: u32, parts: &[usize]| {
-        for (x, w) in [parts[0], parts[parts.len() - 1]].into_iter().enumerate() {
-            set(p, B_KSTEP[x], across.wrapping_sub((w as u32 - 1) * within));
-            set(p, B_WIDTH[x], w as u32 * within);
-        }
-    };
-    let width = |parts: &[usize], w: usize| usize::from(w != parts[0]);
     let mut unpack = scores.prelude;
     let mut unpack_loops = Vec::new();
+    unpack.extend(aimed(&scores.words, kt).1);
     set(&mut unpack, SLOT, slot);
-    set(&mut unpack, B_SLOT, b_slot);
-    set(&mut unpack, ZERO, 0);
-    set(&mut unpack, A_STRIDE, units(slots.a));
     set(&mut unpack, A_ROW_STEP, units(kt as u64 * slots.a));
     set(&mut unpack, A_ROW, units(at.q) - units(kt as u64 * slots.a));
     let e = if bias == Bias::Each { at.eye } else { at.first };
     set(&mut unpack, FIXED, units(e));
-    // Key `n`'s `kt` tiles lie together, its unpack transposing each: a strip crosses keys.
-    let k_slot = kt as u32 * b_slot;
-    set(&mut unpack, K_SLOT, k_slot);
-    widths(&mut unpack, k_slot, b_slot, &keys);
-    for (x, w) in [keys[0], keys[keys.len() - 1]].into_iter().enumerate() {
-        set(&mut unpack, BIAS_WIDTH[x], w as u32 * b_slot);
-    }
+    // Key `n`'s `kt` tiles lie together, its unpack transposing each: a strip crosses keys. The
+    // bias's tiles follow the last key's.
     items(g, keys.len(), &mut unpack, &mut unpack_loops, |p, _| {
-        set(p, B_COL, units(at_k));
-        set(p, BIAS, units(at_k) + nt as u32 * k_slot);
         p.push(add(A_ROW, A_ROW_STEP, A_ROW));
+        let mut n = 0;
         for &w in &keys {
-            let x = width(&keys, w);
-            bases(p, A_ROW, B_COL);
-            p.extend(run(kt, &scores.ub, w, K_SLOT, B_KSTEP[x]));
+            row_a(p, A_ROW);
+            aim_b(p, n, 0);
+            p.extend(run(kt, w, true));
             if bias != Bias::None {
-                bases(p, FIXED, BIAS);
-                p.extend(strip(&scores.ub, w, B_SLOT));
-                p.push(add(BIAS, BIAS_WIDTH[x], BIAS));
+                row_a(p, FIXED);
+                aim_b(p, nt, n);
+                p.push(a);
+                p.extend(vec![next_tile; w]);
             }
-            p.push(add(B_COL, B_WIDTH[x], B_COL));
+            n += w;
         }
     });
     drained(&mut unpack, Before::EVERYTHING);
     // All of `P` is in L1.
     unpack.extend(sync::take(at.stored, Before::UNPACKER));
     unpack.extend(values.prelude);
+    let (value_words, to_values) = aimed(&values.words, dvt);
+    unpack.extend(to_values);
     set(&mut unpack, A_ROW_STEP, units(nt as u64 * slots.a));
     set(&mut unpack, A_ROW, units(at.p) - units(nt as u64 * slots.a));
-    set(&mut unpack, FIXED, units(at.ones_b));
     set(&mut unpack, O_PRIOR, units(at.o) - slot);
     set(&mut unpack, L_PRIOR, units(at.l) - slot);
-    widths(&mut unpack, b_slot, dvt as u32 * b_slot, &columns);
-    let (to_dst, to_src) = matmul::reload_switch(&values.words, at.o);
+    // The block's values, in rows from the tile of ones.
+    let rows = ((at_v - at.ones_b) / slots.b - 1) as usize / dvt;
+    let (to_dst, to_src) = matmul::reload_switch(&value_words, at.o);
     // A later block's partials into the section the math role cleared, while no `MVMUL` runs.
     let reload = |p: &mut Vec<Instruction>, prior: u32, section: usize, w: usize| {
         if first {
             return;
         }
+        p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
         p.extend(sync::take(at.cleared, Before::UNPACKER));
         p.push(matmul::src_set_ovrd(false));
         p.extend(crate::datapath::clear_unpacker0_adcs());
@@ -614,24 +751,38 @@ fn block_roles(
         p.extend(crate::datapath::clear_unpacker0_adcs());
         p.extend(crate::datapath::config_program(&to_src));
         p.extend(values.adc.iter().copied());
+        p.push(configured());
     };
     let each = columns.len() + 1;
     items(g, each, &mut unpack, &mut unpack_loops, |p, from| {
-        set(p, B_COL, units(at_v));
         p.push(add(A_ROW, A_ROW_STEP, A_ROW));
+        row_a(p, A_ROW);
+        let mut m = 0;
         for (s, &w) in columns.iter().enumerate() {
-            let x = width(&columns, w);
             reload(p, O_PRIOR, (from + s) % 2, w);
-            bases(p, A_ROW, B_COL);
-            p.extend(run(nt, &values.ub, w, B_SLOT, B_KSTEP[x]));
-            p.push(add(B_COL, B_WIDTH[x], B_COL));
+            aim_b(p, rows, 1 + m);
+            p.push(first_a);
+            p.extend(run(nt, w, false));
+            m += w;
         }
-        // The tile of ones, read again for every key tile.
+        // The tile of ones, held for every key tile.
         reload(p, L_PRIOR, (from + columns.len()) % 2, 1);
-        bases(p, A_ROW, FIXED);
-        p.extend(run(nt, &values.ub, 1, ZERO, ZERO));
+        aim_b(p, 0, 0);
+        p.push(first_a);
+        p.push(next_tile);
+        p.extend(lowered(vec![Item::Repeat {
+            times: nt as u32,
+            body: vec![Item::I(a)],
+        }]));
     });
     drained(&mut unpack, Before::EVERYTHING);
+    // Later programs on this thread take their counters from zero.
+    for i in [
+        encode::Setadcxy::ZERO.u0(1).u1(1).y0(1).encode(),
+        encode::Setadczw::ZERO.u0(1).u1(1).z0(1).w0(1).encode(),
+    ] {
+        unpack.push(i.unwrap());
+    }
 
     // Math.
     let offset = |row: u32| {
@@ -663,6 +814,26 @@ fn block_roles(
             body: body.collect(),
         }])
     };
+    // The sums' products: `B`'s tile of ones stays in `SrcA` for every step.
+    let (release_b, _) = tt_isa::matrix::Banks::after_reset()
+        .unpack_b(encode::UnpacrRegular::ZERO)
+        .and_then(|(_, b)| b.release_b())
+        .unwrap();
+    let sums = |pair: &[Item], section: usize| {
+        let [Item::I(reset), unit @ Item::Repeat { .. }, Item::I(release_both)] = pair else {
+            panic!("a pair of whole tiles is a reset, its unit and a release")
+        };
+        let step = |last| [Item::I(*reset), unit.clone(), Item::I(last)];
+        let mut all = vec![Item::I(offset(dst.row(section, 0)))];
+        if nt > 1 {
+            all.push(Item::Repeat {
+                times: nt as u32 - 1,
+                body: step(release_b).to_vec(),
+            });
+        }
+        all.extend(step(*release_both));
+        lowered(all)
+    };
     let clear = |p: &mut Vec<Instruction>, section: usize, w: usize| {
         for t in 0..w {
             let block = dst.row(section, t) / 8;
@@ -673,9 +844,25 @@ fn block_roles(
     let mut math_loops = Vec::new();
     let mut math = matmul::math_prelude();
     math.extend(scores.math_mods);
-    let mut constants = Program::new();
-    exp_constants(&mut constants, scale);
-    math.extend(constants.finish());
+    let constants = {
+        let mut p = Program::new();
+        exp_constants(&mut p, scale, on);
+        p.finish()
+    };
+    // The exponential of a section's first `w` tiles, in whichever role: its rows are `Dst`'s own.
+    let exponential = |p: &mut Vec<Instruction>, section: usize, w: usize| {
+        p.push(offset(0));
+        for t in 0..w {
+            let mut rows = Program::new();
+            exp_rows(&mut rows, scale, dst.row(section, t), on);
+            let rows = rows.finish_code();
+            assert!(rows.loops.is_empty(), "the exponential's rows are replayed");
+            p.extend(rows.ins);
+        }
+    };
+    if on == ExpOn::Math {
+        math.extend(constants.iter().copied());
+    }
     let terms = kt + usize::from(bias != Bias::None);
     items(g, keys.len(), &mut math, &mut math_loops, |p, from| {
         for (s, &w) in keys.iter().enumerate() {
@@ -683,16 +870,12 @@ fn block_roles(
             p.extend(sync::take(at.sems.free, Before::MATRIX));
             clear(p, section, w);
             p.extend(steps(&scores.pair_math, section, w, terms));
-            p.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            // The exponential's rows are `Dst`'s own.
-            p.push(offset(0));
-            for t in 0..w {
-                let mut rows = Program::new();
-                exp_rows(&mut rows, scale, dst.row(section, t));
-                let rows = rows.finish_code();
-                assert!(rows.loops.is_empty(), "the exponential's rows are replayed");
-                p.extend(rows.ins);
+            if on == ExpOn::Pack {
+                p.extend(sync::post_after(Unit::Matrix, at.sems.ready));
+                continue;
             }
+            p.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            exponential(p, section, w);
             p.extend(sync::post_after(Unit::Sfpu, at.sems.ready));
         }
     });
@@ -715,7 +898,11 @@ fn block_roles(
                 p.extend(sync::post_after(Unit::Matrix, at.cleared));
                 p.extend(sync::take(at.loaded, Before::MATRIX));
             }
-            p.extend(steps(&values.pair_math, section, w, nt));
+            if s < columns.len() {
+                p.extend(steps(&values.pair_math, section, w, nt));
+            } else {
+                p.extend(sums(&ones.pair_math, section));
+            }
             p.extend(sync::post_after(Unit::Matrix, at.sems.ready));
         }
     });
@@ -746,7 +933,6 @@ fn block_roles(
         }
     }
     let drain = |p: &mut Vec<Instruction>, out: u32, section: usize, w: usize| {
-        p.extend(sync::take(at.sems.ready, Before::PACKER));
         for t in 0..w {
             p.push(backend::wait_for_packer(Before::CONFIG).unwrap());
             p.push(add(out, SLOT, out));
@@ -769,11 +955,23 @@ fn block_roles(
         p.extend(sync::post_after(Unit::Packer, at.sems.free));
     };
     let dest = |slot0: u64| pack_dest_units(slot0 + TILE_DATA) - slot;
+    if on == ExpOn::Pack {
+        pack.extend(constants);
+    }
     let mut pack_loops = Vec::new();
     set(&mut pack, OUT, dest(at.p));
     items(g, keys.len(), &mut pack, &mut pack_loops, |p, from| {
         for (s, &w) in keys.iter().enumerate() {
-            drain(p, OUT, (from + s) % 2, w);
+            let section = (from + s) % 2;
+            match on {
+                ExpOn::Math => p.extend(sync::take(at.sems.ready, Before::PACKER)),
+                ExpOn::Pack => {
+                    p.extend(sync::take(at.sems.ready, Before::EVERYTHING));
+                    exponential(p, section, w);
+                    p.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                }
+            }
+            drain(p, OUT, section, w);
         }
     });
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
@@ -781,12 +979,14 @@ fn block_roles(
     set(&mut pack, OUT, dest(at.o));
     set(&mut pack, OUT_L, dest(at.l));
     items(g, each, &mut pack, &mut pack_loops, |p, from| {
-        for (s, &w) in columns.iter().enumerate() {
-            drain(p, OUT, (from + s) % 2, w);
+        for (s, w) in columns.iter().copied().chain([1]).enumerate() {
+            let out = if s < columns.len() { OUT } else { OUT_L };
+            p.extend(sync::take(at.sems.ready, Before::PACKER));
+            drain(p, out, (from + s) % 2, w);
         }
-        drain(p, OUT_L, (from + columns.len()) % 2, 1);
     });
-    // Later packs read `Dst` from row 0.
+    // Later packs read `Dst` from row 0, as does this thread's Vector Unit.
+    pack.push(offset(0));
     pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
     set(&mut pack, PACK_ROW, row_word(0));
     pack.push(crate::datapath::gpr_settled());
@@ -838,6 +1038,11 @@ fn binary_with(
     })
 }
 
+/// A job's gather lists, by which `session::linked_groups` cuts a chain's blocks into lists: as many as the
+/// fullest unit's entries leave room for. The first block reads the queries too, and by the widest
+/// block a list would hold a third as many.
+pub(crate) const GATHER: &str = "bounded attention gather";
+
 /// A job of `kernels` in order, the first after `gather` and the last before `writes`.
 fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job {
     let list = |what, entries| Step::List { what, entries };
@@ -847,7 +1052,7 @@ fn job(gather: Vec<[u32; 8]>, kernels: Vec<Step>, writes: Vec<[u32; 8]>) -> Job 
     for (i, kernel) in kernels.into_iter().enumerate() {
         let read = gather.take().unwrap_or_default();
         let write = (i == last).then(|| writes.take()).flatten();
-        job.push(list("bounded attention gather", read));
+        job.push(list(GATHER, read));
         job.push(kernel);
         job.push(list("bounded attention scatter", write.unwrap_or_default()));
     }
@@ -930,6 +1135,13 @@ const SHARED: usize = 4;
 /// has read, and a holder's of the copies taken of each half's.
 const READY: u32 = 0;
 const FREED: [u32; 2] = [1, 2];
+
+/// Ops of this process by the role that exponentiates: what a gate reads to know which one did.
+static OPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub fn ops_on(on: ExpOn) -> u64 {
+    OPS[on as usize].load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Blocks copied from another unit's L1 in this process: what a gate reads to know that units shared.
 static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1040,11 +1252,20 @@ fn halves_of(chains: &[Chain], units: usize, pipelined: bool) -> Vec<Vec<usize>>
     halves
 }
 
-/// What each unit reads of the keys and values. The bias is each unit's own to read.
-fn reads_of(chains: &[Chain], halves: &[Vec<usize>], units: usize) -> Vec<Reads> {
+/// What each unit reads of the keys and values, and of a bias where it is `shared`: any other is the
+/// unit's own to read.
+fn reads_of(
+    chains: &[Chain],
+    halves: &[Vec<usize>],
+    units: usize,
+    shared: impl Fn(&Block) -> Option<[usize; 2]>,
+) -> Vec<Reads> {
     let mut reads: Vec<Reads> = vec![Vec::new(); units.min(chains.len())];
     for (n, (chain, halves)) in chains.iter().zip(halves).enumerate() {
-        let same = |b: &Block| Block { bias: [0; 2], ..*b };
+        let same = |b: &Block| Block {
+            bias: shared(b).unwrap_or_default(),
+            ..*b
+        };
         reads[n % units].extend(chain.blocks.iter().map(same).zip(halves.iter().copied()));
     }
     reads
@@ -1183,6 +1404,7 @@ pub fn attention_bounded(
     units: usize,
     pipelined: bool,
     tiles: &[(u8, u8)],
+    on: ExpOn,
 ) -> Result<Work> {
     q.expect("a bounded attention's queries", Elem::F32)?;
     let kv = segments.first().ok_or_else(|| error("no keys"))?.k.elem;
@@ -1249,6 +1471,7 @@ pub fn attention_bounded(
     };
     let bias_of = |s: &Segment<'_>| s.bias.map_or(Bias::None, |(_, by)| by);
     let eye = segments.iter().any(|s| bias_of(s) == Bias::Each);
+    OPS[on as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut kernels = std::collections::HashMap::new();
     let mut kernel = |nt: usize, first: bool, bias: Bias, half: usize| -> Result<Step> {
         if let Some(k) = kernels.get(&(nt, first, bias, half)) {
@@ -1263,6 +1486,7 @@ pub fn attention_bounded(
             scale,
             first,
             bias,
+            on,
         )?;
         let step = Step::Kernel {
             roles: Arc::new(roles),
@@ -1320,8 +1544,17 @@ pub fn attention_bounded(
         let units = units.max(1);
         // Units that share are one linked op, whose jobs are all of as many kernels
         // (`session::linked_groups`): chains that are not are cut so, or nobody shares.
+        // The bias's tile where every row takes one column of it: read, and shared, with the keys it
+        // lies behind. One laid by column is on one GDDR channel, whoever reads it. Where
+        // chains take columns of different tiles it is each unit's own, or fewer would share the keys.
+        let tile = |b: &Block| b.bias[1] / 32 * 32;
+        let is_one = |b: &Block| bias_of(&segments[b.segment]) == Bias::One;
+        let mut masks = chains.iter().flat_map(|c| &c.blocks).filter(|b| is_one(b));
+        let first = masks.next().map(tile);
+        let one_tile = masks.all(|b| Some(tile(b)) == first);
+        let one_column = |b: &Block| (one_tile && is_one(b)).then_some([b.bias[0], tile(b)]);
         let mut halves = halves_of(chains, units, pipelined);
-        let mut parts = parts(&reads_of(chains, &halves, units), tiles, SHARED);
+        let mut parts = parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
         let evened;
         let mut chains = chains;
         if parts.iter().any(|p| *p != Part::Alone) {
@@ -1330,7 +1563,8 @@ pub fn attention_bounded(
                     evened = cut;
                     chains = &evened;
                     halves = halves_of(chains, units, pipelined);
-                    parts = self::parts(&reads_of(chains, &halves, units), tiles, SHARED);
+                    parts =
+                        self::parts(&reads_of(chains, &halves, units, one_column), tiles, SHARED);
                 }
                 None => parts.fill(Part::Alone),
             }
@@ -1368,17 +1602,22 @@ pub fn attention_bounded(
                     }
                 }
                 let mut own = Vec::new();
+                let mut keyed = Vec::new();
+                let with_keys = one_column(block).is_some();
                 if let Some((bias, _)) = s.bias {
                     let slot = at.k[half] + (kt * nt) as u64 * route.b_slot();
                     let [row, col] = block.bias;
                     let tile = [row, col / 32 * 32];
-                    own.extend(gather(bias, tile, [nt, 1], slot)?);
+                    let to = if with_keys { &mut keyed } else { &mut own };
+                    to.extend(gather(bias, tile, [nt, 1], slot)?);
                 }
-                let mut keyed = Vec::new();
                 keyed.extend(gather(s.k, block.k, [nt, kt], at.k[half])?);
                 keyed.extend(gather(s.v, block.v, [nt, dvt], at.v[half])?);
                 let bytes = |t: usize| (t * nt) as u64 * route.b_slot();
-                let slots = [(at.k[half], bytes(kt)), (at.v[half], bytes(dvt))];
+                let slots = [
+                    (at.k[half], bytes(kt + usize::from(with_keys))),
+                    (at.v[half], bytes(dvt)),
+                ];
                 let count = &mut counts[unit];
                 reads.extend(shared_reads(&parts[unit], count, half, own, keyed, &slots));
                 let mut steps = vec![kernel(nt, b == 0, bias_of(s), half)?];
@@ -1619,7 +1858,7 @@ pub mod reference {
 
     /// `e^(x scale)` of each datum ([`exp_code`]).
     pub fn exp(x: &[f32], scale: f32) -> Vec<f32> {
-        let code = exp_code(scale).expand();
+        let code = exp_code(scale, ExpOn::Math).expand();
         tiles(x.len(), |at, len| {
             let mut v = Vector::new();
             v.put_tile(0, &tile(&x[at], len));
@@ -1676,11 +1915,56 @@ mod tests {
                 worst = worst.max((f64::from(y) / want - 1.0).abs());
             }
             assert!(worst < bound, "scale {scale}: {worst:e} against {bound:e}");
-            let code = exp_code(scale);
-            // Before the integer shift and addition: 26 instructions for two row groups.
-            let nops = code.ins.iter().filter(|i| i.def().mnemonic() == "SFPNOP");
-            assert_eq!(nops.count(), 2);
+            // Before the integer shift and addition; none where two row groups alternate freely.
+            for (on, want) in [(ExpOn::Math, 2), (ExpOn::Pack, 0)] {
+                let code = exp_code(scale, on);
+                let nops = code.ins.iter().filter(|i| i.def().mnemonic() == "SFPNOP");
+                assert_eq!(nops.count(), want, "{on:?}");
+            }
             assert!(worst > 0.9e-4, "the cubic's own error is there: {worst:e}");
+        }
+    }
+
+    /// The two roles' exponentials are the same bits, over the domain, past its ends and at zeros,
+    /// subnormals and infinities.
+    #[test]
+    fn either_role_s_exponential_is_the_same_bits() {
+        let run = |x: &[u32], scale, on| {
+            let mut v = crate::sfpu::interp::Vector::new();
+            v.put_tile(0, x);
+            v.run(&exp_code(scale, on).expand()).unwrap();
+            v.tile(0).to_vec()
+        };
+        for scale in [1.0f32, 0.25, 0.08838835] {
+            let top = 2.5 * MAX_SCORE as f32 / scale;
+            let special = [
+                0.0,
+                f32::from_bits(1),
+                1e-39,
+                MASKED,
+                score_floor(scale),
+                f32::MAX,
+            ];
+            let special = special
+                .into_iter()
+                .chain([f32::INFINITY])
+                .flat_map(|x| [x, -x]);
+            let spread = (0..=(1 << 16)).map(|i| top * (2.0 * i as f32 / 65536.0 - 1.0));
+            let mut x: Vec<u32> = special.chain(spread).map(f32::to_bits).collect();
+            x.resize(x.len().next_multiple_of(1024), 0);
+            for x in x.chunks(1024) {
+                let [a, b] = [ExpOn::Math, ExpOn::Pack].map(|on| run(x, scale, on));
+                assert!(a == b, "scale {scale}");
+            }
+        }
+    }
+
+    /// A chunk of 960 rows of 16 heads has the pack role exponentiate, a drafted round and a step do not.
+    #[test]
+    fn an_op_with_an_item_a_unit_exponentiates_as_it_packs() {
+        assert_eq!(exp_on(30 * 16, 120), ExpOn::Pack);
+        for items in [3 * 5, 4 * 5, 4] {
+            assert_eq!(exp_on(items, 120), ExpOn::Math);
         }
     }
 
@@ -1817,6 +2101,34 @@ mod tests {
         let step = shape([128, 128], 1, 4, &[8192, 32], Elem::BF16, 120);
         assert_eq!(step, Some((1, 288)));
         assert_eq!(shape([100, 128], 16, 1, &[64], Elem::BF16, 120), None);
+    }
+
+    /// A round's tile rows are one chain where that was timed faster ([`shape_of_rows`]), and otherwise,
+    /// as a single tile row always, exactly [`shape`]'s chains.
+    #[test]
+    fn a_round_s_rows_are_one_chain_where_that_is_faster() {
+        let of = |stacks, deep, keys: usize| {
+            shape_of_rows([128, 128], [1, deep], stacks, &[keys], Elem::BF16, 120).unwrap()
+        };
+        for (stacks, keys, lb) in [
+            (3, 4800, 384),
+            (4, 4800, 384),
+            (3, 17280, 96),
+            (4, 17280, 96),
+            (1, 66240, 96),
+            (4, 263040, 96),
+        ] {
+            assert_eq!(of(stacks, 5, keys), (5, 5, lb), "{stacks} over {keys}");
+        }
+        let shapes = [(1, 5, 4800), (2, 5, 4800), (1, 5, 17280), (2, 5, 17280)];
+        let single = [4800, 17280, 66240, 263040].map(|keys| (4, 1, keys));
+        for (stacks, deep, keys) in shapes.into_iter().chain(single) {
+            let (g, lb) = shape([128, 128], 1, stacks * deep, &[keys], Elem::BF16, 120).unwrap();
+            assert_eq!(of(stacks, deep, keys), (1, g, lb), "{stacks} over {keys}");
+        }
+        // Sixteen heads by thirty rows do not fit L1 together.
+        let many = shape_of_rows([128, 128], [16, 30], 1, &[65536], Elem::BF16, 120).unwrap();
+        assert_eq!((many.0, many.1), (1, 8));
     }
 
     #[test]
