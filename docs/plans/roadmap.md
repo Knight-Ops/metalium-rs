@@ -22,8 +22,8 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 
 ## Prefill
 
-The plan, with its own list, is [prefill.md](prefill.md): uneven pipeline chunks, DeltaNet's gate inputs as one op,
-dense `A` multicast from spare units, and smaller items. Also open:
+The plan, with its own list, is [prefill.md](prefill.md): Qwen4's route table, its hyper-connection reads and the experts'
+wait for room, dense `A` multicast from spare units, and smaller items. Also open:
 
 - [ ] A limit an op, not one for the whole trace, for tensors kept in L1 that one unit writes and reads
   ([l1-residency.md](../guide/l1-residency.md)). Needs a gate that no peer's write can land there after a pruned
