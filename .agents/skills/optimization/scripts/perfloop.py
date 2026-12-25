@@ -671,7 +671,7 @@ def cmd_status(L, a):
               f"bucket C {r['bucket_c_pct']}% ops {r['ops']} not-stream {r['not_stream_pct']}%")
 
 def barrier_whatif(bar_tsv, skew_tsv, trace, latency_us):
-    """decode-small-ops S5's what-if on one capture, no cards: each unit's measured work a run
+    """The barrier what-if on one capture (docs/guide/traced-execution.md, Barriers), no cards: each unit's measured work a run
     (`skew.tsv` of a profile), runs ordered (1) by a barrier before every kept run, as today;
     (2) sparse barriers replaced by waits on the units each unit depends on (the barrier dump's
     deps, `TT_PROBE_BARRIERS`), full ones kept; (3) every barrier a dependency wait. A wait across

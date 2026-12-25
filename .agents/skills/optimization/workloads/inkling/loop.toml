@@ -1,5 +1,5 @@
-# The Inkling 2 Mini co-design loop's workload, for `.agents/skills/optimization/scripts/perfloop.py`
-# (plan: docs/plans/inkling-codesign-loop.md). `@/` is the repository root of the checkout the tool
+# The Inkling 2 Mini workload for `.agents/skills/optimization/scripts/perfloop.py` (protocol:
+# `../../references/perfloop.md`). `@/` is the repository root of the checkout the tool
 # runs in. Generic tool, workload-specific file: another workload's loop is another directory.
 
 [workload]
@@ -10,13 +10,13 @@ trace = "Step(64)"                 # the profiled trace the dossier classes
 barrier_traces = [0, 1]            # TT_PROBE_BARRIERS trace ids of the decode step (2-4 are prefill chunks)
 timeout_secs = 2400
 # Owner 2026-12-18: screen on one card (`screen`, BFP4, card 1, beside the Qwen4 session's card-0 runs),
-# confirm on two (`two`, BFP8), which is the target and decides a landing (PROMPT.md, verification protocol).
+# confirm on two (`two`, BFP8), which is the target and decides a landing (`references/perfloop.md`).
 default_configs = ["two"]
 
 [workload.env]
 # The measured block choices pinned (the build's fingerprint would otherwise pick its own file):
 # an A/B compares schedules on the same blocks. Committed so every worktree has it.
-TT_BLOCK_CHOICES = "@/docs/plans/inkling-codesign-loop/blocks.tsv"
+TT_BLOCK_CHOICES = "@/.agents/skills/optimization/workloads/inkling/blocks.tsv"
 TT_PROBE_TRACE_DIGEST = "1"
 
 [configs.one]

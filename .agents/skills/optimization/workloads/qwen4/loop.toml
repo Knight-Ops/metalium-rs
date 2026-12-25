@@ -1,7 +1,5 @@
-# The Qwen4-35B-A3B loop's workload, for `.agents/skills/optimization/scripts/perfloop.py` (plan:
-# docs/plans/qwen4-loop.md section 6). `@/` is the repository root of the checkout the tool runs in.
-# The same generic tool as Inkling's loop (docs/plans/inkling-codesign-loop/loop.toml) and the same
-# verification protocol (PROMPT.md here): another workload, another directory.
+# The Qwen4-35B-A3B workload for `.agents/skills/optimization/scripts/perfloop.py` (protocol:
+# `../../references/perfloop.md`). `@/` is the repository root of the checkout the tool runs in.
 
 [workload]
 name = "Qwen4-35B-A3B"
@@ -17,7 +15,7 @@ default_configs = ["two"]
 [workload.env]
 # The measured block choices pinned (2026-12-09, target/qwen4-loop/blocks.tsv): an A/B compares
 # schedules on the same blocks. Committed so every worktree has it.
-TT_BLOCK_CHOICES = "@/docs/plans/qwen4-codesign-loop/blocks.tsv"
+TT_BLOCK_CHOICES = "@/.agents/skills/optimization/workloads/qwen4/blocks.tsv"
 TT_PROBE_TRACE_DIGEST = "1"
 # Prefill in the same runs (the protocol): three 56-token prefills a run, read from the run's table.
 TT_GEN_PREFILLS = "3"

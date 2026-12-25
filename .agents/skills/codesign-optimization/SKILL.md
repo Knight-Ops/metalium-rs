@@ -31,7 +31,7 @@ Break out of a local optimum in **five gated stages**:
 
 Do **not** enter co-design on intuition. Require a **Stall Dossier** (produced by `optimization` Phase 4 or compiled now using `references/codesign-templates-and-gates.md`) containing:
 
-1. **Roofline Gap:** Exact Bucket A floor from `crates/tt-models/reference/roofline.py` under the stated numeric contract (ADRs 0005 & 0006) vs. current release-silicon wall time.
+1. **Roofline Gap:** Exact Bucket A floor from `crates/tt-models/reference/roofline.py` under the stated numeric contract (ADRs 0005, 0006, 0008) vs. current release-silicon wall time.
 2. **Bucket Breakdown:** Bucket A (floor), Bucket B (unexplained non-barrier op time), and Bucket C (barriers, dispatch, small ops, boundary reshards, host syncs, collective syncs).
 3. **Synthetic Ablation Bounds:** Measured deltas from `TT_PROBE_STREAM=skip`, `TT_PROBE_FREE_OPS`, `TT_PROBE_BARRIERS`, and `TT_SPACE_REPORT=1`.
 4. **Structural Counters:** Dispatched ops/step, global barriers/step, host-device syncs/step, achieved vs. sustainable DRAM/Ethernet bandwidth on dominant op classes.
@@ -54,7 +54,7 @@ Pick the **single highest-leverage structural bottleneck** exposed by the Stall 
 
 ### Mandatory Human Checkpoint — L0–L3 Contract Spec
 
-Before editing code across crates, write a concise **L0–L3 Contract Spec** (using the template in `references/codesign-templates-and-gates.md`) covering:
+Before editing code across crates, write an **L0–L3 Contract Spec** of about one page (using the template in `references/codesign-templates-and-gates.md`) covering:
 
 - **L0 (`burn-tt`, `tt-models`):** Op fusion building and cluster/flush rules (`fusion/{mod,dag,chain,eltwise,custom}.rs`), view/residency preservation across cluster boundaries (`views.rs`, `resident.rs`), graph capture/trace span (`trace.rs`, `server.rs`), op routing, multi-card topology (`tp.rs`), and elimination of host-device readbacks.
 - **L1 (`tt-kernels::tile_op`):** Tile-generic op description, indexing maps, iterator kinds, numeric contract, and `TileFormat` edge attributes (never model- or shape-hardcoded).
@@ -63,13 +63,12 @@ Before editing code across crates, write a concise **L0–L3 Contract Spec** (us
 - **Target Structural Gates:** Exact numeric targets the narrow slice must hit *before* full-model cutover (e.g., ops/block, host syncs = 0, sustained DRAM GB/s ≥ 60% peak, collective latency ≤ X µs).
 - **Explicit Rollback & Isolation Plan:** Dedicated branch; temporary suspension of per-commit E2E `bench-diff` gate until Phase 3 cutover.
 
-**Pause for explicit user sign-off on the L0–L3 Contract Spec before implementing.**
+**Pause for explicit user sign-off on the L0–L3 Contract Spec before implementing.** Give it in the conversation: numbers, risk, and the test that could rule it out. Do not open a PR for a spec alone; a short design ships with its code.
 
-`tt-kernels` is in scope without a separate sign-off (owner, 2026-12-11): an approved slice may extend into it, and
-it does not count as an extra crate for this checkpoint, provided the change runs the `tt-kernels` tests in
-`../optimization/references/metalium-probes-and-gates.md` (unit tests, the ttsim gates that exercise it, a new ttsim
-gate with a negative control for new behaviour). Name it in the spec's L1–L3 lines when it is foreseen; record it in
-the slice's results when it is not. Changes to `tt-isa` or `tt-firmware` still need the sign-off.
+An approved slice may extend into `tt-kernels`, `tt-isa` or `tt-firmware` without a new sign-off, provided the change is
+well tested: the `tt-kernels` and firmware gates in `../optimization/references/metalium-probes-and-gates.md`, a new ttsim
+gate with a negative control for new behaviour, and the rationale in the PR. Name it in the spec's L1–L3 lines when it is
+foreseen; record it in the slice's results when it is not.
 
 ---
 

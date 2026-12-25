@@ -72,4 +72,4 @@ follow this: a refusal by name at some context, or a slower path past it, is not
 - Under the reference contract a chunk masks the cache: the op sums a row's keys in runs.
 - The GDDR a context needs is unchanged: the cache itself still grows with it.
 
-How to use it for another model: [sparse-attention.md](../learnings/sparse-attention.md).
+How to use it for another model: [attention.md](../guide/attention.md).
