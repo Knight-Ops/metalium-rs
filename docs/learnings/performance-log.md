@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: two conversations at once on the pipeline](#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1) | 2026-12-25 | 40 layers over two cards, one conversation in each half: a greedy token every 26.9-28.5 ms for the two together, 46.8-51.0 for one alone |
 | [Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm](#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1) | 2026-12-25 | ready in 547 s cold, 416 s with an earlier build's shortlists, 288 s warm; the same text and step |
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
@@ -768,6 +769,43 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: two conversations at once on the pipeline (2026-12-25, cards 0 and 1)
+
+`TracedPipeline::with_slots` (`--slots`): each conversation has its own caches and its own traces of a step, a round and a
+guess, and one's pass through the second stage runs beside another's through the first
+([layer-pipeline.md](../plans/layer-pipeline.md#several-conversations-at-once)). `silicon_pipeline_qwen4::the_whole_model_in_two_slots_decodes_as_each_alone`
+(`1798165537`): 40 layers, 4,096 positions, two tokens guessed a round, `TtBackend`, performance contract; prompts of 2,600,
+700 and 300 tokens, 64 tokens each, one run. ms a token, the first four calls of each run left out:
+
+| conversations | greedy: alone | greedy: each of the two | the two together | drawn: alone | drawn: each of the two | the two together |
+|---|--:|--:|--:|--:|--:|--:|
+| 0 and 1 | 50.03, 46.79 | 55.36 | 27.68 | 53.01, 54.61 | 61.74 | 30.87 |
+| 1 and 2 | 46.79, 50.98 | 53.74 | 26.87 | 54.61, 58.55 | 65.41 | 32.71 |
+| 2 and 0 | 50.98, 50.03 | 57.03 | 28.52 | 58.55, 53.01 | 64.59 | 32.30 |
+
+- Every reply is the one its conversation gets alone, greedy and drawn.
+- **Overlap costs nothing on either card.** Medians: the first stage 42.3 ms and the second 43.4 at once, in 43.8 ms; alone, 41.8
+  and 43.0. With the guesses (9.9 ms, the second card only) a beat is 54 ms, one conversation's round; alone a round is 96 ms.
+  The first card is idle for the guesses.
+- **Going from one conversation's traces to another's is free where all of them were captured before the chunks'.** A probe
+  that captured one whole set after another (steps, rounds and chunks, then the next's) took 128.9 ms a round in turn against
+  96.4 for either alone (`1798162112`), with every program shared and none put back; its cause was not found, and this order of capture does
+  not have it.
+- A prompt's copy into its slot: 63-160 ms (300 to 2,600 tokens). A slot's traces: 0.19 GB on the first card, 0.22 on the second.
+- **Prompts read in the slot's own cache** (`65e37e36`, merged with main at `27228c7c`), so no copy and no cache beside the slots':
+  the same gates pass (`1798173548` four layers, `1798173624` the whole model, `1798174093` served to two users, `1798174835` to one).
+  Greedy, ms a token: 46.8-50.8 alone, 54.0-57.2 for each of two; drawn, 53.6-59.1 and 62.0-65.8. Both stages at once 43.8 ms,
+  the guesses 9.9. GDDR free after the build at 4,096 positions: 9.68 GB on the first card, 7.64 on the second.
+- **Served at 65,536 positions with two slots** (`tt-serve` at `27228c7c`, `users.py`, one run, over HTTP, greedy, 400 tokens a short
+  prompt): alone 45.2, 38.2 and 50.9 ms a token; two users 73.2 and 62.3, the first reply waiting 1.8 s once for the second's prompt;
+  three users 85.2, 65.4 and 56.8, the third's first text after 30.7 s, when a slot is free. A 50,057-token prompt: first text 23.5 s
+  alone, 46.1 beside a reply, which runs at 95.1 ms a token meanwhile. Two conversations of 50,377 tokens go on at once, first text after
+  2.8 and 1.7 s. Every reply is the one it is alone. Loaded in 130.1 s, traces built in 531.5.
+- **Two slots of 131,072 positions do not fit** (`tt-serve --context 131072 --slots 2`): the second card runs out in the capture of a
+  slot's chunk, 1.1-1.5 MB a channel left.
+- Served (`silicon_serve::qwen4_serves_two_users_on_two_cards`, `1798165948`, 9,216 positions, chunks of 64, 256 and 1,024): four
+  replies asked for at once, 925 tokens in 25.45 s; each is the one it is alone, and so beside a long prompt.
 
 ## Qwen4-35B-A3B: two tokens guessed a round, on by default (2026-12-24, cards 0 and 1)
 

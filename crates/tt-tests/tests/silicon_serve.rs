@@ -659,17 +659,43 @@ fn needle(entries: usize) -> String {
               --filter silicon_serve::glimmer_serves_four_users_on_two_cards"
 )]
 fn glimmer_serves_four_users_on_two_cards() {
+    let m = Model::MuseGlimmer1_5;
+    let config = EngineConfig {
+        slots: m.default_slots(),
+        ..config(m, m.default_cards(), 8640, &[128, 960])
+    };
+    assert_eq!(config.slots, 4, "the model's slots");
+    serves_users("glimmer", config, &muse_glimmer_1_5::CASES, "low");
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
+              --filter silicon_serve::qwen4_serves_two_users_on_two_cards"
+)]
+fn qwen4_serves_two_users_on_two_cards() {
+    let m = Model::Qwen4_35bA3b;
+    let cards = m.default_cards();
+    let chunks = m.default_chunks(&cards, m.default_max_len());
+    let config = EngineConfig {
+        slots: 2,
+        ..config(m, cards, m.default_max_len(), &chunks.unwrap())
+    };
+    serves_users("qwen4", config, &qwen4_35b_a3b::CASES, "off");
+}
+
+/// The server in `config`'s slots: `cases` (the capital of France first, 17 times 24 third) answered
+/// beside each other and beside a long prompt as they are alone; a long prompt and a conversation's next
+/// turn gone on from; seeded draws.
+fn serves_users(label: &str, config: EngineConfig, cases: &'static [Case], effort: &'static str) {
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let m = Model::MuseGlimmer1_5;
-        let config = EngineConfig {
-            slots: m.default_slots(),
-            ..config(m, m.default_cards(), 8640, &[128, 960])
-        };
+        let m = config.model;
         let users = config.slots;
-        assert_eq!(users, 4, "the model's slots");
         with_slots(&config, |g, ready| {
             println!(
-                "MEASURE serve glimmer: loaded in {:.1} s, traces built in {:.1} s, {users} slots \
+                "MEASURE serve {label}: loaded in {:.1} s, traces built in {:.1} s, {users} slots \
                  of {} positions",
                 ready.load_secs, ready.build_secs, ready.max_len
             );
@@ -687,7 +713,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                 let mut body = json!({
                     "model": m.name(),
                     "messages": [{"role": "user", "content": content}],
-                    "reasoning_effort": "low",
+                    "reasoning_effort": effort,
                     "temperature": 0,
                     "max_tokens": 400,
                     "stream": true,
@@ -726,7 +752,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                         }
                     };
                     let greedy = || {
-                        let cases = muse_glimmer_1_5::CASES.iter();
+                        let cases = cases.iter();
                         cases.map(|c| ask(c.chat, json!({}))).collect::<Vec<_>>()
                     };
                     let mut alone = Vec::new();
@@ -739,7 +765,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                     let long = together(mixed).await;
                     // Another prompt read last, so that the next goes on from the slot that answered it;
                     // and again, from the staging cache.
-                    let _ = together(vec![ask(muse_glimmer_1_5::CASES[0].chat, json!({}))]).await;
+                    let _ = together(vec![ask(cases[0].chat, json!({}))]).await;
                     let from_slot = together(vec![ask(&needle(250), json!({}))]).await;
                     let resumed = together(vec![ask(&needle(250), json!({}))]).await;
                     // Two long conversations nobody has read, a turn each and then another: the second
@@ -765,7 +791,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                     let sampled = |seed: u64| {
                         let more =
                             json!({"temperature": 1.0, "top_p": 0.95, "top_k": 64, "seed": seed});
-                        ask(muse_glimmer_1_5::CASES[3].chat, more)
+                        ask(cases[3].chat, more)
                     };
                     let drawn = together(vec![sampled(7), sampled(7), sampled(8)]).await;
                     (alone, beside, long, from_slot, resumed, turns, drawn)
@@ -774,8 +800,8 @@ fn glimmer_serves_four_users_on_two_cards() {
             slots::run(g, rx, config.policy, &|_| None).unwrap();
             let (alone, beside, long, from_slot, resumed, turns, drawn) = client.join().unwrap();
             for (what, (served, secs)) in [
-                ("four greedy", &beside),
-                ("a long prompt beside three", &long),
+                ("each greedy, all asked at once", &beside),
+                ("a long prompt beside the others", &long),
                 ("the long prompt from its slot", &from_slot),
                 ("the long prompt again", &resumed),
                 ("a long conversation's first turn", &turns[0]),
@@ -786,7 +812,7 @@ fn glimmer_serves_four_users_on_two_cards() {
             ] {
                 let tokens: u64 = served.iter().map(|s| s.tokens).sum();
                 println!(
-                    "MEASURE serve glimmer: {what}: {tokens} tokens in {secs:.2} s, {:.1} a second \
+                    "MEASURE serve {label}: {what}: {tokens} tokens in {secs:.2} s, {:.1} a second \
                      together",
                     tokens as f64 / secs
                 );
@@ -805,7 +831,7 @@ fn glimmer_serves_four_users_on_two_cards() {
             assert!(found.contains("cobalt-4417"), "{:?}", long.0[0]);
             assert_eq!(
                 from_slot.0[0], long.0[0],
-                "a long prompt gone on from its slot and read whole beside three"
+                "a long prompt gone on from its slot and read whole beside the others"
             );
             assert_eq!(resumed.0, from_slot.0, "gone on from the staging cache");
             for t in &turns {
