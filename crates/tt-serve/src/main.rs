@@ -51,6 +51,9 @@ OPTIONS:
   --keep <GB>          each card's memory for earlier conversations, so that several taking turns
                        each go on from their own (default: what is free, less 2 GB; 0: only the last
                        one; one request at a time and not `tp:`)
+  --keep-host <GB>     the host's memory for them as well, taken as they come: what the cards have no more
+                       room for comes back from there instead of being read again (default: a quarter
+                       of what is available at the start; 0: none; not `tp:`, nor muse-glimmer)
   --guess <on|off>     guess tokens with the model's own layer for it and check them several at a
                        time: the model's own choices in fewer passes, for 2 GB more on one card
                        (qwen4's default; only qwen4)
@@ -109,7 +112,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut chunks = None;
     let mut experts = Format::Bfp8;
     let mut slots = None;
-    let mut keep = None;
+    let (mut keep, mut keep_host) = (None, None);
     let mut guess = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
@@ -164,14 +167,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--decode-share {v}: 0 to 0.9"))?;
                 policy = Policy::new(share)?;
             }
-            "--keep" => {
+            "--keep" | "--keep-host" => {
                 let v = value()?;
                 let gb = v
                     .parse::<f64>()
                     .ok()
                     .filter(|gb| (0.0..=1024.0).contains(gb));
-                let gb = gb.ok_or_else(|| format!("--keep {v}: gigabytes a card"))?;
-                keep = Some((gb * 1e9) as u64);
+                let gb = gb.ok_or_else(|| format!("{a} {v}: gigabytes"))?;
+                let bytes = Some((gb * 1e9) as u64);
+                match a.as_str() {
+                    "--keep" => keep = bytes,
+                    _ => keep_host = bytes,
+                }
             }
             "--guess" => {
                 guess = Some(match value()?.as_str() {
@@ -233,6 +240,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         slots: slots.unwrap_or(model.default_slots()),
         policy,
         keep,
+        keep_host,
         guess: guess.unwrap_or(model.guesses()),
     }
     .with_whole_chunks();
@@ -334,10 +342,10 @@ fn run(args: Args) -> Result<(), String> {
     );
     // Where that went, stage by stage and trace by trace.
     eprintln!("{}", burn_tt::startup::report());
-    if engine.ready.kept > 0 {
+    if engine.ready.kept + engine.ready.kept_host > 0 {
         eprintln!(
-            "tt-serve: room for {} tokens of earlier conversations on the cards",
-            engine.ready.kept
+            "tt-serve: room for {} tokens of earlier conversations on the cards, {} in the host's memory",
+            engine.ready.kept, engine.ready.kept_host
         );
     }
     // Several slots are sampled by the host, from logits read back.

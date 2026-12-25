@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::TracedGenerator;
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
-use tt_models::pipeline::{StagedDecoder, TracedPipeline};
+use tt_models::pipeline::{Prompted, StagedDecoder, TracedPipeline};
 
 use crate::grammar::Rules;
 use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
@@ -53,6 +53,17 @@ pub trait Decoder {
         start: usize,
         last: Option<Pick<'_>>,
     ) -> Result<Option<i32>, GenerateError>;
+    /// [`SlotDecoder::chunk_while`].
+    fn read_while(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let _ = go_on;
+        self.read(tokens, start, last).map(Prompted::All)
+    }
     /// Feed `token` at `position` and choose the token after it.
     fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError>;
     /// [`SlotDecoder::choose_again`].
@@ -197,6 +208,17 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_
         self.decode_token_with(token, position, pick.sampler, pick.draws)
     }
 
+    fn read_while(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let pick = last.map(|p| (p.sampler, p.draws));
+        self.prefill_while(0, tokens, start, pick, go_on)
+    }
+
     fn choose_again(
         &self,
         position: usize,
@@ -264,6 +286,17 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
         last: Option<Pick<'_>>,
     ) -> Result<Option<i32>, GenerateError> {
         self.0.read(tokens, start, last)
+    }
+
+    fn chunk_while(
+        &self,
+        _staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        self.0.read_while(tokens, start, last, go_on)
     }
 
     fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
@@ -351,6 +384,18 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_
     ) -> Result<Option<i32>, GenerateError> {
         self.0
             .prefill_slot(slot, tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn chunk_while(
+        &self,
+        slot: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let pick = last.map(|p| (p.sampler, p.draws));
+        self.0.prefill_while(slot, tokens, start, pick, go_on)
     }
 
     fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {

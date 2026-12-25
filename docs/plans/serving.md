@@ -153,6 +153,11 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 - **A raw prompt starts as the model's tokenizer starts it** (`Text::raw_ids`, `/v1/completions`): Muse Glimmer's
   beginning-of-text token, nothing for the other models.
 - **A streaming client that leaves before its first token** (queued, or in a long prefill) is noticed at once.
+- **A prompt whose client has left is read no further** (2026-12-25): the scheduler sees it between two chunks, also where a whole prompt
+  is one call (Qwen4 over two cards: `TracedPipeline::prefill_while`). The chunks begun go through both cards, so both end at the
+  same boundary and what was read is kept: the same prompt asked again goes on from there. Gates: `step388_layer_pipeline`'s
+  `a_pipeline_s_prompt_that_is_left_is_gone_on_from_where_it_was_left` (simulator, bit for bit), `slots::tests`,
+  and `silicon_serve`'s second turns on the cards (Qwen4: a prompt left at 1,024 gone on from there, run 1798190465).
 - **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, `tools` for SmolLM2, a `tool_choice` that
   forces a call or a `response_format` other than text for it and Muse Glimmer, image or audio parts, `echo`, `suffix`, `best_of`, several
@@ -247,6 +252,17 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
       on there: the same bits as reading it whole. Prompts that begin alike share those pages.
     - `tt_models::prefix_store` says which go: the chunk unused longest that no other follows, so a long conversation
       goes from its end and what several share goes last.
+    - [x] **What the cards drop comes back from the host's memory** (2026-12-25). Every prompt's new chunks are also copied
+      there as it is read, both cards' at once: the tiles as they lie, by the card's DMA (`Session::slots_to_host`,
+      `slots_from_host`; `burn_tt::rows_to_host`), under a second `prefix_store`. A prompt goes on from whichever place reaches
+      further, and is on the cards again once read. Room is `--keep-host` GB, by default a quarter of what is available,
+      taken as prompts come. Gates: `step470_host_slots` (both formats, views, byte for byte against the BAR),
+      `step388_layer_pipeline`'s `.._go_on_from_the_host_s_memory` and `.._comes_back_from_the_host_s_memory`, and on the cards
+      `silicon_serve`'s second turns.
+      Measured on release silicon, bytes checked: 1.11 GB on card 0 goes to the host at 5.7-5.9 GB/s and comes back at 5.4-5.5
+      (the first trip to the host, into fresh memory, 1.6; run 1798180428). Qwen4 over both cards (performance contract, one run,
+      1798190465): 1,024 positions back in 0.02 s, and the first token of a 1,398-token prompt 0.76 s later, against 2.32 s read
+      from its start. Longer conversations are not timed yet.
     - Room is `--keep` GB a card, by default what is free once the traces are built, less 2 GB; less than one whole context
       keeps none. By the shapes, Qwen4 takes 14 KB a position a card and 31 MB a boundary's state.
     - Qwen4 served live at 131,072 positions with two conversations taking turns (chunks of 1,024, performance contract,

@@ -1997,6 +1997,88 @@ pub fn host_packed_upload_jobs(
         .collect()
 }
 
+/// Whole tile slots moved between GDDR and host memory as they lie, header and all, so of any storage
+/// format, layout and mix of sizes: slot `k` at `host` plus the bytes of the slots before it. As
+/// [`host_dma_jobs`], a contiguous share a unit in batches of [`HOST_DMA_BATCH`]: an upload is a
+/// transfer (B brings a batch in from the host, NC writes its slots), a download a list on B. What
+/// a download brought, an upload puts back in slots of the same sizes, wherever they are. The data
+/// arena must be free of other work, as for [`host_dma_jobs`].
+pub fn host_slot_jobs(slots: &[DramRange], upload: bool, host: u64, units: usize) -> Vec<Job> {
+    use tt_isa::dm::op;
+    let mut starts = Vec::with_capacity(slots.len() + 1);
+    let mut end = 0u64;
+    for s in slots {
+        assert!(
+            s.offset() % 64 == 0 && s.len() % 64 == 0 && s.len() <= TILE_SLOT,
+            "a tile's slot: {s:?}"
+        );
+        starts.push(end);
+        end += s.len();
+    }
+    starts.push(end);
+    let len = slots.len();
+    let units = units.max(1).min(len.max(1));
+    let half = |b: usize| tt_isa::l1::DATA.base + ((b % 2) * HOST_DMA_BATCH) as u64 * TILE_SLOT;
+    (0..units)
+        .map(|u| {
+            let run = u * len / units..(u + 1) * len / units;
+            let batches: Vec<([u32; 8], Vec<[u32; 8]>)> = run
+                .clone()
+                .step_by(HOST_DMA_BATCH)
+                .enumerate()
+                .map(|(b, first)| {
+                    let last = (first + HOST_DMA_BATCH).min(run.end);
+                    let (h, l1) = (host + starts[first], half(b));
+                    let bytes = (starts[last] - starts[first]) as u32;
+                    let kind = [op::HOST_WRITE, op::HOST_READ][usize::from(upload)];
+                    let whole = [kind, h as u32, (h >> 32) as u32, 0, l1 as u32, bytes, 0, 0];
+                    let each = (first..last).map(|k| {
+                        let s = &slots[k];
+                        [
+                            [op::READ, op::WRITE][usize::from(upload)],
+                            s.channel().index() as u32,
+                            0,
+                            s.offset() as u32,
+                            (l1 + starts[k] - starts[first]) as u32,
+                            s.len() as u32,
+                            0,
+                            0,
+                        ]
+                    });
+                    (whole, each.collect())
+                })
+                .collect();
+            if upload {
+                let batches = batches.into_iter().map(|(whole, each)| TransferBatch {
+                    read: vec![whole],
+                    write: each,
+                });
+                return vec![Step::Transfer {
+                    what: "host slots upload",
+                    depth: 2,
+                    batches: batches.collect(),
+                }];
+            }
+            // Batch `b + 1` comes in while batch `b` goes out.
+            let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+            let mut entries = Vec::new();
+            let mut out = None;
+            for (whole, each) in batches {
+                entries.extend(out.take());
+                entries.extend(each);
+                entries.push(wait);
+                out = Some(whole);
+            }
+            entries.extend(out);
+            entries.push(wait);
+            vec![Step::List {
+                what: "host slots download",
+                entries,
+            }]
+        })
+        .collect()
+}
+
 /// One run of bytes [`host_bytes_upload_jobs`] writes: `len` bytes of pinned host memory at NoC
 /// address `host` to `offset` on GDDR channel `channel`, both 64-byte aligned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

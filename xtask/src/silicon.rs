@@ -514,6 +514,7 @@ pub const SMOKE: &[&str] = &[
     "step387_unordered_row_scatter::",
     // A row's k best without a sort, as Qwen4's QSA indexer chooses key groups.
     "step391_leave_out::each_row",
+    "step470_host_slots",
     "step391_leave_out::the_mask_s_rows",
     "step391_leave_out::burn_s_op",
     // The ids of a row's k best at any length, as a tree of short choices, and the rows they name

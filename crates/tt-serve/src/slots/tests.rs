@@ -118,6 +118,8 @@ struct Script {
     in_place: bool,
     /// A slot's token takes two steps, a stage of a pipeline each: the slot between them, and what it was fed.
     under_way: Option<RefCell<Option<Fed>>>,
+    /// A prompt is read in one call, its chunks each a [`Call`].
+    whole: bool,
     /// The slot that entered the first stage last.
     entered: Cell<usize>,
     /// The choices made again.
@@ -143,6 +145,7 @@ impl Script {
             block: 1,
             in_place: false,
             under_way: None,
+            whole: false,
             entered: Cell::new(0),
             again: Cell::new(0),
         }
@@ -200,6 +203,31 @@ impl SlotDecoder for Script {
     }
     fn chunk_rows(&self) -> usize {
         self.chunk_rows
+    }
+    fn turn_rows(&self, _decoding: bool) -> usize {
+        match self.whole {
+            true => usize::MAX,
+            false => self.chunk_rows,
+        }
+    }
+    fn chunk_while(
+        &self,
+        staging: usize,
+        tokens: &[i32],
+        start: usize,
+        mut last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let chunks = tokens.len().div_ceil(self.chunk_rows);
+        let mut next = None;
+        for (i, chunk) in tokens.chunks(self.chunk_rows).enumerate() {
+            if !go_on() {
+                return Ok(Prompted::Part(i * self.chunk_rows));
+            }
+            let pick = last.take_if(|_| i + 1 == chunks);
+            next = self.chunk(staging, chunk, start + i * self.chunk_rows, pick)?;
+        }
+        Ok(Prompted::All(next))
     }
     fn in_place(&self) -> bool {
         self.in_place
@@ -1174,6 +1202,33 @@ fn a_client_that_leaves_frees_its_slot_at_the_next_call() {
     let calls = leaves_at(&long, 15, 5);
     assert!(matches!(calls[15], Call::Step(_)));
     assert!(starts_other(&calls[16]), "{calls:?}");
+}
+
+/// A prompt read in one call whose client leaves: no chunk is begun after the one under way, and the same
+/// prompt asked for again is read from there.
+#[test]
+fn a_prompt_nobody_waits_for_is_read_no_further_and_gone_on_from() {
+    for in_place in [false, true] {
+        let a = ask(1, 60, 5);
+        let mut d = Script::new(2, 8, &[128], 128);
+        (d.whole, d.in_place) = (true, in_place);
+        let (tx, jobs) = mpsc::channel();
+        let (job, mut left) = a.job();
+        tx.send(job).unwrap();
+        let (again, mut rx) = a.job();
+        d.at(2, move || {
+            left.close();
+            tx.send(again).unwrap();
+        });
+        d.serve(jobs, Policy::default());
+        assert_eq!(drain(&mut rx), alone(&a, 128));
+        let calls = d.calls.borrow();
+        let read = calls.iter().filter_map(|c| match c {
+            Call::Chunk { start, .. } => Some(*start),
+            _ => None,
+        });
+        assert!(read.eq([0, 8, 16, 24, 32, 40, 48, 56]), "{calls:?}");
+    }
 }
 
 #[test]

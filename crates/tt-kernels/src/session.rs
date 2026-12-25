@@ -1490,6 +1490,50 @@ struct QueuedList {
 /// hugepage on silicon (`tt_kmd::host`); a transfer larger moves in parts.
 const HOST_DMA_STAGING: usize = 1 << 30;
 
+/// The most one trip of [`Session::slots_to_host`] or [`Session::slots_from_host`] moves: the ring holds
+/// four, so that one is filled while the card reads another.
+const HOST_SLOTS_TRIP: usize = HOST_DMA_STAGING / 4;
+
+/// Tiles of several groups that cross in one trip: their slots, whose placements they are of (group,
+/// index), and each group's bytes among them, `(group, from, to)`, in their order.
+#[derive(Default)]
+struct SlotTrip {
+    slots: Vec<tt_isa::dram::DramRange>,
+    of: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize, usize)>,
+    bytes: usize,
+}
+
+/// `groups`' slots cut into trips of at most `most` bytes, and each group's bytes in all.
+fn slot_trips(groups: &[Vec<tensor::Placement>], most: usize) -> (Vec<SlotTrip>, Vec<usize>) {
+    let (mut trips, mut sizes) = (vec![SlotTrip::default()], Vec::new());
+    for (g, group) in groups.iter().enumerate() {
+        let mut at = 0;
+        for (i, p) in group.iter().enumerate() {
+            for slot in (0..p.tiles()).map(|t| p.slot(t)) {
+                let len = slot.len() as usize;
+                if trips.last().is_some_and(|t| t.bytes + len > most) {
+                    trips.push(SlotTrip::default());
+                }
+                let trip = trips.last_mut().expect("one at least");
+                if trip.of.last() != Some(&(g, i)) {
+                    trip.of.push((g, i));
+                }
+                match trip.spans.last_mut() {
+                    Some((of, _, to)) if *of == g => *to += len,
+                    _ => trip.spans.push((g, at, at + len)),
+                }
+                trip.slots.push(slot);
+                trip.bytes += len;
+                at += len;
+            }
+        }
+        sizes.push(at);
+    }
+    trips.retain(|t| t.bytes > 0);
+    (trips, sizes)
+}
+
 /// A stored trace region as [`Session::probe_trace_regions`] reads it back: its channel, its
 /// offset and its bytes.
 pub type StoredRegion = (u32, u64, Vec<u8>);
@@ -1568,7 +1612,13 @@ const HOST_DMA_MIN_UPLOAD: usize = 1;
 /// a fault that cost a 32 MB download more than the card's DMA of it.
 fn huge_zeroed(n: usize) -> Vec<f32> {
     let v = vec![0f32; n];
-    let bytes = n * 4;
+    advise_huge(&v);
+    v
+}
+
+/// [`huge_zeroed`]'s advice, for a vector nothing has touched since `vec!` zeroed it.
+fn advise_huge<T>(v: &[T]) {
+    let bytes = std::mem::size_of_val(v);
     const HUGE: usize = 2 << 20;
     if bytes >= 2 * HUGE {
         let start = (v.as_ptr() as usize).next_multiple_of(HUGE);
@@ -1581,7 +1631,6 @@ fn huge_zeroed(n: usize) -> Vec<f32> {
             }
         }
     }
-    v
 }
 
 /// Where a tensor takes the tile layout ([`Session::set_tilize`]).
@@ -6461,6 +6510,106 @@ impl<T: Transport> Session<T> {
             });
         }
         Ok(Some(out))
+    }
+
+    /// The tiles of each of `groups` as they lie in GDDR, their whole slots one after another
+    /// ([`tensor::host_slot_jobs`]): what [`Session::slots_from_host`] puts back bit for bit, padding
+    /// included, whatever the storage. By the card's DMA alone: refused where there is none.
+    pub fn slots_to_host(
+        &mut self,
+        groups: &[Vec<tensor::Placement>],
+    ) -> Result<Vec<Vec<u8>>, TensorError> {
+        self.may_move_slots()?;
+        let (trips, sizes) = slot_trips(groups, HOST_SLOTS_TRIP);
+        let mut out: Vec<Vec<u8>> = sizes
+            .into_iter()
+            .map(|n| {
+                let v = vec![0u8; n];
+                advise_huge(&v);
+                v
+            })
+            .collect();
+        for trip in trips {
+            let start = self.staging_region_aligned(trip.bytes)?;
+            let base = self.staging().expect("checked above").noc_address() + start as u64;
+            let units = self.spread_for(trip.slots.len());
+            let jobs = tensor::host_slot_jobs(&trip.slots, false, base, units);
+            let from = trip.of.iter().map(|&(g, i)| &groups[g][i]);
+            // Into host memory, which is no tensor: the slots are only read.
+            let desc = crate::graph::OpDesc::placed("slots to host", from, []);
+            self.submit_dma(jobs, desc, units)?;
+            let host = self.staging().expect("checked above");
+            host.with_bytes(&mut |buf| {
+                let mut at = start;
+                for &(g, from, to) in &trip.spans {
+                    let n = to - from;
+                    copy_rows(&buf[at..at + n], n / 64, 64, &mut out[g][from..to], 64);
+                    at += n;
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    /// What [`Session::slots_to_host`] brought of tiles of the same sizes, into those of each of `groups`:
+    /// queued, as an upload is.
+    pub fn slots_from_host(
+        &mut self,
+        groups: &[Vec<tensor::Placement>],
+        from: &[&[u8]],
+    ) -> Result<(), TensorError> {
+        self.may_move_slots()?;
+        let (trips, sizes) = slot_trips(groups, HOST_SLOTS_TRIP);
+        let given: Vec<usize> = from.iter().map(|b| b.len()).collect();
+        if sizes != given {
+            return Err(TensorError::Shape(format!(
+                "tiles from the host: {given:?} bytes for slots of {sizes:?}"
+            )));
+        }
+        for trip in trips {
+            let start = self.staging_region_aligned(trip.bytes)?;
+            let host = self.staging().expect("checked above");
+            host.with_bytes(&mut |buf| {
+                let mut at = start;
+                for &(g, first, last) in &trip.spans {
+                    let n = last - first;
+                    copy_rows(&from[g][first..last], n / 64, 64, &mut buf[at..at + n], 64);
+                    at += n;
+                }
+            });
+            let base = host.noc_address() + start as u64;
+            let units = self.spread_for(trip.slots.len());
+            let jobs = tensor::host_slot_jobs(&trip.slots, true, base, units);
+            self.staging_busy = true;
+            let to = trip.of.iter().map(|&(g, i)| &groups[g][i]);
+            // From host memory, which is no tensor: the slots are only written.
+            let desc = crate::graph::OpDesc::placed("slots from host", [], to);
+            self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        }
+        Ok(())
+    }
+
+    /// `range`'s bytes through the BAR, once everything queued is done.
+    #[doc(hidden)]
+    pub fn probe_dram(&mut self, range: tt_isa::dram::DramRange) -> Result<Vec<u8>, TensorError> {
+        self.sync()?;
+        let Session { dev, dram, .. } = self;
+        let d = dram
+            .as_mut()
+            .ok_or_else(|| TensorError::Shape("GDDR is not enabled".into()))?;
+        let mut bytes = vec![0; range.len() as usize];
+        dev.dram_read(&d.w4, range, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn may_move_slots(&mut self) -> Result<(), TensorError> {
+        self.refuse_while_capturing("tiles moved to or from the host")?;
+        match self.staging() {
+            Some(_) => Ok(()),
+            None => Err(TensorError::Shape(
+                "tiles moved to or from the host: no memory of its own for the card's DMA".into(),
+            )),
+        }
     }
 
     /// Every datum of every tile of `t`, padding included, row-major

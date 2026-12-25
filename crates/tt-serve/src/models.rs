@@ -221,6 +221,9 @@ pub struct EngineConfig {
     /// Bytes of each card's GDDR to keep earlier conversations in; `None` for what is free once the
     /// model is ready, less [`SPARE`]. Not where two cards compute as one.
     pub keep: Option<u64>,
+    /// Bytes of the host's memory to keep them in as well, taken as they come; `None` for a quarter of what
+    /// is available once the model is ready.
+    pub keep_host: Option<u64>,
     /// Guess tokens with the model's own layer for it and check them a round at a time
     /// ([`Model::guesses`]): the same model's choices, in fewer passes, for the layer's memory.
     pub guess: bool,
@@ -252,6 +255,18 @@ fn keep_sequences(
         }
     };
     keep(bytes).map_err(|e| failed(e.to_string()))
+}
+
+/// [`keep_sequences`] in the host's memory. A card without its DMA goes on without: said on stderr.
+fn keep_on_host(
+    keep: impl FnOnce(u64) -> Result<usize, GenerateError>,
+    config: &EngineConfig,
+) -> usize {
+    let quarter = || tt_models::qwen4::ple::available_memory().unwrap_or(0) / 4;
+    keep(config.keep_host.unwrap_or_else(quarter)).unwrap_or_else(|e| {
+        eprintln!("tt-serve: no earlier conversations are kept in the host's memory: {e}");
+        0
+    })
 }
 
 impl EngineConfig {
@@ -367,8 +382,10 @@ pub struct Ready {
     pub max_len: usize,
     pub load_secs: f64,
     pub build_secs: f64,
-    /// Positions there is room for of earlier conversations, beside the caches.
+    /// Positions there is room for of earlier conversations, beside the caches: on the cards, and in the
+    /// host's memory.
     pub kept: usize,
+    pub kept_host: usize,
     /// [`SlotDecoder::choose_again`] is served.
     pub chooses_again: bool,
 }
@@ -426,15 +443,19 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &config.shapes(), device)
         .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
-    let kept = match &config.cards {
-        Cards::Device(Topology::TensorParallel { .. }) => 0,
-        _ => keep_sequences(|bytes| g.keep_sequences(bytes), config, &[*device])?,
+    let (kept, kept_host) = match &config.cards {
+        Cards::Device(Topology::TensorParallel { .. }) => (0, 0),
+        _ => (
+            keep_sequences(|bytes| g.keep_sequences(bytes), config, &[*device])?,
+            keep_on_host(|bytes| g.keep_on_host(bytes), config),
+        ),
     };
     let ready = Ready {
         max_len: g.max_len(),
         load_secs,
         build_secs,
         kept,
+        kept_host,
         chooses_again: true,
     };
     Ok(f(&g, ready))
@@ -482,11 +503,13 @@ fn qwen4_pipeline<R>(
         .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, &devices)?;
+    let kept_host = keep_on_host(|bytes| g.keep_on_host(bytes), config);
     let ready = Ready {
         max_len: g.max_len(),
         load_secs,
         build_secs,
         kept,
+        kept_host,
         chooses_again: true,
     };
     Ok(f(&g, ready))
@@ -681,6 +704,7 @@ pub fn with_slots<R>(
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
         kept: 0,
+        kept_host: 0,
         // Its logits are halves on two cards, and each slot's are drawn by the host as they come.
         chooses_again: false,
     };
@@ -794,6 +818,7 @@ mod tests {
             slots: 1,
             policy: Policy::default(),
             keep: None,
+            keep_host: None,
             guess: false,
         };
         (config.slots, config.max_len) = (2, 131_072);
@@ -874,6 +899,7 @@ mod tests {
             slots: 1,
             policy: Policy::default(),
             keep: None,
+            keep_host: None,
             guess: false,
         };
         assert!(config.check().unwrap_err().contains("two cards"));
@@ -897,6 +923,7 @@ mod tests {
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
+                keep_host: None,
                 guess: model.guesses(),
             }
             .with_whole_chunks()
@@ -958,6 +985,7 @@ mod tests {
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
+                keep_host: None,
                 guess: model.guesses(),
             };
             let staged = model == Model::Qwen4_35bA3b;
