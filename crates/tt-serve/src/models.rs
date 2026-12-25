@@ -556,12 +556,13 @@ impl SlotDecoder for Glimmer<'_> {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let mut picks: Vec<_> = picks
             .iter_mut()
             .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
             .collect();
-        self.0.step(tokens, positions, &mut picks)
+        let next = self.0.step(tokens, positions, &mut picks)?;
+        Ok(next.into_iter().map(|t| vec![t]).collect())
     }
 }
 

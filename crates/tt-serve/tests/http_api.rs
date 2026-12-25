@@ -419,7 +419,7 @@ impl SlotDecoder for CannedSlots {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let live = picks.iter().flatten().count();
         self.most
             .fetch_max(live, std::sync::atomic::Ordering::Relaxed);
@@ -430,7 +430,7 @@ impl SlotDecoder for CannedSlots {
             self.reply[i]
         };
         Ok((0..3)
-            .map(|s| if picks[s].is_some() { next(s) } else { 0 })
+            .map(|s| vec![if picks[s].is_some() { next(s) } else { 0 }])
             .collect())
     }
 }
