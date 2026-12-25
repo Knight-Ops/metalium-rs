@@ -9,6 +9,7 @@
 use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Part, Protocol, Used};
 use super::*;
+use crate::stuck::circle;
 
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -260,6 +261,7 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
         _ => config.get("effort").filter(|e| !e.is_null()).cloned(),
     };
     let messages = conversation(r, &all)?;
+    settings.circle = circle(&messages);
     let prompt = prompt_ids(state, &messages, &declared, effort.as_ref())?;
     settings.suggest(state, &prompt);
     Ok((prompt, settings))

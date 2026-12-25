@@ -1174,6 +1174,7 @@ async fn a_full_queue_refuses_and_the_requests_are_counted() {
         watch: Watch::new(Limits {
             waiting: 1,
             reply: 123,
+            same_calls: None,
         }),
         stop: Stop::never(),
     }));
@@ -1211,5 +1212,78 @@ async fn a_full_queue_refuses_and_the_requests_are_counted() {
         "tt_serve_waiting 0",
     ] {
         assert!(said.lines().any(|l| l == line), "{line} in\n{said}");
+    }
+}
+
+/// In each protocol, a conversation of the same call `n` times over, answered the same.
+fn going_round(path: &str, n: usize) -> Value {
+    let mut said = vec![json!({"role": "user", "content": "Look"})];
+    for i in 0..n {
+        let id = format!("c{i}");
+        said.extend(match path {
+            "/v1/messages" => vec![
+                json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": id, "name": "read", "input": {"p": "a"}}]}),
+                json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": "none"}]}),
+            ],
+            "/v1/responses" => vec![
+                json!({"type": "function_call", "call_id": id, "name": "read",
+                    "arguments": "{\"p\":\"a\"}"}),
+                json!({"type": "function_call_output", "call_id": id,
+                    "output": format!("Chunk ID: {i}\nWall time: {i} seconds\nnone")}),
+            ],
+            _ => vec![
+                json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type":
+                    "function", "function": {"name": "read", "arguments": "{\"p\":\"a\"}"}}]}),
+                json!({"role": "tool", "tool_call_id": id, "content": "none"}),
+            ],
+        });
+    }
+    let list = match path {
+        "/v1/responses" => "input",
+        _ => "messages",
+    };
+    let model = Model::Qwen4_35bA3b.name();
+    json!({"model": model, "max_tokens": 9, "max_output_tokens": 9, list: said})
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/qwen4-35b-a3b"
+)]
+async fn an_agent_that_goes_round_in_a_circle_is_refused_where_asked() {
+    let m = Model::Qwen4_35bA3b;
+    let app = |same_calls| {
+        // No engine: a request that is let in fails after that.
+        let (jobs, _) = mpsc::channel::<Job>();
+        router(Arc::new(AppState {
+            model: m.name().into(),
+            text: Text::open(&m.dir(), m.family()).unwrap(),
+            jobs,
+            max_len: 100_000,
+            created: 0,
+            watch: Watch::new(Limits {
+                same_calls,
+                ..Limits::default()
+            }),
+            stop: Stop::never(),
+        }))
+    };
+    let (strict, lax) = (app(Some(3)), app(None));
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        for (app, n, status) in [(&strict, 2, 500), (&strict, 3, 400), (&lax, 9, 500)] {
+            let r = Request::post(path).header("content-type", "application/json");
+            let r = r
+                .body(Body::from(going_round(path, n).to_string()))
+                .unwrap();
+            let r = app.clone().oneshot(r).await.unwrap();
+            let got = r.status();
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            let said = String::from_utf8_lossy(&body);
+            assert_eq!(got, status, "{path}, {n} times: {said}");
+            assert_eq!(said.contains("3 times in a row"), status == 400, "{said}");
+        }
     }
 }
