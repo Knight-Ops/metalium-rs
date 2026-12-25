@@ -303,6 +303,9 @@ struct Index<B: Backend> {
     /// The rows of zeros that fill a step's heads up to whole tiles ([`Heads::filled`]), by the
     /// step's rows a sequence; none where there is nothing to fill.
     fills: Vec<(usize, Tensor<B, 4>)>,
+    /// Row `i` all `i`, as F32 (exact to 2^24): a column a sequence, and for a model that drafts a
+    /// tile's columns a sequence. A step's bias is made from these ([`ShardedCache::later`]).
+    counted: Vec<Tensor<B, 2>>,
     draft: Option<DraftIndex<B>>,
 }
 
@@ -383,6 +386,9 @@ impl<B: TracedBackend> ShardedCache<B> {
             }
             input(&ix.column);
             for t in ix.rope.tables().iter().chain(ix.fills.iter().map(|f| &f.1)) {
+                float_input(t);
+            }
+            for t in &ix.counted {
                 float_input(t);
             }
             if let Some(draft) = &ix.draft {
@@ -568,6 +574,24 @@ impl<B: Backend> ShardedCache<B> {
         cast(zeros.mask_fill(hidden, BOUNDED_MASKED), self.kv)
     }
 
+    /// The bias of a global layer's first `len` keys for queries at `own` (`[1, m]`), a column a
+    /// query: [`BOUNDED_MASKED`] for a key after it, else zero. One pass over a table that has it
+    /// all but the queries: positions are whole numbers, so 0 and 1 are the clamp's two answers.
+    /// A key seen adds `-0`, which changes no score.
+    fn later(&self, ix: &Index<B>, own: Tensor<B, 2, Int>, len: usize) -> Tensor<B, 2> {
+        let m = own.dims()[1];
+        let rows = match ix.counted.iter().find(|t| t.dims()[1] == m) {
+            Some(rows) => rows.clone().narrow(0, 0, len),
+            None => {
+                let rows = ix.column.clone().narrow(0, 0, len).expand([len, m]);
+                rows.float().cast(DType::F32)
+            }
+        };
+        // The table on the left: a row broadcast is read where it lies only on the right.
+        let after = rows - own.float().cast(DType::F32);
+        cast(after.clamp(0.0, 1.0) * BOUNDED_MASKED, self.kv)
+    }
+
     /// [`Self::marks`] of a step's rows as biases, a row a key: a column a sequence where each has one
     /// row, else a column a row of a tile of its queries, which [`ShardLayer::attention_part`] lays
     /// `r` to a head.
@@ -581,8 +605,8 @@ impl<B: Backend> ShardedCache<B> {
                 (n * TILE_ROWS, tiles.reshape([1, n * TILE_ROWS]))
             }
         };
+        let later = self.later(ix, own.clone(), len);
         let rows = |l: usize| ix.column.clone().narrow(0, 0, l).expand([l, m]);
-        let later = rows(len).greater(own.clone().expand([len, m]));
         // How long before a query a ring row was written: seen within the window, and not before the
         // sequence began. What the step's later rows wrote is a ring less a few rows old, which no
         // window reaches ([`ShardedGlimmer::step`]'s check).
@@ -590,14 +614,14 @@ impl<B: Backend> ShardedCache<B> {
         let age = self.ages(own.clone(), rows(ring));
         let oldest = own.clamp_max(self.window as i64 - 1).expand([ring, m]);
         let fill = ix.fills.iter().find(|f| f.0 == r).map(|f| f.1.clone());
-        let seen = |hidden| Seen::Stepped {
+        let seen = |bias| Seen::Stepped {
             bias: match r {
-                1 => BoundedBias::Sequence(self.bias(hidden)),
-                _ => BoundedBias::Tile(self.bias(hidden)),
+                1 => BoundedBias::Sequence(bias),
+                _ => BoundedBias::Tile(bias),
             },
             fill: fill.clone(),
         };
-        (seen(later), seen(age.greater(oldest)))
+        (seen(later), seen(self.bias(age.greater(oldest))))
     }
 
     /// [`Self::marks`] of a chunk as biases, a row a key. A global layer's cache admits what came
@@ -1084,6 +1108,17 @@ impl<B: Backend> ShardedGlimmer<B> {
                             let dims = [batch, heads.kv, fill, heads.d];
                             let zeros = |_| Tensor::zeros(dims, (&s.device, DType::F32));
                             Some((r, (fill > 0).then_some(()).map(zeros)?))
+                        })
+                        .collect(),
+                    counted: [batch, batch * TILE_ROWS]
+                        .into_iter()
+                        .take(1 + self.draft.is_some() as usize)
+                        .map(|columns| {
+                            let rows = 0..longest as usize;
+                            let rows = rows.flat_map(|i| std::iter::repeat_n(i as f32, columns));
+                            let dims = [longest as usize, columns];
+                            let data = TensorData::new(rows.collect::<Vec<_>>(), dims);
+                            Tensor::from_data(data, (&s.device, DType::F32))
                         })
                         .collect(),
                     draft: self

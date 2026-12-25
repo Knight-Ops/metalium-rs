@@ -235,5 +235,17 @@ pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argm
 - [ ] **A round over full caches is dear**: 157.1 ms with three slots, against 73.7 ms for a plain step with four (83.6 against
   54.1 at 8,192 positions). The reply, which quotes the prompt, took 3.84 tokens a round (119 in 31): 40.9 ms a token.
   Break-even is 2.13 tokens a round and prose gets 2.3, so by these numbers prose gains about 8% there. A plain step with
-  three slots, and prose itself, were not timed at this length. Next: where the 73 ms over the short round goes. Rows of a
-  slot fill one tile either way, so a check of 8 should cost little more attention than a step's one.
+  three slots, and prose itself, were not timed at this length. Where the 73 ms over the short round goes, by a profile of
+  half the model (four layers, one of them global, three slots, card 0, performance contract, run `1798163807`):
+  - **The attention**, 5.32 ms a global layer, ~69 ms over 13. 1,096 MB in 518,456 reads of one tile, 469 MB of it
+    different: a slot's 128 query rows and their keys are five tile rows, each a chain of its own over the same keys, so
+    the five units that want a piece of the keys read it twice between them (they share in fours) and its bias five times.
+    One chain a slot would read each key once.
+  - **The bias of a global layer**, ~8.2 ms once a round: a row a key and 32 columns a slot of positions, repeated,
+    compared and cast. The repeat alone was 1,060,352 reads of 64 B. A plain step makes the same with a column a slot.
+    Now one table of row numbers (a column a sequence, and a tile's columns a sequence for a model that drafts: 0.1 GB a
+    card at this length) less the positions, clamped and scaled: the round 37.15 -> 31.50 ms and a plain step
+    10.13 -> 8.13 ms, on the same half model (`1798168788`, `1798168820` against `1798163064`, `1798163436`). A first try
+    that made a sequence's columns apart and joined them made the round slower (39.09 ms, `1798166815`). By the profile
+    `1798168901` the bias still takes ~2.5 ms. A row that is the left operand is expanded first (0.3 ms of those), so
+    the table is on the left since; that was not timed.

@@ -70,6 +70,11 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
+/// The position the first slot's steps start at, which picks the length its global layers attend to.
+fn at() -> usize {
+    env("TT_GEN_AT", "3000").parse().unwrap()
+}
+
 /// What the environment asks of a model's traces.
 fn plan() -> Plan {
     let max_len: usize = env("TT_GEN_MAX_LEN", "8192").parse().unwrap();
@@ -174,7 +179,7 @@ fn time(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, name: &str) {
         let mut times = Vec::new();
         for i in 0..new {
             let positions: Vec<usize> = (0..plan.slots)
-                .map(|s| 3000 + 17 * s + k * new + i)
+                .map(|s| at() + 17 * s + k * new + i)
                 .collect();
             let t = Instant::now();
             next = step(g, &sampler, &next, &positions);
@@ -187,7 +192,7 @@ fn time(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, name: &str) {
         let mut times = Vec::new();
         for i in 0..new {
             let tokens: Vec<i32> = (0..(plan.slots * r) as i32).map(|t| 1000 + 7 * t).collect();
-            let positions: Vec<usize> = (0..plan.slots).map(|s| 3000 + 17 * s + 5 * i).collect();
+            let positions: Vec<usize> = (0..plan.slots).map(|s| at() + 17 * s + 5 * i).collect();
             let t = Instant::now();
             g.check(&tokens, &positions, &vec![true; plan.slots])
                 .unwrap();
@@ -203,7 +208,7 @@ fn rounds(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, r: usize, name: &str) {
     for (what, sampler) in [("", Sampler::Greedy), (", every slot sampled", ADVISED)] {
         let mut draws = vec![Draws::new(0); plan.slots];
         let mut last = vec![1000; plan.slots];
-        let mut positions: Vec<usize> = (0..plan.slots).map(|s| 3000 + 17 * s).collect();
+        let mut positions: Vec<usize> = (0..plan.slots).map(|s| at() + 17 * s).collect();
         let (mut times, mut kept) = (Vec::new(), 0);
         for _ in 0..env("TT_GEN_NEW", "64").parse().unwrap() {
             let mut picks: Vec<_> = draws.iter_mut().map(|d| Some((&sampler, d))).collect();
@@ -225,7 +230,8 @@ fn rounds(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, r: usize, name: &str) {
 
 /// `TT_GEN_CHECKS` (none: the tokens a slot of the passes that check drafted ones), `TT_GEN_ROUNDS`
 /// (none: the tokens a slot of the rounds that draft them too, instead of steps), `TT_GEN_LAYERS`
-/// (4), `TT_GEN_MAX_LEN` (8192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` (the lengths below the cache's the global layers attend to), `TT_GEN_NEW` (64).
+/// (4), `TT_GEN_MAX_LEN` (8192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` (the lengths below the cache's the global layers attend to), `TT_GEN_NEW` (64),
+/// `TT_GEN_AT` (3000: where the steps start).
 #[test]
 #[ignore = "a benchmark; run with cargo xtask bench"]
 fn glimmer_half_layers() {
