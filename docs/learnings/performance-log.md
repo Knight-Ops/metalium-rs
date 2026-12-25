@@ -25,6 +25,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
 | [Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept](#muse-glimmer-15-a-chunks-exponentials-on-the-pack-role-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 23.72 -> 20.32 ms; drafted rounds got slower by it and keep the math role's |
 | [Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept](#muse-glimmer-15-bounded-attentions-unpacks-aimed-by-counters-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 26.02 -> 23.72 ms, a drafted round there 1,202 -> 1,185 us |
 | [Muse Glimmer 1.5: attention with a few query rows reads each key once, kept](#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0) | 2026-12-25 | five tile rows a slot, three slots over 263,040 keys: 5,253 -> 1,203 us; corrects the one-row steps below, whose bench laid the mask on one GDDR channel |
@@ -443,6 +444,26 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server (2026-12-25, cards 0 and 1)
+
+The whole model, 52 layers, tensor parallel, four slots at 262,144 positions, performance contract, `5208bf2b` (#266 and #268 over #284). One run an arm; the arm before (`1798194138`)
+has the attention of two days earlier and neither #284 nor main's shared trace scratch.
+
+| | before (`1798194138`) | now (`1798234776`) |
+|---|--:|--:|
+| A prompt that fills the cache | 262,443 tokens in 180.7 s | 262,377 in **164.0 s** |
+| Its chunks of 960 past 66,240 positions | 727-731 ms | **627-668** |
+| A step, every slot full | 73.48 ms | 73.90 |
+| GDDR left a card | 3.03 GB | **3.84**, 0.42 on the fullest channel |
+
+Accuracy is the same to every digit: top-1 99.14%, top-5 100%, PCC mean 0.999774, least 0.995729 (`1798233882`).
+
+**The server** (`tt-serve-soak`, 30 minutes, six clients on four slots, prompts of 160 to 87,283 tokens, no drafting): 168 replies, none failed, no hang, ended in 16 s on SIGTERM. Ready
+454 s after its start. Between tokens 58 ms at the median, 542 at p95 (a step waits for a chunk).
+
+**No prompt went on from an earlier one:** 2,530,459 prompt tokens read, 0 of them kept from before. A conversation is kept only in its slot, and with six clients on four slots another
+prompt had always taken it by the next turn. A next turn's first text so took 78 s at the median, 121 at p95; prompts of 160 tokens waited as long behind the long ones.
 
 ## Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept (2026-12-25, card 0)
 

@@ -100,13 +100,13 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `TT_GEN_MAX_LEN` (8,192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` and `TT_GEN_NEW` (64).
 
 **Performance:** 54.1 ms a step of four tokens and 403 ms a chunk of 960 at 8,192 positions; a prompt that fills 262,144
-positions is read in 180.7 s (`1798194138`). Two cards, performance contract
+positions is read in 164.0 s (`1798234776`). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
 
 ## Limits
 
 - Two cards only. The weights are 30.9 GB in BFP8.
-- About 3.0 GB of GDDR a card is left at 262,144 positions and four slots, so a longer context means fewer slots.
+- About 3.8 GB of GDDR a card is left at 262,144 positions and four slots, so a longer context means fewer slots.
 - Agreement with the base model is measured on short prompts. Past the window, four layers are held to burn-flex; at
   262,028 tokens only recalled facts are checked.
 - The weights are read to their end even when the server is stopped while loading them.
