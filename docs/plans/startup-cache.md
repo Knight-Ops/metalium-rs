@@ -217,7 +217,8 @@ cards), and a ranked plan. In order:
 5. [-] (c) warm-ups only where they make something: killed, they change trace words;
 6. (d) traces resident on demand;
 7. (e) trace snapshots;
-8. (f) per-replay streaming from the host, bounded and not to be built.
+8. (f) per-replay streaming from the host, bounded and not to be built;
+9. [x] (g) a server thread a card for a mesh pair (2026-12-25; not yet timed on cards).
 
 With 1-4 (2026-12-08, every digest unchanged): the whole model on two cards builds in 214.7 s (from 388.8, run
 `1796692541`), its first four layers on card 0 in 36.3 s (from 56.5, run `1796692286`).

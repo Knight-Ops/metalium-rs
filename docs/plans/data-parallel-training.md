@@ -384,7 +384,8 @@ lane's `tt_kernels::mesh::Mesh` (`tp-mesh`, merged into `dp-training` at `21cf25
 edited, conflicts only in the two shared docs).
 
 - **`burn_tt::mesh_pair`** (new): a mesh owns both cards' sessions, so both `TtDevice`s are served by
-  one thread (`attach_together`, `Serve::serve_together`). Each device is a `CardEngine` (the silicon
+  one thread (`attach_together`, `Serve::serve_together`; since 2026-12-25 a thread a card on silicon, what both
+  cards do on card 0's). Each device is a `CardEngine` (the silicon
   engine, `KmdEngine`, made generic over where its session lives: `KmdEngine` is
   `CardEngine<SessionBox<Kmd>>`, unchanged) whose session is its card of the mesh (`MeshCard`).
   `Engine::mesh_pair` (default `None`) lets a job reach the pair.

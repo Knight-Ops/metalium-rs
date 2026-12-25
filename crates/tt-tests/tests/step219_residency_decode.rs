@@ -819,10 +819,6 @@ fn the_region_is_sized_by_its_plan_and_never_past_its_cap() {
     });
 }
 
-/// 2h: a plan kept under a key (`Session::begin_trace_planned_as`) is applied with no plan pass
-/// (`Session::begin_trace_cached`), bit for bit. **The negative controls:** another graph captured
-/// under the same key is refused by name, and the key forgotten; a graph rewired at its fourth op
-/// is refused before that op is queued, and the session runs on bit for bit.
 /// Two cards' sessions served by one thread, each with a capture open (`burn_tt::mesh_pair`, a
 /// pipeline building its two stages at once): with the thread claimed before each session's work
 /// (`Session::claim_thread`), the other's captures opened and ended in between leave a planned
@@ -914,6 +910,70 @@ fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
     }
 }
 
+/// One card's session worked on by two threads in turn, as card 1's of a mesh pair is
+/// (`burn_tt::mesh_pair`): by its own, and by card 0's for what both cards do. A capture the other
+/// thread opens has its arena on this one too, once this one claims the session again
+/// (`Session::claim_thread`): the planned trace is the ops run fresh, bit for bit. Taking its earlier
+/// claim to hold still, this thread would plan the product in the whole arena, into the region the
+/// plan keeps, which is refused by name.
+#[test]
+fn a_planned_capture_another_thread_opened_goes_on_here() {
+    const N: usize = 1024;
+    with_session(|s| {
+        let seeds = [70u64, 71];
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let w = s.upload(&values(4, K * N), K, N).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        s.set_residency(tt_kernels::session::RESIDENCY_REGION);
+        s.set_trace_arena(false);
+        let mut fresh = Vec::new();
+        for &seed in &seeds {
+            s.claim_thread();
+            s.write(&x, &values(seed, K)).unwrap();
+            let out = into_product(s, &x, &a, &gamma, &w);
+            fresh.push(bits(&s.download(&out).unwrap()));
+            s.free(out).unwrap();
+        }
+        // The pass, then the capture its plan is applied in, each opened and ended there, run here.
+        for planned in [false, true] {
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            s.claim_thread();
+            there(s, |s| match planned {
+                true => assert!(s.begin_trace_planned().unwrap(), "a plan to apply"),
+                false => s.begin_trace_planning().unwrap(),
+            });
+            s.claim_thread();
+            let out = into_product(s, &x, &a, &gamma, &w);
+            let trace = there(s, |s| s.end_trace().map_err(|e| e.to_string())).unwrap();
+            if planned {
+                let (got, _) = run_trace(s, trace, &x, &out, &seeds);
+                assert_eq!(got, fresh);
+            }
+            s.release_trace(trace).unwrap();
+            s.free(out).unwrap();
+        }
+    });
+}
+
+/// `f` on another thread, which claims `s` first.
+fn there<T: tt_device::Transport + Send, R: Send>(
+    s: &mut Session<T>,
+    f: impl FnOnce(&mut Session<T>) -> R + Send,
+) -> R {
+    std::thread::scope(|scope| {
+        let other = scope.spawn(move || {
+            s.claim_thread();
+            f(s)
+        });
+        other.join().unwrap()
+    })
+}
+
+/// 2h: a plan kept under a key (`Session::begin_trace_planned_as`) is applied with no plan pass
+/// (`Session::begin_trace_cached`), bit for bit. **The negative controls:** another graph captured
+/// under the same key is refused by name, and the key forgotten; a graph rewired at its fourth op
+/// is refused before that op is queued, and the session runs on bit for bit.
 #[test]
 fn a_cached_plan_is_applied_once_and_forgotten_for_another_graph() {
     use tt_kernels::session::RESIDENCY_REGION;

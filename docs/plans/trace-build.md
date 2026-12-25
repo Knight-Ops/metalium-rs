@@ -322,6 +322,28 @@ be measured again.
   today. It is worth building only for what the items above leave, and the cost is the riskiest contract here (absolute
   addresses).
 
+### (g) A server thread a card: a pipeline over two cards, about half its build (landed, not yet timed on cards)
+
+The pipeline builds its two stages from two threads (#238), but one thread served both cards of a mesh pair. Metered on
+the Qwen4 server's warm build (40 layers, 131,072 positions, chunks of 1,024, the cards' block choices pinned) on dummy
+cards, that thread was busy for all of it: 94.8 and 77.0 s for the two cards of a 173.3 s build. Each card now has its
+own (`burn_tt::mesh_pair`), and what both cards do is a job of card 0's that holds card 1 between two of its jobs.
+
+| Build on two dummy cards | One thread | A thread a card |
+|---|--:|--:|
+| Qwen4, cold | 228.9 s | 135.3 s |
+| Qwen4, warm (order: one, two, two, one) | 173.3, 168.1 s | 104.5, 89.4 s |
+| Glimmer, two layers, warm (all, on a busy host) | 38.8, 8.9, 8.5, 7.5 s | 5.9, 10.4, 5.6, 5.5 s |
+
+- Every trace's digest is the same either way, cold and warm, Glimmer's exchanges inside its captures included
+  (`plan_models::glimmer_on_a_pair`).
+- A slot of the pipeline costs the host what it did: both cards 471 and 526 us, from 511
+  (`step388_layer_pipeline::what_a_slot_costs_the_host`).
+- Cold, the two cards ask for the same products' blocks at once: one times a product, and the other waits for its answer
+  (`tensor::ask`).
+- A dummy card runs nothing, so the host's work is all these builds hold. On cards the thread's waits for a card overlap
+  too, and measuring does not.
+
 ### (f) Traces streamed from host memory every replay: not to be built
 
 It is bounded above, under "What the numbers say" item 6. It fails the step-time rule by 10-20x on every model

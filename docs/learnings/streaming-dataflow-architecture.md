@@ -120,7 +120,10 @@ one `CALL` per unit on B, which starts both directions with `PAIR_CALL`.
   regions lie above it, did not show it until a small trace joined them (since the pipeline builds its stages at once,
   #238). A thread that serves several sessions now claims itself for each before its work (`Session::claim_thread`,
   called by `Serve::serve_together`), and a planned op that reaches into its region is refused before it is queued. Gate:
-  `step219_residency_decode::a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was`. A mesh served as
+  `step219_residency_decode::a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was`. Since 2026-12-25
+  each card of a mesh pair has a thread of its own (one for both only on ttsim), and what both cards do runs on card
+  0's, so a session is worked on by two threads: each claims it again after the other's work
+  (`a_planned_capture_another_thread_opened_goes_on_here`). A mesh served as
   one device (`MeshEngine`, `TpEngine`) still runs both cards' ops under the arena of the card begun last.
 
 Fresh and traced compute use the same schedule; a capture chooses its overlap by
