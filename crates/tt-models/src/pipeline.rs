@@ -1200,6 +1200,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             }
         };
         for &key in &keys {
+            burn_tt::may_build()?;
             let _warm = span(Time::WarmUp);
             noted(format!("stage {s}, warm-up {key:?}"), || {
                 let rows = host_tensor(model, &[], &[0], rows_of(key).unwrap_or(1), device);
@@ -1210,6 +1211,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             })?;
         }
         if past.is_some() {
+            burn_tt::may_build()?;
             let _warm = span(Time::WarmUp);
             cache.set_state(model.caught_up(&cache));
         }

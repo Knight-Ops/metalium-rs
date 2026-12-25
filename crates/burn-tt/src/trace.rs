@@ -178,6 +178,25 @@ impl Trace {
     }
 }
 
+/// Whether models are to stop being built ([`stop_builds`]).
+static BUILDS_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop building models in this process, or, with `false`, build them again. A model takes minutes to
+/// load and trace, and a process that is told to end meanwhile has to close its cards first: from
+/// here every capture is refused by name before it touches its device, so a build ends with an error
+/// once the one under way is done. What is built already runs as before.
+pub fn stop_builds(stop: bool) {
+    BUILDS_STOPPED.store(stop, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// An error once [`stop_builds`] was asked for: for a build to call between its slow steps.
+pub fn may_build() -> Result<(), TtError> {
+    match BUILDS_STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+        true => Err(TtError::Device("building models was stopped".into())),
+        false => Ok(()),
+    }
+}
+
 /// Whether a capture with state named up front writes it in place
 /// ([`set_state_in_place`]); on unless a gate turns it off.
 static STATE_IN_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -536,6 +555,7 @@ impl TracedInference {
         f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
         pass: Pass,
     ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        may_build()?;
         let Some(device) = inputs.first().map(|t| t.device) else {
             return Err(TtError::Device(
                 "a trace needs at least one input tensor".into(),

@@ -1,8 +1,8 @@
 //! The models served, how each is loaded and traced, and the thread that owns the card.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use burn_tt::mesh_pair::{self, PairConfig};
 use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, TtError, Zeros};
@@ -22,6 +22,7 @@ use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
 use crate::engine::{self, Decoder, Job};
 use crate::slots::{self, Pick, Policy, SlotDecoder};
+use crate::stop::{Phase, Stop};
 use crate::text::Family;
 
 /// A model this server can serve.
@@ -651,8 +652,9 @@ pub fn with_slots<R>(
     Ok(f(&Glimmer(g), ready))
 }
 
-/// Start the engine on its own thread, and wait until its traces are built.
-pub fn start(config: EngineConfig) -> Result<Engine, String> {
+/// Start the engine on its own thread, and wait until its traces are built. A `stop` before that ends
+/// the build after the step under way (a trace, a tensor's load), its cards closed, with an error.
+pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
     config.check()?;
     let (jobs, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready, String>>();
@@ -678,9 +680,26 @@ pub fn start(config: EngineConfig) -> Result<Engine, String> {
             })
         })
         .map_err(|e| format!("starting the engine thread: {e}"))?;
-    let ready = ready_rx
-        .recv()
-        .map_err(|_| "the engine thread ended before it was ready".to_string())??;
+    let mut stopped = false;
+    let ready = loop {
+        if !stopped && stop.phase() >= Phase::Stopping {
+            stopped = true;
+            eprintln!(
+                "tt-serve: the load ends after the step under way, then the cards are closed"
+            );
+            burn_tt::stop_builds(true);
+        }
+        match ready_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(r) => break r,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err("the engine thread ended before it was ready".to_string())
+            }
+        }
+    };
+    // A model that was ready all the same may still capture as it runs.
+    burn_tt::stop_builds(false);
+    let ready = ready?;
     Ok(Engine {
         jobs,
         ready,
