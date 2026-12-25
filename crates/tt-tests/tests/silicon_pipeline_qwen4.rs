@@ -303,6 +303,144 @@ fn the_whole_models_rounds_over_blocks_choose_as_when_given() {
     rounds_over_blocks(QWEN4_35B_A3B.mixer.layers, 64);
 }
 
+/// `prompts` two at a time in the two slots of a pipeline that guesses, against each with the pipeline to
+/// itself: the same tokens, greedy and sampled. Said beside it: what a token takes either way, and the
+/// program bytes put back in going from one conversation to the other.
+fn slots_decode_as_each_alone(layers: usize, shapes: &Shapes, prompts: &[Vec<i32>], new: usize) {
+    use tt_models::generate::{Draws, Sampler};
+    with_mesh_pair(config(), |d| {
+        let mut stages = stages(layers, d);
+        let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+        let cfg = QWEN4_35B_A3B.with_layers(layers);
+        tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &cfg, weights, files, &d[1]).unwrap();
+        let drawn = Sampler::Sample {
+            temperature: 0.8,
+            top_k: Some(20),
+            top_p: Some(0.95),
+            seed: 11,
+        };
+        let samplers = [&Sampler::Greedy, &drawn];
+        let t0 = std::time::Instant::now();
+        let g = TracedPipeline::<_, TtBackend>::with_slots([&stages[0], &stages[1]], shapes, d, 2);
+        let g = g.unwrap();
+        println!(
+            "MEASURE two slots built in {:.0} s",
+            t0.elapsed().as_secs_f64()
+        );
+        print!("{}", g.fit_report().unwrap());
+        for (d, card) in d.iter().zip(0..) {
+            let (channel, all) = burn_tt::gddr_free_bytes(*d).unwrap();
+            println!(
+                "MEASURE card {card}: {channel} bytes free on the fullest channel, {all} on all"
+            );
+        }
+        let put_back = || {
+            let of = d.map(|d| burn_tt::probe_restored_bytes(d).unwrap());
+            of.iter().map(|(host, movers)| host + movers).sum::<u64>()
+        };
+        // The conversations `of` (a prompt and a sampler each) in a slot each until every one has `new`
+        // tokens, those with more to say alone at the end; the milliseconds of the calls while all were
+        // decoding, the tokens those gave, and the program bytes put back in them.
+        let run = |of: &[(usize, usize)]| {
+            let mut commits = Vec::new();
+            let mut held: Vec<(Vec<i32>, Draws)> = Vec::new();
+            for (slot, &(p, _)) in of.iter().enumerate() {
+                let first = (&Sampler::Greedy, &mut Draws::new(0));
+                let first = g.prefill_on(&prompts[p], 0, Some(first)).unwrap().unwrap();
+                let t0 = std::time::Instant::now();
+                g.commit(slot).unwrap();
+                for d in &d {
+                    <TtBackend as burn::tensor::backend::Backend>::sync(d).unwrap();
+                }
+                commits.push(t0.elapsed().as_secs_f64() * 1e3);
+                held.push((vec![first], Draws::new(7 + p as u64)));
+            }
+            let (mut ms, mut tokens, mut bytes, mut calls) = (0.0, 0, 0, 0);
+            while held.iter().any(|(out, _)| out.len() < new) {
+                let all = held.iter().all(|(out, _)| out.len() < new);
+                let mut fed = [None; 2];
+                let mut picks = [None, None];
+                for (s, ((out, draws), &(p, by))) in held.iter_mut().zip(of).enumerate() {
+                    if out.len() < new {
+                        fed[s] = Some((out[out.len() - 1], prompts[p].len() + out.len() - 1));
+                        picks[s] = Some((samplers[by], draws));
+                    }
+                }
+                let before = put_back();
+                let t0 = std::time::Instant::now();
+                let next = g.step_slots(&fed, &mut picks).unwrap();
+                let took = t0.elapsed().as_secs_f64() * 1e3;
+                // The first calls fill the pipeline and put back what the prompt's chunks took.
+                if all && calls >= 4 {
+                    (ms, bytes) = (ms + took, bytes + put_back() - before);
+                    tokens += next.iter().map(Vec::len).sum::<usize>();
+                }
+                calls += 1;
+                for ((out, _), next) in held.iter_mut().zip(next) {
+                    out.extend(next);
+                }
+            }
+            held.iter_mut().for_each(|(out, _)| out.truncate(new));
+            let out: Vec<Vec<i32>> = held.into_iter().map(|h| h.0).collect();
+            let each = ms / (tokens as f64 / of.len() as f64);
+            println!(
+                "MEASURE {layers} layers, {of:?}: {each:.2} ms a token each, {tokens} tokens in \
+                 {ms:.0} ms, {bytes} program bytes put back, commits {commits:.1?} ms"
+            );
+            out
+        };
+        let mut wrong = 0;
+        for by in 0..samplers.len() {
+            let alone: Vec<_> = (0..prompts.len())
+                .map(|p| run(&[(p, by)]).remove(0))
+                .collect();
+            for (a, b) in alone.iter().zip(alone.iter().skip(1)) {
+                assert_ne!(a, b, "two prompts' replies would not tell the slots apart");
+            }
+            for p in 0..prompts.len() {
+                let q = (p + 1) % prompts.len();
+                let both = run(&[(p, by), (q, by)]);
+                for (got, of) in both.iter().zip([p, q]) {
+                    if *got != alone[of] {
+                        wrong += 1;
+                        println!("prompt {of} beside another: {got:?}, alone {:?}", alone[of]);
+                    }
+                }
+            }
+        }
+        assert_eq!(wrong, 0, "replies that company changed");
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+              --filter silicon_pipeline_qwen4::four_layers_in_two_slots"
+)]
+fn four_layers_in_two_slots_decode_as_each_alone() {
+    let shapes = Shapes::new(128, &[32]).with_prefixes(&[]).with_steps(&[]);
+    let vocab = QWEN4_35B_A3B.mixer.vocab;
+    let prompts = [40, 5, 37].map(|n| ladder_support::prompt(n, vocab));
+    slots_decode_as_each_alone(LAYERS, &shapes, &prompts, 16);
+}
+
+#[test]
+#[ignore = "pretrained weights; silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --include-ignored --filter silicon_pipeline_qwen4::the_whole_model_in_two_slots"]
+fn the_whole_model_in_two_slots_decodes_as_each_alone() {
+    let shapes = Shapes::new(4096, &[1024])
+        .with_prefixes(&[])
+        .with_steps(&[]);
+    let text = text();
+    let prompts = [
+        text[..2600].to_vec(),
+        text[3000..3700].to_vec(),
+        text[5000..5300].to_vec(),
+    ];
+    slots_decode_as_each_alone(QWEN4_35B_A3B.mixer.layers, &shapes, &prompts, 64);
+}
+
 fn bits(g: &Generation) -> Vec<u32> {
     g.logits.iter().flatten().map(|v| v.to_bits()).collect()
 }

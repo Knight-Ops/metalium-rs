@@ -68,6 +68,23 @@ impl PageShapes {
         Some(Self { lies, page, mark })
     }
 
+    /// The first `chunks` chunks of every row a position, copied from the cache of `from` to that of `to`,
+    /// both as this one.
+    pub(crate) fn copy_prefix(
+        &self,
+        from: &SharedStateTraces<Key>,
+        to: &SharedStateTraces<Key>,
+        chunks: usize,
+    ) -> Result<(), GenerateError> {
+        for l in &self.lies {
+            for at in (0..l.heads).map(|h| h * l.rows) {
+                let rows = chunks * l.chunk;
+                from.copy_state_rows(l.i, at, &to.state()[l.i], at, rows, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// GDDR bytes of a page and of a mark, whole tiles.
     pub(crate) fn bytes(&self) -> [usize; 2] {
         [&self.page, &self.mark].map(|of| {

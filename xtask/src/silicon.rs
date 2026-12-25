@@ -261,6 +261,8 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_pipeline_qwen4::four_layers_rounds_over_blocks_choose_as_when_given", 1800),
     ("silicon_pipeline_qwen4::the_whole_models_rounds_choose_as_when_given", 7200),
     ("silicon_pipeline_qwen4::the_whole_models_rounds_over_blocks_choose_as_when_given", 7200),
+    ("silicon_pipeline_qwen4::four_layers_in_two_slots_decode_as_each_alone", 1800),
+    ("silicon_pipeline_qwen4::the_whole_model_in_two_slots_decodes_as_each_alone", 7200),
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers", 7200),
     // 512-row chunks, which reach the online attention; its emulated reference is its own key.
     ("silicon_tp_qwen4::the_whole_model_in_chunks_of_512_rows_agrees_with_transformers", 7200),
