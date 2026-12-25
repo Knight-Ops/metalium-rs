@@ -1,7 +1,8 @@
 # Serving: an OpenAI-compatible server
 
 `crates/tt-serve`: the language models `tt-models` runs, behind OpenAI's HTTP API
-(`/v1/models`, `/v1/chat/completions`, `/v1/completions`, streamed as server-sent events).
+(`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, streamed as server-sent events), and
+Anthropic's Messages (`/v1/messages`).
 Roadmap: "Serving: tokenizer, chat template, scheduler, continuous batching, API".
 
 ```bash
@@ -59,6 +60,22 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   (2026-12-25), `SIGTERM` killed the process with its cards open, Ctrl-C waited for replies without a limit, a second Ctrl-C did
   nothing, and either one during a load killed it. Gates: `stop`'s, `tests/signals.rs`, `api`'s, `tests/http_api.rs` (no card).
   - Open: a load cannot be interrupted, nor can a card call (`turn_rows` of a one-sequence decoder is a whole prompt).
+- **Agents' protocols** (2026-12-25): `/v1/responses` (Codex) and `/v1/messages` with `count_tokens` (Claude Code). Each
+  request becomes the conversation Chat Completions would be sent, so all three give one prompt; a reply is a list of
+  parts (`api::reply::Parts`) that each `Protocol` writes as its events or whole.
+  - A next turn must repeat the prompt it goes on from, or it is read from the start. Codex hands reasoning back only in
+    `encrypted_content`, Claude Code only in `signature` where it hid it, so the reasoning is in those. Claude Code's
+    billing line, which may change with its version, is left out of the prompt. A tool loaded late (`defer_loading`) is
+    declared where it is referred to, not among the first tools.
+  - A silent stream gets an event every 15 s (`ping`; `keepalive`, for Codex counts events and not comments). Tried with
+    prompts read for two minutes: Claude Code at its default limit, Codex at 40 s.
+  - An over-long prompt is refused in the words, or with the code, by which each client knows to shorten its conversation.
+    Seen in Codex's source and Anthropic's wording, not yet in a session.
+  - Gates (no card): `http_api`'s `agents_apis_ask_and_answer_as_chat_completions_does` (four models: one prompt, calls,
+    streamed as whole, the next turn), `tests/clients.rs` (the installed clients against `tt-serve-scripted`; opt-in).
+  - First messages, in tokens on Qwen4 / Inkling / Glimmer: Codex 8,799 / 10,006 / 8,929; Claude Code 17,638 / 20,240 /
+    17,461; opencode 16,532 / 17,825 / 16,240. The second turn read 106 to 221 tokens, in whole chunks of 64.
+    **Inkling's 2,048 positions are too few for any of them**, Qwen4's default 9,216 for two of the three.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
   benches load it (`tt_serve::models::with_decoder`, which the gates call too).
 - **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;
@@ -140,6 +157,8 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   checks): Inkling's sampled step 95.7 ms on two cards against 91.1 greedy.
 - [x] Qwen4-35B-A3B on two cards: the sampler on `TracedPipeline` (gate `step388`, against burn-flex), its own
   encoder's prompt ids, `silicon_serve::qwen4_serves_on_two_cards`. Results below.
+- [x] The Responses and Messages APIs, and a server with written replies (2026-12-25, above).
+- [ ] Inkling's context raised to hold an agent's first message (10,000 to 20,000 tokens).
 - [ ] Qwen4's `presence_penalty` (its model card recommends 1.5 without thinking): not served.
 - [x] Tool calls (2026-12-24), for Qwen3.5, Qwen4, Inkling 2 and Muse Glimmer 1.5: one `Format` a markup
   (`tt_serve::tools`), prompts id for id as `transformers` or Qwen4's own encoder writes them, replies as `transformers`

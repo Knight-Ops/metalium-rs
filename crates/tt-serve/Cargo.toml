@@ -40,6 +40,9 @@ serde = { workspace = true, features = ["std"] }
 # Maps in their written order, as Python's `json.dumps` writes a template's `tojson`.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
+# Reasoning in the opaque form a client hands back (`api::reply::sealed`).
+base64 = "0.22"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
