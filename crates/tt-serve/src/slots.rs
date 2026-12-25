@@ -59,6 +59,13 @@
 //! conversation keeps one; the slot of a request that goes on from none is the one unused longest. A
 //! live slot can be gone on from as well: two readers of one document share its reading.
 //!
+//! # Prompts read into their slots
+//!
+//! A decoder may have no staging cache: each slot's prompts are read [in place](SlotDecoder::in_place), which
+//! saves a context's memory and both copies. Each free slot then is a staging cache as above says of them, of
+//! the slot of its own number: a prompt takes the one that leaves it least to read, else the one unused longest,
+//! and prompts in several slots take turns.
+//!
 //! The reply's own positions were written by steps, not by a prompt's chunks. The two round alike but
 //! not always the same, so such a reply can differ in a late token from the one the whole prompt gives.
 

@@ -110,17 +110,16 @@ goes from 74 to 82 ms a chunk and from 5,806 to 10,627 program restores, card 0 
 One conversation leaves each card idle while the other runs its half. With `TracedPipeline::with_slots` two are in the pipeline
 at once, one in each half, and further ones take turns (2026-12-25; `--slots` in `tt-serve`).
 
-- **Lanes.** Each stage has a cache prompts are read into, with the chunk traces, and a cache a slot, with traces of a step, a round, a
-  guess and a settling each. The weights and the programs are shared. Every slot's traces are captured before the chunks'.
+- **Lanes.** Each stage has a cache a slot, with traces of its own over it: a step, a round, a guess, a settling, and the chunks'. The
+  weights and the programs are shared. Every slot's steps are captured before any slot's chunks.
 - **A call** (`step_slots`) ends the pass that is between the stages, on the second card, and begins the next slot's, on the first:
   its guesses are made first, on the second card. So a slot's tokens come every second call at the soonest, and a scheduler is told
   "none yet" in between (`SlotDecoder::step`).
-- **A prompt** is read where nothing is decoded (`prefill_on`), then copied into its slot (`commit`), with the running state at its
-  last two chunk boundaries. A later turn is copied back from the slot (`reload`) and goes on from such a boundary: each user's own
-  last conversation is kept by its slot, whatever room there is for others.
-- **A request that leaves** between the stages is dropped at the next call; its slot is written whole before it is used again.
-- Every pass attends to the whole cache: what a shorter pass leaves behind is a cache's own (`CatchUp`), and a shape with shorter
-  steps or chunks is refused.
+- **A prompt** is read in its slot's own cache (`prefill_slot`), a few chunks between the others' steps, and the slot's next prompt goes
+  on from the last chunk boundary the two share: each user's own last conversation is kept by its slot, whatever room there is for others.
+  Prompts were first read into a cache beside the slots' and copied in. That cache is a whole context more a card, and two users of
+  131,072 positions did not fit (2026-12-25: the second card had 1.5 MB left in the last capture).
+- **A request that leaves** between the stages is dropped at the next call, or when its slot reads another prompt.
 - Not done: several conversations' rows in one pass, which would help from the third user on.
 
 Gates: `step388_layer_pipeline::a_pipeline_s_slots_decode_as_each_alone` (ttsim; a slot left with another's prompt fails it),
