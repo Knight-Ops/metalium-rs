@@ -6,7 +6,7 @@ Status of every method of the pinned Burn operation traits in `burn-tt`.
 and may still refuse an unsupported dtype or shape. **Composed** methods are Burn's own default bodies over native primitives.
 **Unsupported** methods fail explicitly with `burn-tt: unsupported operation`; each
 carries a `[-]` disposition with its reason.
-The per-method Device and Item notes remain in
+Per-method notes (numeric contract, limits, gates) are in
 [burn-op-notes.md](burn-op-notes.md).
 
 ## FloatTensorOps
@@ -94,16 +94,16 @@ The per-method Device and Item notes remain in
 
 | Unsupported method | Disposition |
 |---|---|
-| `dequantize` | [-] D2 is backend storage, not portable quantization |
-| `q_expand` | [-] D2 is backend storage, not portable quantization |
-| `q_flip` | [-] D2 is backend storage, not portable quantization |
-| `q_from_data` | [-] D2 is backend storage, not portable quantization |
-| `q_permute` | [-] D2 is backend storage, not portable quantization |
-| `q_reshape` | [-] D2 is backend storage, not portable quantization |
-| `q_select` | [-] D2 is backend storage, not portable quantization |
-| `q_slice` | [-] D2 is backend storage, not portable quantization |
-| `q_swap_dims` | [-] D2 is backend storage, not portable quantization |
-| `quantize` | [-] D2 is backend storage, not portable quantization |
+| `dequantize` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_expand` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_flip` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_from_data` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_permute` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_reshape` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_select` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_slice` | [-] BFP is backend tensor storage, not portable quantization |
+| `q_swap_dims` | [-] BFP is backend tensor storage, not portable quantization |
+| `quantize` | [-] BFP is backend tensor storage, not portable quantization |
 
 <details><summary>Native (3)</summary>
 
