@@ -192,6 +192,11 @@ const LONG: &[(&str, u64)] = &[
         "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
         1200,
     ),
+    // Stopped once its first trace is stored: a load, a trace or two.
+    (
+        "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
+        900,
+    ),
     (
         "silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles",
         1800,
@@ -682,6 +687,8 @@ pub const SMOKE: &[&str] = &[
     // Serving (`docs/plans/serving.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
     // greedy reply the traced generator's own.
     "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+    // A server stopped while its traces are built closes the card, which computes after.
+    "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
     // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
     // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
     // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).

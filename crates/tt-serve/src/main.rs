@@ -231,7 +231,13 @@ fn run(args: Args) -> Result<(), String> {
         args.config.max_len
     );
     let stop = Stop::on_signals(args.grace)?;
-    let engine = models::start(args.config)?;
+    let engine = match models::start(args.config, &stop) {
+        Err(e) if stop.phase() >= Phase::Stopping => {
+            eprintln!("tt-serve: stopped before it served: {e}");
+            return Ok(());
+        }
+        started => started?,
+    };
     if stop.phase() >= Phase::Stopping {
         drop(engine.jobs);
         let ended = engine.thread.join();

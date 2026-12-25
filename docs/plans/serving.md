@@ -59,7 +59,12 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   that does not read holds the server 5 s more at most. The cards are always closed first, by the engine's thread. Before
   (2026-12-25), `SIGTERM` killed the process with its cards open, Ctrl-C waited for replies without a limit, a second Ctrl-C did
   nothing, and either one during a load killed it. Gates: `stop`'s, `tests/signals.rs`, `api`'s, `tests/http_api.rs` (no card).
-  - Open: a load cannot be interrupted, nor can a card call (`turn_rows` of a one-sequence decoder is a whole prompt).
+  - A stop during a load ends it after the step under way (2026-12-25): `models::start` watches for it and calls
+    `burn_tt::stop_builds`, after which every capture, warm-up and tensor of a checkpoint is refused by name, and the engine's thread
+    detaches the cards as after any failed build. Gates: `burn-tt`'s `tests/stop_builds.rs` (no card),
+    `silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after` (one card).
+  - Open: Muse Glimmer's weights, whose loader cannot fail midway, are read to their end; a card call cannot be interrupted
+    (`turn_rows` of a one-sequence decoder is a whole prompt).
 - **Limits and counts** (2026-12-25; `tt_serve::watch`), on the way from the engine to a request's handler: a queue of 32, a reply of
   32,768 tokens where none is given, a reply that only repeats itself ended (`Echo`: a guess at the threshold, high on purpose; no
   model's loop has been measured), a log line a request, `/metrics`. No text is logged. Gates: `watch`'s, `http_api`'s

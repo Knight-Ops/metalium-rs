@@ -40,7 +40,7 @@ use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
 use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
 use tt_serve::slots::{self, Pick};
-use tt_serve::stop::Stop;
+use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Delta, Text};
 use tt_serve::watch::Watch;
 
@@ -803,4 +803,47 @@ fn glimmer_serves_four_users_on_two_cards() {
     }) {
         panic!("{e}");
     }
+}
+
+/// A stop while a model is built ends the build within a trace or two, the cards closed: the same card is
+/// attached again at once and computes. By the runner's `--filter`.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon only: loads SmolLM2-1.7B and stops while its traces are built"
+)]
+fn a_stop_ends_a_build_and_the_card_is_well_after() {
+    let c = config(Model::Smollm2_1_7bInstruct, one_card(), 512, &[64]);
+    let (signal, stop) = Stop::channel();
+    let t0 = std::time::Instant::now();
+    let building = std::thread::spawn(move || {
+        let served = tt_serve::models::start(c, &stop);
+        (served.map(|e| e.ready), std::time::Instant::now())
+    });
+    // Until the first trace is stored: the load is over, and more traces are to come.
+    while burn_tt::startup::report().traces.is_empty() {
+        assert!(!building.is_finished(), "built before it could be stopped");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let asked = std::time::Instant::now();
+    signal.send(Phase::Stopping).unwrap();
+    let (served, ended) = building.join().unwrap();
+    let e = served.expect_err("the build went on to its end");
+    assert!(e.contains("was stopped"), "{e}");
+    let took = (ended - asked).as_secs_f64();
+    println!(
+        "MEASURE serve stop: asked {:.1} s into the build, over {took:.1} s later",
+        (asked - t0).as_secs_f64()
+    );
+    assert!(took < 60.0, "{took:.1} s");
+
+    let d = burn_tt::TtDevice::new(0);
+    let Cards::Device(topology) = one_card() else {
+        unreachable!("one card is one device")
+    };
+    let topology = burn_tt::TtConfig::default().topology(topology);
+    let _attached = burn_tt::attach_with(d, topology).unwrap();
+    let a = burn::tensor::Tensor::<burn_tt::Tt, 2>::ones([64, 64], &d);
+    let sum: f32 = a.clone().matmul(a).sum().into_scalar();
+    assert_eq!(sum, 64.0 * 64.0 * 64.0);
 }
