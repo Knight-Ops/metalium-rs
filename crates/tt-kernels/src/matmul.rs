@@ -549,7 +549,7 @@ fn skip_reload() -> bool {
     PROBE_SKIP_RELOAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A probe only (H23, `docs/plans/kernel-ceiling-and-l2-graph.md`): in the subblocked block kernel
+/// A probe only (`docs/guide/matmul.md`): in the subblocked block kernel
 /// every `B` tile of a subblock's `K` step unpacks the subblock's first column, with no base
 /// rewrite between them (the wait for the unpacker, the add, the settle, the `WRCFG`, the `NOP`
 /// and the stall each further tile takes today). The products are **wrong**; every read stays in
@@ -1240,7 +1240,7 @@ impl StreamLayout {
 }
 
 /// The L1 of a 2-D blocked product streamed over `K` ([`block_stream_layout`],
-/// `docs/plans/prefill-operand-reuse.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
+/// `docs/guide/matmul.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
 /// most `kq` tiles. Chunk `c` gathers `A`'s `mb x kq` tiles and `B`'s `kq x nb` into input half
 /// `c % 2`, reloads each output's partial from output set `1 - c % 2` (none for the first chunk)
 /// and packs it into set `c % 2`: [`StreamLayout`]'s halves, for a block. The sets alternate as
@@ -1510,7 +1510,7 @@ const OUT_GPR: u32 = 42;
 const B_SLOT_GPR: u32 = 43;
 
 /// [`block_stream_kernel`] with each output tile's block of each role stored once and repeated
-/// by the role runner (`crate::code::Loop`; `docs/plans/prefill-operand-reuse.md` P1b): its
+/// by the role runner (`crate::code::Loop`; `docs/guide/matmul.md`): its
 /// addresses -- `A`'s row and `B`'s column, the prior partial, the output -- stepped in GPRs, so a
 /// role's program does not grow with the block. The unpack role repeats an output a column inside
 /// a row; the math and pack roles an output a tile. Every output takes its pairs in the same order
@@ -1767,7 +1767,7 @@ thread_local! {
 }
 
 /// [`block_stream_kernel_looped`] with its outputs held in `Dst` subblocks under half-sync
-/// (`docs/completed-plans/dataflow-compiler.md` F5, H2; [`crate::tile_op::dst`]): each block row is cut into
+/// (`docs/learnings/dataflow-compiler.md`, H2; [`crate::tile_op::dst`]): each block row is cut into
 /// `plan`'s subblocks of `w` <= 4 output tiles; the math role accumulates a subblock in one half of
 /// `Dst` while the pack role drains the one before from the other (`ready`/`free` start at `(0,
 /// 2)`, the run's `init` says so: [`subblock_init`]); each `K` step unpacks `A`'s tile into `SrcB`
@@ -2654,7 +2654,7 @@ pub(crate) struct PairCode {
     pub(crate) adc: Vec<Instruction>,
 }
 
-/// The order a K-tile pair's `MVMUL`s take (`docs/plans/prefill-operand-reuse.md` P4). Every
+/// The order a K-tile pair's `MVMUL`s take (`docs/guide/matmul.md`). Every
 /// order gives each `Dst` 8x16 block the same terms in the same order -- `k'`, then the phases
 /// -- so every order's products are the same bits ([`order`]'s checker holds each to
 /// [`order::canonical`]); they differ in how close together the `MVMUL`s on one block come
@@ -2669,12 +2669,12 @@ pub enum PairOrder {
     /// [`PairOrder::Tiles`] where both operands' unpacks are measured whole on silicon
     /// ([`TileFormat::whole_tile_unpack`]: FP32 through TF32, and BF16 or BFP as it is, in either
     /// `Src`), else [`PairOrder::Faces`]. The tiles kernel is ~1.4-1.9x the faces kernel alone, and
-    /// the 1.7B's prefill 7-14% faster (card 1, `docs/plans/prefill-operand-reuse.md` P4).
+    /// the 1.7B's prefill 7-14% faster (card 1, `docs/guide/matmul.md`).
     Auto,
     /// `B`'s whole tile in `SrcA` rows 0-63 (one 1,024-datum unpack, each face once a pair),
     /// `A`'s faces one at a time in `SrcB`: five unpacks a pair, four `Dst` blocks between a
     /// block's `MVMUL`s, phases outer. A probe until silicon licenses `SrcA` past row 16
-    /// (`docs/plans/prefill-operand-reuse.md` P4, B3).
+    /// (`docs/guide/matmul.md`).
     SrcAWhole,
     /// `A`'s whole tile in `SrcB` rows 0-63 (or its first face row in 0-31), `B`'s faces one at
     /// a time in `SrcA`: five unpacks a pair. A probe, as [`PairOrder::SrcAWhole`].
@@ -3343,7 +3343,7 @@ pub enum PackLayout {
     /// Each output tile in face order at its own `out` (the tiles a scatter writes).
     #[default]
     Tiles,
-    /// **Rows** (`docs/plans/row-layout.md` Phase 2): the outputs, one tile row of `n` tiles
+    /// **Rows** (`docs/guide/storage-formats.md`): the outputs, one tile row of `n` tiles
     /// laid one slot apart from the first's `out`, packed by the packer untilize
     /// ([`crate::datapath::pack_rows_untilized_body`]) as the 32 rows of one row-major
     /// `[32, 32 n]` FP32 block from the first's `out`: row `r` at `out + r 128 n`, tile `o`'s
@@ -3551,7 +3551,7 @@ pub(crate) fn matmul_items_laid(
         math.extend(finish_output(out, &[0], live, sems.ready));
 
         // The packer's whole configuration before the first output; then only where each output
-        // goes, the one word that differs (`docs/plans/long-context.md` A3): every `PACR` sees what
+        // goes, the one word that differs (`docs/guide/traced-execution.md`): every `PACR` sees what
         // a whole rewrite a tile gave it, at a few words an output instead of the configuration's
         // dozens, so a block's pack role no longer grows by those with its outputs.
         let (pw, pacrs) = match pack_layout {
@@ -4105,7 +4105,7 @@ pub fn matmul_requirements_with(tiles: [usize; 3], a_slots: usize) -> MatmulBuff
 
 /// [`matmul_requirements_with`] with `B`'s ring against the arena's end
 /// ([`crate::l1::Requirements::against_end`]): `A` and the outputs first, `B` above them at the
-/// end (`docs/completed-plans/decode-to-bandwidth.md` Phase 8: the ops between two products plan low, and a
+/// end (`docs/guide/matmul.md`: the ops between two products plan low, and a
 /// prefetch of the next product's `B` lands above them).
 pub fn matmul_requirements_top_b(tiles: [usize; 3], a_slots: usize, slots: Slots) -> MatmulBuffers {
     matmul_requirements_placed(tiles, a_slots, true, slots)
@@ -4420,7 +4420,7 @@ pub enum SrcRoute {
     /// one whose low three mantissa bits are clear, and BFP converts to BF16 losslessly, so the
     /// product is [`SrcRoute::Tf32FromFp32`]'s over the values the operands decode to, bit for bit
     /// (gates `step232` for a BF16 `B`, `step239` for BFP, `step241` for every pair;
-    /// `docs/completed-plans/bf16-weight-storage.md`).
+    /// `docs/guide/storage-formats.md`).
     Edges { a: TileFormat, b: TileFormat },
 }
 
@@ -4573,7 +4573,7 @@ impl SrcRoute {
 
     /// The bytes a `B` tile takes in a GDDR-staged plan's L1: a packed `B`'s own slot (its format's,
     /// [`tt_isa::dm::record::gather_b_format`] reads it there), so a ring holds more tiles
-    /// (`docs/completed-plans/bf16-weight-storage.md` A5b); [`tt_isa::dm::TILE_SLOT`] otherwise.
+    /// (`docs/guide/storage-formats.md`); [`tt_isa::dm::TILE_SLOT`] otherwise.
     pub const fn b_slot(self) -> u64 {
         match self.packed_b() {
             Some(format) => format.slot_bytes(),
@@ -4744,7 +4744,7 @@ pub fn chunk_fits(tiles: [usize; 3], route: SrcRoute, fidelity: Fidelity) -> boo
 }
 
 /// How many columns a job of a product with a BF16 `B` (compact rings, [`SrcRoute::b_slot`]) is
-/// planned to take (`docs/completed-plans/bf16-weight-storage.md` A5b). Its rings are compact whichever.
+/// planned to take (`docs/guide/storage-formats.md`). Its rings are compact whichever.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Bf16Plans {
     /// An FP32 `B`'s columns: the same jobs in about half the bytes.
@@ -4979,7 +4979,7 @@ pub fn plan_in(
 /// [`plan_in`] without noting, and the lowest arena end ([`crate::l1::arena`]) at which its
 /// answer is the same: the chunk it chose is the widest that fits, so it stands while that chunk's
 /// own probe layout fits (`A` unpacked, as [`chunk_fits_in`] lays it out), and a smaller arena
-/// narrows it (`docs/completed-plans/planned-l1-residency.md` 2h: at `K` = 2048, `DATA.end` less 110,464
+/// narrows it (`docs/guide/l1-residency.md`: at `K` = 2048, `DATA.end` less 110,464
 /// bytes). [`Staging::SlotsHalf`] holds it in [`half`] the arena, which keeps it while the arena
 /// is twice the probe on [`half`]'s 4096-byte boundary. 0 for [`Staging::Host`], whose layout is
 /// not planned in the arena.
@@ -5181,7 +5181,7 @@ pub(crate) mod order;
 
 #[cfg(test)]
 mod tests {
-    /// The block kernels' instruction census (`docs/plans/kernel-ceiling-and-l2-graph.md` K2): for
+    /// The block kernels' instruction census (`docs/guide/matmul.md`): for
     /// the blocks the prefill probe chooses, each role's words the runner pushes a K-tile pair,
     /// by mnemonic, for a first chunk and a continuing one. K0 found the kernel bound by T0's and
     /// T2's pushing (~15 and ~11 words a pair at H1); this says which words they are. Prints with
@@ -5518,7 +5518,7 @@ mod tests {
         ));
     }
 
-    /// `docs/completed-plans/planned-l1-residency.md` 2h: a product's plan stands in any arena ending at or
+    /// `docs/guide/l1-residency.md`: a product's plan stands in any arena ending at or
     /// above its floor, and narrows 64 bytes below it. For a one-row product with `K` whole, the
     /// floor is the widest block's probe with `A` unpacked, `(kt + 1)(nc + 1) - 1` slots: at `K` =
     /// 2048, 110,464 bytes of `DATA` left for a region. `plan_in` notes it, hit or miss.
@@ -5568,7 +5568,7 @@ mod tests {
     }
 
     /// A BF16 `B` ([`SrcRoute::TF32_WITH_BF16_B`]) takes 2,112-byte slots in every slot layout
-    /// (`docs/completed-plans/bf16-weight-storage.md` A5b): its pairs step by them, its rings take that many
+    /// (`docs/guide/storage-formats.md`): its pairs step by them, its rings take that many
     /// bytes a page, and a decode product's plan holds more columns than an FP32 `B`'s in the
     /// same arena. An FP32 `B`'s plans are unchanged.
     #[test]

@@ -193,7 +193,7 @@ pub trait Engine {
         Err(unsupported())
     }
     /// Put a row-major `[rows, cols]` matrix of `elem` datums on the device, as
-    /// their bits (`hardware-coverage.md` D3): an `I32`'s two's complement, a
+    /// their bits (`isa-coverage.md` D3): an `I32`'s two's complement, a
     /// `Bool`'s `0` or `1`.
     fn upload_bits(
         &mut self,
@@ -211,15 +211,15 @@ pub trait Engine {
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
     /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
-    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, `(width, unit)` of the matrices fused
+    /// (`docs/guide/multi-card.md`): `segments`, `(width, unit)` of the matrices fused
     /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
     /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
     /// head's columns stay on one card). One card holds everything: nothing to do.
     ///
     /// `dim` 0 names a row-parallel projection (`o`, `down`: `segments` its `K`, split where its
     /// `A`'s producer deals its columns): one card holds it whole, unless
-    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card (T4 item 14,
-    /// `DramBuffers::place_split`), which an engine without resident buffers refuses by name.
+    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card
+    /// (`DramBuffers::place_split`), which an engine without resident buffers refuses by name.
     fn place_split(
         &mut self,
         _id: BufferId,
@@ -235,13 +235,13 @@ pub trait Engine {
     }
     /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
     /// columns' `unit`s (a key/value head's `head_dim`) over a tensor-parallel device's cards:
-    /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
+    /// each card holds its heads' columns only (`docs/guide/multi-card.md`). One
     /// card holds everything: nothing to do.
     fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
         Ok(())
     }
     /// Place a mixture-of-experts layer's expert matrix `id` by expert over a tensor-parallel
-    /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of
+    /// device's cards (`docs/guide/multi-card.md`): `experts` experts of
     /// equal width along `dim` (1: `gate`/`up`, the experts' column blocks; 0: `down`, their row
     /// blocks), laid out as two halves `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`, `Z` one zero
     /// block), each card holding its half. Then read only by a routed product, each card over its
@@ -907,7 +907,7 @@ pub trait Engine {
     }
     /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
     /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
-    /// `docs/plans/inkling-vertical-slice.md`), at `fidelity` or the engine's own.
+    /// `docs/guide/mixture-of-experts.md`), at `fidelity` or the engine's own.
     #[allow(clippy::too_many_arguments)]
     fn matmul_routed_many(
         &mut self,
@@ -922,9 +922,9 @@ pub trait Engine {
         Err(unsupported())
     }
     /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
-    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`; slice 9), at
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`), at
     /// `fidelity` or the engine's own; pages naming `skip` or past it hold no tokens and read
-    /// nothing (`docs/plans/operand-reuse.md` R1).
+    /// nothing (`docs/guide/mixture-of-experts.md`).
     #[allow(clippy::too_many_arguments)]
     fn matmul_grouped(
         &mut self,
@@ -1031,7 +1031,7 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
+    /// A chunk's route table (`tt_kernels::session::Session::route_pages`): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
     /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
     /// closed by a zero block, which unused pages name, or plain). Four results, I32: the pages'
@@ -1046,7 +1046,7 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
-    /// Each card's own partial result (a tensor local to each card, slice 9's experts' combine)
+    /// Each card's own partial result (a tensor local to each card, the grouped experts' combine)
     /// summed over the cards, card 0's first: a tensor-parallel engine's. Other engines hold no
     /// card-local tensors.
     fn sum_cards(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -1519,7 +1519,7 @@ pub struct DramBuffers {
     /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
     /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
     halves: HashMap<BufferId, [BufferId; 2]>,
-    /// Route tables' constants by shape (`Session::route_plan`; slice 9): uploaded the first time
+    /// Route tables' constants by shape (`Session::route_plan`): uploaded the first time
     /// a chunk of that shape routes, kept for the traces that read them.
     route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
 }
@@ -1529,7 +1529,7 @@ impl DramBuffers {
     /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
     /// `down`): then the weight is held as two `K` row blocks split where two cards in the
     /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'
-    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards' (T4 item 14). The
+    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards'. The
     /// halves are read only as a product's `B`, cast (stored) half by half, and freed together;
     /// anything else is refused by name.
     pub fn place_split<T: tt_device::Transport>(
@@ -5795,7 +5795,7 @@ pub(crate) fn matmul_routed(
 
 /// Where a mixture-of-experts layer's dense matrices keep zero blocks among their experts'
 /// blocks: what an unused page of a route table can name, so that a grouped product skips it
-/// (`docs/plans/operand-reuse.md` R1).
+/// (`docs/guide/mixture-of-experts.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Zeros {
     /// Nowhere (`[E0..E]`): on one card an unused page names the experts' count, past the weight's
@@ -5811,7 +5811,7 @@ pub enum Zeros {
 
 /// What a one-card engine's route table names for an unused page: the layout's last zero block, or
 /// with none the experts' count, past the weight's blocks. Either way a grouped product skips those
-/// pages (`docs/plans/operand-reuse.md` R1; [`crate::ops::Pages::unused`]).
+/// pages (`docs/guide/mixture-of-experts.md`; [`crate::ops::Pages::unused`]).
 pub fn one_card_unused(zeros: Zeros) -> tt_kernels::route::Unused {
     match zeros {
         Zeros::Last | Zeros::Halves => tt_kernels::route::Unused::ZeroBlock,

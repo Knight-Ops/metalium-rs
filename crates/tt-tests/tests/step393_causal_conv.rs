@@ -1,5 +1,5 @@
-//! The causal depthwise convolution as one op (`docs/plans/l1-dataflow` track 3B,
-//! `tt_kernels::causal_conv`, `Session::causal_conv`): `y[i] = sum_j taps[j] [state, x][i + j d]`
+//! The causal depthwise convolution as one op
+//! (`tt_kernels::causal_conv`, `Session::causal_conv`): `y[i] = sum_j taps[j] [state, x][i + j d]`
 //! in tap order, then an epilogue, the window never materialized -- each tap's shifted input laid
 //! into `Dst` by unpacker 0 from whole tiles, aimed by its address counters
 //! (`probe_conv_shift`).

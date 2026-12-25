@@ -1,5 +1,5 @@
-//! Qwen4-35B-A3B (`tt_models::qwen4`) on burn-tt against burn-flex: the one-card bring-up of
-//! `docs/plans/qwen4-35b-a3b.md` (phase 4).
+//! Qwen4-35B-A3B (`tt_models::qwen4`) on burn-tt against burn-flex: the one-card gates of
+//! `crates/tt-models/src/qwen4/README.md`.
 //!
 //! burn-flex is the oracle: `tt-models`' `qwen4_host` holds the pretrained model there to
 //! HuggingFace `transformers` (the first four layers' streams within 6.2e-7, the whole model's
@@ -332,7 +332,7 @@ fn what_a_round_refuses_leaves_no_trace() {
     });
 }
 
-/// QSA past the dense range on the card (`docs/plans/qwen4-35b-a3b.md` phase 6): the checkpoint's
+/// QSA past the dense range on the card (`docs/guide/attention.md`): the checkpoint's
 /// first four layers with the indexer's budget cut to 64 tokens (dense up to 67), so a prompt of
 /// 100 makes the attention layer (3) choose each query's 16 best groups of 4. The prompt is the
 /// prompt set's tokens end to end. Its tokens at once, then 8 steps (each selecting): the reference

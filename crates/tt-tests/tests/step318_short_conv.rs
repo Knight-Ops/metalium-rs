@@ -1,5 +1,5 @@
-//! The short convolution as one op with its state in place (`docs/plans/inkling-loop.md`, card
-//! C8): a decode step's causal depthwise convolution reads its window `[state, x]`
+//! The short convolution as one op with its state in place (Inkling 2 Mini,
+//! `tt_models::inkling`): a decode step's causal depthwise convolution reads its window `[state, x]`
 //! (`tt_models::short_conv::window`), takes its taps over it, and leaves the window's last
 //! `kernel - 1` rows as the next state (`tt_models::short_conv::advance`). Inside a traced step
 //! that owns the state, the advance is one op writing those rows over the state's own buffer

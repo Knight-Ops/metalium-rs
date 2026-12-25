@@ -1,4 +1,4 @@
-//! `tt-serve` on silicon (`docs/plans/serving.md`): OpenAI's chat API served by the model's
+//! `tt-serve` on silicon (`crates/tt-serve/README.md`): OpenAI's chat API served by the model's
 //! traced generator on the card, end to end.
 //!
 //! The claims:

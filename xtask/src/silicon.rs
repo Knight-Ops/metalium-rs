@@ -121,8 +121,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 /// Gates that need longer than the default limit, by `binary::test`, with the least time each
 /// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
 const LONG: &[(&str, u64)] = &[
-    // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
-    // generous until measured, so a slow first run is not killed holding both cards.
+    // Data-parallel training on cards 0 and 1 (docs/guide/multi-card.md):
+    // generous, so a slow first run is not killed holding both cards.
     (
         "step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
         600,
@@ -174,7 +174,7 @@ const LONG: &[(&str, u64)] = &[
         1150,
     ),
     // The withheld gather waits out the mesh's deadline before it is reported.
-    // Tensor parallelism's model gate (T4 item 14, cards 0 and 1): three 1.7B loads and traced
+    // Tensor parallelism's model gate (cards 0 and 1): three 1.7B loads and traced
     // builds (the oracle and the default on card 0, Megatron over both), burn-flex's
     // teacher-forced run twice, and the controls' two-layer runs. Passed on `598b418`.
     (
@@ -185,7 +185,7 @@ const LONG: &[(&str, u64)] = &[
         "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
         600,
     ),
-    // Serving (`docs/plans/serving.md`): the 1.7B loaded and traced on card 0, the server's
+    // Serving (`crates/tt-serve/README.md`): the 1.7B loaded and traced on card 0, the server's
     // requests and the generator's own replies; on two cards after the one-card oracle; Inkling 2
     // Mini on two cards (not in `SMOKE`), its load and its traces at the served context.
     (
@@ -208,14 +208,14 @@ const LONG: &[(&str, u64)] = &[
     ("silicon_serve::qwen4_serves_two_users_on_two_cards", 7200),
     ("silicon_serve::qwen4_makes_the_calls_it_is_asked_for", 3600),
     ("silicon_serve::glimmer_makes_the_calls_it_is_asked_for", 7200),
-    // Inkling 2 Mini's decode bench (docs/plans/inkling-loop.md): on two cards under `--profile`,
+    // Inkling 2 Mini's decode bench (crates/tt-models/src/inkling/README.md): on two cards under `--profile`,
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.
     ("silicon_bench_models::inkling_traced_generation", 1800),
-    // Qwen4-35B-A3B's decode bench (docs/plans/qwen4-loop.md): a load of ~110 s and a build of
+    // Qwen4-35B-A3B's decode bench (crates/tt-models/src/qwen4/README.md): a load of ~110 s and a build of
     // ~215 s on two cards, more under `--profile`.
     ("silicon_bench_models::qwen4_traced_generation", 3600),
-    // Half of Muse Glimmer's layers on one card (docs/plans/muse-glimmer.md).
+    // Half of Muse Glimmer's layers on one card (crates/tt-models/src/glimmer/README.md).
     ("silicon_bench_glimmer::glimmer_half_layers", 3600),
     // The whole of it on both (59.6 GB of weights read and narrowed, two traces a card).
     ("silicon_bench_glimmer::glimmer_on_cards", 7200),
@@ -241,7 +241,7 @@ const LONG: &[(&str, u64)] = &[
         1400,
     ),
     ("silicon_bench_models::qwen4_pipeline_generation_on_cards", 3600),
-    // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
+    // Two cards: Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (
         "silicon_tp_inkling::bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit",
@@ -417,7 +417,7 @@ pub const SMOKE: &[&str] = &[
     "autodiff::base::relu::",
     "autodiff::base::add::",
     "autodiff::base::slice::",
-    // The modules the first conformance round made pass (docs/plans/conformance-to-feature.md).
+    // Conformance modules that found gaps (docs/guide/burn-conformance.md).
     "tensor::float::activation::softmax::",
     "tensor::float::ops::mask::",
     "tensor::float::ops::powf::",
@@ -491,20 +491,20 @@ pub const SMOKE: &[&str] = &[
     "step178_select_taps::",
     "step179_nhwc_conv_pool::",
     // A native `cat` and `repeat_dim`: one row gather or one element repack, not a zero-fill
-    // and a `slice_assign` a piece (roadmap Track 2 item 3, `decode-host-cost.md` P1).
+    // and a `slice_assign` a piece.
     "step180_native_cat::",
-    // `slice_assign` of whole rows (a cache's positions) as one row gather (`decode-host-cost.md` P3).
+    // `slice_assign` of whole rows (a cache's positions) as one row gather.
     "step181_region_assign::",
-    // Slices and swaps as views, ragged views copied by tiles (`decode-host-cost.md` P2).
+    // Slices and swaps as views, ragged views copied by tiles.
     "step182_region_views::",
-    // Attention's products one job each: a ragged `m`, heads stacked by rows gathered once
-    // (roadmap Track 2 item 9, `attention-jobs.md` P1-P2).
+    // Attention's products one job each: a ragged `m`, heads stacked by rows
+    // gathered once.
     "step183_attention_jobs::",
     "step184_ragged_batched_matmul::",
     // SmolLM2's decode step with fixed shapes, traced and replayed at every position (roadmap
     // Track 2 item 6).
     "step185_fixed_decode::",
-    // A buffer read transposed as a matmul's `B` is transposed once (`replay-fixed-cost.md` P2).
+    // A buffer read transposed as a matmul's `B` is transposed once.
     "step186_kept_transpose::",
     // Traced generation for any fixed-shape decoder: a step and prefill chunks over one cache
     // (roadmap Track 2 item 6, next steps 2 and 3).
@@ -534,16 +534,16 @@ pub const SMOKE: &[&str] = &[
     // A short convolution as one op: each tap's shifted rows laid into `Dst` by the unpacker's
     // counters, bit for bit the composition (l1-dataflow track 3B).
     "step393_causal_conv::",
-    // A matmul reads only the rows of `A`'s last tile row it uses (decode-matmul-bandwidth P1).
+    // A matmul reads only the rows of `A`'s last tile row it uses.
     "step190_thin_matmul::",
-    // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model (P3).
+    // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model.
     "step191_fused_projections::",
     // Element-wise ops on block views read in place, and RoPE on a projection's heads by tile
-    // copies (decode-small-ops.md S1, S2a).
+    // copies.
     "step192_block_views::",
-    // A decode step traced on `Fusion<TtBackend>`, bit for bit `TtBackend`'s (decode-small-ops.md F0).
+    // A decode step traced on `Fusion<TtBackend>`, bit for bit `TtBackend`'s.
     "step193_fusion_decode_trace::",
-    // Burn's default sigmoid, silu and silu(gate) * up fused on `Tt` (kernel-fusion.md Phase 2).
+    // Burn's default sigmoid, silu and silu(gate) * up fused on `Tt` (docs/guide/kernel-fusion.md).
     "step194_fused_sigmoid_silu::",
     // `burn_tt::sigmoid`: the native sigmoid on `Tt` where the stream strands Burn's composition
     // after a block no fuser takes (Qwen4's hyper injection weights).
@@ -557,71 +557,71 @@ pub const SMOKE: &[&str] = &[
     "step429_repeated_copies::",
     "step430_loop_record::",
     "step431_role_runtime_args::",
-    // RMSNorm up to its scale as one kernel on `Tt` (decode-small-ops.md S3).
+    // RMSNorm up to its scale as one kernel on `Tt`.
     "step195_fused_rms_norm::",
-    // RMSNorm's statistic over only the row groups a tile row's rows occupy (decode-small-ops.md S3).
+    // RMSNorm's statistic over only the row groups a tile row's rows occupy.
     "step196_row_limited_rms::",
-    // A traced decode step's GDDR bytes, counted at its store: each weight read once
-    // (decode-step-bandwidth.md B0).
+    // A traced decode step's GDDR bytes, counted at its store: each weight
+    // read once.
     "step197_trace_bytes::",
-    // A traced decode step's cache written in place, a stale read refused by name
-    // (in-place-cache-write.md D1-D3).
+    // A traced decode step's cache written in place, a stale read
+    // refused by name.
     "step199_in_place_cache_write::",
-    // Element-wise ops on a decode row's row groups only (decode-to-bandwidth.md Phase 3).
+    // Element-wise ops on a decode row's row groups only.
     "step200_row_limited_eltwise::",
-    // A matmul's transposed `B` transposed by the unpacker, bit for bit the mover's (decode-attention.md).
+    // A matmul's transposed `B` transposed by the unpacker, bit for bit the mover's.
     "step201_unpacker_transposed_b::",
-    // A native repack's reads in flight together (decode-to-bandwidth.md Phase 1).
+    // A native repack's reads in flight together.
     "step202_repack_reads::",
-    // A product's last tile row computes only its rows (decode-to-bandwidth.md Phase 4).
+    // A product's last tile row computes only its rows.
     "step203_live_rows::",
-    // A one-row product reads a packed `A`, and a blocked `K` streams (decode-to-bandwidth.md Phase 4).
+    // A one-row product reads a packed `A`, and a blocked `K` streams.
     "step204_packed_thin_a::",
-    // A captured product's weights prefetched on idle units (decode-to-bandwidth.md Phase 5).
+    // A captured product's weights prefetched on idle units.
     "step205_weight_prefetch::",
-    // A column operand broadcast by the SFPU, read as it lies (decode-to-bandwidth.md Phase 3).
+    // A column operand broadcast by the SFPU, read as it lies.
     "step206_sfpu_col_broadcast::",
-    // A one-row result written packed by the op that makes it (decode-to-bandwidth.md Phase 3).
+    // A one-row result written packed by the op that makes it.
     "step207_packed_twin::",
-    // Barriers released by unit 0's multicast, each unit waiting on its own L1 (decode-to-bandwidth.md Phase 3).
+    // Barriers released by unit 0's multicast, each unit waiting on its own L1.
     "step208_barrier_release::",
-    // A decode step's attention a key/value head on one unit, bit for bit (decode-to-bandwidth.md Phase 6).
+    // A decode step's attention a key/value head on one unit, bit for bit.
     "step209_attention_rows::",
-    // A decode row's RMSNorm statistic and `DIV` as one op (decode-to-bandwidth.md Phase 7).
+    // A decode row's RMSNorm statistic and `DIV` as one op.
     "step210_rms_divide::",
-    // A row's argmax as one native op; the token chosen on the card; RoPE as one op (decode-to-bandwidth.md Phase 7).
+    // A row's argmax as one native op; the token chosen on the card; RoPE as one op.
     "step211_argmax_row::",
     "step212_device_sampling::",
     "step213_rope::",
-    // The Phase 8 probe's switches: weights skipped, a background stream (decode-to-bandwidth.md Phase 8).
+    // The weight stream probe's switches: weights skipped, a background stream.
     "step214_stream_ceiling_probe::",
-    // B's prefetch reads on a transaction ID of their own (decode-to-bandwidth.md Phase 8).
+    // B's prefetch reads on a transaction ID of their own.
     "step215_prefetch_txn::",
     // A product's own units reading their first job's `B` ahead, in a capture (opt-in).
     "step216_busy_prefetch::",
-    // A captured graph's L1 residency plan, reported only (planned-l1-residency.md Phase 1).
+    // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
-    // NC writing another tile's L1 (planned-l1-residency.md Phase 2b).
+    // NC writing another tile's L1.
     "step218_l1_write_records::",
-    // A planned capture keeping its tensors in L1 (planned-l1-residency.md Phase 2), its region
-    // sized by its plan and its plan cached (2h).
+    // A planned capture keeping its tensors in L1, its region
+    // sized by its plan and its plan cached.
     "step219_residency_decode::",
-    // A row read whole on many units, delivered by each scheme (planned-l1-residency.md 2f).
+    // A row read whole on many units, delivered by each scheme.
     "step220_row_delivery::",
-    // The L1 map: nothing writes the old or the new mailboxes outside their blocks
-    // (decode-to-bandwidth.md Phase 8, M2).
+    // The L1 map: nothing writes the old or the new mailboxes outside
+    // their blocks.
     "step221_l1_map::",
     // A capture leaves the program slots alone, and the eager runtime writes them again after
-    // one (decode-to-bandwidth.md Phase 8, P2).
+    // one.
     "step222_programs_for_traces::",
     // A trace with more programs than the cache, replayed in a row with its records kept, after
-    // anything else used the cache, and after a failed replay (compute-bound-prefill.md Q2).
+    // anything else used the cache, and after a failed replay.
     "step354_program_segments::",
-    // A grouped-query mask read as a block of whole tile rows, not a row gather
-    // (long-context.md D3).
+    // A grouped-query mask read as a block of whole tile rows, not a
+    // row gather.
     "step227_block_broadcast::",
-    // Attention's softmax over rows of any length as one op, bit for bit the composition
-    // (roadmap Track 1, "The long-context softmax"; opt-in in burn-tt).
+    // Attention's softmax over rows of any length as one op, bit for bit the
+    // composition.
     "step230_softmax_rows::",
     "step231_ttinsn_push::",
     // An embedding's gradient at resident indices, three ops an index in index order, where the
@@ -665,48 +665,48 @@ pub const SMOKE: &[&str] = &[
     // Roadmap W1, defect 5: `expand` of a trailing axis of one past the 65,536 column tiles a
     // record names (3.1M rows) goes in chunks, every element its source's.
     "step271_wide_expand::",
-    // A row's top-k indices as one native op, a MoE router's choice (sparse-moe.md phase 1).
+    // A row's top-k indices as one native op, a MoE router's choice (mixture-of-experts.md).
     "step279_topk::",
-    // A wide row folded into dense rows as one op (serving.md: a sampled token's logits).
+    // A wide row folded into dense rows as one op (a sampled token's logits).
     "step304_fold_row::",
-    // `gather` as row lookups of single elements (serving.md), the out-of-range refusal included.
+    // `gather` as row lookups of single elements, the out-of-range refusal included.
     "step303_flat_gather::",
-    // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (sparse-moe.md).
+    // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (mixture-of-experts.md).
     "step280_routed_matmul::",
-    // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
+    // Attention with a bias and sinks as one op (attention.md).
     "step281_attention_sinks::",
-    // Flash-style attention's block part as one op, decode and chunk rows (slice-8-attention.md).
+    // Flash-style attention's block part as one op, decode and chunk rows (attention.md).
     "step332_attention_flash::",
-    // A refused attention is named and its composition charged as one row (operand-reuse.md R0).
+    // A refused attention is named and its composition charged as one row.
     "step380_attention_fallback_named::",
-    // Flash attention's blocks op at any block count (operand-reuse.md R0).
+    // Flash attention's blocks op at any block count.
     "step385_flash_any_length::",
     // The chunkwise delta rule as one fused op: its solve in F32 on the SFPU, the op, its slices and the
-    // whole rule (compute-bound-prefill.md Q3).
+    // whole rule.
     "step400_unit_lower_solve::",
     "step401_delta_wy::",
-    // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
+    // An L2 clip as one op on `Tt` (kernel-fusion.md).
     "step282_l2_clip::",
-    // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
+    // Element-wise chains as single ops on `Tt`.
     "step285_element_wise_chains::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
     // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run
-    // (roadmap W3, `docs/plans/batched-decode.md` P1).
+    // (`crates/tt-models/README.md`).
     "step277_batched_decode::",
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-    // Serving (`docs/plans/serving.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
+    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
     // greedy reply the traced generator's own.
     "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
     // A server stopped while its traces are built closes the card, which computes after.
     "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
-    // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
-    // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
+    // Tensor parallelism (`docs/guide/multi-card.md`): the 1.7B's decode over cards 0
+    // and 1 in the Megatron layout, bit for bit its one-card oracle
     // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).
     "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
-    // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
+    // `docs/guide/traced-execution.md`: the L2 graph agrees with the
     // residency graph, op by op, for single ops and for the 1.7B's traced captures.
     "step283_l2_graph::an_",
     "step283_l2_graph::a_",
@@ -725,7 +725,7 @@ pub const SMOKE: &[&str] = &[
     // routine run is this one.
     "step12_mnist::compare_all_four_execution_modes",
     "step12_mnist::the_mlp_trains_sharded_over_two_chips",
-    // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
+    // Data-parallel training (docs/guide/multi-card.md): the all-reduce across cards 0
     // and 1, the MNIST MLP and the small transformer trained on both, each a replica, eager and
     // traced (two cards, as the mesh gates).
     "step293_dp_all_reduce::",
@@ -738,21 +738,21 @@ pub const SMOKE: &[&str] = &[
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
     // A decode step's keys and values, a head a row, written into a position-major cache's row by
-    // one segment scatter, no repack (inkling-loop.md C6).
+    // one segment scatter, no repack (attention.md).
     "step309_kv_write_segments::",
     // A short convolution's state advanced in place by one row run write, no write-back
-    // (inkling-loop.md C8); its two-card test is ttsim's only.
+    // (the Inkling README); its two-card test is ttsim's only.
     "step318_short_conv::",
-    // A router's scores as one op (docs/plans/inkling-codesign-loop/slice-1-router.md L1): bit for
+    // A router's scores as one op (docs/guide/mixture-of-experts.md): bit for
     // bit the product then the sum over rows; a reordered sum caught; each way's time; a router's
-    // `t` rows as one op, a column each (qwen4-loop.md Q4), a lost lane caught.
+    // `t` rows as one op, a column each, a lost lane caught.
     "step324_route::products::",
-    // Grouped experts' operand reuse (docs/plans/operand-reuse.md R1): pages that hold no tokens
+    // Grouped experts' operand reuse (docs/guide/mixture-of-experts.md): pages that hold no tokens
     // read nothing, and nothing in the layer reads their rows.
     "step381_skipped_pages::",
-    // What one expert page computes for on a unit, its reads left out (operand-reuse.md §4.2).
+    // What one expert page computes for on a unit, its reads left out.
     "step382_page_compute::",
-    // A grouped product reads a weight laid by column in large pieces (operand-reuse.md §4.3): the
+    // A grouped product reads a weight laid by column in large pieces: the
     // interleaved weight's bits, and the exact product.
     "step383_grouped_by_column::",
     "step384_grouped_experts_reuse::",
@@ -974,7 +974,7 @@ pub const BENCH: &[&str] = &[
     "silicon_bench_path::",
     "silicon_eth_clock::",
     "silicon_bench_eth::",
-    // F2: a hop and a two-card exchange driven by the E1s (`docs/plans/tensor-parallelism.md`).
+    // F2: a hop and a two-card exchange driven by the E1s (`docs/guide/multi-card.md`).
     "silicon_bench_eth_hop::",
     "silicon_bench_mesh_exchange::",
     "silicon_perf::pcie_l1",

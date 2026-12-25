@@ -1,5 +1,5 @@
 //! Traces: a stretch of device ops captured once and replayed without the host
-//! (`hardware-coverage.md` X4d; tt-metal's `BeginTraceCapture`/`ReplayTrace`
+//! (`isa-coverage.md` X4d; tt-metal's `BeginTraceCapture`/`ReplayTrace`
 //! the model).
 //!
 //! `Session::begin_trace` ... `Session::end_trace` around any ops captures what
@@ -584,7 +584,7 @@ pub(crate) struct Capture {
     /// While it applies a plan: its tensors' GDDR slots so far, grown as it allocates.
     pub(crate) index: crate::residency::Index,
     /// Whether its own tensors' freed slots go to later allocations of it
-    /// (`Session::set_capture_reuse`, `docs/plans/long-context.md` 1.G).
+    /// (`Session::set_capture_reuse`, `docs/guide/l1-residency.md`).
     pub(crate) reuse: bool,
     /// The tensors it freed into its pool, in order: its own, never given back by the trace (their
     /// slots are in `pool`, or another of its tensors').
@@ -830,7 +830,7 @@ pub(crate) fn chunked(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
 /// A unit's `PAIR_CALL`s by stream position, searched by halves: each call's index among the
 /// unit's (the first at a position, as a scan finds it), and the entries of the sections of the
 /// calls up to each. A scan of every call for each one looked up grew with the square of a unit's
-/// calls (trace-build.md (b)).
+/// calls.
 pub(crate) struct CallIndex {
     /// `(position, index)`, by position.
     calls: Vec<(usize, usize)>,
@@ -1195,7 +1195,7 @@ fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
 /// base, or the piece holding it), then each section at its offset, and zeros
 /// everywhere else. `out` is the whole region. The same bytes as laying the stream out, filling the
 /// calls in and copying a word at a time into a zeroed buffer, without a copy of the stream or a
-/// second layout (trace-build.md (a): the host's encoding was 24.8 s of a two-card Qwen4 build).
+/// second layout (the host's encoding was 24.8 s of a two-card Qwen4 build).
 pub(crate) fn encode_region(
     uc: &UnitCapture,
     place: &dyn Fn(u64) -> (u32, u64),

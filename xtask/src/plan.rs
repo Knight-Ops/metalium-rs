@@ -237,7 +237,7 @@ pub const BUDGET_USAGE: &str = "\
 usage: cargo xtask plan-budget [--config <name>]... [--plan <dir> --config <name>]
                                [--budgets <file>]
 
-  Holds traces' size in check without cards (compute-bound-prefill.md, Q0). For each
+  Holds traces' size in check without cards. For each
   configuration in the budget file (default xtask/trace-budgets.tsv; --config picks
   some), plans it on the dummy device (`cargo xtask plan`, into target/plan/budget-
   <name>), then checks each trace's totals against the file's limits: entries,

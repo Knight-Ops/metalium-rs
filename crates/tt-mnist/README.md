@@ -1,131 +1,126 @@
 # tt-mnist
 
-Trains a Burn MLP or CNN on MNIST on a Blackhole card, from one self-contained binary. Pure
-Rust all the way down: `burn-tt` -> `tt-kernels` -> `tt-device` -> `tt-kmd`, with the
-firmware (`tt-firmware-images`) and the dataset (compressed by `build.rs`) embedded.
-The target machine needs only the card and the `tenstorrent` kernel driver (ioctl
-API 2). No Python, C++ or TT-Metalium.
+Trains a small Burn model on a Blackhole card from one self-contained binary: an MLP or CNN on MNIST, or a tiny
+transformer on synthetic sequences. The firmware (`tt-firmware-images`) and the dataset (compressed by `build.rs`) are
+inside the binary, so the target machine needs only the card and the `tenstorrent` kernel driver (ioctl API 2).
 
-- **Model:** Burn `nn::Linear` x2 with ReLU (784-128-10), cross-entropy, SGD,
-  batch 64, Burn autodiff. Nothing in the model knows about the hardware.
-- **On the card:** every matmul (forward and backward), bias adds, ReLU and its
-  gradient, bias-gradient sums, SGD updates. Dataset, weights, activations and
-  gradients stay resident in GDDR6.
-- **On the card:** cross-entropy and its backward pass as native kernels.
-
-## Run
-
-```text
-tt-mnist [--model mnist|cnn|transformer] [--card N | --cards 0,1 | --data-parallel 0,1] [--tiles T] [--epochs E] [--steps S] [--host]
-```
-
-| Flag | Meaning |
-|---|---|
-| `--model M` | `mnist` (default), `cnn`, or `transformer`. |
-| `--model cnn` | Conv2D 1→8 (5×5, stride 4), ReLU, average pool 2×2, Linear 72→10; 938 parameters. Training/inference and single-card traces share the MLP execution paths. |
-| `--model transformer` | A small Burn transformer (embedding, pre-norm encoder layer, Linear head) trained `--steps S` steps (default 50) on one card and on `burn-flex`, printing the time per step of each (and, with `--eager`, burn-tt's per-op report). Takes `--card`, `--tiles` and `--eager`; rejects `--bf16`. |
-| `--card N` | Train on `/dev/tenstorrent/N` (default 0). |
-| `--cards 0,1` | Several cabled cards as one Burn device (`burn_tt::MeshEngine`). Buffers stay in chip 0's GDDR; matmuls are split by output columns across the cards and tile slots move between their GDDR over Ethernet, with no host staging. Everything else runs on chip 0, one compute tile per card, and the chips are not yet run concurrently, so it is much slower than one card. Cannot combine with `--tiles`. Training uses fresh dispatch (no `--train-trace`); the two- and four-chip reduced-run gates (`step12_mnist`) match the single-card golden loss curve bit for bit. For data-parallel training see `--data-parallel`. |
-| `--tiles T` | Compute on `T` Tensix tiles of the card, or `all` (the default). |
-| `--data-parallel 0,1` | Data-parallel training: a model replica on each card, each training its own batch of 64 a step, the gradients averaged across the cards in card order (`burn_tt::distributed::all_reduce`, host-staged: downloaded, uploaded to the other card, folded on each card) through `tt_mnist::dp`. Traced by default (two traces a card: forward and backward, then the fold and SGD; `--eager` opts out). F32 for now (no `--bf16`, `--fusion`, transformer). With `--host`, the same data-parallel steps on burn-flex. Gate `step294_dp_mnist` ([plan](../../docs/plans/data-parallel-training.md)). |
-| `--resident-data` | Traced MNIST training (one card or `--data-parallel`) reads each batch from the training set kept on the card (`burn_tt::resident`: uploaded once, ~200 MB a card, refused over 512 MiB or half the free GDDR), a step writing its row indices (256 bytes) instead of the batch (200 KB). Opt-in. Gates `step300_resident_batch`, `step294_dp_mnist::resident_batches_train_as_the_written_ones`. |
-| `--ethernet` | With `--data-parallel` on two cards: the all-reduce over the cards' Ethernet (`burn_tt::mesh_pair`; each gradient copied card to card as its tiles, no host), and traced as one trace a card. Gate `step296_dp_ethernet`. |
-| `--eager` | Train op by op. The default on one card without `--fusion` is a hardware trace (`burn_tt::TracedTrainingStep`): step 0 captured, the steps after it replayed. On every tile it is the fastest way in every mode measured (card 0, 2026-11-09: MNIST 1.31 ms a step against 1.55-1.81 eager and 2.3-2.6 on burn-flex; the transformer 3.75 against 9.42 and 3.9-4.4). The first step costs more (MNIST ~3.4 s): it measures each product's block on the card. `--train-trace` asks for the trace explicitly. |
-| `--epochs E` | Passes over the 60 000 training images (default 1). |
-| `--steps S` | Stop after `S` steps. |
-| `--host` | Also train the same model from the same initial weights on the CPU (`burn-flex`) and compare. |
-| `--bf16` | Store single-card MNIST parameters, data and activations in BF16. Matrix accumulation/loss and trace input/output remain F32. Mesh and transformer modes reject this flag. |
-
-The binary does not read `TT_TILES` or `TT_TOPOLOGY`; use the flags. It prints the
-loss every 100 steps, then timings, test accuracy and the tensor data that crossed
-PCIe.
-
-BF16 is opt-in. Raw storage uses half-sized datums; most arithmetic widens on
-Tensix to F32 and rounds ties-even back to BF16 at operation boundaries, with
-BF16 subnormals flushed to signed zero on device conversion. The current packed
-gather route is slower than TF32 on MNIST's measured forward GEMMs (about
-662/81 us versus 94/18 us, one tile, release, both cards). This mode has native
-SGD and trace gates; full MNIST BF16 accuracy has not been measured. See
-[the implementation record](../../docs/completed-plans/tensix-next-features.md).
+The models are ordinary Burn modules, trained with Burn's autodiff and SGD. They exercise `burn-tt` as any Burn
+application would. Forward and backward passes, cross-entropy and the updates run on the card, with weights, activations
+and gradients in its GDDR6.
 
 ## Build
 
-The binary embeds MNIST, so fetch it first (pinned by hash in `PINS.toml`). Without
-it the build script panics, which also breaks a plain workspace `cargo build` or
-`cargo test`.
+The build script embeds MNIST and panics without it, which also breaks a workspace `cargo build` or `cargo test`. Fetch it
+first (pinned by hash in `PINS.toml`):
 
 ```sh
 cargo xtask fetch-mnist
 cargo build --release -p tt-mnist
 ```
 
-A static binary that runs on any x86-64 Linux:
+For a static binary that runs on any x86-64 Linux:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --release -p tt-mnist --target x86_64-unknown-linux-musl
-strip -o tt-mnist target/x86_64-unknown-linux-musl/release/tt-mnist
 ```
 
-## Gotchas
-
-- Card arithmetic is TF32 operands (`SrcRoute::Tf32FromFp32`, `Fidelity::HiFi4`)
-  with FP32 accumulation, so loss curves match the host closely, not bit for bit.
-  The bit-exact reference is `tt-tests`' `step12_mnist` golden.
-- Do not run another compute process on the same card at the same time: the busy
-  operating point and tile state are chip-wide (`tt_device::PowerPolicy`).
-
-
-## Convolutional MNIST
+## Run
 
 ```sh
-cargo run --release -p tt-mnist -- --model cnn --card 0 --epochs 1 --host
-cargo run --release -p tt-mnist -- --model cnn --card 0 --bf16 --train-trace --steps 100
-cargo run --release -p tt-mnist -- --model cnn --card 0 --infer --trace --batch 64
+tt-mnist --host                                       # one epoch on card 0, then the same on the CPU
+tt-mnist --model cnn --bf16 --steps 100
+tt-mnist --model transformer
+tt-mnist --infer --trace --batch 64
+tt-mnist --data-parallel 0,1 --ethernet --resident-data
 ```
 
-The CNN takes the same normalized 28×28 dataset rows and reshapes them to NCHW.
-Its convolution, pooling, classifier, backward passes and SGD updates run
-natively. F32 and BF16 parameters use F32 cross-entropy loss. The deterministic
-initial values also feed the optional Flex comparison. `--hidden` and
-`--activation` configure only the MLP; the CNN architecture uses ReLU. Mesh
-training uses fresh dispatch; hardware traces require one card.
+| Model (`--model`) | Shape | Training |
+|---|---|---|
+| `mnist` (default) | MLP 784-512-256-10; `--hidden` and `--activation` change it | batch 64, SGD 0.1 |
+| `cnn` | Conv2D 1→8 (5×5, stride 4), ReLU, average pool 2×2, Linear 72→10; 938 parameters | the same |
+| `transformer` | embedding, one pre-norm encoder layer, Linear head; vocabulary 64, width 64, 2 heads | 4 sequences of 32, SGD 0.05; `--steps` defaults to 50; always runs burn-flex beside the card |
 
-`step89_mnist_cnn` checks actual MNIST learning, convolution weight updates,
-scalar-only per-step downloads, and changed-batch training replay against fresh
-execution with one/two Tensix tiles. The full-epoch accuracy/timing gate is
-explicitly ignored in smoke and runs through the isolated runner:
+| Flag | Meaning |
+|---|---|
+| `--card N` | `/dev/tenstorrent/N` (default 0) |
+| `--tiles T` | Tensix tiles to compute on, or `all` (default) |
+| `--epochs E`, `--steps S` | passes over the 60,000 images (default 1); stop after `S` steps |
+| `--host` | also train on the CPU (burn-flex) from the same weights, and compare the loss curves |
+| `--hidden H1,H2` | the MLP's hidden sizes (default `512,256`) |
+| `--activation A` | the MLP's activation: `relu` (default), `leaky-relu`, `gelu`, `tanh`, `sigmoid`, `silu`, `hard-sigmoid` |
+| `--eager` | train op by op instead of from a hardware trace |
+| `--train-trace` | ask for the trace where it is not the default |
+| `--bf16` | parameters, data and activations in BF16; the loss stays F32. MNIST models on one card |
+| `--fusion` | Burn kernel fusion; trains op by op. No gate covers it with training ([roadmap](../../docs/plans/roadmap.md)) |
+| `--resident-data` | keep the training set on the card and write only row indices each step |
+| `--data-parallel 0,1` | a replica on each card ([below](#two-cards)) |
+| `--ethernet` | with `--data-parallel`, on two cards: exchange gradients over Ethernet |
+| `--cards 0,1` | one device over several cards ([below](#two-cards)) |
+| `--infer` | the forward pass over the test set, untrained weights, `--passes P` times (default 3) |
+| `--trace`, `--batch B` | with `--infer`: replay one captured pass for each batch; batch size (default 64) |
 
-```sh
-cargo xtask silicon --release --device 0 --include-ignored --timeout-secs 900 \
-  --filter convolutional_mnist_full_epoch_accuracy_and_timing
-```
+The binary ignores `TT_TILES` and `TT_TOPOLOGY`; use the flags. It prints the loss every 100 steps, then the time a step,
+where the host's time went, test accuracy, and the tensor data that crossed PCIe.
 
+**Traced training** (`burn_tt::TracedTrainingStep`) is the default on one card without `--fusion`: step 0 is captured, and
+the later steps replay it with new inputs. The first step is slow because it builds the programs and times each product's
+block choice on the card.
 
-Initial one-epoch F32 result: **78.60%** on all 10,000 test images, versus Flex
-78.66% from identical weights (59,968 training images, 937 steps;
-run `1791252065`). This compact model is a learning/residency example, not an
-accuracy improvement over the MLP. Fresh native dispatch measured 226.410 ms/step
-versus Flex 1.040 ms/step, including preload and scalar loss reads in a single
-release run with concurrent host regression/build work. It is not a controlled
-median comparison; bounded staging and descriptor construction still need
-performance work. F32/BF16 single-card replay correctness is validated separately.
+**Resident data** (`burn_tt::resident`) holds about 200 MB a card and needs a trace. A step then writes 256 bytes of
+indices instead of a 200 KB batch. It is refused above 512 MiB or half the free GDDR. MNIST models only.
 
-## Named BFP precision policies
+## Two cards
 
-The library provides `precision::Mlp` (784→16→10) and
-`cnn::Cnn::forward_with_precision` for shared model code that selects storage
-at named weights and activation boundaries. Use
-`burn_tt::storage::NativeStoragePolicy` on the native backend and explicitly
-select `F32Policy` on ordinary backends. This is a library API; the CLI has no
-BFP policy flag. Compiled examples live in [`src/precision.rs`](src/precision.rs).
+[Two cards](../../docs/guide/multi-card.md) explains the mechanisms and their rules.
 
-Parameters remain F32 masters; policy casts create compressed working tensors.
-F32 biases promote binary results, and sensitive loss inputs explicitly use
-F32. Gradients and optimizer state remain F32. Step96 checks four policies using
-BFP2/BFP4/BFP8/F32 on actual MNIST data, native gradients, parameter updates,
-no intermediate downloads and changed-input replay on both cards. The small
-four-image/four-step accuracy observations are diagnostics, not held-out
-accuracy or convergence measurements; existing F32 goldens are unchanged.
-See [the storage contract](../../docs/completed-plans/mixed-bfp-storage.md) and
-[recorded accuracy and performance](../../docs/learnings/performance-log.md).
+**`--data-parallel 0,1`** trains a replica on each card, each on its own 64 images a step, and averages the gradients in
+card order. MLP and transformer, F32 only: `--bf16`, `--fusion`, `--infer`, `--model cnn` and `--cards` are refused.
+
+- Without `--ethernet`, gradients go through the host, and a step is two traces a card (forward and backward; fold and
+  update). More than two cards are accepted.
+- With `--ethernet`, the cards exchange gradients themselves and a step is one trace a card. The bits are the same.
+- With `--host`, burn-flex runs the same data-parallel steps: same shards, same fold order.
+
+A two-card step is a step on 128 images, so its losses are not those of a one-card run.
+
+**`--cards 0,1`** makes several cabled cards one Burn device (`Topology::Cards`). Tensors stay on chip 0, only matmuls are
+split, and each card uses one tile, so it is much slower than one card. It exists to test distributed products. It
+trains op by op, and `--tiles` and `--bf16` are refused.
+
+## What to expect
+
+- Current times against burn-flex, on one card and two: [performance scoreboard](../../docs/learnings/performance-scoreboard.md).
+  Reproduce the one-card rows with `cargo xtask bench --filter bench_training`, which also checks at least 90% test accuracy
+  for the MLP after an epoch.
+- Loss curves follow the CPU's closely but not bit for bit: products take TF32 operands and accumulate in F32. The
+  bit-exact reference is the golden curve of `step12_mnist`.
+- The CNN is a small example of learning with convolutions, not a better classifier: about 79% after an epoch, on the
+  card and on burn-flex alike.
+- Do not run another job on the same card at the same time: clocks and tile state belong to the whole chip.
+
+## Library
+
+The gates in `tt-tests` share these modules:
+
+| Module | Contents |
+|---|---|
+| `cnn`, `transformer` | the two models, their fixed initial weights and training loops |
+| `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet) |
+| `trace` | collects a module's parameters and their updates for a traced step |
+| `precision` | an MLP whose weights and activations take a storage format by name (`burn_tt::storage::NativeStoragePolicy`); see the module's example and [storage formats](../../docs/guide/storage-formats.md) |
+
+`cnn::Cnn::forward_with_precision` takes the same policies. Parameters, gradients and optimizer state stay F32; the policy
+stores working copies in BFP2, BFP4 or BFP8. The binary has no flag for it.
+
+## Gates
+
+| Gate | Covers |
+|---|---|
+| `step12_mnist` | the MLP against its golden loss curve; the `Topology::Cards` runs |
+| `step59_burn_transformer`, `step89_mnist_cnn`, `step96_mixed_bfp_mnist` | the other models and storage policies, eager and traced |
+| `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet` | data-parallel training against the host's fold, traced against eager, Ethernet against host |
+| `step300_resident_batch` | a batch selected on the card is the written one |
+| `tests/dp_flex.rs` | replicas and the fold, on burn-flex alone |
+
+The model-scale gates run only on silicon (`cargo xtask silicon`).

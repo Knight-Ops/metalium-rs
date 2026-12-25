@@ -7,7 +7,7 @@
 //! Box-Muller for the normal, each with the bound derived beside its gate.
 //!
 //! On ttsim the draw equals `Target::Ttsim`'s model bit for bit. On silicon it
-//! must equal `Target::Silicon`'s, whose lane constant is PENDING MEASUREMENT
+//! must equal `Target::Silicon`'s, whose lane constant is measured
 //! (`step140::lane_initialisation_matches_the_model`, run first).
 //!
 //! Negative control (watched to fail, recorded in the close-out record): remove the

@@ -869,7 +869,7 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
     /// An empty cache of `max_len` positions for each of `batch` sequences, whose [`Self::step`]
     /// takes a token of each (`[batch, 1]`) at one shared position and gives each one's logits
     /// (`[batch, vocab]`), each row its own step's alone bit for bit (`crate::batched`,
-    /// `docs/plans/batched-decode.md`). A decoder that steps one sequence at a time refuses a
+    /// `crates/tt-models/README.md`). A decoder that steps one sequence at a time refuses a
     /// batch by name.
     fn new_batched_cache(
         &self,
@@ -1935,7 +1935,7 @@ pub(crate) fn clear_unprotected_programs(device: &TtDevice) -> Result<(), Genera
 }
 
 /// `capture` run with a chunk's traces reusing their own intermediates' GDDR
-/// (`burn_tt::set_capture_reuse`, `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it
+/// (`burn_tt::set_capture_reuse`, `docs/guide/l1-residency.md`; `TT_CHUNK_REUSE=0` turns it
 /// off): a long chunk's scores are held a layer at a time, not every layer's, and their L1
 /// residency plans are made over the reused slots (G2), as the steps' are. An engine without it
 /// (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
@@ -2222,7 +2222,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // An eager step of each length and chunk of each size first, so what the model keeps
             // between calls (a weight transposed once for its product, a zero row) is in place
             // before the captures, which then read it rather than make it. Each one is needed even
-            // where nothing is kept beside a source (trace-build.md (c), Qwen4's four layers,
+            // where nothing is kept beside a source (Qwen4's four layers,
             // 2026-12-08): with none, the first capture refused a model table's first upload
             // (run `1796692371`); with the first only, each chunk's plan pass made that chunk's
             // state, Chunk(8)'s planned capture was refused for it, and every trace's words moved

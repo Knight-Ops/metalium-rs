@@ -1,5 +1,5 @@
-//! A matmul's transposed `B` transposed by the kernel's unpacker (`docs/completed-plans/decode-attention.md`
-//! A3): `record::GATHER_B_UNPACK_TRANSPOSE` has the mover read each of `B`'s tiles as it lies, and
+//! A matmul's transposed `B` transposed by the kernel's unpacker (`docs/guide/matmul.md`):
+//! `record::GATHER_B_UNPACK_TRANSPOSE` has the mover read each of `B`'s tiles as it lies, and
 //! unpacker 0 transposes it within each face (`Haloize_mode`) while the kernel unpacks `B`'s face
 //! `(k, fj)` from the slot's face `(fj, k)`. The mover's own transpose (`READ_TRANSPOSED`) moves
 //! a tile one datum at a time, ~10 us on silicon: a decode step's `q @ K^T` read the cache at
@@ -33,7 +33,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -53,7 +53,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {

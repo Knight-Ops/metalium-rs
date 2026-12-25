@@ -516,7 +516,7 @@ pub struct OpBytes {
     pub ahead: u64,
     /// Of `read`, the bytes by GDDR channel and the NoC #0 endpoint (port) the read goes to, as
     /// the mover maps its rotation (`DramChannel::port_for`): where an op's reads land
-    /// (`decode-to-bandwidth.md` Phase 10, A0). A host-encoded read is not placed.
+    /// (`docs/guide/matmul.md`). A host-encoded read is not placed.
     pub endpoint: [[u64; PORTS]; CHANNELS],
     /// Of `endpoint`, what lists read ahead of the op (as `ahead` is of `read`).
     pub ahead_endpoint: [[u64; PORTS]; CHANNELS],
@@ -4344,8 +4344,8 @@ impl ProfileReport {
     /// The products (ops that read a `B`, or whose description names a matmul: under
     /// `TT_PROBE_STREAM=skip` they read none), each class (label, what, units and `B` bytes) a row of
     /// means over its ops: what a unit reads of `B` in the op's span against what it read ahead,
-    /// and the span's parts beside its slowest unit's work and math (`docs/plans/tensor-parallelism.md`
-    /// T4 item 13d). A unit whose `B` was read ahead reads nothing of it in the span, so `B`'s
+    /// and the span's parts beside its slowest unit's work and math.
+    /// A unit whose `B` was read ahead reads nothing of it in the span, so `B`'s
     /// bytes over the span is not a read rate; the slowest unit's own reads over its own work are.
     fn products_table(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
         #[derive(Default)]
@@ -4410,7 +4410,7 @@ impl ProfileReport {
              over the span is what a reader of bytes and spans would call the rate; a unit whose `B` \
              was read ahead reads none of it in the span, which is then its `K` chain (the math \
              role's push, which waits behind the unpacker and so behind data) and the op's fixed \
-             costs (T4 item 13d):\n\n\
+             costs:\n\n\
              | label | what | ops | units | `B` a unit, KB | read ahead | span us | barrier / kernels / \
              control / data us | `B` a unit over the span, GB/s | slowest unit's work us | its push us | \
              its drain us | its `B` in the span, KB | its reads in the span over its work, GB/s | \
@@ -4851,7 +4851,7 @@ impl ProfileReport {
         self.f3_lines(out, t, medians);
     }
 
-    /// F3's ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` D3): the writer waits that the
+    /// The bound of F3 (`docs/learnings/failed-approaches.md`): the writer waits that the
     /// next op need not wait for, since it touches none of what they drain
     /// ([`OpInfo::writes_unread`]). Told on unit 0 and on each op's last unit to arrive at its
     /// barrier (the least wait there: the barrier's tail), each as an upper bound (the whole wait
@@ -8308,7 +8308,7 @@ mod tests {
         assert!(none.is_empty());
     }
 
-    /// T4 item 13d: a product whose `B` was read ahead shows none of it in its slowest unit's span,
+    /// A product whose `B` was read ahead shows none of it in its slowest unit's span,
     /// one that reads in its span shows its unit's rate over its own work, and an op that reads no
     /// `B` is no product.
     #[test]

@@ -2,8 +2,8 @@
 //!
 //! ttsim ships no header file. The authoritative contract is the linker version
 //! script `src/libttsim.map` in the ttsim source tree, which exports exactly the
-//! ten symbols declared below; the signatures come from `docs/libttsim_api.md`.
-//! Both are pinned in `PINS.toml`.
+//! ten symbols declared below; the signatures come from
+//! `libttsim_api.md` in the same tree. `PINS.toml` pins the release.
 //!
 //! The library is loaded with `dlopen` rather than linked, mirroring how ttsim's
 //! own consumers (`rv64_sys_tt_attach`, the ttsim-qemu device model) use it. That

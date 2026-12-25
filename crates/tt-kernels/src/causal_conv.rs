@@ -1,6 +1,6 @@
 //! A causal depthwise 1-D convolution of a `[t, c]` F32 sequence after the `past = (k - 1) d`
-//! rows a `[past, c]` state carries, with `k` taps (`[k, c]`) at dilation `d`, as one op
-//! (`docs/plans/l1-dataflow` track 3B): `y[i] = sum_j taps[j] [state, x][i + j d]`, in tap order
+//! rows a `[past, c]` state carries, with `k` taps (`[k, c]`) at dilation `d`, as one
+//! op: `y[i] = sum_j taps[j] [state, x][i + j d]`, in tap order
 //! (`(x0 w0 + x1 w1) + ...`), then an [`Epilogue`]. Bit for bit the composition it replaces -- a
 //! `cat` of the window, a slice, a product and a sum per tap, then the epilogue's own ops --
 //! because every product, sum and epilogue is the instruction sequence those ops' programs run

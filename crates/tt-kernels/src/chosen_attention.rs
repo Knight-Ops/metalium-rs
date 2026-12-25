@@ -1,5 +1,5 @@
 //! Attention of a prompt chunk's rows, each over the keys it chose itself, as one op
-//! ([`attention_chosen`]; [ADR 0009](../../../docs/adr/0009-sparse-attention-gathers-chosen-keys.md)).
+//! ([`attention_chosen`]; [ADR 0009](../../../docs/adr/0009-sparse-attention-gathers-its-chosen-keys.md)).
 //! What a sparse attention's row costs is what it reads: `k` keys of the cache, whatever the
 //! cache's length.
 //!

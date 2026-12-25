@@ -1,38 +1,75 @@
 # tt-serve
 
-An OpenAI-compatible HTTP server for the language models `tt-models` runs on Blackhole cards.
-Development-only (`DEV_ONLY` in `xtask/src/ship.rs`: it depends on `tt-models`). The plan, the
-current contract and every measurement: [`docs/plans/serving.md`](../../docs/plans/serving.md).
+An HTTP server for the language models `tt-models` runs on Blackhole cards. It speaks OpenAI's Chat Completions,
+Completions and Responses APIs and Anthropic's Messages API. One process serves one model. Development-only
+(`DEV_ONLY` in `xtask/src/ship.rs`: it depends on `tt-models`).
 
 ```bash
-cargo xtask fetch-weights --model smollm2-1.7b-instruct   # weights, tokenizer, chat template
+cargo xtask fetch-weights --model smollm2-1.7b-instruct                     # weights, tokenizer, chat template
 cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct            # card 0
-cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct --topology tp:0,1
-cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1  # BFP8 experts
-cargo run -p tt-serve --release -- --model qwen4-35b-a3b                     # cards 0 and 1
-cargo run -p tt-serve --release -- --model muse-glimmer-1.5                 # cards 0 and 1, four users, 256k
+cargo run -p tt-serve --release -- --model qwen4-35b-a3b --context 128k     # cards 0 and 1
 curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
 
-**The context** is set at start: `--context 32k` (also `--max-len`; `k` is 1,024, `m` 1,048,576), shared by a
-prompt and its reply. It is rounded up to whole prompt chunks, and refused past what the model was
-trained for (8,192 tokens for SmolLM2, 262,144 for Qwen3.5-4B, 1,048,576 for Qwen4, Inkling 2 Mini and Muse Glimmer 1.5).
-The cards hold less than that: the server says so when its traces do not fit. On most models every
-token pays for the whole context, used or not, so set what you need. Qwen4 reads only the keys it chooses: on two cards, 61
-to 65 ms a token at 131,072 and at 262,144, the longest it has been run at. The first text takes 53 s after 100,048 tokens and 151 s
-after 240,048 ([measurements](../../docs/plans/serving.md)).
+It listens once the model is loaded and its traces are built: about 2 minutes for SmolLM2-1.7B, 5 (its choices and
+plans cached) to 9 for Qwen4 at 128k, 15 for Inkling, 25 for Muse Glimmer at 256k. It holds its cards for as long as
+it runs, and knows nothing of other programs' locks on them.
 
-`--help` lists the options (`--context`, `--chunks`, `--slots`, `--experts`, `--bind`). The server builds its
-traces before it listens: about 2 minutes for SmolLM2-1.7B, about 15 for Inkling 2 Mini on two cards,
-about 9 to 12 for Qwen4-35B-A3B, about 25 for Muse Glimmer 1.5 at its default 256k (it is much
-less at a shorter `--context`).
+## Models
+
+| `--model` | Cards (`--topology`) | Default context | Longest | Prompt chunks | Slots | Tools |
+|---|---|---|---|---|---|---|
+| [`smollm2-1.7b-instruct`](../tt-models/src/llama/README.md) | `0`, or `tp:0,1` | 4,096 | 8,192 | by context, 64 to 1,024; 32 on two cards | 1 | no |
+| [`qwen3.5-4b`](../tt-models/src/qwen35/README.md) | `0` | 4,096 | 262,144 | by context; 32 on two cards | 1 | yes |
+| [`inkling-2-mini`](../tt-models/src/inkling/README.md) | `tp:0,1`; `0` only with `--experts bfp4` | 2,048 | 1,048,576 | 8 | 1 | yes |
+| [`qwen4-35b-a3b`](../tt-models/src/qwen4/README.md) | `pipeline:0,1`, half the layers a card | 9,216 | 1,048,576 | 64, 256, 1,024; past 24,576 positions 1,024 alone | 1, or more | yes |
+| [`muse-glimmer-1.5`](../tt-models/src/glimmer/README.md) | `tp:0,1` | 262,144 | 1,048,576 | 128, 960 | 4 | yes, not enforced |
+
+- *Longest* is what the model was trained for; more is refused at once. What the cards hold is less and found by
+  building: a context that does not fit is an error that says what would need less memory. Inkling needs `--topology
+  tp:0,1` given: its default is one card, which its default experts do not fit.
+- All run under the performance contract
+  ([ADR 0006](../../docs/adr/0006-two-numeric-contracts-reference-and-performance.md)).
+- **The context** is shared by a prompt and its reply, and rounded up to whole prompt chunks. A longer one takes more
+  card memory and a longer build. Qwen4 reads only the keys it chooses, so its time a token hardly grows with it.
+
+**Performance:** Qwen4 gives a token every 38 ms when greedy; every other figure is in the
+[scoreboard](../../docs/learnings/performance-scoreboard.md).
+
+## Options
+
+| Option | Default | |
+|---|---|---|
+| `--model <name>` | required | |
+| `--topology <cards>` | the table above | `0`, `tp:0,1`, `pipeline:0,1` |
+| `--context <n>` (`--max-len`) | the table above | `9216`, `32k`, `1m` (`k` is 1,024) |
+| `--chunks <a,b,..>` | the table above | prompt chunk sizes |
+| `--experts <format>` | `bfp8` | Inkling's experts: `bfp8` or `bfp4` |
+| `--slots <n>` | 4 for Muse Glimmer, else 1 | requests decoded at once, each with the whole context (Muse Glimmer, Qwen4) |
+| `--decode-share <x>` | 0.5 | the share of the time replies keep while a prompt is read, 0 to 0.9 |
+| `--keep <GB>` | what is free, less 2 GB | each card's memory for earlier conversations |
+| `--keep-host <GB>` | a quarter of what is available | the host's memory for conversations the cards have dropped |
+| `--guess on\|off` | on for Qwen4 | guess tokens with the model's own layer for it (Qwen4) |
+| `--bind <addr>` | `127.0.0.1:8000` | |
+| `--grace <seconds>` | 30 | how long replies may go on after a stop |
+| `--queue <n>` | 32 | requests that may wait for their first token; one more is a 429 |
+| `--reply <n>` | 32,768 | the longest reply of a request that does not say |
+| `--same-calls <n>` | off | refuse an agent that made the same calls `n` times in a row with the same results |
+| `--api-key-file <file>` | none | the key clients have to give |
+| `--record <dir>` | off | keep every request and reply |
+| `--weights <dir>` | this repository's `vendor/weights` | a directory a model in it |
+| `--config <file>` | | these options from a TOML file; the command line counts over it |
+| `--check` | | say what is missing to start, open no card, end |
+
+The server reads no environment variable of its own. Those of the layers below apply: `TT_NGRAM_TABLE` for Qwen4's
+table, `TT_CACHE_DIR`, and the rest of [configuration](../../docs/guide/configuration.md).
 
 ## Agents
 
-An agent's first message is long: 8,800 to 10,000 tokens of instructions and tools from Codex, 16,000 to 20,000 from
-Claude Code and opencode (measured 2026-12-25 with each model's tokenizer). Give the server `--context 128k`, and tell the
-client the same number. Inkling 2 Mini's 2,048 positions hold none of them. A second turn reads only what is new.
+An agent's first message is long: 9,000 to 20,000 tokens of instructions and tools. Give the server `--context 128k`
+and tell the client the same number. A second turn reads only what is new. Inkling's 2,048 positions hold none of
+them.
 
 **Codex** (`~/.codex/config.toml`), over `/v1/responses`:
 
@@ -80,11 +117,20 @@ api-key-file = "/home/me/.config/tt-serve/key"
 # weights = "/srv/models"     # a directory for each, as `cargo xtask fetch-weights` makes them
 ```
 
-- `tt-serve --config <file> --check` says what is missing to start, and opens no card.
-- The key goes where the client's settings have `apiKey`, `env_key` or `ANTHROPIC_AUTH_TOKEN`. Every route but `/health` asks for it.
-  Listen on another address than this machine's own (`bind`) only with one: there is no TLS, so keep that to a network you trust.
-- The unit gives a stop 15 minutes. Without `--weights` the server reads the repository it was built in, which then has to stay.
-- It takes the cards for as long as it runs, and knows nothing of other programs' locks on them.
+- The key goes where the client's settings have `apiKey`, `env_key` or `ANTHROPIC_AUTH_TOKEN` (`Authorization: Bearer`
+  or `x-api-key`). Every route but `/health` asks for it. There is no TLS: listen on another address than this
+  machine's own only with a key, on a network you trust.
+- The unit runs `--check` first, starts the server again 30 s after an error, and gives a stop 15 minutes.
+- Without `--weights` the server reads the repository it was built in, which then has to stay.
+
+**Stopping.** Ctrl-C or `SIGTERM`. It takes no new request (503), gives the replies under way `--grace` seconds, then
+ends them with an error; a second signal ends them at once. It then closes the cards, which waits for the card call
+under way: a long prompt on a model of one slot is one call, up to minutes. Stopped while it loads, it ends after the
+step under way. **Do not `kill -9` it**, and give a supervisor a timeout that covers this: a process killed with its
+cards open can leave them needing a reset.
+
+**A lost card** ends the server with status 1, after every request it holds has failed: the device's error stays until
+a new process attaches it.
 
 ## Several models behind one address
 
@@ -93,16 +139,18 @@ ls ~/.config/tt-serve/models          # inkling-2-mini.toml  muse-glimmer-1.5.to
 tt-serve-switch --models ~/.config/tt-serve/models
 ```
 
-- One model is on the cards at a time. A request for another waits while the first is stopped and the other loaded, which takes minutes
-  (`docs/plans/startup-cache.md`). `GET /v1/models` lists all, the one that is there with `"loaded": true`.
-- Each file has the options of that model's `tt-serve`; try it with `tt-serve --config <file> --check`. The address and the key are the switch's
-  own options.
-- A model gives way once it has been idle for `--hold` seconds (default 300), or once another has waited that long; never within a reply.
-  Agents on two models at once therefore take turns, each losing a load's time at every change: give agents that work together one model.
-- A client that streams gets an event every 15 s while it waits.
-- The switch only ever asks a server to stop, and waits until its cards are closed.
-- As a service: the unit above with `tt-serve-switch --config <file>` in `ExecStart`, no `ExecStartPre`, and `KillMode=control-group`, so that
-  if the switch itself dies, the model's server is asked to stop and not killed with its cards open.
+- One model is on the cards at a time. A request for another waits while the first is stopped and the other loaded,
+  which takes minutes. `GET /v1/models` lists all, the one that is there with `"loaded": true`. A client that streams
+  gets an event every 15 s while it waits.
+- Each file has the options of that model's `tt-serve`. The address and the key are the switch's own: `--bind`,
+  `--api-key-file`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
+  program), `--config`.
+- A model gives way once it has been idle for `--hold` seconds (300), or once another has waited that long; never
+  within a reply. Agents on two models at once therefore take turns, each losing a load's time at every change: give
+  agents that work together one model.
+- As a service: the unit above with `tt-serve-switch --config <file>` in `ExecStart`, no `ExecStartPre`, and
+  `KillMode=control-group`, so that if the switch itself dies the model's server is asked to stop, and not killed with
+  its cards open.
 
 ## How well a model does as an agent
 
@@ -112,141 +160,144 @@ tt-serve-replay --record ~/tt-record                                 # score wha
 tt-serve-replay --record ~/tt-record --at 127.0.0.1:8000 --greedy    # ask it all again, and score that
 ```
 
-- Off unless asked for. A record holds everything the clients sent, your files' contents included, in files only you can read. Keys are
-  not in it. Nothing deletes it but you.
-- A reply is good if it ended by itself, is not empty, has none of the model's markup in its text, calls only tools that were declared, with
-  arguments their schemas allow, and does not make the calls just made again. Whether it was *right* is not judged.
-- Each request is replayed with the conversation as it was recorded, so one bad reply does not spoil those after it. No tool is run.
-- To compare two models or two builds, replay one record against each, with `--greedy`.
+- A record holds everything the clients sent, your files' contents included, in files only you can read. Keys are not
+  in it. Nothing deletes it but you.
+- A reply is good if it ended by itself, is not empty, has none of the model's markup in its text, calls only declared
+  tools with arguments their schemas allow, and does not make the calls just made again. Whether it was *right* is not
+  judged.
+- Each request is replayed with the conversation as recorded, so one bad reply does not spoil the next. No tool is
+  run.
+- To compare two models or builds, replay one record against each with `--greedy` (`--model` asks for another model
+  than the recorded one).
 
 ## With no card
 
-`tt-serve-scripted` is this server with written replies in place of a model, to try a client or a
-protocol: `cargo run -p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3b --script replies.json` (`--help` has the format).
+`tt-serve-scripted` is this server with written replies in place of a model, to try a client or a protocol: `cargo run
+-p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3b --script replies.json` (`--help` has the format).
 
 ## What it serves
 
-| Model | Cards | Default context |
-|---|---|---|
-| `smollm2-1.7b-instruct` | one, or two (`tp:0,1`, 32-token prompt chunks) | 4,096 |
-| `qwen3.5-4b` | one | 4,096 |
-| `inkling-2-mini` | two (`tp:0,1`, BFP8 experts, 8-token chunks); one only with `--experts bfp4` | 2,048 |
-| `qwen4-35b-a3b` | two, half the layers on each (`pipeline:0,1`, its default and only topology; prompt chunks of 64, 256 and 1,024 tokens, past a context of 24,576 of 1,024 alone) | 9,216 |
-| `muse-glimmer-1.5` | two (`tp:0,1`, BFP8, four slots, prompt chunks of 128 and 960 tokens) | 262,144 |
+| Route | |
+|---|---|
+| `GET /health` | `ok`, once it listens |
+| `GET /metrics` | counts in Prometheus' format |
+| `GET /v1/models` | the model and its context (`max_model_len`) |
+| `POST /v1/chat/completions` | OpenAI's Chat Completions |
+| `POST /v1/completions` | a raw prompt, no chat template; 16 tokens unless asked |
+| `POST /v1/responses` | OpenAI's Responses; nothing is stored |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's Messages |
 
-**Qwen4's thinking** is on by default at its template's `high` effort. `"reasoning_effort"` takes
-`xhigh`, `high`, `low` or `off`. Its model card
-recommends `temperature` 1.0, `top_p` 0.95, `top_k` 20 when thinking, and 0.7, 0.8, 20 when not, which the server
-applies; not the `presence_penalty` of 1.5 the card adds to the latter.
+- **Streaming:** `stream: true` sends server-sent events. A client that leaves cancels its request at the next token.
+- **Sampling:** `temperature` (0 is greedy), `top_p`, `top_k` (an extension), `seed`. What a request does not say is
+  what the model's makers suggest (`generation_config.json`, or Qwen4's model card: 1.0, 0.95, 20 when thinking, 0.7,
+  0.8, 20 when not), on every route but `/v1/completions`. The card draws, for ~1-5 ms more than a greedy token. The
+  host draws for Muse Glimmer and for Qwen4 with `--guess on`.
+- **Reasoning** comes back in `reasoning_content`, `reasoning` items or `thinking` blocks. The agents' APIs return it
+  in the opaque field those clients send again (base64, not encrypted). `reasoning_effort` takes OpenAI's and
+  Anthropic's names, `none` to `max`, as the nearest the model has:
 
-**Muse Glimmer's thinking**: `"reasoning_effort"` takes `low`, `medium`, `high` or `xhigh` (its template's default).
-`temperature` 1.0, `top_p` 0.95 and `top_k` 64 are its makers'.
+  | | |
+  |---|---|
+  | Qwen4 | `off`, `low`, `high` (its default), `xhigh` |
+  | Muse Glimmer | `low`, `medium`, `high`, `xhigh` (its default); it cannot be asked not to reason |
+  | Qwen3.5 | on, or off with `none` |
+  | Inkling | passed to its template as given |
 
-**Every model:** an effort named `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` is taken as the nearest the model has
-(`medium` is `high` on Qwen4, `none` is `low` on Muse Glimmer, Qwen3.5 only turns thinking on or off); any other
-name is a 400. What a request does not say of its sampler is what the model's makers suggest
-(`generation_config.json`, or Qwen4's model card), on every route but `/v1/completions`; `"top_p": 1` keeps every token.
-Control tokens written in a message, a tool's result or a tool are text: a file that holds `<|im_end|>` does not end a turn.
+  `chat_template_kwargs` reach the template too.
+- **Tools:** calls come back as `tool_calls`, a streamed call as one whole delta. An argument is given the type its
+  schema names. `parallel_tool_calls: false` ends the reply at its first call.
+- **A reply is held to its tools** (every model with tools): it can say what it likes, but call only a declared tool,
+  whole, with the arguments its schema asks for ([`src/grammar.rs`](src/grammar.rs)). A schema that cannot be kept to
+  asks for its arguments' types only, and is refused where the tool is `strict`. So a call can be asked for:
+  `tool_choice` `required` or a function by name, Anthropic's `any` and `tool`.
+- **JSON:** `response_format` (Responses: `text.format`; Messages: `output_config.format`) of `json_object` or
+  `json_schema` holds the text to it. The schema is not told to the model: say in the prompt what is wanted.
+- **Control tokens written in a message**, a tool's result or a tool are text: a file that holds `<|im_end|>` does not
+  end a turn.
+- **Refused by name** (400): `n` > 1, `logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and
+  `min_p` other than their neutral values, `tools`, a forced call or a JSON format for SmolLM2, image or audio parts
+  of a chat message, `echo`, `suffix`, `best_of`, several prompts, a prompt longer than the context, a sampler that
+  chooses nothing, an unknown effort, `previous_response_id`, tools the provider runs. Web search that OpenAI would
+  run is left out unasked. In Responses and Messages an image or a file becomes a line that says it was not shown, so
+  that a conversation that has one can go on. An unknown `model` is a 404.
 
-- **Routes:** `GET /health`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, and for agents
-  `POST /v1/responses` (OpenAI's Responses), `POST /v1/messages` and `/v1/messages/count_tokens` (Anthropic's);
-  `stream: true` sends server-sent events, ending in `data: [DONE]` for the first two; `usage` and `finish_reason`
-  (`stop`, `length`) as OpenAI's.
-- **Responses and Messages:** nothing is stored, so `previous_response_id` is refused. Reasoning is `reasoning` items
-  or `thinking` blocks, and comes back in the opaque field those clients return (base64, not encrypted). An image or a file in a message becomes a line that says
-  it was not shown. Web search that OpenAI would run is not declared to the model; other tools the provider runs are refused.
-- **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
-  A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
-  the replies beside it and does not stop them.
-- **Qwen4 answers two requests at once with `--slots 2`** (one by default): one runs on the first card while the other
-  runs on the second. At a context of 65,536 each got a token every 62-73 ms, where one alone gets one in 38-51. More
-  than two take turns. Each slot holds a whole context and its own traces, so the second card's memory bounds the
-  context: two slots of 131,072 positions run (59-71 ms a token each). A server whose slots do not fit says so as it starts.
-- **Every other model takes one request at a time**, queued.
-  A client that leaves a stream cancels its request at the next token.
-- **To stop it:** Ctrl-C or `SIGTERM` (`kill`, `systemctl stop`). It takes no new request, gives the replies under way 30 s
-  to finish (`--grace <seconds>`), then ends them with an error; a second signal ends them at once. It then closes the cards
-  and exits, which waits for the card call under way: a long prompt on a one-request model is one call, up to minutes. **Do not
-  `kill -9` it**, and give a supervisor a stop timeout that covers this: a process killed with its cards open can leave them needing a
-  reset. Stopped while a model loads, it exits after the step under way (a trace, a
-  tensor); Muse Glimmer's weights are read to their end first.
-- **If a card is lost the server exits** with an error (status 1), after failing every request it holds: an error of the
-  device stays until a new process attaches it. Run it under something that starts it again; it listens once its traces
-  are built.
-- **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the last
-  whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the new
-  message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps as many as the card memory
-  left over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). What the
-  cards drop is still in the host's memory, a quarter of what is available there by default (`--keep-host`), and comes back
-  without being read again. Send the earlier messages unchanged.
-- **Sampling:** `temperature`, `top_p`, `top_k` (an extension), `seed`; `temperature: 0` is greedy.
-  The choice runs on the card and is captured as a trace after each step trace's first sampled
-  pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,
-  from every slot's logits read back once any of them samples.
-- **An agent that goes round in a circle** (the same calls in a row, with the same results) is named in the log at 4 times, 8, 16 and so on, and
-  counted (`tt_serve_repeated_calls_total`). With `--same-calls <n>` its request is refused (400) from the n-th on, which ends the agent's run.
-- **Limits:** a reply without `max_tokens` ends at 32,768 tokens (`--reply`), on every route but `/v1/completions` (16). 32 requests may wait for their first
-  token (`--queue`); one more is a 429 with `retry-after`. A reply that repeats the same up to 256 tokens exactly, 8 times over and for at
-  least 2,048 tokens, is ended there as one of full length (`length`).
-- **What it is doing:** a line on standard error as each request ends (how, tokens in and out, seconds to the first, milliseconds
-  a token; never its text), and `GET /metrics` in Prometheus' format. `tt_serve_silent_seconds` grows while the
-  engine sends nothing with requests to serve: a long prompt, or a hang.
-- **Reasoning** goes to `reasoning_content` (Qwen3.5's and Qwen4's `<think>`, Inkling's thinking parts);
-  `chat_template_kwargs` and `reasoning_effort` reach the template.
-- **Tool calls:** `tools` declares functions as OpenAI's API does, and a reply's calls come back as `tool_calls`, with
-  `finish_reason: "tool_calls"`; streamed, each call is one whole delta once the model has written it. Served for every
-  model but SmolLM2 (it was not trained on a format), each in its own markup (`src/tools/`, one small module a format).
-  An argument is given the type its schema names: `123` for a `string` parameter stays `"123"`.
-  `parallel_tool_calls: false` ends the reply at its first call.
-- **A reply is held to its tools** (every model with tools): it can say what it likes, but a call only of a
-  declared tool, whole, with the arguments its schema asks for (`src/grammar.rs`). A schema that cannot be kept to asks for its
-  arguments' types only, and is refused where the tool is `strict`. So a call can be asked for: `tool_choice` `required` or a function by
-  name (one call of it), Anthropic's `any` and `tool`. The model may reason first.
-- **JSON:** `response_format` (Responses: `text.format`; Messages: `output_config.format`) of `json_object` or `json_schema`
-  holds the reply's text to it. The schema is not told to the model: say in the prompt what is wanted.
-- **Refused by name** (400, OpenAI's error shape): `n` > 1, `logprobs`, `presence_penalty`,
-  `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral values, a
-  `tool_choice` that forces a call or a `response_format` other than text for SmolLM2, `tools` for it, image or audio parts, `echo`, `suffix`, `best_of`, several prompts, a prompt longer
-  than the context, a sampler that chooses nothing. An unknown `model` is 404.
+## Slots, conversations and limits
 
-## Modules
+- **Slots.** A prompt is read a chunk at a time between the others' tokens. Two of those turns never run without a
+  step between them while anyone decodes, and `--decode-share` sets how much time the steps get. More requests than
+  slots wait their turn, first come, first served.
+  - Muse Glimmer decodes its four slots in one step.
+  - Qwen4 with `--slots 2` has one request on each card in turn; more than two take turns. Each slot holds a whole
+    context and its own traces, so the second card's memory bounds the context: two slots of 131,072 positions run. A
+    server whose slots do not fit says so as it starts.
+- **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the
+  last whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the
+  new message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps as many as the card memory left
+  over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). Send
+  the earlier messages unchanged.
+- **What the cards drop comes back from the host's memory** without being read again. Every prompt's new chunks are
+  also copied there as they are read; `--keep-host` GB of room, by default a quarter of what is available.
+- **A prompt whose client has left is read no further.** What was read is kept, so the same prompt asked again goes on
+  from there.
+- **A reply that repeats itself**, the same up to 256 tokens 8 times over and for at least 2,048 tokens, is ended as
+  one of full length.
+- **An agent that goes round in a circle** (the same calls in a row with the same results) is named in the log at 4
+  times, 8, 16 and so on. With `--same-calls <n>` its request is refused from the n-th on, which ends the agent's run.
+- **What it is doing:** a line on standard error as each request ends (how, tokens in and out, seconds to the first,
+  milliseconds a token; never its text), and `/metrics`, each name after `tt_serve_`:
+
+  | Metric | |
+  |---|---|
+  | `requests_total{end=..}`, `refused_total`, `repeated_calls_total` | requests by how they ended (`left`: its client went), those the queue refused, circles found |
+  | `waiting`, `replying` | requests before and after their first token |
+  | `prompt_tokens_total`, `reply_tokens_total`, `reply_seconds_total` | |
+  | `first_token_seconds` | a histogram |
+  | `silent_seconds` | grows while the engine sends nothing with requests to serve: a long prompt, or a hang |
+
+## Code
 
 | Module | What it is |
 |---|---|
-| `text` | The checkpoint's tokenizer (`tokenizers`) and chat template (`minijinja`, rendered as `transformers` renders it), end ids and stop strings, a reply routed into content and reasoning by token id, an incremental detokenizer that never splits a character. |
-| `tools` | Tool calls: what OpenAI's API says of them (tools, schemas, a call), shared, and each model's markup as a `Format` (`qwen`, `inkling`, `glimmer`). To add a model's: its `Format`, and what opens a call in `Text::open`. |
-| `slots` | `SlotDecoder` and the loop: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them; a reply ends on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
-| `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
-| `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
-| `scripted` | Written replies in place of a model, in its own markup, with no card. |
-| `stuck` | An agent that makes the same calls again and again. |
-| `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
-| `record`, `score` | Requests and replies kept as files where asked, and how good a reply is. |
-| `service` | Options from a file, the API key, and what is missing to start. |
-| `switch` | Several models behind one address, one of them on the cards at a time. |
-| `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
-| `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |
+| `text` | Tokenizer, chat template (`minijinja`, rendered as `transformers` renders it), end ids and stop strings, a reply routed into content and reasoning, a detokenizer that never splits a character. A model's `Family` says how its replies are marked |
+| `tools` | Tool calls: what the APIs say of them, and each model's markup as a `Format` (`qwen`, `inkling`, `glimmer`) |
+| `grammar` | What a reply may say next (`Rules`): checked a token at a time, and only a token that is refused is chosen again under a mask |
+| `slots` | `SlotDecoder` and the loop: prompts a chunk at a time, one step for every slot, the policy between them, resuming. Its header has the rules |
+| `engine` | `Job`, `Event`, `Decoder` (a generator of one sequence), and the adapters that give one, or a pipeline of several slots, to the loop |
+| `models` | `Model`, `EngineConfig` (checked before loading), and each model loaded as its benches load it, on an engine thread that owns the cards |
+| `api` | Router, Chat Completions and Completions; under it `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
+| `watch`, `stuck` | The log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
+| `record`, `score` | Requests and replies as files; how good a reply is |
+| `service`, `stop`, `switch` | Options from a file, the key, what is missing to start; signals; several models behind one address |
+| `scripted` | Written replies in place of a model, in its own markup |
+
+A handler holds a sender of the engine's queue. The engine's thread, and with it the cards, ends when the last one is
+gone, and the process waits for that: one that exits first takes its pinned memory from cards that may still be
+reading it.
+
+### Adding a model
+
+Pin its `tokenizer.json` and chat template beside its weights. Then add its `Model` variant with every default in
+`src/models.rs` (family, cards, context, chunks, trained length), its loading in `with_decoder` or `with_slots`, and
+its `Family` in `src/text.rs` if its replies are marked in a new way. For tools, a `Format` in `src/tools/`, what
+opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its chat template to the reference's ids
+(`reference/*.py`, `tests/text_against_huggingface.rs`) and give it a gate in `silicon_serve`.
 
 ## Tests
 
-- `tests/text_against_huggingface.rs`: prompt-set messages rendered and tokenised to HuggingFace's ids,
-  replies routed by field, Qwen's thinking switch (needs `--features weights` and the fetched files).
-  Qwen4's ids are its own chat encoder's, in `tests/qwen4_chat_ids.json`, written by
-  `uv run crates/tt-serve/reference/qwen4_chat.py`.
-- `tests/http_api.rs`: the API and the loop over a canned decoder (no card).
-- `tests/clients.rs`: the Codex, Claude Code and opencode installed here, each reading a file through a tool call,
-  on three models' markup (no card; `cargo test -p tt-serve --test clients -- --ignored --nocapture`).
-- `slots`' and `engine`'s own tests: the loop over scripted decoders and a clock (no card).
-- Silicon, in `tt-tests` (`tests/silicon_serve.rs`): SmolLM2-1.7B on card 0 (`SMOKE`), the 1.7B on two
-  cards (sampled choices bit for bit the one-card oracle's), Inkling 2 Mini on two cards, Qwen4-35B-A3B as a
-  pipeline over two; each also checks the captured sampled choices against the same choices run eagerly.
+| Where | What |
+|---|---|
+| `tests/http_api.rs`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
+| `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
+| `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
+| `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |
+| `silicon_serve` in `tt-tests` | Each model but Qwen3.5 loaded, traced and asked over the engine, with sampled choices checked against the same choices run eagerly |
 
 ```bash
 cargo test -p tt-serve --features weights
 cargo xtask silicon --release --device 0 --filter silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card
-# the two-card gates open cards 0 and 1 whatever --device says; run them alone on the host
+# these open cards 0 and 1 whatever --device says; run them alone on the host
 cargo xtask silicon --release --device 0 --filter silicon_serve::smollm2_serves_on_two_cards
-cargo xtask silicon --release --device 0 --timeout-secs 9000 --filter silicon_serve::inkling_serves_on_two_cards
+cargo xtask silicon --release --device 0 --filter silicon_serve::inkling_serves_on_two_cards
 cargo xtask silicon --release --device 0 --filter silicon_serve::qwen4_serves_on_two_cards
-cargo xtask silicon --release --device 0 --timeout-secs 7200 --filter silicon_serve::glimmer_serves_four_users_on_two_cards
+cargo xtask silicon --release --device 0 --filter silicon_serve::glimmer_serves_four_users_on_two_cards
 ```

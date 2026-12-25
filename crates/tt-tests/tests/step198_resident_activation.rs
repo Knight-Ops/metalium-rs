@@ -1,4 +1,4 @@
-//! B1 of `docs/completed-plans/decode-step-bandwidth.md`: a GDDR matmul's later blocks on a unit do not
+//! `docs/guide/matmul.md`: a GDDR matmul's later blocks on a unit do not
 //! read `A` again (`tt_isa::dm::record::GATHER_A_RESIDENT`). With `K` whole under one staging,
 //! `A` sits at the same slots for every block, so a unit whose previous block of the op read the
 //! same `A` rows reads only `B`. A decode step's `gate|up` (272 blocks on 120 units) and its head
@@ -55,7 +55,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -75,7 +75,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {

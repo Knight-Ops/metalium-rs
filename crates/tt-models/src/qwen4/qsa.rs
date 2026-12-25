@@ -3,7 +3,7 @@
 //! [`Qwen4Config::indexer_compress`] tokens, plus the tokens after its last complete group.
 //!
 //! What `transformers`' `Qwen4ExpTextQSAIndexer` computes, for a query at visible count `c`
-//! (`docs/plans/qwen4-35b-a3b.md` Phase 6):
+//! (`docs/guide/attention.md`):
 //!
 //! - `q`: the query's rows of `index_qk_proj` (`heads` of `dim`), each normed (`q_layernorm`,
 //!   `1 + w`) and rotated at the query's position (the attention's partial RoPE, its first

@@ -46,20 +46,17 @@ pub const IMAGES: Region = Region {
 /// for every core but B). The slots are what T0..T2's default reset PCs would
 /// leave -- 16 KiB each, of which the images used about half -- and the space
 /// they free goes to B's mover ([`dm::IMAGE_MAX`]), which cannot be moved: its
-/// entry point is L1 offset 0. 7,168 bytes each since 2026-11-06 (9,600 from
-/// 2026-11-04, 10 KiB before): the production role images leave guarded runs out
-/// (`tt_firmware::corpus::run_guarded_role`, the probe images `guarded_t0..2`), so
-/// the largest is 6,496 bytes (a `profile` one) and B's mover took the 7,296
-/// bytes the three slots gave up. `cargo xtask fw-size` prints each image's room.
+/// entry point is L1 offset 0. The production role images leave guarded runs out
+/// (`tt_firmware::corpus::run_guarded_role`, the probe images `guarded_t0..2`).
+/// `cargo xtask fw-size` prints each image's size and room.
 /// The link scripts of B and the role images are generated from these constants
 /// (`crates/tt-firmware/build.rs`).
 pub mod roles {
     use crate::tensix::Core;
 
-    /// One role image's slot. In a `profile` build 64 bytes less, which gives B's mover the 192 its
-    /// stamping needs; the largest role image there is T1's, 6,916 bytes of the 7,104, so 188 are
-    /// left. Host and firmware take it from here, so an image's load address is always the one it was
-    /// linked at, and an image that outgrows its slot does not link.
+    /// One role image's slot, the same in every build. Host and firmware take it from here, so an
+    /// image's load address is always the one it was linked at, and an image that outgrows its slot
+    /// does not link.
     pub const SLOT: u64 = 0x1E00;
     /// The boundary where NC's 8-byte jump stub sits (`0x1_2000..0x1_2008`).
     pub const END: u64 = Core::NC.default_reset_pc() as u64;
@@ -91,8 +88,8 @@ pub const DATA: Region = Region {
 };
 
 /// What the mailboxes left when they were packed above the program slots
-/// (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, "Room for a second job's `B`",
-/// M2): L1 between [`DATA`] and [`PROGRAMS`] that only a trace's capture plans
+/// (`docs/guide/l1-residency.md`):
+/// L1 between [`DATA`] and [`PROGRAMS`] that only a trace's capture plans
 /// into, with the program slots ([`TRACE_ARENA`]). Ops outside a capture never
 /// see it, so their layouts, block widths and run lengths are sized from
 /// [`DATA`] alone.

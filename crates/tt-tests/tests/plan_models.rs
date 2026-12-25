@@ -51,8 +51,8 @@ fn traces_of<M: tt_models::generate::FixedShapeDecoder<B>, B: TracedBackend>(
 
 /// [`finish_plan`]; with `held`, also the same build by the residency fit alone
 /// (`residency::probe_put_back`), to whose estimate every trace is held: bytes spared are not time,
-/// and a plan that spares more can be slower (`docs/completed-plans/planned-l1-residency.md`, "The
-/// put-back").
+/// and a plan that spares more can be slower (see
+/// `docs/guide/l1-residency.md`).
 fn finish_plan_held<'m, M: tt_models::generate::FixedShapeDecoder<B> + 'm, B: TracedBackend>(
     bench: &str,
     held: bool,
@@ -278,7 +278,7 @@ fn qwen4_pipeline_generation() {
 /// back into a card's caches than one does: a call of `step_slots` runs a pass of each through a stage, so at
 /// most what a round of one alone, two calls, puts back. Slots whose traces hold a program at different places
 /// put it back at every turn, 10-13 MB a call on the second card where one capture was refused as scattered
-/// (`docs/plans/layer-pipeline.md`). `TT_QWEN4_LAYERS` (default 4), `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`; the
+/// (`docs/guide/multi-card.md`). `TT_QWEN4_LAYERS` (default 4), `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`; the
 /// whole model fills the caches as the cards do only with their block choices (`TT_BLOCK_CHOICES`).
 #[test]
 #[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored qwen4_slots"]
@@ -505,7 +505,7 @@ fn inkling_on(held: bool) {
     });
 }
 
-/// What an eager prefill chunk costs the host, by stage (`docs/plans/trace-records.md` §6, option A):
+/// What an eager prefill chunk costs the host, by stage (`docs/learnings/failed-approaches.md`):
 /// Inkling 2 Mini as `inkling_traced_generation` loads it, then `TT_EAGER_PASSES` (default 3) eager
 /// chunks of `TT_GEN_CHUNKS`'s first size (default 512) over a `TT_GEN_MAX_LEN` cache (default
 /// 1,024), each synced. Prints each pass's wall time and the session's host stages
