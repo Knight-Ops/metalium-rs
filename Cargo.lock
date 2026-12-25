@@ -5157,6 +5157,7 @@ name = "tt-serve"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "burn",
  "burn-tt",
  "http-body-util",

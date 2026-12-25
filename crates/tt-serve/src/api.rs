@@ -32,6 +32,10 @@ use crate::stop::{Phase, Stop};
 use crate::text::{Delta, Reply, StopStrings, Text};
 use crate::tools::ToolCall;
 
+mod messages;
+mod reply;
+mod responses;
+
 /// How long clients have to read how their replies ended, once the engine has or they were cut.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 
@@ -128,6 +132,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(responses::create))
+        .route("/v1/messages", post(messages::create))
+        .route("/v1/messages/count_tokens", post(messages::count_tokens))
         .layer(body)
         .with_state(state)
 }
@@ -243,8 +250,8 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-/// What both endpoints take in common.
-#[derive(Deserialize)]
+/// What the endpoints take in common.
+#[derive(Default, Deserialize)]
 struct Common {
     model: String,
     #[serde(default)]
@@ -451,6 +458,8 @@ struct Progress<'t> {
     reply: Reply<'t>,
     stops: StopStrings,
     completion_tokens: usize,
+    /// Those of them that were reasoning.
+    reasoning_tokens: usize,
     one_call: bool,
     /// The reply has called a tool.
     called: bool,
@@ -471,6 +480,7 @@ impl<'t> Progress<'t> {
             },
             stops: StopStrings::new(settings.stops.clone()),
             completion_tokens: 0,
+            reasoning_tokens: 0,
             one_call: settings.one_call,
             called: false,
         }
@@ -480,6 +490,7 @@ impl<'t> Progress<'t> {
         match event {
             Some(Event::Token(id)) => {
                 self.completion_tokens += 1;
+                self.reasoning_tokens += usize::from(self.reply.in_reasoning());
                 let mut d = match self.reply.push(id) {
                     Ok(d) => d,
                     Err(e) => return Step::Failed(e.to_string()),

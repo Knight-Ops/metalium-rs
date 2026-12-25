@@ -556,6 +556,33 @@ impl Text {
         self.chat_ids_with(messages, &[], vars)
     }
 
+    /// Ask for the reasoning effort `effort` in `vars`, as the nearest the model has: clients that know
+    /// nothing of the model send OpenAI's and Anthropic's names, `none` to `max`. A name that is none
+    /// of theirs is passed as it is, for the template to refuse.
+    pub fn set_effort(&self, effort: &Json, vars: &mut Map<String, Json>) {
+        const NAMES: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let known = NAMES.iter().position(|&n| effort == n);
+        let nearest = |of: [&str; 7]| known.map_or_else(|| effort.clone(), |i| of[i].into());
+        let (name, value) = match self.family {
+            // It has no reasoning.
+            Family::Plain => return,
+            // It reasons or does not.
+            Family::Think => ("enable_thinking", Json::Bool(effort != "none")),
+            // `high` is its template's own default.
+            Family::ThinkLiteral => (
+                "reasoning_effort",
+                nearest(["off", "low", "low", "high", "high", "xhigh", "xhigh"]),
+            ),
+            Family::Channels => ("reasoning_effort", effort.clone()),
+            // It cannot be asked not to reason.
+            Family::Recipients => (
+                "reasoning_effort",
+                nearest(["low", "low", "low", "medium", "high", "xhigh", "xhigh"]),
+            ),
+        };
+        vars.insert(name.into(), value);
+    }
+
     /// Whether tools can be declared to the model, and its calls of them read.
     pub fn serves_tools(&self) -> bool {
         tools::format(self.family).is_some()
@@ -605,6 +632,26 @@ impl Text {
             ids.extend_from_slice(part.map_err(|e| err(format!("tokenizing: {e}")))?.get_ids());
         }
         Ok(ids)
+    }
+
+    /// The ids a model would write to say `message`, an assistant's, after `messages`: what the
+    /// template puts between that prompt and the token that ends the turn, which is left out. For a
+    /// reply that no model makes (a test's).
+    pub fn reply_ids(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+        vars: &Map<String, Json>,
+        message: &Json,
+    ) -> Result<Vec<u32>, TextError> {
+        let prompt = self.chat_ids_with(messages, tools, vars)?;
+        let said = [messages, std::slice::from_ref(message)].concat();
+        let said = self.chat_ids_with(&said, tools, vars)?;
+        let reply = said.strip_prefix(&prompt[..]).ok_or_else(|| {
+            err("the template writes an earlier reply otherwise than its prompt begins one")
+        })?;
+        let end = reply.iter().position(|t| self.stops.contains(t));
+        Ok(reply[..end.unwrap_or(reply.len())].to_vec())
     }
 
     /// `text`'s ids, special tokens written in it recognised, none added (the chat template writes
@@ -807,6 +854,11 @@ pub struct Reply<'t> {
 }
 
 impl Reply<'_> {
+    /// Whether the next token goes on with, or ends, the model's reasoning.
+    pub fn in_reasoning(&self) -> bool {
+        self.channel == Channel::Reasoning
+    }
+
     fn emit(&mut self, mut s: String, d: &mut Delta) {
         if self.joint
             && !s.is_empty()
@@ -950,6 +1002,7 @@ impl Reply<'_> {
 pub struct StopStrings {
     stops: Vec<String>,
     held: String,
+    hit: Option<String>,
 }
 
 impl StopStrings {
@@ -957,13 +1010,24 @@ impl StopStrings {
         StopStrings {
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             held: String::new(),
+            hit: None,
         }
+    }
+
+    /// The stop string that ended the reply, if one has.
+    pub fn hit(&self) -> Option<&str> {
+        self.hit.as_deref()
     }
 
     /// The text that can be given out after `s`, and whether a stop string ended the reply.
     pub fn push(&mut self, s: &str) -> (String, bool) {
         self.held.push_str(s);
-        if let Some(at) = self.stops.iter().filter_map(|t| self.held.find(t)).min() {
+        let found = self
+            .stops
+            .iter()
+            .filter_map(|t| Some((self.held.find(t)?, t)));
+        if let Some((at, t)) = found.min_by_key(|&(at, _)| at) {
+            self.hit = Some(t.clone());
             let out = self.held[..at].to_owned();
             self.held.clear();
             return (out, true);

@@ -28,6 +28,42 @@ traces before it listens: about 2 minutes for SmolLM2-1.7B, about 15 for Inkling
 about 9 to 12 for Qwen4-35B-A3B, about 25 for Muse Glimmer 1.5 at its default 256k (it is much
 less at a shorter `--context`).
 
+## Agents
+
+An agent's first message is long: 8,800 to 10,000 tokens of instructions and tools from Codex, 16,000 to 20,000 from
+Claude Code and opencode (measured 2026-12-25 with each model's tokenizer). Give the server `--context 128k`, and tell the
+client the same number. Inkling 2 Mini's 2,048 positions hold none of them. A second turn reads only what is new.
+
+**Codex** (`~/.codex/config.toml`), over `/v1/responses`:
+
+```toml
+model = "qwen4-35b-a3b"
+model_provider = "tt"
+model_context_window = 131072
+[model_providers.tt]
+name = "tt"
+base_url = "http://127.0.0.1:8000/v1"
+wire_api = "responses"
+```
+
+**Claude Code**, over `/v1/messages` (Anthropic does not support it with other models than Claude):
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=none ANTHROPIC_MODEL=qwen4-35b-a3b \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
+```
+
+**opencode** (`opencode.json`), over `/v1/chat/completions`:
+
+```json
+{"model": "tt/qwen4-35b-a3b", "provider": {"tt": {"npm": "@ai-sdk/openai-compatible", "name": "tt",
+  "options": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "none"},
+  "models": {"qwen4-35b-a3b": {"name": "Qwen4", "limit": {"context": 131072, "output": 16384}}}}}}
+```
+
+**With no card:** `tt-serve-scripted` is this server with written replies in place of a model, to try a client or a
+protocol: `cargo run -p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3b --script replies.json` (`--help` has the format).
+
 ## What it serves
 
 | Model | Cards | Default context |
@@ -47,9 +83,14 @@ writes `<|im_end|>` sends those characters.
 **Muse Glimmer's thinking**: `"reasoning_effort"` takes `low`, `medium`, `high` or `xhigh` (its template's default).
 Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the server does not apply these by itself.
 
-- **Routes:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`;
-  `stream: true` sends server-sent events ending in `data: [DONE]`; `usage` and `finish_reason`
+- **Routes:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, and for agents
+  `POST /v1/responses` (OpenAI's Responses), `POST /v1/messages` and `/v1/messages/count_tokens` (Anthropic's);
+  `stream: true` sends server-sent events, ending in `data: [DONE]` for the first two; `usage` and `finish_reason`
   (`stop`, `length`) as OpenAI's.
+- **Responses and Messages:** nothing is stored, so `previous_response_id` is refused. Reasoning is `reasoning` items
+  or `thinking` blocks, and comes back in the opaque field those clients return (base64, not encrypted). An effort the
+  model lacks becomes its nearest (`medium` is `high` on Qwen4). An image or a file in a message becomes a line that says
+  it was not shown. Web search that OpenAI would run is not declared to the model; other tools the provider runs are refused.
 - **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
   A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
   the replies beside it and does not stop them. **Every other model takes one request at a time**, queued.
@@ -94,8 +135,9 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
 | `slots` | `SlotDecoder` and the loop: prompts through a staging cache a chunk at a time, one step for every slot, the policy between them; a reply ends on an end id, a stop string, `max_tokens`, the cache's end or a closed receiver. |
 | `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
+| `scripted` | Written replies in place of a model, in its own markup, with no card. |
 | `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
-| `api` | The axum router, OpenAI's request and response types, server-sent events. |
+| `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |
 
 ## Tests
 
@@ -104,6 +146,8 @@ Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the serve
   Qwen4's ids are its own chat encoder's, in `tests/qwen4_chat_ids.json`, written by
   `uv run crates/tt-serve/reference/qwen4_chat.py`.
 - `tests/http_api.rs`: the API and the loop over a canned decoder (no card).
+- `tests/clients.rs`: the Codex, Claude Code and opencode installed here, each reading a file through a tool call,
+  on three models' markup (no card; `cargo test -p tt-serve --test clients -- --ignored --nocapture`).
 - `slots`' and `engine`'s own tests: the loop over scripted decoders and a clock (no card).
 - Silicon, in `tt-tests` (`tests/silicon_serve.rs`): SmolLM2-1.7B on card 0 (`SMOKE`), the 1.7B on two
   cards (sampled choices bit for bit the one-card oracle's), Inkling 2 Mini on two cards, Qwen4-35B-A3B as a
