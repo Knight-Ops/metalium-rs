@@ -3,7 +3,7 @@
 //!
 //! `expand` repeats such an axis through `[1, rows]`: past 2,097,152 rows the copy was refused
 //! ("descriptor refused before submission (code 2)", seen at the next download), the nearest
-//! upsampling of MOSS-Image's VAE from `[1, 384, 64, 64]` on (`new-architectures.md`). It now goes
+//! upsampling of MOSS-Image's VAE from `[1, 384, 64, 64]` on (`tt_models::moss_image`). It now goes
 //! in chunks, joined by one row gather. What is claimed: the expand runs on the card and every
 //! element is its source's, on both sides of the limit. Silicon only: 3.1 million rows are a
 //! model's tensor, not a simulator's.

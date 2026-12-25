@@ -1,4 +1,4 @@
-//! F2's third bench (`docs/plans/tensor-parallelism.md` T1/T3): the gather a
+//! F2's third bench (`docs/guide/multi-card.md`): the gather a
 //! split decode step pays, as the step will pay it -- a session on every tile
 //! of each card ([`tt_kernels::mesh::Mesh`]), one exchange op on each card
 //! (`CREDIT` the sending E1, `WAIT_CREDIT` the other card's half, its barrier),

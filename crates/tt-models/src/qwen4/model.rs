@@ -113,8 +113,8 @@ pub struct Qwen4<B: Backend> {
     #[module(skip)]
     pub(super) numerics: Option<burn_tt::Numerics>,
     /// The DeltaNets' rule for a chunk of 32 rows or more chunkwise, in blocks of 32
-    /// (`qwen35::delta_rule_blocks`: the performance contract's prefill, compute-bound-prefill.md
-    /// Q3; set with it, on the card's model and on flex's emulation of it), else a token at a time.
+    /// (`qwen35::delta_rule_blocks`: the performance contract's prefill;
+    /// set with it, on the card's model and on flex's emulation of it), else a token at a time.
     #[module(skip)]
     pub(super) delta_blocks: bool,
     /// The shortest cache laid by the blocks its attention chooses ([`BLOCKS_FROM`]).
@@ -132,7 +132,7 @@ pub struct Qwen4<B: Backend> {
 /// The shortest cache whose prompt chunks read each query's chosen blocks alone
 /// (`burn_tt::attention_chosen`); a shorter one's read the whole cache under a mask. The first costs
 /// a chunk nearly the same at any length, the second grows with the cache. Measured on four layers
-/// (docs/learnings/sparse-attention.md).
+/// (`docs/guide/attention.md`).
 pub const BLOCKS_FROM: usize = 16_384;
 
 /// The experts' layout of a whole model: two halves, each closed by a zero block, or plain.
@@ -972,7 +972,7 @@ pub struct Qwen4Cache<B: Backend> {
     index_layers: usize,
     /// Each attention layer's indexer group keys, with `index_keys`: `[1, 1, max_len / compress,
     /// indexer_dim]` F32, group `g`'s at row `g` ([`QsaIndexer::pool`]'s,
-    /// `docs/plans/qwen4-loop.md` 6.12). The pass that writes a group's last row writes the group
+    /// `docs/guide/attention.md`). The pass that writes a group's last row writes the group
     /// whole; until then it holds a partial or stale key no query reads.
     pooled: Vec<Tensor<B, 4>>,
     ple: Option<Tensor<B, 4>>,

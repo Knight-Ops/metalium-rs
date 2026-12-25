@@ -1,5 +1,5 @@
 //! A row's argmax as one native op (`Session::argmax_row`, `tt_kernels::sfpu::select`;
-//! decode-to-bandwidth Phase 7): a decode step's next token chosen on the card, its logits never
+//! `docs/guide/kernel-fusion.md`): a decode step's next token chosen on the card, its logits never
 //! downloaded. burn-tt's `float_argmax` and `float_argmin` take it for one row along its last
 //! dimension; the composition of predicates, masks and reductions took ~9 ms for 49,152 logits
 //! on card 0 (`silicon_probe_sampling`).
@@ -19,7 +19,7 @@
 //!   sides of a level's boundary: the first. The simulator runs the narrowest row that folds
 //!   (65,601 columns, one level); silicon the vocabularies too.
 //!
-//! - **A batch's rows at once** (W3, `docs/plans/batched-decode.md`): `[n, cols]` for `n` up to 32
+//! - **A batch's rows at once** (`crates/tt-models/README.md`): `[n, cols]` for `n` up to 32
 //!   (one tile row) is one op too, each row's index its own row's choice, the composition's and
 //!   the host's: 2, 5 and 32 rows, each row a different one of the cases above, and rows wide
 //!   enough to fold in levels.

@@ -1,4 +1,4 @@
-//! Element-wise ops as SFPU programs (`hardware-coverage.md` S1): the
+//! Element-wise ops as SFPU programs (`isa-coverage.md` S1): the
 //! `crate::kind` ops, bit for bit `burn-flex`'s, and `kind_sfpu`'s beyond them.
 //!
 //! Each program reads its operands from the kernel's rows
@@ -36,7 +36,7 @@ pub mod kind_sfpu {
     pub const EXP: u32 = 0x103;
     /// `ln a` (`log_program`).
     pub const LOG: u32 = 0x104;
-    /// `!a` of a `Bool` tensor (`hardware-coverage.md` D3).
+    /// `!a` of a `Bool` tensor (`isa-coverage.md` D3).
     pub const BOOL_NOT: u32 = 0x105;
     /// `a && b`, `Bool`.
     pub const BOOL_AND: u32 = 0x106;
@@ -252,7 +252,7 @@ pub mod kind_sfpu {
     /// `c + (a + b)`: `ADD` then `ADD(c, sum)`, in one pass, two roundings -- bit for bit the two
     /// ops (the first sum is an `SFPMAD` result, flushed, so its FP32 store would keep no
     /// denormal). A row-parallel product's halves summed into the residual (`a`, `b` the two
-    /// cards' partials, `c` the residual: `docs/plans/tensor-parallelism.md` T4 item 16 (b)).
+    /// cards' partials, `c` the residual: `docs/guide/multi-card.md`).
     pub const ADD_ADD: u32 = 0x1f6;
     /// End of the original contiguous activation range. Additional kinds
     /// occupy the documented integer, rounding and index ranges below.
@@ -354,7 +354,7 @@ pub fn elems(kind: u32) -> Sig {
 
 /// Whether `kind` gives the host's bits exactly or an approximation held to a
 /// derived bound -- which decides whether burn-tt's exact mode may run it on
-/// the device (`burn-backend-parity.md` 4.3a).
+/// the device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Accuracy {
     /// Flex's bits, every input.

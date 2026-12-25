@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md Phase 8, Step 5: in a capture, the units a one-row product with a packed
+//! `docs/guide/matmul.md`: in a capture, the units a one-row product with a packed
 //! `A` runs on read their first job's `B` ahead, as soon as the last such product is done and under
 //! the ops between (`Session::set_busy_prefetch`, `tensor::BUSY_PREFETCH`). The list is queued with
 //! the product, and the capture moves it back in the unit's stream to just after the last product;
@@ -284,7 +284,7 @@ fn a_few_rows_products_read_two_chunks_of_their_b_under_the_ops_before_it() {
     run(pull);
 }
 
-/// F4a.2 (`docs/completed-plans/dataflow-compiler.md`): with `Session::set_read_ahead_early`, a unit's list
+/// Read-ahead moved early (`docs/learnings/performance-log.md`): with `Session::set_read_ahead_early`, a unit's list
 /// moves on to just before its arrival at the barrier of the product before, so it reads the next
 /// product's `B` as soon as its own share is done. The claims: the same bits, fresh and replayed;
 /// and on each of units 0-3 the last product's list (the middle one runs four jobs pipelined and
@@ -413,7 +413,7 @@ fn captured_idle<T: tt_device::Transport>(
     (runs, ops)
 }
 
-/// F4a.2's idle units (`docs/completed-plans/dataflow-compiler.md`): a unit idle since its own anchor
+/// The same for idle units (off: `docs/learnings/failed-approaches.md`): a unit idle since its own anchor
 /// product reads the next product's `B` with a pumped list (`record::GATHER_PREFETCH`, the job's
 /// gather ending with `WAIT_PREFETCH`), which `Session::set_idle_ahead_early` moves to just before
 /// the unit's arrival at the anchor's barrier, so it reads in the anchor's tail without holding

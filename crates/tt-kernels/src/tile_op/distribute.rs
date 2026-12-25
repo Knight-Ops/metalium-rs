@@ -200,7 +200,7 @@ pub fn shared(
         return None;
     }
     // Sharing the second operand pairs member `m` of every group, so the groups are one size
-    // and the remainder sits out (`docs/completed-plans/dataflow-compiler.md` F4b.1).
+    // and the remainder sits out (`docs/guide/matmul.md`).
     let (base, extra) = match b_holders {
         Some(_) => (units / groups, 0),
         None => (units / groups, units % groups),
@@ -512,7 +512,7 @@ const RUN_FIXED_TRANSFERS: usize = 4;
 /// `[rows, 1]` column) over `rt x ct` tiles, each inside one tile row, so a run reads its row's
 /// one tile of that operand once (`kernel::Layout::b_once`), not once an output tile: on a long
 /// softmax row that read was half the op's bytes, 120 units reading 64 small tiles
-/// (`docs/plans/long-context.md`, "Long-prompt softmax passes"). Each row is cut in `s` runs of
+/// (`docs/guide/attention.md`). Each row is cut in `s` runs of
 /// at most `max` tiles, as even as integer division allows. The runs are dealt `j % units`, so an
 /// op takes as long as its busiest unit: `[old, new, held]` are the tiles a run moves for each of
 /// its items in `old`'s runs (the ones it would replace: every operand in and every result out;

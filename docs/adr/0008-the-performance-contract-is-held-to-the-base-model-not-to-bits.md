@@ -7,7 +7,7 @@ affected_paths:
   - "AGENTS.md"
   - "docs/adr/0005-every-op-has-a-numeric-contract-schedules-choose-only-among-bit-equivalent-options.md"
   - "docs/adr/0006-two-numeric-contracts-reference-and-performance.md"
-  - "docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md"
+  - "docs/guide/mixture-of-experts.md"
 ---
 
 # 8. The performance contract is held to the base model's outputs, not to bit-exact operations

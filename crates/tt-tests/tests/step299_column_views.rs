@@ -1,4 +1,4 @@
-//! T4 step 1 of `docs/plans/tensor-parallelism.md`: column views of one-tile-row tensors
+//! For tensor parallelism (`docs/guide/multi-card.md`): column views of one-tile-row tensors
 //! ([`DramTensor::cols_view`]) and a product written into one ([`Session::matmul_dram_into`]).
 //! A product split along `N` over two cards writes each card's columns into its view of one
 //! whole-width tensor, and an exchange fills the other card's view (`step291`'s
@@ -17,7 +17,7 @@
 //! * the padding claims: making a view drops its parent's claim to undefined (it may be written),
 //!   the view starts with the parent's, and nothing written through a view raises the parent's;
 //! * one product whose columns go to several runs of a wider tensor
-//!   ([`Session::matmul_dram_into_runs`], T4 item 13a) is the product bit for bit there, in any run
+//!   ([`Session::matmul_dram_into_runs`]) is the product bit for bit there, in any run
 //!   order, a ragged last run too, the other columns untouched; runs it cannot write are refused;
 //! * what a view cannot name is refused by name: more than one tile row, columns off a tile, past
 //!   the end, a tensor laid by column, a product into a view of another shape or element.
@@ -473,7 +473,7 @@ fn padding_claims_and_refusals() {
     });
 }
 
-/// T4 item 13a: one product whose columns go to several runs of a wider tensor
+/// One product whose columns go to several runs of a wider tensor
 /// (`Session::matmul_dram_into_runs`), as a card of a split writes its `[q_c | k_c | v_c]` into the
 /// whole-width result: the product's columns `32..64` at 0, `0..32` at 64 and `64..n` at 128 to
 /// the end (ragged where `n` is), the rest a sentinel. Every case, fractions against the whole
@@ -597,7 +597,7 @@ fn a_product_into_runs_of_columns_is_the_product() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Megatron layout's arithmetic on one card (`docs/plans/tensor-parallelism.md` T4 item 14):
+// The Megatron layout's arithmetic on one card (`docs/guide/multi-card.md`):
 // a row-parallel product as two `K` halves, each from zero in the product's own order, added in
 // F32 (the first half first) and rounded once at the pack (`Session::matmul_dram_halves_as`, the
 // `TT_ROW_PARALLEL=halves` oracle; two cards run its pieces, `matmul_dram_half_into` and
@@ -933,8 +933,8 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The dense form of a row-parallel product's partial (`docs/plans/tensor-parallelism.md` T4 item
-// 15, lever 3): each tile's rows `0..m'` of faces 0 and 1 end to end (`Session::rows_to_dense`),
+// The dense form of a row-parallel product's partial:
+// each tile's rows `0..m'` of faces 0 and 1 end to end (`Session::rows_to_dense`),
 // and back (`Session::rows_from_dense`).
 
 /// Where the host's model of the dense form puts `[m, n]`'s value `(i, j)` in a `[32, 32 t]` view
@@ -1048,7 +1048,7 @@ fn the_dense_forms_refusals_are_named() {
     });
 }
 
-/// Item 16 (a) (T4): a `K` half's product whose rows are packed dense by the jobs that wrote them
+/// A `K` half's product whose rows are packed dense by the jobs that wrote them
 /// (`Session::matmul_dram_half_dense`) is the product and the plain pack bit for bit (the row form,
 /// and every live value of the dense form at the place the host's layout model names: 1 and 7
 /// rows, `N` 2,048 and 72, integers, the host's product), eager and captured, and after each of

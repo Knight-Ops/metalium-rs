@@ -2,7 +2,7 @@
 //! gathered into a short cache any attention then reads, a chunk's read by one op that gathers each
 //! row's on the unit that attends them (`burn_tt::attention_chosen`)
 //! (`docs/adr/0009-sparse-attention-gathers-its-chosen-keys.md`; how a model takes it up,
-//! `docs/learnings/sparse-attention.md`).
+//! `docs/guide/attention.md`).
 //!
 //! A model that attends sparsely scores its cache's blocks (of 2, 4, 8 or 16 positions) in its own
 //! way. The rest is here, and the same for all of them:

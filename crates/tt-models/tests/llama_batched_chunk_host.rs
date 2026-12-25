@@ -1,4 +1,4 @@
-//! Several prompts in one prefill chunk (`docs/plans/batched-decode.md`, W3), on burn-flex: a
+//! Several prompts in one prefill chunk (`crates/tt-models/README.md`), on burn-flex: a
 //! Llama's chunk over a batched cache (`[n, c]` tokens, every sequence from one start) is each
 //! sequence's batch-1 chunk, row for row. Its logits are each sequence's alone, and its keys and
 //! values land in each sequence's own block, bit for bit, in both cache layouts, through a first

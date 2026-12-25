@@ -1,6 +1,6 @@
 //! Attention for a few query rows a key/value head (a decode step's), as one op: each head's
 //! scores, softmax and product with its values computed on one unit, the intermediates kept in
-//! L1 (decode-to-bandwidth Phase 1).
+//! L1 (`docs/guide/attention.md`).
 //!
 //! Bit for bit the composition burn-tt's attention runs for the same operands, which is
 //! `Q K^T` (a batched product), the scale and mask (`SCALE_MASK_FILL`), the row maximum with
@@ -155,8 +155,8 @@ static PROBE_SKIP_GATHERS: std::sync::atomic::AtomicBool =
 
 /// Leave out every job's reads (its query rows, keys, mask and values), its kernels and writes
 /// kept, so a probe can time what the reads leave: the kernels run on whatever the slots hold and
-/// **the result is wrong**. For `silicon_probe_attention_rows` only (A2's bound,
-/// `docs/plans/batched-decode.md`).
+/// **the result is wrong**. For `silicon_probe_attention_rows` only (the bound of
+/// reading the next job's operands ahead, `docs/learnings/failed-approaches.md`).
 #[doc(hidden)]
 pub fn probe_skip_gathers(on: bool) {
     PROBE_SKIP_GATHERS.store(on, std::sync::atomic::Ordering::SeqCst);
@@ -168,7 +168,7 @@ static PROBE_SKIP_MASK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Leave out every job's read of the mask (its `READ_RUN` of `nt` tiles), everything else kept,
 /// so a probe can time what reading the mask once a job costs: the kernels add whatever the
 /// mask's slots hold and **the result is wrong**. For `silicon_probe_attention_rows` only
-/// (attention's read rate, `docs/plans/batched-decode.md`).
+/// (attention's read rate, `docs/guide/attention.md`).
 #[doc(hidden)]
 pub fn probe_skip_mask(on: bool) {
     PROBE_SKIP_MASK.store(on, std::sync::atomic::Ordering::SeqCst);
@@ -1231,7 +1231,7 @@ pub fn attention_rows(
 /// [`attention_rows`] with its result written into `into` where given (a tensor the caller holds,
 /// of `place.out`'s dims, F32): only the items' output rows are written, the rest of `into` left
 /// as it is. Tensor parallelism runs each card's key/value heads into its columns of one
-/// whole-width context this way (`docs/plans/tensor-parallelism.md` T4 v2). The work's `out` then
+/// whole-width context this way (`docs/guide/multi-card.md`). The work's `out` then
 /// owns none of `into`'s slots; no twin is made.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_rows_into(
@@ -1397,7 +1397,7 @@ pub fn attention_rows_into(
         // first, and only they read the mask. A unit's later jobs find it in the same slot (the
         // arena's base, `plan_slots`), which no job writes: the same bytes in the same place, so
         // the same bits, and `nt` tiles a unit rather than a job (attention's read rate,
-        // `docs/plans/batched-decode.md`: ~40 MB a layer at batch 32's Step(512)).
+        // `docs/guide/attention.md`: ~40 MB a layer at batch 32's Step(512)).
         let spread = job_units(units, deal.len());
         let mut jobs = Vec::with_capacity(deal.len());
         for (j, job) in deal.into_iter().enumerate() {

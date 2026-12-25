@@ -1,4 +1,4 @@
-//! PROBE (slice 8, delete after the decision): the partials op's programs on each unit's cache, at
+//! PROBE (`docs/guide/attention.md`): the partials op's programs on each unit's cache, at
 //! Inkling's decode (t 1, 3 rows a key/value head) and chunk (t 8, 24 rows) shapes.
 #![cfg(not(feature = "silicon"))]
 

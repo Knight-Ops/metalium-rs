@@ -1,4 +1,4 @@
-//! C2' of `docs/plans/inkling-loop.md`: **a row gather's padding rows zeroed and declared zero**
+//! (`docs/learnings/performance-log.md`) **A row gather's padding rows zeroed and declared zero**
 //! (`tt_kernels::tensor::gather_pad_zero`, on by default; `set_gather_pad_zero` for the A/B). A ragged row gather
 //! (`Session::gather_rows`: the stacked states of Inkling's attention residual mix, Qwen4's
 //! hyper-connections' read) left the rows past its last as the staging slot held them

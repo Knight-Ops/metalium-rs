@@ -4,7 +4,7 @@
 //! sigmoid **output gate** of its own projection; a SwiGLU MLP; zero-centred norms before and after
 //! both; logits scaled, then soft-capped. `meta-models/Muse-Glimmer-1.5-30B`
 //! ([`MUSE_GLIMMER_1_5`], 52 layers of width 6656) is the checkpoint the gates load; the code is
-//! the architecture's. docs/plans/muse-glimmer.md is the bring-up plan.
+//! the architecture's. How it runs on the cards: `glimmer/README.md`.
 //!
 //! The reference is HuggingFace `transformers`' `modeling_muse_glimmer.py` (5.24.1), and these are
 //! its details the configuration does not state:
@@ -35,7 +35,7 @@
 //!
 //! Attention never copies the keys and values to the query heads (16 query heads share each of the
 //! 2 key/value heads): each key/value head's query heads are folded into its rows
-//! ([`grouped_attention`]), as Llama's fixed-shape step does (docs/plans/muse-glimmer.md, G1).
+//! ([`grouped_attention`]), as Llama's fixed-shape step does.
 
 pub mod checkpoint;
 pub mod sharded;

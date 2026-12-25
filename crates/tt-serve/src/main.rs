@@ -353,7 +353,7 @@ fn run(args: Args) -> Result<(), String> {
         eprintln!(
             "tt-serve: note: the first sampled token after each decode length captures its choice \
              once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \
-             ~1-5 ms more than a greedy one (docs/plans/serving.md)"
+             ~1-5 ms more than a greedy one (crates/tt-serve/README.md)"
         );
     }
     if engine.ready.chooses_again {

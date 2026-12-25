@@ -31,7 +31,7 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
         test(&mut session);
@@ -52,7 +52,7 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
         test(&mut session);
@@ -472,7 +472,7 @@ fn firmware_configuration_is_fixed_and_rejected_during_capture() {
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
     });
