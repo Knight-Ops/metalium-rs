@@ -1,4 +1,4 @@
-//! T2 and T3 of `docs/plans/tensor-parallelism.md`, dual-chip simulator: a
+//! A mesh (`docs/guide/multi-card.md`), dual-chip simulator: a
 //! session on each card ([`tt_kernels::mesh::Mesh`]) and the exchange that
 //! joins an `N`-split product, driven by the cards (a `CREDIT` rings the
 //! sending E1, the receiving E1 signals a credit word a `WAIT_CREDIT` waits
@@ -710,7 +710,7 @@ fn each_card_runs_on_both_cards_in_card_order() {
     });
 }
 
-/// T4 step 2: an `N`-split product gathered into one whole-width tensor a card, each card's
+/// An `N`-split product gathered into one whole-width tensor a card, each card's
 /// half written into its column view (`Session::matmul_dram_into`) and the exchange sending that
 /// view into the same view on the other card (`Mesh::exchange_into` on views): no join op. Bit
 /// for bit the single card's product and the host's; a ragged split; the performance contract's
@@ -749,7 +749,7 @@ fn an_n_split_product_gathered_into_views_needs_no_join() {
     });
 }
 
-/// T4 step 2, as a decode step has it: a chain of split products, each gathered into views and
+/// As a decode step has it: a chain of split products, each gathered into views and
 /// read whole as the next product's `A`, in a mesh trace replayed with new inputs: every row the
 /// single card's chain, bit for bit.
 #[test]
@@ -855,6 +855,7 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
                 let got = mesh.card(c).download(&cur[c]).unwrap();
                 assert_eq!(bits(&got), bits(&x[c]), "card {c}");
             }
+            mesh.usable().unwrap();
             probe_stream(Some(4), Some(StreamFault::NoAdvance), 0);
             match mesh.replay(&trace) {
                 Err(MeshError::Stream { card, why }) => {
@@ -870,7 +871,9 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
                 );
             }
             probe_stream(None, None, 0);
-            // The senders stopped: a later replay is refused by name at once, not waited out.
+            // The senders stopped: a later replay is refused by name at once, not waited out, and
+            // who asks is told so.
+            assert!(matches!(mesh.usable(), Err(MeshError::Stopped { .. })));
             match mesh.replay(&trace) {
                 Err(MeshError::Stopped { why }) => assert!(why.contains("sent nothing"), "{why}"),
                 other => panic!("a replay after a failed stream: {other:?}"),

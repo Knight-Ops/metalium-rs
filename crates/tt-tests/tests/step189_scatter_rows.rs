@@ -3,8 +3,8 @@
 //!
 //! A traced decode step wrote its key and value into a fixed cache by expanding
 //! them to the cache's whole shape and a `mask_where`: a quarter of a
-//! SmolLM2-1.7B step (roadmap Track 2, item 6, step 6; `decode-length-cost.md`
-//! B3). `Session::scatter_rows` copies the table and NC's `SCATTER_ROWS` record
+//! SmolLM2-1.7B step (`docs/guide/attention.md`).
+//! `Session::scatter_rows` copies the table and NC's `SCATTER_ROWS` record
 //! writes each staged row at the row a resident index names: two 64-byte
 //! face-row writes a tile column, no mask over the table, no host address.
 //!

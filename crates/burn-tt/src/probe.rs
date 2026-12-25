@@ -1,5 +1,5 @@
-//! The free-op probe: a fusion family's bound, measured end to end (review G2.0,
-//! `docs/plans/kernel-ceiling-and-l2-graph.md`; the method of F6.0's `TT_PROBE_FREE`, made generic).
+//! The free-op probe: a fusion family's bound, measured end to end
+//! (`docs/guide/kernel-fusion.md`).
 //!
 //! With [`probe_free`] naming Burn op labels (the profile mode's: `float_add`, `tt_silu_mul`, ...),
 //! an element-wise op charged to one of them is not run. Its result is one of its own operands of

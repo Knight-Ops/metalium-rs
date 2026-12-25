@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use burn_tt::Topology;
 use tt_models::quant::Format;
-use tt_serve::api::{router, serve, AppState};
+use tt_serve::api::{open, router, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
@@ -44,12 +44,16 @@ OPTIONS:
                        context of 24k, where the others may not fit; glimmer 128,960)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
   --slots <n>          requests decoded at once, each with the whole context (muse-glimmer: 4;
-                       the other models serve one at a time)
+                       qwen4: 1, or more where the cards' memory holds a context each and one
+                       more; the other models serve one at a time)
   --decode-share <x>   the share of the cards' time replies keep while a prompt is read, 0 to 0.9
                        (0.5; with several slots)
   --keep <GB>          each card's memory for earlier conversations, so that several taking turns
                        each go on from their own (default: what is free, less 2 GB; 0: only the last
                        one; one request at a time and not `tp:`)
+  --keep-host <GB>     the host's memory for them as well, taken as they come: what the cards have no more
+                       room for comes back from there instead of being read again (default: a quarter
+                       of what is available at the start; 0: none; not `tp:`, nor muse-glimmer)
   --guess <on|off>     guess tokens with the model's own layer for it and check them several at a
                        time: the model's own choices in fewer passes, for 2 GB more on one card
                        (qwen4's default; only qwen4)
@@ -108,7 +112,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut chunks = None;
     let mut experts = Format::Bfp8;
     let mut slots = None;
-    let mut keep = None;
+    let (mut keep, mut keep_host) = (None, None);
     let mut guess = None;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
@@ -163,14 +167,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--decode-share {v}: 0 to 0.9"))?;
                 policy = Policy::new(share)?;
             }
-            "--keep" => {
+            "--keep" | "--keep-host" => {
                 let v = value()?;
                 let gb = v
                     .parse::<f64>()
                     .ok()
                     .filter(|gb| (0.0..=1024.0).contains(gb));
-                let gb = gb.ok_or_else(|| format!("--keep {v}: gigabytes a card"))?;
-                keep = Some((gb * 1e9) as u64);
+                let gb = gb.ok_or_else(|| format!("{a} {v}: gigabytes"))?;
+                let bytes = Some((gb * 1e9) as u64);
+                match a.as_str() {
+                    "--keep" => keep = bytes,
+                    _ => keep_host = bytes,
+                }
             }
             "--guess" => {
                 guess = Some(match value()?.as_str() {
@@ -232,6 +240,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         slots: slots.unwrap_or(model.default_slots()),
         policy,
         keep,
+        keep_host,
         guess: guess.unwrap_or(model.guesses()),
     }
     .with_whole_chunks();
@@ -283,6 +292,7 @@ fn nodes(cards: &Cards) -> Vec<u16> {
 
 fn run(args: Args) -> Result<(), String> {
     let model = args.config.model;
+    let slots = args.config.slots;
     // The text first: a missing tokenizer is found before minutes of loading.
     let text = Text::open(&model.dir(), model.family()).map_err(|e| {
         format!(
@@ -313,6 +323,8 @@ fn run(args: Args) -> Result<(), String> {
         args.config.max_len
     );
     let stop = Stop::on_signals(args.grace)?;
+    // Before the minutes of loading: an address in use is found now, and clients are told to wait.
+    let open = open(args.bind, stop.clone(), model.name())?;
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
             eprintln!("tt-serve: stopped before it served: {e}");
@@ -332,29 +344,34 @@ fn run(args: Args) -> Result<(), String> {
     );
     // Where that went, stage by stage and trace by trace.
     eprintln!("{}", burn_tt::startup::report());
-    if engine.ready.kept > 0 {
+    if engine.ready.kept + engine.ready.kept_host > 0 {
         eprintln!(
-            "tt-serve: room for {} tokens of earlier conversations on the cards",
-            engine.ready.kept
+            "tt-serve: room for {} tokens of earlier conversations on the cards, {} in the host's memory",
+            engine.ready.kept, engine.ready.kept_host
         );
     }
-    // Muse Glimmer's slots are sampled by the host, from logits read back.
-    if model != Model::MuseGlimmer1_5 {
+    // Several slots are sampled by the host, from logits read back.
+    if model != Model::MuseGlimmer1_5 && slots == 1 {
         eprintln!(
             "tt-serve: note: the first sampled token after each decode length captures its choice \
              once (~0.6 s on inkling-2-mini over two cards); after that a sampled token costs \
-             ~1-5 ms more than a greedy one (docs/plans/serving.md)"
+             ~1-5 ms more than a greedy one (crates/tt-serve/README.md)"
         );
+    }
+    if engine.ready.chooses_again {
+        // Made now, not while the first request waits.
+        text.grammars().transpose().map_err(|e| e.to_string())?;
     }
     let state = Arc::new(AppState {
         model: model.name().to_owned(),
         text,
         jobs: engine.jobs,
         max_len: engine.ready.max_len,
+        chooses_again: engine.ready.chooses_again,
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
-        stop: stop.clone(),
+        stop,
         watch: Watch::new(args.limits),
     });
     let mut routes = router(state);
@@ -368,7 +385,7 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(key) = args.key {
         routes = service::guarded(routes, key);
     }
-    serve(args.bind, routes, engine.thread, stop)
+    open.serve(routes, engine.thread)
 }
 
 #[cfg(test)]

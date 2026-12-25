@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md, `A` once a product: a one-row product over a long `K` packs its `A`
+//! `docs/guide/matmul.md`, `A` once a product: a one-row product over a long `K` packs its `A`
 //! (`tensor::pack_row`, `[1, K]` laid out `[K / 32, 32]`) and every unit reads `A` as `K / 1024`
 //! whole tiles, not `K / 32` thin reads an entry each. The kernel unpacks `K` tile `kk`'s faces
 //! from row `kk % 16` of the packed faces (`matmul::packed_a_pairs`), so `SrcB`'s row 0 holds the

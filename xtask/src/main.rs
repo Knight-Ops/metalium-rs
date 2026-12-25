@@ -100,8 +100,9 @@ tasks:
                           vit-tiny, smollm2-135m, smollm2-1.7b-instruct) and test
                           images (images) into vendor/weights/<name>/ and verify
                           each against its pinned length and SHA-256; tt-models
-                          reads them. The larger architectures (qwen3.5-4b,
-                          nemotron-3.5-bolt-e4b, moss-image-base) are
+                          reads them. The larger checkpoints (qwen3.5-4b,
+                          nemotron-3.5-bolt-e4b, moss-image-base,
+                          inkling-2-mini, qwen4-35b-a3b, muse-glimmer-1.5) are
                           fetched only when named with --model
   fetch-burn-tests [--force]
                           download Burn's backend test suite (the pinned tag's
@@ -120,7 +121,7 @@ tasks:
                           operations from the pinned burn-backend source;
                           --check fails if the committed file is out of date
   burn-coverage [--check]
-                          regenerate docs/plans/burn-op-coverage.md: each Burn
+                          regenerate docs/guide/burn-op-coverage.md: each Burn
                           trait method native, composed or unsupported, with a
                           disposition for every unsupported one; --check also
                           fails on a missing or stale disposition

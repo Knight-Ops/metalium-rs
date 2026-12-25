@@ -1,4 +1,4 @@
-//! T5 of `docs/plans/tensor-parallelism.md` (design v2): Inkling 2 Mini on two cards, its experts
+//! Dealt experts (`docs/guide/multi-card.md`): Inkling 2 Mini on two cards, its experts
 //! dealt by expert (`InklingConfig::expert_halves`, `Inkling::place_experts`; experts 0-63 on card
 //! 0, 64-127 on card 1, each card's routed products over its own and `down`'s two halves summed
 //! card 0's first), everything else replicated, traced, under the performance contract (ADR 0006).
@@ -213,7 +213,7 @@ fn bfp8_experts_on_two_cards_agree_with_transformers() {
     }
 }
 
-/// The meter for a two-card difference (`docs/plans/tensor-parallelism.md` T5): the pretrained
+/// The meter for a two-card difference (`docs/guide/multi-card.md`): the pretrained
 /// prelude's first `TT_TP_INKLING_LAYERS` layers (default 1), BFP4 experts in two halves, run
 /// eagerly over the first prompt (`Inkling::logits_all`, every position) on card 0 as the oracle
 /// and on two cards, each on `Tt` and on `TtBackend`: which rows of each pair differ, and by how
@@ -295,7 +295,7 @@ fn probe_prelude_two_cards_against_the_oracle() {
     }
 }
 
-/// What context a served Inkling 2 Mini can hold (`docs/plans/serving.md`, step 1): the checkpoint
+/// What context a served Inkling 2 Mini can hold (`crates/tt-serve/README.md`): the checkpoint
 /// loaded once on two cards with BFP8 experts (as `bfp8_experts_on_two_cards_agree_with_transformers`
 /// loads it), then, for each cache length in `TT_INKLING_MAX_LEN` (default `512,1024,2048,4096`),
 /// a traced generator built over it (`Shapes::for_cache`'s chunks, or `TT_INKLING_CHUNKS`; each
@@ -304,7 +304,7 @@ fn probe_prelude_two_cards_against_the_oracle() {
 /// median, and the first token's time after prompts of 256, 1,024 and 2,048 tokens where they
 /// fit (`TT_INKLING_PROMPTS`), and a sampled step's. A length that does not build is reported and
 /// the next one tried. A probe, not a gate; under `cargo xtask silicon --profile` it is also where
-/// served Inkling's time goes (docs/plans/serving.md).
+/// served Inkling's time goes.
 #[test]
 #[ignore = "probe, silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
             --include-ignored --timeout-secs 7200 --filter silicon_tp_inkling::probe_context"]

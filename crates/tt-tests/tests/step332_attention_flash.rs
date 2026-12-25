@@ -1,4 +1,4 @@
-//! Flash-style attention with sinks (slice 8, `docs/plans/inkling-codesign-loop/slice-8-attention.md`):
+//! Flash-style attention with sinks (`docs/guide/attention.md`):
 //! the keys in blocks of `tt_models::attention_sinks::flash_block` positions, each block's maximum,
 //! exponentials, sum and product with its values as one op on the card (`burn_tt::attention_partials`,
 //! `tt_kernels::attention::Softmax::BiasPartials`), one job a key/value head and block spread over the

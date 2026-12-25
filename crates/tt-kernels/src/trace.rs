@@ -1,5 +1,5 @@
 //! Traces: a stretch of device ops captured once and replayed without the host
-//! (`hardware-coverage.md` X4d; tt-metal's `BeginTraceCapture`/`ReplayTrace`
+//! (`isa-coverage.md` X4d; tt-metal's `BeginTraceCapture`/`ReplayTrace`
 //! the model).
 //!
 //! `Session::begin_trace` ... `Session::end_trace` around any ops captures what
@@ -85,6 +85,9 @@ pub enum TraceError {
     /// there fill it (`why`). Nothing was kept; taken again with `Session::set_spread_capture`
     /// on, the ops between products put their programs on other units.
     ProgramsCrowded(String),
+    /// Tensors that outlive the capture lie in other traces' scratch, which those traces' replays write
+    /// (`Session::set_scratch_sharing`; how many). Nothing was kept; the next capture keeps them out of it.
+    Outlived(usize),
     /// A joined op whose parts race (`crate::barriers::check_parts`): a part reads or writes, on
     /// one unit, what another part wrote on another, with no barrier between them (why). Nothing
     /// was kept.
@@ -131,6 +134,11 @@ impl core::fmt::Display for TraceError {
             TraceError::ProgramsScattered(why) | TraceError::ProgramsCrowded(why) => {
                 f.write_str(why)
             }
+            TraceError::Outlived(n) => write!(
+                f,
+                "{n} tensors that outlive the capture lie in other traces' scratch: nothing was kept; \
+                 taken again, they are kept out of it"
+            ),
             TraceError::UnorderedParts(why) => {
                 write!(f, "a joined op's parts are not ordered: {why}")
             }
@@ -576,13 +584,15 @@ pub(crate) struct Capture {
     /// While it applies a plan: its tensors' GDDR slots so far, grown as it allocates.
     pub(crate) index: crate::residency::Index,
     /// Whether its own tensors' freed slots go to later allocations of it
-    /// (`Session::set_capture_reuse`, `docs/plans/long-context.md` 1.G).
+    /// (`Session::set_capture_reuse`, `docs/guide/l1-residency.md`).
     pub(crate) reuse: bool,
     /// The tensors it freed into its pool, in order: its own, never given back by the trace (their
     /// slots are in `pool`, or another of its tensors').
     pub(crate) pooled: Vec<Placement>,
-    /// What its pool held free when it ended (`DramAlloc::take_pool`): the trace's to give back.
-    pub(crate) pool: Vec<(usize, u64, u64)>,
+    /// What its pool held when it ended (`DramAlloc::take_pool`): the trace's to give back.
+    pub(crate) pool: crate::tensor::Pooled,
+    /// Whether it began while another was paused (`Session::paused`): it shares nothing.
+    pub(crate) within: bool,
 }
 
 impl Capture {
@@ -767,9 +777,14 @@ pub(crate) struct Trace {
     pub(crate) free_at_end: FreeSnapshot,
     /// Frees of what it holds, deferred to its release.
     pub(crate) freed: Vec<Placement>,
-    /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`): its
-    /// replays write them, and its release gives them back.
-    pub(crate) pool: Vec<(usize, u64, u64)>,
+    /// Slots its capture's own tensors gave back and no tensor took again (`Capture::pool`), and those it
+    /// took of other traces': its replays write them before reading them. Its release gives back what no
+    /// other trace's scratch covers.
+    pub(crate) scratch: crate::scratch::Ranges,
+    /// The same, but another card may write or read them when it does: nobody else's, given back with it.
+    pub(crate) exchanged: Vec<crate::scratch::Range>,
+    /// [`Capture::within`].
+    pub(crate) within: bool,
     pub(crate) ops: Vec<OpRecord>,
     /// Per unit, its barriers in stream order, for the profile mode's per-unit times; empty
     /// unless the trace was stored in the profile mode.
@@ -815,7 +830,7 @@ pub(crate) fn chunked(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
 /// A unit's `PAIR_CALL`s by stream position, searched by halves: each call's index among the
 /// unit's (the first at a position, as a scan finds it), and the entries of the sections of the
 /// calls up to each. A scan of every call for each one looked up grew with the square of a unit's
-/// calls (trace-build.md (b)).
+/// calls.
 pub(crate) struct CallIndex {
     /// `(position, index)`, by position.
     calls: Vec<(usize, usize)>,
@@ -1183,7 +1198,7 @@ fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
 /// base, or the piece holding it), then each section at its offset, and zeros
 /// everywhere else. `out` is the whole region. The same bytes as laying the stream out, filling the
 /// calls in and copying a word at a time into a zeroed buffer, without a copy of the stream or a
-/// second layout (trace-build.md (a): the host's encoding was 24.8 s of a two-card Qwen4 build).
+/// second layout (the host's encoding was 24.8 s of a two-card Qwen4 build).
 pub(crate) fn encode_region(
     uc: &UnitCapture,
     place: &dyn Fn(u64) -> (u32, u64),
@@ -1331,7 +1346,8 @@ mod tests {
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
-            pool: Vec::new(),
+            pool: Default::default(),
+            within: false,
         }
     }
 

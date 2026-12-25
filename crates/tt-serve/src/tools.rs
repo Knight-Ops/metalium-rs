@@ -144,7 +144,7 @@ fn each_call(
 }
 
 /// The JSON types a schema lets a value be, as far as it says.
-fn types<'s>(schema: &'s Json, root: &'s Json, depth: usize, out: &mut Vec<&'s str>) {
+pub(crate) fn types<'s>(schema: &'s Json, root: &'s Json, depth: usize, out: &mut Vec<&'s str>) {
     if depth == 0 {
         return;
     }

@@ -40,7 +40,7 @@ pub struct Side {
 /// How a product's output tiles and terms are cut into runs.
 pub enum Schedule {
     /// `[mb, nb]` blocks of output tiles (`tiles`, `[mb, kq, nb]`), a job each, `K` in chunks of
-    /// `kq` continued in L1 halves ([`Combine::L1Halves`]; `docs/plans/prefill-operand-reuse.md`).
+    /// `kq` continued in L1 halves ([`Combine::L1Halves`]; `docs/guide/matmul.md`).
     /// With `stacked`, a one-tile-row product's `A` read from its stack of that many rows
     /// (`tensor::stack_rows`), each chunk whole tiles of it.
     BlockStream {

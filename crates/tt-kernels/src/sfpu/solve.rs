@@ -1,6 +1,6 @@
 //! A unit lower triangular solve in FP32 on the SFPU: `Y = (I + A)^-1 X` for one `[32, 32]` tile
 //! `X` at `A_ROW` and a strictly lower triangular `[32, 32]` tile `A` at `B_ROW`, `Y` to
-//! `OUT_ROW`, by forward substitution (`docs/plans/compute-bound-prefill.md` Q3: the chunkwise
+//! `OUT_ROW`, by forward substitution (`docs/learnings/prefill-prior-art.md` section 1: the chunkwise
 //! delta rule's `T = (I + A)^-1` and its products with `T` in F32, not on the Matrix Unit, whose
 //! group adder loses them for alike keys).
 //!

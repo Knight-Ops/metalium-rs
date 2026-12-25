@@ -5,17 +5,19 @@
 //! Everything here is read from the checkpoint's pinned files (`PINS.toml`), never restated: the
 //! template and the special tokens are the model's own.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use minijinja::value::{Kwargs, Value, ValueKind};
 use minijinja::{Environment, ErrorKind};
 use serde_json::{Map, Value as Json};
 use tokenizers::Tokenizer;
 
+use crate::grammar::{Grammars, Markup};
 use crate::tools::{self, qwen, Format, ToolCall};
 
 /// Why a model's text could not be read, or a request's text rendered.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TextError(pub String);
 
 impl std::fmt::Display for TextError {
@@ -97,6 +99,9 @@ pub struct Text {
     stops: Vec<u32>,
     family: Family,
     controls: Controls,
+    /// `tokenizer.json`, and the grammars made of it at the first use.
+    file: PathBuf,
+    grammars: OnceLock<Result<Grammars, TextError>>,
 }
 
 /// A special token in `tokenizer_config.json`: a string, or `{"content": ...}`.
@@ -554,7 +559,45 @@ impl Text {
             stops,
             family,
             controls,
+            file: path,
+            grammars: OnceLock::new(),
         })
+    }
+
+    /// The grammars of this model's replies; making them takes a second or two, once. `None` where its calls
+    /// are not served.
+    pub fn grammars(&self) -> Option<Result<&Grammars, TextError>> {
+        let c = &self.controls;
+        let id = |t: &str| self.tokenizer.token_to_id(t).unwrap_or(u32::MAX);
+        let markup = match self.family {
+            Family::Plain => return None,
+            Family::Think | Family::ThinkLiteral => Markup::Qwen {
+                think_close: c.think_close?,
+                open: c.call_open?,
+                close: c.call_close?,
+            },
+            Family::Channels => Markup::Inkling {
+                model: id("<|message_model|>"),
+                thinking: *c.reasoning.first()?,
+                text: *c.content.first()?,
+                invoke: c.call_open?,
+                end: id("<|end_message|>"),
+            },
+            Family::Recipients => {
+                let [start, message, end] = c.header?;
+                Markup::Glimmer {
+                    start,
+                    message,
+                    end,
+                }
+            }
+        };
+        let made = self.grammars.get_or_init(|| {
+            let json = std::fs::read(&self.file);
+            let json = json.map_err(|e| err(format!("reading {}: {e}", self.file.display())))?;
+            Grammars::new(&json, markup, self.stops.clone())
+        });
+        Some(made.as_ref().map_err(Clone::clone))
     }
 
     /// The ids that end a reply.

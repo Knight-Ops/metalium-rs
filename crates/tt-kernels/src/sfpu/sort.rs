@@ -1,4 +1,4 @@
-//! Device sort along an axis, stable and deterministic (`hardware-coverage.md` R1).
+//! Device sort along an axis, stable and deterministic (`isa-coverage.md` R1).
 //!
 //! # Contract
 //!

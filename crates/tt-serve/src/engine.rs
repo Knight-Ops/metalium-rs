@@ -2,13 +2,15 @@
 //! sequence ([`Decoder`]) as the scheduler of [`crate::slots`] drives it: a decoder of one slot
 //! ([`OneSlot`]).
 
-use std::sync::mpsc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, Arc};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::TracedGenerator;
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
-use tt_models::pipeline::{StagedDecoder, TracedPipeline};
+use tt_models::pipeline::{Prompted, StagedDecoder, TracedPipeline};
 
+use crate::grammar::Rules;
 use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
 
 /// A generator of one sequence at a time: a traced one, or a test's stand-in.
@@ -52,8 +54,29 @@ pub trait Decoder {
         start: usize,
         last: Option<Pick<'_>>,
     ) -> Result<Option<i32>, GenerateError>;
+    /// [`SlotDecoder::chunk_while`].
+    fn read_while(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let _ = go_on;
+        self.read(tokens, start, last).map(Prompted::All)
+    }
     /// Feed `token` at `position` and choose the token after it.
     fn next(&self, token: i32, position: usize, pick: Pick<'_>) -> Result<i32, GenerateError>;
+    /// [`SlotDecoder::choose_again`].
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        let _ = (position, allowed, pick);
+        Err(slots::no_second_choice())
+    }
     /// Sampled picks replay their captured choices, or run them eagerly
     /// (`TracedGenerator::set_sampler_capture`): a gate's comparison of the two. Nothing for a
     /// decoder that captures nothing.
@@ -119,6 +142,15 @@ impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, 
         self.decode_token_with(token, position, pick.sampler, pick.draws)
     }
 
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        TracedGenerator::choose_again(self, position, allowed, pick.sampler, pick.draws)
+    }
+
     fn set_sampler_capture(&self, on: bool) {
         TracedGenerator::set_sampler_capture(self, on);
     }
@@ -177,6 +209,26 @@ impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_
         self.decode_token_with(token, position, pick.sampler, pick.draws)
     }
 
+    fn read_while(
+        &self,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let pick = last.map(|p| (p.sampler, p.draws));
+        self.prefill_while(0, tokens, start, pick, go_on)
+    }
+
+    fn choose_again(
+        &self,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        TracedPipeline::choose_again(self, 0, position, allowed, pick.sampler, pick.draws)
+    }
+
     fn set_sampler_capture(&self, on: bool) {
         TracedPipeline::set_sampler_capture(self, on);
     }
@@ -206,7 +258,7 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
         self.0.chunk_rows()
     }
 
-    fn turn_rows(&self) -> usize {
+    fn turn_rows(&self, _decoding: bool) -> usize {
         self.0.turn_rows()
     }
 
@@ -237,8 +289,29 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
         self.0.read(tokens, start, last)
     }
 
+    fn chunk_while(
+        &self,
+        _staging: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        self.0.read_while(tokens, start, last, go_on)
+    }
+
     fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
         Ok(())
+    }
+
+    fn choose_again(
+        &self,
+        _slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0.choose_again(position, allowed, pick)
     }
 
     fn step(
@@ -246,7 +319,7 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
         tokens: &[i32],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
         let [Some(pick)] = picks else {
             return Err(GenerateError::Refused("a step of no sequence".into()));
         };
@@ -254,7 +327,115 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
             sampler: pick.sampler,
             draws: &mut *pick.draws,
         };
-        Ok(vec![self.0.next(tokens[0], positions[0], pick)?])
+        Ok(vec![vec![self.0.next(tokens[0], positions[0], pick)?]])
+    }
+}
+
+/// A layer pipeline of several slots (`TracedPipeline::with_slots`), two of them in it at once.
+pub struct Overlapped<'p, 'm, M: FixedShapeDecoder<B>, B: TracedBackend>(
+    pub &'p TracedPipeline<'m, M, B>,
+);
+
+/// The chunks of a prompt read in one turn beside replies: together they overlap on the two cards, all
+/// but the first's and the last's halves, and a reply waits for them all.
+const TURN_CHUNKS: usize = 4;
+
+impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_, '_, M, B> {
+    fn slots(&self) -> usize {
+        self.0.slots()
+    }
+
+    fn max_len(&self) -> usize {
+        self.0.max_len()
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.0.shapes().largest_chunk()
+    }
+
+    fn turn_rows(&self, decoding: bool) -> usize {
+        match decoding {
+            true => TURN_CHUNKS * self.chunk_rows(),
+            false => usize::MAX,
+        }
+    }
+
+    fn in_place(&self) -> bool {
+        true
+    }
+
+    fn resumes_slot(&self, slot: usize, _held: usize, common: usize) -> usize {
+        self.0.resumes_slot(slot, common)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(&self, slot: usize, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        self.0.recall_slot(slot, prompt, common)
+    }
+
+    fn chunk(
+        &self,
+        slot: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+    ) -> Result<Option<i32>, GenerateError> {
+        self.0
+            .prefill_slot(slot, tokens, start, last.map(|p| (p.sampler, p.draws)))
+    }
+
+    fn chunk_while(
+        &self,
+        slot: usize,
+        tokens: &[i32],
+        start: usize,
+        last: Option<Pick<'_>>,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Prompted<Option<i32>>, GenerateError> {
+        let pick = last.map(|p| (p.sampler, p.draws));
+        self.0.prefill_while(slot, tokens, start, pick, go_on)
+    }
+
+    fn commit(&self, _staging: usize, _slot: usize, _len: usize) -> Result<(), GenerateError> {
+        Ok(())
+    }
+
+    fn choose_again(
+        &self,
+        slot: usize,
+        position: usize,
+        allowed: &dyn Fn(usize) -> bool,
+        pick: Pick<'_>,
+    ) -> Result<i32, GenerateError> {
+        self.0
+            .choose_again(slot, position, allowed, pick.sampler, pick.draws)
+    }
+
+    fn step(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let fed: Vec<_> = tokens
+            .iter()
+            .copied()
+            .zip(positions.iter().copied())
+            .collect();
+        // An idle slot is fed nothing: what it holds stays as it is.
+        let fed: Vec<_> = fed
+            .iter()
+            .zip(&*picks)
+            .map(|(&f, p)| p.is_some().then_some(f))
+            .collect();
+        let mut picks: Vec<_> = picks
+            .iter_mut()
+            .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
+            .collect();
+        self.0.step_slots(&fed, &mut picks)
     }
 }
 
@@ -295,6 +476,12 @@ pub struct Job {
     pub sampler: Sampler,
     /// Ids that end the reply.
     pub stops: Vec<u32>,
+    /// What the reply is held to, where it has tools; of a decoder that can
+    /// [choose again](SlotDecoder::choose_again).
+    pub rules: Option<Rules>,
+    /// Told, before the first event, how many of the prompt's tokens did not have to be read: those of an
+    /// earlier one that it goes on from.
+    pub cached: Arc<AtomicUsize>,
     pub events: UnboundedSender<Event>,
 }
 

@@ -86,6 +86,8 @@ pub(super) struct End {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Used {
     pub prompt: usize,
+    /// Those of the prompt that were not read again.
+    pub cached: usize,
     pub completion: usize,
     /// Those of the completion that were reasoning.
     pub reasoning: usize,
@@ -104,19 +106,20 @@ pub(super) trait Protocol: Send + 'static {
     fn whole(&mut self, parts: &[Part], end: End) -> Value;
 }
 
-fn used(prompt: &[u32], p: &Progress<'_>) -> Used {
+fn used(prompt: &[u32], rx: &Running, p: &Progress<'_>) -> Used {
     Used {
         prompt: prompt.len(),
+        cached: rx.cached(),
         completion: p.completion_tokens,
         reasoning: p.reasoning_tokens,
     }
 }
 
-fn ended(prompt: &[u32], p: &Progress<'_>, finish: &'static str) -> End {
+fn ended(prompt: &[u32], rx: &Running, p: &Progress<'_>, finish: &'static str) -> End {
     End {
         finish,
         stop: p.stops.hit().map(str::to_owned),
-        used: used(prompt, p),
+        used: used(prompt, rx, p),
     }
 }
 
@@ -149,7 +152,7 @@ pub(super) async fn whole<P: Protocol>(
             Step::Failed(e) => return Err(ApiError::server(e)),
         }
     };
-    let end = ended(&prompt, &p, finish);
+    let end = ended(&prompt, &rx, &p, finish);
     Ok(Json(protocol.whole(&parts.list, end)).into_response())
 }
 
@@ -170,7 +173,7 @@ pub(super) fn streamed<P: Protocol>(
         };
         let mut p = Progress::new(&state, &prompt, false, &settings);
         let mut parts = Parts::default();
-        if !send(protocol.begin(used(&prompt, &p))) {
+        if !send(protocol.begin(used(&prompt, &rx, &p))) {
             return;
         }
         loop {
@@ -200,7 +203,7 @@ pub(super) fn streamed<P: Protocol>(
                 parts.close(&mut tell);
             }
             if let Some(finish) = finish {
-                out.extend(protocol.end(&parts.list, ended(&prompt, &p, finish)));
+                out.extend(protocol.end(&parts.list, ended(&prompt, &rx, &p, finish)));
             }
             if !send(out) || finish.is_some() {
                 return;

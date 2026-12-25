@@ -1,5 +1,5 @@
-//! The route table of a grouped mixture-of-experts product (slice 9, S9.1;
-//! `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): a prompt chunk's picks,
+//! The route table of a grouped mixture-of-experts product
+//! (`docs/guide/mixture-of-experts.md`): a prompt chunk's picks,
 //! counting-sorted by expert into **pages** of up to 32 picks, every page one expert's, on the
 //! card and with no host read. [`Session::matmul_grouped`] then multiplies page `p` (a tile row of
 //! the rows [`RoutePages::page_rows`] gathers) by the expert block [`RoutePages::page_ids`] names.
