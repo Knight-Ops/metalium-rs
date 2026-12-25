@@ -11,7 +11,8 @@
 //!
 //! The controls: each pair's two modes differ on the same bytes, so the mode bit is what is read.
 //!
-//! The codes are Wormhole's (`Unpackers/FormatConversion.md`); this gate is what claims them for Blackhole.
+//! The codes are Wormhole's (`Unpackers/FormatConversion.md`). On ttsim this gate shows that its Blackhole reads them
+//! the same; until it has run on a card, `L1Format::code` claims none of them.
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::cfg::generated::{alu, thcon};
