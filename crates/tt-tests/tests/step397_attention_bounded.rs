@@ -21,6 +21,9 @@
 //!
 //! The units that read the same blocks share them (`copies` counts them).
 //!
+//! An op of six tile rows of queries on two and six units has the pack role exponentiate, on more the math role
+//! (`exp_on`; `check` reads which one did).
+//!
 //! **Negative controls:** copies taken from a unit that holds other keys, or before the holder has
 //! read them, give other bits (and copies taken late do not); every result is nearer the exact softmax in `f64` than the one of a key
 //! fewer, and goes over to that one where the op is told the key is masked.
@@ -29,7 +32,8 @@ use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::Tt;
 use tt_device::tlb::WindowKind;
 use tt_kernels::attention_bounded::{
-    copies, cut, probe_copies, reference, Bias, Block, Chain, CopyFault, Segment, MASKED,
+    copies, cut, ops_on, probe_copies, reference, Bias, Block, Chain, CopyFault, ExpOn, Segment,
+    MASKED,
 };
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
@@ -474,7 +478,8 @@ fn model<T: tt_device::Transport>(
     out
 }
 
-fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) {
+fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2], by: ExpOn) {
+    let ops = [ExpOn::Math, ExpOn::Pack].map(ops_on);
     let (mut x, masked) = (operands(), without_heaviest());
     let [want, other] = [&x, &masked].map(exact);
     for (kv, one) in [
@@ -504,6 +509,8 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]: [usize; 2]) 
     let got = run(s, &masked, Elem::BF16, lb);
     let [near, far] = [&other, &want].map(|w| worst(&got, w));
     assert!(near < far, "a masked key still weighs: {near} {far}");
+    let ran = [ExpOn::Math, ExpOn::Pack].map(|on| ops_on(on) - ops[on as usize] > 0);
+    assert_eq!(ran, [by == ExpOn::Math, by == ExpOn::Pack], "not {by:?}");
 }
 
 /// Both tile rows of positions behind the same columns of every mask: as items of one chain, which one
@@ -578,21 +585,21 @@ fn on(units: usize, check: impl FnOnce(&mut Card)) {
 
 #[test]
 fn whole_chains_are_their_model_bit_for_bit() {
-    on(2, |s| check(s, [1, 128]));
+    on(2, |s| check(s, [1, 128], ExpOn::Pack));
 }
 
 #[test]
 fn chains_in_pieces_are_their_model_bit_for_bit() {
-    on(6, |s| check(s, [3, 128]));
+    on(6, |s| check(s, [3, 128], ExpOn::Pack));
     // The longest block a caller's shape takes, no power of two.
-    on(6, |s| check(s, [3, 288]));
+    on(6, |s| check(s, [3, 288], ExpOn::Pack));
 }
 
 /// More pieces than are added in turn: side by side and accumulated, in one level and in two.
 #[test]
 fn chains_in_many_pieces_are_their_model_bit_for_bit() {
-    on(12, |s| check(s, [6, 128]));
-    on(40, |s| check(s, [20, 32]));
+    on(12, |s| check(s, [6, 128], ExpOn::Math));
+    on(40, |s| check(s, [20, 32], ExpOn::Math));
 }
 
 #[test]

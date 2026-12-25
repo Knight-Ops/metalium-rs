@@ -161,6 +161,10 @@ pub struct Program {
     /// The last instruction was one whose result `SFPMAD`'s stalling covers
     /// (the MAD sub-unit's), so the next may need an `SFPNOP`.
     after_mad: bool,
+    /// Where the last instruction was a multiply-add, the register it wrote, if a next one that does
+    /// not read it is to go without the `SFPNOP` ([`Program::interleaved`]).
+    mad_wrote: Option<u32>,
+    exact_stalls: bool,
     /// Inside a row loop's body: no nested loop, no `REPLAY`.
     in_loop: bool,
     loops: Vec<LoopForm>,
@@ -235,6 +239,8 @@ impl Program {
             ins: Vec::new(),
             depth: 0,
             after_mad: false,
+            mad_wrote: None,
+            exact_stalls: false,
             in_loop: false,
             loops: Vec::new(),
             policy,
@@ -255,9 +261,10 @@ impl Program {
 
     /// Append `i`, first inserting the `SFPNOP` automatic stalling would miss.
     fn push(&mut self, i: Instruction) {
-        if self.after_mad && !i.stalls_automatically_after_mad() {
+        if self.after_mad && !i.stalls_automatically_after_mad() && self.reads_the_mad(i) {
             self.ins.push(enc::nop());
         }
+        self.mad_wrote = i.operand("VD");
         self.after_mad = matches!(
             i.def().mnemonic(),
             "SFPMAD"
@@ -270,6 +277,27 @@ impl Program {
                 | "SFPLUTFP32"
         );
         self.ins.push(i);
+    }
+
+    /// From here on an `SFPNOP` goes only where an instruction names the register the multiply-add
+    /// right before it writes. A result is late by one cycle alone (`SFPMAD.md`), so what another
+    /// instruction separates from it reads it whole: rows computed two groups in turn need none.
+    pub fn interleaved(&mut self) {
+        self.exact_stalls = true;
+    }
+
+    /// Whether `i` may read the last multiply-add's result: always, unless [`Program::interleaved`].
+    fn reads_the_mad(&self, i: Instruction) -> bool {
+        // These name every register they read.
+        let named = matches!(i.def().mnemonic(), "SFPSHFT" | "SFPIADD");
+        let reads = ["VB", "VC", "VD"].map(|f| i.operand(f));
+        !self.exact_stalls || !named || self.mad_wrote.is_none() || reads.contains(&self.mad_wrote)
+    }
+
+    /// `x = max(x, floor)` in [`Program::min_max`]'s order, the constant kept (`SFPSWAP` writes no
+    /// register past seven).
+    pub fn at_least(&mut self, x: LReg, floor: ConfigLReg) {
+        self.push(encode::sfpswap(floor.lreg().index(), Self::dst(x), 9).unwrap());
     }
 
     /// An instruction the builder has no method for -- a measurement of a
@@ -842,6 +870,8 @@ impl Program {
             ins: Vec::new(),
             depth: self.depth,
             after_mad: self.after_mad,
+            mad_wrote: self.mad_wrote,
+            exact_stalls: self.exact_stalls,
             in_loop: true,
             loops: Vec::new(),
             policy: self.policy,

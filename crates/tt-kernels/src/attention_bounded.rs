@@ -11,7 +11,7 @@
 //! key/value head) is one launch of the three roles, in two phases:
 //!
 //! 1. `P = exp((q K^T + bias) scale)`: the products of a tile of `P` accumulate in `Dst`, the SFPU
-//!    exponentiates them there ([`exp_code`]), and the tile is packed to L1. The bias (a mask:
+//!    exponentiates them there ([`exp_code`], in the role [`exp_on`] names), and the tile is packed to L1. The bias (a mask:
 //!    zero for a key seen, [`MASKED`] for one that is not) is one more `K` tile of the same
 //!    product: `S += E M^T`, `E` ones in column 0 where column 0 of `M` serves every row, or the
 //!    identity where each row has its own.
@@ -89,12 +89,40 @@ const MAGIC: LReg = LReg::L7;
 const C1: ConfigLReg = ConfigLReg::L11;
 const C2: ConfigLReg = ConfigLReg::L12;
 const C3: ConfigLReg = ConfigLReg::L13;
+const FLOOR: ConfigLReg = ConfigLReg::L14;
+
+/// The role that exponentiates a block's scores. The results are the same bits.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExpOn {
+    /// The math role, after a subblock's products.
+    Math,
+    /// The pack role, before it packs them, while the math role multiplies into the other half of
+    /// `Dst`; and in fewer instructions ([`Program::interleaved`], the floor in a register).
+    Pack,
+}
+
+/// Where an op of `items` tile rows of queries, over all heads, exponentiates on `units` units. A row
+/// whose keys are cut in pieces for several units is one item.
+///
+/// `Pack` makes the arithmetic shorter: 960 rows of 16 heads (480 items) over 4,800 to 263,040 keys
+/// take 11 to 14% less. But a round's 15 items, whose units each read keys of their own, get slower,
+/// by 7% from 66,240 keys (card 0, 120 units, 2026-12-25; `1798209515`..`1798209654`), at every block
+/// length tried. Nothing between was timed: only an op with an item a unit or more takes `Pack`.
+pub fn exp_on(items: usize, units: usize) -> ExpOn {
+    match items >= units {
+        true => ExpOn::Pack,
+        false => ExpOn::Math,
+    }
+}
 
 /// The registers [`exp_code`] reads, set once a kernel: nothing between two tiles writes them.
-fn exp_constants(p: &mut Program, scale: f32) {
+fn exp_constants(p: &mut Program, scale: f32, on: ExpOn) {
     p.constant(C1, EXP_C[0]);
     p.constant(C2, EXP_C[1]);
     p.constant(C3, EXP_C[2]);
+    if on == ExpOn::Pack {
+        p.constant(FLOOR, score_floor(scale).to_bits());
+    }
     p.loadi_bits(MAGIC, EXP_MAGIC);
     p.loadi(SCALE, log2_scale(scale));
 }
@@ -114,8 +142,11 @@ fn score_floor(scale: f32) -> f32 {
 /// `Dst` rows `at..at + 64`, `e^(x scale)` in place: `y = x scale log2 e`, `n = round(y)`, `g = n - y`,
 /// `2^-g` by its cubic and `n` added to the exponent. Two row groups in turn, so that the
 /// second's instruction fills the cycle the first's takes to land.
-fn exp_rows(p: &mut Program, scale: f32, at: u32) {
+fn exp_rows(p: &mut Program, scale: f32, at: u32, on: ExpOn) {
     let floor = score_floor(scale);
+    if on == ExpOn::Pack {
+        p.interleaved();
+    }
     p.for_each_two_row_groups(64, |p, o| {
         let both = |p: &mut Program, step: &dyn Fn(&mut Program, u32, [LReg; 3])| {
             for (o, r) in [at + o, at + o + 2].into_iter().zip(GROUPS) {
@@ -124,9 +155,14 @@ fn exp_rows(p: &mut Program, scale: f32, at: u32) {
         };
         both(p, &|p, o, [x, t, _]| {
             p.load(x, Format::Fp32, o);
-            p.loadi(t, floor);
+            if on == ExpOn::Math {
+                p.loadi(t, floor);
+            }
         });
-        both(p, &|p, _, [x, t, _]| p.min_max(t, x));
+        both(p, &|p, _, [x, t, _]| match on {
+            ExpOn::Math => p.min_max(t, x),
+            ExpOn::Pack => p.at_least(x, FLOOR),
+        });
         both(p, &|p, _, [x, t, _]| p.mad(x, SCALE, MAGIC, t));
         both(p, &|p, _, [_, t, g]| p.sub(t, MAGIC, g));
         // `n` into the exponent field: the magic number's own bits leave at the top.
@@ -142,10 +178,10 @@ fn exp_rows(p: &mut Program, scale: f32, at: u32) {
 
 /// The exponential of a tile at `Dst` rows 0..64 as one program, constants and rows: what a gate
 /// interprets.
-pub fn exp_code(scale: f32) -> Code {
+pub fn exp_code(scale: f32, on: ExpOn) -> Code {
     let mut p = Program::new();
-    exp_constants(&mut p, scale);
-    exp_rows(&mut p, scale, 0);
+    exp_constants(&mut p, scale, on);
+    exp_rows(&mut p, scale, 0, on);
     p.finish_code()
 }
 
@@ -514,6 +550,7 @@ fn block_roles(
     scale: f32,
     first: bool,
     bias: Bias,
+    on: ExpOn,
 ) -> Result<LoopedRoles> {
     let slots = route.slots();
     let fmts = route.src_formats();
@@ -807,9 +844,25 @@ fn block_roles(
     let mut math_loops = Vec::new();
     let mut math = matmul::math_prelude();
     math.extend(scores.math_mods);
-    let mut constants = Program::new();
-    exp_constants(&mut constants, scale);
-    math.extend(constants.finish());
+    let constants = {
+        let mut p = Program::new();
+        exp_constants(&mut p, scale, on);
+        p.finish()
+    };
+    // The exponential of a section's first `w` tiles, in whichever role: its rows are `Dst`'s own.
+    let exponential = |p: &mut Vec<Instruction>, section: usize, w: usize| {
+        p.push(offset(0));
+        for t in 0..w {
+            let mut rows = Program::new();
+            exp_rows(&mut rows, scale, dst.row(section, t), on);
+            let rows = rows.finish_code();
+            assert!(rows.loops.is_empty(), "the exponential's rows are replayed");
+            p.extend(rows.ins);
+        }
+    };
+    if on == ExpOn::Math {
+        math.extend(constants.iter().copied());
+    }
     let terms = kt + usize::from(bias != Bias::None);
     items(g, keys.len(), &mut math, &mut math_loops, |p, from| {
         for (s, &w) in keys.iter().enumerate() {
@@ -817,16 +870,12 @@ fn block_roles(
             p.extend(sync::take(at.sems.free, Before::MATRIX));
             clear(p, section, w);
             p.extend(steps(&scores.pair_math, section, w, terms));
-            p.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            // The exponential's rows are `Dst`'s own.
-            p.push(offset(0));
-            for t in 0..w {
-                let mut rows = Program::new();
-                exp_rows(&mut rows, scale, dst.row(section, t));
-                let rows = rows.finish_code();
-                assert!(rows.loops.is_empty(), "the exponential's rows are replayed");
-                p.extend(rows.ins);
+            if on == ExpOn::Pack {
+                p.extend(sync::post_after(Unit::Matrix, at.sems.ready));
+                continue;
             }
+            p.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            exponential(p, section, w);
             p.extend(sync::post_after(Unit::Sfpu, at.sems.ready));
         }
     });
@@ -884,7 +933,6 @@ fn block_roles(
         }
     }
     let drain = |p: &mut Vec<Instruction>, out: u32, section: usize, w: usize| {
-        p.extend(sync::take(at.sems.ready, Before::PACKER));
         for t in 0..w {
             p.push(backend::wait_for_packer(Before::CONFIG).unwrap());
             p.push(add(out, SLOT, out));
@@ -907,11 +955,23 @@ fn block_roles(
         p.extend(sync::post_after(Unit::Packer, at.sems.free));
     };
     let dest = |slot0: u64| pack_dest_units(slot0 + TILE_DATA) - slot;
+    if on == ExpOn::Pack {
+        pack.extend(constants);
+    }
     let mut pack_loops = Vec::new();
     set(&mut pack, OUT, dest(at.p));
     items(g, keys.len(), &mut pack, &mut pack_loops, |p, from| {
         for (s, &w) in keys.iter().enumerate() {
-            drain(p, OUT, (from + s) % 2, w);
+            let section = (from + s) % 2;
+            match on {
+                ExpOn::Math => p.extend(sync::take(at.sems.ready, Before::PACKER)),
+                ExpOn::Pack => {
+                    p.extend(sync::take(at.sems.ready, Before::EVERYTHING));
+                    exponential(p, section, w);
+                    p.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+                }
+            }
+            drain(p, OUT, section, w);
         }
     });
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
@@ -919,12 +979,14 @@ fn block_roles(
     set(&mut pack, OUT, dest(at.o));
     set(&mut pack, OUT_L, dest(at.l));
     items(g, each, &mut pack, &mut pack_loops, |p, from| {
-        for (s, &w) in columns.iter().enumerate() {
-            drain(p, OUT, (from + s) % 2, w);
+        for (s, w) in columns.iter().copied().chain([1]).enumerate() {
+            let out = if s < columns.len() { OUT } else { OUT_L };
+            p.extend(sync::take(at.sems.ready, Before::PACKER));
+            drain(p, out, (from + s) % 2, w);
         }
-        drain(p, OUT_L, (from + columns.len()) % 2, 1);
     });
-    // Later packs read `Dst` from row 0.
+    // Later packs read `Dst` from row 0, as does this thread's Vector Unit.
+    pack.push(offset(0));
     pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
     set(&mut pack, PACK_ROW, row_word(0));
     pack.push(crate::datapath::gpr_settled());
@@ -1073,6 +1135,13 @@ const SHARED: usize = 4;
 /// has read, and a holder's of the copies taken of each half's.
 const READY: u32 = 0;
 const FREED: [u32; 2] = [1, 2];
+
+/// Ops of this process by the role that exponentiates: what a gate reads to know which one did.
+static OPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub fn ops_on(on: ExpOn) -> u64 {
+    OPS[on as usize].load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Blocks copied from another unit's L1 in this process: what a gate reads to know that units shared.
 static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1335,6 +1404,7 @@ pub fn attention_bounded(
     units: usize,
     pipelined: bool,
     tiles: &[(u8, u8)],
+    on: ExpOn,
 ) -> Result<Work> {
     q.expect("a bounded attention's queries", Elem::F32)?;
     let kv = segments.first().ok_or_else(|| error("no keys"))?.k.elem;
@@ -1401,6 +1471,7 @@ pub fn attention_bounded(
     };
     let bias_of = |s: &Segment<'_>| s.bias.map_or(Bias::None, |(_, by)| by);
     let eye = segments.iter().any(|s| bias_of(s) == Bias::Each);
+    OPS[on as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut kernels = std::collections::HashMap::new();
     let mut kernel = |nt: usize, first: bool, bias: Bias, half: usize| -> Result<Step> {
         if let Some(k) = kernels.get(&(nt, first, bias, half)) {
@@ -1415,6 +1486,7 @@ pub fn attention_bounded(
             scale,
             first,
             bias,
+            on,
         )?;
         let step = Step::Kernel {
             roles: Arc::new(roles),
@@ -1786,7 +1858,7 @@ pub mod reference {
 
     /// `e^(x scale)` of each datum ([`exp_code`]).
     pub fn exp(x: &[f32], scale: f32) -> Vec<f32> {
-        let code = exp_code(scale).expand();
+        let code = exp_code(scale, ExpOn::Math).expand();
         tiles(x.len(), |at, len| {
             let mut v = Vector::new();
             v.put_tile(0, &tile(&x[at], len));
@@ -1843,11 +1915,56 @@ mod tests {
                 worst = worst.max((f64::from(y) / want - 1.0).abs());
             }
             assert!(worst < bound, "scale {scale}: {worst:e} against {bound:e}");
-            let code = exp_code(scale);
-            // Before the integer shift and addition: 26 instructions for two row groups.
-            let nops = code.ins.iter().filter(|i| i.def().mnemonic() == "SFPNOP");
-            assert_eq!(nops.count(), 2);
+            // Before the integer shift and addition; none where two row groups alternate freely.
+            for (on, want) in [(ExpOn::Math, 2), (ExpOn::Pack, 0)] {
+                let code = exp_code(scale, on);
+                let nops = code.ins.iter().filter(|i| i.def().mnemonic() == "SFPNOP");
+                assert_eq!(nops.count(), want, "{on:?}");
+            }
             assert!(worst > 0.9e-4, "the cubic's own error is there: {worst:e}");
+        }
+    }
+
+    /// The two roles' exponentials are the same bits, over the domain, past its ends and at zeros,
+    /// subnormals and infinities.
+    #[test]
+    fn either_role_s_exponential_is_the_same_bits() {
+        let run = |x: &[u32], scale, on| {
+            let mut v = crate::sfpu::interp::Vector::new();
+            v.put_tile(0, x);
+            v.run(&exp_code(scale, on).expand()).unwrap();
+            v.tile(0).to_vec()
+        };
+        for scale in [1.0f32, 0.25, 0.08838835] {
+            let top = 2.5 * MAX_SCORE as f32 / scale;
+            let special = [
+                0.0,
+                f32::from_bits(1),
+                1e-39,
+                MASKED,
+                score_floor(scale),
+                f32::MAX,
+            ];
+            let special = special
+                .into_iter()
+                .chain([f32::INFINITY])
+                .flat_map(|x| [x, -x]);
+            let spread = (0..=(1 << 16)).map(|i| top * (2.0 * i as f32 / 65536.0 - 1.0));
+            let mut x: Vec<u32> = special.chain(spread).map(f32::to_bits).collect();
+            x.resize(x.len().next_multiple_of(1024), 0);
+            for x in x.chunks(1024) {
+                let [a, b] = [ExpOn::Math, ExpOn::Pack].map(|on| run(x, scale, on));
+                assert!(a == b, "scale {scale}");
+            }
+        }
+    }
+
+    /// A chunk of 960 rows of 16 heads has the pack role exponentiate, a drafted round and a step do not.
+    #[test]
+    fn an_op_with_an_item_a_unit_exponentiates_as_it_packs() {
+        assert_eq!(exp_on(30 * 16, 120), ExpOn::Pack);
+        for items in [3 * 5, 4 * 5, 4] {
+            assert_eq!(exp_on(items, 120), ExpOn::Math);
         }
     }
 
