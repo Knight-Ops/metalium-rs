@@ -398,6 +398,19 @@ fn lost(devices: &[TtDevice], e: &GenerateError) -> Option<String> {
     synced.filter_map(Result::err).next().map(|e| e.to_string())
 }
 
+/// Why the traces of `config` were not built, and what needs less memory where that ran out.
+fn unbuilt(config: &EngineConfig, why: &str) -> String {
+    let (slots, len) = (config.slots, config.max_len);
+    let less = match (why.contains("contiguous bytes left on channel"), slots) {
+        (false, _) => String::new(),
+        (true, 1) => format!("a context of {len} positions does not fit the cards: give a shorter --context\n"),
+        (true, _) => format!(
+            "{slots} slots of {len} positions each do not fit the cards: give fewer --slots or a shorter --context\n"
+        ),
+    };
+    format!("{less}building the traces: {why}")
+}
+
 /// Build `model`'s traced generator and run `f` on it.
 fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     model: &M,
@@ -408,7 +421,7 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
 ) -> Result<R, String> {
     let t0 = Instant::now();
     let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &config.shapes(), device)
-        .map_err(|e| format!("building the traces: {e}"))?;
+        .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = match &config.cards {
         Cards::Device(Topology::TensorParallel { .. }) => 0,
@@ -462,7 +475,7 @@ fn qwen4_pipeline<R>(
     let t0 = Instant::now();
     let (halves, shapes) = ([&stages[0], &stages[1]], config.shapes());
     let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(halves, &shapes, devices, config.slots)
-        .map_err(|e| format!("building the traces: {e}"))?;
+        .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
     let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, &devices)?;
     let ready = Ready {
@@ -657,7 +670,7 @@ pub fn with_slots<R>(
     let t0 = Instant::now();
     let chunks = config.chunks.as_deref().unwrap_or(&[960]);
     let plan = Plan::for_context(config.max_len, config.slots, chunks);
-    let g = Traced::new(&model, &plan).map_err(|e| format!("building the traces: {e}"))?;
+    let g = Traced::new(&model, &plan).map_err(|e| unbuilt(config, &e.to_string()))?;
     let ready = Ready {
         max_len: plan.max_len,
         load_secs,
@@ -754,6 +767,29 @@ mod tests {
             assert!(!self.panics, "the engine blew up");
             Err(TtError::Device("the tile hung".into()))
         }
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_says_what_would_need_less() {
+        let mut config = EngineConfig {
+            model: Model::Inkling2Mini,
+            cards: Topology::single(0).into(),
+            max_len: 512,
+            chunks: None,
+            experts: Format::Bfp8,
+            slots: 1,
+            policy: Policy::default(),
+            keep: None,
+            guess: false,
+        };
+        (config.slots, config.max_len) = (2, 131_072);
+        let full = "device: the capture of Chunk: no 10362560 contiguous bytes left on channel 4: 1157952 free";
+        let said = unbuilt(&config, full);
+        assert!(said.starts_with("2 slots of 131072 positions each do not fit the cards"));
+        assert!(said.contains("fewer --slots") && said.ends_with(full));
+        config.slots = 1;
+        assert!(!unbuilt(&config, full).contains("--slots"));
+        assert_eq!(unbuilt(&config, "refused"), "building the traces: refused");
     }
 
     #[test]

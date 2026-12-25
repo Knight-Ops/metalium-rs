@@ -759,6 +759,17 @@ guess, and one's pass through the second stage runs beside another's through the
   96.4 for either alone (`1798162112`), with every program shared and none put back; its cause was not found, and this order of capture does
   not have it.
 - A prompt's copy into its slot: 63-160 ms (300 to 2,600 tokens). A slot's traces: 0.19 GB on the first card, 0.22 on the second.
+- **Prompts read in the slot's own cache** (`65e37e36`, merged with main at `27228c7c`), so no copy and no cache beside the slots':
+  the same gates pass (`1798173548` four layers, `1798173624` the whole model, `1798174093` served to two users, `1798174835` to one).
+  Greedy, ms a token: 46.8-50.8 alone, 54.0-57.2 for each of two; drawn, 53.6-59.1 and 62.0-65.8. Both stages at once 43.8 ms,
+  the guesses 9.9. GDDR free after the build at 4,096 positions: 9.68 GB on the first card, 7.64 on the second.
+- **Served at 65,536 positions with two slots** (`tt-serve` at `27228c7c`, `users.py`, one run, over HTTP, greedy, 400 tokens a short
+  prompt): alone 45.2, 38.2 and 50.9 ms a token; two users 73.2 and 62.3, the first reply waiting 1.8 s once for the second's prompt;
+  three users 85.2, 65.4 and 56.8, the third's first text after 30.7 s, when a slot is free. A 50,057-token prompt: first text 23.5 s
+  alone, 46.1 beside a reply, which runs at 95.1 ms a token meanwhile. Two conversations of 50,377 tokens go on at once, first text after
+  2.8 and 1.7 s. Every reply is the one it is alone. Loaded in 130.1 s, traces built in 531.5.
+- **Two slots of 131,072 positions do not fit** (`tt-serve --context 131072 --slots 2`): the second card runs out in the capture of a
+  slot's chunk, 1.1-1.5 MB a channel left.
 - Served (`silicon_serve::qwen4_serves_two_users_on_two_cards`, `1798165948`, 9,216 positions, chunks of 64, 256 and 1,024): four
   replies asked for at once, 925 tokens in 25.45 s; each is the one it is alone, and so beside a long prompt.
 
