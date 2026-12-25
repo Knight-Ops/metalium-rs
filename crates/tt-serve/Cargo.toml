@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+# `cargo run -p tt-serve` is the server; `tt-serve-soak` is asked for by name.
+default-run = "tt-serve"
 
 # The tests that read `vendor/weights/<model>/` (`cargo xtask fetch-weights --model <name>`: its
 # tokenizer and chat template) are ignored unless this is on, as in tt-models.
@@ -34,7 +36,7 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 
 # HTTP: OpenAI's JSON over axum, server-sent events for streams.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "process", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "process", "signal", "time", "io-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 serde = { workspace = true, features = ["std"] }

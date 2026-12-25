@@ -176,6 +176,17 @@ tt-serve-replay --record ~/tt-record --at 127.0.0.1:8000 --greedy    # ask it al
 `tt-serve-scripted` is this server with written replies in place of a model, to try a client or a protocol: `cargo run
 -p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3b --script replies.json` (`--help` has the format).
 
+## A soak test
+
+`tt-serve-soak` sends mixed traffic to a running server and checks every reply: repeated prompts, growing
+conversations, seeded samples, prompts that are too long, clients that leave part-way, more of them than slots. Two
+conversations never see each other's passwords. `--same-to 4800` is Muse Glimmer's: past it a reply asked for twice may differ. Times are
+printed by window. It exits with 1 if anything failed.
+
+```bash
+cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 --minutes 240 --long 100000 --same-to 4800
+```
+
 ## What it serves
 
 | Route | |
