@@ -13,7 +13,8 @@
 //!   the window, any `WRITE_L1` before the session names its tiles, a list naming a coordinate no
 //!   Tensix tile has, and the entry on RISCV B.
 //! - **A multicast lands in every tile of its rectangle** (`op::WRITE_L1_MCAST`, NoC #1): four
-//!   peers in a 2x2 rectangle hold the bytes, two tiles beside it the poison; in one list with
+//!   peers in a 2x2 rectangle hold the bytes, two tiles beside it the poison, one of them of three
+//!   requests linked under one reservation (`noc::multicast`, `PATH_RESERVE`); in one list with
 //!   unicasts before and after it, every write lands (NC counts the multicast's acknowledgements
 //!   with its earlier writes landed and nothing else in flight). The host refuses a rectangle with
 //!   a tile not the session's; the tile refuses one holding itself, a reversed one, one across the
@@ -70,6 +71,8 @@ const PEERS: [(u8, u8); 2] = [
 const BYSTANDER: (u8, u8) = (GATE_TILE.0 + 1, GATE_TILE.1 + 1);
 /// Lengths written, each at the next 64-byte boundary of the window.
 const LENS: [u32; 5] = [64, 1040, 4160, 16384, 8256];
+/// A multicast of three requests, sent linked: one reservation of its tree for the three.
+const LINKED: u32 = 2 * 16384 + 1040;
 
 fn window() -> std::ops::Range<u64> {
     tt_isa::l1::DATA.end - WINDOW_LEN..tt_isa::l1::DATA.end
@@ -415,7 +418,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
             want_beside0[(window().start - base) as usize + skew as usize + 64..].fill(POISON);
             let mut want_rect = vec![POISON; (WINDOW_LEN + GUARD) as usize];
             let (mut from, mut to) = (SRC + skew, window().start as u32 + skew);
-            for len in LENS {
+            for len in LENS.into_iter().chain([LINKED]) {
                 list.push([op::WRITE_L1_MCAST, corners, 0, to, from, len, 0, 0]);
                 let at = (to as u64 - base) as usize;
                 let s = (from - SRC) as usize;

@@ -1812,7 +1812,8 @@ from NC's L1 into a peer Tensix tile's L1 (gate `step218_l1_write_records`; card
   and 9) while one sender a column multicasts `B` down it, all on NoC #1, 22 senders over a 10x12 grid with every tile a
   receiver of two: every product bit for bit, no hang, and the multicasts do not bind the product (a sender's own GDDR
   reads do). A 16-byte multicast from one op-level credit word to the same word in a rectangle (a ready count) lands as
-  a plain write; the words are L1 like any other to the NoC.
+  a plain write; the words are L1 like any other to the NoC. (Until 2026-12-25 a strip's requests went out one after
+  another, each with a reservation of its own: see "A multicast that never ends".)
 
 ## A region at the top of L1 costs a product only past its plan's floor (2026-10-21, card 0)
 
@@ -2560,3 +2561,40 @@ from one credit releasing every mover):
 - **`op::LOOP` (`0x50`, `tt_isa::dm`, `tt_firmware::mover`):** chunk-local loop header spanning `1 + body + deltas` entries inside one 64-entry trace chunk (`TRACE_CHUNK_ENTRIES = 64`). `fetch_ahead` must advance by `1 + body + deltas` on `op::LOOP` so it does not walk into delta words. Keep `run_loop` `#[cold] #[inline(never)]` out of `.text.hot` and keep `run_entries_based` as one single function at `0x74` (splitting `run_slice` out regressed `dm_b` I-cache locality and decode latency by ~3.5%).
 - **`ARG[0..4]` + `PARAMED` (`crates/tt-isa/src/mailbox.rs`, `crates/tt-firmware/src/{fused.rs, corpus.rs}`, `step431_role_runtime_args`):** `ARG_COUNT = 4` at `MAILBOX_BASE + 0x70`, `PARAMED = 1 << 28`. Cached role programs in `PROGRAM_CACHE` are never mutated; patching happens on the fly during the push into the instruction FIFO. Keeping `paramed || looped` inside `#[cold] #[inline(never)] fn push_parsed` avoids a 448-byte stack zeroing on plain and fused role launches.
 - **`mover.rs::exec` opcode direction DCE:** guarding `Entry::decode` with explicit `IS_NC && matches!(w[0], ...)` / `!IS_NC && matches!(w[0], ...)` lists lets LLVM dead-code-eliminate B-only decode arms from `dm_nc` (−1,660 B `safe`, −1,508 B `profile`, raising `dm_nc` `profile` room from 108 B to 1,616 B) and NC-only arms from `dm_b`.
+
+## A multicast that never ends (2026-12-25, card 0)
+
+**The rule: a tile has one multicast in flight, or several linked under one reservation.** A server of Muse Glimmer's
+weight streaming hung card 0 after 5.5 minutes, and NoC #1 then stayed jammed for every later process until both cards
+were reset. Half of the model on that card alone, with no traffic between cards, did it twice more:
+
+| Run (half of Glimmer, four layers) | Mover | Result |
+|---|---|---|
+| 12 chunks of 960, then 4 rounds, in turn (`1798207239`) | old | hung after 3,048 chunks |
+| a chunk and a round in turn (`1798218646`) | old | **hung after 2,652 chunks** |
+| the same (`1798221792`) | this fix | **no hang in 38,700 chunks**, every token the same; ended by the test's one-hour limit |
+
+- **What was stuck** (`TT_STALL_DUMP=1`, `Session::dump_units`): both times the weight sender on (6, 11), whose
+  rectangle is x 4-6, y 7-11. Of the seven 16 KiB requests of one 113,152-byte chunk, one was `STARTED` and never `SENT`
+  and the next waited in the command registers. No other tile had a request outstanding.
+- **It matches a bug Tenstorrent documents** in the current ISA documentation (`BlackholeA0/NoC/MemoryMap.md`,
+  `NOC_CMD_PATH_RESERVE`; newer than our pin): a multicast whose reservation is refused at a router two or more hops past its
+  own, because another multicast *from any initiator* still holds the virtual channel there, can lose a flit and hang the
+  NoC. Wait for each multicast's acknowledgements before one not linked to it. Here the other multicast can only be the
+  sender's own previous request: no other tile's multicast passes that rectangle in the op, and the second run already
+  kept barriers between ops whose multicasts meet.
+- **What the mover does now** (`mover::multicast_l1`): an entry's requests are linked (`NOC_CMD_VC_LINKED`), one reservation for
+  all of them, and the next entry waits for the last one's acknowledgements, in a run (`MCAST_RUN_ACKS`) too. A barrier's release
+  waits between its rectangles. Between ops, `barriers.rs` keeps a barrier where two units' multicast trees share a
+  router (`noc::multicast::Tree`).
+- **Still unordered:** multicasts of different units within one op (a planned op's rows, a blocked product's rows across
+  its columns). The rule covers them too, but they did not hang here (below).
+- **What did not reproduce it** (old mover, card 0, all passed), so a storm of multicasts alone is not a test of this:
+  the two streamed products replayed 436,816 times (`1798212794`); six senders of seven-request chunks, 189 M each quiet
+  (`1798214654`) and 52 M each among other writes (`1798214050`), 26 M each to L1 bank 28 (`1798218241`; tt-metal issue
+  66695 finds multicasts there slower); twelve senders whose trees all cross, 41 M small (`1798212131`) and 19.5 M of 16 KiB among
+  writes (`1798212373`). Card 1 (`1798207259`) and both cards together (`1798208504`) ran the model for 17-20 minutes without one.
+- **What it costs** (performance contract, four layers, card 0, one run an arm, old mover against new): a Glimmer chunk of 960
+  34.03 -> 34.13 ms, its decode step 6.56 -> 6.62 (`1798228371`, `1798225630`); a Qwen4 step 7.29 -> 7.40 (`1798228529`,
+  `1798225780`). The parts were not timed apart.
+- **After a hang, reset both cards** before anyone else uses them.

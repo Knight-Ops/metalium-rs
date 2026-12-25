@@ -522,13 +522,15 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
 /// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, the multicast of `len` bytes
 /// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
 /// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
-/// decoded and checked once, not a request at a time), then their acknowledgements
+/// decoded and checked once, not a request at a time) and linked, one reservation of the tree for
+/// all of them, then their acknowledgements
 /// counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
 /// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
 /// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
 /// and does not wait for them; the run's first still waits for NC's earlier writes, and a later
-/// one finds only the run's multicasts in flight ([`settle_multicasts`] ends a run before any
-/// other entry).
+/// one waits for the one before it ([`settle_multicasts`], as before any other entry): a
+/// reservation refused by an earlier multicast's can jam the NoC (`noc::multicast`,
+/// `PATH_RESERVE`), so no tile has two in flight that are not linked.
 #[link_section = ".text.warm"]
 #[inline(never)]
 fn multicast_l1(
@@ -557,20 +559,20 @@ fn multicast_l1(
     let mut off = 0;
     while off < len {
         let piece = (len - off).min(max);
-        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN)
+        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, false)
             .map_err(|_| dm::error::ALIGNMENT)?;
         off += piece;
     }
     let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32;
+    settle_multicasts()?;
+    noc::wait(TXN);
     let r = mcast_run();
-    if r.acks == 0 {
-        noc::wait(TXN);
-        r.before = noc::wr_acks_on(Niu::Noc1);
-    }
+    r.before = noc::wr_acks_on(Niu::Noc1);
     let mut off = 0;
     while off < len {
         let piece = (len - off).min(max);
-        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN) {
+        let more = off + piece < len;
+        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, more) {
             noc::issue_multicast_on(Niu::Noc1, &regs);
             r.acks += acks;
         }
@@ -1455,9 +1457,10 @@ fn reached(v: u32, target: u32) -> bool {
 
 /// The coordinator's release of `target`: once the last release's acknowledgements are in, one
 /// multicast write of it a rectangle of `dm::BARRIER_RECTS`, response-marked (non-posted, as
-/// Blackhole needs a multicast), path-reserved, on static virtual channel 4. It does not wait for
-/// these: a later release writes a later target, so a recipient that sees this one late waits no
-/// longer than its target needs.
+/// Blackhole needs a multicast), path-reserved, on static virtual channel 4, each once the one
+/// before it is acknowledged (their trees share routers: `noc::multicast`, `PATH_RESERVE`). It does
+/// not wait for the last: a later release writes a later target, so a recipient that sees this one
+/// late waits no longer than its target needs.
 #[cold]
 #[inline(never)]
 fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
@@ -1478,6 +1481,9 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
     let mut acks = 0u32;
     for i in 0..n as u64 {
         let hi = rd(dm::BARRIER_RECTS + 4 + 8 * i);
+        if acks != 0 && noc::wr_acks().wrapping_sub(start) < acks {
+            wait_acks(Niu::Noc0, start, acks)?;
+        }
         acks = acks.wrapping_add(rd(dm::BARRIER_RECTS + 8 + 8 * i));
         let regs = tt_isa::noc::multicast::registers_to(
             dm::BARRIER_RELEASE_STAGE as u32,
@@ -1486,6 +1492,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
             hi,
             me,
             RELEASE_TXN,
+            false,
         )
         .map_err(|_| dm::error::ALIGNMENT)?;
         noc::issue_multicast(&regs);
