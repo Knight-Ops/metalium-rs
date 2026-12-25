@@ -96,6 +96,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   - First messages, in tokens on Qwen4 / Inkling / Glimmer: Codex 8,799 / 10,006 / 8,929; Claude Code 17,638 / 20,240 /
     17,461; opencode 16,532 / 17,825 / 16,240. The second turn read 106 to 221 tokens, in whole chunks of 64.
     **Inkling's 2,048 positions are too few for any of them**, Qwen4's default 9,216 for two of the three.
+  - `tt-serve-soak` (`src/bin/tt-serve-soak.rs`, its test runs it against a good stand-in server and five bad ones) sends mixed
+    traffic to a running server for as long as asked: a repeated greedy prompt has the reply it got alone, a conversation's
+    every turn has the fact its first message gave, a seed draws the same reply twice, a prompt too long is a 400.
 - **The performance contract** (ADR 0006), the inference default: each model loaded as its
   benches load it (`tt_serve::models::with_decoder`, which the gates call too).
 - **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;
