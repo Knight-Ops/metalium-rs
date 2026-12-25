@@ -20,6 +20,21 @@ A published crate comes after these.
 least 1% end to end; drop it, code and knob included, if it does not. A default never slows a model by more than 0.5%,
 never holds a weight twice, and takes no GDDR that grows with the model.
 
+### Active plans
+
+In execution order:
+
+1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`, `#194`),
+   the `#266` multicast hang (unblocking `#268` and Glimmer drafting), `profile` firmware headroom, and on-disk trace
+   snapshots.
+2. [configurable-multi-card.md](configurable-multi-card.md) — ring-only N-card extension point, `mesh_group` and
+   `LayoutSpec` (1- and 2-card configurable now; 4-card gated on `ttsim-x4`), and cross-model runtime generalization.
+3. [blackhole-native-ptq.md](blackhole-native-ptq.md) — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption,
+   BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq` checkpoints).
+4. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
+   and `session.rs` cleanup (Inkling 2 Mini stays on hold).
+5. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
+
 ## Prefill
 
 The plan, with its own list, is [prefill.md](prefill.md): Qwen4's route table, its hyper-connection reads and the experts'
