@@ -1028,7 +1028,7 @@ fn qwen4_masked_attention_by_length() {
     })
 }
 
-/// Screen (docs/plans/qwen4-flash-attention.md §2.2): Qwen4's full-attention core at a 1,024-row
+/// Screen (docs/guide/attention.md): Qwen4's full-attention core at a 1,024-row
 /// chunk of an 8,192-token prompt, cache 9,216 (36 key blocks of 256), as the flash op's block part
 /// (`burn_tt::attention_partials`) against today's composition (Burn's `attention` with the mask
 /// repeated over the query groups). Each form captured as a trace and timed by its replay (the

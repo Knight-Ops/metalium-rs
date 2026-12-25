@@ -1,5 +1,5 @@
-//! A prompt chunk's routed experts grouped by expert (slice 9, `tt_models::moe::grouped_experts`;
-//! `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`, ADR 0008's performance
+//! A prompt chunk's routed experts grouped by expert (`tt_models::moe::grouped_experts`;
+//! `docs/guide/mixture-of-experts.md`, ADR 0008's performance
 //! contract): the route table (`burn_tt::route_pages`), each page's tokens gathered, `gate`, `up`
 //! and `down` streamed once a page (`burn_tt::matmul_grouped`), and each token's picks' partials
 //! added in ascending id.
@@ -352,8 +352,8 @@ fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
-        // Every page read: the two cards skip their unused pages (`docs/plans/operand-reuse.md`
-        // R1), and must give these bits.
+        // Every page read: the two cards skip their unused pages (`docs/guide/mixture-of-experts.md`),
+        // and must give these bits.
         probe_skip_from(Some(usize::MAX));
         save("one_card", &bits(&grouped::<B>(&e, true, &d)));
         probe_skip_from(None);
@@ -464,7 +464,7 @@ fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     }
 }
 
-/// A capture whose exchange is refused (S9.4: a chunk's exchanges past a sender's descriptors,
+/// A capture whose exchange is refused (a chunk's exchanges past a sender's descriptors,
 /// forced here by `mesh::probe_list_pieces`) is refused as an error naming the exchange, even
 /// with a state written in place after it (a decode cache's scatter), and the device goes on: the
 /// same capture without the probe is the oracle's bits. (Before: the in-place write panicked on

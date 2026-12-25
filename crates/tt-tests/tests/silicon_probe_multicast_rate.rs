@@ -1,4 +1,4 @@
-//! G1 (`docs/plans/kernel-ceiling-and-l2-graph.md`): the rate RISCV NC moves L1 to other units' L1,
+//! The multicast rate (`docs/guide/matmul.md`): the rate RISCV NC moves L1 to other units' L1,
 //! alone, as a multicast product's sender moves a strip (`tile_op::multicast`). In the product a
 //! sender's NC multicast a 64-tile strip at ~20 GB/s, under a NoC link's ~43: is that the
 //! multicast's own rate, its requests' size, or its settling?

@@ -1,4 +1,4 @@
-//! `MathMode::{Precise, Approx}` (`hardware-coverage.md` S10): a fast,
+//! `MathMode::{Precise, Approx}` (`isa-coverage.md` S10): a fast,
 //! opt-in approximate mode for the transcendentals.
 //!
 //! Every S3/S4 program in [`super::ops`] is built for a derived bound of a few
@@ -55,7 +55,7 @@ use tt_isa::isa::Instruction;
 /// approximate one. `Precise` is the default.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MathMode {
-    /// The programs of `hardware-coverage.md` S3/S4, held to `EXP_BOUND` and
+    /// The programs of `isa-coverage.md` S3/S4, held to `EXP_BOUND` and
     /// the rest.
     #[default]
     Precise,

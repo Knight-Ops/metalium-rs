@@ -1,4 +1,4 @@
-//! T5 of `docs/plans/tensor-parallelism.md` (design v2): a mixture-of-experts layer's experts dealt
+//! Dealt experts (`docs/guide/multi-card.md`): a mixture-of-experts layer's experts dealt
 //! by expert over two cards (`burn_tt::tp::TpEngine`, `Engine::place_experts`), on ttsim's two
 //! chips (`bh_x2`).
 //!
@@ -9,7 +9,7 @@
 //!   oracle's two halves on replicated weights (each half's ids remapped on the host to its half
 //!   of `[E0..h, Z, Eh..2h, Z]`, then `y0 + y1`), for ids all on card 0, all on card 1, and split;
 //!   one exchange (the halves' sum), none for the ids or `gate`/`up`;
-//! * **several tokens at once** (`docs/plans/inkling-loop.md` C3): five tokens through each routed
+//! * **several tokens at once** (`docs/guide/mixture-of-experts.md`): five tokens through each routed
 //!   product together cross as one exchange (five a token at a time), bit for bit each alone and
 //!   the oracle; the model's MoE layer of five tokens likewise, against a token at a time;
 //! * **negative control**: card 1's local ids one expert off (`tp::probe_expert_ids_one_off`)
@@ -284,7 +284,7 @@ fn experts_rows(e: &mut E<'_>, l: &Layer, w: usize, x: BufferId, ids: BufferId) 
 /// Five tokens' choices (ascending, as a router's): all card 0's, all card 1's, split, two alike.
 const TOKENS: [[usize; 2]; 5] = [[0, 1], [2, 3], [1, 2], [0, 3], [1, 2]];
 
-/// Several tokens at once on two cards (`docs/plans/inkling-loop.md` C3): with the experts dealt
+/// Several tokens at once on two cards (`docs/guide/mixture-of-experts.md`): with the experts dealt
 /// by expert, each card's routed products of the five tokens are one op each, and `down`'s
 /// `[5, HIDDEN]` halves cross as **one** exchange (five, a token at a time); the result is bit for
 /// bit each token's alone on two cards, and the one-card oracle's (each half in turn, then their
@@ -539,8 +539,8 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
 
 /// The model's MoE layer (`tt_models::inkling::moe_experts`, the routed form, the halves' layout)
 /// on five tokens, through each routed product at once (`tt_models::moe::routed_experts`,
-/// `docs/plans/inkling-loop.md` C3) and a token at a time (the layer run on each token alone, what
-/// it ran before C3): bit for bit, on one card (6 routed products against 30: the two
+/// `docs/guide/mixture-of-experts.md`) and a token at a time (the layer run on each token
+/// alone): bit for bit, on one card (6 routed products against 30: the two
 /// halves' three products once, not once a token) and on two cards with the experts dealt by
 /// expert, against the one card's.
 #[test]
@@ -643,8 +643,8 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
         assert_eq!(
             (products, products_alone),
             (4, 4 * t as u64),
-            // Two halves' `gate` and `up` as one joined op each (the vertical slice's L3, on by
-            // default since 2026-12-09) and their `down`s: 4 routed calls a visit, not 6.
+            // Two halves' `gate` and `up` as one joined op each (on by
+            // default) and their `down`s: 4 routed calls a visit, not 6.
             "one card: the routed products run"
         );
         assert!(at_once.iter().any(|&w| w != 0), "a result");

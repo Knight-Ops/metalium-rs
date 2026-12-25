@@ -28,7 +28,7 @@
 //!   before 2026-10-31, and must miss by more than 3x (it chose 8 units for a 64-row product
 //!   that unprofiled ran on 64, `1793473164`).
 //! * **A streamed pair's batches, unit by unit** (`Detail::Pipeline`,
-//!   `docs/completed-plans/decode-product-meter.md`). Two one-row products over every tile, each its own
+//!   `docs/learnings/profiling.md`). Two one-row products over every tile, each its own
 //!   trace: `down`'s shape with `K` streamed (a ring of two batches) and `gate|up`'s with `K`
 //!   whole (a ring of one). Every batch on every unit is told (B's credits joined with T0's and T2's
 //!   tables, none dropped), and its times show the credit protocol's own order: B reserves, is
@@ -37,7 +37,7 @@
 //!   comparison across cores within the stamps' own resolution, `CROSS_CORE_SLACK`). The
 //!   detail costs a product's span at most 1.5x `Ops`'s. Its control: the same traces under `Ops`
 //!   tell no batches.
-//! * **A barrier's release taken apart** (`Detail::Release`, `docs/plans/inkling-loop.md` P0b):
+//! * **A barrier's release taken apart** (`Detail::Release`, `docs/learnings/profiling.md`):
 //!   on a captured chain over every tile, each op's release is taken apart in every replay that
 //!   stamps it, on the last unit to arrive and on unit 0 (`ReleaseSample`): the last unit's parts
 //!   (its moves landing, its arrival's round trip, its sight of the release, the tail after it)

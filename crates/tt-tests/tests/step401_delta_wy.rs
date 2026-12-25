@@ -1,5 +1,5 @@
-//! The chunkwise Gated DeltaNet delta rule as one fused op (`docs/plans/compute-bound-prefill.md`
-//! Q3): `burn_tt::delta_wy`, each 32-row block's `(I + A) [W | U] = [beta K exp(G) | beta V]`
+//! The chunkwise Gated DeltaNet delta rule as one fused op (`docs/learnings/prefill-prior-art.md`
+//! section 1): `burn_tt::delta_wy`, each 32-row block's `(I + A) [W | U] = [beta K exp(G) | beta V]`
 //! solved in F32 on the SFPU (`step400_unit_lower_solve`) and the recurrence `V' = U - W S`, `O =
 //! Qg S + P V'`, `S = gamma S + Kd^T V'`, the state in L1 through every block.
 //!

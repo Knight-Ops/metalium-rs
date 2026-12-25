@@ -1,6 +1,6 @@
 //! Calling fused `.ttinsn` code (`tt_isa::ttinsn`): a role program the host wrote to the program
 //! cache as RISC-V code that pushes its Tensix words by executing them, its length flagged
-//! `tt_isa::ttinsn::FUSED` (`docs/completed-plans/ttinsn-push.md`).
+//! `tt_isa::ttinsn::FUSED` (`docs/guide/kernel-fusion.md`).
 //!
 //! The build-time instruction gate cannot see code written at run time: the host validated it
 //! (`tt_isa::ttinsn::validate`) and ran it against the program's own expansion before writing it,
@@ -9,7 +9,7 @@
 //! A core's instruction cache is not coherent with L1: the program cache reuses its addresses for
 //! other programs, so code is called only after the cache is invalidated
 //! (`InstructionCache.md`, "Cache invalidation"). Without it, a rewritten program runs as it was
-//! (`docs/learnings/silicon-operating-notes.md`, the `.ttinsn` experiment's stale-code control).
+//! (`docs/learnings/silicon-operating-notes.md`, "Pushing instructions and `.ttinsn`").
 
 use crate::publish;
 use tt_isa::cfg::{generated::global::RISCV_IC_INVALIDATE_InvalidateAll, ConfigBank};

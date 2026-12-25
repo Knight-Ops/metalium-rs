@@ -1,4 +1,4 @@
-//! C2u of `docs/plans/inkling-loop.md`: **a router's picks and their normalisation as one op**
+//! (`docs/guide/mixture-of-experts.md`) **A router's picks and their normalisation as one op**
 //! (`tt_kernels::tensor::pick_normalize_rows`, `Session::pick_normalize`; burn-tt routes to it
 //! from `Tt`'s fusion stream, `fusion::chain::PICK_NORMALIZE` and `PICK_RENORMALIZE`, on by
 //! default; the gates compare it with the separate ops through `burn_tt::set_pick_normalize`). Inkling's router picks its `k` experts' scores

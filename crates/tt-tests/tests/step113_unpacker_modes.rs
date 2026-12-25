@@ -416,7 +416,7 @@ fn silicon_probe_transpose_isolated() {
 /// 13 low mantissa bits: `SrcA` holds 19 bits). Either way the mover's
 /// `READ_TRANSPOSED` stays the payload-preserving contract.
 #[cfg(feature = "silicon")]
-#[ignore = "measurement: on card 0 the unpacker transpose into SrcA is NOT a pure permutation of the plain SrcA path (the plain path itself normalizes signed zeros, subnormals and low mantissa bits); the MEASURE lines are the M3 evidence, see hardware-coverage.md"]
+#[ignore = "measurement: on card 0 the unpacker transpose into SrcA is NOT a pure permutation of the plain SrcA path (the plain path itself normalizes signed zeros, subnormals and low mantissa bits); the MEASURE lines are the M3 evidence, see isa-coverage.md"]
 #[test]
 fn silicon_transpose_is_a_pure_permutation_of_the_plain_src_path() {
     const SPECIALS: [u32; 20] = [

@@ -1,4 +1,4 @@
-//! The free-op probe (`burn_tt::probe_free`; review G2.0, `docs/plans/kernel-ceiling-and-l2-graph.md`):
+//! The free-op probe (`burn_tt::probe_free`; `docs/guide/kernel-fusion.md`):
 //! a fusion family's bound is only as good as the probe's reach, so this gate holds what it frees.
 //!
 //! - **An op it names is left out, on `TtBackend` and on `Tt`:** `x + y` with `float_add` named is

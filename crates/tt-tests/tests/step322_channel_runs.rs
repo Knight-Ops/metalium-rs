@@ -1,4 +1,4 @@
-//! C2s of `docs/plans/inkling-loop.md`: **a one-row product's transposed `B` read a channel's
+//! (`docs/learnings/performance-log.md`) **A one-row product's transposed `B` read a channel's
 //! run a request** (`tt_kernels::tensor::channel_runs`, on by default; the gates compare it with a tile a
 //! request through `tensor::set_channel_runs`). Inkling's residual mix scores its states as `q S^T`, `q` one row
 //! and `S` `[n, 2304]` FP32, on one unit: 72 tiles a request, each held to ~0.24 us by the weight
