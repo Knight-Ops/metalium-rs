@@ -27,6 +27,8 @@ impl Server {
             .args(["--model", model, "--bind", &format!("127.0.0.1:{port}")])
             .arg("--script")
             .arg(script)
+            .arg("--record")
+            .arg(script.with_file_name("record"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -141,7 +143,9 @@ fn agents_read_a_file_through_the_server() {
         };
         let script = json!([
             {"when": ["title generator"], "content": "A file"},
-            {"when": [MARK], "reasoning": "It has been read.", "content": format!("It says {MARK}.")},
+            {"when": [MARK, "It has to be read."], "reasoning": "It has been read.",
+                "content": format!("It says {MARK}.")},
+            {"when": [MARK], "content": "The reasoning before the call was not sent back."},
             reads("codex", "exec_command", json!({"cmd": "cat a.txt"})),
             reads("claude", "Read", json!({"file_path": file})),
             reads("opencode", "read", json!({"filePath": file})),
@@ -162,6 +166,28 @@ fn agents_read_a_file_through_the_server() {
             for l in server.log.try_iter() {
                 println!("{model}, {c}: {l}");
             }
+        }
+        // What was recorded of the sessions scores as they went, and asked again the replies are the same.
+        let replay = Command::new(env!("CARGO_BIN_EXE_tt-serve-replay"))
+            .arg("--record")
+            .arg(dir.join("record"))
+            .args(["--at", &format!("127.0.0.1:{}", server.port)])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&replay.stdout);
+        println!("{said}");
+        let n = std::fs::read_dir(dir.join("record")).unwrap().count() / 2;
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        for want in [
+            format!("recorded: {n} of {n} replies good"),
+            format!("again: {n} of {n} replies good"),
+            format!("as recorded: {n} of {n}"),
+        ] {
+            assert!(said.contains(&want), "{model}: {want}\n{said}");
         }
     }
 }

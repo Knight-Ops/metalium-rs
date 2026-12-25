@@ -10,6 +10,8 @@
 //!   one slot;
 //! - [`models`]: the models served, how each is loaded and traced;
 //! - [`api`]: the HTTP routes;
+//! - [`record`]: requests and replies kept as files, where asked;
+//! - [`score`]: how well a recorded or replayed reply does as an agent's;
 //! - [`scripted`]: written replies in place of a model, with no card;
 //! - [`service`]: its options from a file, a key its clients give, and what it lacks to start;
 //! - [`watch`]: a log line and counts of each request, and the limits it is held to;
@@ -18,6 +20,8 @@
 pub mod api;
 pub mod engine;
 pub mod models;
+pub mod record;
+pub mod score;
 pub mod scripted;
 pub mod service;
 pub mod slots;

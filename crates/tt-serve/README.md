@@ -86,6 +86,21 @@ api-key-file = "/home/me/.config/tt-serve/key"
 - The unit gives a stop 15 minutes. Without `--weights` the server reads the repository it was built in, which then has to stay.
 - It takes the cards for as long as it runs, and knows nothing of other programs' locks on them.
 
+## How well a model does as an agent
+
+```bash
+tt-serve --record ~/tt-record ...                                    # work with your agents as usual
+tt-serve-replay --record ~/tt-record                                 # score what was recorded
+tt-serve-replay --record ~/tt-record --at 127.0.0.1:8000 --greedy    # ask it all again, and score that
+```
+
+- Off unless asked for. A record holds everything the clients sent, your files' contents included, in files only you can read. Keys are
+  not in it. Nothing deletes it but you.
+- A reply is good if it ended by itself, is not empty, has none of the model's markup in its text, calls only tools that were declared, with
+  arguments their schemas allow, and does not make the calls just made again. Whether it was *right* is not judged.
+- Each request is replayed with the conversation as it was recorded, so one bad reply does not spoil those after it. No tool is run.
+- To compare two models or two builds, replay one record against each, with `--greedy`.
+
 ## With no card
 
 `tt-serve-scripted` is this server with written replies in place of a model, to try a client or a
@@ -173,6 +188,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `scripted` | Written replies in place of a model, in its own markup, with no card. |
 | `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
+| `record`, `score` | Requests and replies kept as files where asked, and how good a reply is. |
 | `service` | Options from a file, the API key, and what is missing to start. |
 | `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |

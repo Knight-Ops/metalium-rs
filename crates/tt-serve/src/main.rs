@@ -16,11 +16,11 @@ use burn_tt::Topology;
 use tt_models::quant::Format;
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::models::{self, Cards, EngineConfig, Model};
-use tt_serve::service;
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
 use tt_serve::watch::{Limits, Watch};
+use tt_serve::{record, service};
 
 const USAGE: &str = "\
 tt-serve: an OpenAI-compatible server for a model on Blackhole cards
@@ -58,6 +58,8 @@ OPTIONS:
   --reply <n>          the longest reply, in tokens, of a request that does not say (32768)
   --api-key-file <f>   a file with the key that clients have to give, as OpenAI's or Anthropic's do;
                        without it anyone who can reach the address is served
+  --record <dir>       keep every request and its reply there, all that they say, for
+                       `tt-serve-replay`; files only you can read (default: nothing is kept)
   --weights <dir>      where the checkpoints are, a directory each (default: this repository's
                        vendor/weights)
   --config <file>      these options from a TOML file, `context = \"128k\"` for `--context 128k`; one
@@ -74,6 +76,8 @@ struct Args {
     limits: Limits,
     /// The key its clients have to give.
     key: Option<String>,
+    /// Where requests and replies are kept.
+    record: Option<PathBuf>,
     /// Only say whether it could start.
     check: bool,
 }
@@ -119,6 +123,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut grace = Duration::from_secs(30);
     let mut limits = Limits::default();
     let mut key = None;
+    let mut record = None;
     let mut check = false;
     let mut weights = None;
     let list = |v: &str| -> Result<Vec<usize>, String> {
@@ -198,6 +203,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }) = n;
             }
             "--api-key-file" => key = Some(service::key(Path::new(&value()?))?),
+            "--record" => record = Some(PathBuf::from(value()?)),
             "--weights" => {
                 let dir = PathBuf::from(value()?);
                 if !dir.is_dir() {
@@ -241,6 +247,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         grace,
         limits,
         key,
+        record,
         check,
     })
 }
@@ -349,10 +356,17 @@ fn run(args: Args) -> Result<(), String> {
         stop: stop.clone(),
         watch: Watch::new(args.limits),
     });
-    let routes = match args.key {
-        Some(key) => service::guarded(router(state), key),
-        None => router(state),
-    };
+    let mut routes = router(state);
+    if let Some(dir) = &args.record {
+        eprintln!(
+            "tt-serve: every request and reply is kept in {}",
+            dir.display()
+        );
+        routes = record::recorded(routes, dir)?;
+    }
+    if let Some(key) = args.key {
+        routes = service::guarded(routes, key);
+    }
     serve(args.bind, routes, engine.thread, stop)
 }
 
