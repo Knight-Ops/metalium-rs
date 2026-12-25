@@ -15,7 +15,7 @@ const HEADS: usize = 16;
 const ROWS: usize = 960;
 
 /// `(keys, the most MB of lists, of programs)`.
-const MOST_MB: [(usize, f64, f64); 2] = [(66_240, 10.5, 4.4), (263_040, 38.5, 4.4)];
+const MOST_MB: [(usize, f64, f64); 2] = [(66_240, 6.2, 4.4), (263_040, 20.0, 4.4)];
 
 fn name(head: u32) -> String {
     let known = [
