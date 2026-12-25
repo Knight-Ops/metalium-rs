@@ -486,8 +486,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
 
     /// [`Self::new`] for `slots` sequences at once, each with its own caches and its own traces over them:
     /// its prompts are read there ([`Self::prefill_slot`]) and decoded there, two slots overlapped, one in
-    /// each stage ([`Self::step_slots`]). Every slot's steps are captured before any slot's chunks: their
-    /// programs then lie where the first slot's do, and going from one to another puts none back. The
+    /// each stage ([`Self::step_slots`]). Each step is captured for every slot in turn, and all before any
+    /// slot's chunks: their programs then lie where the first slot's do, and going from one to another puts
+    /// back no more than one slot's own steps do. The
     /// calls that name no slot are of slot 0.
     pub fn with_slots(
         models: [&'m M; 2],
