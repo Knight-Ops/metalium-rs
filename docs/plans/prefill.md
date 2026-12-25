@@ -15,6 +15,7 @@ What was tried and lost: [failed-approaches.md](../learnings/failed-approaches.m
 |---|--:|---|
 | Qwen4-35B-A3B | 3,170.7 ms (`1798066413`) | 40 layers, `LayerPipeline`, `Tt`, 2,048-row chunks, without the guessing layer |
 | the same | 3,195.8 ms (`1798065436`) | 1,024-row chunks |
+| the same, as served | 3,215.6 ms (`1798229050`) | 1,024-row chunks, with the guessing layer, its state kept for the next turn |
 | Inkling 2 Mini | 42.34 s | tensor parallel, 128-row chunks; **its card work is on hold** |
 
 Qwen4 needs 171 ms more at 2,048 rows, 196 ms at 1,024. Two cards take turns, so `n` equal chunks cost `n + 1` slots of

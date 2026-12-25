@@ -12513,15 +12513,30 @@ impl<T: Transport> Session<T> {
 
     /// Copy `src`, bit for bit, into an existing allocated tensor `dst`.
     pub fn copy_into(&mut self, src: &DramTensor, dst: &DramTensor) -> Result<(), TensorError> {
-        self.drop_twin(dst)?;
-        let units = self.spread_for(tiles_of(src));
-        let work = tensor::copy_into(src, dst, units)?;
-        self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET)?;
-        dst.set_pad(if src.pad() == tensor::Pad::Zero {
-            tensor::Pad::Zero
-        } else {
-            tensor::Pad::Undefined
-        });
+        self.copy_all_into(&[(src, dst)])
+    }
+
+    /// [`Session::copy_into`] of each pair, as one op ([`tensor::copy_all_into`]): many small tensors
+    /// cost the host the lists of one.
+    pub fn copy_all_into(
+        &mut self,
+        pairs: &[(&DramTensor, &DramTensor)],
+    ) -> Result<(), TensorError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let units = self.spread_for(pairs.iter().map(|(src, _)| tiles_of(src)).sum());
+        let (jobs, desc) = tensor::copy_all_into(pairs, units)?;
+        for (_, dst) in pairs {
+            self.drop_twin(dst)?;
+        }
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        for (src, dst) in pairs {
+            dst.set_pad(match src.pad() {
+                tensor::Pad::Zero => tensor::Pad::Zero,
+                _ => tensor::Pad::Undefined,
+            });
+        }
         Ok(())
     }
 

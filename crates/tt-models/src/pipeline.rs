@@ -296,6 +296,9 @@ pub struct SlotTime {
     pub wall: Duration,
     /// The hop after it, both cards idle; zero without one.
     pub hop: Duration,
+    /// Each card's running state kept after it, for a later prompt to go on from, until its copies
+    /// are handed over.
+    pub kept: [Duration; 2],
 }
 
 impl SlotTime {
@@ -1384,11 +1387,15 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 // Between two slots: the next runs each stage's next chunk over the state.
                 for v in slot.iter().flatten() {
                     let (of, chunk) = (&self.stages[v.stage].lanes[lane], chunks[v.chunk]);
+                    let t0 = Instant::now();
                     of.kept.borrow_mut().arrived(
                         &of.set,
                         chunk.start + chunk.n,
                         keeps(&chunks[..read], v.chunk, largest),
                     )?;
+                    if let Some(time) = self.times.borrow_mut().last_mut() {
+                        time.kept[v.stage] = t0.elapsed();
+                    }
                 }
             }
             Ok::<_, GenerateError>(out)
@@ -1468,6 +1475,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             read: [0, 1].map(|c| runs[c].as_ref().map_or(Duration::ZERO, |r| r.read)),
             wall: t0.elapsed(),
             hop: Duration::ZERO,
+            kept: [Duration::ZERO; 2],
         };
         if let Some((key, trace)) = sent {
             let t0 = Instant::now();

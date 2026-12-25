@@ -1377,6 +1377,11 @@ pub trait Engine {
     fn copy_into(&mut self, _src: BufferId, _dst: BufferId) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// [`Engine::copy_into`] of each `(source, destination)`, no destination another tensor of the call:
+    /// in one op where the engine has one.
+    fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
+        pairs.iter().try_for_each(|&(s, d)| self.copy_into(s, d))
+    }
     /// Each group's rows `(buffer, first, rows)`, as their tiles lie ([`crate::rows_to_host`]).
     fn rows_to_host(&mut self, _groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
         Err(unsupported())
@@ -2002,6 +2007,25 @@ impl DramBuffers {
         let src_t = self.get(src)?;
         let dst_t = self.get(dst)?;
         s.copy_into(src_t, dst_t).map_err(TtError::from)
+    }
+
+    /// [`Engine::copy_all_into`]: the F32 pairs in one op, any other by itself.
+    pub fn copy_all_into<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        pairs: &[(BufferId, BufferId)],
+    ) -> Result<(), TtError> {
+        let packed = |id| self.is_bfp(id) || self.bf16.contains_key(&id);
+        let (others, plain): (Vec<_>, Vec<_>) =
+            (pairs.iter().copied()).partition(|&(a, b)| packed(a) || packed(b));
+        for (src, dst) in others {
+            self.copy_into(s, src, dst)?;
+        }
+        let plain = plain.into_iter();
+        let plain = plain
+            .map(|(a, b)| Ok((self.get(a)?, self.get(b)?)))
+            .collect::<Result<Vec<_>, TtError>>()?;
+        s.copy_all_into(&plain).map_err(TtError::from)
     }
 
     pub fn run_generic_trace<T: tt_device::Transport>(
@@ -8573,6 +8597,10 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.copy_into(&mut *self.session, src, dst)
     }
+    fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.copy_all_into(&mut *self.session, pairs)
+    }
     fn rows_to_host(&mut self, groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
         bufs.rows_to_host(&mut *self.session, groups)
@@ -8881,6 +8909,21 @@ pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), T
     run(device, move |engine, ids| {
         ids.healthy()?;
         engine.copy_into(ids.get(src)?, ids.get(dst)?)
+    })
+}
+
+/// [`copy_into`] of each `(source, destination)` in one op ([`Engine::copy_all_into`]).
+pub(crate) fn copy_all_into(
+    device: TtDevice,
+    pairs: Vec<(BufferId, BufferId)>,
+) -> Result<(), TtError> {
+    for &(_, dst) in &pairs {
+        written_in_place(dst);
+    }
+    run(device, move |engine, ids| {
+        ids.healthy()?;
+        let pairs = pairs.iter().map(|&(s, d)| Ok((ids.get(s)?, ids.get(d)?)));
+        engine.copy_all_into(&pairs.collect::<Result<Vec<_>, TtError>>()?)
     })
 }
 

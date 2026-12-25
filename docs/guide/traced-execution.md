@@ -48,7 +48,8 @@ let outputs = traced.run(vec![InputPayload::Bits(next_tokens), InputPayload::Bit
 ### Several traces over one state
 
 `SharedStateTraces<K>` owns the state tensors and a trace a key: `new(state)`, `capture(key, inputs, f)`,
-`get(key)`, `remove`, `state`, `write_state`, `save_state` / `restore_state`, `footprint`.
+`get(key)`, `remove`, `state`, `write_state`, `save_state` / `restore_state`, `footprint`. The three that copy states move
+all their tensors in one op (`Session::copy_all_into`): an op a tensor costs the host a list a unit for each.
 
 The step `f` must be functional: read the state it is given and return the new one.
 - **It may run two or three times** a capture (the residency plan pass, the planned capture, and a plain capture if
@@ -264,6 +265,7 @@ All variables: [configuration](configuration.md). For traces:
 | `step176_barrier_participants`, `step235_barrier_pruning` | barriers |
 | `step219_residency_decode`, `step245_measured_block` | plans and choices, kept ones included |
 | `step448_shared_scratch` | working GDDR shared between traces |
+| `step471_copies_in_one_op` | states kept and put back in one op |
 | `step421_traced_bf16_outputs` | BF16 outputs |
 | `step147_mesh_trace`, `step295_dp_traced`, `step296_dp_ethernet` | more than one card |
 
