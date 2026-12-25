@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Traces share their scratch: two Qwen4 slots of 131,072 positions](#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1) | 2026-12-25 | a session's traces hold the union of their scratch, not each its own: two users at 131,072 positions start and run, where the build ran out of GDDR |
 | [Qwen4-35B-A3B: two conversations at once on the pipeline](#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1) | 2026-12-25 | 40 layers over two cards, one conversation in each half: a greedy token every 26.9-28.5 ms for the two together, 46.8-51.0 for one alone |
 | [Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm](#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1) | 2026-12-25 | ready in 547 s cold, 416 s with an earlier build's shortlists, 288 s warm; the same text and step |
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
@@ -770,6 +771,21 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Traces share their scratch: two Qwen4 slots of 131,072 positions (2026-12-25, cards 0 and 1)
+
+`Session::set_scratch_sharing` ([long-context.md](../plans/long-context.md) 1.G, G4), on for `TracedInference` and the pair's traces.
+
+- **GDDR**, Qwen4's first four layers as two stages on dummy cards, two slots of 131,072 positions, release, `TT_SCRATCH_SHARING` 0 / 1:
+  the second card has **23.55 / 24.95 GB** free after the build, the first 29.71 / 30.18. The second's two chunk traces take
+  3.23 / 2.01 GB. No capture was refused for what outlived it.
+- **The whole model** (`tt-serve --context 131072 --slots 2`, merged tree `a8af9312`, one run, over HTTP, greedy, 400 tokens a short prompt):
+  without sharing it ended after 789 s, out of GDDR on the second card; with it, it serves. Alone 55.4, 46.8 and 62.4 ms a token;
+  two users 71.2 and 59.0; three 76.4, 58.9 and 63.6, the third's first text after 27.6 s. A 100,057-token prompt: first text 50.4 s
+  alone, 77.5 beside a reply, which runs at 114.7 ms a token meanwhile. Two conversations of 100,377 and 100,134 tokens go on
+  at once, first text after 2.5 and 1.3 s. Every reply compared with the one it is alone is the same.
+- Loaded in 86.6 s, traces built in 994.0 (a first start of this build: nothing kept from an earlier one).
+- Not measured: the GDDR left at 131,072 positions, and the time of a step or a chunk with sharing against without.
+
 ## Qwen4-35B-A3B: two conversations at once on the pipeline (2026-12-25, cards 0 and 1)
 
 `TracedPipeline::with_slots` (`--slots`): each conversation has its own caches and its own traces of a step, a round and a
@@ -802,7 +818,7 @@ guess, and one's pass through the second stage runs beside another's through the
   three users 85.2, 65.4 and 56.8, the third's first text after 30.7 s, when a slot is free. A 50,057-token prompt: first text 23.5 s
   alone, 46.1 beside a reply, which runs at 95.1 ms a token meanwhile. Two conversations of 50,377 tokens go on at once, first text after
   2.8 and 1.7 s. Every reply is the one it is alone. Loaded in 130.1 s, traces built in 531.5.
-- **Two slots of 131,072 positions do not fit** (`tt-serve --context 131072 --slots 2`): the second card runs out in the capture of a
+- **Two slots of 131,072 positions did not fit** (`tt-serve --context 131072 --slots 2`; they do since traces share their scratch, above): the second card ran out in the capture of a
   slot's chunk, 1.1-1.5 MB a channel left.
 - Served (`silicon_serve::qwen4_serves_two_users_on_two_cards`, `1798165948`, 9,216 positions, chunks of 64, 256 and 1,024): four
   replies asked for at once, 925 tokens in 25.45 s; each is the one it is alone, and so beside a long prompt.

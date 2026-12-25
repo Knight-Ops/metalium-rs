@@ -263,6 +263,8 @@ Part 2's unsplit baseline and fallback.
     - Gate `step448_shared_scratch` (4 units, ttsim): three traces replayed in turn, every output read after each replay,
       a release mid-capture, every byte back. **Watched failing** with the outputs let into the shared ranges
       (`probe_share_outputs`): written over.
+    - Result: two Qwen4 slots of 131,072 positions, which ran the second card out of GDDR, run
+      ([log](../learnings/performance-log.md#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1)).
   - [ ] Larger default chunks at long context (`TT_GEN_CHUNKS` 128-512 at 8,192 fit now); worth little until the
     products reuse their operands (1.22x / 1.09x at 512).
 

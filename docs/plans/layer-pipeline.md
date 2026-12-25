@@ -119,11 +119,10 @@ at once, one in each half, and further ones take turns (2026-12-25; `--slots` in
   on from the last chunk boundary the two share: each user's own last conversation is kept by its slot, whatever room there is for others.
   Prompts were first read into a cache beside the slots' and copied in. That cache is a whole context more a card, and two users of
   131,072 positions did not fit (2026-12-25: the second card had 1.5 MB a channel left, no run over 46 KB, when a chunk's capture asked for 10 MB).
-- **Two slots of 65,536 positions run** (2026-12-25, [log](../learnings/performance-log.md)); **two of 131,072 still do not fit** without that cache (2026-12-25, `tt-serve --context 131072 --slots 2`, ended after
-  789 s): the second card ran out in the capture of a slot's chunk, 1.1 to 1.5 MB a channel left. The server says so and names fewer slots
-  or a shorter context. What is held twice, besides each slot's own K/V: every trace's scratch. A capture reuses its own
-  ([long-context.md](long-context.md) 1.G), but keeps it from the other traces, of which one runs on a card at a time. Next: scratch shared
-  between a card's traces, their outputs and whatever else outlives a capture kept out of it.
+- **Two slots of 131,072 positions run** (2026-12-25, `tt-serve --context 131072 --slots 2`;
+  [log](../learnings/performance-log.md#traces-share-their-scratch-two-qwen4-slots-of-131072-positions-2026-12-25-cards-0-and-1)), since a card's
+  traces share their scratch ([long-context.md](long-context.md) 1.G, G4). Without, the second card ran out in the capture of a slot's
+  chunk, 1.1 to 1.5 MB a channel left (`TT_SCRATCH_SHARING=0`). A server that runs out names fewer slots or a shorter context.
 - **A request that leaves** between the stages is dropped at the next call, or when its slot reads another prompt.
 - Not done: several conversations' rows in one pass, which would help from the third user on.
 
