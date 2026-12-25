@@ -113,7 +113,7 @@ tasks:
                           from the pinned cfg_defines.h; --check fails if the
                           committed file is out of date rather than rewriting it
   gen-isa [--check]       regenerate tt-isa's instruction table from the pinned
-                          Bits32.lua, cross-checked against the specification's
+                          Bits32.py, cross-checked against the specification's
                           syntax blocks; --check fails if the committed file is
                           out of date rather than rewriting it
   gen-burn-ops [--check]
@@ -125,7 +125,7 @@ tasks:
                           trait method native, composed or unsupported, with a
                           disposition for every unsupported one; --check also
                           fails on a missing or stale disposition
-  check-isa-sources       parse the pinned Bits32.lua and report what it holds,
+  check-isa-sources       parse the pinned Bits32.py and report what it holds,
                           without generating anything
   check-no-flex-in-backend assert burn-tt has no Flex dependency, including tests
   check-no-sim-in-ship    assert tt-ttsim is absent from shippable dependency graphs

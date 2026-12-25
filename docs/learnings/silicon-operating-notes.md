@@ -265,7 +265,7 @@ alone needs an ID only that core issues on: the `dm::TXN_*` constants.
 
 ### A multicast that never ends
 
-The current ISA documentation (`BlackholeA0/NoC/MemoryMap.md`, `NOC_CMD_PATH_RESERVE`; newer than our pin) describes a
+The ISA documentation (`BlackholeA0/NoC/MemoryMap.md`, `NOC_CMD_PATH_RESERVE`) describes a
 hardware bug. A multicast whose reservation is refused at a router two or more hops past its own, because another
 multicast from any initiator still holds the virtual channel there, can lose a flit, and nothing then moves on that NoC
 until a reset. It asks to wait for each multicast's acknowledgements before one that is not linked to it.
@@ -588,7 +588,7 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
 ## `Dst` and the Matrix Unit
 
 - The software-visible encodings differ from the Wormhole diagrams in `AddrMod`, `Move4Rows` and `ZEROACC` (rows 38,
-  40, 42). The measured layouts are in `xtask/src/gen_isa/Bits32_BH.lua`.
+  40, 42). The gates that measured them are in `xtask/src/gen_isa/measured.rs`.
 - **One-row `ZEROACC` addresses physical rows in a 32-bit `Dst`** and clears eight rows with an odd `AddrMod` (rows
   51, 52). Clear an aligned eight-row FP32 half with sixteen-row mode, block `dst_row / 8`.
 - A one-row `MOVA2D` or `MOVDBGA2D` with an odd `AddrMod` entry writes a four-row block. Use an even entry

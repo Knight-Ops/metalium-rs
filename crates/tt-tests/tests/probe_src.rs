@@ -289,7 +289,7 @@ fn fp32_unpacks_into_srcb_as_truncated_tf32() {
 }
 
 /// The BF16 route the `Dst` path lacks (row 31): FP32 in L1, BF16 in `Src`, by
-/// truncation (`UNPACR_Regular.md:509-513`).
+/// truncation (`UNPACR_Regular.md`).
 #[test]
 fn fp32_unpacks_into_src_as_truncated_bf16() {
     let bits = operand_bits();
@@ -321,10 +321,10 @@ fn bf16_in_l1_unpacks_into_src_unchanged() {
     }
 }
 
-/// `UNPACR_Regular.md:580`: FP32 into `Src` is `UndefinedBehavior`, because a
+/// `UNPACR_Regular.md:917`: FP32 into `Src` is `UndefinedBehavior`, because a
 /// 19-bit slot cannot hold it. ttsim refuses it; the control with `TF32` out and
 /// everything else identical survives, so the refusal is about the format.
-// `UndefinedBehavior` per `UNPACR_Regular.md:580`; never executed on silicon.
+// `UndefinedBehavior` per `UNPACR_Regular.md:917`; never executed on silicon.
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn fp32_into_src_is_refused() {

@@ -67,7 +67,7 @@ fn recipients(hi: u32, niu: Niu, grid: &Tensix, mutant: Mutant) -> BTreeSet<(u8,
     let (mut ex, mut ey, mut sx, mut sy) =
         (hi & 63, (hi >> 6) & 63, (hi >> 12) & 63, (hi >> 18) & 63);
     if niu == Niu::Noc1 && mutant != Mutant::NoSwapOnNoc1 {
-        // `Coordinates.md:26`: software swaps Start and End on the mirrored NoC.
+        // `Coordinates.md`: software swaps Start and End on the mirrored NoC.
         core::mem::swap(&mut ex, &mut sx);
         core::mem::swap(&mut ey, &mut sy);
     }

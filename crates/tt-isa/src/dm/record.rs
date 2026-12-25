@@ -899,7 +899,7 @@ impl TensorRef {
 /// [`TensorRef::tile`] for consecutive tiles of a row, from `(i, j)` on:
 /// one division to find the first, then each next is the next channel, its
 /// slot advancing when the channels wrap: a few cycles a tile, against a
-/// divide's 6-33 (`BabyRISCV/README.md:51`). The mover's gathers and
+/// divide's 6-33 (`BabyRISCV/README.md`). The mover's gathers and
 /// scatters walk rows. (Before the firmware could divide, the software
 /// division this replaced was most of a gathered tile's cost, checklist 9.14.)
 /// A walk along a tensor's tiles in their storage order ([`TensorRef`]'s channels in turn, a

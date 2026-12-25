@@ -3,7 +3,7 @@
 //!
 //! A runner pushes a staged program word by word, a load and a store a word (3.31 cycles on
 //! silicon). `.ttinsn` is the same push as one instruction, the Tensix word rotated left two
-//! bits and executed (`PushTensixInstruction.md:21`, 1.19 cycles a word measured): the core
+//! bits and executed (`PushTensixInstruction.md`, 1.19 cycles a word measured): the core
 //! rotates it back and stores it to its push address. A program's block repeats
 //! (`crate::mailbox::loops`) become counted loops, so the code is about as long as the staged
 //! program, not its expansion.

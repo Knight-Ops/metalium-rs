@@ -11,7 +11,7 @@
 //!   (`ROUTER_CFG_1`/`_3`).
 //! * `StartX > EndX` or `StartY > EndY`: hardware reads those as a rectangle that
 //!   wraps around the grid. The caller's rectangle is always `start <= end`; the
-//!   NoC #1 encoding swaps the corners itself (`Coordinates.md:26`: broadcasts
+//!   NoC #1 encoding swaps the corners itself (`Coordinates.md`: broadcasts
 //!   need Start and End swapped on the mirrored NoC).
 //! * Reads, atomics, `NOC_BRCST_EXCLUDE` (no documented
 //!   layout; written zero, since silicon keeps whatever an earlier program left),
@@ -115,7 +115,7 @@ impl Rect {
     /// `NOC_*_ADDR_HI` of a broadcast: `EndX | EndY << 6 | StartX << 12 |
     /// StartY << 18`. On NoC #1 the corners are swapped, because the mirrored
     /// NoC's raw coordinates run the other way while translation does not change
-    /// the direction of data flow (`Coordinates.md:26`).
+    /// the direction of data flow (`Coordinates.md`).
     pub const fn hi(&self, niu: Niu) -> u32 {
         corners_hi((self.x0, self.y0), (self.x1, self.y1), niu)
     }

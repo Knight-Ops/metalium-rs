@@ -6,15 +6,14 @@
 //! 1. **Does ttsim execute `SETDMAREG` and `WRCFG`?** `tt_isa::backend` stages
 //!    configuration as pushed instructions rather than as RISC-V stores, because
 //!    `ThreadConfig` has no store path at all. That plan rests on `WRCFG`, which
-//!    sources from a Tensix GPR, which only `SETDMAREG` can load. `SETDMAREG` is
-//!    `Provenance::WormholeOnly` in our own table, and a `strings` sweep of
+//!    sources from a Tensix GPR, which only `SETDMAREG` can load. A `strings` sweep of
 //!    `libttsim_bh.so` finds `tensix_wrcfg` and `tensix_setgpr` but no `setdmareg`
 //!    decode symbol. That is suggestive, not conclusive — ttsim names its handlers
 //!    after what they do, not after the specification's mnemonic — so this measures
 //!    it instead of inferring it.
 //!
 //! 2. **Are `CFGREG_RD_CNTL` / `CFGREG_RDDATA` where we think they are?**
-//!    `BackendConfiguration.md:66` says backend configuration is not NoC-visible and
+//!    `BackendConfiguration.md` says backend configuration is not NoC-visible and
 //!    this register pair is the read-only way in. The Blackhole tree names the pair
 //!    but gives no addresses; ours come from a Wormhole *Ethernet* page. ttsim
 //!    carries `TENSIX_CREG_READ` and `TENSIX_CREG_RDDATA` handlers, so a wrong
@@ -163,7 +162,7 @@ fn read_config_word(
 ) -> u32 {
     dev.write32(w, tile, tensix::CFGREG_RD_CNTL, field.addr32() as u32)
         .unwrap();
-    // "a few cycles later" (`BackendConfiguration.md:66`).
+    // "a few cycles later" (`BackendConfiguration.md`).
     advance(dev, 64);
     dev.read32(w, tile, tensix::CFGREG_RDDATA).unwrap()
 }

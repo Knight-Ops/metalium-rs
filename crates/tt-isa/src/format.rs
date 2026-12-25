@@ -100,7 +100,7 @@ impl TileFormat {
     }
 
     /// The tile's descriptor: 1024 datums in one row (zero `Z` and `W` mean one,
-    /// `UNPACR_Regular.md:70-71`), uncompressed, no digest. The shape alone: the data format
+    /// `UNPACR_Regular.md`), uncompressed, no digest. The shape alone: the data format
     /// fields are the unpack's to set.
     pub const fn descriptor(self) -> TileDescriptor {
         TileDescriptor::zeroed()

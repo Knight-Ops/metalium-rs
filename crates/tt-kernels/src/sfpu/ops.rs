@@ -4,7 +4,7 @@
 //! Each program reads its operands from the kernel's rows
 //! (`super::kernel::A_ROW`, `B_ROW`) and writes `OUT_ROW`. `SFPMAD` rounds to
 //! nearest even and flushes denormals, as Flex's `f32` does but for those
-//! (`fma_bh`, which `fma_oracle` holds to `fma.c`); the
+//! (`fma_bh`, which `fma_oracle` holds to `VectorUnitMAD.md`); the
 //! integer tests of `RELU` are the same predicate in `SFPGT`'s total order.
 //! `step19_eltwise` holds every kind to `burn-flex`.
 
@@ -1902,7 +1902,7 @@ pub fn erfc_mid(p: &mut Program, spill: u32) {
 /// Veltkamp's split of `a` into `hi + lo`, twelve significant bits each, `c`
 /// holding `4097` (`2^12 + 1`): every product of two halves is exact even in
 /// `SFPMAD`'s 27-bit product, which is what Dekker's exact product needs here
-/// -- the SFPU's multiply-add is not fused (`Miscellaneous/FMA/README.md`: the
+/// -- the SFPU's multiply-add is not fused (`VectorUnitMAD.md`: the
 /// product keeps four extra bits, then a sticky one), so `fma(a, b, -fl(a b))`
 /// is not the product's rounding error on this hardware (found in 10.2e).
 /// `a` times 4097 must be finite.

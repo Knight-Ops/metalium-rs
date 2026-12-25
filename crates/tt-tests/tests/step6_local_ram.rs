@@ -2,7 +2,7 @@
 //!
 //! Blackhole maps each baby RISCV's local data RAM a second time, in
 //! `0xFFB1_4000..0xFFB1_DFFF`, reachable over the NoC so the host can initialize
-//! it (`BabyRISCV/README.md:144-157`). Staging there is hazardous: the RAM spends
+//! it (`BabyRISCV/README.md`). Staging there is hazardous: the RAM spends
 //! up to 2048 cycles zeroing itself after the core leaves reset, and unlike the
 //! core's own accesses, NoC accesses are not stalled for it. Either the
 //! `RISCV_DEBUG_REG_DISABLE_RESET` bit is set first — which abolishes the window

@@ -1,16 +1,16 @@
 //! Checked Scalar Unit MMIO access: `LOADREG`, `STOREREG` and `STOREIND` (MMIO).
 //!
 //! There is **no arbitrary-address API** here. The Scalar Unit's MMIO window is
-//! `0xFFB0_0000 + 20 bits`, and the pinned Wormhole pages make every address below
+//! `0xFFB0_0000 + 20 bits`, and the pages make every address below
 //! `0xFFB1_1000` undefined behaviour while the rest of the window holds the TDMA,
-//! debug, PIC, NoC and overlay registers, most of which are destructive. Blackhole
-//! has no `LOADREG`/`STOREREG`/`STOREIND` page at all (all three layouts are
-//! `UNVERIFIED`, see `docs/learnings/isa-coverage.md`), so the
+//! debug, PIC, NoC and overlay registers, most of which are destructive. On
+//! Blackhole the pages call `LOADREG`, and `STOREREG` outside the overlay's
+//! stream registers, `UnsupportedFunctionality` ("no known usage"), so the
 //! only addresses these helpers will name are an allowlist of [`Scratch`] words.
 //!
 //! # The one allowlisted target class
 //!
-//! `SW_INT_PC[i]` of the tile's PIC (`BlackholeA0/TensixTile/PIC.md`, "Memory Map":
+//! `SW_INT_PC[i]` of the tile's PIC (`TensixTile/PIC.md`, "Memory Map":
 //! `0xFFB1_30A8 + 4 * i`, "Read / write", "containing the `pc` of the interrupt
 //! handler"). Writing it has no effect other than holding the value, **provided
 //! software IRQ `i` is not enabled** for RISCV B or NC (`BRISC_SW_INT_EN`,
@@ -21,9 +21,8 @@
 //! `HW_INT_PC` is deliberately out too, so a misaddressed store is a
 //! [`MmioError::NotAllowlisted`] at encode time rather than a register write.
 //!
-//! This module is `UNVERIFIED` on silicon: nothing here executed on a Blackhole
-//! card when it was written. Simulator evidence is refusal only (divergence rows
-//! 78-79).
+//! Simulator evidence is refusal only (divergence rows 78-79); the gate is silicon's
+//! (`step107_mmio_regs`).
 
 use crate::{
     backend::{self, Before, EncodeError},

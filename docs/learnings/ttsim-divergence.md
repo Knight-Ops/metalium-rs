@@ -59,7 +59,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 39 | FP16 into `SrcB` | the exponent is 32 too high and a mantissa bit is lost | A ttsim bug: silicon gives `SrcA`'s value. Unused. |
 | 40 | `ZEROACC` with the Wormhole `UseDst32b` bit (21) | refused | Blackhole has `UseDst32b` at 18, `AddrMod` at 14 and a three-bit mode at 19-21 (`ZEROACC_BH`; `step9_matmul`). |
 | 41 | `MVMUL` with `SrcA` at row 8 | refused; wants 16-row alignment | Legal by the page. Kernels keep `SrcA` 16-aligned. |
-| 42 | `AddrMod` in the Matrix Unit's instructions | follows Blackhole | Bits 14-16 (entries 0-7) on Blackhole, one lower and one wider than the Wormhole diagrams. `GMPOOL` and `GAPOOL` keep 15-16. Measured layouts in `Bits32_BH.lua`, gates in `step9_matmul` and `probe_src`. |
+| 42 | `AddrMod` in the Matrix Unit's instructions | follows Blackhole | Bits 14-16 (entries 0-7) on Blackhole, one lower and one wider than the Wormhole diagrams. `GMPOOL` and `GAPOOL` start at 15. Gates in `step9_matmul` and `probe_src` (`xtask/src/gen_isa/measured.rs`, `CORROBORATED`). |
 | 43 | `NCRISC_RESET_PC_OVERRIDE` | refused | NC cannot be parked or moved from `0x1_2000` there. T0-T2's overrides are modelled. |
 | 45 | `UNPACR` takes its X counters | from the issuing thread | Silicon and the specification: from thread 0's ADCs. The harness unpacks on T0 on silicon and T1 on ttsim (row 12). |
 | 46 | Units run concurrently | synchronous | A wait must block the consumer that follows it. `backend::wait_for_*` require a `Before`. |
@@ -79,7 +79,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 61 | A NoC read without `RESP_MARKED` | refused | The page says it is ignored. Every request sets it. |
 | 62 | RX queue counters and `RX_SEQ_NUM` | refused | The E1 mover's landing wait runs on silicon only, and `Mesh::new`'s link proof names no sequence numbers on ttsim (`step396` forges lost directions). |
 | 63 | GDDR at or above `0xFF00_0000` in a channel | refused | `dram::CHANNEL_BYTES` gives up the top 16 MiB on both targets. |
-| 64 | A GDDR read congruent mod 32 but not mod 64 | refused | Blackhole's rule is undocumented; the stricter mod 64 is used everywhere (`dram::ALIGN`). |
+| 64 | A GDDR read congruent mod 32 but not mod 64 | refused | Agrees with the ISA documentation's rule for Blackhole (`NoC/Alignment.md`, C64); used everywhere (`dram::ALIGN`). |
 | 65 | A thread blocked in `SEMWAIT` across the backend pulse | the pulse is refused (16) | It survives on silicon. `session::reset_thread_state` releases every semaphore first (`step17_resident`). |
 | 66 | `SFPDIVP2` adding 128 or more | refused | Silicon wraps mod 256. `scale_by_pow2` takes 0-127. |
 | 67 | `ADDDMAREG`'s immediate form | refused | Runs on silicon (`step38_gpr_add`). Kernels use the register form. |
@@ -162,7 +162,7 @@ Facts no Blackhole document states, or that disagree with one.
 | A | Tensix tiles are at raw NoC #0 X 1-7 and 10-16, Y 2-11 | `probe_niu` (the simulator's full grid); sizes match the documents |
 | B | Y 1 is Ethernet, X 0 and 9 are GDDR, X 8 is neither | as A |
 | E | `CFGREG_RDDATA` is `0xFFB1_2078`, eight words after `CFGREG_RD_CNTL` (`0xFFB1_2058`): the host's only way to read `Config` | `probe_cfgreg` |
-| F | `UNPACR` bit 0 (`last`) must be set; the diagram does not label it | `probe_unpack::unpacr_without_the_undocumented_last_bit_is_refused` |
+| F | `UNPACR` bit 0 (`last`) must be set, as the diagram fixes it | `probe_unpack::unpacr_without_its_fixed_last_bit_is_refused` |
 | G | Format codes 0 = FP32, 4 = TF32, 8 = INT32 | `probe_unpack::survey_the_data_format_codes` |
 | H | Format codes 1 = FP16, 5 = BF16 (6, 7, 15 = BFP8, BFP4, BFP2: `step92`) | `probe_src` |
 | I | ttsim and both cards agree bit for bit through a whole training run | `step12_mnist`, pinned in `tests/golden/mnist_reduced.txt` |

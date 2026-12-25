@@ -1,12 +1,10 @@
 //! Checked Scalar Unit L1 atomics: `ATCAS`, `ATSWAP`, `ATINCGET`, `ATINCGETPTR`.
 //!
-//! **UNVERIFIED on Blackhole.** Only Wormhole pages exist
-//! (`WormholeB0/TensixTile/TensixCoprocessor/{ATCAS,ATSWAP,ATINCGET,ATINCGETPTR}.md`)
-//! and the generated encodings are `Provenance::WormholeOnly`; ttsim refuses all
-//! four (divergence row 77). Nothing here is evidence that Blackhole executes them
-//! or that the layouts match. Each helper states the Wormhole page's semantics and
-//! rejects what the page leaves undefined, so a silicon probe starts from a
-//! program that cannot be wrong for a reason the page already explains.
+//! `TensixTile/TensixCoprocessor/{ATCAS,ATSWAP,ATINCGET,ATINCGETPTR}.md` describe them
+//! for Blackhole as for Wormhole, and call them `UnsupportedFunctionality` whose use is
+//! "strongly discouraged". ttsim refuses all four (divergence row 77), so
+//! `step106_l1_atomics` checks them on silicon alone. Each helper rejects what the page
+//! leaves undefined.
 //!
 //! # What each instruction really does
 //!

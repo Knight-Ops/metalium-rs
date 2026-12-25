@@ -2,7 +2,7 @@
 //! them.
 //!
 //! A p150 exposes 32 GiB as eight 4 GiB channels, each on three NoC endpoints
-//! that alias one memory (`BlackholeA0/README.md:5,21`). Phase 9 keeps tensors
+//! that alias one memory (`BlackholeA0/README.md`). Phase 9 keeps tensors
 //! there, so this is where the row-35 lesson applies next: a channel that is
 //! fused off or failed training must not be nameable, and nothing here can be
 //! obtained except from the chip's own answer.
@@ -30,12 +30,10 @@ pub const CHANNEL_BYTES: u64 = 0xFF00_0000;
 
 /// DRAM-to-L1 NoC reads need source and destination congruent mod 64.
 ///
-/// Wormhole's table says 32 (`WormholeB0/NoC/Alignment.md:18`), and Blackhole's
-/// `NoC/MemoryMap.md:106` links an `Alignment.md` that its tree does not have.
-/// ttsim refuses a read congruent mod 32 but not 64 as `UndefinedBehavior`
+/// `WormholeB0/NoC/Alignment.md`, which covers both chips, says so ("On Blackhole,
+/// they must be congruent mod 64"; Wormhole's rule is 32). ttsim refuses a read congruent mod 32 but not 64 as `UndefinedBehavior`
 /// (`probe_dram::which_congruence_ttsim_demands_of_a_dram_read`, divergence row
-/// 64), which fits Blackhole's 512-bit flits against Wormhole's 256. The
-/// stricter rule is followed on both targets. L1-to-DRAM writes need C16.
+/// 64). L1-to-DRAM writes need C16.
 pub const ALIGN: u64 = 64;
 
 /// One channel's training state, two bits of `GDDR_STATUS` (ARC tag 22).

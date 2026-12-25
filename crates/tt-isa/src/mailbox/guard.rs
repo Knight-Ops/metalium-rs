@@ -39,7 +39,7 @@ pub const REFUSED: u32 = 0x4755_0002;
 /// The longest program a guarded run takes. A blocked thread's instruction
 /// FIFO is the only place later pushes can wait, and a push into a full
 /// FIFO stalls the pushing core with no timeout; the first FIFO holds 28
-/// (`PushTensixInstruction.md:15`), so the program, completion post
+/// (`PushTensixInstruction.md`), so the program, completion post
 /// included, must stay under that.
 pub const MAX_WORDS: u32 = 24;
 /// The largest deadline or grace count the host may ask for (polls).
@@ -168,13 +168,13 @@ pub enum PollMode {
     /// run id: to be filled in by the coordinator), while short programs
     /// that were already complete at the first poll finished. The first
     /// poll has a fence between its loads and later ones do not, which is
-    /// consistent with the `ManualTTSync.md:18` rule against overlapping
+    /// consistent with the `ManualTTSync.md` rule against overlapping
     /// loads in `PC_BUF_BASE..+0xFFFF`. Not proven. Use [`PollMode::Light`].
     Full = 0,
     /// Each poll loads only the completion semaphore, with the load's result
     /// consumed (`andi`) before anything else loads, and every load of the
     /// periodic snapshot is consumed the same way, so one load is in flight
-    /// at a time (`ManualTTSync.md:18`). The full snapshot is taken every
+    /// at a time (`ManualTTSync.md`). The full snapshot is taken every
     /// [`LIGHT_SNAPSHOT_EVERY`] polls and once at completion. **The
     /// default on silicon and ttsim.** Polling a semaphore is the page's
     /// own mechanism (`ManualTTSync.md`, "Tensix semaphores": reads never

@@ -121,15 +121,15 @@ impl Conditions {
     }
 
     /// One NIU's link into its router: one 512-bit flit per NoC cycle
-    /// (`BlackholeA0/NoC/README.md:64`), at AICLK -- the NoC runs at 1.35 GHz
-    /// (`NoC/README.md:44`), and 1350 MHz is the busy AICLK here (divergence
+    /// (`WormholeB0/NoC/README.md`), at AICLK -- the NoC runs at 1.35 GHz
+    /// (`NoC/README.md`), and 1350 MHz is the busy AICLK here (divergence
     /// row N). Raw: a 16 KiB packet's header flit costs 1/257 of it.
     pub fn noc_link(&self) -> Peak {
         let mhz = self.aiclk_mhz.map(f64::from).unwrap_or(self.counter_mhz);
         Peak {
             name: "noc_link",
             bytes_per_sec: 64.0 * mhz * 1e6,
-            source: format!("64 B/flit x 1 flit/cycle x {mhz:.0} MHz (NoC/README.md:64)"),
+            source: format!("64 B/flit x 1 flit/cycle x {mhz:.0} MHz (NoC/README.md)"),
         }
     }
 

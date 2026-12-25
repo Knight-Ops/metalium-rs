@@ -492,7 +492,7 @@ static PROBE_NO_DRAIN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// A probe only (`silicon_probe_pair_cost`): each unpacker's `Throttle_mode` in a product's
 /// `Src` configuration, unpacker 0 (`B`, into `SrcA`) in the low byte and unpacker 1 (`A`, into
 /// `SrcB`) in the next; 0 (the default) is x1, 16 bytes a cycle from L1, and 1 and 2 ask for x2
-/// and x4 (Wormhole's `UNPACR_Regular.md`, "Performance"; not documented for Blackhole).
+/// and x4 (`UNPACR_Regular.md`, "Performance").
 /// Process-wide, set before any product's programs are built.
 static PROBE_THROTTLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -664,7 +664,7 @@ pub fn tile_roles(
 }
 
 /// How many of the Matrix Unit's four fidelity phases each `MVMUL` block runs
-/// (`MatrixUnit.md:143-165`; LLK's `MathFidelity`).
+/// (`MatrixUnit.md`; LLK's `MathFidelity`).
 ///
 /// Phase `p` multiplies one slice of `SrcA`'s mantissa by one slice of `SrcB`'s,
 /// and the four together are the whole product: [`Fidelity::HiFi4`] is exact
@@ -2562,7 +2562,7 @@ pub(crate) fn k_block_kernel(
 /// released by the second. Each face is picked by `SETADCZW` alone --
 /// `FirstDatum = ((W * ZDim + Z) * YDim + Y) * XDim + X`, `Z` from the issuing
 /// thread's ADCs and `X`/`Y` from `ContextADC`'s, thread 0 for both on the
-/// unpack role (`UNPACR_Regular.md:136-182`) -- and the `X` range is the whole
+/// unpack role (`UNPACR_Regular.md`) -- and the `X` range is the whole
 /// face throughout, so it is set once at the start rather than before every
 /// unpack. A pair's block is 24 words on the
 /// unpack role, which the replay buffer holds; on the math role it is 32 words
@@ -4401,7 +4401,7 @@ pub fn stage_matmul_with(
 }
 
 /// How operands reach `Src`, and so the precision the Matrix Unit multiplies
-/// at (`UNPACR_Regular.md:495-520`; codes measured, divergence rows G and H).
+/// at (`UNPACR_Regular.md`; codes measured, divergence rows G and H).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SrcRoute {
     /// FP32 in L1, truncated to TF32 by the unpacker.

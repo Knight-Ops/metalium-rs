@@ -18,7 +18,7 @@
 //! modelled first.
 //!
 //! The arithmetic is `tt_isa::numerics::fma_bh`, itself held bit for bit to
-//! the specification's `fma.c` (`fma_oracle`).
+//! the specification's `VectorUnitMAD.md` (`fma_oracle`).
 
 use tt_isa::isa::generated::defs;
 use tt_isa::isa::Instruction;

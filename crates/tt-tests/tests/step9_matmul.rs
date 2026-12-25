@@ -3,7 +3,7 @@
 //! # Two oracles, two claims -- as in step 8
 //!
 //! `tt_isa::numerics::mvmul_reference` ports the documented fidelity-phase model
-//! (`MVMUL.md`, `MatrixUnit.md:143-165`) and says what each output datum is, bit
+//! (`MVMUL.md`, `MatrixUnit.md`) and says what each output datum is, bit
 //! for bit. It refuses to answer unless every product and sum is exact, because
 //! `MVMUL.md` calls its float model "a rough guide" to order and precision; the
 //! operands here are chosen so it always answers. `burn-flex` says which datums
@@ -474,14 +474,12 @@ fn four_phases_through_the_rwc_recover_the_exact_product() {
 }
 
 /// **`MVMUL`'s `AddrMod` is bits 14..16 on Blackhole, not the 15..16 of
-/// `Bits32.lua`.** The only diagram in the pinned specification is Wormhole's, and
-/// it is wrong here: its `addr_mod(1)` sets bit 15, which Blackhole reads as index
+/// Wormhole.** Wormhole's layout is wrong here: its `addr_mod(1)` sets bit 15, which Blackhole reads as index
 /// **2**, so it applies the wrong modifier and says nothing (divergence row 42).
 ///
-/// This gate is the evidence `xtask/src/gen_isa/Bits32_BH.lua` cites for the
-/// measured `MVMUL_BH` layout, which is what `encode::Mvmul` now generates; the
-/// Wormhole diagram lives on as `encode::wormhole::Mvmul`. `gen-isa` refuses the
-/// layout if this test disappears.
+/// This gate is the evidence `xtask/src/gen_isa/measured.rs` holds the specification's
+/// `MVMUL_BH` diagram to, which is what `encode::Mvmul` is generated from; the Wormhole
+/// diagram is `encode::wormhole::Mvmul`. `gen-isa` fails if this test disappears.
 ///
 /// Measured with a modifier that advances `Dst` by 8 in entry 1 and nothing in
 /// entry 2: a second `MVMUL` lands at row 8 only when the first selected entry 1.

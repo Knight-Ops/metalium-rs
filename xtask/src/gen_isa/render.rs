@@ -21,10 +21,18 @@ use super::provenance::Provenance;
 /// a builder instead. `UNPACR_Regular` has thirteen.
 const POSITIONAL_LIMIT: usize = 4;
 
+/// Documented fields the encoders do not offer: `(diagram key, field, why)`. The table has
+/// them, so a word that sets one still decodes.
+const WITHHELD: &[(&str, &str, &str)] = &[(
+    "ZEROACC_BH",
+    "Revert",
+    "it marks rows as defined in one mode, which nothing here uses, and every other use is `NonContractualBehavior`",
+)];
+
 /// One emitted encoding. Usually one per diagram; `RMWCIB` is four.
 struct Entry<'a> {
     diagram: &'a Diagram,
-    /// The `Bits32.lua` key, or the variant name where one diagram is several
+    /// The `Bits32.py` key, or the variant name where one diagram is several
     /// encodings.
     key: String,
     /// The `TT_*` macro name for this encoding specifically.
@@ -37,6 +45,8 @@ pub struct Input<'a> {
     pub provenance: &'a BTreeMap<String, (Provenance, String)>,
     pub mnemonics: &'a BTreeMap<String, String>,
     pub variants: &'a BTreeMap<String, Vec<String>>,
+    /// The gates that measured a documented layout, by key.
+    pub corroborated: &'a BTreeMap<String, String>,
     pub spec_rev: &'a str,
 }
 
@@ -231,7 +241,7 @@ fn header(out: &mut String, input: &Input<'_>, instructions: usize, layouts: usi
     }
     writeln!(
         out,
-        "//! The Tensix instruction set, generated from `Diagrams/Src/Bits32.lua`.\n\
+        "//! The Tensix instruction set, generated from `Diagrams/Src/Bits32.py`.\n\
          //!\n\
          //! **Do not edit.** Regenerate with `cargo xtask gen-isa`; CI checks that this\n\
          //! file matches the specification revision pinned in `PINS.toml`.\n\
@@ -241,14 +251,15 @@ fn header(out: &mut String, input: &Input<'_>, instructions: usize, layouts: usi
          //! cross-checked against the `TT_*(…)` syntax block on the page that embeds\n\
          //! its diagram — an independently written description of the same bits.\n\
          //!\n\
-         //! Provenance: {} documented for Blackhole, {} shared with Wormhole and stated\n\
-         //! to be identical, {} superseded on Blackhole, {} Wormhole-only and therefore\n\
-         //! **`UNVERIFIED`**, {} **`MEASURED`** on ttsim or silicon where the specification\n\
-         //! draws only Wormhole's layout (`xtask/src/gen_isa/Bits32_BH.lua`), and {}\n\
-         //! Wormhole-only layouts **`CONFIRMED`** unchanged on Blackhole by a gate\n\
-         //! (`xtask/src/gen_isa/measured.rs`, `CONFIRMED`).\n\
+         //! Provenance: {} documented for Blackhole and not Wormhole, {} documented for\n\
+         //! both, {} superseded on Blackhole, {} drawn for Wormhole alone and therefore\n\
+         //! **`UNVERIFIED`**, and {} **`MEASURED`** on ttsim or silicon where the\n\
+         //! specification draws only Wormhole's layout (`xtask/src/gen_isa/Bits32_BH.py`).\n\
+         //! {} of the documented ones were measured on Blackhole first, and the drawing is\n\
+         //! held to it (`xtask/src/gen_isa/measured.rs`, `CORROBORATED`). Encodings of\n\
+         //! Quasar alone are left out.\n\
          //!\n\
-         //! Names are the `Bits32.lua` diagram keys, so a name in the specification can\n\
+         //! Names are the `Bits32.py` diagram keys, so a name in the specification can\n\
          //! be found here without translation — except that a Blackhole-specific form\n\
          //! drops its `_BH` suffix and the Wormhole form it replaces moves into the\n\
          //! `wormhole` submodule, so the plain name is always the one to use here.\n\
@@ -263,7 +274,7 @@ fn header(out: &mut String, input: &Input<'_>, instructions: usize, layouts: usi
         counts.get("SupersededOnBlackhole").copied().unwrap_or(0),
         counts.get("WormholeOnly").copied().unwrap_or(0),
         counts.get("Measured").copied().unwrap_or(0),
-        counts.get("Confirmed").copied().unwrap_or(0),
+        input.corroborated.len(),
     )
     .unwrap();
 }
@@ -323,6 +334,17 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
         })
         .collect();
 
+    // What the encoder leaves out has to be said where the encoding is looked up.
+    let withheld: String = WITHHELD
+        .iter()
+        .filter(|(k, ..)| *k == d.key)
+        .map(|(_, f, why)| format!(" The encoder does not offer `{f}`: {why}."))
+        .collect();
+    let corroborated = match input.corroborated.get(&d.key) {
+        Some(gates) => format!(" Measured the same on Blackhole by `{gates}`."),
+        None => String::new(),
+    };
+
     let prov_expr = match prov {
         Provenance::SupersededOnBlackhole { by } => {
             format!("Provenance::SupersededOnBlackhole {{ by: \"{by}\" }}")
@@ -332,6 +354,7 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
             moved,
             dropped,
             widened,
+            ..
         } => {
             let quoted = |v: &Vec<String>| {
                 v.iter()
@@ -346,9 +369,6 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
                 quoted(widened)
             )
         }
-        Provenance::Confirmed { evidence } => {
-            format!("Provenance::Confirmed {{ evidence: \"{evidence}\" }}")
-        }
         other => format!("Provenance::{}", other.variant_name()),
     };
     let mnemonic = &e.mnemonic;
@@ -356,25 +376,22 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
     let doc = match prov {
         Provenance::Blackhole => format!("Documented for Blackhole in `{page}`."),
         Provenance::SharedWithWormhole => {
-            format!("`{page}`, which the Blackhole tree states is shared and identical.")
+            format!("`{page}`, documented for Wormhole and Blackhole alike.")
         }
         Provenance::SupersededOnBlackhole { by } => format!(
             "**Wormhole's encoding**, from `{page}`. Blackhole replaces it with `{by}`; \
              use that instead."
         ),
         Provenance::WormholeOnly => format!(
-            "**`UNVERIFIED`.** `{page}` is a Wormhole page and Blackhole has none, so this \
-             layout is a hypothesis until silicon or the simulator confirms it."
-        ),
-        Provenance::Confirmed { evidence } => format!(
-            "**`CONFIRMED`** on Blackhole, ttsim and silicon, by `{evidence}`: the layout of \
-             `{page}` (a Wormhole page; Blackhole has none), every field exercised."
+            "**`UNVERIFIED`.** `{page}` gives this layout for Wormhole alone, so on Blackhole \
+             it is a hypothesis at best until silicon or the simulator confirms it."
         ),
         Provenance::Measured {
             evidence,
             moved,
             dropped,
             widened,
+            worded,
         } => {
             let ticked = |v: &Vec<String>| {
                 v.iter()
@@ -403,29 +420,35 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
                     if widened.len() == 1 { "has" } else { "have" },
                 )
             };
-            let remaining = if matches!(e.key.as_str(), "ELWADD_BH" | "ELWSUB_BH" | "ELWMUL_BH") {
-                "Other fields are carried from that diagram. Step9 and step90 validate broadcast, assignment, Dst addressing and repeated bank release on ttsim and both Blackhole cards; see silicon run 1791254100 and silicon-operating-notes.md. Floating arithmetic is not IEEE754."
+            let moved = if moved.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", and on Blackhole {} sit{} elsewhere",
+                    ticked(moved),
+                    if moved.len() == 1 { "s" } else { "" }
+                )
+            };
+            let remaining = if *worded {
+                "The page gives Blackhole's layout in words, and they agree."
             } else {
                 "Every other field is carried from that diagram and is as unverified as it was. Re-derive on silicon."
             };
             format!(
-                "**`MEASURED`** on ttsim or silicon by `{evidence}`, not documented: the only \
-                 diagram is Wormhole's (`{page}`), and on Blackhole {} sit{} elsewhere.{widened}{dropped} \
-                 {remaining}",
-                ticked(moved),
-                if moved.len() == 1 { "s" } else { "" }
+                "**`MEASURED`** on ttsim or silicon by `{evidence}`: the only diagram is \
+                 Wormhole's (`{page}`){moved}.{widened}{dropped} {remaining}"
             )
         }
     };
 
     let doc = match (prov, e.key.as_str()) {
         (Provenance::Measured { evidence, .. }, "UNPACR_NOP_SETDVALID_BH") => format!(
-            "**`MEASURED`** on Blackhole silicon by `{evidence}`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor."
+            "**`MEASURED`** on Blackhole silicon by `{evidence}`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor. `{page}` describes it as measured (no datum written, the bank given to the Matrix Unit) and calls it `UnsupportedFunctionality`."
         ),
         _ => doc,
     };
 
-    writeln!(out, "{pad}/// `{}`. {doc}", e.key).unwrap();
+    writeln!(out, "{pad}/// `{}`. {doc}{corroborated}{withheld}", e.key).unwrap();
     writeln!(
         out,
         "{pad}pub static {name}: InstructionDef = InstructionDef::new(\n\
@@ -480,12 +503,17 @@ fn emit_layout(out: &mut String, input: &Input<'_>, d: &Diagram) {
 
 fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &str) {
     let d = e.diagram;
-    let args: Vec<(String, &super::model::DrawnField)> =
-        operands(d).iter().map(|(n, f)| (snake(n), *f)).collect();
+    // Each with its index in the definition's fields, which hold the withheld ones too.
+    let args: Vec<(usize, String)> = operands(d)
+        .iter()
+        .enumerate()
+        .filter(|(_, (n, _))| !WITHHELD.iter().any(|(k, f, _)| *k == d.key && f == n))
+        .map(|(i, (n, _))| (i, snake(n)))
+        .collect();
     let fn_name = snake(name);
 
     if args.len() <= POSITIONAL_LIMIT {
-        let params: Vec<String> = args.iter().map(|(n, _)| format!("{n}: u32")).collect();
+        let params: Vec<String> = args.iter().map(|(_, n)| format!("{n}: u32")).collect();
         writeln!(out, "{pad}/// `{}`.", e.key).unwrap();
         writeln!(
             out,
@@ -496,8 +524,8 @@ fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &s
         writeln!(out, "{pad}    let def = &{defs}::{name};").unwrap();
         let binding = if args.is_empty() { "let" } else { "let mut" };
         writeln!(out, "{pad}    {binding} word = def.skeleton();").unwrap();
-        for (i, (arg, _)) in args.iter().enumerate() {
-            emit_place(out, pad, "    ", i, arg, arg);
+        for (i, arg) in &args {
+            emit_place(out, pad, "    ", *i, arg, arg);
         }
         writeln!(out, "{pad}    Ok(Instruction::new(word, def))\n{pad}}}\n").unwrap();
         return;
@@ -513,12 +541,12 @@ fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &s
          {pad}/// transposition, so each is named: `{ty}::ZERO.{}(1).encode()`.",
         e.key,
         args.len(),
-        args[0].0
+        args[0].1
     )
     .unwrap();
     writeln!(out, "{pad}#[derive(Copy, Clone, Debug, Eq, PartialEq)]").unwrap();
     writeln!(out, "{pad}pub struct {ty} {{").unwrap();
-    for (arg, _) in &args {
+    for (_, arg) in &args {
         writeln!(out, "{pad}    {arg}: u32,").unwrap();
     }
     writeln!(out, "{pad}}}\n").unwrap();
@@ -529,11 +557,11 @@ fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &s
     )
     .unwrap();
     writeln!(out, "{pad}    pub const ZERO: Self = {ty} {{").unwrap();
-    for (arg, _) in &args {
+    for (_, arg) in &args {
         writeln!(out, "{pad}        {arg}: 0,").unwrap();
     }
     writeln!(out, "{pad}    }};\n").unwrap();
-    for (arg, _) in &args {
+    for (_, arg) in &args {
         writeln!(
             out,
             "{pad}    pub const fn {arg}(mut self, value: u32) -> Self {{\n\
@@ -550,8 +578,8 @@ fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &s
     .unwrap();
     writeln!(out, "{pad}        let def = &{defs}::{name};").unwrap();
     writeln!(out, "{pad}        let mut word = def.skeleton();").unwrap();
-    for (i, (arg, _)) in args.iter().enumerate() {
-        emit_place(out, pad, "        ", i, arg, &format!("self.{arg}"));
+    for (i, arg) in &args {
+        emit_place(out, pad, "        ", *i, arg, &format!("self.{arg}"));
     }
     writeln!(
         out,
