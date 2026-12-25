@@ -75,21 +75,25 @@ protocol: `cargo run -p tt-serve --bin tt-serve-scripted -- --model qwen4-35b-a3
 | `muse-glimmer-1.5` | two (`tp:0,1`, BFP8, four slots, prompt chunks of 128 and 960 tokens) | 262,144 |
 
 **Qwen4's thinking** is on by default at its template's `high` effort. `"reasoning_effort"` takes
-`xhigh`, `high`, `low` or `off`; any other value is a 400, as its template refuses it. Its model card
-recommends `temperature` 1.0, `top_p` 0.95, `top_k` 20 when thinking, and 0.7, 0.8, 20 when not; the
-server does not apply these by itself, nor the `presence_penalty` of 1.5 the card adds to the latter. A message's text is never read as a control token: a user who
-writes `<|im_end|>` sends those characters.
+`xhigh`, `high`, `low` or `off`. Its model card
+recommends `temperature` 1.0, `top_p` 0.95, `top_k` 20 when thinking, and 0.7, 0.8, 20 when not, which the server
+applies; not the `presence_penalty` of 1.5 the card adds to the latter.
 
 **Muse Glimmer's thinking**: `"reasoning_effort"` takes `low`, `medium`, `high` or `xhigh` (its template's default).
-Its model card recommends `temperature` 1.0, `top_p` 0.95, `top_k` 64; the server does not apply these by itself.
+`temperature` 1.0, `top_p` 0.95 and `top_k` 64 are its makers'.
+
+**Every model:** an effort named `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` is taken as the nearest the model has
+(`medium` is `high` on Qwen4, `none` is `low` on Muse Glimmer, Qwen3.5 only turns thinking on or off); any other
+name is a 400. What a request does not say of its sampler is what the model's makers suggest
+(`generation_config.json`, or Qwen4's model card), on every route but `/v1/completions`; `"top_p": 1` keeps every token.
+Control tokens written in a message, a tool's result or a tool are text: a file that holds `<|im_end|>` does not end a turn.
 
 - **Routes:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, and for agents
   `POST /v1/responses` (OpenAI's Responses), `POST /v1/messages` and `/v1/messages/count_tokens` (Anthropic's);
   `stream: true` sends server-sent events, ending in `data: [DONE]` for the first two; `usage` and `finish_reason`
   (`stop`, `length`) as OpenAI's.
 - **Responses and Messages:** nothing is stored, so `previous_response_id` is refused. Reasoning is `reasoning` items
-  or `thinking` blocks, and comes back in the opaque field those clients return (base64, not encrypted). An effort the
-  model lacks becomes its nearest (`medium` is `high` on Qwen4). An image or a file in a message becomes a line that says
+  or `thinking` blocks, and comes back in the opaque field those clients return (base64, not encrypted). An image or a file in a message becomes a line that says
   it was not shown. Web search that OpenAI would run is not declared to the model; other tools the provider runs are refused.
 - **Muse Glimmer 1.5 answers four requests at once** (`--slots`), each with the whole context; more wait their turn.
   A prompt is read a chunk at a time between the others' tokens (half the time each, by default), so a long one slows
