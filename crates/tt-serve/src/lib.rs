@@ -8,6 +8,7 @@
 //!   several (continuous batching);
 //! - [`engine`]: what it is given and answers with, and a generator of one sequence as a decoder of
 //!   one slot;
+//! - [`grammar`]: what a reply may say next, by the schemas of its tools;
 //! - [`models`]: the models served, how each is loaded and traced;
 //! - [`api`]: the HTTP routes;
 //! - [`record`]: requests and replies kept as files, where asked;
@@ -20,6 +21,7 @@
 
 pub mod api;
 pub mod engine;
+pub mod grammar;
 pub mod models;
 pub mod record;
 pub mod score;
