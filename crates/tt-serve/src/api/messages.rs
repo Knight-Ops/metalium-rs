@@ -36,12 +36,13 @@ impl IntoResponse for Refused {
         let kind = match self.0.status {
             StatusCode::NOT_FOUND => "not_found_error",
             StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
             StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
             s if s.is_server_error() => "api_error",
             _ => "invalid_request_error",
         };
         let body = error(kind, &self.0.message);
-        (self.0.status, Json(body)).into_response()
+        later(self.0.status, (self.0.status, Json(body)).into_response())
     }
 }
 
@@ -229,7 +230,7 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
         stop: r.stop_sequences.clone().map(StopField::Many),
         ..Common::default()
     };
-    let mut settings = common.settings(state, usize::MAX)?;
+    let mut settings = common.settings(state, state.watch.limits().reply)?;
     let config = r.output_config.as_ref().unwrap_or(&Value::Null);
     if config.get("format").is_some_and(|f| !f.is_null()) {
         return Err(ApiError::unsupported(

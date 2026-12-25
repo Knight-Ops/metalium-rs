@@ -230,7 +230,7 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
         top_logprobs: r.top_logprobs.clone().filter(|v| *v != 0),
         ..Common::default()
     };
-    let mut settings = common.settings(state, usize::MAX)?;
+    let mut settings = common.settings(state, state.watch.limits().reply)?;
     let given = |v: &Option<Value>| v.as_ref().is_some_and(|v| !v.is_null());
     for (name, asked) in [
         ("previous_response_id", given(&r.previous_response_id)),

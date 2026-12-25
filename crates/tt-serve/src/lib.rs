@@ -11,6 +11,7 @@
 //! - [`models`]: the models served, how each is loaded and traced;
 //! - [`api`]: the HTTP routes;
 //! - [`scripted`]: written replies in place of a model, with no card;
+//! - [`watch`]: a log line and counts of each request, and the limits it is held to;
 //! - [`stop`]: how the server ends, by its process's signals.
 
 pub mod api;
@@ -21,3 +22,4 @@ pub mod slots;
 pub mod stop;
 pub mod text;
 pub mod tools;
+pub mod watch;

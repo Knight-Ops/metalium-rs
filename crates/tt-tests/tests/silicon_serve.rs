@@ -42,6 +42,7 @@ use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
 use tt_serve::slots::{self, Pick};
 use tt_serve::stop::Stop;
 use tt_serve::text::{Delta, Text};
+use tt_serve::watch::Watch;
 
 const STEPS: usize = 32;
 
@@ -190,6 +191,7 @@ fn serve_cases(
         max_len,
         created: 0,
         stop: Stop::never(),
+        watch: Watch::default(),
     });
     let requests: Vec<Value> = cases
         .iter()
@@ -651,6 +653,7 @@ fn glimmer_serves_four_users_on_two_cards() {
                 max_len: ready.max_len,
                 created: 0,
                 stop: Stop::never(),
+                watch: Watch::default(),
             });
             let ask = move |content: &str, more: Value| {
                 let mut body = json!({

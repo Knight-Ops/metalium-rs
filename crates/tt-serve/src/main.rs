@@ -17,6 +17,7 @@ use tt_serve::models::{self, Cards, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
+use tt_serve::watch::{Limits, Watch};
 
 const USAGE: &str = "\
 tt-serve: an OpenAI-compatible server for a model on Blackhole cards
@@ -49,6 +50,9 @@ OPTIONS:
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --grace <seconds>    how long replies under way may go on once the server is stopped (Ctrl-C or
                        SIGTERM; default 30); a second signal ends them at once
+  --queue <n>          requests that may wait for their first token at once (32); one more is told to
+                       try again later (429)
+  --reply <n>          the longest reply, in tokens, of a request that does not say (32768)
   --help               this text
 ";
 
@@ -56,6 +60,7 @@ struct Args {
     config: EngineConfig,
     bind: SocketAddr,
     grace: Duration,
+    limits: Limits,
 }
 
 /// A count of tokens: `9216`, `32k` or `1m`, in units of 1,024 and 1,048,576.
@@ -82,6 +87,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let mut grace = Duration::from_secs(30);
+    let mut limits = Limits::default();
     let list = |v: &str| -> Result<Vec<usize>, String> {
         v.split(',')
             .map(|s| {
@@ -149,6 +155,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--grace {v}: whole seconds"))?;
                 grace = Duration::from_secs(secs);
             }
+            "--queue" | "--reply" => {
+                let v = value()?;
+                let n = v.parse().ok().filter(|&n: &usize| n > 0);
+                let n = n.ok_or_else(|| format!("{a} {v}: a count, at least 1"))?;
+                *(match a.as_str() {
+                    "--queue" => &mut limits.waiting,
+                    _ => &mut limits.reply,
+                }) = n;
+            }
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -179,6 +194,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         config,
         bind,
         grace,
+        limits,
     })
 }
 
@@ -251,6 +267,7 @@ fn run(args: Args) -> Result<(), String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
         stop: stop.clone(),
+        watch: Watch::new(args.limits),
     });
     serve(args.bind, router(state), engine.thread, stop)
 }

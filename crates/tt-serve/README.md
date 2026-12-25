@@ -88,7 +88,7 @@ name is a 400. What a request does not say of its sampler is what the model's ma
 (`generation_config.json`, or Qwen4's model card), on every route but `/v1/completions`; `"top_p": 1` keeps every token.
 Control tokens written in a message, a tool's result or a tool are text: a file that holds `<|im_end|>` does not end a turn.
 
-- **Routes:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, and for agents
+- **Routes:** `GET /health`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, and for agents
   `POST /v1/responses` (OpenAI's Responses), `POST /v1/messages` and `/v1/messages/count_tokens` (Anthropic's);
   `stream: true` sends server-sent events, ending in `data: [DONE]` for the first two; `usage` and `finish_reason`
   (`stop`, `length`) as OpenAI's.
@@ -115,8 +115,12 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
   The choice runs on the card and is captured as a trace after each step trace's first sampled
   pick: a sampled token costs ~1-5 ms more than a greedy one. Muse Glimmer's slots are sampled by the host instead,
   from every slot's logits read back once any of them samples.
-- **A reply without `max_tokens`** may run to the end of the context, as OpenAI's: hours, at 262,144 positions. Set it
-  where a client may not read to the end; a client that leaves frees its slot.
+- **Limits:** a reply without `max_tokens` ends at 32,768 tokens (`--reply`), on every route but `/v1/completions` (16). 32 requests may wait for their first
+  token (`--queue`); one more is a 429 with `retry-after`. A reply that repeats the same up to 256 tokens exactly, 8 times over and for at
+  least 2,048 tokens, is ended there as one of full length (`length`).
+- **What it is doing:** a line on standard error as each request ends (how, tokens in and out, seconds to the first, milliseconds
+  a token; never its text), and `GET /metrics` in Prometheus' format. `tt_serve_silent_seconds` grows while the
+  engine sends nothing with requests to serve: a long prompt, or a hang.
 - **Reasoning** goes to `reasoning_content` (Qwen3.5's and Qwen4's `<think>`, Inkling's thinking parts);
   `chat_template_kwargs` and `reasoning_effort` reach the template.
 - **Tool calls:** `tools` declares functions as OpenAI's API does, and a reply's calls come back as `tool_calls`, with
@@ -140,6 +144,7 @@ Control tokens written in a message, a tool's result or a tool are text: a file 
 | `engine` | `Job` / `Event`, `Decoder` (a generator of one sequence: `TracedGenerator` and the two-card `TracedPipeline` implement it) and `OneSlot`, which gives it to the loop as a decoder of one slot. |
 | `models` | `Model`, `EngineConfig` (checked before loading) and `with_decoder`: each model loaded as its benches load it, under the performance contract; `start` runs it on an engine thread that owns the device. |
 | `scripted` | Written replies in place of a model, in its own markup, with no card. |
+| `watch` | A log line and counts of each request, the queue's limit, and a reply that repeats itself ended. |
 | `stop` | How the server ends: its process's signals, and what a request's handler sees of them. |
 | `api` | The axum router, OpenAI's request and response types, server-sent events. Under it `reply` (a reply as parts opened and closed in turn, for any `Protocol`), `responses` and `messages`. |
 

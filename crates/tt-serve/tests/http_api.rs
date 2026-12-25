@@ -21,6 +21,7 @@ use tt_serve::models::Model;
 use tt_serve::slots::{self, Pick, Policy, SlotDecoder};
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Family, Text};
+use tt_serve::watch::{Limits, Watch};
 
 const REPLY: &str = "Hello there! How can I help?";
 /// `<|im_end|>`: SmolLM2's end of a turn.
@@ -85,6 +86,7 @@ fn server(max_len: usize) -> (axum::Router, Vec<u32>) {
         jobs,
         max_len,
         created: 0,
+        watch: Watch::default(),
         stop: Stop::never(),
     });
     (router(state), ids)
@@ -455,6 +457,7 @@ fn app_until(
         jobs,
         max_len,
         created: 0,
+        watch: Watch::default(),
         stop,
     });
     (router(state), rx)
@@ -1149,5 +1152,64 @@ async fn a_request_is_sampled_as_the_model_s_makers_suggest() {
         assert!(matches!(samplers.recv(), Ok(Sampler::Greedy)), "{body}");
         drop(app);
         engine.join().unwrap();
+    }
+}
+
+/// Past its limit a queue refuses, in each API's shape and with when to come again; the requests are
+/// counted; and a reply whose length nobody gave has the server's.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "reads vendor/weights/smollm2-1.7b-instruct"
+)]
+async fn a_full_queue_refuses_and_the_requests_are_counted() {
+    let m = Model::Smollm2_1_7bInstruct;
+    let (jobs, held) = mpsc::channel::<Job>();
+    let app = router(Arc::new(AppState {
+        model: m.name().into(),
+        text: Text::open(&m.dir(), m.family()).unwrap(),
+        jobs,
+        max_len: 100_000,
+        created: 0,
+        watch: Watch::new(Limits {
+            waiting: 1,
+            reply: 123,
+        }),
+        stop: Stop::never(),
+    }));
+    let first = tokio::spawn({
+        let app = app.clone();
+        async move { post(&app, "/v1/chat/completions", chat(json!({}))).await }
+    });
+    let job = tokio::task::spawn_blocking(move || (held.recv().unwrap(), held));
+    let (job, _held) = job.await.unwrap();
+    assert_eq!(job.max_tokens, 123);
+    for (path, kind) in [
+        ("/v1/chat/completions", "rate_limit_exceeded"),
+        ("/v1/messages", "rate_limit_error"),
+    ] {
+        let ask = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(chat(json!({})).to_string()));
+        let r = app.clone().oneshot(ask.unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(r.headers()["retry-after"], "10");
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains(kind), "{path}");
+    }
+    job.events.send(Event::Token(7)).unwrap();
+    job.events.send(Event::End(Finish::Stop)).unwrap();
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    let r = Request::get("/metrics").body(Body::empty()).unwrap();
+    let r = app.clone().oneshot(r).await.unwrap();
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    let said = String::from_utf8_lossy(&body);
+    for line in [
+        "tt_serve_refused_total 2",
+        "tt_serve_requests_total{end=\"stop\"} 1",
+        "tt_serve_reply_tokens_total 1",
+        "tt_serve_waiting 0",
+    ] {
+        assert!(said.lines().any(|l| l == line), "{line} in\n{said}");
     }
 }
