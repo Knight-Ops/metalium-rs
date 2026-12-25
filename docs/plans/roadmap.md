@@ -216,7 +216,9 @@ it is scheduled.
 - [ ] Negative controls for the `step79`, `step80` and `step81` gates.
 - [ ] A check of the ARC firmware's version; upstream errata reconciled (tt-metal#16439).
 - [ ] The pinned ISA documentation brought up to date (`PINS.toml`).
-- [ ] BFP `a` variants, INT8, portable quantization: only with a consumer.
+- [ ] 8- and 16-bit integer dtypes (each of Burn's integer operations wrapped to its width): only with a consumer. FP8
+  (E4M3) weight storage, if a five-bit-exponent product pays. For either, first `step473_eight_bit_formats` on a card.
+- [ ] Burn's portable quantization: only with a consumer.
 - [ ] If a bit-exact gate fails once and passes on a rerun, suspect Blackhole's di/dt non-determinism before the code,
   and record it in the operating notes.
 

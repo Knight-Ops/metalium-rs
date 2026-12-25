@@ -59,7 +59,9 @@ pub enum L1Format {
     /// IEEE754 FP16 for normal values, but **no bit pattern means NaN** and
     /// infinity is encoded differently (`FloatBitPatterns.md:67-88`).
     Fp16,
-    /// e5m2. Follows the FP16 patterns with the mantissa cut to 2 bits.
+    /// One byte in either of two layouts, which `THCON_SEC*_REG1_Unp_LF8_4b_exp` picks: FP16's patterns
+    /// with the mantissa cut to two bits (e5m2), or four bits of exponent and three of mantissa (e4m3,
+    /// a checkpoint's FP8), whose subnormals the unpacker flushes to zero (`step473_eight_bit_formats`).
     Fp8,
     /// Block float: 8-bit sign-magnitude datum, 8-bit exponent per 16 datums.
     Bfp8,
@@ -131,7 +133,8 @@ impl L1Format {
     /// BFP8/BFP4/BFP2 codes 6/7/15 are measured by `step92_bfp_formats`
     /// on ttsim and both Blackhole cards (1791297768): independent physical
     /// pack stream and all signed datum patterns through matching Src codes.
-    /// BFP `a` variants and other 8-bit codes remain unclaimed.
+    /// BFP `a` variants remain unclaimed. So do FP8 (10), INT8 and UINT8 (14) and
+    /// INT16 (9), which `step473_eight_bit_formats` has read on ttsim only.
     ///
     /// New codes require a physical conversion gate before being claimed.
     pub const fn code(self) -> Option<u32> {
