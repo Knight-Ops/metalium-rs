@@ -377,7 +377,9 @@ ops would give; below that only fewer passes a token help (drafting, last item).
 - [ ] **Global attention at 262,144 positions**: a chunk of 960 over 263,040 keys takes 26.1 ms in the op alone (one card's
   16 heads; 2026-12-24, `1798140562`), 40.7-49.2 before units shared their reads in fours, and its trace holds 19.5 MB of
   lists ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0)).
-  Next: a reader's copies as one entry each, a shorter exponential.
+  A round's few query rows a slot read each key once: three slots of five tile rows 5,253 -> 1,203 us
+  ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0)), not yet
+  timed in the model. Next: a reader's copies as one entry each, a shorter exponential.
 - [ ] **GDDR margin** at 262,144 positions and four slots: 2.16 GB a card. Each trace keeps its working tensors to itself though one
   runs at a time.
 - [ ] **Accuracy at long context**: the whole model against the base model past 8,192 positions. (Three facts asked for
