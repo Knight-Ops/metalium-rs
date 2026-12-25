@@ -982,6 +982,27 @@ TX Queues and `ETH_RXQ_LOCAL_RX_SEQ_NUM`/`PACKET_DROP_CNT`). A card reset restar
   four ends: ...`. Gates: `step396_link_bringup` (ttsim: order, and forged lost directions, since ttsim models neither
   resets nor the sequence registers, divergence rows 56 and 62), `silicon_link_bringup` (`TT_LINK_BRINGUP=fresh` after
   `card-reset`; `stale` after a two-call reset and `single` after card 0's reset alone: refused by name).
+- **E1 receiver hardening, queue mode (2026-12-20, ttsim-gated; silicon pending).** Every mover session starts each
+  direction at a random nonzero number (`Mover::start_seq`, written into the sender's `SENT`/`ACKED`, the partner's
+  `RECEIVED` and the host's count; numbers skip 0 across the wrap, `mover::next_seq`). A receiver takes a whole record
+  (words 0 and 7 agree) only if it is `next_seq(RECEIVED)`; the last one again is idle; anything else, e.g. an earlier
+  session's record that landed after the host zeroed the mailbox, is an anomaly (`RECORD_SEQ`). A sender takes only
+  the acknowledgement of its send outstanding (`== SENT`); 0 is empty, `ACKED` idle, anything else `ACK_SEQ`. An
+  anomaly is counted (`queue::ANOMALIES`, its `[expected, got]` in `ANOMALY_PREV`/`OLD`), E1 writes `ANOMALY_ABORT` once into the
+  `dataflow::ABORT` word of the tile the host named (`mover::ABORT_TILE`: a mesh names each card's unit 0 after its
+  bring-up proof, so before it an anomaly fails the proof by name instead), and stops. `Mover::post` refuses a second
+  send before the first's acknowledgement.
+  - **Acceptance is in order** (`EthernetTxRx.md`): a TT-link RX queue keeps the next sequence number it expects
+    (`ETH_RXQ_LOCAL_RX_SEQ_NUM`) and drops a packet whose number does not match (`PACKET_DROP_CNT`, "sequence number
+    mismatch"), so a packet ahead of the expected one is dropped, never accepted early.
+  - **The payload's landing is guarded by the `OUTSTANDING_WR_CNT == 0` wait** (`mover::LANDING_WAIT`, on silicon):
+    once the record is seen, the receiver forwards only after the RX queue has no accepted write uncommitted. Nothing
+    assumes accepted packets' L1 writes commit in order, which `EthernetTxRx.md` does not document.
+
+  Limits (both stay named and never yield data, `step402`'s two limit tests): an abort written while
+  no exchange waits is cleared by the next paired packet on that unit (`dataflow::initialize`), and an `ACK_SEQ` stops
+  the sender, whose partner card is not aborted (its E1 cannot write there): `Mesh::sync` still names any E1 stopped
+  on an anomaly, after that card's own deadline. Ring mode is not hardened yet. Gate: `step402_e1_receiver_hardening`.
 - **A stalled exchange's report.** A data-mover time-out names the list and the credit it waits on (`WAIT_CREDIT
   credit 7`, `ARRIVED`), and `Mesh::diagnose` (burn-tt prints it at a TP engine's first failure) adds each card's
   exchange words and the four ends' TT-link state (`expects`, `acked`, `dropped`), read on the failure path only.

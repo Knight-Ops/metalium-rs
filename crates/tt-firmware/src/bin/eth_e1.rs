@@ -484,6 +484,47 @@ fn signal(me: Nic, word: u32, addr: u32) {
     wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
 }
 
+/// A negative control's image: an anomaly taken as the image before the
+/// checks took it ([`mover::PROBE_LEGACY_ACCEPT`]). Read on that path only.
+#[cold]
+fn legacy() -> bool {
+    rd(mover::PROBE_LEGACY_ACCEPT) != 0
+}
+
+/// A record or acknowledgement out of sequence (`code`): counted
+/// ([`queue::ANOMALIES`]) and its `[expected, got]` written over whatever
+/// signal anomaly the words held (this one stops E1: it is the last), then this card's
+/// waits cancelled -- [`mover::ANOMALY_ABORT`] written once into the
+/// `dataflow::ABORT` word of the tile the host named ([`mover::ABORT_TILE`]),
+/// if it named one -- and E1 stops with `code` in `ERROR`. Nothing it carried
+/// is forwarded or taken.
+#[cold]
+#[inline(never)]
+fn anomaly(me: Nic, code: u32, expected: u32, got: u32) -> ! {
+    wr(queue::ANOMALY_PREV, expected);
+    wr(queue::ANOMALY_OLD, got);
+    wr(queue::ANOMALIES, rd(queue::ANOMALIES).wrapping_add(1));
+    let tile = rd(mover::ABORT_TILE);
+    if tile & mover::SIGNAL_VALID != 0 {
+        let at = tt_isa::dataflow::ABORT as u32;
+        let from = mover::ABORT_STAGE as u32 + (at & 15);
+        wr(u64::from(from), mover::ANOMALY_ABORT);
+        publish();
+        let cmd = Command::Write {
+            from_local: from,
+            to: Endpoint {
+                x: (tile & 0xFF) as u8,
+                y: ((tile >> 8) & 0xFF) as u8,
+                addr: at,
+            },
+            len: 4,
+        };
+        issue(me, &cmd, code);
+        drain(me);
+    }
+    fail(code)
+}
+
 fn receive(me: Nic, seq: u32) {
     trace(event::RECORD_SEEN, seq);
     let len = rd(mover::INBOX + 4);
@@ -1238,13 +1279,24 @@ pub extern "Rust" fn firmware_main() -> ! {
             send(me, seq, &descriptor());
             posted = seq;
         }
+        // A whole record (words 0 and 7 agree; a half-written one is not
+        // looked at): empty, idle (the last, again), the next, or an anomaly.
         let r = rd(mover::INBOX);
         if r != 0 && r != received && rd(mover::INBOX + 28) == r {
+            if r != mover::next_seq(received) && !legacy() {
+                anomaly(me, mover::error::RECORD_SEQ, mover::next_seq(received), r);
+            }
             receive(me, r);
             received = r;
         }
+        // An acknowledgement: empty, idle (the last), the send outstanding,
+        // or an anomaly.
         let ack = rd(mover::ACK);
-        if ack != rd(mover::ACKED) {
+        if ack != 0 && ack != rd(mover::ACKED) {
+            let sent = rd(mover::SENT);
+            if ack != sent && !legacy() {
+                anomaly(me, mover::error::ACK_SEQ, sent, ack);
+            }
             trace(event::ACK_SEEN, ack);
             wr(mover::ACKED, ack);
         }

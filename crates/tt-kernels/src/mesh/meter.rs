@@ -5,7 +5,7 @@
 //! 0's op label when it was enqueued ([`ExchangeRecord`]; burn-tt's tensor-parallel engine sets
 //! `tp gather: <what made the result>`). [`super::Mesh::replay_metered`] runs one replay with
 //! every E1's trace ring on and reads each sender's `SENT` before and after: a sender's
-//! transfers are numbered in order (`mover::SENT` + 1 each, `eth_e1`'s queue mode), so exchange
+//! transfers are numbered in order (`mover::next_seq` of `SENT` each, skipping 0, `eth_e1`'s queue mode), so exchange
 //! `i`'s transfers on sender `s` are the next `transfers[s]` numbers after exchange `i - 1`'s.
 //! [`MeteredReplay::spans`] joins the rings' events to the exchanges by those numbers.
 //!
@@ -75,7 +75,7 @@ pub type E1Rings = [[Vec<EthEvent>; 2]; 2];
 #[derive(Clone, Debug)]
 pub struct MeteredReplay {
     pub exchanges: Vec<ExchangeRecord>,
-    /// Per sender: the number of the replay's first transfer (`SENT` + 1 before it).
+    /// Per sender: the number of the replay's first transfer (`mover::next_seq` of `SENT` before it).
     pub first_seq: [u32; 2],
     /// Per sender: how far its `SENT` advanced over the replay (its list's length when the
     /// numbering holds).
@@ -161,7 +161,12 @@ impl MeteredReplay {
                 let mut whole = true;
                 let mut prev_ack: Option<u32> = None;
                 let mut first_pick = None;
-                for q in seq..seq.wrapping_add(n) {
+                let numbers = (0..n).scan(seq, |q, _| {
+                    let this = *q;
+                    *q = tt_isa::eth::mover::next_seq(this);
+                    Some(this)
+                });
+                for q in numbers {
                     let got = (|| {
                         let pick = at(tx, ev::SEND_PICKUP, q)?;
                         let read = at(tx, ev::NOC_IN_DONE, q)?;
@@ -190,7 +195,7 @@ impl MeteredReplay {
                     first_pick.get_or_insert(pick);
                     prev_ack = Some(acked);
                 }
-                seq = seq.wrapping_add(n);
+                seq = tt_isa::eth::mover::seq_advance(seq, n);
                 if !whole {
                     // Past a filled ring: nothing later is whole either.
                     last_ack = None;
@@ -273,6 +278,27 @@ mod tests {
         let c0 = s[2].stages[0].unwrap();
         assert_eq!((c0.span, c0.idle_before), (200, Some(1000)));
         assert_eq!(s[2].stages[1].unwrap().idle_before, Some(5000 - 250));
+    }
+
+    /// A sender's numbers across the wrap: `u32::MAX`, then 1 (0 is never a send's), joined to
+    /// their exchanges as any others.
+    #[test]
+    fn spans_join_transfers_across_the_wrap() {
+        let (mut tx, mut rx) = (vec![], vec![]);
+        let end = transfer(&mut tx, &mut rx, u32::MAX - 1, 0);
+        let end = transfer(&mut tx, &mut rx, u32::MAX, end + 5);
+        transfer(&mut tx, &mut rx, 1, end + 7);
+        let m = MeteredReplay {
+            exchanges: vec![record("a", [2, 0]), record("b", [1, 0])],
+            first_seq: [u32::MAX - 1, 1],
+            sent: [3, 0],
+            rings: Some([[tx, rx], [vec![], vec![]]]),
+            filled: Default::default(),
+        };
+        assert!(m.numbered());
+        let s = m.spans();
+        assert_eq!(s[0].stages[0].unwrap().gaps, 5);
+        assert_eq!(s[1].stages[0].unwrap().idle_before, Some(7));
     }
 
     #[test]

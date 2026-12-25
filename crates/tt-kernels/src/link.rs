@@ -376,7 +376,14 @@ pub struct LinkHealth {
 /// The mover running on both ends of a link.
 pub struct Mover {
     link: Link,
+    /// Each direction's last sequence number: its start ([`Mover::start_seq`])
+    /// until the first send.
     seq: [u32; 2],
+    /// Each direction's first sequence number less one: what its sender's
+    /// `SENT` and `ACKED` and its receiver's `RECEIVED` start at.
+    start: [u32; 2],
+    /// Whether a host-posted send has been made in each direction.
+    posted: [bool; 2],
     /// Whether each direction's end has a queue loaded: no host-posted send
     /// follows a queue in one start (a queue may follow posted sends once
     /// they are acknowledged).
@@ -547,6 +554,53 @@ fn signal_words(signal: Signal, niu: Niu) -> Result<(u32, u32)> {
 /// or sequence number from a previous run cannot be mistaken for a new one.
 const MAILBOX_SPAN: usize = (mover::ring::END - tt_isa::eth::MAILBOX_BASE) as usize;
 
+static PROBE_SEQ_START: std::sync::Mutex<Option<[u32; 2]>> = std::sync::Mutex::new(None);
+
+/// Start every later queue-mode [`Mover`] of this process at `starts`
+/// (`[a -> b, b -> a]`, each nonzero) instead of at random (`None`): the
+/// simulator gates' way to a start near the wrap. Never for real work.
+#[doc(hidden)]
+pub fn probe_seq_start(starts: Option<[u32; 2]>) {
+    if let Some(s) = starts {
+        assert!(s.iter().all(|&s| s != 0), "a start is never 0");
+    }
+    *PROBE_SEQ_START.lock().unwrap_or_else(|e| e.into_inner()) = starts;
+}
+
+/// Each direction's start for a new session of a mover: random and nonzero, so
+/// a record or acknowledgement an earlier session left on the wire (or a
+/// partner of one) is out of sequence for this one, not taken (`mover::INBOX`).
+/// The host's clock, the process, a count of this process's starts and a
+/// stack address, spread by SplitMix64.
+fn session_starts() -> [u32; 2] {
+    if let Some(s) = *PROBE_SEQ_START.lock().unwrap_or_else(|e| e.into_inner()) {
+        return s;
+    }
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let local = 0u8;
+    let mut x = clock
+        ^ (u64::from(std::process::id()) << 40)
+        ^ count.wrapping_mul(0xD1B5_4A32_D192_ED03)
+        ^ (std::ptr::addr_of!(local) as u64).rotate_left(17);
+    [0, 1].map(|_| loop {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let v = (z ^ (z >> 31)) as u32;
+        if v != 0 {
+            break v;
+        }
+    })
+}
+
+/// Start `image` on E1 at `t`: its mailbox zeroed but for its identity and
+/// configuration, and, in queue mode, `seqs`: its sends' start (`SENT` and
+/// `ACKED`) and its partner's (`RECEIVED`).
 fn start_end<T: Transport>(
     d: &mut Device<T>,
     w: &Window,
@@ -554,6 +608,7 @@ fn start_end<T: Transport>(
     image: &[u8],
     niu: Niu,
     ring: Option<RingGeometry>,
+    seqs: [u32; 2],
 ) -> Result<()> {
     park_quiesced(d, w, t)?;
     let mut mb = vec![0u8; MAILBOX_SPAN];
@@ -570,6 +625,9 @@ fn start_end<T: Transport>(
         u32::from(!d.transport().is_simulated()),
     );
     put(&mut mb, mover::queue::NOC, u32::from(niu == Niu::Noc1));
+    put(&mut mb, mover::SENT, seqs[0]);
+    put(&mut mb, mover::ACKED, seqs[0]);
+    put(&mut mb, mover::RECEIVED, seqs[1]);
     if let Some(g) = ring {
         put(&mut mb, mover::ring::MODE, 1);
         put(&mut mb, mover::ring::DEPTH, g.depth);
@@ -692,11 +750,14 @@ impl Mover {
         image: &[u8],
         niu: Niu,
     ) -> Result<Self> {
-        start_end(a, wa, link.a, image, niu, None)?;
-        start_end(b, wb, link.b, image, niu, None)?;
+        let start = session_starts();
+        start_end(a, wa, link.a, image, niu, None, start)?;
+        start_end(b, wb, link.b, image, niu, None, [start[1], start[0]])?;
         Ok(Mover {
             link,
-            seq: [0, 0],
+            seq: start,
+            start,
+            posted: [false, false],
             queued: [false, false],
             niu,
             deadline: Duration::from_secs(2),
@@ -706,6 +767,45 @@ impl Mover {
 
     pub fn link(&self) -> Link {
         self.link
+    }
+
+    /// `dir`'s start: its first send is numbered `mover::next_seq` of it, and
+    /// each later one the next (`mover::seq_count` counts them). Random for
+    /// each mover ([`probe_seq_start`] fixes it), never 0; 0 in ring mode.
+    pub fn start_seq(&self, dir: Dir) -> u32 {
+        self.start[self.end(dir).1]
+    }
+
+    /// Name the Tensix tile `tile` on `end`'s chip whose `dataflow::ABORT` word
+    /// `end`'s E1 writes `mover::ANOMALY_ABORT` into, once, when a record or
+    /// acknowledgement comes out of sequence ([`mover::ABORT_TILE`]): the tile
+    /// whose credit waits a stopped mover would otherwise leave waiting (a
+    /// mesh's unit 0). `None`: none, an anomaly only stops E1. Read back.
+    pub fn set_abort_tile<T: Transport>(
+        d: &mut Device<T>,
+        w: &Window,
+        end: EthTile,
+        tile: Option<NocCoord<Noc0>>,
+    ) -> Result<()> {
+        let word = match tile {
+            None => 0,
+            Some(c) => {
+                if !tt_isa::noc::grid::is_tensix_geometry(c.x(), c.y()) {
+                    return Err(LinkError::Invalid(
+                        "an anomaly's abort goes to a Tensix tile's coordinate",
+                    ));
+                }
+                mover::signal_word(c.x(), c.y())
+            }
+        };
+        let c = end.coord();
+        d.write32(w, c, mover::ABORT_TILE, word)?;
+        if d.read32(w, c, mover::ABORT_TILE)? != word {
+            return Err(LinkError::Invalid(
+                "the E1's abort tile did not read back as written",
+            ));
+        }
+        Ok(())
     }
 
     /// Start `image` on E1 at both ends of `link` in **ring mode**
@@ -723,11 +823,13 @@ impl Mover {
         geometry: RingGeometry,
     ) -> Result<Self> {
         geometry.check()?;
-        start_end(a, wa, link.a, image, Niu::Noc1, Some(geometry))?;
-        start_end(b, wb, link.b, image, Niu::Noc1, Some(geometry))?;
+        start_end(a, wa, link.a, image, Niu::Noc1, Some(geometry), [0, 0])?;
+        start_end(b, wb, link.b, image, Niu::Noc1, Some(geometry), [0, 0])?;
         Ok(Mover {
             link,
             seq: [0, 0],
+            start: [0, 0],
+            posted: [false, false],
             queued: [true, true],
             niu: Niu::Noc1,
             deadline: Duration::from_secs(2),
@@ -1180,9 +1282,18 @@ impl Mover {
         let (sx, sy, sa) = source_words(src, len, self.niu)?;
         let (dx, dy, da) = dest_words(dst, len, self.niu)?;
         check_lengths(len, sa, da)?;
-        self.seq[i] = self.seq[i].wrapping_add(1).max(1);
-        let seq = self.seq[i];
         let c = tile.coord();
+        // One send at a time: a descriptor written over one not yet sent, or
+        // a second send before the first's acknowledgement, is refused here
+        // (its acknowledgement would be out of sequence on the card).
+        if self.posted[i] && d.read32(w, c, mover::ACKED)? != self.seq[i] {
+            return Err(LinkError::Invalid(
+                "a host-posted send waits for the last one's acknowledgement (Mover::wait)",
+            ));
+        }
+        self.posted[i] = true;
+        self.seq[i] = mover::next_seq(self.seq[i]);
+        let seq = self.seq[i];
         for (addr, v) in [
             (mover::SEND_SRC_X, sx),
             (mover::SEND_SRC_Y, sy),
@@ -1281,7 +1392,7 @@ impl Mover {
         dir: Dir,
     ) -> Result<()> {
         let (tile, i) = self.end(dir);
-        if self.seq[i] != 0 && !self.queued[i] {
+        if self.posted[i] && !self.queued[i] {
             let acked = d.read32(w, tile.coord(), mover::ACKED)?;
             if acked != self.seq[i] {
                 return Err(LinkError::Invalid(
