@@ -813,6 +813,10 @@ guess, and one's pass through the second stage runs beside another's through the
     10.7-12.7 MB of programs back a call, against 0.06 for one user; now 0.11, what the two put back alone (whole model on dummy
     cards, those block choices). Gate: `plan_models::qwen4_slots_in_turn_put_back_what_one_does`, which fails on the old order.
   - The served figures at 65,536 positions above are from before this.
+  - **At 131,072 positions it gains nothing** (live server, both cards, with the shared scratch of #267, one run each): two users
+    73.1 and 60.6 ms a token, 71.2 and 59.0 before; alone 47-63 in both runs. There one user alone already puts back about 10.5 MB
+    a call on the second card, and two what each does alone (dummy cards): its round and its guess do not fit the program cache
+    together, the guess's capture being refused as scattered and retaken in cleared caches. What that costs is not measured.
 
 ## Qwen4-35B-A3B: two tokens guessed a round, on by default (2026-12-24, cards 0 and 1)
 
