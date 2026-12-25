@@ -1659,6 +1659,9 @@ where
                     .device()
                     .read32(&c.window, end.coord(), tt_isa::eth::mover::ERROR)
                     .map_err(LinkError::from)?;
+                if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
+                    self.dump_ends();
+                }
                 return Err(MeshError::Stream {
                     card: s,
                     why: format!(
@@ -1680,6 +1683,18 @@ where
                 quiet_ticks += u64::from(ticks);
             } else if delay != 0 {
                 std::thread::sleep(std::time::Duration::from_micros(u64::from(delay)));
+            }
+        }
+    }
+
+    /// Each card's sending Ethernet tile's NoC #1 interface, on stderr (`TT_STALL_DUMP=1`): what E1
+    /// had asked of the network when its exchange stalled.
+    fn dump_ends(&mut self) {
+        for (s, c) in self.cards.iter_mut().enumerate() {
+            for (l, m) in self.movers.iter().enumerate() {
+                let end = if s == 0 { m.link().a } else { m.link().b };
+                let state = Mover::niu1(c.session.device(), &c.window, end);
+                eprintln!("card {s}, link {l}'s end, NoC #1: {state:x?}");
             }
         }
     }

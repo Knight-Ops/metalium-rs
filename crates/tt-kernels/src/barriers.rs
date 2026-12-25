@@ -12,6 +12,9 @@
 //!   (`SELECT_ROWS`, `SCATTER_ROWS`) touches every row its index could name.
 //! - **Another tile's L1**: `WRITE_L1`, `WRITE_L1_MCAST` (each of the session's units in its
 //!   rectangle) and `READ_L1`, the planned residency's moves.
+//! - **NoC #1's routers**, those a `WRITE_L1_MCAST` passes: two units' multicasts that share one
+//!   are ordered whatever they carry, since both in flight can jam the card's NoC
+//!   (`tt_isa::noc::multicast`, `PATH_RESERVE`). Within one op nothing orders them.
 //! - **Anything else** that is not one of the mover's tile-local entries (a host transfer, an op
 //!   this analysis does not know) is a dependency on every unit, both ways.
 //!
@@ -52,6 +55,12 @@ enum Space {
     Gddr(u8),
     /// A unit's L1.
     L1(u16),
+    /// NoC #1's routers, a byte each ([`tt_isa::noc::multicast::Tree::routers`]): a multicast
+    /// writes those its tree passes, so two units' that share one are ordered, whatever they
+    /// carry. In flight at once they can jam the NoC (`noc::multicast`, `PATH_RESERVE`). As a move
+    /// is read, before its unit is known, the rectangle ([`tt_isa::dm::mcast_corners`]) in place
+    /// of the routers ([`route_multicasts`]).
+    Routers,
 }
 
 /// One move's footprint.
@@ -218,6 +227,12 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
             let c = w[1];
             let (x0, y0, x1, y1) = (c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
             let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
+            out.push(Access::Range {
+                space: Space::Routers,
+                lo: u64::from(c),
+                hi: u64::from(c) + 1,
+                write: true,
+            });
             for (u, &(x, y)) in units.iter().enumerate() {
                 let (x, y) = (x as u32, y as u32);
                 if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
@@ -232,6 +247,33 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
         }
         h if local(h) => {}
         _ => out.push(Access::Unknown),
+    }
+}
+
+/// Unit tile `from`'s multicasts in `accs`, each a rectangle until now, as the routers it passes.
+fn route_multicasts(accs: &mut Vec<Access>, from: (u8, u8)) {
+    use tt_isa::noc::{multicast::Tree, niu::Niu};
+    let mut rects = BTreeSet::new();
+    accs.retain(|a| match *a {
+        Access::Range {
+            space: Space::Routers,
+            lo,
+            ..
+        } => {
+            rects.insert(lo as u32);
+            false
+        }
+        _ => true,
+    });
+    for c in rects {
+        let [x0, y0, x1, y1] = c.to_le_bytes();
+        let tree = Tree::new(from, (x0, y0), (x1, y1), Niu::Noc1);
+        accs.extend(tree.routers().map(|r| Access::Range {
+            space: Space::Routers,
+            lo: u64::from(r),
+            hi: u64::from(r) + 1,
+            write: true,
+        }));
     }
 }
 
@@ -501,11 +543,13 @@ impl Analysis {
     }
 }
 
-/// Where `space` lives in a flat per-space array: GDDR channels `0..256`, unit L1s `256..512`.
+/// Where `space` lives in a flat per-space array: GDDR channels from 0, the routers at 255, unit L1s
+/// `256..512`.
 #[inline]
 fn space_index(space: Space) -> usize {
     match space {
         Space::Gddr(c) => usize::from(c),
+        Space::Routers => 255,
         Space::L1(u) => 256 + usize::from(u),
     }
 }
@@ -1277,7 +1321,8 @@ fn footprint(
         .flatten()
         .filter(|a| !matches!(a, Access::Range { .. }))
         .count() as u64;
-    for accs in per.values_mut() {
+    for (&u, accs) in per.iter_mut() {
+        route_multicasts(accs, coords[usize::from(u)]);
         coalesce(accs);
     }
     // A tensor it declares that none of its moves reaches: something the streams do not show
@@ -3472,6 +3517,29 @@ mod tests {
             classes(3, &[vec![Some(vec![mcast]), None, None], w2]),
             [Unneeded]
         );
+        // Two units' multicasts into different tiles: ordered where their trees share a router
+        // (NoC #1 goes to lower columns, so 3 to 1 and 4 to 2 meet at 2 and 3), not where they
+        // share none.
+        let cast = |to: u8| {
+            let corners = tt_isa::dm::mcast_corners((to, 2), (to, 2));
+            Some(vec![[
+                op::WRITE_L1_MCAST,
+                corners,
+                0,
+                0x8000,
+                0x1000,
+                64,
+                0,
+                0,
+            ]])
+        };
+        let none = || vec![None; 6];
+        let [mut first, mut meets, mut apart] = [none(), none(), none()];
+        first[2] = cast(1);
+        meets[3] = cast(2);
+        apart[5] = cast(5);
+        assert_eq!(classes(6, &[first.clone(), meets]), [Full]);
+        assert_eq!(classes(6, &[first, apart]), [Unneeded]);
         // Whatever the analysis cannot place depends on everything.
         let host = [op::HOST_READ, 0, 0, 0, 0x1000, 64, 0, 0];
         assert_eq!(

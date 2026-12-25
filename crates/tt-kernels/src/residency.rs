@@ -3091,7 +3091,7 @@ pub enum RowScheme {
     /// rectangles' multicasts serialized).
     Multicast,
     /// [`RowScheme::Multicast`], its multicasts marked as runs
-    /// ([`tt_isa::dm::MCAST_RUN_ACKS`]): a producer's acknowledgements counted once, after its last.
+    /// ([`tt_isa::dm::MCAST_RUN_ACKS`]): each one's acknowledgements waited for by the next.
     MulticastRunAcks,
     /// Each producer writes each face row to `h` holders among the readers ([`holders`]);
     /// each reader pulls the row whole from its holder, one `READ_L1` a request.

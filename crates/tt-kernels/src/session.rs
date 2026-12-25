@@ -6737,6 +6737,9 @@ impl<T: Transport> Session<T> {
             }
         }
         if let Some(e) = first {
+            if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
+                self.dump_units();
+            }
             for u in 0..self.units.len() {
                 let had_kernels = self.units[u].queued.iter().any(|q| q.roles);
                 // A unit with work queued was stopped mid-op: it must show it recovered.
@@ -7025,6 +7028,62 @@ impl<T: Transport> Session<T> {
             for p in &frees {
                 d.alloc.free(p);
             }
+        }
+    }
+
+    /// Every unit's movers, credit words and NoC interfaces, a line a tile on stderr, before the
+    /// recovery resets them (`TT_STALL_DUMP=1`): which tile a hang began at, where the time-out
+    /// names only the one the host waited on. An interface's counters are
+    /// `BlackholeA0/NoC/Counters.md`'s: a request `STARTED` and not `SENT`, or sent and not
+    /// acknowledged, is one the network holds. Reads only; silicon's alone (ttsim has no counters).
+    fn dump_units(&mut self) {
+        use tt_isa::dm::{self, Mover};
+        use tt_isa::noc::niu::{initiator, NOC0_BASE, NOC1_BASE};
+        if self.dev.transport().is_simulated() {
+            return;
+        }
+        let Session { dev, units, .. } = self;
+        for unit in units.iter() {
+            let Some(r) = unit.resident.as_ref() else {
+                continue;
+            };
+            let mut read = |at: u64| dev.read32(r.window(), unit.tile, at).unwrap_or(u32::MAX);
+            let mut words = |from: u64, step: u64, n: u64| -> String {
+                let all: Vec<_> = (0..n)
+                    .map(|i| format!("{:x}", read(from + i * step)))
+                    .collect();
+                all.join(" ")
+            };
+            let mover = |m: Mover, words: &mut dyn FnMut(u64, u64, u64) -> String| {
+                [dm::SEQ, dm::DONE, dm::ERROR, dm::OP, dm::TRACE_PROGRESS]
+                    .map(|o| words(m.at(o), 4, 1))
+                    .join(" ")
+            };
+            let (b, nc) = (mover(Mover::B, &mut words), mover(Mover::NC, &mut words));
+            let flow = words(tt_isa::dataflow::INPUT, 4, 15);
+            let acks = words(dm::ACK_WAIT, 4, 2);
+            let credits = words(dm::CREDITS, 16, u64::from(dm::CREDIT_WORDS));
+            let barrier = [dm::BARRIER_COUNTER, dm::BARRIER_RELEASE].map(|a| words(a, 4, 1));
+            let mut niu = |base: u64| {
+                format!(
+                    "cmd [{}] first [{}] ids [{}] sent [{}] served [{}]",
+                    words(base + initiator::CMD_CTRL, initiator::STRIDE, 4),
+                    // The first initiator's request: its addresses, tag, control and length.
+                    words(base + initiator::TARG_ADDR_LO, 4, 9),
+                    words(base + 0x240, 4, 16),
+                    words(base + 0x200, 4, 16),
+                    words(base + 0x2c0, 4, 14),
+                )
+            };
+            let (noc0, noc1) = (niu(NOC0_BASE), niu(NOC1_BASE));
+            eprintln!(
+                "UNIT ({}, {}): B [seq done error op progress] {b}; NC {nc}; dataflow {flow}; \
+                 ack wait [before expected] {acks}; credits {credits}; barrier [counter release] {}; \
+                 NOC0 {noc0}; NOC1 {noc1}",
+                unit.tile.x(),
+                unit.tile.y(),
+                barrier.join(" "),
+            );
         }
     }
 

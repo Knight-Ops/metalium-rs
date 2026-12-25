@@ -102,7 +102,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 86 | Partial edge-mask columns, -inf edge fill | refused | Pass on silicon (`step112`). |
 | 87 | BF16 `UnpackToDst`; transpose with `UnpackToDst` | refused | BF16 works on silicon (31); the transpose is undefined there. |
 | 88 | NoC atomics beyond the full-width increment | refused | All 21 forms pass on silicon (`step116`). |
-| 89 | NoC multicast writes | run; need `PATH_RESERVE`, ordered corners, a rectangle inside the Tensix grid | Same on silicon, NoC #1 with swapped corners. Concurrency is silicon's alone (`step274`). |
+| 89 | NoC multicast writes | run; need `PATH_RESERVE`, ordered corners, a rectangle inside the Tensix grid | Same on silicon, NoC #1 with swapped corners. Concurrency is silicon's alone (`step274`), and so is the hang of a sender's multicasts back to back ([operating notes](silicon-operating-notes.md#a-multicast-that-never-ends)); linked requests land on both (`step218`). |
 | 90 | `NIU_TRANS_COUNT_RTZ_*` | refused | The bit is sticky on silicon (`step117`). |
 | 92 | L1 tag search configuration, words 212-219 | refused | Hangs the core on silicon. Not adopted (`step120`). |
 | 99 | PRNG lanes after a restart | lane `i` = `advance^(96-2i)(seed)` | Silicon: `advance^(98-2i)(seed)`. Draws are reproducible per target only (`step140`). |

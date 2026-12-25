@@ -36,6 +36,9 @@ with the cards passed through to a VM the **host goes down**. There is no retry:
 7. Never send a hand-made mover entry to a card before seeing ttsim refuse or accept it. The card's decode cannot tell
    a harvested tile from a present one; only the host's checks can.
 
+**One multicast at a time from a tile**, or several linked under one reservation: back to back they can jam a NoC
+until a reset ([a multicast that never ends](#a-multicast-that-never-ends)).
+
 **Instructions and kernels**
 
 8. An unverified or Wormhole-only encoding runs on ttsim first (or its refusal is recorded), then alone in an isolated
@@ -126,7 +129,8 @@ Use `cargo xtask card-reset` under the lock of both cards.
 ### A stalled replay: what to read
 
 `descriptor N did not finish` names only the tile the host waited on. `TT_STALL_DUMP=1` prints each timed-out tile's
-mover, queue, stream, role and barrier words (`DataMover::dump_stall`).
+mover, queue, stream, role and barrier words (`DataMover::dump_stall`), then every unit's movers and NoC interfaces
+(`Session::dump_units`).
 
 - Roles whose generation equals their acknowledgement are idle. NC with `SEQ == DONE` is not in a pair.
 - If every unit's last release is below unit 0's counter, they wait at a barrier for one missing arrival: find the
@@ -137,6 +141,8 @@ mover, queue, stream, role and barrier words (`DataMover::dump_stall`).
   limit restarts only when that word moves.
 - `transfer N was not acknowledged`: link state. Reset both cards before suspecting the code. It can happen without
   any tool touching the cards, after hours of single-card work.
+- One unit with a request `STARTED` and not `SENT` while all others have settled: the NoC lost a flit there
+  ([below](#a-multicast-that-never-ends)). Reset both cards, or every later process hangs too.
 - `Mesh::diagnose` adds the exchange words and the four link ends' `expects` / `acked` / `dropped`.
 
 ### Running tt-metal after this repo's gates
@@ -257,6 +263,37 @@ alone needs an ID only that core issues on: the `dm::TXN_*` constants.
   meter.
 - NoC #0's request initiator 1 keeps its registers between requests; reusing them is only 3-4% faster.
 
+### A multicast that never ends
+
+The current ISA documentation (`BlackholeA0/NoC/MemoryMap.md`, `NOC_CMD_PATH_RESERVE`; newer than our pin) describes a
+hardware bug. A multicast whose reservation is refused at a router two or more hops past its own, because another
+multicast from any initiator still holds the virtual channel there, can lose a flit, and nothing then moves on that NoC
+until a reset. It asks to wait for each multicast's acknowledgements before one that is not linked to it.
+
+Muse Glimmer's weight streaming hit it on card 0 (2026-12-25): a sender's chunk of 113 KB went out as seven 16 KiB
+requests, each with a reservation of its own. Half of the model on that card, chunks of 960 and drafting rounds:
+
+| Mover | Run | Result |
+|---|---|---|
+| old | `1798207239`, 12 chunks then 4 rounds | hung after 3,048 chunks |
+| old | `1798218646`, a chunk and a round in turn | hung after 2,652 chunks |
+| linked | `1798221792`, the same | no hang in 38,700 chunks, every token the same; the test's one-hour limit ended it |
+
+- Both times the weight sender on (6, 11) had one request `STARTED` and never `SENT`, the next waiting in its command
+  registers. No other unit's multicast passes its rectangle in that op, and the second run already kept barriers between
+  ops whose multicasts meet, so the holder was the sender's own previous request.
+- **The mover** (`multicast_l1`) links an entry's requests (`NOC_CMD_VC_LINKED`: one reservation for all) and waits for their
+  acknowledgements before the next entry. A barrier's release waits between its rectangles. **Between ops**, `barriers.rs`
+  keeps a barrier where two units' trees share a router (`noc::multicast::Tree`).
+- **Within one op nothing orders different units' multicasts.** The rule covers them too, but they did not hang here.
+- **A storm of multicasts does not reproduce it.** The old mover passed all of these on card 0: the streamed products
+  alone, 436,816 replays (`1798212794`); six senders of seven-request chunks, 189 M each quiet (`1798214654`), 52 M
+  among other writes (`1798214050`); twelve senders whose trees cross, 41 M small (`1798212131`) and 19.5 M of 16 KiB
+  (`1798212373`). The storms' senders stood outside their rectangles, a weight stream's inside. A fix is tested on the
+  model.
+- Cost, performance contract, four layers, card 0, one run an arm: a Glimmer chunk 34.03 -> 34.13 ms, its step 6.56 -> 6.62
+  (`1798228371`, `1798225630`), a Qwen4 step 7.29 -> 7.40 (`1798228529`, `1798225780`).
+
 ## GDDR
 
 - Eight channels, three endpoints each, 16 GT/s: 512 GB/s. `dram::CHANNEL_BYTES` stops 16 MiB short of 4 GiB because
@@ -338,8 +375,9 @@ Small moves are bound by the mover's software for each request, not by bytes. Ap
   reads and 9 in 4 KiB reads: a read's size sets the reader's rate (`probe_l1_region`).
 - **Traffic down a column is about 1.7x faster than along a row**, for peer reads and multicasts alike. A row's
   multicast is two rectangles, so two requests a chunk.
-- NC streams out at most about 34 GB/s. Settle a run of multicasts once, not a request at a time
-  (`dm::MCAST_RUN_ACKS`): 40% less time.
+- NC streams out at most about 34 GB/s. Settling a run of multicasts once, not a request at a time
+  (`dm::MCAST_RUN_ACKS`), took 40% less time, but is no longer done ([a multicast that never
+  ends](#a-multicast-that-never-ends)): an entry's own requests are linked instead.
 - Large multicasts from several senders serialise even into disjoint rectangles (512 KiB: 18.6 us from one sender,
   153.8 from eight). One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
 - **A few holders beat a multicast of many small pieces.** Producers unicast to 2-4 holders and readers pull the whole

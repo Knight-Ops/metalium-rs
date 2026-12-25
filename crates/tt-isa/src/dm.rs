@@ -246,7 +246,7 @@ pub const TXN_FETCH: u8 = 8;
 /// waits for its own credit's response.
 pub const TXN_CREDIT_B: u8 = 9;
 pub const TXN_CREDIT_NC: u8 = 10;
-/// Word 6 of an [`op::WRITE_L1_MCAST`]: counted with the run it belongs to, not on its own.
+/// Word 6 of an [`op::WRITE_L1_MCAST`]: its acknowledgements are waited for by the entry after it.
 pub const MCAST_RUN_ACKS: u32 = 1;
 /// The most bytes one [`op::WRITE_L1_MCAST`] moves: NC issues it as requests of at most
 /// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
@@ -656,12 +656,10 @@ pub mod op {
     /// checked whole here. A request costs NC ~0.47 us as an entry of its own and far less in the
     /// loop (`silicon-operating-notes.md`, "Moving L1 between tiles"), so a strip is one entry a rectangle.
     ///
-    /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked that follows another so
-    /// marked neither waits for earlier writes nor counts its own acknowledgements before the
-    /// next entry; the run's acknowledgements are counted together before the first entry that is
-    /// not one of it, and at the list's end (`docs/guide/l1-residency.md`). The
-    /// run's first still waits for NC's earlier writes, so nothing else is in flight to add to the
-    /// count.
+    /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked does not wait for its own
+    /// acknowledgements; the next entry does, or the list's end (`docs/guide/l1-residency.md`).
+    /// The next multicast waits too, one of the same run or not: two in flight from one tile can
+    /// jam the NoC (`crate::noc::multicast`, `PATH_RESERVE`).
     pub const WRITE_L1_MCAST: u32 = 0x25;
     /// Another (or this) Tensix tile's L1 -> this tile's L1: `[READ_L1, x, y, from, to, len, 0,
     /// 0]`, [`WRITE_L1`]'s mirror on the reader. RISCV B reads `len` bytes at `from` in the L1 of
@@ -1530,7 +1528,7 @@ pub enum Entry {
         to: u32,
         from: u32,
         len: u32,
-        /// Counted with its run ([`MCAST_RUN_ACKS`]).
+        /// Its acknowledgements left to the next entry ([`MCAST_RUN_ACKS`]).
         run: bool,
     },
     /// [`op::WRITE_L1`]: `len` bytes of this tile's L1 at `from` to `to` in the L1 of `(x, y)`.
