@@ -14,7 +14,7 @@ use tt_serve::scripted::{Pace, Player, Rule};
 use tt_serve::service::with_file;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
-use tt_serve::watch::Watch;
+use tt_serve::watch::{Limits, Watch};
 
 const USAGE: &str = "\
 tt-serve-scripted: tt-serve with written replies in place of a model, and no card
@@ -34,6 +34,7 @@ OPTIONS:
   --read <n>        prompt tokens read a second (default 100000)
   --write <n>       reply tokens written a second (default 1000)
   --record <dir>    as tt-serve's
+  --same-calls <n>  as tt-serve's
   --bind <addr>     the address to listen on (default 127.0.0.1:8000)
 ";
 
@@ -47,6 +48,7 @@ fn run() -> Result<(), String> {
         },
     );
     let mut bind: SocketAddr = ([127, 0, 0, 1], 8000).into();
+    let mut limits = Limits::default();
     let mut load = 0.0;
     let mut args = with_file(std::env::args().skip(1).collect())?.into_iter();
     while let Some(a) = args.next() {
@@ -60,6 +62,7 @@ fn run() -> Result<(), String> {
         match a.as_str() {
             "--model" => model = Some(Model::from_name(&v).ok_or_else(bad)?),
             "--script" => script = Some(v),
+            "--same-calls" => limits.same_calls = Some(v.parse().map_err(|_| bad())?),
             "--record" => record = Some(PathBuf::from(v)),
             "--context" => max_len = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
             "--load" => {
@@ -96,7 +99,7 @@ fn run() -> Result<(), String> {
         jobs,
         max_len,
         created: 0,
-        watch: Watch::default(),
+        watch: Watch::new(limits),
         stop: stop.clone(),
     };
     let mut routes = router(Arc::new(state));

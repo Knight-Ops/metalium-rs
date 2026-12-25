@@ -72,6 +72,9 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   and opencode; no model has been scored yet. All three clients send a model's reasoning back after a tool call (`tests/clients.rs`).
 - **As a service** (2026-12-25; `tt_serve::service`, `crates/tt-serve/tt-serve.service`): `--config` (a TOML file of the options), `--api-key-file`,
   `--weights`, `--check`. A user's systemd unit: started again after a failure, 15 minutes to stop. No TLS.
+- **An agent that goes round in a circle** (2026-12-25; `tt_serve::stuck`): the same calls in a row with the same results, read off the
+  conversation a request holds: logged and counted, refused with `--same-calls <n>`. Codex, Claude Code and opencode, looped by written replies, each end
+  at the limit with its message.
 - **Limits and counts** (2026-12-25; `tt_serve::watch`), on the way from the engine to a request's handler: a queue of 32, a reply of
   32,768 tokens where none is given, a reply that only repeats itself ended (`Echo`: a guess at the threshold, high on purpose; no
   model's loop has been measured), a log line a request, `/metrics`. No text is logged. Gates: `watch`'s, `http_api`'s

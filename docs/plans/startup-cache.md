@@ -91,7 +91,10 @@ A choice is kept for its own build of the kernels, so any change to their source
 - [x] Gate (ttsim, the gate's own scores for times): `step245_measured_block::another_build_times_an_earlier_one_s_fastest_alone`,
   a multi-row and a one-tile-row product, each build its own process: fewer candidates, the full search's choice, the
   same bits. Controls: one candidate off its time, and another fingerprint, each searched in full.
-- [ ] On cards: a new build's trace build with and without the list, and its step and chunk medians.
+- [x] On cards, the whole Qwen4 server at 131,072 positions (2026-12-25, [log](../learnings/performance-log.md#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1)):
+  trace build 449.6 -> **331.7 s** with an earlier start's lists, measuring 166.0 -> 46.3 s. All 14 products answered by
+  their lists; the same text and step time. One run each, of the same binary.
+- [ ] The same after a change to the kernels that leaves the fingerprint alone.
 
 ## Phase 1b: residency plans kept across processes (2026-12-24)
 
@@ -132,8 +135,10 @@ the capture that applies the plan. The plan pass is about half of a warm build's
   Glimmer's two traces and both Qwen4 stages' chunks. The one-card chunks' are not, nor Qwen4's catch-up's: their
   tensors lie at other addresses (Qwen4's chunk then has 298 barriers for 304, Inkling's 860 for 860). Each unit's
   entries of every kind but waits are equal in all those compared (Qwen4 on one card, Inkling).
-- [ ] A warm start of a whole model on cards, and its step and chunk medians against a cold start's.
-- [ ] Old plans are never deleted: about 2.5 MB a build of the kernels for four layers of Qwen4.
+- [x] A warm start of a whole model on cards (Qwen4 at 131,072 positions, 2026-12-25, one run each,
+  [log](../learnings/performance-log.md#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1)): ready in 547 -> **288 s**, trace build 449.6 -> **204.4 s**; the same
+  text, first text after 10,048 tokens 6.90 / 6.85 s, 57.0 / 57.2 ms a token.
+- [ ] Old plans are never deleted: 19 MB a build of the kernels for the whole of Qwen4 at 131,072 positions.
 
 ## Phase 2: weights packed on the host, uploaded packed
 

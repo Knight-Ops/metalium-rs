@@ -11,6 +11,7 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::engine::{Event, Finish};
+use crate::stuck::Circle;
 
 /// What a server holds its requests to.
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +20,9 @@ pub struct Limits {
     pub waiting: usize,
     /// The longest reply, in tokens, of a request that does not say.
     pub reply: usize,
+    /// How often the same calls may be made in a row with the same results ([`crate::stuck`]) before a
+    /// request is refused; `None` is without end.
+    pub same_calls: Option<usize>,
 }
 
 impl Default for Limits {
@@ -26,6 +30,7 @@ impl Default for Limits {
         Limits {
             waiting: 32,
             reply: 32_768,
+            same_calls: None,
         }
     }
 }
@@ -38,6 +43,7 @@ struct Counts {
     /// By how they ended.
     ended: BTreeMap<&'static str, u64>,
     refused: u64,
+    circles: u64,
     waiting: usize,
     replying: usize,
     prompt_tokens: u64,
@@ -74,6 +80,20 @@ impl Watch {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Note that a request's agent goes round in a circle; whether that is to end.
+    pub fn circles(&self, c: &Circle) -> bool {
+        let over = self.limits.same_calls.is_some_and(|n| c.times >= n);
+        if over || c.told() {
+            lock(&self.counts).circles += 1;
+            let ends = if over { ": refused" } else { "" };
+            eprintln!(
+                "tt-serve: an agent has made the same call {} times with the same result: {}{ends}",
+                c.times, c.calls
+            );
+        }
+        over
     }
 
     /// Take a place for a request of `prompt` tokens, `rx` its events; `None` where too many wait.
@@ -127,6 +147,13 @@ impl Watch {
         );
         let help = "Requests refused because too many were waiting.";
         say("refused_total", "counter", help, &one(c.refused as f64));
+        let help = "Requests found to end in the same calls again and again, at 4 times, 8, 16 and so on, or refused for it.";
+        say(
+            "repeated_calls_total",
+            "counter",
+            help,
+            &one(c.circles as f64),
+        );
         let help = "Requests waiting for their first token.";
         say("waiting", "gauge", help, &one(c.waiting as f64));
         let help = "Requests whose reply is being written.";
