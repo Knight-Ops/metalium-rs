@@ -62,13 +62,15 @@ None of these changes the bits under the reference contract.
 ## Caches
 
 `crates/tt-kernels/src/cache.rs`. Deleting the directory is always safe; the next run measures and plans again.
+What is removed by itself: [traced-execution.md](traced-execution.md#kept-on-disk).
 
 | Variable | Default | Effect |
 |---|---|---|
 | `TT_CACHE` | on | `0`, `off` or `false`: neither read nor write the on-disk caches. |
 | `TT_CACHE_DIR` | `$XDG_CACHE_HOME/metalium-rs`, else `~/.cache/metalium-rs` | Where they are. |
 | `TT_BLOCK_CHOICES` | unset | A file of measured block choices to use and extend instead of the cache's, to pin two runs to the same products. |
-| `TT_TRACE_SNAPSHOTS` | off | `1`, `on` or `true`: a generator's traces are kept on disk and put back at the next start ([trace snapshots](traced-execution.md#trace-snapshots)). |
+| `TT_TRACE_SNAPSHOTS` | on in `tt-serve`, else off | `1`, `on` or `true`: a generator's traces are kept on disk and put back at the next start ([trace snapshots](traced-execution.md#trace-snapshots)). Anything else: not. |
+| `TT_TRACE_SNAPSHOTS_GB` | 40 | The disk space, in GB, all of them may take. |
 
 ## Profiling
 

@@ -506,11 +506,6 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// Keep what was just built for the next process ([`Self::put_back`]): each set's state on each card,
     /// then the slots' own rings, which are as many tensors.
     fn save_build(&self, point: Point) {
-        // Rings of zeros nothing has read yet are not on the cards.
-        self.rings
-            .iter()
-            .flatten()
-            .for_each(TtTensor::ensure_resident);
         let states = self.sets.iter().flat_map(Set::state);
         let tensors: Vec<TtTensor> = (states.flatten().cloned())
             .chain(self.rings.iter().flatten().cloned())
@@ -620,6 +615,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             1 => Vec::new(),
             _ => native_state(caches[1].rings_apart()),
         };
+        // Zeros stay on the host until something reads them: here, not in front of the first request, and
+        // before the captures share out what GDDR is left.
+        rings.iter().flatten().for_each(TtTensor::ensure_resident);
         took(format!("the caches of {} positions", plan.max_len));
         let mut sets = Vec::new();
         for (i, cache) in caches.iter().enumerate() {
@@ -834,6 +832,13 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         };
         let inputs = chunk_inputs(padded, chunk);
         let mut staged = self.staged.borrow_mut();
+        // What a prompt has read goes to the host as it is read on, a chunk at a time: at its end, all at
+        // once, the copy of a long one would hold up every reply.
+        if start == staged.tokens.len() {
+            if let Some(host) = self.host.borrow_mut().as_mut() {
+                host.begin(&staged.tokens, &self.sets[0].state());
+            }
+        }
         // Of a chunk that fails nothing says what it wrote.
         let mut before = std::mem::take(&mut *staged).tokens;
         let outs = self.sets[0].replay(Key::Chunk { c, len }, inputs, wanted)?;

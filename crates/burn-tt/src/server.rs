@@ -2241,23 +2241,34 @@ impl DramBuffers {
         s.copy_into(src_t, dst_t).map_err(TtError::from)
     }
 
-    /// [`Engine::copy_all_into`]: the F32 pairs in one op, any other by itself.
+    /// [`Engine::copy_all_into`]: the F32 pairs and the BF16 ones of whole tiles in one op, any other by itself.
     pub fn copy_all_into<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         pairs: &[(BufferId, BufferId)],
     ) -> Result<(), TtError> {
-        let packed = |id| self.is_bfp(id) || self.bf16.contains_key(&id);
-        let (others, plain): (Vec<_>, Vec<_>) =
-            (pairs.iter().copied()).partition(|&(a, b)| packed(a) || packed(b));
-        for (src, dst) in others {
-            self.copy_into(s, src, dst)?;
+        use tt_kernels::tensor::{DramTensor, Pad};
+        let mut together: Vec<(DramTensor, DramTensor)> = Vec::new();
+        for &(src, dst) in pairs {
+            let halves = (self.bf16.get(&src), self.bf16.get(&dst));
+            if let (Some(a), Some(b)) = halves {
+                let whole = [a.rows, a.cols].iter().all(|n| n % 32 == 0 && *n > 0);
+                if whole && [a.rows, a.cols] == [b.rows, b.cols] {
+                    let wide = |t: &tt_kernels::bf16::Bf16Tensor| {
+                        DramTensor::from_bf16(t.clone(), Pad::Undefined)
+                    };
+                    together.push((wide(a), wide(b)));
+                    continue;
+                }
+            }
+            if halves != (None, None) || self.is_bfp(src) || self.is_bfp(dst) {
+                self.copy_into(s, src, dst)?;
+                continue;
+            }
+            together.push((self.get(src)?.clone(), self.get(dst)?.clone()));
         }
-        let plain = plain.into_iter();
-        let plain = plain
-            .map(|(a, b)| Ok((self.get(a)?, self.get(b)?)))
-            .collect::<Result<Vec<_>, TtError>>()?;
-        s.copy_all_into(&plain).map_err(TtError::from)
+        let together: Vec<_> = together.iter().map(|(a, b)| (a, b)).collect();
+        s.copy_all_into(&together).map_err(TtError::from)
     }
 
     pub fn run_generic_trace<T: tt_device::Transport>(

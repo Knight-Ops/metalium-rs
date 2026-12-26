@@ -48,8 +48,8 @@ let outputs = traced.run(vec![InputPayload::Bits(next_tokens), InputPayload::Bit
 ### Several traces over one state
 
 `SharedStateTraces<K>` owns the state tensors and a trace a key: `new(state)`, `capture(key, inputs, f)`,
-`get(key)`, `remove`, `state`, `write_state`, `save_state` / `restore_state`, `footprint`. The three that copy states move
-all their tensors in one op (`Session::copy_all_into`): an op a tensor costs the host a list a unit for each.
+`get(key)`, `remove`, `state`, `write_state`, `save_state` / `restore_state`, `footprint`. The three that copy states, and
+`write_state_block` / `read_state_block`, which copy one sequence's part of them, move all their tensors in one op (`Session::copy_all_into`): an op a tensor costs the host a list a unit for each.
 
 The step `f` must be functional: read the state it is given and return the new one.
 - **It may run two or three times** a capture (the residency plan pass, the planned capture, and a plain capture if
@@ -208,7 +208,7 @@ nothing. A missing, unreadable or outdated file is a miss, never an error; delet
 | `blocks/<fp>.tsv` | the block chosen for each measured product, and one-row tile choices | this build's kernel sources, the firmware images, every `TT_*` knob |
 | `shortlists/<fp>.tsv` | each product's fastest candidates and times | the same, but only the sources that make a product's programs |
 | `plans/<fp>/<name>.plan`, `.none` | L1 residency plans; `.none` where planning found nothing | as `blocks`; the name is the caller's graph and session settings |
-| `snapshots/<setup>.traces` | a whole build, off by default ([below](#trace-snapshots)) | the program's name, the device, the model with its configuration, and the shapes |
+| `snapshots/<setup>.traces` | a whole build ([below](#trace-snapshots)); a server's are beside its weights | the program's name, the device, the model with its configuration, and the shapes |
 
 - A stale entry can cost speed or a capture, never bits. Block candidates are bit-equivalent, and a plan is checked op
   by op and replaced if it is another graph's.
@@ -216,7 +216,10 @@ nothing. A missing, unreadable or outdated file is a miss, never an error; delet
   is chosen; otherwise the product is searched in full.
 - Changing any `TT_*` variable, even a probe, starts a new `blocks` file. The exceptions are listed in `cache.rs`
   (`NOT_KNOBS`).
-- Old files are never removed, but for a snapshot, which takes the place of its setup's last one.
+- **What is removed:** residency plans are kept in a folder a build. The first store a process opens removes the
+  folders not used for 14 days, and then the least recently used until the rest take 2 GB; one used within the hour
+  stays. Snapshots have [limits of their own](#trace-snapshots). `blocks` and `shortlists`, a few kilobytes a
+  build, stay.
 - `TT_BLOCK_CHOICES=<file>` pins one choice file. **Use it for A/B runs:** two measurements can pick different,
   equally fast blocks, which changes the traces under test. A bench's `BENCH` line names its file (`block_cache`), and
   `cargo xtask bench-diff` lists pairs whose files differ.
@@ -226,8 +229,12 @@ clock, so a cold start on a busy host is slower and settles ties differently.
 
 ### Trace snapshots
 
-With `TT_TRACE_SNAPSHOTS=1` a generator's build is kept on disk, and the next process puts it back in place of warming up
-and capturing. It still loads the weights. Every traced generator does it:
+A generator's build can be kept on disk, and the next process puts it back in place of warming up and capturing. It still
+loads the weights.
+
+**`tt-serve` does so by default;** `TT_TRACE_SNAPSHOTS=0` turns it off. Every other program builds, since a gate or a
+benchmark is there to do that, unless it calls `burn_tt::snapshot::on_by_default` or runs with `TT_TRACE_SNAPSHOTS=1`.
+Every traced generator can:
 
 | Generator | Kept as |
 |---|---|
@@ -260,8 +267,24 @@ buffer.
 What cannot be kept is said, and that build is only not kept: half of a pair whose traces exchange, traces that move host
 memory, weights held as two halves, a buffer of before the build that was freed during it, and the profile mode.
 
-A start that keeps its build holds the file's bytes in host memory until they are written. The file is written in the
-background; a process that ends first leaves the old one (`burn_tt::snapshot::wait`).
+**Where.** `<weights>/.trace-snapshots` for a server (`--weights`, else `vendor/weights`): a start reads both, so the drive
+that is fast enough for the weights is fast enough for a snapshot, which the home directory's may not be. In
+`snapshots/` under the cache root where `TT_CACHE_DIR` is set, where the weights' directory cannot be written, and for
+other programs. Deleting the directory is always safe.
+
+**How much.** One file a setup and card or pair, so a rebuilt program replaces its own. When one is written, and once a
+server is ready:
+
+- a snapshot not used for 14 days is removed;
+- all of them take at most 40 GB (`TT_TRACE_SNAPSHOTS_GB`), and leave 20 GB of the drive free, or a twentieth of a smaller
+  one: the least recently used go first, never one this process uses;
+- one that has no room even so is not kept, which is said, and nothing is removed for it;
+- what a stopped process left half written is removed after an hour.
+
+**Host memory.** A start that keeps its build holds the file's bytes in host memory until they are written, and one that
+puts it back while it reads. Without that much available (up to three times a card's part when saving, and 4 GB beside
+it) the start is one without a snapshot. The file is written in the background; a process that ends first leaves the
+old one (`burn_tt::snapshot::wait`).
 
 ### Changing the build path
 
@@ -276,7 +299,7 @@ All variables: [configuration](configuration.md). For traces:
 | Variable | Effect |
 |---|---|
 | `TT_CACHE_DIR`, `TT_CACHE=0`, `TT_BLOCK_CHOICES=<file>` | the caches above |
-| `TT_TRACE_SNAPSHOTS=1` | builds kept on disk and put back |
+| `TT_TRACE_SNAPSHOTS=0` or `1`, `TT_TRACE_SNAPSHOTS_GB=<n>` | builds kept on disk and put back, or not; how much they may take |
 | `TT_CAPTURE_REUSE=1`, `TT_CHUNK_REUSE=0` | intermediates' GDDR reused inside captures; off for prefill chunks |
 | `TT_SCRATCH_SHARING=0` | traces no longer share their working GDDR |
 | `TT_RESIDENCY=0` | no plan pass and no L1 residency: one capture a trace |

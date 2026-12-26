@@ -27,6 +27,7 @@ use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Distribution, Tensor};
+use burn_tt::available_memory;
 
 use super::hyper::GroupedNorm;
 use super::Qwen4Config;
@@ -633,14 +634,6 @@ impl NgramRows for NgramTable {
 /// Memory [`TablePlacement::Ram`] leaves the host beyond the table: the model's other host
 /// buffers, the build, and the rest of the machine.
 const RAM_HEADROOM: u64 = 8 << 30;
-
-/// The host's available memory (`MemAvailable`), if `/proc/meminfo` says.
-pub fn available_memory() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib * 1024)
-}
 
 /// Whether `path` lies on a rotational disk (`/sys/dev/block/<dev>/queue/rotational`, or its
 /// parent's for a partition); nothing where sysfs doesn't say (a network or virtual filesystem).
