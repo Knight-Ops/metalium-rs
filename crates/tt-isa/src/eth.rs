@@ -531,9 +531,10 @@ pub mod mover {
 
     /// The trace ring: [`TRACE_EVENTS`] records of [`TRACE_RECORD_BYTES`],
     /// each `[event, seq, cycles, 0]`: E1's 32-bit
-    /// `cycle`, which wraps (every ~3.2 s), so compare with `wrapping_sub`. In the transfer buffers,
-    /// past `RX_LAND`.
-    pub const TRACE_RING: u64 = 0x6_0000;
+    /// `cycle`, which wraps (every ~3.2 s), so compare with `wrapping_sub`. Below E1's image, in L1
+    /// that base firmware leaves alone ([`super::FIRMWARE_L1`]): the transfer buffers have no room
+    /// to spare for it.
+    pub const TRACE_RING: u64 = 0x8000;
     pub const TRACE_EVENTS: u32 = 1024;
     pub const TRACE_RECORD_BYTES: u64 = 16;
 
@@ -719,13 +720,52 @@ pub mod mover {
         /// Where the host placed piece 0 of the loaded list ([`PIECES_MAX`]).
         pub const PIECES_AT: u64 = M + 0x274;
 
-        /// The list's descriptors, after the trace ring: [`LIST`] holds the
+        /// **Window mode** (`docs/guide/multi-card.md`), set by the host before E1 starts:
+        /// slots each end of a link that carries data one way only gives to it, or zero, one
+        /// transfer at a time. A power of two up to [`WINDOW_MAX`].
+        ///
+        /// The link's idle direction leaves half of each end's buffers unused, so both halves are
+        /// one run of slots ([`window_slot`]), the sender's stages and the receiver's landing
+        /// buffers alike: transfer `n` takes slot `(n - 1) % WINDOW` at both ends, and the sender
+        /// reads transfer `n + 1` from memory while `n` is on the wire and the receiver writes it
+        /// out. Only vectored entries go ([`VECTORED`]); transfer `n`'s number is its record's
+        /// sequence ([`super::ring::TX_RECORDS`], [`super::ring::RX_RECORDS`]: slot by slot).
+        ///
+        /// Order is one transfer at a time's: the receiver finishes transfers in order, each
+        /// signalled only once its writes and every earlier transfer's are acknowledged (one
+        /// addition for those that finish together). It tells the sender two counts, at
+        /// [`super::ring::TX_ACKED`]: the transfers written out, whose landing slots are free, and
+        /// 4 bytes on those landed, whose stages are.
+        /// [`ISSUED`] counts a transfer once it is on the wire: its entry, its pieces and its
+        /// source are read no more.
+        pub const WINDOW: u64 = M + 0x278;
+        pub const WINDOW_MAX: u32 = 8;
+        /// The slots: every byte of both transfer buffers.
+        pub const WINDOW_SLOTS: u64 = super::TX_STAGE;
+        pub const WINDOW_BYTES: u64 = 2 * super::MAX_LEN as u64;
+
+        /// Whether `depth` is a window (or 0, none).
+        pub const fn is_window(depth: u32) -> bool {
+            depth == 0 || (depth >= 2 && depth <= WINDOW_MAX && depth.is_power_of_two())
+        }
+
+        /// Bytes a slot of a window of `depth`: the most a transfer's data and pieces take.
+        pub const fn window_slot_bytes(depth: u32) -> u32 {
+            WINDOW_BYTES as u32 / depth
+        }
+
+        /// Where transfer `n` (from 1) lies in a window of `depth`, at both ends.
+        pub const fn window_slot(depth: u32, n: u32) -> u64 {
+            WINDOW_SLOTS + (n.wrapping_sub(1) % depth) as u64 * window_slot_bytes(depth) as u64
+        }
+
+        /// The list's descriptors, after the transfer buffers: [`LIST`] holds the
         /// entries, [`ENTRY_BYTES`] each, and the pieces their vectored
         /// entries name follow them, from [`PIECES_AT`] ([`PIECE_BYTES`]
         /// each), to the end of the region. One region for both, so a list
         /// of few large transfers and one of many small ones each use all of
         /// it ([`fits`]).
-        pub const LIST: u64 = 0x6_4000;
+        pub const LIST: u64 = 0x6_0000;
         pub const DESCRIPTORS_END: u64 = crate::eth::BUFFERS.end;
         pub const ENTRY_BYTES: u64 = 32;
         /// The most entries a list holds (with no pieces).
@@ -981,8 +1021,12 @@ pub mod mover {
         assert!(ring::TX_RECORDS + ring::MAX_DEPTH as u64 * ring::RECORD_BYTES <= ring::RX_RECORDS);
         assert!(ring::RX_RECORDS + ring::MAX_DEPTH as u64 * ring::RECORD_BYTES <= ring::END);
         assert!(ring::TX_SLOTS + ring::SLOTS_BYTES <= ring::RX_SLOTS);
-        assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
-        assert!(ring::DESCRIPTORS.start >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
+        assert!(super::is_customer_l1(
+            TRACE_RING,
+            TRACE_EVENTS as u64 * TRACE_RECORD_BYTES
+        ));
+        assert!(TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES <= super::E1_IMAGE);
+        assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= ring::DESCRIPTORS.start);
         assert!(ring::DESCRIPTORS.end <= super::BUFFERS.end);
         assert!(ring::PROBE_DATA_ONLY + 4 <= ring::TX_RECORDS);
         assert!(ring::WRITE_TXN_BASE as u32 + ring::WRITE_TXNS <= ring::READ_TXN_BASE as u32);
@@ -990,19 +1034,22 @@ pub mod mover {
         assert!(queue::LEN >= ACK_STAGE + 16);
         assert!(queue::END <= super::BUFFERS.start);
         assert!(queue::ATOMIC_RETURN % 16 == 0 && queue::POLL % 16 == 0);
-        assert!(queue::LIST >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
+        assert!(queue::LIST >= RX_LAND + MAX_LEN as u64);
         assert!(queue::LIST + queue::MAX as u64 * queue::ENTRY_BYTES <= queue::DESCRIPTORS_END);
         assert!(queue::DESCRIPTORS_END <= super::BUFFERS.end);
         assert!(queue::fits(1, queue::PIECES_MAX) && !queue::fits(1, queue::PIECES_MAX + 1));
         assert!(queue::LIST % 16 == 0 && queue::ENTRY_BYTES % 16 == 0);
         assert!(queue::PIECES_AT + 4 <= queue::END && queue::PIECES_AT >= queue::QUIESCED + 4);
+        assert!(queue::WINDOW + 4 <= queue::END && queue::WINDOW >= queue::PIECES_AT + 4);
+        // A window's slots are the two transfer buffers, one after the other.
+        assert!(TX_STAGE + MAX_LEN as u64 == RX_LAND);
+        assert!(queue::WINDOW_SLOTS + queue::WINDOW_BYTES <= queue::LIST);
+        assert!(queue::WINDOW_MAX <= ring::MAX_DEPTH);
         // A piece's span fits its 16-bit fields in units of 16 bytes.
         assert!(MAX_LEN / 16 <= 0xFFFF);
         assert!(ACK_STAGE + 16 <= super::BUFFERS.start);
         assert!(RX_LAND + MAX_LEN as u64 <= super::BUFFERS.end);
         assert!(TX_STAGE + MAX_LEN as u64 <= RX_LAND);
-        assert!(RX_LAND + MAX_LEN as u64 <= TRACE_RING);
-        assert!(TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES <= super::BUFFERS.end);
         assert!(TRACE_COUNT + 4 <= SEND_SEQ);
         assert!(INBOX % 16 == 0 && ACK % 16 == 0 && RECORD_STAGE % 16 == 0);
         assert!(ACK_STAGE % 16 == 0 && TX_STAGE % 16 == 0 && RX_LAND % 16 == 0);

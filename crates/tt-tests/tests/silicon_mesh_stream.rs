@@ -98,7 +98,7 @@ fn chain_replays(
 
 /// Lists forced through rings of 4 slots replay bit for bit, refilled at once and refilled
 /// 2 ms after each poll (E1 then waits at its bound); then a chain whose lists outgrow the
-/// region (48 KB) streams through its own ring, no probe.
+/// region (64 KiB) streams through its own ring, no probe.
 #[test]
 fn streamed_sender_lists_replay_bit_for_bit() {
     with_mesh(|mesh| {

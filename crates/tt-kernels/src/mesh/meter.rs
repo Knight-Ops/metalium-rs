@@ -4,8 +4,8 @@
 //! A capture records each exchange's transfers, pieces and bytes a sender, labelled with card
 //! 0's op label when it was enqueued ([`ExchangeRecord`]; burn-tt's tensor-parallel engine sets
 //! `tp gather: <what made the result>`). [`super::Mesh::replay_metered`] runs one replay with
-//! every E1's trace ring on and reads each sender's `SENT` before and after: a sender's
-//! transfers are numbered in order (`mover::SENT` + 1 each, `eth_e1`'s queue mode), so exchange
+//! every E1's trace ring on and reads each sender's `queue::ISSUED` before and after: a sender's
+//! transfers are numbered in order (`queue::ISSUED` + 1 each, `eth_e1`'s queue mode), so exchange
 //! `i`'s transfers on sender `s` are the next `transfers[s]` numbers after exchange `i - 1`'s.
 //! [`MeteredReplay::spans`] joins the rings' events to the exchanges by those numbers.
 //!
@@ -75,9 +75,9 @@ pub type E1Rings = [[Vec<EthEvent>; 2]; 2];
 #[derive(Clone, Debug)]
 pub struct MeteredReplay {
     pub exchanges: Vec<ExchangeRecord>,
-    /// Per sender: the number of the replay's first transfer (`SENT` + 1 before it).
+    /// Per sender: the number of the replay's first transfer (`ISSUED` + 1 before it).
     pub first_seq: [u32; 2],
-    /// Per sender: how far its `SENT` advanced over the replay (its list's length when the
+    /// Per sender: how far its `ISSUED` advanced over the replay (its list's length when the
     /// numbering holds).
     pub sent: [u32; 2],
     /// `[s][0]` card `s`'s sending end, `[s][1]` the other card's receiving end of the same
@@ -122,7 +122,7 @@ pub struct ExchangeSpans {
 }
 
 impl MeteredReplay {
-    /// Whether every sender's `SENT` advanced by exactly its transfers in the records: the
+    /// Whether every sender's `ISSUED` advanced by exactly its transfers in the records: the
     /// numbering [`MeteredReplay::spans`] joins by.
     pub fn numbered(&self) -> bool {
         (0..2).all(|s| self.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>() == self.sent[s])

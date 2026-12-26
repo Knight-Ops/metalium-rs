@@ -200,6 +200,21 @@ E1 pulls data over the NoC into its L1, sends it by TT-link (at most 128 KiB a t
 out and acknowledges. Our cards have two links. Card 0 sends on the first and card 1 on the second, so each E1 only
 sends or only receives.
 
+**A link has two transfers under way at once** (`queue::WINDOW`, `mesh::LINK_WINDOW`): E1's two buffers are slots, and one
+transfer is read while the last one is on the wire or being written.
+
+- A sender's slot is free once its transfer has landed; a receiver's once it is written out. The acknowledgement carries
+  both counts.
+- E1 never waits for one transfer while another could go on. The NIU takes a request of 16 KiB only as fast as it moves
+  the data, so E1 issues what it takes and returns to the queue.
+- `mesh::deal` takes an exchange's transfers from the GDDR channels in turn. In address order, transfers under way
+  together would all be one channel's. Card 1 begins half the channels on, because its reads share the memory with card
+  0's writes.
+- More, smaller slots move a large exchange faster but lengthen the list. A list past the descriptor region is streamed
+  by the host, which costs more than the slots gain
+  ([failed approaches](../learnings/failed-approaches.md#two-cards)).
+- The host sets the first transfer's number (`queue::ISSUED`, `mover::RECEIVED`); slots follow from the number.
+
 ### An exchange
 
 `Mesh::exchange` and its forms (`_into`, `_many`, `_many_into`) enqueue one op on unit 0 of each card:
@@ -210,7 +225,7 @@ sends or only receives.
 3. `CREDIT` that word back down, so that every exchange and every replay counts from its own start.
 
 The host loads the transfer lists and moves no tensor data. In a trace the lists are loaded once. A list larger than
-E1's 48 KiB descriptor region is streamed: the host refills a ring in that region while both cards run.
+E1's 64 KiB descriptor region is streamed: the host refills a ring in that region while both cards run.
 
 **Cost.** Traced, about 3 us for 4 KiB of tiles and 8 us for 64 KiB. E1 stores and forwards, so a transfer runs at about
 22 GB/s although the wire does 48-51 each way. Fewer, larger transfers win; one exchange of many tensors beats many
