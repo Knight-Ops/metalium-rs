@@ -520,7 +520,11 @@ where
     };
     let tracing = trace_word & mailbox::trace_word::RUNS != 0;
     let mut totals = Totals::new(trace_word & mailbox::trace_word::PUSH != 0);
-    let batches = Batches::new(mb, trace_word & mailbox::trace_word::BATCHES != 0, Thread::INDEX);
+    let batches = Batches::new(
+        mb,
+        trace_word & mailbox::trace_word::BATCHES != 0,
+        Thread::INDEX,
+    );
     let mut push_window = unsafe { l1_read32(mb.push_window()) };
     let program_addr = unsafe { l1_read32(mb.program_addr()) } as u64;
     // SAFETY: as above.
@@ -927,16 +931,8 @@ where
         };
         push.span(push.start(words), words, &[]);
         totals.counted(push.pushed);
-    } else if push_parsed::<Riscv, Thread>(
-        mb,
-        address,
-        words,
-        paramed,
-        looped,
-        push_window,
-        totals,
-    )
-    .is_err()
+    } else if push_parsed::<Riscv, Thread>(mb, address, words, paramed, looped, push_window, totals)
+        .is_err()
     {
         return Err(dm::error::PROGRAM);
     }

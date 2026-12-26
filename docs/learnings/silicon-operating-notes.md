@@ -758,7 +758,10 @@ E0 and its L1 alone (`eth::FIRMWARE_L1`). Links here are X 3 and X 13. The trans
   named negative control can do it, after which both cards need a reset.
 - **An Ethernet tile's name on NoC #1 is `(20 + rank, 25)`**, `rank` its place among the enabled endpoints
   (`EthTile::translated`). Tensix movers write its L1 and ring its doorbell there (`step297_eth_push`).
-- **E1 stores and forwards** at about 22 GB/s between Tensix tiles, against the wire's 48-51.
+- **E1 stores and forwards**: one transfer at a time runs at about 22 GB/s between Tensix tiles, against the wire's 48-51.
+- **A NIU accepts a read or write only as fast as it moves the data**: ~0.25 us for a request of 16 KiB. A core that polls
+  for room before each request is stopped for the whole transfer (1-2 us for 64-128 KiB), and can do nothing else
+  meanwhile. Issue while `CMD_CTRL` is clear, then come back. Small requests never find it busy, so cap them by count.
 - **A posted host write races the RX queue.** A zero-fill still in flight overwrote the tail of an incoming transfer 57
   times in 480, and 0 in 480 once it was read back first (`eth_write_fenced`).
 - **A host write can erase a remote addition.** Set a credit or doorbell word before anything can add to it, fenced,
@@ -768,7 +771,7 @@ E0 and its L1 alone (`eth::FIRMWARE_L1`). Links here are X 3 and X 13. The trans
 - **`link_flap_count` is not a fault signal.** It rises on an idle, healthy link. Look at `rx_link_up`, retrains,
   uncorrected codewords and drop counts. A link that is not up on both ends wants a reset, not a code change; tests
   wait 10 s for the links first.
-- **A sender list longer than its 48 KB region streams through it as a ring** (`tt_kernels::link::stream`,
+- **A sender list longer than its 64 KiB region streams through it as a ring** (`tt_kernels::link::stream`,
   `silicon_mesh_stream`). A few slots run E1 dry for microseconds, not to failure. A stream that stops being refilled
   fails by name after 10 s and stops the mesh. `LIMIT` is never written 0 while work is pending: E1 reads 0 as
   "nothing loaded".

@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
 | [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
 | [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
 | [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
@@ -356,6 +357,40 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A link has four transfers under way (2026-12-26, cards 0 and 1)
+
+E1 read a transfer from GDDR, sent it and waited until the other end had written it out before it read the next, so an exchange ran at
+the sum of the three. In window mode E1's two buffers are slots, and each stage goes on for a different transfer. Performance contract,
+release, one run an arm; the exchanges F32, traced, both cards sending.
+
+| `[960, 3328]`, 12.8 MB each way | GB/s each way | run |
+|---|--:|---|
+| one transfer at a time (before) | 13.49 | `1798296079` |
+| two slots of 128 KiB, E1 waiting for the NIU to take each request | 22.09 | `1798302982` |
+| two, requests issued as the NIU takes them | 25.54 | `1798304435` |
+| two, transfers dealt over the GDDR channels | 27.66 | `1798307842` |
+| four of 64 KiB, dealt | 35.01 | `1798307846` |
+| **four, at most four requests a pass while others wait (kept)** | **33.51** | `1798312972` |
+
+| Muse Glimmer, 52 layers, four slots of 8,192 | before (`1798307386`) | after (`1798313029`) | with the stored restore lists too (`1798318306`) |
+|---|--:|--:|--:|
+| a chunk of 960 rows | 389.2 ms | **335.1 ms** | 337.1 ms |
+| a round of 8 tokens a slot, greedy | 82.29 ms | **80.93 ms** | **78.88 ms** |
+| the same, every slot sampled | 87.79 ms | 86.10 ms | 84.09 ms |
+
+- **The NIU takes a request only as fast as it moves the data** (~0.25 us for 16 KiB), so a core that polls for room is stopped for a whole
+  transfer. Requests of a tile never find it busy, and then the cap is needed: without it E1 issued all 64 KiB of the next transfer while
+  one already read waited 2 us for the queue. With it a chained exchange of 64 KiB takes 9.0 us instead of 12.2.
+- **In address order every transfer under way was one GDDR channel's.** Dealt over the channels, two slots gained 8%.
+- **Four slots double the list.** Glimmer's round needs 52,032 B, past the 48 KiB E1 held, and the host streamed it: the round took 84.9 ms
+  (`1798299399`). E1's trace ring moved below its image, so the list has 64 KiB.
+- **Small exchanges in a chain are slower**, one behind the other with nothing between: 4 KiB 3.15 -> 3.95 us, 16 KiB 4.90 -> 5.48, 32 KiB
+  6.91 -> 7.61, 64 KiB 7.72 -> 9.02; from 128 KiB up they are faster, 14.37 -> 11.76 and 23.15 -> 17.36 (`1798298598`, `1798312976`).
+- **The first gates did not notice missing waits.** Swapping the same two tensors hides a stale slot, and reading them after the replay hides
+  an early signal. Broken firmware now fails: a slot sent to before it is written out in `step290_eth_queue`, and data sent before its
+  reads landed in `silicon_tp_gather::exchanges_are_read_as_they_land` (`1798316524`). A signal before the writes are acknowledged was not
+  caught in 560 exchanges: the write arrives before the reader's request. Nothing orders the two, so the wait stays, ungated.
 
 ## A trace keeps the list that puts its first programs back (2026-12-26, cards 0 and 1)
 
