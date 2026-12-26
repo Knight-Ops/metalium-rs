@@ -726,7 +726,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::acceptance::{agreeing, replay};
     use crate::generate::EagerDecoder;
-    use crate::glimmer::tests::{ids, model, TINY};
+    use crate::glimmer::tests::{ids, model, Redraw, TINY};
     use crate::llama::Precision;
     use crate::speculative::speculate;
     use burn_flex::{Flex, FlexDevice};
@@ -826,7 +826,7 @@ pub(crate) mod tests {
 
     pub(crate) fn toy() -> (Glimmer<B>, DFlash<B>) {
         let target = model(&TINY);
-        (target, DFlash::<B>::new(&TOY, &DEV))
+        (target, DFlash::<B>::new(&TOY, &DEV).map(&mut Redraw(11)))
     }
 
     fn prompt() -> Vec<i32> {
