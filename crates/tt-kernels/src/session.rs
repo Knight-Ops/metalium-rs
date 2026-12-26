@@ -905,9 +905,12 @@ pub fn tensix_grid<T: Transport>(dev: &mut Device<T>) -> Result<Tensix, Transpor
 ///
 /// Holding the cores alone is not enough: a program that hangs the coprocessor
 /// leaves the backend stuck after its core is stopped. Entering reset aborts
-/// in-flight unpacker, packer, Matrix Unit and Vector Unit work, resets `Src`
-/// bank ownership and zeroes the THCON configuration (`SoftReset.md`). `Dst`
-/// survives it. A no-op on the simulator (row 16).
+/// in-flight unpacker and packer work, resets `Src` bank ownership, zeroes
+/// `Src`'s data and the THCON configuration (`SoftReset.md`). The Matrix and
+/// Vector Units' own bit is only ever cleared here, as setting it is undefined
+/// ([`tensix::BACKEND_PULSE_MASK`]): the Vector Unit's state is
+/// [`reset_thread_state`]'s to set. `Dst` survives it. A no-op on the simulator
+/// (row 16).
 pub fn reset_tile<T: Transport>(
     dev: &mut Device<T>,
     tile: NocCoord<Noc0>,
@@ -920,14 +923,16 @@ pub fn reset_tile<T: Transport>(
         &w,
         tile,
         tensix::SOFT_RESET_0,
-        ALL_BABIES_HELD | tensix::BACKEND_RESET_MASK,
+        ALL_BABIES_HELD | tensix::BACKEND_PULSE_MASK,
     )?;
     dev.write32(&w, tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
 }
 
 /// Zero `Config` and all three threads' per-thread state on `tile`
-/// ([`datapath::thread_state_reset`]). A no-op on the simulator, which starts
-/// every run from zero and refuses parts of the program (rows 36 and 49).
+/// ([`datapath::thread_state_reset`]), and put the Vector Unit's configuration at
+/// its reset values ([`datapath::vector_unit_reset`]). A no-op on the simulator,
+/// which starts every run from zero and refuses parts of the program (rows 36 and
+/// 49).
 pub fn reset_thread_state<T: Transport>(
     dev: &mut Device<T>,
     tile: NocCoord<Noc0>,
@@ -941,13 +946,22 @@ pub fn reset_thread_state<T: Transport>(
     // semaphore, which the backend pulse does not (row 65); otherwise thread 1
     // or 2's reset would queue behind it forever.
     let first = [datapath::release_semaphores(), program.clone()].concat();
+    // The three threads share one Vector Unit: the math role, whose programs it is, resets it. Its
+    // PRNG too, from a fixed seed (the Matrix Unit's are seeded by the same write): what draws from
+    // it without a seed of its own (`Session::hardware_round`) starts a session where every other did.
+    let second = [
+        crate::prng::seed_program(0).to_vec(),
+        program.clone(),
+        datapath::vector_unit_reset(),
+    ]
+    .concat();
     // And the role cores, before pushing anything, release from the RISC-V
     // side a semaphore their own thread is blocked on: thread 0's reset could
     // not, queued behind the block (`mailbox::UNWEDGE`).
     let kernel = Kernel {
         dump_rows: 0,
         unwedge: true,
-        ..Kernel::new([&first, &program, &program], Schedule::InOrder)
+        ..Kernel::new([&first, &second, &program], Schedule::InOrder)
     };
     // The reset program is a few hundred instructions on an idle tile: a role
     // that does not finish it is blocked on state a failed run left behind,
@@ -1442,6 +1456,9 @@ pub struct Session<T: Transport> {
     /// Moves on whenever a tile's state is lost -- a reset, a mover restart --
     /// which every trace captured before is [`TraceError::Stale`] against.
     epoch: u64,
+    /// The last failure on the card, and the epoch when it was reported, which its recovery moves on
+    /// then or as each mover starts again: what a capture open then reports ([`TraceError::Lost`]).
+    lost: Option<(u64, String)>,
     /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
     /// moves it failed on the card.
     recoveries: u64,
@@ -2165,6 +2182,12 @@ fn stored_program(
         ins: roles[t].clone(),
         loops: loops[t].clone(),
     };
+    if let Some(i) = code.unsettled() {
+        return Err(TensorError::Shape(format!(
+            "role {t}: {i:?} reads a GPR whose sum may still be under way: put \
+             datapath::gpr_settled between them"
+        )));
+    }
     let fused = (fuse != 0)
         .then(|| fused_form(&code))
         .flatten()
@@ -4318,6 +4341,7 @@ impl<T: Transport> Session<T> {
             next_trace: 0,
             captures_begun: 0,
             epoch: 0,
+            lost: None,
             recoveries: 0,
             broken: None,
             _cleanup: Vec::new(),
@@ -6831,6 +6855,7 @@ impl<T: Transport> Session<T> {
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
+            self.lost = Some((self.epoch, e.to_string()));
             self.restart_barriers();
             let _ = self.reset_barrier_words();
             self.apply_pending_frees();
@@ -7236,7 +7261,16 @@ impl<T: Transport> Session<T> {
             unreachable!("a unit with a mover above")
         };
         let dev = &mut self.dev;
-        let (what, number) = unit.queued.front().map_or(("", 0), |q| (q.what, q.number));
+        // The list the mover names, where it is one still queued: those before it finished, and only
+        // the first unfinished one is at the front of a queue that stopped otherwise.
+        let named = match &result {
+            Err(crate::dm::DmError::Queued { list, .. }) => {
+                unit.queued.iter().find(|q| q.number == *list)
+            }
+            _ => None,
+        };
+        let failed = named.or(unit.queued.front());
+        let (what, number) = failed.map_or(("", 0), |q| (q.what, q.number));
         let operation = dev
             .read32(
                 r.window(),
@@ -9692,31 +9726,12 @@ impl<T: Transport> Session<T> {
             give_back(self, freed);
             return Err(e);
         }
-        if epoch != self.epoch {
+        let lost = self.lost.as_ref().filter(|(at, _)| *at >= epoch);
+        let lost = lost.map(|(_, why)| why.clone());
+        let stale = epoch != self.epoch;
+        if let Some(e) = trace::refusal(stale, lost, failed, [scattered, crowded]) {
             give_back(self, freed);
-            return Err(TraceError::Stale.into());
-        }
-        if let Some(why) = failed {
-            give_back(self, freed);
-            if scattered {
-                return Err(TraceError::ProgramsScattered(format!(
-                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
-                     once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
-                     its programs pack"
-                ))
-                .into());
-            }
-            if crowded {
-                return Err(TraceError::ProgramsCrowded(format!(
-                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
-                     with its small ops dealt from other units (`Session::set_spread_capture`), \
-                     its programs may fit"
-                ))
-                .into());
-            }
-            return Err(TensorError::Shape(format!(
-                "an op failed during the trace capture ({why}): nothing was kept"
-            )));
+            return Err(e);
         }
         // With a persistent region, every op planned below it: what a replay leaves there
         // survives the op.
@@ -13547,8 +13562,26 @@ impl<T: Transport> Session<T> {
         column: bool,
         repeats: crate::index::Repeats,
     ) -> Result<(), TensorError> {
-        self.drop_twin(dst)?;
         let n = if column { indices.rows } else { indices.cols };
+        // Batches one after another, each an op of its own over many units, keep the order one op
+        // keeps on a unit a tile column (`index::scatter_batches`).
+        if column && repeats == crate::index::Repeats::LastWins && indices.cols == 1 {
+            let units = self.spread_for(n);
+            if crate::index::scatter_batches(n, dst.grid()[1], units) {
+                for first in (0..n).step_by(32) {
+                    let rows = 32.min(n - first);
+                    let at = indices.rows_view(first, rows)?;
+                    let block = tensor::BlockOperand {
+                        at: [values.at[0] + first, values.at[1]],
+                        dims: [rows, values.dims[1]],
+                        ..values
+                    };
+                    self.scatter_rows_with(dst, &at, block, column, repeats)?;
+                }
+                return Ok(());
+            }
+        }
+        self.drop_twin(dst)?;
         let tiles = values.dims[0].div_ceil(32) * values.dims[1].div_ceil(32);
         let units = self.spread_for(crate::index::scatter_rows_work(dst, n, tiles));
         let jobs = crate::index::scatter_rows_jobs(dst, indices, values, column, repeats, units)?;
@@ -14740,7 +14773,17 @@ impl<T: Transport> Session<T> {
     /// with no download of its logits. Any width: past [`tensor::ARGMAX_FAN_IN`] partials (a row
     /// wider than 65,536 columns), they fold in levels first ([`tensor::argmax_fold`]), one op a
     /// level, so a wide vocabulary's row is never cut into parts.
+    ///
+    /// More than 32 rows, of at most `32` [`tensor::ARGMAX_RUN_MAX`] columns, are one op
+    /// ([`tensor::argmax_tall`]).
     pub fn argmax_row(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
+        if a.rows > 32 {
+            let work = tensor::argmax_tall(&mut self.dram_state()?.alloc, a)?;
+            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+            let out = self.execute_on(work, units, RESET_BUDGET)?;
+            out.set_pad(tensor::Pad::Undefined);
+            return Ok(out);
+        }
         let partials = self.argmax_levels(a, 0)?;
         self.argmax_choose(partials)
     }
@@ -14953,18 +14996,9 @@ impl<T: Transport> Session<T> {
             let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
             self.execute_on(work, units, RESET_BUDGET)?
         } else {
-            let units = self.spread_for(ct).clamp(1, ARGMAX_UNITS);
-            let work = tensor::top_k_partials(&mut self.dram_state()?.alloc, a, k, units)?;
-            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
-            let mut partials = self.execute_on(work, units, RESET_BUDGET)?;
+            let mut partials = self.top_k_partials(a, k)?;
             while partials.grid()[1] > tensor::TOP_K_FAN_IN {
-                let work = self
-                    .dram_state()
-                    .and_then(|d| tensor::top_k_fold(&mut d.alloc, &partials, k));
-                let next = work.and_then(|work| {
-                    let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
-                    self.execute_on(work, units, RESET_BUDGET)
-                });
+                let next = self.top_k_fold(&partials, k);
                 self.free(partials)?;
                 partials = next?;
             }
@@ -14980,6 +15014,57 @@ impl<T: Transport> Session<T> {
         };
         out.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[a]));
         Ok(out)
+    }
+
+    /// The first phase of a wide row's top-k ([`tensor::top_k_partials`]).
+    fn top_k_partials(&mut self, a: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(a.grid()[1]).clamp(1, ARGMAX_UNITS);
+        let work = tensor::top_k_partials(&mut self.dram_state()?.alloc, a, k, units)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// One level of a wide row's top-k over partials ([`tensor::top_k_fold`]).
+    fn top_k_fold(&mut self, partials: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
+        let work = tensor::top_k_fold(&mut self.dram_state()?.alloc, partials, k)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// Each row's [`topk::MAX_K`](crate::sfpu::topk::MAX_K) (16) largest elements of the F32 `a`
+    /// (`[rows, cols]`) with their indices, as an F32 `[rows, 32]`: the values best first, then the
+    /// indices, whole numbers, in the same order. The order is [`Session::top_k_ids`]'; a value is
+    /// the element's bits but for `-0`, which is `+0`, and a NaN, which is the positive quiet one.
+    ///
+    /// With `of_pairs`, `a` is such results side by side (`[rows, 32 n]`, `n` 2 or more), the
+    /// indices what the caller made of them (whole numbers `0..2^24`, no two of a row equal), and
+    /// the result the best of all of them: a row split over cards.
+    ///
+    /// Its levels are `top_k_ids`' down to one partial, which is this form
+    /// ([`crate::sfpu::topk::partial_finish`]); no gather reads the row again.
+    pub fn top_k_pairs(
+        &mut self,
+        a: &DramTensor,
+        of_pairs: bool,
+    ) -> Result<DramTensor, TensorError> {
+        let k = crate::sfpu::topk::MAX_K;
+        if of_pairs && (a.elem != tensor::Elem::F32 || a.cols < 64 || a.cols % 32 != 0) {
+            return Err(TensorError::Shape(format!(
+                "the best of [{}, {}] {:?} pairs: two or more F32 tiles a row",
+                a.rows, a.cols, a.elem
+            )));
+        }
+        let mut best = match of_pairs {
+            true => self.top_k_fold(a, k)?,
+            false => self.top_k_partials(a, k)?,
+        };
+        while best.grid()[1] > 1 {
+            let next = self.top_k_fold(&best, k);
+            self.free(best)?;
+            best = next?;
+        }
+        best.set_pad(tensor::Pad::Undefined);
+        Ok(best)
     }
 
     /// Run a decode row's RMSNorm as one op ([`Session::rms_norm`]); on by default. Off, it is
