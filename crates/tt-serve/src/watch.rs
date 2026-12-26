@@ -259,7 +259,12 @@ impl Running {
                     return Some(Event::End(Finish::Length));
                 }
             }
-            Some(Event::Failed(_)) | None => self.ended = Some("failed"),
+            Some(Event::Failed(ref why)) => {
+                // The client is told too, but a server's log must say it by itself.
+                eprintln!("tt-serve: a request failed: {why}");
+                self.ended = Some("failed");
+            }
+            None => self.ended = Some("failed"),
             Some(Event::End(_)) => {}
         }
         event

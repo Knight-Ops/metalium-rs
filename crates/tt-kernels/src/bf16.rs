@@ -32,6 +32,27 @@ pub struct Bf16Tensor {
 }
 
 impl Bf16Tensor {
+    /// As `DramTensor::write_to`.
+    #[doc(hidden)]
+    pub fn write_to(&self, w: &mut crate::codec::Writer) {
+        w.len(self.rows);
+        w.len(self.cols);
+        self.placement.write_to(w);
+    }
+
+    /// As `DramTensor::read_from`.
+    #[doc(hidden)]
+    pub fn read_from(
+        r: &mut crate::codec::Reader,
+        of: &[tt_isa::dram::DramChannel],
+    ) -> Option<Bf16Tensor> {
+        Some(Bf16Tensor {
+            rows: r.size()?,
+            cols: r.size()?,
+            placement: Placement::read_from(r, of)?,
+        })
+    }
+
     pub fn rows_view(&self, first_row: usize, rows: usize) -> Result<Self> {
         let end = first_row
             .checked_add(rows)

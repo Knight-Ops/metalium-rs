@@ -746,6 +746,8 @@ pub const SMOKE: &[&str] = &[
     "step296_dp_ethernet::",
     // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).
     "step388_layer_pipeline::",
+    // Traces put back in another process (traced-execution.md, "Trace snapshots").
+    "step471_trace_snapshot::",
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
     // A decode step's keys and values, a head a row, written into a position-major cache's row by

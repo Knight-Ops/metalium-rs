@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
 | [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
 | [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
 | [Conversations kept in the host's memory](#conversations-kept-in-the-hosts-memory-2026-12-25-cards-0-and-1) | 2026-12-25 | 5.4-5.9 GB/s each way; a 1,398-token Qwen4 prompt's first token after 0.76 s, not 2.32 |
@@ -348,6 +349,31 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Qwen4-35B-A3B: a server's start from saved traces (2026-12-26, cards 0 and 1)
+
+`tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, one slot, twenty layers a card, two tokens guessed a round),
+performance contract, release, at `ef3a9d2a`. Four starts on one `TT_CACHE_DIR`, empty at first, each after a reset of both cards and
+with `TT_PROBE_TRACE_DIGEST=1`; each ran once. Host times; other sessions' wrapped builds were paused. In the order run:
+
+| | Cold, saving | Warm, no saved traces | From saved traces | From them, their files out of the page cache |
+|---|--:|--:|--:|--:|
+| Ready to serve | 625 s | 241 s | **90 s** | 91 s |
+| Load | 95.4 s | 82.7 s | 72.3 s | 72.9 s |
+| Trace build | 516.2 s | 147.6 s | **7.7 s** | 8.6 s |
+| Load average (1 minute) at the start | 17.0 | 9.5 | 9.2 | 10.0 |
+| First text, 248-token prompt | 2.02 s | 1.94 s | 1.79 s | 1.74 s |
+| First text, 10,048-token prompt | 7.00 s | 6.95 s | 6.84 s | 7.74 s |
+| A token after it, mean of 48 | 44.9 ms | 44.7 ms | 44.6 ms | 44.5 ms |
+
+- **A start is now its load.** The five and six traces are 5.43 and 6.08 GB on disk, read in 2.6-4.2 s and on the cards 1.8-3.4 s later.
+  A start that saves takes them off the cards in 6.2 and 7.1 s, and writes them behind the server.
+- The four starts gave the same text to the same four greedy prompts (one of them going on from a kept conversation), and
+  have room for the same 147,456 tokens of earlier conversations on the cards.
+- Two runs before this one, at `bfdfc5e6` and `9a3ac096`, had the same gates and starts pass but for the warm one, which refused every
+  request: an op of a refused capture had left its result in other traces' scratch for good (`#289`). Here the same op was
+  refused, and two more, and the server answered. A start from saved traces took 5.6-8.6 s for its traces in all six.
+- `step471_trace_snapshot` (3, `1798248922`) and `step388_layer_pipeline` (26, `1798248931`) pass on the cards.
 
 ## Qwen4-35B-A3B: a server's start with a thread a card (2026-12-25, cards 0 and 1)
 
