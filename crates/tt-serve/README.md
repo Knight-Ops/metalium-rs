@@ -244,9 +244,9 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
     server whose slots do not fit says so as it starts.
 - **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the
   last whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the
-  new message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps as many as the card memory left
-  over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). Send
-  the earlier messages unchanged.
+  new message. The cards keep as many conversations as the memory left over holds, the least recently used dropped
+  first (`--keep`; only the last one where two cards compute as one, and one a slot for Muse Glimmer 1.5). Send the
+  earlier messages unchanged.
 - **What the cards drop comes back from the host's memory** without being read again. Every prompt's new chunks are
   also copied there as they are read; `--keep-host` GB of room, by default a quarter of what is available.
 - **How much was not read again** is in a reply's usage: `prompt_tokens_details.cached_tokens` (Chat Completions),

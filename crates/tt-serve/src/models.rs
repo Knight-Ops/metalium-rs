@@ -601,7 +601,7 @@ impl SlotDecoder for Glimmer<'_> {
         // One slot's own cache is the staging cache, and its replies are written round the rings.
         match self.slots() {
             1 => 0,
-            _ => self.0.plan().resumes(&MUSE_GLIMMER_1_5, held, common),
+            _ => self.0.resumes_staged(held, common),
         }
     }
 
@@ -618,6 +618,19 @@ impl SlotDecoder for Glimmer<'_> {
 
     fn commit(&self, _staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
         self.0.commit(slot, len)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(
+        &self,
+        _staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        self.0.recall(prompt, common)
     }
 
     fn keeps_slots(&self) -> bool {
@@ -714,8 +727,9 @@ pub fn with_slots<R>(
         max_len: plan.max_len,
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
+        // Its cards' memory goes to its slots.
         kept: 0,
-        kept_host: 0,
+        kept_host: keep_on_host(|bytes| g.keep_on_host(bytes), config),
         chooses_again: true,
     };
     Ok(f(&Glimmer(g), ready))

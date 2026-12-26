@@ -33,9 +33,7 @@ PR `#279` (`serve/status`: `/health` while loading and cached prompt token count
 | `#89`-`#94` | 1 Open, 5 Draft | Batch-rebase and merge | Type-safety cleanups: `VcMode`, `CaptureFailure`, `CatchUp`, `Grown`, `PlainTranspose`, profiler `Mailbox` |
 | `#262` `perf/startup-card-threads` | Draft | Silicon-validate, then merge | Per-card server threads in `mesh_pair.rs`; cuts dummy Qwen4 warm trace build 173 s -> 89-104 s |
 | `#194` `fix/e1-receiver-hardening` | Draft | Silicon-validate, then merge | Random session starts, strict sequence checks, 10 ms anomaly abort on E1 (+380 B of 61,440 B) |
-| `#266` `glimmer/weight-stream` | Draft (on hold) | Root-cause hang, fix, soak, merge | Multicast weight streaming: Glimmer 960-row chunk 497 -> 403 ms (-19%), +0.96 GB GDDR/card |
-| `#268` `glimmer/attention-merge` | Draft (on hold) | Merge right after `#266` | Stacked on `#266`: drafted global attention 5.25 -> 1.20 ms (4.4x), +0.86 GB GDDR/card (3.03 GB free at 256k) |
-| `glimmer/drafting` (local branch) | Un-PR'd | Keep behind `#266`/`#268` | Assistant-model speculative drafting for Glimmer (3 users at 256k, rounds of 8) |
+| `glimmer/drafting` (local branch) | Un-PR'd | Next | Assistant-model speculative drafting for Glimmer (3 users at 256k, rounds of 8) |
 | `#104` `perrun/chain` | Draft | Park / close | Persistent 8-matmul decode chain experiment (124.9 vs 171.0 us); keep summary in learnings |
 | `#67` `nvme-kv-staging` | Open | Defer | Wait for paged KV cache in [serving-and-models.md](serving-and-models.md); host RAM prefix cache covers immediate need |
 
