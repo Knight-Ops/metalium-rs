@@ -101,6 +101,8 @@ struct Script {
     resumes: bool,
     /// A slot can be copied back into a staging cache.
     keeps: bool,
+    /// A prompt part-way into the one staging cache can be set aside in its slot.
+    parks: bool,
     /// Prompts kept beside the caches once read, where `Some`.
     recalls: Option<RefCell<Vec<Vec<i32>>>>,
     /// The one slot's cache is the staging cache, as `glimmer::traced::Traced` has it.
@@ -135,6 +137,7 @@ impl Script {
             slots: RefCell::new(vec![vec![UNWRITTEN; max_len]; slots]),
             resumes: true,
             keeps: false,
+            parks: false,
             recalls: None,
             one_cache: false,
             clock: Cell::new(Duration::ZERO),
@@ -247,6 +250,10 @@ impl SlotDecoder for Script {
 
     fn keeps_slots(&self) -> bool {
         self.keeps
+    }
+
+    fn parks(&self) -> bool {
+        self.parks
     }
 
     fn recalls(&self, prompt: &[i32], common: usize) -> usize {
@@ -1148,6 +1155,124 @@ fn a_second_staging_cache_lets_a_short_prompt_past_a_long_one() {
     assert!(first_chunks(&[1024]) >= 40);
 }
 
+/// A decoder of `slots` slots with one staging cache, out of which prompts are set aside.
+fn parking(slots: usize, fail: Vec<usize>) -> Script {
+    let mut d = Script::new(slots, 8, &[1024], 1024);
+    (d.keeps, d.parks, d.fail) = (true, true, fail);
+    d
+}
+
+/// The prompt chunks among `calls`, each by the first token of its prompt, in order.
+fn read(calls: &[Call], asks: &[Ask]) -> Vec<usize> {
+    let of = |tokens: &[i32], start: usize| {
+        let starts = |a: &Ask| {
+            let its = a.prompt[start.min(a.prompt.len())..].iter();
+            its.zip(tokens).filter(|(a, b)| **a as i32 == **b).count() == tokens.len()
+        };
+        asks.iter().position(starts).expect("a prompt's chunk")
+    };
+    let chunk = |c: &Call| match c {
+        Call::Chunk { start, tokens, .. } => Some(of(tokens, *start)),
+        _ => None,
+    };
+    calls.iter().filter_map(chunk).collect()
+}
+
+/// `asks` served by `d`, the first there from the start and the others from its third chunk on, the first's
+/// client gone during call `leaves`.
+fn joined(d: &Script, asks: &[Ask], leaves: Option<usize>) -> Vec<Vec<Event>> {
+    let (tx, jobs) = mpsc::channel();
+    let mut replies = Vec::new();
+    for (i, a) in asks.iter().enumerate() {
+        let (job, rx) = a.job();
+        let tx = tx.clone();
+        match i {
+            0 => tx.send(job).unwrap(),
+            _ => d.at(2, move || tx.send(job).unwrap()),
+        }
+        replies.push(Some(rx));
+    }
+    drop(tx);
+    if let Some(call) = leaves {
+        let gone = replies[0].take();
+        d.at(call, move || drop(gone));
+    }
+    run_by(d, jobs, Policy::default(), &|| d.clock.get(), &|_| None).unwrap();
+    let got = |rx: Option<UnboundedReceiver<Event>>| rx.map_or(Vec::new(), |mut rx| drain(&mut rx));
+    replies.into_iter().map(got).collect()
+}
+
+#[test]
+fn a_short_prompt_is_read_before_the_rest_of_a_long_one() {
+    let asks = [
+        ask(1, 40 * 8, 5),
+        ask(2, 10, 5),
+        ask(4, 70, 5),
+        ask(5, 100, 5),
+    ];
+    let d = parking(4, Vec::new());
+    for (a, got) in asks.iter().zip(joined(&d, &asks, None)) {
+        assert_eq!(got, alone(a, 1024));
+    }
+    let order = read(&d.calls.take(), &asks);
+    // 10 tokens, then 70, before the 296 left; 100 are more than a quarter of those.
+    let want = [vec![0; 3], vec![1; 2], vec![2; 9], vec![0; 37], vec![3; 13]].concat();
+    assert_eq!(order, want);
+}
+
+/// Short prompts without end: the long one is still read, for at most as many tokens of theirs as it has.
+#[test]
+fn a_long_prompt_is_not_starved_by_short_ones() {
+    let long = ask(1, 64 * 8, 3);
+    let mut asks = vec![long.clone()];
+    asks.extend((0..200).map(|i| ask(10 + i, 16, 1)));
+    let d = parking(3, Vec::new());
+    assert_eq!(serve(&d, &asks, Policy::default())[0], alone(&long, 1024));
+    let order = read(&d.calls.take(), &asks);
+    let end = order.iter().rposition(|&i| i == 0).unwrap();
+    let theirs = order[..end].iter().filter(|&&i| i != 0).count();
+    assert!(
+        (60..=64).contains(&theirs),
+        "{theirs} chunks went ahead of 64"
+    );
+}
+
+/// Whatever call fails, and whenever its client leaves, a prompt set aside is answered as if alone, or
+/// told, and so are the others.
+#[test]
+fn a_prompt_set_aside_survives_what_happens_meanwhile() {
+    let asks = [ask(1, 120, 4), ask(2, 20, 6), ask(3, 9, 12), ask(1, 100, 4)];
+    let d = parking(3, Vec::new());
+    joined(&d, &asks, None);
+    let calls = d.calls.take();
+    let aside = |c: &Call| matches!(c, Call::Commit { len: 24, .. });
+    let back = |c: &Call| matches!(c, Call::Reload { at: 24, .. });
+    assert!(calls.iter().any(aside) && calls.iter().any(back));
+    let mut told = 0;
+    // The others are there from call 2 on.
+    for (i, call) in calls.iter().enumerate().skip(3) {
+        for (a, got) in asks.iter().zip(joined(&parking(3, vec![i]), &asks, None)) {
+            let want = alone(a, 1024);
+            match got.last() {
+                Some(Event::Failed(_)) => {
+                    assert!(want.starts_with(&got[..got.len() - 1]));
+                    told += 1;
+                }
+                _ => assert_eq!(got, want, "call {i} failed: {call:?}"),
+            }
+        }
+        let d = parking(3, Vec::new());
+        for (a, got) in asks.iter().zip(joined(&d, &asks, Some(i))).skip(1) {
+            assert_eq!(got, alone(a, 1024), "left during call {i}");
+        }
+    }
+    assert!(told > 0);
+    // A mistake in what is brought back shows.
+    let mut d = parking(3, Vec::new());
+    d.bug = Some(Bug::ReloadElsewhere);
+    assert_ne!(joined(&d, &asks, None)[0], alone(&asks[0], 1024));
+}
+
 #[test]
 fn requests_past_the_slots_are_served_in_arrival_order() {
     // The short one is not let past the long one ahead of it, though the short cache is free.
@@ -1587,8 +1712,8 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
             .wrapping_add(1);
         (state >> 33) as usize % n
     };
-    let (mut whole, mut left) = (0, 0);
-    for round in 0..300 {
+    let (mut whole, mut left, mut parked) = (0, 0, 0);
+    for round in 0..600 {
         let slots = 1 + rand(5);
         let chunk = [4, 8, 32][rand(3)];
         let stagings = [&[128][..], &[128, 32], &[128, 128], &[32, 128, 64]][rand(4)];
@@ -1599,6 +1724,8 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         d.resumes = round % 2 == 0;
         d.keeps = round % 4 == 0;
         d.in_place = round % 3 == 0;
+        d.parks = d.keeps && !d.in_place && stagings.len() == 1;
+        parked += usize::from(d.parks);
         let (tx, jobs) = mpsc::channel();
         // A request arrives during a call that is sure to be made: one of the chunks of those before
         // it that do not leave.
@@ -1649,11 +1776,19 @@ fn random_traffic_gets_the_replies_each_request_gets_alone() {
         let (chunks, steps) = waits(&d.calls.take());
         assert!(chunks <= 1, "round {round}: a stall of {chunks} chunks");
         // Between two chunks of a prompt every cache prompts are read into has at most one turn.
+        // One that is set aside waits for others' as well.
+        if d.parks {
+            continue;
+        }
         let owed = (RELOAD + CHUNK + COMMIT).mul_f64(share / (1.0 - share));
         let a_turn = (owed.as_nanos().div_ceil(STEP.as_nanos()) as usize).max(1);
         let caches = if d.in_place { slots } else { stagings.len() };
         let most = a_turn * caches;
         assert!(steps <= most, "round {round}: {steps} steps, not {most}");
     }
-    assert!(whole > 800 && left > 100, "{whole} whole, {left} cut short");
+    assert!(
+        whole > 1600 && left > 200,
+        "{whole} whole, {left} cut short"
+    );
+    assert!(parked > 10, "{parked} rounds");
 }
