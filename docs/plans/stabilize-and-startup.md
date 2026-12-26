@@ -128,17 +128,6 @@ Files: [mover.rs](../../crates/tt-firmware/src/mover.rs), `crates/tt-isa/src/dm.
    - `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential` passes.
    - A/B/B/A on `safe` firmware confirms <= 0.5% regression on `step12_mnist` or a Qwen4 4-layer bench.
 
-### Step 5: Trace snapshots, what is left
-
-A generator's build, on one card or two, is kept on disk and put back at the next start with `TT_TRACE_SNAPSHOTS=1`
-([trace snapshots](../guide/traced-execution.md#trace-snapshots); gates `step471_trace_snapshot`,
-`step388_layer_pipeline` and `step474_pair_snapshot`). Left:
-
-1. **On by default**, once served models have started from them for a while.
-2. **The tensor-parallel device** (`burn_tt::tp`), if a served model uses it: its engine's table of split and pending
-   buffers would be kept beside both cards' halves.
-3. **Cache eviction.** Nothing but a setup's last snapshot is ever removed from `$TT_CACHE_DIR`.
-
 ## Done when
 
 - [ ] `#264`, `#280`, `#281`, `#142`, `#89`-`#94`, `#262`, and `#194` are merged on `main` (alongside already-merged

@@ -325,6 +325,11 @@ fn run(args: Args) -> Result<(), String> {
     let stop = Stop::on_signals(args.grace)?;
     // Before the minutes of loading: an address in use is found now, and clients are told to wait.
     let open = open(args.bind, stop.clone(), model.name())?;
+    // Beside the checkpoints: as much is read of both at a start, so what is fast enough for one is for
+    // the other. Not inside the model's own directory, whose files are the checkpoint's.
+    if let Some(weights) = model.dir().parent() {
+        burn_tt::snapshot::on_by_default(&weights.join(".trace-snapshots"));
+    }
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
             eprintln!("tt-serve: stopped before it served: {e}");
@@ -350,6 +355,8 @@ fn run(args: Args) -> Result<(), String> {
             engine.ready.kept, engine.ready.kept_host
         );
     }
+    // Now that this setup's own are in use.
+    burn_tt::snapshot::prune();
     // Several slots are sampled by the host, from logits read back.
     if model != Model::MuseGlimmer1_5 && slots == 1 {
         eprintln!(

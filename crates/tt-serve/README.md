@@ -13,10 +13,11 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 It serves once the model is loaded and its traces are built: about 2 minutes for SmolLM2-1.7B, 4 (its choices and plans
-cached) to 9 for Qwen4 at 128k, 15 for Inkling, 13 for Muse Glimmer at 256k with nothing cached. With
-`TT_TRACE_SNAPSHOTS=1` every start after the first of the same build and settings takes under a minute for Qwen4 and
-Muse Glimmer, for 11 and 10 GB of disk ([trace snapshots](../../docs/guide/traced-execution.md#trace-snapshots)). Until
-then it answers every request with 503 and `retry-after`, so an open port does not mean that it is ready: ask `/health`
+cached) to 9 for Qwen4 at 128k, 15 for Inkling, 13 for Muse Glimmer at 256k with nothing cached. **It keeps its traces**
+beside the weights, in `vendor/weights/.trace-snapshots`, and every later start of the same build and settings takes under
+a minute for Qwen4 and Muse Glimmer. They take 11 and 10 GB of disk, 40 GB at most for all setups, and old ones are
+removed; `TT_TRACE_SNAPSHOTS=0` turns it off ([trace
+snapshots](../../docs/guide/traced-execution.md#trace-snapshots)). Until it is ready it answers every request with 503 and `retry-after`, so an open port does not mean that it is ready: ask `/health`
 for a 200. It holds its cards for as long as it runs, and knows nothing of other programs' locks on them.
 
 ## Models

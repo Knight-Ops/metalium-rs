@@ -218,6 +218,8 @@ impl<T: Transport> Session<T> {
         // Scratch is written by each replay before it is read.
         let scratch = Ranges::of(self.traces.values().flat_map(|t| t.scratch.iter()));
         let contents = was.minus(&free).minus(&scratch);
+        // The other card's beside it, and both once more where a pair's are joined into one file's.
+        crate::trace_snapshot::memory_for(3 * contents.bytes()).map_err(refused)?;
 
         let mut programs = Programs::default();
         let mut body = Writer::default();
