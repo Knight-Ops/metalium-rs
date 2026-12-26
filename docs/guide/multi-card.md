@@ -200,8 +200,8 @@ E1 pulls data over the NoC into its L1, sends it by TT-link (at most 128 KiB a t
 out and acknowledges. Our cards have two links. Card 0 sends on the first and card 1 on the second, so each E1 only
 sends or only receives.
 
-**A link has two transfers under way at once** (`queue::WINDOW`, `mesh::LINK_WINDOW`): E1's two buffers are slots, and one
-transfer is read while the last one is on the wire or being written.
+**A link has four transfers under way at once** (`queue::WINDOW`, `mesh::LINK_WINDOW`): E1's two buffers are four slots,
+and a transfer is read while others are on the wire or being written.
 
 - A sender's slot is free once its transfer has landed; a receiver's once it is written out. The acknowledgement carries
   both counts.
@@ -227,7 +227,8 @@ The host loads the transfer lists and moves no tensor data. In a trace the lists
 E1's 64 KiB descriptor region is streamed: the host refills a ring in that region while both cards run.
 
 **Cost.** Traced, about 4 us for 4 KiB of tiles and 9 us for 64 KiB; a large exchange runs at 33 GB/s each way, where the
-wire does 48-51. One exchange of many tensors beats many exchanges. A piece of a vectored transfer costs about 430 ns, so scattered rows are packed before they are sent.
+wire does 48-51. One exchange of many tensors beats many exchanges. A piece of a vectored transfer costs about 430 ns, so
+scattered rows are packed before they are sent.
 
 **Ring mode** (`tt_isa::eth::mover::ring`, `Mover::load_ring`, `channel::Ring::eth`) pipelines pages through slots in
 E1's L1. It is tested, but the NoC at either end holds it to about 20 GB/s, so `Mesh` uses queue mode and nothing else
@@ -328,5 +329,5 @@ Use `--device 0`: `--device all` runs the same two-card test once a card.
 negative control (the `burn_tt::tp::probe_*` switches shift a part, reuse a landing buffer at once, or park a receiver),
 and a refusal by name for the shapes it does not take. A new user of exchanges also needs a replay with one card held
 back, as `silicon_tp_gather::a_traced_chain_with_a_card_behind_replays` does: a broken ordering or reuse rule can pass
-while the cards keep pace. `silicon_tp_gather::exchanges_are_read_as_they_land`
-checks that E1 waits for its reads; the simulator's NoC answers at once and cannot show a missing wait.
+while the cards keep pace. `silicon_tp_gather::exchanges_are_read_as_they_land` checks that E1 waits for its reads; the
+simulator's NoC answers at once and cannot show a missing wait.
