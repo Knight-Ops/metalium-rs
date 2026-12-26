@@ -1274,18 +1274,19 @@ mod tests {
         free.local_addr().unwrap()
     }
 
-    /// A client that asks for `path` at `at`, once there is a server, and stays until it is let go.
+    /// A client that asks for `path` at `at`, whose handler never answers, and stays until it is let go.
     fn stays(at: SocketAddr, path: &'static str) -> JoinHandle<()> {
         use std::io::{Read, Write};
-        std::thread::spawn(move || {
-            let mut s = loop {
-                match std::net::TcpStream::connect(at) {
-                    Ok(s) => break s,
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
+        std::thread::spawn(move || loop {
+            let Ok(mut s) = std::net::TcpStream::connect(at) else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
             };
             write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
-            let _ = s.read(&mut [0]);
+            // An answer is that the model is loading: the server listens before it has its routes.
+            if !matches!(s.read(&mut [0]), Ok(1)) {
+                return;
+            }
         })
     }
 

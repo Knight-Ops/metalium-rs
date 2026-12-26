@@ -95,7 +95,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
 - [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
-- [ ] Drafting with `Muse-Glimmer-1.5-30B-assistant`: its acceptance and the cost of a pass over its tokens decide it.
+- [ ] Rounds over full caches: what a round costs over a step at 262,144 positions.
 - [ ] Agreement with the base model past 8,192 positions.
 
 **Inkling 2 Mini, on hold** ([README](../../crates/tt-models/src/inkling/README.md))

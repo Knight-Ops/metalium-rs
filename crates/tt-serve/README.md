@@ -51,7 +51,7 @@ it runs, and knows nothing of other programs' locks on them.
 | `--decode-share <x>` | 0.5 | the share of the time replies keep while a prompt is read, 0 to 0.9 |
 | `--keep <GB>` | what is free, less 2 GB | each card's memory for earlier conversations |
 | `--keep-host <GB>` | a quarter of what is available | the host's memory for conversations the cards have dropped |
-| `--guess on\|off` | on for Qwen4 | guess tokens with the model's own layer for it (Qwen4) |
+| `--guess on\|off\|n` | on for Qwen4 and Muse Glimmer | guess a request's next tokens and have the model check them, `n` a pass (Qwen4 3; Muse Glimmer 8, or 4 or 16, with `fetch-weights --model muse-glimmer-1.5-assistant`) |
 | `--bind <addr>` | `127.0.0.1:8000` | |
 | `--grace <seconds>` | 30 | how long replies may go on after a stop |
 | `--queue <n>` | 32 | requests that may wait for their first token; one more is a 429 |
