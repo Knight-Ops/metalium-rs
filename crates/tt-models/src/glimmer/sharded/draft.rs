@@ -450,6 +450,10 @@ impl<B: Backend> ShardedGlimmer<B> {
             q: config.heads / of,
             kv: config.kv_heads / of,
         });
+        self.files = match (&*self.files, &*weights.files()) {
+            ("", _) | (_, "") => String::new(),
+            (target, draft) => format!("{target}{draft}"),
+        };
         self
     }
 

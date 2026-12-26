@@ -504,6 +504,8 @@ The first token after 1.2 s for a prompt with under 960 tokens to read (median; 
 gave the first time. **Forced calls** (`silicon_serve::glimmer_makes_the_calls_it_is_asked_for`, `1798258214`): right, and 196 tokens chosen
 again from passes of up to 8 as they were first, 10.9 ms each.
 
+**Saved traces** hold rounds too: on dummy cards, four layers and four slots of 9,600 positions build in 38.5 s and are put back in 1.1 s.
+
 A full prompt's commit takes 2.47 s, most of it likely its copy to the host's memory, which is made at the prompt's end; not separated.
 
 **The same replies both ways** (`1798266519` a token a step, `1798266961` in rounds, one build): four of eight are the same for all 256 tokens.

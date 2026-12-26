@@ -368,6 +368,10 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
     let t0 = Instant::now();
     let g = TracedPipeline::<_, burn_tt::Tt>::with_slots([&stages[0], &stages[1]], &shapes, d, 2);
     eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "free after it, fullest channel and all: {:?}",
+        d.map(|d| burn_tt::gddr_free_bytes(d).unwrap())
+    );
     eprintln!("{}", burn_tt::startup::report());
     let g = g.unwrap();
     eprint!("{}", g.fit_report().unwrap());
@@ -903,11 +907,15 @@ fn glimmer_on_a_pair() {
         &list("TT_GEN_CHUNKS").unwrap_or(vec![960]),
     );
     plan.rounds = rounds;
+    let t0 = Instant::now();
     let g = Traced::new(&model, &plan).unwrap();
+    eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
     for (what, bytes) in g.taken() {
         eprintln!("TAKEN {what}: {:.1} MB a card", *bytes as f64 / 1e6);
     }
     free("built");
+    burn_tt::snapshot::wait();
+    eprintln!("{} builds put back", burn_tt::snapshot::restored());
     let report = burn_tt::startup::report().to_string();
     eprintln!("{report}");
     assert!(
