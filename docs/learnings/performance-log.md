@@ -487,7 +487,7 @@ from "The prompt set" on, it was measured 2026-12-23 to 25 on the branch as it g
 | tokens a slot a pass, eight greedy replies of 256 | 1 | 3.66 |
 | a pass, 262,144 positions, every slot full | 73.90 ms (`1798234776`) | **102.65 ms** (`1798259443`) |
 | a prompt that fills them | 262,377 tokens in 164.0 s | 262,280 in 167.2 s |
-| GDDR free a card, on the fullest channel | | 0.971 GB, 0.064 GB |
+| GDDR free a card, on the fullest channel | | 0.588 GB, 0.016 GB (`1798279222`) |
 
 Tokens a round by reply: tides 2.41, story 2.32, lru 2.63, translate 3.32, trains 5.61, bug 5.93, extract 6.38, count 6.54. The reply over
 full caches quotes its prompt: 4.0 tokens a round (116 in 29).
@@ -506,7 +506,10 @@ again from passes of up to 8 as they were first, 10.9 ms each.
 
 **Saved traces** hold rounds too: on dummy cards, four layers and four slots of 9,600 positions build in 38.5 s and are put back in 1.1 s.
 
-A full prompt's commit takes 2.47 s, most of it likely its copy to the host's memory, which is made at the prompt's end; not separated.
+GDDR is counted with the rings each slot's prompt leaves behind, 384 MB a card. Without saved traces a build leaves those on the host, and
+right after one 0.971 and 0.064 GB are free (`1798259443`). The first commit then puts them on the cards: 7.1 s, once
+(`1798282946`). Four commits of a full prompt took 9.9 s together (2.47 s each on average): those 7 s, the copy of the prompt to the host's
+memory, made at its end, and the copies to the slots.
 
 **The same replies both ways** (`1798266519` a token a step, `1798266961` in rounds, one build): four of eight are the same for all 256 tokens.
 The other four part at tokens 29 to 179, each to the step's second choice, which was 0.025 to 0.061 of a logit behind. The steps

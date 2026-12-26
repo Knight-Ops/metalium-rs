@@ -167,8 +167,8 @@ is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`). Two cards, 
 ## Limits
 
 - Two cards only. The weights are 30.9 GB in BFP8.
-- 0.97 GB of GDDR a card is left at 262,144 positions and four slots, 64 MB on the fullest channel; without guesses
-  about 3.8 GB. A longer context means fewer slots.
+- 0.59 GB of GDDR a card is left at 262,144 positions and four slots, 16 MB on the fullest channel; without guesses
+  about 3.5 GB. A longer context means fewer slots.
 - Agreement with the base model is measured on short prompts. Past the window, four layers are held to burn-flex; at
   262,028 tokens only recalled facts are checked.
 - The weights are read to their end even when the server is stopped while loading them.
