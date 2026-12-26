@@ -226,9 +226,8 @@ transfer is read while the last one is on the wire or being written.
 The host loads the transfer lists and moves no tensor data. In a trace the lists are loaded once. A list larger than
 E1's 64 KiB descriptor region is streamed: the host refills a ring in that region while both cards run.
 
-**Cost.** Traced, about 3 us for 4 KiB of tiles and 8 us for 64 KiB. E1 stores and forwards, so a transfer runs at about
-22 GB/s although the wire does 48-51 each way. Fewer, larger transfers win; one exchange of many tensors beats many
-exchanges. A piece of a vectored transfer costs about 430 ns, so scattered rows are packed before they are sent.
+**Cost.** Traced, about 4 us for 4 KiB of tiles and 9 us for 64 KiB; a large exchange runs at 33 GB/s each way, where the
+wire does 48-51. One exchange of many tensors beats many exchanges. A piece of a vectored transfer costs about 430 ns, so scattered rows are packed before they are sent.
 
 **Ring mode** (`tt_isa::eth::mover::ring`, `Mover::load_ring`, `channel::Ring::eth`) pipelines pages through slots in
 E1's L1. It is tested, but the NoC at either end holds it to about 20 GB/s, so `Mesh` uses queue mode and nothing else
@@ -329,4 +328,5 @@ Use `--device 0`: `--device all` runs the same two-card test once a card.
 negative control (the `burn_tt::tp::probe_*` switches shift a part, reuse a landing buffer at once, or park a receiver),
 and a refusal by name for the shapes it does not take. A new user of exchanges also needs a replay with one card held
 back, as `silicon_tp_gather::a_traced_chain_with_a_card_behind_replays` does: a broken ordering or reuse rule can pass
-while the cards keep pace.
+while the cards keep pace. `silicon_tp_gather::exchanges_are_read_as_they_land`
+checks that E1 waits for its reads; the simulator's NoC answers at once and cannot show a missing wait.
