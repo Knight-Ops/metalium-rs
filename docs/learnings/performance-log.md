@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
 | [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
 | [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
 | [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
@@ -350,6 +351,35 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Four hazards from the instruction set's documentation (2026-12-25, card 0)
+
+A thread reset no longer pulses the undocumented backend reset bit 10, a stepped GPR settles before `WRCFG` everywhere,
+and the B image and our data stay clear of L1 `0x10..0x20`.
+
+**No speed lost.** Performance contract, four layers, medians of one run an arm, main (`897a065a`) against the change:
+
+| | main | the change |
+|---|--:|--:|
+| Glimmer, half model, 8,192 positions, chunk of 960 rows | 33.214 ms | 33.145 ms |
+| Glimmer, decode step | 6.543 ms | 6.554 ms |
+| Glimmer, decode step, every slot sampled | 7.686 ms | 7.625 ms |
+| Qwen4-35B-A3B, decode step | 7.592 ms | 7.450 ms |
+
+Main `1798241462`, `1798241595`; the change `1798244787`, `1798240535`. With the flag stack emptied too, Glimmer three times:
+chunk 33.107 to 33.210 ms, step 6.550 to 6.564 ms (`1798255534`, `1798255729`, `1798255806`).
+
+**What the first version missed.** Without the pulse nothing emptied the Vector Unit's flag stack.
+
+- `glimmer_half_layers` failed twice after a gate that leaves scopes open (`1798240502`, `1798246817`): `DOMAIN` in
+  `resident row select` on tiles (11..14, 10). It was not seen on main in one run (`1798241462`).
+- **Cause, by experiment:** with 14 scopes put on tile (3, 4) alone and the emptying off, it failed the same way
+  (`1798255437`); with the emptying off and none there it passed (`1798254371`); with the emptying on and 14
+  scopes put there first it passed three times of three (the runs above).
+- **What a depth does** to a remainder of 2,048 values (`1798253750`): an integer one is right up to 12, all wrong without
+  an error at 13 and 14, refused at 15; a float one is wrong only at 15.
+- The gate is `step472_vector_unit_reset`; the rule is in
+  [silicon-operating-notes.md](silicon-operating-notes.md).
 
 ## Qwen4-35B-A3B: a server's start from saved traces (2026-12-26, cards 0 and 1)
 

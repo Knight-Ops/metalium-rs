@@ -466,8 +466,8 @@ pub(crate) fn write_bases() -> [Instruction; 4] {
 }
 
 /// On to the next tile pair: once both unpackers have drained, each base
-/// plus its stride (`ADDDMAREG`, `step38_gpr_add`), written back. The same
-/// eight words every pair.
+/// plus its stride (`ADDDMAREG`, `step38_gpr_add`), settled and written back. The same
+/// nine words every pair.
 pub(crate) fn gpr_step() -> Vec<Instruction> {
     let mut p = Vec::new();
     if !PROBE_NO_DRAIN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -479,6 +479,8 @@ pub(crate) fn gpr_step() -> Vec<Instruction> {
     p.extend([
         encode::adddmareg(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR).unwrap(),
         encode::adddmareg(B_BASE_GPR, B_STRIDE_GPR, B_BASE_GPR).unwrap(),
+        // A `WRCFG` may read a GPR's old value while the sum is still being made (`ScalarUnit.md`).
+        crate::datapath::gpr_settled(),
     ]);
     p.extend(write_bases());
     p
@@ -1614,6 +1616,7 @@ pub(crate) fn block_stream_kernel_looped(
     // `ADDDMAREG` names its result first.
     unpack.push(encode::adddmareg(A_BASE_GPR, ZERO_GPR, A_ROW_GPR).unwrap());
     unpack.push(encode::adddmareg(B_BASE_GPR, ZERO_GPR, B_COL_GPR).unwrap());
+    unpack.push(crate::datapath::gpr_settled());
     unpack.extend(write_bases());
     let body: Vec<Item> = ub.iter().copied().chain(gpr_step()).map(Item::I).collect();
     unpack.extend(lowered(vec![Item::Repeat {
