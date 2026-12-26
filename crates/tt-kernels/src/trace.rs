@@ -173,6 +173,12 @@ impl TraceId {
     pub fn raw(self) -> u64 {
         self.0
     }
+
+    /// The trace of number `raw`, as a snapshot names it (`Session::put_snapshot`).
+    #[doc(hidden)]
+    pub fn from_raw(raw: u64) -> Self {
+        TraceId(raw)
+    }
 }
 
 /// What one captured op was: the graph a later pass can optimize over.

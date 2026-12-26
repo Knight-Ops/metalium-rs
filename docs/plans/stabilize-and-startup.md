@@ -14,7 +14,7 @@ firmware room to spare.
 
 | Workload | Startup now | Breakdown / ceiling |
 |---|---|---|
-| Qwen4-35B-A3B, two cards, 131,072 positions | 288 s warm, 416 s after a kernel change, 547 s cold | trace build 204 s, load 68 s ([scoreboard](../learnings/performance-scoreboard.md)) |
+| Qwen4-35B-A3B, two cards, 131,072 positions | 90 s from saved traces, 241 s warm without them, 625 s cold | load 72 s ([scoreboard](../learnings/performance-scoreboard.md)) |
 | Muse Glimmer 1.5, two cards, 262,144 positions | ~25 min | trace captures dominate ([tt-serve](../../crates/tt-serve/README.md)) |
 | `safe` firmware (`cargo xtask fw-size`) | `dm_b` 48,260 / 58,368 (10,108 B free), `dm_nc` 19,872 / 24,576 (4,704 B free), `role_t0..t2` ~1,200 B free | healthy |
 | `profile` firmware (`cargo xtask fw-size`) | `dm_b` 57,476 / 58,368 (**892 B** free), `dm_nc` 24,392 / 24,576 (**184 B** free), `role_t0..t2` **284-296 B** free | near link overflow |
@@ -128,48 +128,16 @@ Files: [mover.rs](../../crates/tt-firmware/src/mover.rs), `crates/tt-isa/src/dm.
    - `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential` passes.
    - A/B/B/A on `safe` firmware confirms <= 0.5% regression on `step12_mnist` or a Qwen4 4-layer bench.
 
-### Step 5: Verified on-disk trace snapshots
+### Step 5: Trace snapshots, what is left
 
-New file: `crates/tt-kernels/src/trace_snapshot.rs`. Modified: [trace.rs](../../crates/tt-kernels/src/trace.rs),
-`crates/tt-kernels/src/cache.rs`, `crates/burn-tt/src/trace.rs`.
+A layer pipeline's build is kept on disk and put back at the next start with `TT_TRACE_SNAPSHOTS=1`
+([trace snapshots](../guide/traced-execution.md#trace-snapshots); gates `step471_trace_snapshot` and
+`step388_layer_pipeline`). Left:
 
-Traces embed absolute GDDR and L1 addresses, so a snapshot is safe **only** when every allocation before capture
-matches byte for byte ([traced-execution.md](../guide/traced-execution.md#kept-on-disk)).
-
-1. **Record an allocation digest (`AllocLog`).** In `tt_kernels::tensor::DramAlloc`, append `(channel, offset, bytes,
-   kind)` for every live allocation made before trace capture begins (weights, KV caches, state, scratch). Expose
-   `Session::alloc_log_digest() -> [u8; 32]` (SHA-256).
-2. **Define the snapshot key and layout.** Store under `$TT_CACHE_DIR/snapshots/<key>/`:
-   - `key` = SHA-256 of:
-     - embedded firmware image hashes (`dm_b`, `dm_nc`, `role_t0..t2`, `eth_e1`),
-     - the chip's harvested `tensix_grid` mask,
-     - `model_id` and `layout_spec` (from [configurable-multi-card.md](configurable-multi-card.md), defaulting to
-       today's topology string),
-     - `Numerics`, `Fidelity`, and `TT_BLOCK_CHOICES` digest (plus every knob in `cache.rs` not in `NOT_KNOBS`),
-     - `alloc_log_digest`.
-   - Payload: `manifest.bin` (trace IDs, deferred-free ranges, L1 arena bounds, program-cache keys/hashes, input/output
-     buffer refs, version tag), `streams/*.bin` (per-unit trace pieces), and `programs/*.bin` (program store blobs).
-3. **Load path with strict refusal.**
-   - Caller loads weights and allocates state/caches identically (once [blackhole-native-ptq.md](blackhole-native-ptq.md)
-     adds `.ttq` files, this step drops from 68 s toward a few seconds too).
-   - Compute `alloc_log_digest` and check `manifest.bin`. On **any** mismatch (missing file, version mismatch, firmware
-     hash, grid mask, knob, or digest), log one line explaining why and fall back cleanly to normal capture. Never fail
-     startup because of a stale snapshot.
-   - On a match, DMA `streams/*.bin` and `programs/*.bin` straight into GDDR (using the same pinned staging ring as
-     `step307_trace_store_dma`), register deferred frees and program holds, and mark the trace ready without running
-     the plan pass or capture pass.
-4. **Cache eviction.** Add simple age/size pruning to `crates/tt-kernels/src/cache.rs` (e.g. keep snapshots/plans up to
-   a configurable byte cap, default 16 GiB, evicting least-recently-used entries) so `$TT_CACHE_DIR` does not grow
-   without bound.
-5. **Gates and negative controls (`crates/tt-tests/tests/step45x_trace_snapshot.rs`):**
-   - **Round-trip correctness:** Capture SmolLM2 (or synthetic decoder) fresh, record `TT_PROBE_TRACE_DIGEST=1` and
-     outputs; load from snapshot in a second process and verify bit-identical digests and outputs.
-   - **Perturbed placement control:** Allocate one extra dummy tile before calling snapshot load; verify the snapshot
-     is refused by name (`alloc_log_digest mismatch`) and never replays stale GDDR addresses.
-   - **Invalidation controls:** Flip a knob and fake a firmware hash mismatch; both must refuse cleanly and fall back
-     to fresh capture.
-   - **Silicon check:** Measure Qwen4 128k warm start before and after snapshots (target: <= 60 s total, or recorded
-     floor bound by weight load time if `.ttq` has not landed yet).
+1. **On by default**, once served models have started from them for a while.
+2. **Other generators.** `TracedGenerator` (one card) needs the calls `TracedPipeline`'s stage makes. Glimmer's traces
+   exchange with the other card, which no snapshot holds: both cards' must be kept as one, with the exchange's rings.
+3. **Cache eviction.** Nothing but a setup's last snapshot is ever removed from `$TT_CACHE_DIR`.
 
 ## Done when
 
@@ -178,9 +146,8 @@ matches byte for byte ([traced-execution.md](../guide/traced-execution.md#kept-o
 - [ ] The `#266` card-0 NoC #1 hang is root-caused and fixed with a stress gate; `#266` and `#268` are merged after a
   30-minute `tt-serve-soak` pass on Muse Glimmer 1.5.
 - [ ] `cargo xtask fw-size` shows >= 4 KiB free in `profile dm_b` and >= 2 KiB free in `profile dm_nc`.
-- [ ] Verified on-disk trace snapshots pass perturbed-placement negative controls on `ttsim` and silicon, and cut
-  Qwen4 128k warm trace-build time from 204 s to **< 15 s** (whole warm start dominated by weight load until
-  [blackhole-native-ptq.md](blackhole-native-ptq.md) lands `.ttq`).
+- [x] Verified on-disk trace snapshots pass perturbed-placement negative controls on `ttsim` and silicon, and cut
+  Qwen4 128k warm trace-build time from 148 s to 7.7 s.
 - [ ] [performance-scoreboard.md](../learnings/performance-scoreboard.md) and
   [performance-log.md](../learnings/performance-log.md) record the new startup, `#262`, `#281`, `#266`, and `#268`
   numbers, and completed items leave [roadmap.md](roadmap.md).

@@ -136,9 +136,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
   products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
   the block. One more cold start each way, on a quiet host.
-- [ ] **Trace snapshots on disk.** A trace holds absolute addresses, so a snapshot is valid only where weights, cache,
-  allocations, program-cache layout, firmware and grid all reproduce. Key it by a digest of the allocation log, refuse
-  any mismatch, and gate it with a perturbed placement.
+- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, and for generators other
+  than `TracedPipeline`.
 - [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.

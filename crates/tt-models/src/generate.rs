@@ -878,6 +878,13 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
         None
     }
 
+    /// What the model's trace snapshots are of (`burn_tt::snapshot`): its name and setup, and the files it
+    /// was loaded from. Everything about it that its traces follow from, but its code and its weights' places
+    /// on the card, must be in one of the two. `None`: it keeps none, and is built each time.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
     /// An empty cache of `max_len` positions, in the model's dtype.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Self::Cache;
 
@@ -1719,6 +1726,31 @@ impl Kept {
             at: [None; KEPT],
             now: None,
         }
+    }
+
+    /// Its copies' buffers, a boundary's after another's.
+    pub(crate) fn tensors(&self) -> impl Iterator<Item = &TtTensor> {
+        self.copies.iter().flatten()
+    }
+
+    /// [`Kept::new`] for `cache` over the buffers `of`, as [`Kept::tensors`] gave them, taken from its
+    /// front. `None` where there are too few.
+    pub(crate) fn over<B: Backend, C: FixedShapeCache<B>>(
+        cache: &C,
+        of: &mut impl Iterator<Item = TtTensor>,
+    ) -> Option<Self> {
+        let which = cache.running();
+        let mut copies = [(); KEPT].map(|()| Vec::new());
+        for c in &mut copies {
+            c.extend(of.by_ref().take(which.len()));
+        }
+        let whole = copies.iter().all(|c| c.len() == which.len());
+        whole.then_some(Self {
+            which,
+            copies,
+            at: [None; KEPT],
+            now: None,
+        })
     }
 
     /// The furthest position, at most `common` and a multiple of `chunk`, that the sequence can be

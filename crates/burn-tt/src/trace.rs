@@ -264,6 +264,8 @@ pub struct TracedInference {
     inputs: Vec<BufferId>,
     outputs: Vec<(BufferId, server::OutputKind, [usize; 2])>,
     _held: Vec<TtTensor>,
+    /// Of a trace put back from a snapshot: every buffer its build made (`crate::snapshot`).
+    _made: Option<std::sync::Arc<Vec<std::sync::Arc<crate::tensor::Buffer>>>>,
 }
 
 /// The keys of graphs ([`TracedInference::capture_donating_planned`]) whose capture was refused
@@ -781,9 +783,51 @@ impl TracedInference {
                 inputs: in_ids,
                 outputs: out_info,
                 _held: held,
+                _made: None,
             },
             first_outputs,
         )))
+    }
+
+    /// Its parts, for a snapshot (`crate::snapshot`): its inputs' tensors, and its outputs' with
+    /// how each is read.
+    pub(crate) fn parts(&self) -> (&[TtTensor], Vec<(server::OutputKind, &TtTensor)>) {
+        let (inputs, rest) = self._held.split_at(self.inputs.len());
+        let kinds = self.outputs.iter().map(|o| o.1);
+        (inputs, kinds.zip(rest).collect())
+    }
+
+    /// The trace [`Self::parts`] was of, put back on `device` as number `id`. `None` where a tensor has
+    /// no buffer.
+    pub(crate) fn from_parts(
+        device: TtDevice,
+        id: u64,
+        numerics: crate::Numerics,
+        inputs: Vec<TtTensor>,
+        outputs: Vec<(server::OutputKind, TtTensor)>,
+        made: std::sync::Arc<Vec<std::sync::Arc<crate::tensor::Buffer>>>,
+    ) -> Option<Self> {
+        let of = |t: &TtTensor| {
+            t.dram()
+                .map(|d| (d.buffer.id, [d.buffer.rows, d.buffer.cols]))
+        };
+        let ids = inputs.iter().map(|t| Some(of(t)?.0));
+        let ids = ids.collect::<Option<Vec<_>>>()?;
+        let outs = outputs.iter().map(|(kind, t)| {
+            let (id, dims) = of(t)?;
+            Some((id, *kind, dims))
+        });
+        let outs = outs.collect::<Option<Vec<_>>>()?;
+        let outputs = outputs.into_iter().map(|o| o.1);
+        Some(TracedInference {
+            device,
+            id,
+            numerics,
+            inputs: ids,
+            outputs: outs,
+            _held: inputs.into_iter().chain(outputs).collect(),
+            _made: Some(made),
+        })
     }
 
     /// The trace's number on its device (`burn-tt`'s, not its session's).
@@ -1060,6 +1104,28 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             plan_scope: 0,
             plan_name: None,
         })
+    }
+
+    /// The steps `traces`, put back from a snapshot (`crate::snapshot`) with the state they were
+    /// captured over.
+    pub fn with_traces(
+        mut self,
+        traces: impl IntoIterator<Item = (K, TracedInference)>,
+    ) -> Result<Self, TtError> {
+        for (key, trace) in traces {
+            if trace.device != self.device {
+                return Err(TtError::Device(format!(
+                    "the trace of {key:?} is on another device than its state"
+                )));
+            }
+            self.traces.insert(key, trace);
+        }
+        Ok(self)
+    }
+
+    /// Every step captured and its trace, in the order of their keys.
+    pub fn traces(&self) -> impl Iterator<Item = (&K, &TracedInference)> {
+        self.traces.iter()
     }
 
     /// Name what the steps belong to (a model), for the residency plans the device keeps for them:

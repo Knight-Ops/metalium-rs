@@ -51,6 +51,7 @@ mod registry;
 mod report;
 pub mod resident;
 mod server;
+pub mod snapshot;
 pub mod storage;
 mod tensor;
 mod topology;
@@ -112,9 +113,9 @@ pub use report::{
 };
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
-    BufferId, CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine,
-    MeshEngine, OutputKind, OutputPayload, PowArg, RowGroup, Serve, SessionBox, SessionSlot,
-    SortedBuffers, TraceRun,
+    BufferId, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, GenericTraceRun, InputPayload,
+    KmdEngine, MeshEngine, OutputKind, OutputPayload, PowArg, RowGroup, Serve, SessionBox,
+    SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
 pub use server::{one_card_unused, Zeros};

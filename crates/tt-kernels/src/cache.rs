@@ -47,10 +47,11 @@ pub const PRODUCT_SOURCE: &str = env!("TT_PRODUCT_SOURCE");
 /// already built are run). What changes the traces built beside a measured one (the cache's
 /// length, its chunks, the decode steps' lengths, the topology) stays a knob: whether a candidate
 /// fits a unit's program cache depends on them.
-const NOT_KNOBS: [&str; 24] = [
+const NOT_KNOBS: [&str; 25] = [
     "TT_CACHE",
     "TT_CACHE_DIR",
     "TT_BLOCK_CHOICES",
+    "TT_TRACE_SNAPSHOTS",
     "TT_SILICON_DEVICE",
     "TT_CARD_LOCK_CHILD",
     "TT_FORK_TIMEOUT_SECS",

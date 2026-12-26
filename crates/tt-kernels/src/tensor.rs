@@ -31,6 +31,7 @@ use tt_isa::dram::{Dram, DramChannel, DramRange, CHANNEL_BYTES};
 use tt_isa::format::TileFormat;
 use tt_isa::isa::Instruction;
 
+use crate::codec::{Reader, Writer};
 use crate::dm::DmError;
 use crate::matmul::{self, Fidelity, SrcRoute, Staging};
 use crate::runtime::RunError;
@@ -200,6 +201,42 @@ impl Placement {
         }
     }
 
+    /// Its bytes in a snapshot (`Session::take_snapshot`); [`Placement::read_from`] reads them back.
+    pub(crate) fn write_to(&self, w: &mut Writer) {
+        w.all(&self.channels, |w, c| w.u64(c.index().into()));
+        w.all(&self.base, |w, &b| w.u64(b));
+        w.u64(self.slots);
+        w.u64(self.slot_bytes);
+        w.len(self.tiles);
+        w.len(self.first);
+        w.flag(self.by_column.is_some());
+        self.by_column.iter().flatten().for_each(|&n| w.len(n));
+        w.flag(self.owned);
+        w.u64(self.serial);
+    }
+
+    /// What [`Placement::write_to`] wrote, its channels among `of`, the chip's.
+    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<Placement> {
+        Some(Placement {
+            channels: r.all(|r| {
+                let c = r.u64()?;
+                of.iter().copied().find(|k| u64::from(k.index()) == c)
+            })?,
+            base: r.all(Reader::u64)?,
+            slots: r.u64()?,
+            slot_bytes: r.u64()?,
+            tiles: r.size()?,
+            first: r.size()?,
+            by_column: match r.flag()? {
+                true => Some([r.size()?, r.size()?]),
+                false => None,
+            },
+            owned: r.flag()?,
+            serial: r.u64()?,
+        })
+        .filter(|p| p.base.len() == p.channels.len())
+    }
+
     pub(crate) fn tensor_ref(&self, ct: usize) -> TensorRef {
         let col_tiles = match self.by_column {
             Some([rows, cols]) => {
@@ -346,6 +383,37 @@ pub(crate) struct FreeSnapshot {
 }
 
 impl FreeSnapshot {
+    pub(crate) fn write_to(&self, w: &mut Writer) {
+        w.all(&self.channels, |w, c| w.u64(c.index().into()));
+        w.all(&self.free, |w, f| {
+            w.len(f.len());
+            for (&at, &len) in f {
+                w.u64(at);
+                w.u64(len);
+            }
+        });
+        w.u64(self.serial);
+    }
+
+    /// What [`FreeSnapshot::write_to`] wrote, for a chip of the channels `of`.
+    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<FreeSnapshot> {
+        let channels = r.all(Reader::u64)?;
+        let ours = of.iter().map(|c| u64::from(c.index()));
+        let free: Vec<BTreeMap<u64, u64>> =
+            r.all(|r| Some(r.all(|r| Some((r.u64()?, r.u64()?)))?.into_iter().collect()))?;
+        (channels.into_iter().eq(ours) && free.len() == of.len()).then_some(FreeSnapshot {
+            channels: of.to_vec(),
+            free,
+            serial: r.u64()?,
+        })
+    }
+
+    /// What was free then, a range a channel's run.
+    pub(crate) fn ranges(&self) -> Ranges {
+        let every = self.free.iter().enumerate();
+        Ranges::of(every.flat_map(|(c, f)| f.iter().map(move |(&at, &len)| (c, at, len))))
+    }
+
     /// Were all of `p`'s slots free then -- so allocated since, and nothing
     /// captured then can name them? A placement allocated after the snapshot was: what then
     /// occupied its slots was freed since, and a trace that named that had its free deferred
@@ -673,6 +741,29 @@ impl DramAlloc {
             used: pool.used,
             outlived,
         }
+    }
+
+    /// The chip's channels, in the order [`Range`]s number them.
+    pub(crate) fn channels(&self) -> &[DramChannel] {
+        &self.channels
+    }
+
+    /// Whether nothing of a capture, open or paused, is in it: its state is then its free lists and
+    /// where the next narrow grid starts ([`DramAlloc::set_state`]).
+    pub(crate) fn at_rest(&self) -> bool {
+        self.log.is_none() && self.pool.is_none() && self.keeping == 0
+    }
+
+    pub(crate) fn narrow_next(&self) -> usize {
+        self.narrow_next
+    }
+
+    /// Be the allocator that `free` and `narrow_next` were taken of, of this chip's channels: the
+    /// next allocations are what its would have been.
+    pub(crate) fn set_state(&mut self, free: FreeSnapshot, narrow_next: usize) {
+        debug_assert!(self.at_rest() && free.channels == self.channels);
+        (self.free, self.serial) = (free.free, free.serial);
+        self.narrow_next = narrow_next;
     }
 
     /// The chip's channel indices, by the channel numbers [`DramAlloc::take_pool`] gives.
@@ -1097,6 +1188,16 @@ impl Elem {
     pub const BF16: Elem = Elem::Packed(TileFormat::BF16);
 }
 
+/// The packed formats, as a snapshot numbers them ([`DramTensor::write_to`]).
+const PACKED: [TileFormat; 6] = [
+    TileFormat::FP32,
+    TileFormat::BF16,
+    TileFormat::FP16,
+    TileFormat::BFP8,
+    TileFormat::BFP4,
+    TileFormat::BFP2,
+];
+
 /// A `[rows, cols]` matrix of 32-bit datums in GDDR, tiled, FP32 unless
 /// [`DramTensor::elem`] says otherwise. See the module documentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1112,6 +1213,47 @@ pub struct DramTensor {
 }
 
 impl DramTensor {
+    /// Its shape, format, padding and place in a snapshot (`Session::take_snapshot`), not its values.
+    #[doc(hidden)]
+    pub fn write_to(&self, w: &mut Writer) {
+        w.len(self.rows);
+        w.len(self.cols);
+        match self.elem {
+            Elem::F32 => w.u64(0),
+            Elem::I32 => w.u64(1),
+            Elem::Bool => w.u64(2),
+            Elem::Packed(f) => {
+                let at = PACKED.iter().position(|&p| p == f);
+                w.len(3 + at.expect("every packed format is listed"));
+            }
+        }
+        w.flag(self.pad() == Pad::Zero);
+        self.placement.write_to(w);
+    }
+
+    /// What [`DramTensor::write_to`] wrote, on a chip of the channels `of`.
+    #[doc(hidden)]
+    pub fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<DramTensor> {
+        let (rows, cols) = (r.size()?, r.size()?);
+        let elem = match r.size()? {
+            0 => Elem::F32,
+            1 => Elem::I32,
+            2 => Elem::Bool,
+            n => Elem::Packed(*PACKED.get(n - 3)?),
+        };
+        let pad = std::cell::Cell::new(match r.flag()? {
+            true => Pad::Zero,
+            false => Pad::Undefined,
+        });
+        Some(DramTensor {
+            rows,
+            cols,
+            elem,
+            placement: Placement::read_from(r, of)?,
+            pad,
+        })
+    }
+
     /// What the padding holds.
     pub fn pad(&self) -> Pad {
         self.pad.get()

@@ -51,6 +51,9 @@ use crate::runtime::{self, Kernel, Resident, RoleImages, RunError, Schedule};
 use crate::tensor::{self, DramAlloc, DramTensor, Step, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
+mod snapshot;
+pub use snapshot::{Snapshot, SNAPSHOT_VERSION};
+
 /// Every baby RISC-V held in reset: what the cleanup write leaves behind, and
 /// the resting state between runs.
 ///

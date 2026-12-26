@@ -128,6 +128,53 @@ pub struct RoutePlan {
 }
 
 impl RoutePlan {
+    /// Its shape and tensors in a snapshot (`Session::take_snapshot`).
+    #[doc(hidden)]
+    pub fn write_to(&self, w: &mut crate::codec::Writer) {
+        let s = self.shape;
+        [s.tokens, s.k, s.experts].iter().for_each(|&n| w.len(n));
+        w.flag(s.unused == Unused::Skipped);
+        for t in [
+            &self.iota,
+            &self.sentinel,
+            &self.uncounted,
+            &self.page_iota,
+            &self.picks,
+            &self.empty,
+            &self.empty_row,
+        ] {
+            t.write_to(w);
+        }
+    }
+
+    /// What [`RoutePlan::write_to`] wrote, on a chip of the channels `of`.
+    #[doc(hidden)]
+    pub fn read_from(
+        r: &mut crate::codec::Reader,
+        of: &[tt_isa::dram::DramChannel],
+    ) -> Option<RoutePlan> {
+        let shape = RouteShape {
+            tokens: r.size()?,
+            k: r.size()?,
+            experts: r.size()?,
+            unused: match r.flag()? {
+                true => Unused::Skipped,
+                false => Unused::ZeroBlock,
+            },
+        };
+        let mut next = || DramTensor::read_from(r, of);
+        Some(RoutePlan {
+            shape,
+            iota: next()?,
+            sentinel: next()?,
+            uncounted: next()?,
+            page_iota: next()?,
+            picks: next()?,
+            empty: next()?,
+            empty_row: next()?,
+        })
+    }
+
     fn tensors(self) -> [DramTensor; 7] {
         [
             self.iota,

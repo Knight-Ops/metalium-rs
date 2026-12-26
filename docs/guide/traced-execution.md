@@ -205,6 +205,7 @@ nothing. A missing, unreadable or outdated file is a miss, never an error; delet
 | `blocks/<fp>.tsv` | the block chosen for each measured product, and one-row tile choices | this build's kernel sources, the firmware images, every `TT_*` knob |
 | `shortlists/<fp>.tsv` | each product's fastest candidates and times | the same, but only the sources that make a product's programs |
 | `plans/<fp>/<name>.plan`, `.none` | L1 residency plans; `.none` where planning found nothing | as `blocks`; the name is the caller's graph and session settings |
+| `snapshots/<setup>.traces` | a whole build, off by default ([below](#trace-snapshots)) | the program's name, the device, the model with its configuration, and the shapes |
 
 - A stale entry can cost speed or a capture, never bits. Block candidates are bit-equivalent, and a plan is checked op
   by op and replaced if it is another graph's.
@@ -212,13 +213,41 @@ nothing. A missing, unreadable or outdated file is a miss, never an error; delet
   is chosen; otherwise the product is searched in full.
 - Changing any `TT_*` variable, even a probe, starts a new `blocks` file. The exceptions are listed in `cache.rs`
   (`NOT_KNOBS`).
-- Old files are never removed.
+- Old files are never removed, but for a snapshot, which takes the place of its setup's last one.
 - `TT_BLOCK_CHOICES=<file>` pins one choice file. **Use it for A/B runs:** two measurements can pick different,
   equally fast blocks, which changes the traces under test. A bench's `BENCH` line names its file (`block_cache`), and
   `cargo xtask bench-diff` lists pairs whose files differ.
 
 A warm start therefore still loads the weights, warms up and captures each trace once. Candidates are timed by the host's
 clock, so a cold start on a busy host is slower and settles ties differently.
+
+### Trace snapshots
+
+With `TT_TRACE_SNAPSHOTS=1` a layer pipeline's build (`TracedPipeline`) is kept on disk, a file a card, and the next
+process puts it back in place of warming up and capturing. It still loads the weights. A model takes part by naming what
+it is and what it was loaded from (`FixedShapeDecoder::snapshot_identity`; Qwen4 does).
+
+A stored trace names its operands, programs and stream by address, so a snapshot is of the build, not of a trace:
+
+- **Before the build** the state is recorded (`Session::snapshot_state`, `burn_tt::snapshot::Point`): the free GDDR, the
+  session's settings and own tensors, and every buffer's number, shape and place, with sums of three of its tiles.
+- **After it** everything added is kept: the traces, the program caches, the allocator, the buffers' table, and the
+  contents of all GDDR allocated since but the traces' shared working memory. Blocks of zeros take no room in the file.
+- **The next process** compares its own state with the recorded one, byte for byte, and then becomes what the build left.
+  Prompts, later captures (a sampler's) and kept conversations go on from there as after the build.
+
+**A snapshot is used only where all of this is equal:** the program's own bytes, every knob, the model's files (path,
+size, time), the state above. Otherwise one line says why, the build runs as usual, and its snapshot replaces the old
+one. So the first start after any rebuild of the program is a full build. A damaged file is refused by its checksums.
+
+What it does not check: weights whose files kept their size and time but not their contents, beyond the three tiles a
+buffer.
+
+What cannot be kept is said, and that build is only not kept: traces that exchange with the other card or move host
+memory, weights held as two halves, a buffer of before the build that was freed during it, and the profile mode.
+
+A start that keeps its build holds the file's bytes in host memory until they are written. The file is written in the
+background; a process that ends first leaves the old one (`burn_tt::snapshot::wait`).
 
 ### Changing the build path
 
@@ -233,6 +262,7 @@ All variables: [configuration](configuration.md). For traces:
 | Variable | Effect |
 |---|---|
 | `TT_CACHE_DIR`, `TT_CACHE=0`, `TT_BLOCK_CHOICES=<file>` | the caches above |
+| `TT_TRACE_SNAPSHOTS=1` | builds kept on disk and put back |
 | `TT_CAPTURE_REUSE=1`, `TT_CHUNK_REUSE=0` | intermediates' GDDR reused inside captures; off for prefill chunks |
 | `TT_SCRATCH_SHARING=0` | traces no longer share their working GDDR |
 | `TT_RESIDENCY=0` | no plan pass and no L1 residency: one capture a trace |
@@ -264,6 +294,7 @@ All variables: [configuration](configuration.md). For traces:
 | `step391_segmented_streams`, `step430_loop_record`, `step307_trace_store_dma` | pieces, `LOOP`, the DMA store |
 | `step176_barrier_participants`, `step235_barrier_pruning` | barriers |
 | `step219_residency_decode`, `step245_measured_block` | plans and choices, kept ones included |
+| `step471_trace_snapshot`, `step388_layer_pipeline` | a build put back in another process, and refused where anything differs |
 | `step448_shared_scratch` | working GDDR shared between traces |
 | `step471_copies_in_one_op` | states kept and put back in one op |
 | `step421_traced_bf16_outputs` | BF16 outputs |

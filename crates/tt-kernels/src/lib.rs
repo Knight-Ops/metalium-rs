@@ -29,6 +29,8 @@ pub mod causal_conv;
 pub mod channel;
 pub mod chosen_attention;
 pub mod code;
+#[doc(hidden)]
+pub mod codec;
 pub mod datapath;
 pub mod delta_blocks;
 pub mod delta_rule;
@@ -67,6 +69,7 @@ pub mod startup;
 pub mod tensor;
 pub mod tile_op;
 pub mod trace;
+pub mod trace_snapshot;
 pub mod wide_top_k;
 
 mod local_movement;
