@@ -26,6 +26,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
 | [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
 | [Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept](#muse-glimmer-15-a-chunks-exponentials-on-the-pack-role-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 23.72 -> 20.32 ms; drafted rounds got slower by it and keep the math role's |
 | [Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept](#muse-glimmer-15-bounded-attentions-unpacks-aimed-by-counters-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 26.02 -> 23.72 ms, a drafted round there 1,202 -> 1,185 us |
@@ -445,6 +446,27 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server (2026-12-26, cards 0 and 1)
+
+`3bf850aa` on main `85054039`, performance contract, four slots at 262,144 positions, no drafting. The traffic of the section below (`tt-serve-soak`, six clients, conversations growing to
+87,283 tokens, the same seed) against that run's first ten minutes, one run an arm. Each client asks again as soon as it is answered, so an arm that answers sooner is asked more.
+
+| first ten minutes | a conversation a slot | and in the host's memory (`1798245033`) |
+|---|--:|--:|
+| Follow-ups answered | 15 | **26** |
+| A follow-up's first text, median, minutes 0-5 / 5-10 | 98.6 / 101.7 s | **70.1 / 33.1** |
+| Tokens written a second, the same | 6.5 / 4.9 | 6.9 / **12.1** |
+
+Of the 1,270,275 prompt tokens of the whole run, **632,640 were not read again** (0 of 2,530,459 before): every follow-up went on from its conversation, up to where the last turn's prompt ended.
+79 requests, no failure, no hang; the server ended in 10 s on SIGTERM. Room for 460,800 tokens in a quarter of the host's available memory.
+
+**What a request waits for now is its turn**, not its reading: prompts of about 160 tokens took 0.4 s alone and up to 70 s beside long ones. One staging cache reads the prompts, first come first served.
+
+**Bit for bit** (`step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s`, `1798243700`, four layers): a prompt of 3,840 tokens brought back after its slot and the staging cache
+went to another gives the logits of reading the whole again, with one slot and with two, in 5.7 and 10.8 ms. The control, the same tail without bringing it back: PCC 0.993965.
+
+The start took 1,041 s, 454 s the run before; other sessions were building on the host, and the two were not run apart.
 
 ## Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server (2026-12-25, cards 0 and 1)
 
