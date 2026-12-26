@@ -140,7 +140,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   the block. One more cold start each way, on a quiet host.
 - [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, once served
   models have started from them for a while.
-- [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
+- [ ] Programs that do not have to be put back when traces alternate. The list of copies is stored on the card; the
+  copies themselves remain.
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.
 - [ ] Trace size: 1.5 GB for the 1.7B, against tt-metal's 56-70 MB for an 8B. Programs that do not grow with length, and

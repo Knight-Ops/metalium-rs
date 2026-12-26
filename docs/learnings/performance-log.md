@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
 | [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
 | [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
 | [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
@@ -354,6 +355,25 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A trace keeps the list that puts its first programs back (2026-12-26, cards 0 and 1)
+
+A trace whose programs outgrow the 245.8 KB cache of a unit ends with its last ones there, so each replay first puts back those it
+starts with. The host sent those copies, 32 bytes each, before it started the replay: 10,184 for a Glimmer drafting round of four layers
+on card 0 (10.4 MB over 59 units), ~1 ms with the card idle. The list now lies in GDDR beside the program store and a replay queues
+one `CALL` a unit. Performance contract, release, four slots of 8,192 positions, medians of 64 rounds, one run an arm:
+
+| a round of 8 tokens a slot, greedy | host's copies | stored list |
+|---|--:|--:|
+| 4 layers, half the model on card 0 | 24.985 ms (`1798290778`) | **23.120 ms** (`1798297564`) |
+| 4 layers, two cards | 26.161 ms (`1798291531`) | **24.456 ms** (`1798298756`) |
+| 52 layers, two cards | 82.198 ms (`1798303983`) | **80.344 ms** (`1798300557`) |
+
+- The saving does not grow with the layers: what is put back is one cache of programs a unit at most.
+- A chunk of 960 rows did not change (386.8 and 387.3 ms at 52 layers).
+- The measured branch also held the drafting rounds and #300, in both arms; the 52-layer runs differ from each other in the unused
+  window mode of the link too, off in that run.
+- Gate: `step354_program_segments` and `step226_paged_programs` (14 tests, card 0, `1798297652`); the first counts the replays that called the stored list.
 
 ## Two servers' starts from saved traces, weights packed by the strip (2026-12-26, cards 0 and 1)
 
