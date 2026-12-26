@@ -28,6 +28,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
 | [Muse Glimmer 1.5 guesses its tokens](#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1) | 2026-12-26 | a round of 8 for four users 81.4 ms, 3.66 tokens a slot, against 57.1 ms a step; at 262,144 positions 102.7 ms against 73.9; 30 minutes of its server |
+| [Muse Glimmer 1.5: a full prompt is handed to its slot in 0.1 s](#muse-glimmer-15-a-full-prompt-is-handed-to-its-slot-in-01-s-2026-12-26-cards-0-and-1) | 2026-12-26 | four commits at 263,033 positions 9.9 -> 0.25 s: rings put on the cards by the build, the host's copy made as the prompt is read, one op a copy |
 | [Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one](#muse-glimmer-15-a-short-prompt-goes-ahead-of-the-rest-of-a-long-one-2026-12-26-cards-0-and-1) | 2026-12-26 | under 960 tokens to read, the first token after 1.1 s median, not 26.2; over 8,000, ~99 s, not ~61 |
 | [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
 | [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
@@ -618,6 +619,28 @@ pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argm
     that made a sequence's columns apart and joined them made the round slower (39.09 ms, `1798166815`). By the profile
     `1798168901` the bias still takes ~2.5 ms. A row that is the left operand is expanded first (0.3 ms of those), so
     the table is on the left since; that was not timed.
+
+## Muse Glimmer 1.5: a full prompt is handed to its slot in 0.1 s (2026-12-26, cards 0 and 1)
+
+What nobody gets a token in, between the last chunk of a prompt and the next pass. Four slots of 263,033 positions, rounds of 8, performance
+contract, no saved traces, one run each; four commits, a slot each, after one prompt that fills them.
+
+| | before (`1798259443`) | after (`1798286216`) |
+|---|--:|--:|
+| four commits | 9,874 ms | **248 ms** (87.8, 57.0, 51.9, 51.0) |
+| the prompt | 262,280 tokens in 167.2 s | 261,970 in 167.4 s |
+| a round, every slot full | 102.65 ms | 102.84 ms |
+| GDDR free a card once a request has been served, on the fullest channel | 0.588 GB, 0.016 GB (`1798279222`) | 0.589, 0.016 |
+
+- **7.1 s of it, once a build** (`1798282946`, by stage): the rings each slot's prompt leaves behind are made as zeros, which stay on the host
+  until something reads them. The first commit put 384 MB on each card, 3.5 s a card one after the other. The build does it now. A build kept as
+  saved traces already had them (`1798279222`, `1798281106`: the first commit 134 and 84 ms).
+- **The copy to the host's memory** is made a chunk at a time as the prompt is read (`PrefixStore::begin`), not all at its end. The chunks take
+  no longer for it.
+- **The copy to a slot** is one op a card for the caches and one for the rings, not one for each tensor (202 a card): 51 to 61 ms
+  until both are queued. That is the host laying them out: dummy cards, which move nothing, take 55 (plan `1798285049`).
+
+The server of `1798260562`, built without saved traces, shows the first at its first request: 239 ms a token over 33, 24 in the next.
 
 ## Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one (2026-12-26, cards 0 and 1)
 
