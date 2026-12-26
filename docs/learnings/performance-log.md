@@ -374,7 +374,7 @@ chunk 33.107 to 33.210 ms, step 6.550 to 6.564 ms (`1798255534`, `1798255729`, `
 - `glimmer_half_layers` failed twice after a gate that leaves scopes open (`1798240502`, `1798246817`): `DOMAIN` in
   `resident row select` on tiles (11..14, 10). It was not seen on main in one run (`1798241462`).
 - **Cause, by experiment:** with 14 scopes put on tile (3, 4) alone and the emptying off, it failed the same way
-  (`1798255437`); with the emptying off and one scope left there it passed (`1798254371`); with the emptying on and 14
+  (`1798255437`); with the emptying off and none there it passed (`1798254371`); with the emptying on and 14
   scopes put there first it passed three times of three (the runs above).
 - **What a depth does** to a remainder of 2,048 values (`1798253750`): an integer one is right up to 12, all wrong without
   an error at 13 and 14, refused at 15; a float one is wrong only at 15.
