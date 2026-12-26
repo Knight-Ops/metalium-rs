@@ -5,7 +5,8 @@
 //! is). [`Point::restore`] gives back the tensors and traces the last build saved there, where this process
 //! is as that one was: the same program, knobs, model files and state on the card
 //! (`tt_kernels::trace_snapshot`, `Session::put_snapshot`). Otherwise the caller builds as it would have, and
-//! [`Point::save`] keeps what it built, in the last one's place. Off unless `TT_TRACE_SNAPSHOTS=1`.
+//! [`Point::save`] keeps what it built, in the last one's place. Off unless the program turns them on
+//! ([`on_by_default`]) or `TT_TRACE_SNAPSHOTS=1`.
 //!
 //! What a restored build is not: the model's own tensors that the build's warm-ups made on the card (a
 //! constant uploaded at its first use) are there, since the traces read them, but the model does not know
@@ -22,6 +23,7 @@ use std::thread::JoinHandle;
 use burn_backend::{BoolStore, DType, Shape, TensorMetadata};
 use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
+pub use tt_kernels::trace_snapshot::{on_by_default, prune};
 
 use crate::mesh_pair::{on_pair, PairPart, PairTrace};
 use crate::server::{self, BufferId, OutputKind};
@@ -118,7 +120,7 @@ pub fn restored() -> usize {
     RESTORED.load(Ordering::Relaxed)
 }
 
-/// Whether snapshots are made and used (`TT_TRACE_SNAPSHOTS`).
+/// Whether snapshots are made and used (`TT_TRACE_SNAPSHOTS`, [`on_by_default`]).
 pub fn enabled() -> bool {
     trace_snapshot::enabled()
 }

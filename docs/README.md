@@ -65,7 +65,7 @@ listed in [tt-models](../crates/tt-models/README.md).
 ## Plans and proposals
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
-- [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang, `profile` firmware headroom, and on-disk trace snapshots.
+- [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang and `profile` firmware headroom.
 - [configurable-multi-card.md](plans/configurable-multi-card.md): Phase 2 — ring-based N-card extension point, configurable 1- and 2-card layouts, and cross-model generalization.
 - [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): Phase 3 — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption, BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq`).
 - [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, active model polish, and `session.rs` cleanup.

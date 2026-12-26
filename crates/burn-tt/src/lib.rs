@@ -134,6 +134,7 @@ pub use trace::{
     TracedTrainingStep,
 };
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
+pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]

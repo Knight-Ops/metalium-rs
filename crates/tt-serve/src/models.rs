@@ -269,7 +269,7 @@ fn keep_on_host(
     keep: impl FnOnce(u64) -> Result<usize, GenerateError>,
     config: &EngineConfig,
 ) -> usize {
-    let quarter = || tt_models::qwen4::ple::available_memory().unwrap_or(0) / 4;
+    let quarter = || burn_tt::available_memory().unwrap_or(0) / 4;
     keep(config.keep_host.unwrap_or_else(quarter)).unwrap_or_else(|e| {
         eprintln!("tt-serve: no earlier conversations are kept in the host's memory: {e}");
         0

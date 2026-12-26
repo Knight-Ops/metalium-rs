@@ -25,8 +25,7 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 In execution order:
 
 1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`, `#194`),
-   the `#266` multicast hang (unblocking `#268` and Glimmer drafting), `profile` firmware headroom, and on-disk trace
-   snapshots.
+   the `#266` multicast hang (unblocking `#268` and Glimmer drafting) and `profile` firmware headroom.
 2. [configurable-multi-card.md](configurable-multi-card.md) — ring-only N-card extension point, `mesh_group` and
    `LayoutSpec` (1- and 2-card configurable now; 4-card gated on `ttsim-x4`), and cross-model runtime generalization.
 3. [blackhole-native-ptq.md](blackhole-native-ptq.md) — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption,
@@ -135,15 +134,14 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
   products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
   the block. One more cold start each way, on a quiet host.
-- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, once served
-  models have started from them for a while.
+- [ ] Trace snapshots of the tensor-parallel device (`burn_tt::tp`), if a served model uses it: its engine's table of split
+  and pending buffers kept beside both cards' halves.
 - [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.
 - [ ] Trace size: 1.5 GB for the 1.7B, against tt-metal's 56-70 MB for an 8B. Programs that do not grow with length, and
   entries shared across units.
 - [ ] The timing of block choices from the card's stamps: a loaded host can change a choice made by its clock.
-- [ ] Old files removed from the cache root.
 
 ## Two cards
 
