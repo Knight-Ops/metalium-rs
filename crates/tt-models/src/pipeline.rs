@@ -20,10 +20,11 @@ use crate::generate::{
     check_request, check_sampler, choose_among, choose_on_host, chunk_inputs,
     clear_unprotected_programs, float, float_input, greedy, host_rows, host_tensor, ids, index,
     input, keeps, logits, noted, padded, schedule_from, sequence, token, try_read,
-    with_chunk_reuse, CatchUp, Chunk, Draws, FixedShapeCache, FixedShapeDecoder, GenerateError,
-    Generation, Kept, Key, SampledChoices, Sampler, Shapes, Tokens, TracedBackend,
+    with_chunk_reuse, CatchUp, Choices, Chunk, Draws, FixedShapeCache, FixedShapeDecoder,
+    GenerateError, Generation, Kept, Key, SampledChoices, Sampler, Shapes, Tokens, TracedBackend,
 };
 use crate::saved::{self, PageShapes, Saved};
+use crate::speculative::{accept, Rounds};
 
 /// One stage of one chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -374,14 +375,6 @@ fn one(x: usize) -> Option<InputPayload> {
     Some(InputPayload::Bits(vec![x as u32]))
 }
 
-/// What a round's choices are made from.
-enum Picked {
-    /// Every row's logits, end to end.
-    Logits(Vec<f32>),
-    /// Every row's greedy token.
-    Tokens(Vec<u32>),
-}
-
 /// `sampler`'s token from one row's logits read back: a model that guesses chooses every token so
 /// ([`choose_on_host`]), since a round has up to a choice a row, each a pass of its own on the card
 /// (~10 ms at 248,320 tokens), and one read brings them all.
@@ -490,7 +483,7 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// Earlier sequences ([`Self::keep_sequences`]).
     saved: RefCell<Saved>,
     /// The rounds run and the tokens they chose.
-    rounds: Cell<(u64, u64)>,
+    rounds: Cell<Rounds>,
 }
 
 impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> {
@@ -593,7 +586,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             times: RefCell::new(Vec::new()),
             choices: SampledChoices::new(),
             saved: RefCell::default(),
-            rounds: Cell::new((0, 0)),
+            rounds: Cell::default(),
         })
     }
 
@@ -603,7 +596,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     }
 
     /// The rounds run so far and the tokens they chose, those the caller did not ask for included.
-    pub fn rounds(&self) -> (u64, u64) {
+    pub fn rounds(&self) -> Rounds {
         self.rounds.get()
     }
 
@@ -976,32 +969,25 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         draws: &mut Draws,
     ) -> Result<Vec<i32>, GenerateError> {
         let t = tokens.len();
-        let picked = match sampler.draws() {
-            true => Picked::Logits(logits(out)?),
+        let (greedy, logits) = match sampler.draws() {
+            true => (Vec::new(), vec![logits(out)?]),
             false => match out.into_iter().next() {
-                Some(OutputPayload::Bits(v)) if v.len() == t => Picked::Tokens(v),
+                Some(OutputPayload::Bits(v)) if v.len() == t => {
+                    (v.into_iter().map(|x| x as i32).collect(), Vec::new())
+                }
                 _ => return Err(GenerateError::Refused(format!("not a round's {t} choices"))),
             },
         };
-        let mut next = Vec::with_capacity(t);
-        for row in 0..t {
-            next.push(match &picked {
-                Picked::Logits(all) => {
-                    let vocab = all.len() / t;
-                    let of = &all[row * vocab..(row + 1) * vocab];
-                    choose_on_host(&[of], sampler, draws.uniform()) as i32
-                }
-                Picked::Tokens(v) => v[row] as i32,
-            });
-            if tokens.get(row + 1) != next.last() {
-                break;
-            }
-        }
+        let of = Choices {
+            greedy,
+            logits,
+            rows: t,
+        };
+        let next = accept(&tokens[1..], |row| of.choose(row, sampler, draws));
         let mut history = self.sequences[lane].history.lock().unwrap();
         history.extend(&tokens[..next.len()]);
         if t > 1 {
-            let (rounds, chosen) = self.rounds.get();
-            self.rounds.set((rounds + 1, chosen + next.len() as u64));
+            self.rounds.set(self.rounds.get().and(next.len()));
         }
         Ok(next)
     }

@@ -38,7 +38,7 @@ SHA-256 and land in `vendor/weights/<name>/`, which is not committed. `load::set
 | `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)) |
 | `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's halves on two cards ([guide](../../docs/guide/multi-card.md)) |
 | `batched` | `TracedBatch`: one step for up to 32 sequences |
-| `speculative` | Greedy speculative decoding for any `Verifier` and `Drafter` |
+| `speculative` | The rule every decoder of guessed tokens accepts by (`accept`), and greedy speculative decoding for any `Verifier` and `Drafter` |
 | `prefix_store`, `saved` | Earlier prompts kept on the card and in the host's memory |
 | `prompt_sets` | Prompts with the reference's continuations and top-5 logits, and `agreement` |
 

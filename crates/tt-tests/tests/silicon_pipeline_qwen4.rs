@@ -176,8 +176,8 @@ fn rounds_choose_as_when_given(
             for i in 0..new - 1 {
                 let (fed, at, before) = (out[i], p.len() + i, g.rounds());
                 out.push(g.decode_token_with(fed, at, sampler, &mut draws).unwrap());
-                if g.rounds().0 > before.0 {
-                    let chosen = (g.rounds().1 - before.1) as usize;
+                if g.rounds().rounds > before.rounds {
+                    let chosen = (g.rounds().tokens - before.tokens) as usize;
                     rounds.push((at, chosen.min(new - 1 - i)));
                 }
             }
