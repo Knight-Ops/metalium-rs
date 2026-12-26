@@ -226,6 +226,49 @@ fn the_first_layers_on_one_card_are_burn_flex_s() {
     });
 }
 
+/// Shard 0's traced logits after a prompt chunk and six steps, four layers, with the chunk's products
+/// as weight streams (`tt_kernels::matmul::weight_stream`) and as blocked ones: the same bits. One
+/// card, so not the model's answer (`glimmer::sharded::Echo`), but every product of a chunk.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::a_chunk_s"
+)]
+fn a_chunk_s_streamed_products_keep_every_logit() {
+    use tt_kernels::matmul::weight_stream::built;
+    // Each arm is a process: the switch is read as its session opens, the logits left in a file.
+    let arm = |stream: bool| {
+        let at = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("step398-{}-{stream}", std::process::id()));
+        std::env::set_var("TT_WEIGHT_STREAM", if stream { "1" } else { "0" });
+        with_device(whole_grid(), |d| {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let weights = Checkpoint::muse_glimmer_1_5(4).unwrap();
+            let storage = card_storage();
+            let model = ShardedGlimmer::<Tt>::lone(&MUSE_GLIMMER_1_5, 4, &weights, &storage, &d, 2);
+            let plan = Plan::for_context(POSITIONS, 1, &[CHUNK]);
+            let got = traced(&model, &plan, CASES[0].prompt);
+            println!("STREAMS {stream}: {} products built", built());
+            // Four products a layer, or none.
+            assert!(if stream { built() >= 16 } else { built() == 0 });
+            let bytes: Vec<u8> = got.concat().iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(&at, bytes).unwrap();
+        });
+        let bytes = std::fs::read(&at).unwrap();
+        std::fs::remove_file(&at).unwrap();
+        let bits = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        bytes.chunks_exact(4).map(bits).collect::<Vec<u32>>()
+    };
+    let (want, got) = (arm(false), arm(true));
+    std::env::remove_var("TT_WEIGHT_STREAM");
+    assert_eq!(want.len(), got.len());
+    assert!(want.iter().all(|&x| f32::from_bits(x).is_finite()));
+    let first = &want[..want.len() / (FORCED.len() + 1)];
+    assert!(first.iter().any(|x| x != &first[0]), "logits of one value");
+    let differ = want.iter().zip(&got).filter(|(x, y)| x != y).count();
+    assert_eq!(differ, 0, "of {} logits", want.len());
+}
+
 /// The first four layers with a half on each card, eagerly and by their traces: what
 /// [`the_first_layers_on_one_card_are_burn_flex_s`] leaves out is the exchange, and the captures.
 #[test]
@@ -314,6 +357,7 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
         }
         assert!(least >= PCC, "{least}");
         goes_on_from_a_slot(&model, &plan, &prompt, &want);
+        goes_on_from_the_host(&model, &plan, &prompt);
     });
 }
 
@@ -377,4 +421,131 @@ fn goes_on_from_a_slot(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32], 
     let [dropped, control] = [held, prompt.len()].map(|h| pearson(&again(h), &want[0]));
     println!("gone on from its prompt alone at {at}: {dropped:.6}; by its own rings {control:.6}");
     assert!(dropped >= PCC && control < dropped, "{dropped} {control}");
+}
+
+/// A conversation whose slot and staging cache were both given to another, gone on from by what the
+/// host's memory kept of it: the logits of its next prompt are, bit for bit, those of reading it whole,
+/// for one slot and for several, and only its last chunk is read again. The controls: the same tail read
+/// after the other conversation, and a store with no room, which recalls nothing.
+fn goes_on_from_the_host(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32]) {
+    for slots in [1, 2] {
+        let plan = Plan {
+            slots,
+            ..plan.clone()
+        };
+        let g = Traced::new(model, &plan).unwrap();
+        let read = |prompt: &[i32], from: usize| {
+            let mut last = Vec::new();
+            for (i, chunk) in prompt[from..].chunks(CHUNK).enumerate() {
+                last = g.chunk_logits(chunk, from + i * CHUNK).unwrap();
+            }
+            last
+        };
+        let next = [prompt, &FORCED, &prompt[..CHUNK / 2]].concat();
+        let mut other = next.clone();
+        other.reverse();
+        let whole = read(&next, 0);
+
+        assert_eq!(g.keep_on_host(0).unwrap(), 0);
+        read(prompt, 0);
+        g.commit(0, prompt.len()).unwrap();
+        assert_eq!(g.recalls(&next, next.len() - 1), 0);
+
+        assert!(g.keep_on_host(8 << 30).unwrap() >= plan.max_len);
+        read(prompt, 0);
+        g.commit(0, prompt.len()).unwrap();
+        // A reply, which goes round the rings of the slot, and with one slot of the staging cache too.
+        for (i, &token) in FORCED.iter().enumerate() {
+            let (mut tokens, mut positions) = (vec![0; slots], vec![0; slots]);
+            (tokens[0], positions[0]) = (token, prompt.len() + i);
+            g.step_logits(&tokens, &positions).unwrap();
+        }
+        for slot in 0..slots {
+            read(&other, 0);
+            g.commit(slot, other.len()).unwrap();
+        }
+        let at = prompt.len() / CHUNK * CHUNK;
+        let control = read(&next, at);
+        assert_eq!(g.recalls(&next, next.len() - 1), at);
+        // One that parts from it earlier has no rings to go on from.
+        assert_eq!(g.recalls(&next, at - 1), 0);
+        let t0 = std::time::Instant::now();
+        assert_eq!(g.recall(&next, next.len() - 1).unwrap(), at);
+        let took = t0.elapsed();
+        let again = read(&next, at);
+        println!(
+            "{slots} slots, gone on from the host's memory at {at} in {took:?}: PCC {:.6}, the control {:.6}",
+            pearson(&again, &whole),
+            pearson(&control, &whole)
+        );
+        assert!(again == whole, "not the bits of reading it whole");
+        assert!(control != whole, "the control");
+    }
+}
+
+/// A prompt set aside in its slot after three chunks ([`Traced::park`]), past the window's ring, while
+/// others are read and every slot is stepped, its own idle: brought back, the rest of it gives the logits
+/// of reading it in one go, bit for bit. The control: the slot of the other prompt brought back.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::a_prompt_set_aside"
+)]
+fn a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards() {
+    let words = CASES.iter().flat_map(|c| c.prompt.iter().copied());
+    let words: Vec<i32> = words.collect();
+    let prompt: Vec<i32> = (0..5 * CHUNK + 300)
+        .map(|i| words[(i + i / 700) % words.len()])
+        .collect();
+    let mut other = prompt[..4 * CHUNK + 100].to_vec();
+    other.reverse();
+    let plan = Plan {
+        slots: 3,
+        ..Plan::for_context(17_280, 1, &[CHUNK])
+    };
+    with_mesh_pair(whole_grid(), |devices| {
+        for d in devices {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+        }
+        let weights = Checkpoint::muse_glimmer_1_5(4).unwrap();
+        let model = ShardedGlimmer::<Tt>::new(
+            &MUSE_GLIMMER_1_5,
+            4,
+            &weights,
+            &card_storage(),
+            &devices,
+            std::sync::Arc::new(Ethernet),
+        );
+        let g = Traced::new(&model, &plan).unwrap();
+        let read = |prompt: &[i32], from: usize| {
+            let mut last = Vec::new();
+            for (i, chunk) in prompt[from..].chunks(CHUNK).enumerate() {
+                last = g.chunk_logits(chunk, from + i * CHUNK).unwrap();
+            }
+            last
+        };
+        let whole = read(&prompt, 0);
+        for at in [CHUNK, 4 * CHUNK] {
+            read(&prompt[..at], 0);
+            g.park(1, at).unwrap();
+            read(&other, 0);
+            g.commit(2, other.len()).unwrap();
+            for i in 0..8 {
+                g.step_logits(&[7, 0, 9], &[i, at, other.len() + i])
+                    .unwrap();
+            }
+            let back = |slot: usize| {
+                g.reload(slot, at, at).unwrap();
+                read(&prompt, at)
+            };
+            let (control, got) = (back(2), back(1));
+            println!(
+                "set aside at {at}: PCC {:.6}, the control {:.6}",
+                pearson(&got, &whole),
+                pearson(&control, &whole)
+            );
+            assert!(got == whole, "not the bits of reading it in one go");
+            assert!(control != whole, "the control");
+        }
+    });
 }

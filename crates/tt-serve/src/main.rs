@@ -53,7 +53,7 @@ OPTIONS:
                        one; one request at a time and not `tp:`)
   --keep-host <GB>     the host's memory for them as well, taken as they come: what the cards have no more
                        room for comes back from there instead of being read again (default: a quarter
-                       of what is available at the start; 0: none; not `tp:`, nor muse-glimmer)
+                       of what is available at the start; 0: none; not `tp:`, but for muse-glimmer)
   --guess <on|off>     guess tokens with the model's own layer for it and check them several at a
                        time: the model's own choices in fewer passes, for 2 GB more on one card
                        (qwen4's default; only qwen4)

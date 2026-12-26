@@ -4,25 +4,32 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
-use rayon::prelude::*;
+use burn_tt::storage::RowSource;
 
 use super::sharded::Weights;
 use super::{GlimmerConfig, MUSE_GLIMMER_1_5, MUSE_GLIMMER_1_5_FILES};
 use crate::load::{weights_files, LoadError};
 
-/// Input rows transposed together: a run of the file's columns read once for all of them.
-const ROWS: usize = 32;
-
+#[derive(Clone)]
 struct Entry {
     file: usize,
     offset: usize,
     shape: Vec<usize>,
 }
 
+impl Entry {
+    /// Its BF16 words, little-endian.
+    fn words<'a>(&self, maps: &'a [memmap2::Mmap]) -> &'a [u8] {
+        let bytes = 2 * self.shape.iter().product::<usize>();
+        &maps[self.file][self.offset..self.offset + bytes]
+    }
+}
+
 /// The text model's tensors of a checkpoint, by name without `model.language_model.` and `.weight`.
 pub struct Checkpoint {
-    maps: Vec<memmap2::Mmap>,
+    maps: Arc<Vec<memmap2::Mmap>>,
     entries: HashMap<String, Entry>,
 }
 
@@ -104,6 +111,7 @@ impl Checkpoint {
             }
         }
         if problems.is_empty() {
+            let maps = Arc::new(maps);
             Ok(Self { maps, entries })
         } else {
             Err(LoadError::Mismatch(problems))
@@ -115,52 +123,139 @@ impl Checkpoint {
         let files = weights_files("muse-glimmer-1.5", &MUSE_GLIMMER_1_5_FILES);
         Self::open(&files, &MUSE_GLIMMER_1_5, depth)
     }
-
-    /// A tensor's BF16 words, little-endian, and its shape.
-    fn words(&self, name: &str) -> (&[u8], &[usize]) {
-        let e = &self.entries[name];
-        let bytes = 2 * e.shape.iter().product::<usize>();
-        (&self.maps[e.file][e.offset..e.offset + bytes], &e.shape)
-    }
 }
 
 fn widen(words: &[u8], i: usize) -> f32 {
     f32::from_bits((u16::from_le_bytes([words[2 * i], words[2 * i + 1]]) as u32) << 16)
 }
 
-impl Weights for Checkpoint {
-    fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Vec<f32> {
-        let cols: usize = parts.iter().map(|(_, r)| r.len()).sum();
-        let mut out = vec![0f32; inputs.len() * cols];
-        // A projection is `[outputs, inputs]` in the file; the token table lies as Burn wants it.
-        let parts: Vec<_> = parts
-            .iter()
-            .map(|(name, r)| {
-                let (words, shape) = self.words(name);
-                (words, shape[1], *name == "embed_tokens", r.clone())
-            })
-            .collect();
-        out.par_chunks_mut(ROWS * cols)
-            .enumerate()
-            .for_each(|(b, block)| {
-                let first = inputs.start + b * ROWS;
-                let mut at = 0;
-                for (words, width, as_is, outputs) in &parts {
-                    for (j, o) in outputs.clone().enumerate() {
-                        for (r, row) in block.chunks_mut(cols).enumerate() {
-                            let i = first + r;
-                            let from = if *as_is { i * width + o } else { o * width + i };
-                            row[at + j] = widen(words, from);
-                        }
-                    }
-                    at += outputs.len();
+/// A part of [`Joined`]: the `outputs` of one tensor of the file.
+struct Part {
+    entry: Entry,
+    /// The file has `[inputs, outputs]` and not a projection's `[outputs, inputs]`.
+    as_is: bool,
+    outputs: Range<usize>,
+}
+
+/// Matrices of the file side by side, `[inputs, outputs]` each, widened by the block.
+struct Joined {
+    maps: Arc<Vec<memmap2::Mmap>>,
+    parts: Vec<Part>,
+    inputs: Range<usize>,
+}
+
+impl RowSource for Joined {
+    fn shape(&self) -> [usize; 2] {
+        let outputs = self.parts.iter().map(|p| p.outputs.len());
+        [self.inputs.len(), outputs.sum()]
+    }
+
+    fn fill(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [f32], stride: usize) {
+        let first = self.inputs.start + rows.start;
+        // Where the part's columns begin in the matrix.
+        let mut base = 0;
+        for part in &self.parts {
+            let end = base + part.outputs.len();
+            let own = cols.start.max(base)..cols.end.min(end);
+            let words = part.entry.words(&self.maps);
+            let width = part.entry.shape[1];
+            // A run of the file's columns read once for all the rows.
+            for col in own {
+                let o = part.outputs.start + col - base;
+                for r in 0..rows.len() {
+                    let i = first + r;
+                    let from = if part.as_is {
+                        i * width + o
+                    } else {
+                        o * width + i
+                    };
+                    out[r * stride + col - cols.start] = widen(words, from);
                 }
-            });
-        out
+            }
+            base = end;
+        }
+    }
+}
+
+impl Weights for Checkpoint {
+    fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource> {
+        let part = |(name, outputs): &(&str, Range<usize>)| Part {
+            entry: self.entries[*name].clone(),
+            // A projection is `[outputs, inputs]` in the file; the token table lies as Burn wants it.
+            as_is: *name == "embed_tokens",
+            outputs: outputs.clone(),
+        };
+        Arc::new(Joined {
+            maps: self.maps.clone(),
+            parts: parts.iter().map(part).collect(),
+            inputs,
+        })
     }
 
     fn vector(&self, name: &str) -> Vec<f32> {
-        let (words, shape) = self.words(name);
-        (0..shape[0]).map(|i| widen(words, i)).collect()
+        let entry = &self.entries[name];
+        let words = entry.words(&self.maps);
+        (0..entry.shape[0]).map(|i| widen(words, i)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Matrices of a file side by side, a projection's transposed and the table's not, are what the file's words say,
+    /// whole and by a block that begins in one part and ends in another.
+    #[test]
+    fn matrices_joined_from_the_file_are_its_words() {
+        // `[3, 8]` and `[4, 8]` projections, `[8, 6]` as the table lies; each word names its place.
+        let shapes = [("a", [3, 8]), ("b", [4, 8]), ("embed_tokens", [8, 6])];
+        let word = |t: usize, i: usize| (0x3f80 + 64 * t + i) as u16;
+        let bytes: Vec<u8> = (shapes.iter().enumerate())
+            .flat_map(|(t, (_, [r, c]))| (0..r * c).flat_map(move |i| word(t, i).to_le_bytes()))
+            .collect();
+        let name = format!("glimmer-joined-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: this test's own file, which nothing writes while it is mapped.
+        let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut offset = 0;
+        let entries = shapes.map(|(name, shape)| {
+            let entry = Entry {
+                file: 0,
+                offset,
+                shape: shape.to_vec(),
+            };
+            offset += 2 * shape[0] * shape[1];
+            (name.to_string(), entry)
+        });
+        let checkpoint = Checkpoint {
+            maps: Arc::new(vec![map]),
+            entries: entries.into_iter().collect(),
+        };
+        let value = |t: usize, i: usize| f32::from_bits((word(t, i) as u32) << 16);
+        let joined = checkpoint.joined(&[("a", 1..3), ("b", 0..4), ("embed_tokens", 2..5)], 2..7);
+        // `[inputs, outputs]`: input `i` of output `o` is a projection's word `o * 8 + i`.
+        let want = |r: usize, c: usize| {
+            let i = r + 2;
+            match c {
+                0..2 => value(0, (c + 1) * 8 + i),
+                2..6 => value(1, (c - 2) * 8 + i),
+                _ => value(2, i * 6 + c - 6 + 2),
+            }
+        };
+        assert_eq!(joined.shape(), [5, 9]);
+        for (rows, cols) in [(0..5, 0..9), (1..4, 1..8), (3..5, 5..7)] {
+            let stride = cols.len() + 1;
+            let mut out = vec![f32::NAN; rows.len() * stride];
+            joined.fill(rows.clone(), cols.clone(), &mut out, stride);
+            for (r, line) in rows.zip(out.chunks(stride)) {
+                for (c, x) in cols.clone().zip(line) {
+                    assert_eq!(*x, want(r, c), "row {r}, column {c}");
+                }
+                assert!(line[cols.len()].is_nan(), "past the block");
+            }
+        }
     }
 }

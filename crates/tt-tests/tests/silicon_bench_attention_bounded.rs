@@ -2,22 +2,27 @@
 //!
 //! - **a chunk:** 960 rows of 16 query heads on one key/value head, over a cache of `TT_ATTN_KEYS`
 //!   keys (one bias column) and the chunk's own 960 (a column a position);
-//! - **a step:** one row of 16 heads (32 rows of queries) for each of four sequences, each over its own
-//!   cache of as many keys.
+//! - **a step:** one row of 16 heads (32 rows of queries) for each of `TT_ATTN_SLOTS` sequences, each
+//!   over its own cache of as many keys;
+//! - **a round:** eight rows a sequence, laid as 160 rows of one head (`TT_ATTN_ROWS` tiles of them),
+//!   a mask column a row of a tile.
 //!
 //! Heads of 128, keys and values BF16, queries F32, HiFi2: the performance contract. The time is a
-//! traced replay's, of `REPS` ops less one's. Outside the timing, every result is checked whole against
+//! traced replay's, of `REPS` ops less one's, at each placement of the keys ([`STARTS`]), each
+//! reported. Outside the timing, every result is checked whole against
 //! the op's with no unit sharing its reads, and a row of each chain against the exact softmax in `f64`
 //! and the one of a key fewer.
 //!
 //! `cargo xtask bench --device 0 --filter silicon_bench_attention_bounded`; `TT_ATTN_KEYS`
-//! (`4800,17280,66240,263040`), `TT_ATTN_FORMS` (`chunk,step`), `TT_ATTN_SHAPE` (`g,lb`: not the op's own).
+//! (`4800,17280,66240,263040`), `TT_ATTN_FORMS` (`chunk,step,round`), `TT_ATTN_SHAPE` (`g,lb`: not the
+//! op's own), `TT_ATTN_STARTS` (`tiles,0`), `TT_ATTN_SLOTS` (`4`), `TT_ATTN_ROWS` (`5`),
+//! `TT_ATTN_APART` (`0`; `1`: a round's tile rows a chain each, whatever the op would choose).
 #![cfg(feature = "silicon")]
 
-use tt_kernels::attention_bounded::{shape, Bias, Block, Chain, Segment, MASKED};
+use tt_kernels::attention_bounded::{shape, shape_of_rows, Bias, Block, Chain, Segment, MASKED};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Reuse};
+use tt_kernels::tensor::{DramTensor, Elem, Pad, Reuse};
 use tt_tests::backend::device_index;
 use tt_tests::bench::{report as record, trace_slope_us, Stats};
 use tt_ttsim::fork_scope;
@@ -27,11 +32,15 @@ type Card = Session<tt_kmd::Kmd>;
 const D: usize = 128;
 const HEADS: usize = 16;
 const ROWS: usize = 960;
-const SEQUENCES: usize = 4;
 const WARMUPS: usize = 2;
 const SAMPLES: usize = 7;
 const REPS: usize = 4;
 const BUDGET: u64 = 20_000_000_000;
+/// How the keys lie in GDDR: `tiles`, a tile a channel in turn, as a model's cache made on the card; or
+/// by column, as a stored weight, from the channel named: four of the eight then hold the keys, the next
+/// four the values, and one the whole mask. Which channel moved a kernel bound by its reads by 20%
+/// (card 0, 263,040 keys, `1798117335`, `1798117373`: 40.7 ms from channel 0, 48.8 from 3).
+const STARTS: &str = "tiles,0";
 
 fn list(name: &str, default: &str) -> Vec<String> {
     let v = std::env::var(name).unwrap_or(default.into());
@@ -52,9 +61,29 @@ fn values(seed: u64, n: usize, amplitude: f32) -> Vec<f32> {
         .collect()
 }
 
-fn put(s: &mut Card, x: &[f32], cols: usize) -> DramTensor {
+/// By column where the keys start at a channel (`start`), else a tile a channel in turn.
+fn put(s: &mut Card, x: &[f32], cols: usize, start: Option<usize>) -> DramTensor {
     let halves: Vec<u16> = x.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-    s.upload_bf16_weight(&halves, x.len() / cols, cols).unwrap()
+    let rows = x.len() / cols;
+    match start {
+        Some(_) => s.upload_bf16_weight(&halves, rows, cols).unwrap(),
+        None => DramTensor::from_bf16(s.upload_bf16(&halves, rows, cols).unwrap(), Pad::Zero),
+    }
+}
+
+/// One-tile tensors up to the channel before `start`, so that the next tensor's first column lies there.
+fn spacers(s: &mut Card, start: Option<usize>) -> Vec<DramTensor> {
+    let mut held = Vec::new();
+    let Some(start) = start else { return held };
+    while held.last().map(first_channel) != Some((start + 7) % 8) {
+        assert!(held.len() < 16, "no tile landed before channel {start}");
+        held.push(put(s, &[0.0; 32 * 32], 32, Some(start)));
+    }
+    held
+}
+
+fn first_channel(t: &DramTensor) -> usize {
+    t.slot(0).channel().index() as usize
 }
 
 /// `[op us, its result]`: every traced copy's, and an untraced run's, whole and bit for bit the result
@@ -63,6 +92,21 @@ fn op_us(s: &mut Card, op: &mut impl FnMut(&mut Card) -> DramTensor) -> (f64, Ve
     let mut made = Vec::new();
     let us = trace_slope_us(s, REPS, WARMUPS, SAMPLES, |s| made.push(op(s)));
     made.push(op(s));
+    s.begin_trace().unwrap();
+    made.push(op(s));
+    let id = s.end_trace().unwrap();
+    s.replay(id).unwrap();
+    s.sync().unwrap();
+    let units = s.trace_footprint(id).unwrap();
+    let mb = |f: fn(&tt_kernels::trace::UnitFootprint) -> u64| {
+        units.iter().flatten().map(f).sum::<u64>() as f64 / 1e6
+    };
+    println!(
+        "a trace of it: {:.2} MB of lists, {:.2} MB of programs in GDDR",
+        mb(|u| u.gddr_bytes),
+        mb(|u| u.program_store_bytes)
+    );
+    s.release_trace(id).unwrap();
     s.set_operand_reuse(Reuse::Off).unwrap();
     made.push(op(s));
     s.set_operand_reuse(Reuse::Auto).unwrap();
@@ -138,14 +182,33 @@ fn off_exact(
     })
 }
 
-fn report(form: &str, keys: usize, [g, lb]: [usize; 2], us: f64, off: [f64; 2]) {
+/// `at` a placement of the keys each: the op's times there, and its result, the same at all.
+fn placed(mut at: impl FnMut(Option<usize>) -> (f64, Vec<f32>)) -> (Vec<f64>, Vec<f32>) {
+    let mut times = Vec::new();
+    let mut first: Option<Vec<f32>> = None;
+    for start in list("TT_ATTN_STARTS", STARTS) {
+        let (us, got) = at((start != "tiles").then(|| start.parse().unwrap()));
+        times.push(us);
+        let want = first.get_or_insert_with(|| got.clone());
+        let same = want
+            .iter()
+            .zip(&got)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same, "another result with the keys from channel {start}");
+    }
+    (times, first.unwrap())
+}
+
+fn report(form: &str, keys: usize, [g, lb]: [usize; 2], us: &[f64], off: [f64; 2]) {
     let [e, fewer] = off;
-    println!("{form}, {keys} keys, {g} heads by {lb} keys: {us:.1} us; {e:.2e} off the exact softmax, {fewer:.2e} off a key fewer");
+    let each: Vec<String> = us.iter().map(|us| format!("{us:.1}")).collect();
+    let each = each.join(" / ");
+    println!("{form}, {keys} keys, {g} heads by {lb} keys: {each} us; {e:.2e} off the exact softmax, {fewer:.2e} off a key fewer");
     record(
         &format!("attention_bounded {form} {keys}"),
         "us",
         "host",
-        Stats::of([us]),
+        Stats::of(us.iter().copied()),
     );
     assert!(
         e < fewer,
@@ -184,22 +247,6 @@ fn chunk(s: &mut Card, keys: usize) {
     let each: Vec<f32> = (0..ROWS * ROWS)
         .map(|i| mask(seen(keys + i / ROWS, i % ROWS)))
         .collect();
-    let tq = s.upload(&q, HEADS * ROWS, D).unwrap();
-    let [ck, cv] = [&k, &v].map(|x| put(s, &x[..keys * D], D));
-    let [ok, ov] = [&k, &v].map(|x| put(s, &x[keys * D..], D));
-    let (cb, ob) = (put(s, &one, 1), put(s, &each, ROWS));
-    let segments = [
-        Segment {
-            k: &ck,
-            v: &cv,
-            bias: Some((&cb, Bias::One)),
-        },
-        Segment {
-            k: &ok,
-            v: &ov,
-            bias: Some((&ob, Bias::Each)),
-        },
-    ];
     let [g, lb] = chosen(HEADS, ROWS / 32, &[keys, ROWS]);
     let mut chains = Vec::new();
     for tr in (0..ROWS).step_by(32) {
@@ -214,20 +261,44 @@ fn chunk(s: &mut Card, keys: usize) {
             });
         }
     }
-    let mut op = |s: &mut Card| {
-        s.attention_bounded(
-            &tq,
-            &segments,
-            &chains,
-            [D, lb, D],
-            [ROWS, HEADS * D],
-            1.0,
-            Fidelity::HiFi2,
-            BUDGET,
-        )
-        .unwrap()
-    };
-    let (us, got) = op_us(s, &mut op);
+    let (us, got) = placed(|start| {
+        let held = spacers(s, start);
+        let tq = s.upload(&q, HEADS * ROWS, D).unwrap();
+        let [ck, cv] = [&k, &v].map(|x| put(s, &x[..keys * D], D, start));
+        let [ok, ov] = [&k, &v].map(|x| put(s, &x[keys * D..], D, start));
+        let (cb, ob) = (put(s, &one, 1, start), put(s, &each, ROWS, start));
+        let segments = [
+            Segment {
+                k: &ck,
+                v: &cv,
+                bias: Some((&cb, Bias::One)),
+            },
+            Segment {
+                k: &ok,
+                v: &ov,
+                bias: Some((&ob, Bias::Each)),
+            },
+        ];
+        assert!(start.is_none_or(|c| first_channel(&ck) == c));
+        let mut op = |s: &mut Card| {
+            s.attention_bounded(
+                &tq,
+                &segments,
+                &chains,
+                [D, lb, D],
+                [ROWS, HEADS * D],
+                1.0,
+                Fidelity::HiFi2,
+                BUDGET,
+            )
+            .unwrap()
+        };
+        let timed = op_us(s, &mut op);
+        for t in [tq, ck, cv, ok, ov, cb, ob].into_iter().chain(held) {
+            s.free(t).unwrap();
+        }
+        timed
+    });
     // A row of every chain of up to eight heads.
     let rows = (0..ROWS / 32).flat_map(|tr| [0, 8].map(|h| (h + tr % 8, tr * 32 + tr * 7 % 32)));
     let off = off_exact(rows.collect(), |(h, t)| {
@@ -237,67 +308,90 @@ fn chunk(s: &mut Card, keys: usize) {
         let got = &got[(t * HEADS + h) * D..][..D];
         want.map(|want| worst(got, &want))
     });
-    report("chunk", keys, [g, lb], us, off);
-    for t in [tq, ck, cv, ok, ov, cb, ob] {
-        s.free(t).unwrap();
-    }
+    report("chunk", keys, [g, lb], &us, off);
 }
 
-fn step(s: &mut Card, keys: usize) {
-    let q = values(1, SEQUENCES * 32 * D, 0.6);
-    let [k, v] = [2, 3].map(|n| values(n, SEQUENCES * keys * D, 1.7));
-    // Sequence `n` has written all but `n` of its keys.
-    let seen = |key: usize, n: usize| key + n < keys;
-    let bias: Vec<f32> = (0..keys * SEQUENCES)
-        .map(|i| match seen(i / SEQUENCES, i % SEQUENCES) {
+/// `slots` sequences of `rows` tile rows of queries, each over a cache of `keys` of its own: a mask
+/// column a sequence for a step's one row, a column a row of a tile for a round's several.
+fn step(s: &mut Card, form: &str, keys: usize, [slots, rows]: [usize; 2]) {
+    let t = rows * 32;
+    let q = values(1, slots * t * D, 0.6);
+    let [k, v] = [2, 3].map(|n| values(n, slots * keys * D, 1.7));
+    let cols = if rows == 1 { 1 } else { 32 };
+    // Sequence `n` has written all but `n` of its keys, its row `r` sees `r` fewer.
+    let seen = |key: usize, n: usize, r: usize| key + n + r % cols < keys;
+    let bias: Vec<f32> = (0..keys * slots * cols)
+        .map(|i| (i / (slots * cols), i % (slots * cols)))
+        .map(|(key, c)| match seen(key, c / cols, c % cols) {
             true => 0.0,
             false => MASKED,
         })
         .collect();
-    let tq = s.upload(&q, SEQUENCES * 32, D).unwrap();
-    let [tk, tv] = [&k, &v].map(|x| put(s, x, D));
-    let tb = put(s, &bias, SEQUENCES);
-    let segments = [Segment {
-        k: &tk,
-        v: &tv,
-        bias: Some((&tb, Bias::One)),
-    }];
-    let [g, lb] = chosen(1, SEQUENCES, &[keys]);
-    let chains: Vec<Chain> = (0..SEQUENCES)
-        .map(|n| Chain {
-            q: vec![[n * 32, 0]],
-            o: vec![[n * 32, 0]],
-            blocks: blocks(0, keys, lb, n * keys, n),
-            partial: None,
+    let apart = std::env::var("TT_ATTN_APART").is_ok_and(|v| v == "1");
+    let [g, lb] = match std::env::var("TT_ATTN_SHAPE") {
+        Err(_) if !apart => {
+            let of = shape_of_rows([D, D], [1, rows], slots, &[keys], Elem::BF16, 120);
+            let (_, g, lb) = of.unwrap();
+            [g, lb]
+        }
+        Ok(_) if !apart => chosen(rows, slots, &[keys]),
+        _ => chosen(1, slots * rows, &[keys]),
+    };
+    let chains: Vec<Chain> = (0..slots)
+        .flat_map(|n| (0..rows).step_by(g).map(move |first| (n, first)))
+        .map(|(n, first)| {
+            let at: Vec<_> = (first..first + g).map(|r| [n * t + r * 32, 0]).collect();
+            Chain {
+                q: at.clone(),
+                o: at,
+                blocks: blocks(0, keys, lb, n * keys, n * cols),
+                partial: None,
+            }
         })
         .collect();
-    let mut op = |s: &mut Card| {
-        s.attention_bounded(
-            &tq,
-            &segments,
-            &chains,
-            [D, lb, D],
-            [SEQUENCES * 32, D],
-            1.0,
-            Fidelity::HiFi2,
-            BUDGET,
-        )
-        .unwrap()
-    };
-    let (us, got) = op_us(s, &mut op);
-    let off = off_exact((0..SEQUENCES).map(|n| (n, n * 5)).collect(), |(n, r)| {
-        let row = n * 32 + r;
-        let all = (0..keys).filter(|&key| seen(key, n));
+    let kind = if rows == 1 { Bias::One } else { Bias::Each };
+    let (us, got) = placed(|start| {
+        let held = spacers(s, start);
+        let tq = s.upload(&q, slots * t, D).unwrap();
+        let [tk, tv] = [&k, &v].map(|x| put(s, x, D, start));
+        let tb = put(s, &bias, slots * cols, start);
+        let segments = [Segment {
+            k: &tk,
+            v: &tv,
+            bias: Some((&tb, kind)),
+        }];
+        assert!(start.is_none_or(|c| first_channel(&tk) == c));
+        let mut op = |s: &mut Card| {
+            s.attention_bounded(
+                &tq,
+                &segments,
+                &chains,
+                [D, lb, D],
+                [slots * t, D],
+                1.0,
+                Fidelity::HiFi2,
+                BUDGET,
+            )
+            .unwrap()
+        };
+        let timed = op_us(s, &mut op);
+        for t in [tq, tk, tv, tb].into_iter().chain(held) {
+            s.free(t).unwrap();
+        }
+        timed
+    });
+    // A row of every tile row of queries.
+    let asked = (0..slots).flat_map(|n| (0..rows).map(move |r| (n, r * 32 + (n * 5 + r * 7) % 32)));
+    let off = off_exact(asked.collect(), |(n, r)| {
+        let row = n * t + r;
+        let all = (0..keys).filter(|&key| seen(key, n, r));
         let at = |key: usize| (n * keys + key) * D;
         let rows = all.map(|key| (&k[at(key)..][..D], &v[at(key)..][..D]));
         let want = exact(&q[row * D..][..D], rows);
         let got = &got[row * D..][..D];
         want.map(|want| worst(got, &want))
     });
-    report("step", keys, [g, lb], us, off);
-    for t in [tq, tk, tv, tb] {
-        s.free(t).unwrap();
-    }
+    report(&format!("{form} {slots}x{rows}"), keys, [g, lb], &us, off);
 }
 
 #[test]
@@ -309,13 +403,25 @@ fn attention_bounded_at_a_model_s_shapes() {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         s.set_batching(true).unwrap();
-        for form in list("TT_ATTN_FORMS", "chunk,step") {
-            for keys in list("TT_ATTN_KEYS", "4800,17280,66240,263040") {
-                let keys = keys.parse().unwrap();
-                match form.as_str() {
-                    "chunk" => chunk(&mut s, keys),
-                    "step" => step(&mut s, keys),
+        let numbers = |name: &str, default: &str| -> Vec<usize> {
+            let all = list(name, default);
+            all.iter().map(|x| x.parse().unwrap()).collect()
+        };
+        for form in list("TT_ATTN_FORMS", "chunk,step,round") {
+            for keys in numbers("TT_ATTN_KEYS", "4800,17280,66240,263040") {
+                if form == "chunk" {
+                    chunk(&mut s, keys);
+                    continue;
+                }
+                let rows = match form.as_str() {
+                    "step" => vec![1],
+                    "round" => numbers("TT_ATTN_ROWS", "5"),
                     other => panic!("TT_ATTN_FORMS: {other}"),
+                };
+                for slots in numbers("TT_ATTN_SLOTS", "4") {
+                    for &rows in &rows {
+                        step(&mut s, &form, keys, [slots, rows]);
+                    }
                 }
             }
         }

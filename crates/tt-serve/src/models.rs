@@ -473,7 +473,8 @@ fn qwen4_pipeline<R>(
         .map_err(|e| format!("attaching cards {cards:?} as a pipeline: {e}"))?;
     let t0 = Instant::now();
     let layers = QWEN4_35B_A3B.mixer.layers;
-    let load = |span: std::ops::Range<usize>, d: TtDevice| {
+    let load = |s: usize, d: TtDevice| {
+        let span = [0..layers / 2, layers / 2..layers][s].clone();
         burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
         Qwen4::<burn_tt::Tt>::stage_for_inference(
             &QWEN4_35B_A3B,
@@ -487,10 +488,7 @@ fn qwen4_pipeline<R>(
         .map(|(stage, _)| stage)
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
-    let mut stages = [
-        load(0..layers / 2, devices[0])?,
-        load(layers / 2..layers, devices[1])?,
-    ];
+    let mut stages = tt_models::pipeline::load_stages(devices, load)?;
     if config.guess {
         let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
         Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])
@@ -601,7 +599,7 @@ impl SlotDecoder for Glimmer<'_> {
         // One slot's own cache is the staging cache, and its replies are written round the rings.
         match self.slots() {
             1 => 0,
-            _ => self.0.plan().resumes(&MUSE_GLIMMER_1_5, held, common),
+            _ => self.0.resumes_staged(held, common),
         }
     }
 
@@ -618,6 +616,27 @@ impl SlotDecoder for Glimmer<'_> {
 
     fn commit(&self, _staging: usize, slot: usize, len: usize) -> Result<(), GenerateError> {
         self.0.commit(slot, len)
+    }
+
+    fn parks(&self) -> bool {
+        self.slots() > 1
+    }
+
+    fn park(&self, _staging: usize, slot: usize, at: usize) -> Result<(), GenerateError> {
+        self.0.park(slot, at)
+    }
+
+    fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        self.0.recalls(prompt, common)
+    }
+
+    fn recall(
+        &self,
+        _staging: usize,
+        prompt: &[i32],
+        common: usize,
+    ) -> Result<usize, GenerateError> {
+        self.0.recall(prompt, common)
     }
 
     fn keeps_slots(&self) -> bool {
@@ -714,8 +733,9 @@ pub fn with_slots<R>(
         max_len: plan.max_len,
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
+        // Its cards' memory goes to its slots.
         kept: 0,
-        kept_host: 0,
+        kept_host: keep_on_host(|bytes| g.keep_on_host(bytes), config),
         chooses_again: true,
     };
     Ok(f(&Glimmer(g), ready))

@@ -238,15 +238,17 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 - **Slots.** A prompt is read a chunk at a time between the others' tokens. Two of those turns never run without a
   step between them while anyone decodes, and `--decode-share` sets how much time the steps get. More requests than
   slots wait their turn, first come, first served.
-  - Muse Glimmer decodes its four slots in one step.
+  - Muse Glimmer decodes its four slots in one step. A prompt with at most a quarter as much left to read goes ahead of
+    a longer one, which is set aside in its slot and gone on with after. A long prompt lets others ahead for no more
+    tokens than it has itself, so it is never starved. Where every slot is taken, a short prompt waits as well.
   - Qwen4 with `--slots 2` has one request on each card in turn; more than two take turns. Each slot holds a whole
     context and its own traces, so the second card's memory bounds the context: two slots of 131,072 positions run. A
     server whose slots do not fit says so as it starts.
 - **A conversation's next turn reads only what is new:** a prompt that begins with the last one read is read from the
   last whole chunk they share (1,024 tokens for Qwen4), so it pays for the rest of that chunk, the last reply and the
-  new message. Muse Glimmer 1.5 keeps one conversation a slot; every other model keeps as many as the card memory left
-  over holds, the least recently used dropped first (`--keep`; only the last one where two cards compute as one). Send
-  the earlier messages unchanged.
+  new message. The cards keep as many conversations as the memory left over holds, the least recently used dropped
+  first (`--keep`; only the last one where two cards compute as one, and one a slot for Muse Glimmer 1.5). Send the
+  earlier messages unchanged.
 - **What the cards drop comes back from the host's memory** without being read again. Every prompt's new chunks are
   also copied there as they are read; `--keep-host` GB of room, by default a quarter of what is available.
 - **How much was not read again** is in a reply's usage: `prompt_tokens_details.cached_tokens` (Chat Completions),

@@ -104,6 +104,13 @@ fn greedy_step(g: &Traced<'_, burn_tt::Tt>, tokens: &[i32], positions: &[usize])
     step(g, &Sampler::Greedy, tokens, positions)
 }
 
+/// Until every card has done what it was given.
+fn settle(g: &Traced<'_, burn_tt::Tt>) {
+    for &d in g.devices() {
+        <burn_tt::Tt as burn::tensor::backend::Backend>::sync(&d).unwrap();
+    }
+}
+
 /// Chunks through the cache, then decode steps of every slot, timed.
 fn time(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, name: &str) {
     let mut draws = Draws::new(0);
@@ -118,8 +125,32 @@ fn time(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, name: &str) {
         let key = format!("{name}, chunk of {c}");
         report(&key, "ms", "host", Stats::of(times));
     }
-    for slot in 0..plan.slots {
+    // A slot's sequence in and out of the staging cache: what it costs to read another prompt between
+    // two chunks of one. Read back, so the copy is over.
+    let (mut into, mut back) = (Vec::new(), Vec::new());
+    for slot in (0..plan.slots).cycle().take(3 * plan.slots) {
+        let t = Instant::now();
         g.commit(slot, plan.max_len).unwrap();
+        settle(g);
+        into.push(ms(t));
+        let t = Instant::now();
+        g.reload(slot, plan.max_len, plan.max_len).unwrap();
+        settle(g);
+        back.push(ms(t));
+    }
+    if plan.slots > 1 {
+        report(
+            &format!("{name}, a slot written"),
+            "ms",
+            "host",
+            Stats::of(into),
+        );
+        report(
+            &format!("{name}, a slot read back"),
+            "ms",
+            "host",
+            Stats::of(back),
+        );
     }
     let mut next = vec![1000; plan.slots];
     let new = env("TT_GEN_NEW", "64").parse().unwrap();

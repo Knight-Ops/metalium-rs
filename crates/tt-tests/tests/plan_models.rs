@@ -272,6 +272,51 @@ fn qwen4_pipeline_generation() {
     eprintln!("{}", burn_tt::startup::report());
     let g = g.expect("both stages' traces build");
     eprint!("{}", g.fit_report().unwrap());
+    burn_tt::snapshot::wait();
+    eprintln!("{} stages put back", burn_tt::snapshot::restored());
+}
+
+/// Qwen4's weights alone on two dummy cards, a stage each, as the server loads them: how long the host takes, by
+/// stage of the load. `TT_QWEN4_LAYERS` (default all forty). What a card's own DMA and its packing take is not in it.
+#[test]
+#[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored qwen4_load"]
+fn qwen4_load() {
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let layers =
+        std::env::var("TT_QWEN4_LAYERS").map_or(QWEN4_35B_A3B.mixer.layers, |v| v.parse().unwrap());
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let config = QWEN4_35B_A3B.with_layers(layers);
+    let t0 = Instant::now();
+    let stages = tt_models::pipeline::load_stages(d, |s, d| {
+        Qwen4::<burn_tt::TtBackend>::stage_for_inference(
+            &config,
+            [0..layers / 2, layers / 2..layers][s].clone(),
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            burn_tt::Numerics::Performance,
+            burn_tt::Zeros::Last,
+            &d,
+        )
+        .map(|(stage, _)| stage)
+    })
+    .unwrap();
+    let queued = t0.elapsed().as_secs_f64();
+    let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
+    eprintln!(
+        "load: {:.1} s, its last job queued after {queued:.1} s; free {left:?}",
+        t0.elapsed().as_secs_f64()
+    );
+    eprintln!("{}", burn_tt::startup::report());
+    drop(stages);
 }
 
 /// Two conversations decoded in turn on Qwen4's pipeline, built as the server builds it, put no more programs
@@ -303,15 +348,16 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
     burn_tt::startup::reset();
     let config = QWEN4_35B_A3B.with_layers(layers);
     let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
-    let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+    let mut stages = tt_models::pipeline::load_stages(d, |s, d| {
         burn_tt::set_capture_reuse(d, true).unwrap();
+        let span = [0..layers / 2, layers / 2..layers][s].clone();
         let (contract, zeros) = (burn_tt::Numerics::Performance, burn_tt::Zeros::Last);
         Qwen4::<burn_tt::Tt>::stage_for_inference(
             &config, span, weights, files, contract, zeros, &d,
         )
-        .unwrap()
-        .0
-    });
+        .map(|(stage, _)| stage)
+    })
+    .unwrap();
     tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &config, weights, files, &d[1]).unwrap();
     let shapes = Shapes::new(
         list("TT_GEN_MAX_LEN", "9216")[0],
@@ -329,6 +375,8 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
         d.map(|d| burn_tt::probe_restored_bytes(d).unwrap())
             .map(|(h, m)| h + m)
     };
+    burn_tt::snapshot::wait();
+    eprintln!("{} stages put back", burn_tt::snapshot::restored());
     let mut rounds = Vec::new();
     for of in [&[0][..], &[1], &[0, 1]] {
         let mut at = [None; 2];
@@ -711,6 +759,46 @@ fn glimmer_half_layers() {
             "a trace without its L1 plan"
         );
     });
+}
+
+/// Muse Glimmer's weights alone on two dummy cards, as the server loads them: how long the host takes, by stage of
+/// the load. `TT_GEN_LAYERS` (default all).
+#[test]
+#[ignore = "pretrained weights, dummy cards: cargo test --release -p tt-tests --test plan_models -- --ignored glimmer_load"]
+fn glimmer_load() {
+    use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::sharded::ShardedGlimmer;
+    use tt_models::glimmer::traced::{card_storage, Ethernet};
+    use tt_models::glimmer::MUSE_GLIMMER_1_5;
+    let depth =
+        std::env::var("TT_GEN_LAYERS").map_or(MUSE_GLIMMER_1_5.layers, |v| v.parse().unwrap());
+    let d = [0, 1].map(burn_tt::TtDevice::new);
+    let _guards = burn_tt::mesh_pair::attach_with_opener(
+        tt_dummy::DummyOpener::new(tt_dummy::Fixture::from_env().unwrap()),
+        d,
+        burn_tt::TileChoice::All,
+        burn_tt::mesh_pair::PairConfig::default(),
+    )
+    .unwrap();
+    burn_tt::startup::reset();
+    let t0 = Instant::now();
+    let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+    let model = ShardedGlimmer::<burn_tt::Tt>::new(
+        &MUSE_GLIMMER_1_5,
+        depth,
+        &weights,
+        &card_storage(),
+        &d,
+        std::sync::Arc::new(Ethernet),
+    );
+    let queued = t0.elapsed().as_secs_f64();
+    let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
+    eprintln!(
+        "load: {:.1} s, its last job queued after {queued:.1} s; free {left:?}",
+        t0.elapsed().as_secs_f64()
+    );
+    eprintln!("{}", burn_tt::startup::report());
+    drop(model);
 }
 
 /// `tt-serve`'s Muse Glimmer 1.5 on two dummy cards joined by their links, half of every layer on

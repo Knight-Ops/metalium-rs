@@ -16,9 +16,10 @@
 //!   peers in a 2x2 rectangle hold the bytes, two tiles beside it the poison, one of them of three
 //!   requests linked under one reservation (`noc::multicast`, `PATH_RESERVE`); in one list with
 //!   unicasts before and after it, every write lands (NC counts the multicast's acknowledgements
-//!   with its earlier writes landed and nothing else in flight). The host refuses a rectangle with
-//!   a tile not the session's; the tile refuses one holding itself, a reversed one, one across the
-//!   non-memory column, and any through NoC #0, whose acknowledgement counter B's barrier release
+//!   with its earlier writes landed and nothing else in flight). A rectangle holding the sender
+//!   leaves its L1 alone and lands in the rest. The host refuses a rectangle with a tile not the
+//!   session's; the tile refuses one of itself alone, a reversed one, one across the non-memory
+//!   column, and any through NoC #0, whose acknowledgement counter B's barrier release
 //!   moves.
 //! - **A run of multicasts counted once lands as lone ones do** (`dm::MCAST_RUN_ACKS`):
 //!   multicasts marked as one run, between unicasts, two runs split by an unmarked multicast, and a
@@ -448,6 +449,36 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
                 );
             }
         }
+        // A rectangle holding its sender: every other tile gets the bytes, the sender none, and the
+        // acknowledgements counted are the others' (a count one too high would never settle).
+        let (gate, end) = ((GATE_TILE.0, GATE_TILE.1), RECT.1);
+        let held: Vec<(u8, u8)> = (gate.1..=end.1)
+            .flat_map(|y| (gate.0..=end.0).map(move |x| (x, y)))
+            .collect();
+        nc.set_l1_writes(L1Writes {
+            tiles: held.clone(),
+            window: window(),
+            ..Default::default()
+        })
+        .unwrap();
+        poison(d, &w, &held);
+        let (to, len) = (window().start as u32, LENS[LENS.len() - 1]);
+        let corners = dm::mcast_corners(gate, end);
+        let entry = [op::WRITE_L1_MCAST, corners, 0, to, SRC, len, 0, 0];
+        nc.run_list(d, &w, &[entry, entry]).unwrap();
+        for t in held {
+            let got = read_back(d, &w, t);
+            let mut want = vec![POISON; (WINDOW_LEN + GUARD) as usize];
+            if t != gate {
+                let at = (to as u64 - base) as usize;
+                want[at..at + len as usize].copy_from_slice(&src[..len as usize]);
+            }
+            assert!(
+                first_difference(&got, &want).is_none(),
+                "a sender inside: {t:?} differs at byte {:?}",
+                first_difference(&got, &want)
+            );
+        }
         // The host: a rectangle with a tile not the session's, or over a harvested column.
         nc.set_l1_writes(L1Writes {
             tiles: rect_tiles(),
@@ -577,8 +608,8 @@ fn the_tile_refuses_a_multicast_it_cannot_count_or_should_not_send() {
                 Niu::Noc1,
             ),
             (
-                "a rectangle holding itself",
-                mc(gate, RECT.1),
+                "a rectangle of itself alone",
+                mc(gate, gate),
                 dm::error::RANGE,
                 Niu::Noc1,
             ),

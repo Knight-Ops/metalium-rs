@@ -68,6 +68,11 @@ the two are one cache.
   boundary of 960 tokens the two share, if the rings still hold the window before it (`Plan::resumes`). One that
   extends the last always does; one that was cut back by more than about a chunk starts over.
 - Each slot's rings are kept as its prompt left them too, since a reply writes round them.
+- A prompt part-way through is set aside in its slot (`park`) while a shorter one is read, and brought back with
+  `reload`, bit for bit.
+- A conversation whose slot went to another comes back from the host's memory (`keep_on_host`, `recall`), bit for bit:
+  the global layers' keys and values a chunk at a time, about 6.4 MB a card each, and the rings whole at a prompt's end,
+  about 61 MB a card. It can be gone on from where rings were kept, and only there.
 
 **Sampling.** A greedy token is the larger of the two halves' largest. Once any slot draws, every slot's logits are
 read back and the host draws (`choose_on_host`). Because of that a reply cannot be held to a grammar: the server
@@ -99,13 +104,14 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `glimmer_half_layers` times one card's half of the first `TT_GEN_LAYERS` (4) layers, on one card. Both read
 `TT_GEN_MAX_LEN` (8,192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` and `TT_GEN_NEW` (64).
 
-**Performance:** 54.1 ms a step of four tokens at 8,192 positions, two cards, performance contract
+**Performance:** 54.1 ms a step of four tokens and 403 ms a chunk of 960 at 8,192 positions; a prompt that fills 262,144
+positions is read in 164.0 s (`1798234776`). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
 
 ## Limits
 
 - Two cards only. The weights are 30.9 GB in BFP8.
-- About 1.2 GB of GDDR a card is left at 262,144 positions and four slots, so a longer context means fewer slots.
+- About 3.8 GB of GDDR a card is left at 262,144 positions and four slots, so a longer context means fewer slots.
 - Agreement with the base model is measured on short prompts. Past the window, four layers are held to burn-flex; at
   262,028 tokens only recalled facts are checked.
 - The weights are read to their end even when the server is stopped while loading them.

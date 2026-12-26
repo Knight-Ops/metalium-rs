@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use burn::tensor::DType;
 use burn_tt::{SharedStateTraces, TileRows, TtDevice, TtTensor};
 
 use crate::generate::{float_input, FixedShapeCache, GenerateError, Kept, Key, TracedBackend};
@@ -38,8 +39,8 @@ pub(crate) struct Pages {
 /// What a page and a mark of a cache are made of: each tensor's shape and dtype.
 pub(crate) struct PageShapes {
     lies: Vec<Lies>,
-    page: Vec<([usize; 4], burn::tensor::DType)>,
-    mark: Vec<([usize; 4], burn::tensor::DType)>,
+    page: Vec<([usize; 4], DType)>,
+    mark: Vec<([usize; 4], DType)>,
 }
 
 impl PageShapes {
@@ -48,14 +49,27 @@ impl PageShapes {
         cache: &C,
         chunk: usize,
     ) -> Option<Self> {
-        let (running, state, max_len) = (cache.running(), cache.state(), cache.max_len());
-        let passing = cache.passing();
+        let state = cache.state();
+        let state: Vec<_> = state.iter().map(|t| (t.dims(), t.dtype())).collect();
+        let (running, passing) = (cache.running(), cache.passing());
+        Self::of_state(&state, &running, &passing, cache.max_len(), chunk)
+    }
+
+    /// [`Self::of`] a cache whose state tensors are `state`, those in `running` replaced or written
+    /// round by every pass, those in `passing` nothing to keep, and the rest a row a position of
+    /// `max_len`.
+    pub(crate) fn of_state(
+        state: &[([usize; 4], DType)],
+        running: &[usize],
+        passing: &[usize],
+        max_len: usize,
+        chunk: usize,
+    ) -> Option<Self> {
         let (mut lies, mut page) = (Vec::new(), Vec::new());
-        for (i, t) in state.iter().enumerate() {
+        for (i, &([one, heads, rows, cols], dtype)) in state.iter().enumerate() {
             if running.contains(&i) || passing.contains(&i) {
                 continue;
             }
-            let [one, heads, rows, cols] = t.dims();
             let a_chunk = rows * chunk / max_len;
             if one != 1 || rows * chunk % max_len != 0 || a_chunk == 0 || a_chunk % 32 != 0 {
                 return None;
@@ -66,12 +80,9 @@ impl PageShapes {
                 rows,
                 chunk: a_chunk,
             });
-            page.push(([1, heads, a_chunk, cols], t.dtype()));
+            page.push(([1, heads, a_chunk, cols], dtype));
         }
-        let mark = running
-            .iter()
-            .map(|&i| (state[i].dims(), state[i].dtype()))
-            .collect();
+        let mark = running.iter().map(|&i| state[i]).collect();
         Some(Self { lies, page, mark })
     }
 
@@ -96,7 +107,7 @@ impl PageShapes {
     ) -> Result<Pages, GenerateError> {
         // One of each shape is uploaded and the rest made from it on the card: nothing of them is held on
         // the host, where `zeros` leaves its values.
-        let made = |of: &[([usize; 4], burn::tensor::DType)], n: usize| {
+        let made = |of: &[([usize; 4], DType)], n: usize| {
             let mut all: Vec<Vec<TtTensor>> = (0..n).map(|_| Vec::new()).collect();
             for &(d, t) in of {
                 let zeros = burn::tensor::Tensor::<B, 4>::zeros(d, (device, t));
@@ -152,8 +163,9 @@ fn room_of(each: &[[usize; 2]], bytes: u64, least: usize) -> Option<[usize; 2]> 
 }
 
 /// Past sequences in the host's memory: a page is each cache's tiles of its chunk, a mark each cache's
-/// running state. Memory is taken as they come.
-struct Host {
+/// running state. Memory is taken as they come. It knows a cache by its tensors alone: its state, one a
+/// cache, and what a mark is copied from or into.
+pub(crate) struct Host {
     store: PrefixStore,
     lies: Vec<Vec<Lies>>,
     pages: Vec<Vec<Arc<Vec<u8>>>>,
@@ -161,34 +173,102 @@ struct Host {
 }
 
 impl Host {
+    /// Room in `bytes` for sequences of caches of each of `shapes`, by chunks of `chunk` positions; `None`
+    /// where that is fewer than `least` chunks. A chunk of `states` goes there and back at once, so that
+    /// a card that cannot says so now.
+    pub(crate) fn new(
+        chunk: usize,
+        shapes: Vec<PageShapes>,
+        bytes: u64,
+        least: usize,
+        states: &[&[TtTensor]],
+    ) -> Result<Option<Self>, GenerateError> {
+        let each = shapes.iter().map(PageShapes::bytes);
+        // A tile's slot is at most a 32nd more than its datums.
+        let both = each.fold([0, 0], |a, b| [0, 1].map(|i| a[i] + b[i] * 33 / 32));
+        let Some([pages, marks]) = room_of(&[both], bytes, least) else {
+            return Ok(None);
+        };
+        let marks = match shapes.iter().all(|s| s.mark.is_empty()) {
+            true => 0,
+            false => marks,
+        };
+        let host = Self {
+            store: PrefixStore::new(chunk, pages, marks),
+            lies: shapes.into_iter().map(|s| s.lies).collect(),
+            pages: vec![Vec::new(); pages],
+            marks: vec![Vec::new(); marks],
+        };
+        for (c, state) in states.iter().enumerate() {
+            let rows = [host.rows(c, state, 0)?];
+            let there = burn_tt::rows_to_host(&rows)?;
+            burn_tt::rows_from_host(&rows, there.into_iter().map(Arc::new).collect())?;
+        }
+        Ok(Some(host))
+    }
+
+    /// Chunks there is room for.
+    pub(crate) fn pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The furthest position `prompt` can go on from ([`PrefixStore::furthest`]).
+    pub(crate) fn furthest(&self, prompt: &[i32], common: usize) -> usize {
+        self.store.furthest(prompt, common)
+    }
+
     /// Cache `c`'s rows of chunk `chunk`.
     fn rows(
         &self,
         c: usize,
-        set: &SharedStateTraces<Key>,
+        state: &[TtTensor],
         chunk: usize,
     ) -> Result<Vec<TileRows>, GenerateError> {
         let mut rows = Vec::new();
         for l in &self.lies[c] {
             for h in 0..l.heads {
-                rows.push(set.state_rows(l.i, h * l.rows + chunk * l.chunk, l.chunk)?);
+                let at = h * l.rows + chunk * l.chunk;
+                rows.push(TileRows::of(&state[l.i], at, l.chunk)?);
             }
         }
         Ok(rows)
     }
 
-    fn copy_out(&mut self, save: &Save, of: &[Of<'_>]) -> Result<(), GenerateError> {
+    /// Keep the whole chunks of `tokens`, which every cache of `states` holds, and the running state at
+    /// each boundary of `at`: `mark(c, position)` is cache `c`'s there. A copy that fails leaves nothing
+    /// kept and is said on stderr: the sequence itself is unharmed.
+    pub(crate) fn save<'a>(
+        &mut self,
+        tokens: &[i32],
+        at: &[usize],
+        states: &[&[TtTensor]],
+        mark: impl Fn(usize, usize) -> Result<Vec<&'a TtTensor>, GenerateError>,
+    ) {
+        let chunk = self.store.chunk();
+        let save = self.store.save(&tokens[..tokens.len() / chunk * chunk], at);
+        if let Err(e) = self.copy_out(&save, states, mark) {
+            self.store.clear();
+            eprintln!("earlier prompts are no longer kept in the host's memory: {e}");
+        }
+    }
+
+    fn copy_out<'a>(
+        &mut self,
+        save: &Save,
+        states: &[&[TtTensor]],
+        mark: impl Fn(usize, usize) -> Result<Vec<&'a TtTensor>, GenerateError>,
+    ) -> Result<(), GenerateError> {
         if save.pages.is_empty() && save.marks.is_empty() {
             return Ok(());
         }
         let mut asked = Vec::new();
-        for (c, (set, kept)) in of.iter().enumerate() {
+        for (c, state) in states.iter().enumerate() {
             let mut groups = Vec::new();
             for &(chunk, _) in &save.pages {
-                groups.push(self.rows(c, set, chunk)?);
+                groups.push(self.rows(c, state, chunk)?);
             }
             for &(position, _) in &save.marks {
-                groups.push(whole(kept.kept_at(position)?)?);
+                groups.push(whole(mark(c, position)?)?);
             }
             asked.push(groups);
         }
@@ -208,21 +288,29 @@ impl Host {
         Ok(())
     }
 
-    fn copy_back(
-        &self,
-        Found { at, pages, mark }: &Found,
+    /// Give the caches of `states`, which hold the first `live` tokens of `prompt` already, the rest of
+    /// what is kept of its first `common`, and the running state there into each of `marks`: the position
+    /// it goes on from, and whether `marks` were written. On an error nothing says what they hold.
+    pub(crate) fn load(
+        &mut self,
+        prompt: &[i32],
+        common: usize,
         live: usize,
-        of: &mut [Of<'_>],
-    ) -> Result<(), GenerateError> {
+        states: &[&[TtTensor]],
+        marks: &[Vec<&TtTensor>],
+    ) -> Result<(usize, bool), GenerateError> {
+        let Some(Found { at, pages, mark }) = self.store.find(prompt, common) else {
+            return Ok((0, false));
+        };
         let mut asked = Vec::new();
-        for (c, (set, kept)) in of.iter_mut().enumerate() {
+        for (c, (state, into)) in states.iter().zip(marks).enumerate() {
             let (mut groups, mut from) = (Vec::new(), Vec::new());
             for (chunk, &page) in pages.iter().enumerate().skip(live / self.store.chunk()) {
-                groups.push(self.rows(c, set, chunk)?);
+                groups.push(self.rows(c, state, chunk)?);
                 from.push(self.pages[page][c].clone());
             }
-            if let Some(mark) = *mark {
-                groups.push(whole(kept.give_way())?);
+            if let Some(mark) = mark {
+                groups.push(whole(into.iter().copied())?);
                 from.push(self.marks[mark][c].clone());
             }
             asked.push((groups, from));
@@ -230,15 +318,13 @@ impl Host {
         at_once(asked, |(groups, from)| {
             burn_tt::rows_from_host(&groups, from)
         })?;
-        if mark.is_some() {
-            of.iter_mut().for_each(|(_, kept)| kept.given(*at));
-        }
-        Ok(())
+        Ok((at, mark.is_some()))
     }
 }
 
-fn whole(of: &[TtTensor]) -> Result<Vec<TileRows>, GenerateError> {
-    Ok(of.iter().map(TileRows::all).collect::<Result<_, _>>()?)
+fn whole<'a>(of: impl IntoIterator<Item = &'a TtTensor>) -> Result<Vec<TileRows>, GenerateError> {
+    let of = of.into_iter().map(TileRows::all);
+    Ok(of.collect::<Result<_, _>>()?)
 }
 
 /// `f` of each of `jobs`, a thread each: a pipeline's two cards copy at the same time.
@@ -295,29 +381,9 @@ impl Saved {
         let Some(shapes) = shapes.into_iter().collect::<Option<Vec<_>>>() else {
             return Ok(0);
         };
-        let each = shapes.iter().map(PageShapes::bytes);
-        // A tile's slot is at most a 32nd more than its datums.
-        let both = each.fold([0, 0], |a, b| [0, 1].map(|i| a[i] + b[i] * 33 / 32));
-        let Some([pages, marks]) = room_of(&[both], bytes, least) else {
-            return Ok(0);
-        };
-        let marks = match shapes.iter().all(|s| s.mark.is_empty()) {
-            true => 0,
-            false => marks,
-        };
-        let host = Host {
-            store: PrefixStore::new(chunk, pages, marks),
-            lies: shapes.into_iter().map(|s| s.lies).collect(),
-            pages: vec![Vec::new(); pages],
-            marks: vec![Vec::new(); marks],
-        };
-        for (c, set) in of.iter().enumerate() {
-            let rows = [host.rows(c, set, 0)?];
-            let there = burn_tt::rows_to_host(&rows)?;
-            burn_tt::rows_from_host(&rows, there.into_iter().map(Arc::new).collect())?;
-        }
-        self.host = Some(host);
-        Ok(pages)
+        let states: Vec<_> = of.iter().map(|set| set.state()).collect();
+        self.host = Host::new(chunk, shapes, bytes, least, &states)?;
+        Ok(self.host.as_ref().map_or(0, Host::pages))
     }
 
     /// Nothing more on the card, whose room is free again.
@@ -343,24 +409,23 @@ impl Saved {
 
     /// Keep the sequence `whole`, which `of` hold, as far as its last boundary that can be gone on from.
     /// A copy that fails leaves that store empty and is said on stderr: the sequence itself is unharmed.
-    pub(crate) fn save(&mut self, whole: &[i32], of: &mut [Of<'_>]) {
+    pub(crate) fn save(&mut self, tokens: &[i32], of: &mut [Of<'_>]) {
         // The boundaries every cache has the running state of.
         let mut at = of[0].1.boundaries();
-        at.retain(|&p| p <= whole.len() && of.iter().all(|(_, k)| k.boundaries().contains(&p)));
-        let whole = |chunk: usize| &whole[..whole.len() / chunk * chunk];
+        at.retain(|&p| p <= tokens.len() && of.iter().all(|(_, k)| k.boundaries().contains(&p)));
         if let Some((store, caches)) = &mut self.card {
-            let save = store.save(whole(store.chunk()), &at);
+            let whole = tokens.len() / store.chunk() * store.chunk();
+            let save = store.save(&tokens[..whole], &at);
             if let Err(e) = copy_out(caches, &save, of) {
                 store.clear();
                 eprintln!("earlier prompts are no longer kept on the card: {e}");
             }
         }
         if let Some(host) = &mut self.host {
-            let save = host.store.save(whole(host.store.chunk()), &at);
-            if let Err(e) = host.copy_out(&save, of) {
-                host.store.clear();
-                eprintln!("earlier prompts are no longer kept in the host's memory: {e}");
-            }
+            let states: Vec<_> = of.iter().map(|(set, _)| set.state()).collect();
+            host.save(tokens, &at, &states, |c, position| {
+                Ok(of[c].1.kept_at(position)?.iter().collect())
+            });
         }
     }
 
@@ -376,9 +441,17 @@ impl Saved {
         let [card, host] = self.reach(prompt, common);
         if host > card {
             let from = self.host.as_mut().expect("it reaches further");
-            let found = from.store.find(prompt, common).expect("as it reaches");
-            from.copy_back(&found, live, of)?;
-            return Ok(found.at);
+            let (mut states, mut marks) = (Vec::new(), Vec::new());
+            for (set, kept) in of.iter_mut() {
+                states.push(set.state());
+                marks.push(kept.give_way().to_vec());
+            }
+            let marks: Vec<Vec<_>> = marks.iter().map(|m| m.iter().collect()).collect();
+            let (at, marked) = from.load(prompt, common, live, &states, &marks)?;
+            if marked {
+                of.iter_mut().for_each(|(_, kept)| kept.given(at));
+            }
+            return Ok(at);
         }
         let Some((store, caches)) = &mut self.card else {
             return Ok(0);

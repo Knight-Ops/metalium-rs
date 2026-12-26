@@ -205,6 +205,13 @@ impl<B: burn_tt::storage::StorageBackend> Mtp<B> {
         device: &B::Device,
     ) -> Result<Loaded, LoadError> {
         let (mtp, loaded) = Self::for_inference(cfg, weights, files, &stages[1], device)?;
+        // Nothing to add to where a stage's own files are not known.
+        if !stages[1].files.is_empty() {
+            match burn_tt::snapshot::files(&weights_files(weights, files)) {
+                Ok(own) => stages[1].files += &own,
+                Err(_) => stages[1].files.clear(),
+            }
+        }
         stages.iter_mut().for_each(|s| s.set_held_rows(GUESSES + 1));
         stages[1].set_guesser(mtp);
         Ok(loaded)
@@ -230,7 +237,7 @@ impl<B: burn_tt::storage::StorageBackend> Mtp<B> {
         };
         let format = experts_format(numerics).unwrap_or(Format::F32);
         let (_, at) = layer_config(cfg);
-        let bank = Self::bank(cfg, &paths)?;
+        let bank = Arc::new(Self::bank(cfg, &paths)?);
         let dense = dense_layer(&bank, at.start, layout, cfg.mixer.hidden, format, device);
         drop(bank);
         let (mtp, loaded) = Self::load(cfg, &paths, (false, false), device)?;

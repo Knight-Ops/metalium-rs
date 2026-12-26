@@ -201,6 +201,33 @@ fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
     }
 }
 
+/// What a pass of several rows (several sequences', a round's) brought back to choose each row's token
+/// from, on the host.
+pub(crate) struct Choices {
+    /// Every row's greedy token; empty where only the logits came.
+    pub greedy: Vec<i32>,
+    /// Every row's logits, end to end: a part of the vocabulary from each card. Empty where no row draws.
+    pub logits: Vec<Vec<f32>>,
+    /// How many rows.
+    pub rows: usize,
+}
+
+impl Choices {
+    /// `sampler`'s token after `row`: a draw where it draws ([`choose_on_host`]), none where it is
+    /// greedy.
+    pub fn choose(&self, row: usize, sampler: &Sampler, draws: &mut Draws) -> i32 {
+        if !sampler.draws() {
+            return self.greedy[row];
+        }
+        let of = |card: &'_ Vec<f32>| {
+            let part = card.len() / self.rows;
+            row * part..(row + 1) * part
+        };
+        let parts: Vec<&[f32]> = self.logits.iter().map(|card| &card[of(card)]).collect();
+        choose_on_host(&parts, sampler, draws.uniform()) as i32
+    }
+}
+
 /// The token `sampler` draws on the host from the logits `parts` hold side by side (each card's),
 /// `u` its uniform in `[0, 1)` ([`Draws::uniform`]); [`argmax`]'s where it is greedy. The distribution
 /// is [`Sampler::Sample`]'s, its cut-offs exact and what lies more than [`REACH`] below the largest left
@@ -848,6 +875,13 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
     /// [`TracedGenerator`] captures its steps under it (`burn_tt::with_numerics`), and each trace
     /// records it. `None`: whatever the device's attachment is under.
     fn numerics(&self) -> Option<burn_tt::Numerics> {
+        None
+    }
+
+    /// What the model's trace snapshots are of (`burn_tt::snapshot`): its name and setup, and the files it
+    /// was loaded from. Everything about it that its traces follow from, but its code and its weights' places
+    /// on the card, must be in one of the two. `None`: it keeps none, and is built each time.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
         None
     }
 
@@ -1692,6 +1726,31 @@ impl Kept {
             at: [None; KEPT],
             now: None,
         }
+    }
+
+    /// Its copies' buffers, a boundary's after another's.
+    pub(crate) fn tensors(&self) -> impl Iterator<Item = &TtTensor> {
+        self.copies.iter().flatten()
+    }
+
+    /// [`Kept::new`] for `cache` over the buffers `of`, as [`Kept::tensors`] gave them, taken from its
+    /// front. `None` where there are too few.
+    pub(crate) fn over<B: Backend, C: FixedShapeCache<B>>(
+        cache: &C,
+        of: &mut impl Iterator<Item = TtTensor>,
+    ) -> Option<Self> {
+        let which = cache.running();
+        let mut copies = [(); KEPT].map(|()| Vec::new());
+        for c in &mut copies {
+            c.extend(of.by_ref().take(which.len()));
+        }
+        let whole = copies.iter().all(|c| c.len() == which.len());
+        whole.then_some(Self {
+            which,
+            copies,
+            at: [None; KEPT],
+            now: None,
+        })
     }
 
     /// The furthest position, at most `common` and a multiple of `chunk`, that the sequence can be

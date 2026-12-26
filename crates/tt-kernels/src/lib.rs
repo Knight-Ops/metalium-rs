@@ -16,6 +16,8 @@
 //! this crate, not a condition a caller could handle. The runner, which talks
 //! to a device, returns [`runtime::RunError`] instead.
 
+pub use tt_layout::source;
+
 pub mod adc_copy;
 pub mod atomics;
 pub mod attention;
@@ -29,6 +31,8 @@ pub mod causal_conv;
 pub mod channel;
 pub mod chosen_attention;
 pub mod code;
+#[doc(hidden)]
+pub mod codec;
 pub mod datapath;
 pub mod delta_blocks;
 pub mod delta_rule;
@@ -67,6 +71,7 @@ pub mod startup;
 pub mod tensor;
 pub mod tile_op;
 pub mod trace;
+pub mod trace_snapshot;
 pub mod wide_top_k;
 
 mod local_movement;

@@ -11,6 +11,42 @@
 //!
 //! The target is rolled back to the committed length after each round ([`Verifier::rollback`]),
 //! and the draft is given the target's features of the committed rows only ([`Drafter::commit`]).
+//!
+//! The rule itself is [`accept`], greedy or sampled, wherever the guesses come from. The traced decoders
+//! have it from here too, with the count of what their rounds chose ([`Rounds`]).
+
+/// The tokens a round commits, given the `guesses` after its anchor: what the model chooses after each
+/// row, as far as it is the row's guess, and its choice where that ends. So 1 to `guesses.len() + 1`
+/// tokens, every one the model's own; the last of them has not been fed. `choose(row)` is asked once for
+/// each of them, in order, and for no row after: a sampler's draws go on as if by a step a token.
+pub fn accept(guesses: &[i32], mut choose: impl FnMut(usize) -> i32) -> Vec<i32> {
+    let mut chosen = Vec::with_capacity(guesses.len() + 1);
+    loop {
+        let row = chosen.len();
+        chosen.push(choose(row));
+        if guesses.get(row) != chosen.last() {
+            return chosen;
+        }
+    }
+}
+
+/// The rounds a decoder ran and the tokens they chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rounds {
+    pub rounds: u64,
+    pub tokens: u64,
+}
+
+impl Rounds {
+    /// These and one more, which chose `tokens`.
+    #[must_use]
+    pub fn and(self, tokens: usize) -> Rounds {
+        Rounds {
+            rounds: self.rounds + 1,
+            tokens: self.tokens + tokens as u64,
+        }
+    }
+}
 
 /// What a target's pass over some tokens returns.
 pub struct Extended<F> {
@@ -92,17 +128,13 @@ pub fn speculate<V: Verifier, D: Drafter<V::Features>>(
         window.push(anchor);
         window.extend_from_slice(&drafts);
         let pass = target.extend(&window);
-        let accepted = drafts
-            .iter()
-            .zip(&pass.next)
-            .take_while(|(d, t)| d == t)
-            .count();
+        let chosen = accept(&drafts, |row| pass.next[row]);
+        let accepted = chosen.len() - 1;
         // The anchor and the accepted drafts are now in the target; the rest are rolled back.
         target.rollback(position + accepted + 1);
         drafter.commit(&pass.features, accepted + 1);
-        out.tokens.extend_from_slice(&drafts[..accepted]);
-        anchor = pass.next[accepted];
-        out.tokens.push(anchor);
+        anchor = chosen[accepted];
+        out.tokens.extend(chosen);
         out.accepted.push(accepted);
     }
     out.tokens.truncate(steps);
@@ -167,6 +199,30 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    /// Against the rule said another way: the longest prefix of the guesses the choices share, and one
+    /// more. Every row up to there is chosen once, in order, and none after: a draw too many would change
+    /// the rest of a sampled reply.
+    #[test]
+    fn a_round_is_the_models_choices_up_to_the_first_that_is_not_the_guess() {
+        for k in 0..=4usize {
+            for code in 0..3usize.pow(2 * k as u32 + 1) {
+                let digit = |i: usize| (code / 3usize.pow(i as u32) % 3) as i32;
+                let guesses: Vec<i32> = (0..k).map(digit).collect();
+                let choices: Vec<i32> = (k..2 * k + 1).map(digit).collect();
+                let same = (0..k).take_while(|&i| guesses[i] == choices[i]).count();
+                let mut asked = Vec::new();
+                let chosen = accept(&guesses, |row| {
+                    asked.push(row);
+                    choices[row]
+                });
+                assert_eq!(chosen, choices[..=same], "{guesses:?} {choices:?}");
+                assert_eq!(asked, (0..=same).collect::<Vec<_>>());
+            }
+        }
+        let two = Rounds::default().and(3).and(1);
+        assert_eq!((two.rounds, two.tokens), (2, 4));
     }
 
     #[test]

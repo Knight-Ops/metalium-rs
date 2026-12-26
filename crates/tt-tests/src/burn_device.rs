@@ -489,6 +489,14 @@ fn sim_chips_factory(
         ) -> Result<burn_tt::BufferId, TtError> {
             self.buffers.upload_bfp(&mut self.session, v, r, c, format)
         }
+        fn upload_bfp_source(
+            &mut self,
+            source: &dyn tt_kernels::source::RowSource,
+            format: tt_kernels::bfp::BfpFormat,
+        ) -> Result<burn_tt::BufferId, TtError> {
+            self.buffers
+                .upload_bfp_source(&mut self.session, source, format)
+        }
         fn metadata(
             &mut self,
             bits: &[u32],

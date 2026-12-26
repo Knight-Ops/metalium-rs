@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::tensor::{Block, BlockMove};
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -128,6 +129,16 @@ pub trait Engine {
         _format: tt_kernels::bfp::BfpFormat,
     ) -> Result<BufferId, TtError> {
         Err(unsupported())
+    }
+    /// [`Engine::upload_bfp`] of a matrix given by the block (`Session::upload_bfp_source`): the same bytes. An engine
+    /// without one takes the whole matrix.
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let [rows, cols] = source.shape();
+        self.upload_bfp(&source.values(), rows, cols, format)
     }
     /// Materialize operation geometry from replayable mover immediates.
     fn metadata(
@@ -1374,6 +1385,23 @@ pub trait Engine {
         Err(no_traces())
     }
     /// Copy `src` into `dst` on the device without allocating a new buffer.
+    /// The state a trace snapshot is good for, before a build ([`DramBuffers::snapshot_state`]).
+    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+        Err(no_traces())
+    }
+    /// What was made since it was `start` ([`DramBuffers::take_snapshot`]).
+    fn take_snapshot(&mut self, _start: &[u8]) -> Result<EngineSnapshot, TtError> {
+        Err(no_traces())
+    }
+    /// Be the engine a snapshot was taken of ([`DramBuffers::put_snapshot`]).
+    fn put_snapshot(
+        &mut self,
+        _start: &[u8],
+        _state: &[u8],
+        _contents: &[u8],
+    ) -> Result<(), TtError> {
+        Err(no_traces())
+    }
     fn copy_into(&mut self, _src: BufferId, _dst: BufferId) -> Result<(), TtError> {
         Err(unsupported())
     }
@@ -1532,6 +1560,50 @@ pub struct DramBuffers {
     /// Route tables' constants by shape (`Session::route_plan`): uploaded the first time
     /// a chunk of that shape routes, kept for the traces that read them.
     route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
+}
+
+/// [`DramBuffers`]' own state, as a snapshot holds it.
+struct Tables {
+    next: BufferId,
+    live: HashMap<BufferId, tt_kernels::tensor::DramTensor>,
+    bf16: HashMap<BufferId, tt_kernels::bf16::Bf16Tensor>,
+    next_trace: u64,
+    traces: HashMap<u64, tt_kernels::trace::TraceId>,
+    route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
+}
+
+impl Tables {
+    fn read(r: &mut Reader, of: &[tt_isa::dram::DramChannel]) -> Option<Tables> {
+        use tt_kernels::{bf16::Bf16Tensor, route::RoutePlan, tensor::DramTensor, trace::TraceId};
+        Some(Tables {
+            next: r.u64()?,
+            live: (r.all(|r| Some((r.u64()?, DramTensor::read_from(r, of)?)))?)
+                .into_iter()
+                .collect(),
+            bf16: (r.all(|r| Some((r.u64()?, Bf16Tensor::read_from(r, of)?)))?)
+                .into_iter()
+                .collect(),
+            next_trace: r.u64()?,
+            traces: (r.all(|r| Some((r.u64()?, TraceId::from_raw(r.u64()?))))?)
+                .into_iter()
+                .collect(),
+            route_plans: (r.all(|r| RoutePlan::read_from(r, of))?)
+                .into_iter()
+                .map(|p| (p.shape, p))
+                .collect(),
+        })
+    }
+}
+
+/// What a build added to an engine ([`DramBuffers::take_snapshot`]).
+#[derive(Clone, Debug, Default)]
+pub struct EngineSnapshot {
+    /// Everything but tensor contents, for [`DramBuffers::put_snapshot`].
+    pub state: Vec<u8>,
+    /// The tensors' bytes and the traces'.
+    pub contents: Vec<u8>,
+    /// The buffers made since, and each one's `[rows, cols]`.
+    pub made: Vec<(BufferId, [usize; 2])>,
 }
 
 impl DramBuffers {
@@ -1833,6 +1905,135 @@ impl DramBuffers {
         self.bf16.insert(self.next, t);
         (self.next, dims)
     }
+    /// The buffers and the session's state (`Session::snapshot_state`, which reads a few tiles of each
+    /// buffer): engines of equal states do the same with the same jobs. An error where a trace lives.
+    pub fn snapshot_state<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+    ) -> Result<Vec<u8>, TtError> {
+        let mut w = Writer::default();
+        w.bytes(&s.snapshot_state(&self.held())?);
+        self.write_tables(&mut w)?;
+        Ok(w.0)
+    }
+
+    /// Every buffer's place, in the order of their numbers.
+    fn held(&self) -> Vec<&tt_kernels::tensor::Placement> {
+        let live = self.live.iter().map(|(id, t)| (id, &t.placement));
+        let bf16 = self.bf16.iter().map(|(id, t)| (id, t.placement()));
+        let mut all: Vec<_> = live.chain(bf16).collect();
+        all.sort_unstable_by_key(|&(id, _)| id);
+        all.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// What was made since the state was `start`: the session's (`Session::take_snapshot`), and the
+    /// buffers and traces by number. Refused where a buffer of `start` is gone: whoever held it then holds
+    /// it in the next process.
+    pub fn take_snapshot<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        start: &[u8],
+    ) -> Result<EngineSnapshot, TtError> {
+        let mut r = Reader(start);
+        let whole = || TtError::Device("a snapshot's start that is not whole".into());
+        let of = s.dram_channels()?;
+        let session = r.bytes().ok_or_else(whole)?;
+        let before = Tables::read(&mut r, &of).ok_or_else(whole)?;
+        let same = before
+            .live
+            .iter()
+            .all(|(id, t)| self.live.get(id) == Some(t))
+            && before
+                .bf16
+                .iter()
+                .all(|(id, t)| self.bf16.get(id) == Some(t));
+        if !same {
+            return Err(TtError::Device(
+                "a buffer made before the build was freed or replaced during it".into(),
+            ));
+        }
+        let taken = s.take_snapshot(session)?;
+        let mut w = Writer::default();
+        w.bytes(&taken.state);
+        self.write_tables(&mut w)?;
+        let live = self.live.iter().map(|(&id, t)| (id, [t.rows, t.cols]));
+        let bf16 = self.bf16.iter().map(|(&id, t)| (id, [t.rows, t.cols]));
+        let mut made: Vec<_> = live
+            .chain(bf16)
+            .filter(|(id, _)| !before.live.contains_key(id) && !before.bf16.contains_key(id))
+            .collect();
+        made.sort_unstable();
+        Ok(EngineSnapshot {
+            state: w.0,
+            contents: taken.contents,
+            made,
+        })
+    }
+
+    /// Be the engine a snapshot was taken of, its build begun at `start` (`Session::put_snapshot`): each
+    /// buffer and trace has its number there. Refused, and nothing changed, where the state here is not
+    /// `start`.
+    pub fn put_snapshot<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        start: &[u8],
+        state: &[u8],
+        contents: &[u8],
+    ) -> Result<(), TtError> {
+        if self.snapshot_state(s)? != start {
+            return Err(TtError::Device(
+                "what is on the card is not what was there when the snapshot was made".into(),
+            ));
+        }
+        let whole = || TtError::Device("a snapshot that is not whole".into());
+        let of = s.dram_channels()?;
+        let session = Reader(start).bytes().ok_or_else(whole)?;
+        let mut r = Reader(state);
+        let after = r.bytes().ok_or_else(whole)?;
+        let tables = Tables::read(&mut r, &of).filter(|_| r.0.is_empty());
+        let tables = tables.ok_or_else(whole)?;
+        s.put_snapshot(session, &self.held(), after, contents)?;
+        self.next = tables.next;
+        self.live = tables.live;
+        self.bf16 = tables.bf16;
+        self.next_trace = tables.next_trace;
+        self.traces = tables.traces;
+        self.route_plans = tables.route_plans;
+        Ok(())
+    }
+
+    /// As [`Tables::read`] reads.
+    fn write_tables(&self, w: &mut Writer) -> Result<(), TtError> {
+        if !self.halves.is_empty() {
+            return Err(TtError::Device(
+                "weights held as two halves are in no snapshot".into(),
+            ));
+        }
+        fn sorted<V>(m: &HashMap<u64, V>) -> Vec<(&u64, &V)> {
+            let mut all: Vec<_> = m.iter().collect();
+            all.sort_unstable_by_key(|(&id, _)| id);
+            all
+        }
+        w.u64(self.next);
+        w.all(&sorted(&self.live), |w, (&id, t)| {
+            w.u64(id);
+            t.write_to(w);
+        });
+        w.all(&sorted(&self.bf16), |w, (&id, t)| {
+            w.u64(id);
+            t.write_to(w);
+        });
+        w.u64(self.next_trace);
+        w.all(&sorted(&self.traces), |w, (&id, t)| {
+            w.u64(id);
+            w.u64(t.raw());
+        });
+        let mut plans: Vec<_> = self.route_plans.values().collect();
+        plans.sort_unstable_by_key(|p| (p.shape.tokens, p.shape.k, p.shape.experts));
+        w.all(&plans, |w, p| p.write_to(w));
+        Ok(())
+    }
+
     pub fn begin_trace<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2208,6 +2409,16 @@ impl DramBuffers {
         let t = s
             .upload_bfp_part(values, stride_col0, rows, cols, format)
             .map_err(TtError::from)?;
+        Ok(self.insert(t).0)
+    }
+
+    pub fn upload_bfp_source<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let t = s.upload_bfp_source(source, format).map_err(TtError::from)?;
         Ok(self.insert(t).0)
     }
 
@@ -4407,6 +4618,7 @@ struct Attached {
     supports_dram: Arc<OnceLock<bool>>,
     /// Whether the engine takes `Engine::matmul_dram_batched_layout`, asked once.
     supports_layout: Arc<OnceLock<bool>>,
+    on_a_mesh: Arc<OnceLock<bool>>,
     /// This attachment's number, unique in the process: what a cache of
     /// device buffers made for it ([`attachment`]) is keyed by, so a later
     /// attachment of the same device never reads them.
@@ -4670,6 +4882,7 @@ where
                     epoch,
                     supports_dram: Arc::default(),
                     supports_layout: Arc::default(),
+                    on_a_mesh: Arc::default(),
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
             );
@@ -4808,6 +5021,7 @@ where
                     epoch,
                     supports_dram: Arc::default(),
                     supports_layout: Arc::default(),
+                    on_a_mesh: Arc::default(),
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
             );
@@ -5177,6 +5391,18 @@ pub(crate) fn supports_batched_layout(device: TtDevice) -> bool {
     *known.get_or_init(|| run(device, |engine, _| engine.supports_batched_layout()))
 }
 
+/// Whether `device` is several cards that compute as one ([`mesh_execution`]), which waits for nothing but the first
+/// time it is asked an attachment.
+pub(crate) fn on_a_mesh(device: TtDevice) -> bool {
+    let known = with_attached(|a| {
+        a.get(&device)
+            .filter(|d| d.live())
+            .map(|d| d.on_a_mesh.clone())
+    })
+    .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
+    *known.get_or_init(|| mesh_execution(device).is_some())
+}
+
 /// Can `device` be used for device ops: it has an engine, or the registry
 /// attaches one now? `false` for a device nothing can serve (no such card),
 /// whose tensors then stay on the host. The reason is remembered and the next
@@ -5303,6 +5529,33 @@ pub(crate) fn upload_bfp(
             engine
                 .upload_bfp(&f32s(&values)?, rows, cols, format)
                 .map(|e| (e, [rows, cols]))
+        },
+    )
+    .0
+}
+
+/// [`upload_bfp`] of a matrix given by the block, decoded on the device's thread as it is packed.
+pub(crate) fn upload_bfp_source(
+    device: TtDevice,
+    source: Arc<dyn tt_kernels::source::RowSource>,
+    format: tt_kernels::bfp::BfpFormat,
+) -> BufferId {
+    let dims = source.shape();
+    let [rows, cols] = dims;
+    let packed = tt_isa::format::TileFormat::new(format.l1_format());
+    let tiles = rows.div_ceil(32) * cols.div_ceil(32);
+    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
+    crate::report::uploaded_bytes(bytes as u64);
+    submit(
+        "upload",
+        device,
+        dims,
+        move || format!("upload {format:?} [{rows}, {cols}], read as it is packed"),
+        move |engine, _| {
+            engine
+                .upload_bfp_source(&*source, format)
+                .map(|e| (e, dims))
         },
     )
     .0
@@ -7457,6 +7710,14 @@ where
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
         b.upload_bfp(&mut *self.session, v, rows, cols, format)
     }
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = self.buffers.as_mut().ok_or_else(unsupported)?;
+        b.upload_bfp_source(&mut *self.session, source, format)
+    }
     fn metadata(
         &mut self,
         bits: &[u32],
@@ -8477,6 +8738,18 @@ where
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
     }
+    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.snapshot_state(&mut *self.session)
+    }
+    fn take_snapshot(&mut self, start: &[u8]) -> Result<EngineSnapshot, TtError> {
+        let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
+        bufs.take_snapshot(&mut *self.session, start)
+    }
+    fn put_snapshot(&mut self, start: &[u8], state: &[u8], contents: &[u8]) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.put_snapshot(&mut *self.session, start, state, contents)
+    }
     fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
         Ok(self.session.clear_scattered_programs()?)
     }
@@ -9391,6 +9664,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<BufferId, TtError> {
         let b = &mut self.buffers;
         b.upload_bfp(self.fabric.chips[0].session(), v, rows, cols, format)
+    }
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = &mut self.buffers;
+        b.upload_bfp_source(self.fabric.chips[0].session(), source, format)
     }
     fn metadata(
         &mut self,

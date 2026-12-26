@@ -25,6 +25,7 @@
 pub mod bfp;
 mod convert;
 mod layout;
+pub mod source;
 mod view;
 
 pub use convert::{HostDtype, LayoutError};

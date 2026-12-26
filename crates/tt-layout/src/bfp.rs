@@ -168,6 +168,44 @@ pub fn pack_tiles<'a>(
     }
 }
 
+/// Tiles whose values [`pack_source`] asks its source for at once: 128 KiB of them, a core's own cache.
+const STRIP: usize = 32;
+
+/// [`pack_tiles`] of a matrix given by the block ([`crate::source::RowSource`]): the same bytes, with only a strip
+/// of its values in memory at a time.
+pub fn pack_source(
+    source: &(impl crate::source::RowSource + ?Sized),
+    tiles: std::ops::Range<usize>,
+    format: BfpFormat,
+    out: &mut [u8],
+    stride: usize,
+) {
+    let [rows, cols] = source.shape();
+    let ct = cols.div_ceil(32).max(1);
+    let mut strip = vec![0f32; STRIP * TILE_DATUMS];
+    let mut t = tiles.start;
+    while t < tiles.end {
+        let (i, j) = (t / ct, t % ct);
+        let n = STRIP.min(ct - j).min(tiles.end - t);
+        let (r, c) = (
+            32 * i..(32 * i + 32).min(rows),
+            32 * j..(32 * (j + n)).min(cols),
+        );
+        let (height, width) = (r.len(), c.len());
+        source.fill(r, c, &mut strip, width);
+        pack_tiles(
+            |k| &strip[k * width..][..width],
+            height,
+            width,
+            0..n,
+            format,
+            &mut out[(t - tiles.start) * stride..],
+            stride,
+        );
+        t += n;
+    }
+}
+
 /// [`pack_tiles`] in `format`, whose datums are `W` bits.
 fn pack_tiles_of<'a, const W: u32>(
     row: impl Fn(usize) -> &'a [f32],
@@ -216,6 +254,48 @@ fn pack_tiles_of<'a, const W: u32>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source's tiles are those of its matrix, in every format, at ragged shapes, from any tile on; the
+    /// control: other values' differ.
+    #[test]
+    fn a_source_packs_as_its_matrix() {
+        use crate::source::{RowSource, Rows};
+        for [rows, cols] in [[32, 32], [70, 1100], [33, 2080], [5, 3]] {
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    f32::from_bits((i as u32).wrapping_mul(0x9e37_79b9) & 0x83ff_ffff | 0x3c00_0000)
+                })
+                .collect();
+            let source = Rows::new(&values, [rows, cols]);
+            assert_eq!(source.values(), values);
+            let tiles = rows.div_ceil(32) * cols.div_ceil(32);
+            for format in [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2] {
+                let bytes = format.image().total_bytes() - format.image().header_bytes();
+                let stride = bytes + 16;
+                for run in [0..tiles, tiles / 3..tiles, tiles - 1..tiles] {
+                    let (mut want, mut got) = (
+                        vec![0xa5u8; run.len() * stride],
+                        vec![0xa5u8; run.len() * stride],
+                    );
+                    let row = |r: usize| &values[r * cols..][..cols];
+                    pack_tiles(row, rows, cols, run.clone(), format, &mut want, stride);
+                    pack_source(&source, run.clone(), format, &mut got, stride);
+                    assert!(got == want, "[{rows}, {cols}] {format:?} tiles {run:?}");
+                    if rows > 5 {
+                        let other: Vec<f32> = values.iter().rev().copied().collect();
+                        pack_source(
+                            &Rows::new(&other, [rows, cols]),
+                            run,
+                            format,
+                            &mut got,
+                            stride,
+                        );
+                        assert!(got != want);
+                    }
+                }
+            }
+        }
+    }
 
     /// `step92_bfp_formats`' independent oracle, with its f64 scaling, over BF16-truncated
     /// values: the bytes the card's packer wrote on both cards.

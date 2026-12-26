@@ -51,6 +51,9 @@ use crate::runtime::{self, Kernel, Resident, RoleImages, RunError, Schedule};
 use crate::tensor::{self, DramAlloc, DramTensor, Step, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
+mod snapshot;
+pub use snapshot::{Snapshot, SNAPSHOT_VERSION};
+
 /// Every baby RISC-V held in reset: what the cleanup write leaves behind, and
 /// the resting state between runs.
 ///
@@ -1148,6 +1151,8 @@ pub struct Session<T: Transport> {
     packed_twins_on: bool,
     /// [`Session::set_barrier_release`].
     barrier_release: bool,
+    /// [`Session::set_weight_stream`].
+    weight_stream: bool,
     /// [`Session::set_split_barriers`].
     split_barriers: bool,
     /// [`Session::set_barrier_prune`].
@@ -1703,6 +1708,9 @@ fn copy_rows(src: &[u8], rows: usize, src_stride: usize, dst: &mut [u8], dst_str
         }
     });
 }
+
+/// Writes the given tiles packed, one every so many bytes, from the end of the first one's header on.
+type PackTiles<'a> = &'a dyn Fn(std::ops::Range<usize>, &mut [u8], usize);
 
 /// What an upload or write takes: FP32 values, or any element's datums as
 /// their bits -- tilized from either without converting the other.
@@ -3469,7 +3477,7 @@ const SHORT_BY: &str = "from an earlier build's fastest, ";
 /// job may lead with a list read ahead ([`tensor::BUSY_PREFETCH`]), which waits on no unit: where any
 /// does, those lists are a round of their own before the first, a hole on a unit without one.
 #[allow(clippy::type_complexity)]
-fn linked_groups(
+pub(crate) fn linked_groups(
     jobs: &[tensor::Job],
     units: usize,
 ) -> Result<Option<Vec<Vec<Option<Vec<Step>>>>>, TensorError> {
@@ -3555,7 +3563,47 @@ fn linked_groups(
     }
     let per = (LIST_MAX as usize - LINKED_LIST) / (widest + LINKED_CHUNK);
     let k = per.clamp(1, GROUP_MAX);
-    let groups = chunks.div_ceil(k);
+    // Not inside a weight-stream product's subblock: its later chunks go with its first, as many
+    // subblocks a list as the entries of the unit with the most leave room for.
+    let held = |c: usize| {
+        jobs.iter().any(|job| {
+            matches!(job.get(3 * c), Some(Step::List { what, .. })
+                if *what == crate::matmul::weight_stream::HELD)
+        })
+    };
+    let mut cuts: Vec<usize> = (0..chunks).step_by(k).collect();
+    // Nor by the widest chunk where a job's first is far wider than the rest.
+    let summed = jobs.iter().flatten().any(
+        |step| matches!(step, Step::List { what, .. } if *what == crate::attention_bounded::GATHER),
+    );
+    if summed || (0..chunks).any(held) {
+        let entries = |job: &tensor::Job, c: usize| -> usize {
+            let lists = job[3 * c..3 * c + 3].iter().map(|step| match step {
+                Step::List { entries, .. } => entries.len(),
+                _ => 0,
+            });
+            lists.sum::<usize>() + LINKED_CHUNK
+        };
+        let starts: Vec<usize> = (0..chunks).filter(|&c| !held(c)).chain([chunks]).collect();
+        let fits = |a: usize, b: usize| {
+            let whole = |job: &tensor::Job| {
+                (a..b).map(|c| entries(job, c)).sum::<usize>() + LINKED_LIST <= LIST_MAX as usize
+            };
+            b - a <= GROUP_MAX && jobs.iter().filter(|j| !j.is_empty()).all(whole)
+        };
+        cuts = vec![0];
+        for w in starts.windows(2) {
+            let from = *cuts.last().expect("the first");
+            if !fits(from, w[1]) {
+                if w[0] == from || !fits(w[0], w[1]) {
+                    return refuse("a subblock's chunks do not fit one list");
+                }
+                cuts.push(w[0]);
+            }
+        }
+    }
+    let groups = cuts.len();
+    cuts.push(chunks);
     let mut out: Vec<Vec<Option<Vec<Step>>>> = vec![Vec::new(); units];
     for (j, job) in jobs.iter().enumerate() {
         let unit = &mut out[j % units];
@@ -3567,7 +3615,10 @@ fn linked_groups(
             unit.extend(std::iter::repeat_with(|| None).take(groups));
             continue;
         }
-        unit.extend(job.chunks(3 * k).map(|g| Some(g.to_vec())));
+        unit.extend(
+            cuts.windows(2)
+                .map(|w| Some(job[3 * w[0]..3 * w[1]].to_vec())),
+        );
     }
     // Trailing holes stand for nothing.
     for unit in &mut out {
@@ -4120,6 +4171,7 @@ impl<T: Transport> Session<T> {
             capture_twins: Vec::new(),
             // `TT_BARRIER_RELEASE=0`: every unit polls unit 0's counter, as before.
             barrier_release: std::env::var("TT_BARRIER_RELEASE").map_or(true, |v| v != "0"),
+            weight_stream: std::env::var("TT_WEIGHT_STREAM").map_or(true, |v| v != "0"),
             // B arrives at once and waits later (docs/learnings/streaming-dataflow-architecture.md).
             split_barriers: crate::dm::SPLIT_BARRIERS_DEFAULT,
             // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
@@ -5171,9 +5223,40 @@ impl<T: Transport> Session<T> {
                 values.len()
             )));
         }
-        let span = crate::startup::span(crate::startup::Stage::Upload);
         let host = format.host();
-        let image = host.image();
+        let row = |r: usize| &values[r * stride + col0..][..cols];
+        self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
+            crate::matmul::pack_bfp_into(&row, rows, cols, tiles, host, out, slot)
+        })
+    }
+
+    /// [`Session::upload_bfp`] of a matrix given by the block: the same bytes on the card, decoded as they are
+    /// packed, with no F32 matrix in host memory.
+    pub fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_layout::source::RowSource,
+        format: crate::bfp::BfpFormat,
+    ) -> Result<DramTensor, TensorError> {
+        let [rows, cols] = source.shape();
+        let layout = self.stored_layout([rows.div_ceil(32), cols.div_ceil(32)])?;
+        let host = format.host();
+        let t = self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
+            crate::matmul::pack_source_into(source, tiles, host, out, slot)
+        })?;
+        Ok(DramTensor::from_bfp(t))
+    }
+
+    /// A new `[rows, cols]` tensor in `format`, its tiles as `pack` writes them.
+    fn upload_packed(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        format: crate::bfp::BfpFormat,
+        layout: tensor::Layout,
+        pack: PackTiles<'_>,
+    ) -> Result<crate::bfp::BfpTensor, TensorError> {
+        let span = crate::startup::span(crate::startup::Stage::Upload);
+        let image = format.host().image();
         let data = (image.total_bytes() - image.header_bytes()) as u64;
         debug_assert_eq!(image.header_bytes() as u64, tt_isa::dm::TILE_DATA);
         let grid = [rows.div_ceil(32), cols.div_ceil(32)];
@@ -5188,7 +5271,7 @@ impl<T: Transport> Session<T> {
         if let Some(d) = self.dram.as_mut() {
             d.alloc.note_host_written(&t.placement);
         }
-        let written = self.write_packed(&t, values, [stride, col0], slot as usize, data);
+        let written = self.write_packed(&t, pack, slot as usize, data);
         if let Err(e) = written {
             let _ = self.free_bfp(t);
             return Err(e);
@@ -5196,22 +5279,16 @@ impl<T: Transport> Session<T> {
         Ok(t)
     }
 
-    /// `values` packed into `t`'s slots: by the card from pinned host memory where there is
+    /// What `pack` gives written into `t`'s slots: by the card from pinned host memory where there is
     /// some and nothing is being captured, else through the BAR a tile at a time.
     fn write_packed(
         &mut self,
         t: &crate::bfp::BfpTensor,
-        values: &[f32],
-        [stride, col0]: [usize; 2],
+        pack: PackTiles<'_>,
         slot: usize,
         data: u64,
     ) -> Result<(), TensorError> {
-        let (rows, cols, format) = (t.rows(), t.cols(), t.format().host());
         let tiles = t.tile_count();
-        let row = |r: usize| &values[r * stride + col0..][..cols];
-        let pack = |range: std::ops::Range<usize>, out: &mut [u8]| {
-            crate::matmul::pack_bfp_into(&row, rows, cols, range, format, out, slot)
-        };
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;
             for first in (0..tiles).step_by(per) {
@@ -5225,6 +5302,7 @@ impl<T: Transport> Session<T> {
                         pack(
                             first..first + n,
                             &mut buf[at + tt_isa::dm::TILE_DATA as usize..],
+                            slot,
                         )
                     });
                 }
@@ -5245,7 +5323,11 @@ impl<T: Transport> Session<T> {
             return Ok(());
         }
         let mut images = vec![0u8; tiles * slot];
-        pack(0..tiles, &mut images[tt_isa::dm::TILE_DATA as usize..]);
+        pack(
+            0..tiles,
+            &mut images[tt_isa::dm::TILE_DATA as usize..],
+            slot,
+        );
         let Session { dev, dram, .. } = self;
         let d = dram
             .as_mut()
@@ -15079,6 +15161,59 @@ impl<T: Transport> Session<T> {
         )
     }
 
+    /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
+    /// ([`crate::matmul::weight_stream`]), cut as `shape`: the bits of
+    /// [`Session::matmul_dram_as`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_weight_stream(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        shape: crate::matmul::weight_stream::Shape,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        feed: crate::matmul::weight_stream::Feed,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            got => {
+                return Err(TensorError::Elem {
+                    op: "a weight-stream product".into(),
+                    got,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let tiles: Vec<(u8, u8)> = self
+            .units
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect();
+        let work = self.dram_state().and_then(|d| {
+            crate::matmul::weight_stream::jobs(
+                &mut d.alloc,
+                a,
+                b,
+                shape,
+                fidelity,
+                out,
+                feed,
+                &tiles,
+                None,
+            )
+        })?;
+        let units = work.jobs.len();
+        self.note_flops(
+            2 * a.rows as u64 * a.cols as u64 * b.cols as u64,
+            Some(fidelity),
+        );
+        let c = self.writing_arena(|s| s.execute_on(work, units, budget))?;
+        c.set_pad(tensor::Pad::Zero);
+        Ok(c)
+    }
+
     /// [`Session::matmul_dram_as`] with the result written into `into`, a tensor the caller
     /// holds or a column view of one ([`DramTensor::cols_view`]), of the result's shape, its
     /// element the result's (F32 or BF16): a product split along `N` over cards writes its
@@ -15542,7 +15677,13 @@ impl<T: Transport> Session<T> {
         // (eager training ran 1.5-2.9x slower on measured blocks, F4b.2), so it runs `Auto`'s.
         let measuring =
             self.block_stream == tensor::BlockStream::Measured && self.capture.is_some();
-        if measuring && max_k_tiles.is_none() {
+        let plain = !a_transposed && !b_transposed && runs.is_none() && dense.is_none();
+        let streamed = if self.weight_stream && measuring && plain && max_k_tiles.is_none() {
+            crate::matmul::weight_stream::choose(a, b, fidelity, units)
+        } else {
+            None
+        };
+        if measuring && max_k_tiles.is_none() && streamed.is_none() {
             let k = if a_transposed { a.rows } else { a.cols };
             let n = if b_transposed { b.rows } else { b.cols };
             let m = if a_transposed { a.cols } else { a.rows };
@@ -15785,77 +15926,107 @@ impl<T: Transport> Session<T> {
         // or by a development probe's weights.
         let deal = tensor::probing_deal().or_else(|| self.even_deal.then(Vec::new));
         let built = self.mark();
-        let out = self
-            .dram_state()
-            .and_then(|d| {
-                tensor::matmul_dram_prefetching_into(
-                    &mut d.alloc,
-                    ca.as_ref().unwrap_or(a),
-                    a_transposed,
-                    cb.as_ref().unwrap_or(b),
-                    b_transposed,
-                    route,
-                    fidelity,
-                    units,
-                    allow_mop,
-                    pipeline,
-                    max_k_tiles,
-                    tensor::Reads {
-                        thin,
-                        resident_a,
-                        unpack_b,
-                        packed_a,
-                        stacked_a: stack.as_ref().or(stacked.as_ref()),
-                        stream_k,
-                        stream_prefetch,
-                        prefetch_units,
-                        block_stream,
-                        reuse,
+        let unit_tiles: Vec<(u8, u8)> = self.units[..units]
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect();
+        let out = match streamed {
+            Some(shape) => self
+                .dram_state()
+                .and_then(|d| {
+                    crate::matmul::weight_stream::jobs(
+                        &mut d.alloc,
+                        ca.as_ref().unwrap_or(a),
+                        cb.as_ref().unwrap_or(b),
+                        shape,
+                        fidelity,
                         out,
-                    },
-                    &prefetch,
-                    spread,
-                    &busy,
-                    &tiles,
-                    deal.as_deref(),
-                    into,
-                )
-            })
-            .and_then(|(mut work, dealt)| {
-                self.stage(HostStage::Build, built);
-                if let Some((whole, runs)) = runs {
-                    tensor::scatter_one_row_into_runs(&mut work.jobs, &work.out, whole, runs)?;
-                }
-                if let Some(twin) = &out_twin {
-                    twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
-                    if twinned {
-                        work.desc = work.desc.writing(twin);
+                        crate::matmul::weight_stream::Feed::Stream,
+                        &unit_tiles,
+                        into,
+                    )
+                })
+                .and_then(|work| {
+                    self.stage(HostStage::Build, built);
+                    self.writing_arena(|s| s.execute_on(work, units, budget))
+                }),
+            None => self
+                .dram_state()
+                .and_then(|d| {
+                    tensor::matmul_dram_prefetching_into(
+                        &mut d.alloc,
+                        ca.as_ref().unwrap_or(a),
+                        a_transposed,
+                        cb.as_ref().unwrap_or(b),
+                        b_transposed,
+                        route,
+                        fidelity,
+                        units,
+                        allow_mop,
+                        pipeline,
+                        max_k_tiles,
+                        tensor::Reads {
+                            thin,
+                            resident_a,
+                            unpack_b,
+                            packed_a,
+                            stacked_a: stack.as_ref().or(stacked.as_ref()),
+                            stream_k,
+                            stream_prefetch,
+                            prefetch_units,
+                            block_stream,
+                            reuse,
+                            out,
+                        },
+                        &prefetch,
+                        spread,
+                        &busy,
+                        &tiles,
+                        deal.as_deref(),
+                        into,
+                    )
+                })
+                .and_then(|(mut work, dealt)| {
+                    self.stage(HostStage::Build, built);
+                    if let Some((whole, runs)) = runs {
+                        tensor::scatter_one_row_into_runs(&mut work.jobs, &work.out, whole, runs)?;
                     }
-                }
-                self.prefetch_anchor = match dealt {
-                    Some(_) => anchors,
-                    None => Vec::new(),
-                };
-                self.busy_anchor = busy_anchor;
-                // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
-                // each tile's rows packed by the job that wrote the tile, so on its unit.
-                let dense = dense.map(|d| {
-                    let target = into.cloned().unwrap_or_else(|| work.out.alias());
-                    let writers = tensor::tile_writers(&work.jobs, &target);
-                    (d.alias(), target, writers, work.jobs.len())
-                });
-                let spread = dealt.unwrap_or(units);
-                let r = self.execute_on(work, spread, budget);
-                self.prefetch_anchor = Vec::new();
-                self.busy_anchor = None;
-                self.busy_moves.clear();
-                if let (Ok(_), Some((d, target, writers, jobs))) = (&r, dense) {
-                    let dealt =
-                        self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread)?;
-                    self.last_dense_dealt = Some(dealt);
-                }
-                r
-            });
+                    if let Some(twin) = &out_twin {
+                        twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
+                        if twinned {
+                            work.desc = work.desc.writing(twin);
+                        }
+                    }
+                    self.prefetch_anchor = match dealt {
+                        Some(_) => anchors,
+                        None => Vec::new(),
+                    };
+                    self.busy_anchor = busy_anchor;
+                    // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
+                    // each tile's rows packed by the job that wrote the tile, so on its unit.
+                    let dense = dense.map(|d| {
+                        let target = into.cloned().unwrap_or_else(|| work.out.alias());
+                        let writers = tensor::tile_writers(&work.jobs, &target);
+                        (d.alias(), target, writers, work.jobs.len())
+                    });
+                    let spread = dealt.unwrap_or(units);
+                    let r = self.execute_on(work, spread, budget);
+                    self.prefetch_anchor = Vec::new();
+                    self.busy_anchor = None;
+                    self.busy_moves.clear();
+                    if let (Ok(_), Some((d, target, writers, jobs))) = (&r, dense) {
+                        let dealt = self.rows_to_dense_dealt(
+                            &target,
+                            &d,
+                            writers.as_deref(),
+                            jobs,
+                            spread,
+                        )?;
+                        self.last_dense_dealt = Some(dealt);
+                    }
+                    r
+                }),
+        };
         // This product is the next one's anchor: a unit idle after it can prefetch for that one.
         // It is also the own anchor of each unit whose stream grew in it (a job, a list read
         // ahead), and of each unit that has none yet.
@@ -17249,6 +17420,8 @@ impl<T: Transport> Session<T> {
         let g = chains.first().map_or(0, |c| c.q.len());
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * g).sum();
         let units = self.spread_for(blocks * (d / 32 + dv / 32) * lb.div_ceil(32));
+        // Before the chains are cut: a piece is no item of its own.
+        let on = bounded::exp_on(chains.len() * g, units);
         // As many pieces a chain for every chain: the merge takes them together.
         let shortest = chains.iter().map(|c| c.blocks.len()).min().unwrap_or(0);
         let pieces = (units / chains.len().max(1)).min(shortest);
@@ -17311,6 +17484,7 @@ impl<T: Transport> Session<T> {
                     units,
                     pipelined,
                     &tiles,
+                    on,
                 )
             });
             let out = self.execute_on(work?, units, budget)?;
@@ -18377,6 +18551,13 @@ impl<T: Transport> Session<T> {
     /// open; [`tensor::BlockStream::Measured`] by default.
     pub fn set_block_stream(&mut self, mode: tensor::BlockStream) {
         self.block_stream = mode;
+    }
+
+    /// Whether a captured product that the model puts well under its blocked form streams its
+    /// weight past resident strips of `A` ([`crate::matmul::weight_stream`]; the same bits), asked
+    /// before any block is measured for it. On by default; `TT_WEIGHT_STREAM=0` at open.
+    pub fn set_weight_stream(&mut self, on: bool) {
+        self.weight_stream = on;
     }
 
     /// A gate's scores in place of the times [`tensor::BlockStream::Measured`] measures: each

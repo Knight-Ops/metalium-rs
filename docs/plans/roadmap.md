@@ -34,6 +34,8 @@ In execution order:
 4. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
 5. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
+6. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+   `Autodiff` ops, and LoRA fine-tuning.
 
 ## Prefill
 
@@ -89,7 +91,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 **Muse Glimmer 1.5** ([README](../../crates/tt-models/src/glimmer/README.md))
 
-- [ ] Global attention over 263,040 keys: 27.9 ms an op, ~0.36 s of a chunk's 0.83.
+- [ ] Global attention over 263,040 keys: 20.3 ms an op alone (`1798212639`), about 3x its arithmetic's floor; 15.5 of it
+  are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
 - [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
 - [ ] Drafting with `Muse-Glimmer-1.5-30B-assistant`: its acceptance and the cost of a pass over its tokens decide it.
@@ -133,9 +136,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
   products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
   the block. One more cold start each way, on a quiet host.
-- [ ] **Trace snapshots on disk.** A trace holds absolute addresses, so a snapshot is valid only where weights, cache,
-  allocations, program-cache layout, firmware and grid all reproduce. Key it by a digest of the allocation log, refuse
-  any mismatch, and gate it with a perturbed placement.
+- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, and for generators other
+  than `TracedPipeline`.
 - [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.
@@ -159,6 +161,8 @@ it is scheduled.
 - [ ] More than two cards; a physical p300.
 
 ## Training
+
+The plan, with ordered phases and acceptance gates, is [training.md](training.md). Open items:
 
 - [ ] **`tt-mnist --fusion` panics** in burn-fusion (`Should have handle for tensor`), as last run in 2026-11, and no
   gate runs it. Reproduce, fix, add a smoke entry.

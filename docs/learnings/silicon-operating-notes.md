@@ -280,6 +280,15 @@ alone needs an ID only that core issues on: the `dm::TXN_*` constants.
   so a grid row is two rectangles.
 - Many senders at once work: 22 overlapping row and column rectangles on NoC #1 (`step274_operand_multicast`). Senders
   into the *same* rectangle serialise.
+- **A rectangle may hold its sender**: the NIU leaves its own tile out (`NOC_CMD_BRCST_SRC_INCLUDE` clear) and one
+  acknowledgement fewer comes back (`step218`). Only a rectangle of the sender alone is refused.
+- **Send a multicast from its rectangle's entry corner**, on NoC #1 the highest column and row: from there its tree stays
+  inside. From any other tile of the rectangle it goes round the grid, across other rectangles' paths: eight rectangles
+  of 15 tiles took ~14.4 us a 60 KB chunk with rotating senders, ~5.4 with a sender at the corner (`1798089045`,
+  `1798091828`). A chunk costs its sender ~4 us and ~0.1 us a further 4.6 KB, so long chunks pay.
+- **One count of all readers' frees does not guard a ring of slots.** A fast reader's surplus stood for a slow reader still
+  using the slot: 12,288 wrong values on a product's third replay, none on its eager run (`1798094525`). Give each slot a
+  credit word (`matmul::weight_stream`), and check a replay's output, not only the eager op's.
 - **All 21 NoC atomic forms work on L1** (`step116_noc_atomics`): variable-width add, compare-and-swap, swaps, Zaamo
   operations and accumulates. The completion interrupt source bit is sticky until cleared (`step117_niu_completion`).
 - `NIU_MST_RD_DATA_WORD_RECEIVED` counts every read arriving at the tile, other tiles' L1 included. It is not a GDDR
@@ -371,6 +380,15 @@ it.
   and 4 at once. Reading the columns' pieces in turn spreads the same bytes (`1793763811`, `1793765738`).
 - Large entries make it worse. At 16 KiB with 8-12 readers a channel the ends spread by tens of microseconds.
 - It is not worth evening where units alternate reads and kernels, as batched attention does.
+
+### A tensor of few columns lies on few channels
+
+A tensor stored by column with fewer tile columns than channels takes one channel a column, from the channel after the
+last allocation's (`Layout::for_weight`). Which channels it gets then depends on everything allocated before it, and 120
+units reading the same tiles from GDDR feel it: bounded attention over 263,040 keys took 40.7 ms with its keys from
+channel 0, 45.0 from 2 and 48.8 from 3 (`1798117335`, `1798117373`). With one unit in four reading for the rest, 27.5-28.3
+wherever they lay. The cause is not measured. Time an op bound by such reads at more than one start
+(`silicon_bench_attention_bounded` does), or two single runs of the same code can differ by 20%.
 
 ### The movers' per-entry costs
 
@@ -543,6 +561,8 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   on C0 and says that `NOP`s do not replace it. `tt_isa::hazard` refuses a program without it (`GprNotSettled`).
 - **`SETDMAREG` then `WRCFG` has no wait in our programs.** The page asks for the same one there. None has gone wrong on
   silicon: a measurement, not a guarantee. `SETDMAREG` takes one cycle, `ADDDMAREG` three or four.
+- `REPLAY` can record a body without running it, SFPU instructions and `PACR`s in one body, on the pack role
+  (2026-12-25, card 0, `1798225450`). The kernel that did is not in the tree, so no gate covers it.
 - **Configuration published from a tight `REPLAY` body** needs `STALLWAIT(EVERYTHING, CONFIG_BUSY)` between the last
   scalar arithmetic and the `WRCFG`; without it the previous descriptor is published (`step100_scalar_config`).
 - **Completion conditions:** C0 for Scalar Unit requests, C9 for the TDMA mover (`XMOV`), C12 for configuration.
@@ -576,6 +596,10 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
 - `FirstDatum = Z * XDim + X` with a flat descriptor. **Each unpack latches its counters at issue**, so they may
   change straight after an `UNPACR` with no wait. Aiming a run of face rows costs four words, 2.6x less than a
   configuration write (`probe_conv_shift`, `step393_causal_conv`).
+- **Counters can aim both unpackers' tiles**, for `SrcA` and `SrcB`: `FirstDatum = (Z * YDim + Y) * XDim + X`, with `XDim` a slot's
+  datums (1,056 for a 2,112-byte BF16 slot, 1,040 for FP32) and `YDim` a row's tiles. The unpack's own channel 0 increments
+  step to the next tile with nothing drained between. An input `Y` or `Z` takes eight bits, and later programs find the
+  counters as they were left (`step397_attention_bounded`, `1798207222`).
 - Unpack and pack only whole 16-datum rows into `Dst`. Clearing `Dst` drops validity, not data, so writing part of a
   row makes the other columns' old bits visible again.
 - Splitting one operand's X range over two `UNPACR`s does not concatenate it: the second restarts the output address.

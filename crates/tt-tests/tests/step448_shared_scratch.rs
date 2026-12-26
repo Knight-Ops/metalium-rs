@@ -538,6 +538,72 @@ fn what_a_refused_capture_left_is_not_taken_while_it_is_held() {
     });
 }
 
+/// An op refused for want of program room, its result placed in other traces' scratch already, leaves nothing
+/// there: its caller never had that tensor to give back. The other trace replays at once, and every byte is back
+/// at the end.
+#[test]
+fn an_op_refused_over_shared_scratch_leaves_nothing_there() {
+    open(|s| {
+        s.sync().unwrap();
+        let before = free_total(s);
+        s.set_capture_reuse(true);
+        s.set_scratch_sharing(true);
+        let [r, c] = SHAPES[0];
+        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let w = s
+            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .unwrap();
+        // The chains, and more programs than they have.
+        let longer = |s: &mut S<'_>| {
+            let mut t = chains(s, &x, &w);
+            for kind in [
+                kind_sfpu::SQRT,
+                kind_sfpu::RSQRT,
+                kind_sfpu::SIN,
+                kind_sfpu::COS,
+                kind_sfpu::TANH,
+                kind_sfpu::SIGMOID,
+                kind_sfpu::EXPM1,
+                kind_sfpu::LOG1P,
+                kind_sfpu::ERF,
+                kind_sfpu::HARD_SIGMOID,
+            ] {
+                let next = s.eltwise(op(kind), &t, None);
+                s.free(t).unwrap();
+                t = next?;
+            }
+            Ok::<_, TensorError>(t)
+        };
+        plan(s, |s| vec![longer(s).unwrap()]);
+        assert!(s.begin_trace_planned_as(7).unwrap());
+        let y = longer(s).unwrap();
+        let whole = s.end_trace().unwrap();
+        s.free(y).unwrap();
+        s.release_trace(whole).unwrap();
+
+        // Program room for the chains alone.
+        let (alone, _) = capture(s, SHAPES[1], true);
+        let used = s.trace_footprint(alone.id).unwrap();
+        let used = used.iter().flatten().map(|f| f.program_bytes).max();
+        alone.release(s);
+        s.limit_program_cache((used.unwrap() + 256).next_multiple_of(16))
+            .unwrap();
+        let (mut first, _) = capture(s, SHAPES[1], true);
+        // Refused, not split into segments that fit.
+        s.set_program_segments(false);
+        assert!(s.begin_trace_cached(7).unwrap(), "the plan is kept");
+        let refused = longer(s).unwrap_err().to_string();
+        assert!(refused.contains("do not fit"), "{refused}");
+        assert!(s.end_trace().is_err());
+        s.set_program_segments(true);
+        first.replay(s, 2);
+        assert!(first.holds_what_it_should(s));
+        s.free(x).unwrap();
+        s.free(w).unwrap();
+        release_all(s, vec![first], before);
+    });
+}
+
 /// Two cards that send each other a tensor and give it back before their capture ends, the last exchange's:
 /// the other card may still read it then, so it lies in no other trace's scratch. No capture is refused for
 /// it, and the traces, replayed in turn, share the rest and leave what they left when run eagerly.

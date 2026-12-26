@@ -16,6 +16,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
+| [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
 | [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
 | [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
 | [Conversations kept in the host's memory](#conversations-kept-in-the-hosts-memory-2026-12-25-cards-0-and-1) | 2026-12-25 | 5.4-5.9 GB/s each way; a 1,398-token Qwen4 prompt's first token after 0.76 s, not 2.32 |
@@ -24,8 +26,16 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: a server's start with a thread a card](#qwen4-35b-a3b-a-servers-start-with-a-thread-a-card-2026-12-25-cards-0-and-1) | 2026-12-25 | warm, ready in 325 -> 219 s, its trace build 242 -> 138 s; the cold pair is no fair comparison (984 and 586 s, the first on a busy host) |
 | [Qwen4-35B-A3B: a server's start, cold, after a kernel change and warm](#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1) | 2026-12-25 | ready in 547 s cold, 416 s with an earlier build's shortlists, 288 s warm; the same text and step |
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
+| [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
-| [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: 12.64 -> 7.22 ms over 66,240 keys, 27.86 over 263,040 (the old kernel's time there in doubt: 40.65 or 49.11); a race in the sharing found and gated; BFP8 keys and values measured, not built |
+| [Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one](#muse-glimmer-15-a-short-prompt-goes-ahead-of-the-rest-of-a-long-one-2026-12-26-cards-0-and-1) | 2026-12-26 | under 960 tokens to read, the first token after 1.1 s median, not 26.2; over 8,000, ~99 s, not ~61 |
+| [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
+| [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
+| [Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept](#muse-glimmer-15-a-chunks-exponentials-on-the-pack-role-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 23.72 -> 20.32 ms; drafted rounds got slower by it and keep the math role's |
+| [Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept](#muse-glimmer-15-bounded-attentions-unpacks-aimed-by-counters-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 26.02 -> 23.72 ms, a drafted round there 1,202 -> 1,185 us |
+| [Muse Glimmer 1.5: attention with a few query rows reads each key once, kept](#muse-glimmer-15-attention-with-a-few-query-rows-reads-each-key-once-kept-2026-12-25-card-0) | 2026-12-25 | five tile rows a slot, three slots over 263,040 keys: 5,253 -> 1,203 us; corrects the one-row steps below, whose bench laid the mask on one GDDR channel |
+| [Muse Glimmer 1.5: global attention's lists more than halved, kept](#muse-glimmer-15-global-attentions-lists-more-than-halved-kept-2026-12-24-card-0) | 2026-12-24 | one op's lists over 263,040 keys 43.2 -> 19.5 MB, and a chunk there 27.5-27.8 -> 26.1-26.2 ms: the mask read with the keys it masks, loops of two blocks, lists cut by what they hold |
+| [Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept](#muse-glimmer-15-global-attention-reads-each-block-of-keys-once-for-four-units-kept-2026-12-24-card-0) | 2026-12-24 | the op alone, 960 rows: over 263,040 keys 40.7-49.2 -> 27.5-27.8 ms by where the keys lie in GDDR (1.48-1.78x), over 66,240 10.6-12.7 -> 7.2; a race in the sharing found and gated; BFP8 keys and values measured, not built |
 | [Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept](#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards, a step 56.67 -> 53.08 ms (-6.3%), prefill unchanged, a text predicted as well |
 | [Qwen4-35B-A3B: a prompt chunk reads its chosen blocks alone, kept](#qwen4-35b-a3b-a-prompt-chunk-reads-its-chosen-blocks-alone-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 8,192 tokens through four layers at 131,072 positions 2,952 -> 1,026 ms; caches under 16,384 positions keep the mask; the whole model's likelihood unchanged within its error |
 | [Qwen4-35B-A3B: levers 3A, 3B and 3C together, on the whole model, kept](#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1) | 2026-12-23 | 40 layers over two cards, 8,192 tokens: 3,551 -> 3,196 ms in 1,024-row chunks, 3,473 -> 3,171 in 2,048; decode level, the same tokens |
@@ -342,6 +352,60 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## Four hazards from the instruction set's documentation (2026-12-25, card 0)
+
+A thread reset no longer pulses the undocumented backend reset bit 10, a stepped GPR settles before `WRCFG` everywhere,
+and the B image and our data stay clear of L1 `0x10..0x20`.
+
+**No speed lost.** Performance contract, four layers, medians of one run an arm, main (`897a065a`) against the change:
+
+| | main | the change |
+|---|--:|--:|
+| Glimmer, half model, 8,192 positions, chunk of 960 rows | 33.214 ms | 33.145 ms |
+| Glimmer, decode step | 6.543 ms | 6.554 ms |
+| Glimmer, decode step, every slot sampled | 7.686 ms | 7.625 ms |
+| Qwen4-35B-A3B, decode step | 7.592 ms | 7.450 ms |
+
+Main `1798241462`, `1798241595`; the change `1798244787`, `1798240535`. With the flag stack emptied too, Glimmer three times:
+chunk 33.107 to 33.210 ms, step 6.550 to 6.564 ms (`1798255534`, `1798255729`, `1798255806`).
+
+**What the first version missed.** Without the pulse nothing emptied the Vector Unit's flag stack.
+
+- `glimmer_half_layers` failed twice after a gate that leaves scopes open (`1798240502`, `1798246817`): `DOMAIN` in
+  `resident row select` on tiles (11..14, 10). It was not seen on main in one run (`1798241462`).
+- **Cause, by experiment:** with 14 scopes put on tile (3, 4) alone and the emptying off, it failed the same way
+  (`1798255437`); with the emptying off and one scope left there it passed (`1798254371`); with the emptying on and 14
+  scopes put there first it passed three times of three (the runs above).
+- **What a depth does** to a remainder of 2,048 values (`1798253750`): an integer one is right up to 12, all wrong without
+  an error at 13 and 14, refused at 15; a float one is wrong only at 15.
+- The gate is `step472_vector_unit_reset`; the rule is in
+  [silicon-operating-notes.md](silicon-operating-notes.md).
+
+## Qwen4-35B-A3B: a server's start from saved traces (2026-12-26, cards 0 and 1)
+
+`tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, one slot, twenty layers a card, two tokens guessed a round),
+performance contract, release, at `ef3a9d2a`. Four starts on one `TT_CACHE_DIR`, empty at first, each after a reset of both cards and
+with `TT_PROBE_TRACE_DIGEST=1`; each ran once. Host times; other sessions' wrapped builds were paused. In the order run:
+
+| | Cold, saving | Warm, no saved traces | From saved traces | From them, their files out of the page cache |
+|---|--:|--:|--:|--:|
+| Ready to serve | 625 s | 241 s | **90 s** | 91 s |
+| Load | 95.4 s | 82.7 s | 72.3 s | 72.9 s |
+| Trace build | 516.2 s | 147.6 s | **7.7 s** | 8.6 s |
+| Load average (1 minute) at the start | 17.0 | 9.5 | 9.2 | 10.0 |
+| First text, 248-token prompt | 2.02 s | 1.94 s | 1.79 s | 1.74 s |
+| First text, 10,048-token prompt | 7.00 s | 6.95 s | 6.84 s | 7.74 s |
+| A token after it, mean of 48 | 44.9 ms | 44.7 ms | 44.6 ms | 44.5 ms |
+
+- **A start is now its load.** The five and six traces are 5.43 and 6.08 GB on disk, read in 2.6-4.2 s and on the cards 1.8-3.4 s later.
+  A start that saves takes them off the cards in 6.2 and 7.1 s, and writes them behind the server.
+- The four starts gave the same text to the same four greedy prompts (one of them going on from a kept conversation), and
+  have room for the same 147,456 tokens of earlier conversations on the cards.
+- Two runs before this one, at `bfdfc5e6` and `9a3ac096`, had the same gates and starts pass but for the warm one, which refused every
+  request: an op of a refused capture had left its result in other traces' scratch for good (`#289`). Here the same op was
+  refused, and two more, and the server answered. A start from saved traces took 5.6-8.6 s for its traces in all six.
+- `step471_trace_snapshot` (3, `1798248922`) and `step388_layer_pipeline` (26, `1798248931`) pass on the cards.
+
 ## Qwen4-35B-A3B: a server's start with a thread a card (2026-12-25, cards 0 and 1)
 
 `tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, chunks of 1,024, twenty layers a card, two tokens
@@ -440,32 +504,318 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
 
+## Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one (2026-12-26, cards 0 and 1)
+
+One staging cache reads every prompt, so a short one waited for whole long ones. Between two chunks the long one is now set aside in
+its slot (`SlotDecoder::park`) and brought back after ([rule](../../crates/tt-serve/README.md#slots-conversations-and-limits)). Performance contract.
+
+**Ten minutes of the server, as in the section below** (six clients, four slots of 263,040 positions, prompts to 87,283 tokens; before
+`1798245033`, after `1798252409`; one run each, the load a closed loop). First token, by the tokens a request had to read:
+
+| to read | requests, before / after | median | mean | most |
+|---|--:|--:|--:|--:|
+| under 960 | 34 / 41 | 26.2 -> **1.1 s** | 27.0 -> 1.7 | 70.5 -> 6.3 |
+| 960 to 8,000 | 25 / 24 | 32.5 -> 22.7 | 35.0 -> 35.4 | 94.7 -> 102.7 |
+| 8,000 to 30,000 | 16 / 17 | 60.7 -> 99.1 | 57.5 -> 97.6 | 83.9 -> 143.1 |
+| over 30,000 | 4 / 4 | 62.1 -> 100.4 | 58.8 -> 92.4 | 75.8 -> 128.7 |
+| all | 79 / 86 | | 37.3 -> 34.3 | |
+
+It is a trade, not speed: the cards read as much in both (638 and 657 thousand tokens). The long ones' wait grew by more than the short
+ones' work. A client whose short prompt is answered at once asks again at once, so more of the six wait with long ones; that part is
+the closed loop's, and how much it is was not separated. No failures; between a reply's tokens 56 ms median, 573 ms p95 (60, 576).
+
+**The copy** (card 0, half of four layers, one of them global, four slots): a slot written 2.76 ms and read back 2.51 at 263,040
+positions, beside a chunk of 47.2 ms (`1798250869`); 0.86 and 0.64 at 8,640, a chunk 26.8 (`1798250676`). The whole model has 13 global
+layers; its copy was not timed.
+
+**Bit for bit** (`step398_glimmer::a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards`, `1798252344`, four layers): 5,100 tokens set aside
+after 960 and after 3,840, another prompt read and eight steps of every slot between. The control, the other prompt's slot brought
+back: PCC 0.997468 and 0.994974.
+
+## Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server (2026-12-26, cards 0 and 1)
+
+`3bf850aa` on main `85054039`, performance contract, four slots at 262,144 positions, no drafting. The traffic of the section below (`tt-serve-soak`, six clients, conversations growing to
+87,283 tokens, the same seed) against that run's first ten minutes, one run an arm. Each client asks again as soon as it is answered, so an arm that answers sooner is asked more.
+
+| first ten minutes | a conversation a slot | and in the host's memory (`1798245033`) |
+|---|--:|--:|
+| Follow-ups answered | 15 | **26** |
+| A follow-up's first text, median, minutes 0-5 / 5-10 | 98.6 / 101.7 s | **70.1 / 33.1** |
+| Tokens written a second, the same | 6.5 / 4.9 | 6.9 / **12.1** |
+
+Of the 1,270,275 prompt tokens of the whole run, **632,640 were not read again** (0 of 2,530,459 before): every follow-up went on from its conversation, up to where the last turn's prompt ended.
+79 requests, no failure, no hang; the server ended in 10 s on SIGTERM. Room for 460,800 tokens in a quarter of the host's available memory.
+
+**What a request waits for now is its turn**, not its reading: prompts of about 160 tokens took 0.4 s alone and up to 70 s beside long ones. One staging cache reads the prompts, first come first served.
+
+**Bit for bit** (`step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s`, `1798243700`, four layers): a prompt of 3,840 tokens brought back after its slot and the staging cache
+went to another gives the logits of reading the whole again, with one slot and with two, in 5.7 and 10.8 ms. The control, the same tail without bringing it back: PCC 0.993965.
+
+The start took 1,041 s, 454 s the run before; other sessions were building on the host, and the two were not run apart.
+
+## Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server (2026-12-25, cards 0 and 1)
+
+The whole model, 52 layers, tensor parallel, four slots at 262,144 positions, performance contract, `5208bf2b` (#266 and #268 over #284). One run an arm; the arm before (`1798194138`)
+has the attention of two days earlier and neither #284 nor main's shared trace scratch.
+
+| | before (`1798194138`) | now (`1798234776`) |
+|---|--:|--:|
+| A prompt that fills the cache | 262,443 tokens in 180.7 s | 262,377 in **164.0 s** |
+| Its chunks of 960 past 66,240 positions | 727-731 ms | **627-668** |
+| A step, every slot full | 73.48 ms | 73.90 |
+| GDDR left a card | 3.03 GB | **3.84**, 0.42 on the fullest channel |
+
+Accuracy is the same to every digit: top-1 99.14%, top-5 100%, PCC mean 0.999774, least 0.995729 (`1798233882`).
+
+**The server** (`tt-serve-soak`, 30 minutes, six clients on four slots, prompts of 160 to 87,283 tokens, no drafting): 168 replies, none failed, no hang, ended in 16 s on SIGTERM. Ready
+454 s after its start. Between tokens 58 ms at the median, 542 at p95 (a step waits for a chunk).
+
+**No prompt went on from an earlier one:** 2,530,459 prompt tokens read, 0 of them kept from before. A conversation is kept only in its slot, and with six clients on four slots another
+prompt had always taken it by the next turn. A next turn's first text so took 78 s at the median, 121 at p95; prompts of 160 tokens waited as long behind the long ones.
+
+## Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept (2026-12-25, card 0)
+
+`attention_bounded` alone, performance contract, conditions as in the section below, which is the kernel before this one.
+
+**What changed**, for a chunk only. The math role ran the products of up to four tiles of scores and then their exponentials, so the Matrix Unit and the Vector Unit took turns. Now the
+pack role runs the exponentials on the half of `Dst` it is about to pack, while the math role multiplies into the other. The exponential itself is shorter: its floor stays in
+a constant register, and there is no `SFPNOP` where the next instruction does not read the multiply-add before it (24 cycles for two row groups by
+count, 28 before). The results are the same bits (equal hashes at every size; a unit test compares the two over the domain and past it).
+
+Chunk of 960 rows, us, medians of three alternated measurements (`1798209545`, `1798209654`):
+
+| keys | before | shorter exponential | on the pack role | both, kept | |
+|--:|--:|--:|--:|--:|--:|
+| 4,800 | 743 | 708 | 702 | **665** | -10.6% |
+| 17,280 | 1,859 | 1,756 | 1,742 | **1,629** | -12.4% |
+| 66,240 | 6,189 | 5,801 | 5,745 | **5,343** | -13.7% |
+| 263,040 | 23,719 | 22,141 | 21,928 | **20,312** | -14.4% |
+
+The kernel as committed: 665 / 1,632 / 5,343 / 20,323 us (`1798212639`), its programs over 263,040 keys 3.99 -> 3.49 MB.
+
+**Rounds get slower by it, so they do not take it.** Three slots by five tile rows, us, medians of six (263,040 keys, `1798209515`) or three (`1798209642`):
+
+| keys | before | shorter exponential | on the pack role | both |
+|--:|--:|--:|--:|--:|
+| 4,800 | 119 | 117 | 115 | 112 |
+| 17,280 | 241 | 239 | 240 | 241 |
+| 66,240 | **425** | 451 | 451 | 456 |
+| 263,040 | **1,185** | 1,224 | 1,221 | 1,272 |
+
+With no key or value read, the same round goes 1,055 -> 960 us (`1798203343`, one measurement each), so the arithmetic is shorter and the reads cost more. Why is not known. Other
+block lengths do not mend it: over 263,040 keys both changes take 1,299 / 1,530 / 1,412 / 1,390 / 1,295 us at 64 / 128 / 192 / 256 / 384 keys a block, against 1,185 without them at
+today's 96 (`1798210164`..`1798210220`, two measurements each).
+
+**The rule** (`attention_bounded::exp_on`): an op with at least a tile row of queries, over all heads, for each of its units. A 960-row chunk has 480 on 120 units, a round 15 or 20, a
+step one a slot. Nothing between was timed. A first version of the rule counted a row once for each piece its keys are cut in, and so gave rounds the chunk's kernel (1,281 us, `1798211386`);
+gates now read which form ran. With the rule as committed: rounds of 1 / 3 / 4 slots over 263,040 keys 520 / 1,192 / 1,496 us (`1798212652`), steps of 1 and 3 slots 405 and 1,067 (`1798212677`).
+
+**What is left.** With no exponential at all (wrong results by design, one measurement, `1798210233`) the section below's kernel takes 16.0 ms of its 23.7; with no key or value read, 23.3. The
+two changes win back 3.4 ms of the 7.7.
+
+**Products, exponentials and packs at once: 12% faster, not kept for its size.** 20,318 -> 17,843 us over 263,040 keys, same bits, with 5.74 MB of programs over 66,240 keys against
+3.74 (`1798225467`; [failed-approaches.md](failed-approaches.md)). That kernel without exponentials or packs (wrong results by design, one measurement, `1798220349`) still takes 15.5 ms of 17.9: the
+unpacks and products bind there, so more overlap of the exponential has at most about 2.4 ms left to win.
+
+Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798212622`) and 9 of 9 on ttsim, both forms bit for bit the model; `step447_attention_lists` 2 of 2. The whole model has not been
+run with this.
+
+## Muse Glimmer 1.5: bounded attention's unpacks aimed by counters, kept (2026-12-25, card 0)
+
+`attention_bounded` alone, performance contract (BF16 keys and values, F32 queries, HiFi2, heads of 128), 120 units. Both arms in one binary, in changing order, each
+value the median of three measurements (six for the round over 263,040 keys), each of those the median of seven traced replays. Keys laid as a model's cache.
+
+**What changed.** The unpack role wrote a new base address into the configuration for every tile, and drained both unpackers before it. Now the unpackers' own
+counters name the tile, so the next one is aimed while the last is still read; only the left operand's row still takes a configuration write. The sums' tile of
+ones, unpacked again for every tile of keys, stays in `SrcA`, and its product takes one fidelity phase in place of two, as ones have no low bits.
+Results are the same bits: equal hashes at every size below, and `step397`'s model is unchanged.
+
+| keys | chunk of 960 rows, us | | round: 3 slots by 5 tile rows, us | |
+|--:|--:|--:|--:|--:|
+| 4,800 | 797 -> **743** | -6.7% | 124 -> **119** | -3.5% |
+| 17,280 | 2,014 -> **1,859** | -7.7% | 244 -> **241** | -1.3% |
+| 66,240 | 6,771 -> **6,189** | -8.6% | 433 -> **425** | -1.8% |
+| 263,040 | 26,021 -> **23,719** | -8.8% | 1,202 -> **1,185** | -1.4% |
+
+Runs `1798209515` and `1798209545` (263,040 keys), `1798209642` and `1798209654` (the rest). No two measurements of an arm differ by more than 2%, and the arms do
+not overlap. A step of one row over 263,040 keys, held by its reads, did not move: 404 and 406 us with one slot, 1,068 and 1,061 with three
+(`1798203357`, one measurement an arm). The chunk's programs over 263,040 keys: 4.24 -> 3.99 MB; its lists are the same 19.47 MB.
+
+**The estimate was too high.** Counting instructions had given 19-20 ms for the chunk; it is 23.7. Where the rest goes is not measured yet.
+
+Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798207222`) and 9 of 9 on ttsim; `step447_attention_lists`. The whole model has not been
+run with this.
+
+## Muse Glimmer 1.5: attention with a few query rows reads each key once, kept (2026-12-25, card 0)
+
+`attention_bounded` alone, performance contract (BF16 keys and values, F32 queries, HiFi2, heads of 128), 120 units, medians of seven traced replays, one run
+an arm. A round that drafts and checks 8 tokens a slot lays its queries as 160 rows of one head, five tile rows, behind a mask column a row.
+
+**What was wrong** (`1798163807`, half the model at 4 layers, 3 slots, 263,040 keys: 5,324 us an op): each tile row was a chain of its own. Three slots' fifteen
+chains, cut in eight, left five units wanting the same keys. Units share reads in fours, so two of the five read them, and all five read the mask:
+2 x keys + 5 x mask is 517,860 tiles, and the profile counts 518,456.
+
+**What changed**, on the host only: a slot's tile rows are the items of one chain, as a head's are, so its keys are read by one unit each
+(`attention_bounded::shape_of_rows`). Before `1798172365`, after `1798172334`, us, keys laid as a model's cache:
+
+| keys | 1 slot | 2 | 3 | 4 |
+|--:|--:|--:|--:|--:|
+| 4,800 | 139 -> 141 (same chains) | 99 -> 101 (same chains) | 168 -> **124** | 199 -> **140** |
+| 17,280 | 141 -> 144 (same chains) | 187 -> 187 (same chains) | 424 -> **246** | 542 -> **259** |
+| 66,240 | 304 -> **273** | 481 -> **354** | 1,388 -> **435** | 1,897 -> **510** |
+| 263,040 | 892 -> **524** | 1,741 -> **861** | 5,253 -> **1,203** | 7,270 -> **1,531** |
+
+Two and four tile rows (`1798172425`, `1798172401`), 263,040 keys: one slot 481 -> 468 and 1,985 -> 550, three 2,946 -> 1,184 and 5,856 -> 1,253. The one
+loss is one slot of two rows over 66,240 keys, 183 -> 189. An op's lists for three slots of five rows over 263,040 keys: 7.79 -> 4.43 MB; programs 3.49 -> 3.24.
+
+**The rule, and its crossover.** A slot's pieces must be added up, and a slot of one chain is cut in more of them. The merge takes about 25 us up to
+16 pieces and 60 past them (probe without it, `1798179527` against `1798179504`: 59 of 1,203 us over 263,040 keys, 62 of 247 over 17,280, 27 of 125 over
+4,800). So where a chain a row still has 12 pieces and the op's keys are at most 34,560, a chain a row stays: one chain a slot was slower at two of
+those four points (4,800 keys by 2 slots 15%, 17,280 by 2 4%). Otherwise blocks are 384 keys where those leave units without one, else 96, by a sweep of 64 to 384 (`1798168649`..`1798169111`): over
+263,040 keys three slots take 1,344 / **1,198** / 1,352 / 1,413 / 1,473 / 1,520 us at 64 / 96 / 128 / 192 / 256 / 384, over 17,280 one slot 197 / 190 / 200 / 157 / 154 / **142**.
+
+**What limits it now.** With no read of the keys and values (wrong results by design, `1798179549`) the round over 263,040 keys takes 1,121 us of its 1,203:
+the arithmetic. So reading several tiles at once was not built ([failed-approaches.md](failed-approaches.md)). A step of one row a slot is held by its reads
+(3 slots: 1,070 us, 233 without them), at about 453 GB/s less the merge, close to the card's 470-505.
+
+**Bits.** A round's last bits change, as its sums are cut in other places; ADR 0008 allows it. A mask with a column a position (a chunk's own keys) and a
+single tile row keep their chains and their bits: `step397_attention_bounded`'s results for both hash the same before and after.
+
+**Correction: one-row steps.** The bench laid keys and mask by column, as a stored weight is, so the whole mask was on one GDDR channel beside a column of
+the keys. A model's cache is made on the card, a tile a channel in turn (`1798163807`'s reads by channel). Laid so (`1798172452`), us:
+
+| keys | 1 slot | by column | 4 slots | by column |
+|--:|--:|--:|--:|--:|
+| 4,800 | 58 | 64 | 82 | 102 |
+| 17,280 | 88 | 105 | 150 | 214 |
+| 66,240 | 159 | 219 | 406 | 646 |
+| 263,040 | 405 | 644 | **1,411** | 2,365 |
+
+The step times in the two sections below are the by-column ones. A chunk of 960 rows hardly depends on it (`1798172477`, a tile in turn / by column): 794 / 802,
+2,020 / 2,049, 6,769 / 6,796 and 26,048 / 26,166 us. How the chunk's times before units shared the mask would have differed was not measured.
+
+Gates: `step397_attention_bounded` on card 0 `9 run, 9 passed, 0 failed` (`1798172313`) and on ttsim, two tile rows as one chain's items bit for bit the
+model in 6 and in 20 pieces.
+
+**The whole model over both cards** with this and the two sections below, on the streamed weights, four slots, 263,040 positions, one run an arm:
+
+| | before, `1798122665` | after, `1798194138` |
+|---|--:|--:|
+| the prompt read | 261,603 tokens, 181.5 s | 262,443, 180.7 |
+| a chunk of 960 past 66,240 (medians of its parts) | 734-743 ms | **727-731** |
+| from 17,280 to 66,240 | 458-482 | 455-479 |
+| below 17,280 (median, p10) | 401, 392 | 417, 394 |
+| a step, every slot full | 73.73 | 73.48 |
+| GDDR left a card | 2.163 GB | **3.025** |
+
+A step has one row a slot, whose chains did not change, and a chunk's global attention went from 27.6 to 26.1 ms, 13 times a chunk, so little was to be had
+here. The gain is a round's: half the model at 4 layers, 3 slots, 8 tokens a slot, 31.50 -> **27.34 ms** a round and 22.16 -> 17.92 a check
+(`1798168820`, `1798168788`; `1798189771`, `1798190068`, which hold main's changes too), and the 0.86 GB. Agreement with the base model is the same to every
+digit reported: top-1 99.14%, top-5 100%, PCC 0.999774 mean, 0.995729 least (`1798193271`). Card 1: `step397_attention_bounded` 9 of 9, two
+`step398_glimmer` gates, `step12_mnist` reduced.
+
+## Muse Glimmer 1.5: global attention's lists more than halved, kept (2026-12-24, card 0)
+
+The op and bench of the section below, performance contract. Reading each block once for four units had left a trace of the op 43.2 MB of
+lists at 263,040 keys. What they were, by kind of entry, counted on a dummy card whose totals are the card's (`step447_attention_lists`):
+
+| kind | entries | MB |
+|---|--:|--:|
+| `READ_L1`, a reader's copies, 16 KiB each | 464,130 | 14.85 |
+| gather records | 47,100 | 7.54 |
+| `CB`, the streams' credits | 218,040 | 6.98 |
+| `CREDIT` and `WAIT_CREDIT`, between units | 93,750 | 3.00 |
+| `WAIT` and padding | 35,835 | 1.15 |
+| `RELEASED` | 31,200 | 1.00 |
+| the rest counted by kind | | about 1.6 |
+| bodies of loops, not counted by kind | | 7-8 |
+
+**What changed**, all on the host:
+- **The mask is read with the keys it masks**, where one tile column of it serves every chain: a holder reads it and its three readers copy it
+  behind the keys, in the same run of slots. Where chains take columns of different tiles each unit reads its own, as before.
+- **A loop's body may be two blocks** (`trace::compress_loops_with`: 36 items of 56 entries, 12 of 24 before). Blocks alternate
+  between two halves of their slots, so one block never repeats.
+- **Lists are cut by what they hold**, not by their widest block: the first block reads the queries too.
+
+Alone, on the dummy card at 263,040 keys: the mask 36.4 MB, the longer loops 45.2, the cut 45.3; the mask with either 37.8-38.4; all three **19.5**.
+
+Chunk of 960 rows, us, keys starting at GDDR channel 0 / 2 / 3, one run each (before `1798126777`, after `1798140562`), and one op's lists and programs in GDDR:
+
+| keys | before | after | | lists, MB | programs, MB |
+|--:|--:|--:|--:|--:|--:|
+| 3,072 | 698 / 707 / 685 | **615 / 618 / 607** | -11 to -13% | 1.50 | 3.24 |
+| 4,800 | 868 / 884 / 858 | **798 / 798 / 795** | -7 to -10% | 1.81 | 3.99 |
+| 17,280 | 2,175 / 2,213 / 2,185 | **2,037 / 2,024 / 2,019** | -6 to -9% | 2.37 | 4.24 |
+| 66,240 | 7,207 / 7,277 / 7,235 | **6,794 / 6,791 / 6,790** | -6 to -7% | 11.86 -> 5.99 | 3.99 -> 4.24 |
+| 263,040 | 27,512 / 27,761 / 27,590 | **26,135 / 26,129 / 26,156** | -5 to -6% | 43.18 -> 19.47 | 3.74 -> 4.24 |
+
+A step of one row is level: 81.5 / 77.7 / 81.2 at 3,072 keys, 102.0 / 97.8 / 99.0 at 4,800, 214.3 / 212.8 / 219.8 at 17,280, 642.9 / 643.3 / 654.7
+at 66,240, 2,362 / 2,380 / 2,412 at 263,040. (By column, slower than in a model: the section above.)
+
+**The times are the three changes' together.** The mask was expected to matter: this bench lays it by column as a stored weight, so its one tile column lies whole
+on one GDDR channel, and all 120 units had read it themselves. A model's mask, made on the card, is spread over the eight channels (`1798163807`'s
+reads by channel), so the bench may overstate what sharing it brings there; the whole model has not been timed with this. Probes of the kernel before (66,240 keys, keys from channel 0, wrong results by design, one run each)
+had shown the keys and values were not the bound: 7,227 us whole (`1798131719`), 6,796 with no read of them (`1798131737`), 6,405 with no
+exponential (`1798131723`), 5,534 with neither (`1798131740`). Blocks of four heads read the mask twice as often, and nearly halved:
+
+| shape | 66,240 keys, ms | 263,040 keys, ms | lists there, MB | before | after |
+|---|--:|--:|--:|---|---|
+| 4 heads by 352 keys | 12.61 -> 7.03 | 49.15 -> 27.26 | 60.5 | `1798126847` | `1798141849` |
+| 4 by 384 | 12.66 -> 6.97 | 49.40 -> 26.98 | 57.5 | `1798126867` | `1798141875` |
+| 4 by 416 | 12.58 -> 6.92 | 48.96 -> 26.77 | 54.9 | `1798126887` | `1798141899` |
+
+That is what the mask's one channel in this bench predicts. It is not proof: those runs changed all three things as well, theirs are the longest lists, and the list
+length was not separated from the mask. Eight heads by 256 keys stays the op's choice, the fastest and with a third of the lists.
+
+**The longer loops fold other ops' traces too.** Every section of over 64 entries folded with both limits: Glimmer's first four layers (dummy card, 960-row
+chunks, 17,280 positions) have 3,972 of 15,780 that differ, at least 3,063 of them not this op's, those 492,689 -> 318,296 entries (5.6 MB). None differs in Qwen4's
+first four layers (12,664 sections, a dummy card, no fusion) or SmolLM2-135M's decode step (66, on the card). Timed with the old and new limits in one binary, old, new, new,
+old, those Glimmer layers on card 0: a chunk 28.20, 28.25, 28.28, 28.14 ms, a decode step 6.54, 6.50, 6.52, 6.54, 14 MB more GDDR free (`1798150156`,
+`1798150180`, `1798150200`, `1798150219`). So they are kept for the memory, not for time. SmolLM2's decode step, whose trace is the same, 8.35 and 11.17 ms (a noisy run) old, 8.42 and 8.30
+new (`1798148891`, `1798148909`; `1798148897`, `1798148903`).
+
+Gates: `step397_attention_bounded` on card 0 `7 run, 7 passed, 0 failed` (`1798140548`) and on ttsim, over a mask in one tile and in two;
+`step430_loop_record` on ttsim; `step447_attention_lists` bounds the lists on a dummy card.
+
 ## Muse Glimmer 1.5: global attention reads each block of keys once for four units, kept (2026-12-24, card 0)
 
 `attention_bounded` alone (`silicon_bench_attention_bounded`, new), 16 heads of 128, 120 units, traced. Performance contract: BF16 keys
 and values, HiFi2, F32 sums; deterministic, and `step397_attention_bounded` predicts it bit for bit. A **chunk** is 960 rows
-over the cache and its own 960 keys; a **step** one row of each of four sequences, each over its own cache. Medians of three
-runs, us:
+over the cache and its own 960 keys; a **step** one row of each of four sequences, each over its own cache. One run a kernel, us, each
+op with its keys starting at GDDR channel 0 / 2 / 3 (below):
 
 | form | keys | before | after | |
 |---|--:|--:|--:|--:|
-| chunk | 3,072 | 908.2 | **700.3** | 1.30x |
-| chunk | 4,800 | 1,282.1 | **858.3** | 1.49x |
-| chunk | 17,280 | 3,345.8 | **2,211.1** | 1.51x |
-| chunk | 66,240 | 12,636.0 | **7,218.2** | 1.75x |
-| chunk | 263,040 | 40,650.0 | **27,858.4** | 1.46x |
-| step | 3,072 | 77.4 | **78.7** | 0.98x |
-| step | 4,800 | 97.9 | **95.9** | 1.02x |
-| step | 17,280 | 219.9 | **215.7** | 1.02x |
-| step | 66,240 | 666.5 | **643.4** | 1.04x |
-| step | 263,040 | 2,394.3 | **2,378.1** | 1.01x |
+| chunk | 3,072 | 911 / 947 / 919 | **698 / 707 / 685** | 1.31-1.34x |
+| chunk | 4,800 | 1,227 / 1,291 / 1,329 | **868 / 884 / 858** | 1.41-1.55x |
+| chunk | 17,280 | 3,073 / 3,296 / 3,617 | **2,175 / 2,213 / 2,185** | 1.41-1.66x |
+| chunk | 66,240 | 10,566 / 11,693 / 12,743 | **7,207 / 7,277 / 7,235** | 1.47-1.76x |
+| chunk | 263,040 | 40,690 / 44,930 / 49,151 | **27,512 / 27,761 / 27,590** | 1.48-1.78x |
+| step | 3,072 | 80.3 / 80.5 / 80.4 | 80.0 / 76.0 / 85.7 | level |
+| step | 4,800 | 102.1 / 98.6 / 98.7 | 99.5 / 98.7 / 100.1 | level |
+| step | 17,280 | 228.8 / 219.0 / 228.1 | 213.6 / 210.0 / 219.0 | 1.04-1.07x |
+| step | 66,240 | 668.8 / 668.2 / 690.0 | 646.5 / 644.8 / 653.6 | 1.03-1.06x |
+| step (keys and mask by column: 1,411 as a model lays them, `1798172452`) | 263,040 | 2,429 / 2,438 / 2,521 | 2,362 / 2,388 / 2,410 | 1.02-1.05x |
 
-Before: `1798100495`, `1798100518`, `1798100541` (the kernel of main `4754d1c7`). After: `1798098110`, `1798098133`, `1798098157`.
+Before: `1798124581` (the kernel of main `4754d1c7`). After: `1798126777`. Three earlier runs of each, the keys wherever they fell, agree within
+3% a length (`1798100495`, `1798100518`, `1798100541`; `1798098110`, `1798098133`, `1798098157`).
 
-**The old kernel's time at 263,040 keys is in doubt.** It read 49.11 ms once on an older base (`1798081462`, main `3d5f9e2d`) and 40.65 ms
-three times on `4754d1c7`. The 40.65 does not scale from the 66,240 row beside it, which would give about 49.7; the new kernel's 27.86 does (28.4).
-The bench times four copies of the op in a trace less one copy, so a slow replay of the one copy would read low, for either kernel. The raw
-replay times are pending. The gain at that length is 1.46x by the one reading and 1.76x by the other.
+**Where the keys lie moved the old kernel by up to 21%, the new one by 3%.** Keys and values are four tile columns each, laid by column, so each lies
+on four of the eight channels, starting where the last allocation ended. The first baseline read 49.11 ms at 263,040 keys (`1798081462`) and
+three later runs 40.65, only because one more length was timed before it. The slope itself (four copies in a trace less one) is sound: 1, 2, 4 and 6 copies
+replay in 40.9, 81.6, 163 and 244 ms (`1798104688`). The bench now times an op at three starts and requires the same bits at each
+([silicon-operating-notes.md](silicon-operating-notes.md#a-tensor-of-few-columns-lies-on-few-channels-and-which-moves-its-readers-2026-12-24-card-0)).
+
+**Not explained:** over a series of replays at 263,040 keys the new kernel slows by 1-3% (four copies: 109.8 to 111.8 ms over 12, `1798109988`);
+the old one does not.
+
+**The lists are longer** (since more than halved, the section above). One op's trace in GDDR at 263,040 keys: 43.2 MB of lists against 13.5, and 3.7 MB of programs against 2.0; at 66,240 11.9 against
+4.2, and 4.0 against 2.3. So 13 global layers take 0.39 GB more for a chunk of the longest length and 0.10 GB for one of 66,240, of the 0.69 GB
+a card the served model lost.
+
+**Block shapes** (one run each, keys from channel 0, chunk at 66,240 / 263,040 keys, ms): 8 heads by 256 keys, the op's choice, 7.21 / 27.51; 4 by 352
+12.61 / 49.15 (`1798126847`); 4 by 384 12.66 / 49.40 (`1798126867`); 4 by 416 12.58 / 48.96 (`1798126887`); 2 by 480 23.25 / 91.59 (`1798126906`);
+8 by 288 does not fit L1. Fewer heads a chain read the keys more times.
 
 **What bound it.** The old kernel's own probes at 66,240 / 263,040 keys (one run each on the older base, wrong results by design), against
 11,655 / 49,112 us whole there (`1798081462`): no reads 8,290 / 32,061 (`1798081483`), no exponential 9,593 / 40,143 (`1798081491`), no reload of the partial
@@ -1001,6 +1351,88 @@ As first built, rounds lost to steps here. Two causes, from four layers profiled
   twice a round. With the op above gone they fit together: 23 and none.
 
 A round is still 9.8 ms longer than at 4,096 positions (94.6). Free with the traces built: 7.9 GB on card 0, 5.6 on card 1.
+
+## Weight streaming: a chunk's products over resident strips of `A`, kept (2026-12-24, card 0)
+
+Contract: performance's formats (BF16 `A`, BFP8 `B`, HiFi2), and **the blocked product's bits**: `K` is still taken in ascending
+order on the FP32 accumulator. Release, branch `glimmer/weight-stream`. Code: `tt_kernels::matmul::weight_stream`; on by default
+in a capture, `TT_WEIGHT_STREAM=0` or `Session::set_weight_stream(false)` off.
+
+**What bound the blocked product.** At Muse Glimmer 1.5's chunk shapes (960 rows, half the model a card) it reaches 91-111 TFLOPS.
+Every unit reads its own copy of the weight's columns, and every `K` block reloads and repacks its FP32 partials. Without the
+reads `gate|up` took 1,758 us of 2,334, without the reloads too 1,344.
+
+**The product.** A unit keeps two tile rows of `A` in L1 for the whole op. A subblock of 2 x 4 result tiles takes all of its `K` in
+`Dst` and is packed once. `B` passes by in chunks of about 26 `K` tiles: one unit of each rectangle reads a chunk and multicasts it to
+the rest, over a ring of three slots. Where `A`'s strip does not fit L1, `K` is cut over 2 to 4 units, each handing its FP32
+partial to the next.
+
+| product, tiles `[M, K, N]` | blocked | streamed | | cut (`kq`, parts, groups) |
+|---|--:|--:|--:|---|
+| `gate\|up` `[30, 208, 624]` | 2,346 us | **1,370 us** | -42% | 26, 2, 4 |
+| `down` `[30, 312, 208]` | 1,144 | **837** | -27% | 26, 4, 2 |
+| `q\|k\|v\|gate` `[30, 208, 136]` | 575 | **427** | -26% | 26, 2, 4 |
+| `o` `[30, 64, 208]` | 291 | **214** | -26% | 32, 1, 8 |
+| a layer | 4,356 | **2,848** | -35% | |
+
+(`silicon_probe_weight_stream`, `1798096133`: traced, F32 result, each eager and replayed output equal to the blocked product's.)
+
+**Half the model, 4 layers, four slots of 8,192 positions** (`silicon_bench_glimmer::glimmer_half_layers`, one run an arm):
+
+| | chunk of 960 | step (4 rows) | run |
+|---|--:|--:|---|
+| `TT_WEIGHT_STREAM=0` | 34.43 ms (p10-p90 34.42-34.48) | 6.52 ms | `1798102888` |
+| on | **28.50** (28.45-28.52) | 6.48 | `1798103218` |
+
+1.48 ms a layer, against 1.51 from the products alone.
+
+**The whole model over two cards, four slots** (one run an arm; before is the branch below it, `glimmer/prefill`, with attention's shared
+reads and the shorter `silu_mul`):
+
+| | before | streamed | runs |
+|---|--:|--:|---|
+| chunk of 960, 8,192 positions | 496.6 ms | **403.3** (p10-p90 378-405) | `1798118228`, `1798122222` |
+| step, 8,192 positions | 54.14 | 54.05 | `1798073538`, `1798122222` |
+| a prompt that fills 262,144 positions | 262,028 tokens, 207.6 s | 261,603 tokens, **181.5 s** | `1798115367`, `1798122665` |
+| its chunks, below 17,280 / to 66,240 / past it | 507 / 570 / 829-832 | **401 / 458-482 / 734-743** | the same |
+| GDDR left a card there | 1.20 GB | 2.16 | the same |
+
+More than half the model's 4 layers said (~77 ms of a chunk); why is not measured. The agreement with the base model is the same to every
+digit reported (top-1 99.14%, top-5 100%, PCC 0.999774 mean, 0.995729 least; `1798117409`, `1798121179`), as the same bits should give. The GDDR is the traces'
+lists: a pulled block's are long (12 layers of half the model: 232 MB a chunk's trace with the blocks the card timed, 98 with the untimed choices, `1798120150`).
+
+**Other shapes**, as the session chooses, no model of theirs run:
+
+| tiles `[M, K, N]` | blocked | chosen, all streams | |
+|---|--:|--:|--:|
+| `[16, 64, 624]` | 478 us | 354 | -26% |
+| `[32, 64, 208]` | 307 us | 242 | -21% |
+| `[32, 208, 208]` | 807 us | 681 | -16% |
+| `[23, 129, 208]` | 465 us | 333 | -28% |
+| `[64, 64, 136]` | 374 us | 302 | -19% |
+| `[64, 400, 208]` | 3199 us | 2642 | -17% |
+| `[30, 400, 136]` | 1052 us | 751 | -29% |
+| `[32, 129, 624]` | 1586 us | 1069 | -33% |
+
+(`1798117192`, BF16 x BFP8, HiFi2, F32 result, a replay of each equal to the blocked product.)
+
+**The choice** (`weight_stream::choose`): BF16 `A`, BFP8 `B` stored by column, HiFi2, 15 tile rows or more, in a capture with measured
+blocks. A model fitted to cuts of Glimmer's four products picks the cut, and it is taken where that is 10% under a blocked product at 110
+TFLOPS. It is within 8% of 14 of the 17 products timed and 9%, 15% and 19% under the rest, so a shape near the line could lose; none timed did. It is asked before
+any block is measured, so these products no longer cost a trace build their candidates.
+
+**Validated.** On card 0, each against the blocked product, bit for bit: the four products above, eager and replayed (`1798096133`);
+`step445_weight_stream` (`1798116967`): eight cuts on eight units, the planner's own choice with BF16 and F32 results over 20 replays,
+three streams among ops whose barriers the capture drops, and a multicast sent one tile off its slot as the control; every logit of
+shard 0 of Glimmer's first four layers after a traced chunk and six steps
+(`step398_glimmer::a_chunk_s_streamed_products_keep_every_logit`, `1798117040`). The write records and multicast products that share
+the changed mover: `step218` (`1798102700`), `step274` (`1798102727`); training: `step12_mnist`'s reduced run (`1798117190`). On ttsim:
+`step445`'s eight cuts and control, `step172`, `step173`, `step218`, `step274`. On both cards `step398_glimmer`'s four layers against
+burn-flex, short and past the window (`1798120273`, `1798120382`). **Not run:** any other model end to end.
+
+**What did not work on the way:** [failed-approaches.md](failed-approaches.md), "Weight streaming"; why the sender's place matters, and a race
+only a replay showed: [silicon-operating-notes.md](silicon-operating-notes.md), "Where a multicast is sent from".
+
 
 ## Qwen4-35B-A3B: a decode step's delta rule by the block op and its router by one matmul, kept (2026-12-24, cards 0 and 1)
 

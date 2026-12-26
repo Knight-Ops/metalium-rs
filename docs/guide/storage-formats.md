@@ -35,6 +35,13 @@ there and go up packed, bit for bit what the card's packer makes. It works on `T
 backend `Tt`. For code that must also run on another backend, `F32Policy` and `NativeStoragePolicy` name the boundary
 and do nothing there.
 
+A checkpoint's own types need no F32 matrix in between. `burn_tt::storage::from_source` takes a `RowSource`
+(`tt_layout::source`): a shape and a `fill` that decodes any run of rows and columns. The packing threads ask for 32
+tiles at a time, so what a reader holds in F32 is a strip a thread, not the matrix, and the card gets the bytes that
+`with_storage` makes of the whole. A reader for a new source type is a `fill`; packing and upload stay the same. Only
+the block floats go by the strip: F32 and BF16, and an engine of several cards that share a tensor, take the source's
+whole matrix.
+
 ## Where conversions happen
 
 - **In a product, at the unpacker.** `A` and `B` each move in their own format (`matmul::SrcRoute::Edges`). A packed
