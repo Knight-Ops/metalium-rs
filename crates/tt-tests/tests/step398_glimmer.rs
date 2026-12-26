@@ -482,3 +482,70 @@ fn goes_on_from_the_host(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32]
         assert!(control != whole, "the control");
     }
 }
+
+/// A prompt set aside in its slot after three chunks ([`Traced::park`]), past the window's ring, while
+/// others are read and every slot is stepped, its own idle: brought back, the rest of it gives the logits
+/// of reading it in one go, bit for bit. The control: the slot of the other prompt brought back.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::a_prompt_set_aside"
+)]
+fn a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards() {
+    let words = CASES.iter().flat_map(|c| c.prompt.iter().copied());
+    let words: Vec<i32> = words.collect();
+    let prompt: Vec<i32> = (0..5 * CHUNK + 300)
+        .map(|i| words[(i + i / 700) % words.len()])
+        .collect();
+    let mut other = prompt[..4 * CHUNK + 100].to_vec();
+    other.reverse();
+    let plan = Plan {
+        slots: 3,
+        ..Plan::for_context(17_280, 1, &[CHUNK])
+    };
+    with_mesh_pair(whole_grid(), |devices| {
+        for d in devices {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+        }
+        let weights = Checkpoint::muse_glimmer_1_5(4).unwrap();
+        let model = ShardedGlimmer::<Tt>::new(
+            &MUSE_GLIMMER_1_5,
+            4,
+            &weights,
+            &card_storage(),
+            &devices,
+            std::sync::Arc::new(Ethernet),
+        );
+        let g = Traced::new(&model, &plan).unwrap();
+        let read = |prompt: &[i32], from: usize| {
+            let mut last = Vec::new();
+            for (i, chunk) in prompt[from..].chunks(CHUNK).enumerate() {
+                last = g.chunk_logits(chunk, from + i * CHUNK).unwrap();
+            }
+            last
+        };
+        let whole = read(&prompt, 0);
+        for at in [CHUNK, 4 * CHUNK] {
+            read(&prompt[..at], 0);
+            g.park(1, at).unwrap();
+            read(&other, 0);
+            g.commit(2, other.len()).unwrap();
+            for i in 0..8 {
+                g.step_logits(&[7, 0, 9], &[i, at, other.len() + i])
+                    .unwrap();
+            }
+            let back = |slot: usize| {
+                g.reload(slot, at, at).unwrap();
+                read(&prompt, at)
+            };
+            let (control, got) = (back(2), back(1));
+            println!(
+                "set aside at {at}: PCC {:.6}, the control {:.6}",
+                pearson(&got, &whole),
+                pearson(&control, &whole)
+            );
+            assert!(got == whole, "not the bits of reading it in one go");
+            assert!(control != whole, "the control");
+        }
+    });
+}

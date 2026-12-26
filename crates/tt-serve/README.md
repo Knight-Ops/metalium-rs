@@ -238,7 +238,9 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 - **Slots.** A prompt is read a chunk at a time between the others' tokens. Two of those turns never run without a
   step between them while anyone decodes, and `--decode-share` sets how much time the steps get. More requests than
   slots wait their turn, first come, first served.
-  - Muse Glimmer decodes its four slots in one step.
+  - Muse Glimmer decodes its four slots in one step. A prompt with at most a quarter as much left to read goes ahead of
+    a longer one, which is set aside in its slot and gone on with after. A long prompt lets others ahead for no more
+    tokens than it has itself, so it is never starved. Where every slot is taken, a short prompt waits as well.
   - Qwen4 with `--slots 2` has one request on each card in turn; more than two take turns. Each slot holds a whole
     context and its own traces, so the second card's memory bounds the context: two slots of 131,072 positions run. A
     server whose slots do not fit says so as it starts.

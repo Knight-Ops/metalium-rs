@@ -241,6 +241,11 @@ const LONG: &[(&str, u64)] = &[
         "step398_glimmer::a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s",
         1800,
     ),
+    // A load and a build of four layers' traces, both cards, three slots.
+    (
+        "step398_glimmer::a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards",
+        1200,
+    ),
     (
         "step398_glimmer::four_sequences_on_two_cards_agree_with_transformers",
         1400,

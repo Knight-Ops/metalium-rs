@@ -23,7 +23,19 @@
 //!   cache to go to. With one staging cache that is arrival order. With several, a request can pass
 //!   one ahead of it only if that one fits none of the free staging caches; the one passed is
 //!   still first for the next slot once such a cache is free. Prompts in several staging caches take
-//!   turns, a chunk each, so a short one is not behind the whole of a long one.
+//!   turns, a chunk each, so a short one is not behind the whole of a long one. A decoder that parks
+//!   lets a short prompt ahead (below).
+//!
+//! # A short prompt goes ahead of the rest of a long one
+//!
+//! With one staging cache a short prompt would wait for the whole of a long one. A decoder that
+//! [parks](SlotDecoder::parks) has the long one set aside, between two of its chunks, in the slot kept for
+//! it, and later brought back to go on where it was. Whoever has the staging cache next is asked anew
+//! before every turn, of those part-way and, where a slot is free, those waiting ([`Scheduler::choose`]):
+//! - **Order of arrival is the rule.** A prompt goes ahead of an earlier one only with at most one
+//!   [`SHORTER`]th as much left to read, and of several that may, the one with the least.
+//! - **A long prompt is never starved:** it lets others ahead for no more tokens in all than it had to
+//!   read itself when the first of them passed it.
 //!
 //! # What a failed card call means
 //!
@@ -133,6 +145,18 @@ pub trait SlotDecoder {
     fn staging_len(&self, staging: usize) -> usize {
         let _ = staging;
         self.max_len()
+    }
+    /// Whether a prompt part-way into the one staging cache can be set aside in the slot kept for it
+    /// ([`Self::park`]) while another is read, and brought back by [`Self::reload`]. Only of a decoder with
+    /// one staging cache that [keeps its slots](Self::keeps_slots): steps pass the slot by meanwhile, as
+    /// they do an idle one that holds a sequence.
+    fn parks(&self) -> bool {
+        false
+    }
+    /// The first `at` positions of `staging`, whole chunks of a prompt, into `slot`: a
+    /// [commit](Self::commit) of a prompt that is not at its end.
+    fn park(&self, staging: usize, slot: usize, at: usize) -> Result<(), GenerateError> {
+        self.commit(staging, slot, at)
     }
     /// The position a prompt may start at in a staging cache that holds `held` tokens, the first
     /// `common` of them its own too: a multiple of [`Self::chunk_rows`], at most `common`. Every
@@ -305,6 +329,10 @@ struct Request {
     left: usize,
     cached: Arc<AtomicUsize>,
     events: UnboundedSender<Event>,
+    /// Its place in the order of arrival.
+    order: u64,
+    /// Prompt tokens it may still let others read ahead of it; `None` until one first does.
+    patience: Option<usize>,
 }
 
 impl Request {
@@ -330,6 +358,8 @@ impl Request {
             left,
             cached: job.cached,
             events: job.events,
+            order: 0,
+            patience: None,
         })
     }
 
@@ -405,6 +435,27 @@ struct Prefill {
     at: usize,
 }
 
+impl Prefill {
+    /// Prompt tokens left to read.
+    fn left(&self) -> usize {
+        self.request.prompt.len() - self.at
+    }
+}
+
+/// A prompt goes ahead of an earlier one with at most this part of what that one has left to read.
+const SHORTER: usize = 4;
+
+/// Who may have the staging cache next ([`Scheduler::choose`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    /// The prompt that has it.
+    Reading,
+    /// By place in [`Scheduler::parked`].
+    Parked(usize),
+    /// By place in [`Scheduler::waiting`].
+    Waiting(usize),
+}
+
 /// A request that is decoding.
 struct Live {
     request: Request,
@@ -433,6 +484,10 @@ struct Scheduler<'d, D: SlotDecoder + ?Sized> {
     waiting: VecDeque<Request>,
     /// By staging cache.
     prefills: Vec<Option<Prefill>>,
+    /// Prompts set aside part-way, in the slots kept for them.
+    parked: Vec<Prefill>,
+    /// Requests that have arrived.
+    arrived: u64,
     /// The tokens each staging cache holds from position 0 on.
     held: Vec<Vec<i32>>,
     /// By slot.
@@ -469,6 +524,8 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
             now,
             waiting: VecDeque::new(),
             prefills: (0..stagings).map(|_| None).collect(),
+            parked: Vec::new(),
+            arrived: 0,
             held: vec![Vec::new(); stagings],
             live: (0..decoder.slots()).map(|_| None).collect(),
             kept: vec![Vec::new(); decoder.slots()],
@@ -493,6 +550,7 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         let events = live
             .map(|l| l.request.events)
             .chain(prefills.map(|p| p.request.events))
+            .chain(self.parked.drain(..).map(|p| p.request.events))
             .chain(self.waiting.drain(..).map(|r| r.events))
             .chain(jobs.try_iter().map(|j| j.events));
         for e in events {
@@ -502,13 +560,17 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
 
     /// Queue `job`, or refuse it: before it takes a slot, whoever is ahead of it.
     fn arrive(&mut self, job: Job) {
-        self.waiting
-            .extend(Request::new(job, self.decoder.max_len()));
+        if let Some(mut request) = Request::new(job, self.decoder.max_len()) {
+            request.order = self.arrived;
+            self.arrived += 1;
+            self.waiting.push_back(request);
+        }
     }
 
     /// Let go of the requests whose clients have left.
     fn drop_gone(&mut self) {
         self.waiting.retain(|r| !r.gone());
+        self.parked.retain(|p| !p.request.gone());
         for p in &mut self.prefills {
             p.take_if(|p| p.request.gone());
         }
@@ -518,7 +580,8 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
     }
 
     fn is_free(&self, slot: usize) -> bool {
-        self.live[slot].is_none() && self.prefills.iter().flatten().all(|p| p.slot != slot)
+        let mut prefills = self.prefills.iter().flatten().chain(&self.parked);
+        self.live[slot].is_none() && prefills.all(|p| p.slot != slot)
     }
 
     /// The free slot unused longest.
@@ -550,15 +613,18 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
         if self.decoder.in_place() {
             return self.admit_in_place();
         }
+        if self.decoder.parks() {
+            return self.admit_shorter_first();
+        }
         let mut i = 0;
         while i < self.waiting.len() {
-            let Some(mut slot) = self.free_slot() else {
+            let Some(slot) = self.free_slot() else {
                 return;
             };
             let prompt = &self.waiting[i].prompt;
             let n = prompt.len();
             let free = (0..self.prefills.len()).filter(|&s| self.prefills[s].is_none());
-            let Some((mut at, staging)) = free
+            let Some((at, staging)) = free
                 .filter(|&s| self.decoder.staging_len(s) >= n)
                 .map(|s| (self.start(&self.held[s], None, prompt), s))
                 .min_by_key(|&(at, s)| (n - at, self.decoder.staging_len(s)))
@@ -566,34 +632,141 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                 i += 1;
                 continue;
             };
-            let room = self.decoder.staging_len(staging);
-            let from = (0..self.kept.len())
-                .filter(|&s| self.kept[s].len() <= room)
-                .map(|s| {
-                    (
-                        self.start(&self.kept[s], Some(s), prompt),
-                        self.is_free(s),
-                        s,
-                    )
-                })
-                .max_by_key(|&(at, free, s)| (at, free, std::cmp::Reverse(s)))
-                .filter(|&(there, ..)| there > at);
-            if let Some((there, free, from)) = from {
-                at = if self.reload(from, staging, there) {
-                    there
-                } else {
-                    0
-                };
-                if free {
-                    slot = from;
+            self.begin(i, staging, slot, at);
+        }
+    }
+
+    /// The slot that leaves `prompt` least to read in `staging`, where that is less than from `at` on: where
+    /// it starts there, whether the slot is free, and which.
+    fn best_slot(&self, prompt: &[i32], staging: usize, at: usize) -> Option<(usize, bool, usize)> {
+        let room = self.decoder.staging_len(staging);
+        (0..self.kept.len())
+            .filter(|&s| self.kept[s].len() <= room)
+            .map(|s| {
+                let there = self.start(&self.kept[s], Some(s), prompt);
+                (there, self.is_free(s), s)
+            })
+            .max_by_key(|&(at, free, s)| (at, free, std::cmp::Reverse(s)))
+            .filter(|&(there, ..)| there > at)
+    }
+
+    /// The `i`th waiting prompt given `staging`, where it can start at `at`, and `slot`, or the one it goes
+    /// on from.
+    fn begin(&mut self, i: usize, staging: usize, mut slot: usize, mut at: usize) {
+        if let Some((there, free, from)) = self.best_slot(&self.waiting[i].prompt, staging, at) {
+            at = if self.reload(from, staging, there) {
+                there
+            } else {
+                0
+            };
+            if free {
+                slot = from;
+            }
+        }
+        let prompt = &self.waiting[i].prompt;
+        if self.decoder.recalls(prompt, prompt.len() - 1) > at {
+            at = self.recall(staging, i);
+        }
+        let request = self.waiting.remove(i).expect("i is in the queue");
+        request.cached.store(at, Ordering::Relaxed);
+        self.prefills[staging] = Some(Prefill { request, slot, at });
+    }
+
+    /// Who has the one staging cache next, those it goes ahead of charged for it. Everyone it could be,
+    /// with what is left to read; a prompt being read goes on unless another may go ahead of it.
+    fn choose(&mut self) -> Option<Who> {
+        let mut all: Vec<(Who, u64, usize)> = Vec::new();
+        let reading = self.prefills[0].as_ref();
+        all.extend(reading.map(|p| (Who::Reading, p.request.order, p.left())));
+        let parked = self.parked.iter().enumerate();
+        all.extend(parked.map(|(i, p)| (Who::Parked(i), p.request.order, p.left())));
+        if self.free_slot().is_some() {
+            for (i, r) in self.waiting.iter().enumerate() {
+                let at = self.start(&self.held[0], None, &r.prompt);
+                let from = self.best_slot(&r.prompt, 0, at).map_or(at, |f| f.0);
+                let at = from.max(self.decoder.recalls(&r.prompt, r.prompt.len() - 1));
+                all.push((Who::Waiting(i), r.order, r.prompt.len() - at));
+            }
+        }
+        // Whom each would go ahead of: the one being read, and those here before it.
+        let passes = |c: &(Who, u64, usize), o: &(Who, u64, usize)| {
+            c.0 != o.0 && (o.0 == Who::Reading || (c.0 != Who::Reading && o.1 < c.1))
+        };
+        let may = |s: &Self, c: &(Who, u64, usize)| {
+            all.iter().filter(|o| passes(c, o)).all(|o| {
+                let patience = s.request(o.0).patience.unwrap_or(o.2);
+                c.2 * SHORTER <= o.2 && c.2 <= patience
+            })
+        };
+        let next = all.iter().filter(|c| may(self, c));
+        let next = *next.min_by_key(|c| (c.2, c.1))?;
+        for o in all.iter().filter(|o| passes(&next, o)) {
+            let patience = &mut self.request_mut(o.0).patience;
+            *patience = Some(patience.unwrap_or(o.2) - next.2);
+        }
+        Some(next.0)
+    }
+
+    fn request(&self, who: Who) -> &Request {
+        match who {
+            Who::Reading => &self.prefills[0].as_ref().expect("one is read").request,
+            Who::Parked(i) => &self.parked[i].request,
+            Who::Waiting(i) => &self.waiting[i],
+        }
+    }
+
+    fn request_mut(&mut self, who: Who) -> &mut Request {
+        match who {
+            Who::Reading => &mut self.prefills[0].as_mut().expect("one is read").request,
+            Who::Parked(i) => &mut self.parked[i].request,
+            Who::Waiting(i) => &mut self.waiting[i],
+        }
+    }
+
+    /// [`Self::admit`] for a decoder that [parks](SlotDecoder::parks): the staging cache to whom
+    /// [`Self::choose`] says, the prompt in it set aside first.
+    fn admit_shorter_first(&mut self) {
+        let next = match self.choose() {
+            None | Some(Who::Reading) => return,
+            Some(next) => next,
+        };
+        if let Some(p) = self.prefills[0].take() {
+            self.park(p);
+        }
+        match next {
+            Who::Reading => unreachable!("returned above"),
+            Who::Parked(i) => {
+                // Those parked since are behind it.
+                let mut p = self.parked.remove(i);
+                // A failed step says nothing of what its slot holds.
+                let there = self.kept[p.slot].len() >= p.at;
+                if p.at > 0 && !(there && self.reload(p.slot, 0, p.at)) {
+                    p.at = 0;
                 }
+                self.prefills[0] = Some(p);
             }
-            if self.decoder.recalls(&self.waiting[i].prompt, n - 1) > at {
-                at = self.recall(staging, i);
+            Who::Waiting(i) => {
+                let slot = self.free_slot().expect("one is free");
+                let at = self.start(&self.held[0], None, &self.waiting[i].prompt);
+                self.begin(i, 0, slot, at);
             }
-            let request = self.waiting.remove(i).expect("i is in the queue");
-            request.cached.store(at, Ordering::Relaxed);
-            self.prefills[staging] = Some(Prefill { request, slot, at });
+        }
+    }
+
+    /// The prompt taken out of the staging cache set aside in its slot.
+    fn park(&mut self, p: Prefill) {
+        let t0 = (self.now)();
+        if p.at > 0 {
+            self.kept[p.slot].clear();
+            if let Err(e) = self.decoder.park(0, p.slot, p.at) {
+                p.request.fail("setting the prompt aside", &e);
+                return self.failed(&e);
+            }
+            self.kept[p.slot].extend(&p.request.prompt[..p.at]);
+        }
+        self.parked.push(p);
+        if self.decoding() {
+            self.owed += self.policy.owed((self.now)().saturating_sub(t0));
         }
     }
 
@@ -842,6 +1015,10 @@ impl<'d, D: SlotDecoder + ?Sized> Scheduler<'d, D> {
                 }
             }
             Err(e) => {
+                // It writes to idle slots too, but where prompts are read into them.
+                if !self.decoder.in_place() {
+                    self.kept.iter_mut().for_each(Vec::clear);
+                }
                 for l in self.live.iter_mut().filter_map(Option::take) {
                     l.request
                         .fail("a decode step failed for every reply in it", &e);
@@ -884,6 +1061,11 @@ fn run_by<D: SlotDecoder + ?Sized>(
             && (decoder.in_place()
                 || (0..decoder.stagings()).any(|s| decoder.staging_len(s) >= max_len)),
         "a decoder has a slot, a chunk size and a staging cache of its {max_len} positions"
+    );
+    assert!(
+        !decoder.parks()
+            || (decoder.keeps_slots() && decoder.stagings() == 1 && !decoder.in_place()),
+        "a decoder that parks has one staging cache and keeps its slots"
     );
     let mut s = Scheduler::new(decoder, policy, now, is_lost);
     loop {

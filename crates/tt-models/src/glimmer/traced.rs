@@ -649,6 +649,14 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// The staging cache's sequence, a prompt of `len` tokens, copied into `slot`, and what of it can be
     /// gone on from into the host's memory. With one slot, whose cache is the staging cache, only that.
     pub fn commit(&self, slot: usize, len: usize) -> Result<(), GenerateError> {
+        self.park(slot, len)?;
+        self.keep(len);
+        Ok(())
+    }
+
+    /// The staging cache's first `len` tokens, a prompt or whole largest chunks of one, copied into `slot`
+    /// alone: [`Self::reload`] brings them back.
+    pub fn park(&self, slot: usize, len: usize) -> Result<(), GenerateError> {
         if self.sets.len() > 1 {
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
             copy_block(&slots, slot, &staged, |_| true, Way::In)?;
@@ -656,7 +664,6 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             self.prompts[slot].set(len);
         }
         self.fed.borrow_mut()[slot].clone_from(&self.staged.borrow().tokens);
-        self.keep(len);
         Ok(())
     }
 
