@@ -1338,6 +1338,26 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                 self.state.len()
             )));
         }
+        // One op for all of them: by itself each costs the host a list a unit.
+        let (mut pairs, mut views) = (Vec::new(), Vec::new());
+        let asked = self.block_pairs(index, values, write, &mut pairs, &mut views);
+        let copied = asked.and_then(|()| server::copy_all_into(self.device, pairs));
+        for view in views {
+            server::free(self.device, view);
+        }
+        copied
+    }
+
+    /// The copies of [`Self::move_state_block`] and the views of the state they name; a block that is not
+    /// whole tile rows is written here.
+    fn block_pairs(
+        &self,
+        index: usize,
+        values: &[TtTensor],
+        write: bool,
+        pairs: &mut Vec<(BufferId, BufferId)>,
+        views: &mut Vec<BufferId>,
+    ) -> Result<(), TtError> {
         for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
             let (vs, ss) = (value.shape().to_vec(), state.shape().to_vec());
             let blocks = ss.first().copied().unwrap_or(0);
@@ -1373,17 +1393,16 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
             }
             if rows % 32 == 0 {
                 let (view, _) = server::slice_rows(self.device, s.buffer.id, index * rows, rows);
-                let copied = match write {
-                    true => server::copy_into(self.device, d.buffer.id, view),
-                    false => server::copy_into(self.device, view, d.buffer.id),
-                };
-                server::free(self.device, view);
+                views.push(view);
+                pairs.push(match write {
+                    true => (d.buffer.id, view),
+                    false => (view, d.buffer.id),
+                });
                 if write {
                     // What is kept on the host from the state (a plain transpose, derived tensors)
                     // is stale: the view's write is its parent's.
                     server::written_in_place(s.buffer.id);
                 }
-                copied?;
             } else if !write {
                 return Err(TtError::Device(format!(
                     "state {i}: a block of {rows} rows read back, not whole tile rows"

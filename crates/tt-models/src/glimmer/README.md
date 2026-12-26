@@ -72,8 +72,8 @@ the two are one cache.
 - A prompt part-way through is set aside in its slot (`park`) while a shorter one is read, and brought back with
   `reload`, bit for bit.
 - A conversation whose slot went to another comes back from the host's memory (`keep_on_host`, `recall`), bit for bit:
-  the global layers' keys and values a chunk at a time, about 6.4 MB a card each, and the rings whole at a prompt's end,
-  about 61 MB a card. It can be gone on from where rings were kept, and only there.
+  the global layers' keys and values, copied there a chunk at a time as the prompt is read, about 6.4 MB a card each, and
+  the rings whole at its end, about 61 MB a card. It can be gone on from where rings were kept, and only there.
 
 **Sampling.** A greedy token is the larger of the two halves' largest. Once any slot draws, every slot's logits are
 read back and the host draws (`choose_on_host`). A reply held to a grammar has its token chosen again from the last
