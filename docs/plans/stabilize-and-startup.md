@@ -14,7 +14,7 @@ firmware room to spare.
 
 | Workload | Startup now | Breakdown / ceiling |
 |---|---|---|
-| Qwen4-35B-A3B, two cards, 131,072 positions | 288 s warm, 416 s after a kernel change, 547 s cold | trace build 204 s, load 68 s ([scoreboard](../learnings/performance-scoreboard.md)) |
+| Qwen4-35B-A3B, two cards, 131,072 positions | 90 s from saved traces, 241 s warm without them, 625 s cold | load 72 s ([scoreboard](../learnings/performance-scoreboard.md)) |
 | Muse Glimmer 1.5, two cards, 262,144 positions | ~25 min | trace captures dominate ([tt-serve](../../crates/tt-serve/README.md)) |
 | `safe` firmware (`cargo xtask fw-size`) | `dm_b` 48,260 / 58,368 (10,108 B free), `dm_nc` 19,872 / 24,576 (4,704 B free), `role_t0..t2` ~1,200 B free | healthy |
 | `profile` firmware (`cargo xtask fw-size`) | `dm_b` 57,476 / 58,368 (**892 B** free), `dm_nc` 24,392 / 24,576 (**184 B** free), `role_t0..t2` **284-296 B** free | near link overflow |
@@ -146,9 +146,8 @@ A layer pipeline's build is kept on disk and put back at the next start with `TT
 - [ ] The `#266` card-0 NoC #1 hang is root-caused and fixed with a stress gate; `#266` and `#268` are merged after a
   30-minute `tt-serve-soak` pass on Muse Glimmer 1.5.
 - [ ] `cargo xtask fw-size` shows >= 4 KiB free in `profile dm_b` and >= 2 KiB free in `profile dm_nc`.
-- [ ] Verified on-disk trace snapshots pass perturbed-placement negative controls on `ttsim` and silicon, and cut
-  Qwen4 128k warm trace-build time from 204 s to **< 15 s** (whole warm start dominated by weight load until
-  [blackhole-native-ptq.md](blackhole-native-ptq.md) lands `.ttq`).
+- [x] Verified on-disk trace snapshots pass perturbed-placement negative controls on `ttsim` and silicon, and cut
+  Qwen4 128k warm trace-build time from 148 s to 7.7 s.
 - [ ] [performance-scoreboard.md](../learnings/performance-scoreboard.md) and
   [performance-log.md](../learnings/performance-log.md) record the new startup, `#262`, `#281`, `#266`, and `#268`
   numbers, and completed items leave [roadmap.md](roadmap.md).
