@@ -857,8 +857,26 @@ pub(crate) mod tests {
     };
 
     /// Every parameter redrawn from N(0, 0.3^2): the initialiser leaves the centred norms' weights
-    /// at zero, and a model whose every norm is the identity would hide a wrong norm.
-    struct Redraw;
+    /// at zero, and a model whose every norm is the identity would hide a wrong norm. The numbers are
+    /// its own: burn-flex's generator is one for the process, and tests beside this one draw from it.
+    pub(crate) struct Redraw(pub u64);
+
+    impl Redraw {
+        /// The next number in (0, 1] (SplitMix64).
+        fn uniform(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64 + f64::EPSILON / 2.0
+        }
+
+        /// The next from N(0, 0.3^2) (Box and Muller).
+        fn normal(&mut self) -> f32 {
+            let (r, turn) = (self.uniform(), self.uniform());
+            (0.3 * (-2.0 * r.ln()).sqrt() * (std::f64::consts::TAU * turn).cos()) as f32
+        }
+    }
 
     impl ModuleMapper<Flex> for Redraw {
         fn map_float<const D: usize>(
@@ -867,14 +885,14 @@ pub(crate) mod tests {
         ) -> Param<Tensor<Flex, D>> {
             param.map(|t| {
                 let shape = t.shape();
-                Tensor::random(shape, Distribution::Normal(0.0, 0.3), &FlexDevice)
+                let values = (0..shape.num_elements()).map(|_| self.normal()).collect();
+                Tensor::from_data(TensorData::new::<f32, _>(values, shape), &FlexDevice)
             })
         }
     }
 
     pub(crate) fn model(cfg: &GlimmerConfig) -> Glimmer<Flex> {
-        <Flex as burn::tensor::backend::Backend>::seed(&FlexDevice, 7);
-        Glimmer::<Flex>::new(cfg, cfg.layers, &FlexDevice).map(&mut Redraw)
+        Glimmer::<Flex>::new(cfg, cfg.layers, &FlexDevice).map(&mut Redraw(7))
     }
 
     pub(crate) fn ids(tokens: &[i32]) -> Tensor<Flex, 2, Int> {
