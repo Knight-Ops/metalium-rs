@@ -28,7 +28,7 @@ use crate::trace::{Composition, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// What a build added to a session, as [`Session::put_snapshot`] takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -697,6 +697,9 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
     w.all(&held, |w, &at| w.u64(at));
     w.all(&t.program_store, |w, p| p.write_to(w));
     entries(w, &t.restore_reads);
+    w.all(&t.restore_calls, |w, c| {
+        c.iter().for_each(|&x| w.u64(x.into()))
+    });
     for list in [&t.programs, &t.stream_programs] {
         w.all(list, |w, (at, words, hash)| {
             w.u64(*at);
@@ -748,6 +751,7 @@ fn read_unit(
             }
             Some(e)
         })?,
+        restore_calls: r.all(three)?,
         programs: r.all(named)?,
         stream_programs: r.all(named)?,
         stream_copies: r.all(Reader::u32)?,

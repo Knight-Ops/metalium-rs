@@ -764,6 +764,10 @@ pub(crate) struct UnitTrace {
     /// mover restores off (`TT_MOVER_RESTORE=0`): the host writes them back instead.
     pub(crate) program_store: Vec<Placement>,
     pub(crate) restore_reads: Vec<[u32; 8]>,
+    /// [`UnitTrace::restore_reads`] in GDDR as well, beside the store, as [`UnitTrace::calls`] names
+    /// the stream: a segmented trace's, whose replays put most of them back every time, so that the
+    /// host queues one `CALL` and not a list of them ([`stored_restores_pay`]). Empty: not kept.
+    pub(crate) restore_calls: Vec<[u32; 3]>,
     /// The program cache's generation and change count when the programs were last known
     /// resident, so a replay that finds them unchanged restores nothing.
     pub(crate) restored: Option<(u64, u64)>,
@@ -799,6 +803,14 @@ pub(crate) struct UnitTrace {
     pub(crate) gddr_bytes: u64,
     /// Its stream's `BARRIER` entries: `[arrivals, wait-only, the barriers both stand for]`.
     pub(crate) barriers: [u32; 3],
+}
+
+/// Whether a replay that must put `gone` of a unit's `all` first programs back calls the stored list
+/// of them all ([`UnitTrace::restore_calls`]) or is sent the `gone` alone. The host sends a copy in
+/// ~0.1 us, one unit after another with the card waiting; the B movers make the copies of a stored
+/// list all units at once, those of programs still there among them (the same words over themselves).
+pub(crate) fn stored_restores_pay(gone: usize, all: usize) -> bool {
+    gone >= 4 && 8 * gone >= all
 }
 
 /// A segmented trace's replay on one unit, straight after its last one: the first segment's
