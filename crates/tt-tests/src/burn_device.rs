@@ -121,6 +121,43 @@ fn cards_refusal(silicon: bool, cards: usize, lock: Option<&str>) -> Option<Stri
     }
 }
 
+/// The cards a silicon test of several opens, by number, comma-separated (`2,3`); the first of them
+/// where it takes fewer. Unset: the cards from 0 on.
+pub const CARDS_ENV: &str = "TT_SILICON_CARDS";
+
+/// The cards a test of `count` opens: on the simulator its first chips; on silicon the one card
+/// `cargo xtask silicon --device` names, or [`CARDS_ENV`]'s for a test of several.
+#[track_caller]
+fn test_cards(count: usize) -> Vec<u16> {
+    #[cfg(feature = "silicon")]
+    if count == 1 {
+        return vec![crate::backend::device_index()];
+    }
+    let named = std::env::var(CARDS_ENV).ok();
+    let named = named.as_deref().filter(|_| cfg!(feature = "silicon"));
+    cards_of(count, named).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// [`test_cards`]' decision for several cards.
+fn cards_of(count: usize, named: Option<&str>) -> Result<Vec<u16>, String> {
+    let Some(named) = named else {
+        return Ok((0..count as u16).collect());
+    };
+    let refuse = |why: &str| format!("{CARDS_ENV}={named}: {why}");
+    let cards = named.split(',').map(|c| c.trim().parse::<u16>());
+    let mut cards = cards
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| refuse("not card numbers with commas between"))?;
+    if (1..cards.len()).any(|i| cards[..i].contains(&cards[i])) {
+        return Err(refuse("a card named twice"));
+    }
+    if cards.len() < count {
+        return Err(refuse(&format!("this test opens {count} cards")));
+    }
+    cards.truncate(count);
+    Ok(cards)
+}
+
 /// Run `f` in a fork with a device attached, as `f`'s argument.
 ///
 /// Panics in `f` fail the calling test, with the child's message above.
@@ -138,7 +175,7 @@ pub fn with_device(config: Config, f: impl FnOnce(TtDevice)) {
 
 /// [`with_device`], but the device computes across `chips` chips joined by
 /// Ethernet (`burn_tt::MeshEngine`): on the simulator the `bh_x2` or `bh_x4`
-/// build, on silicon cards `0..chips`.
+/// build, on silicon the cards [`CARDS_ENV`] names.
 #[track_caller]
 pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) {
     assert_eq!(
@@ -161,15 +198,15 @@ pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) 
     }
 }
 
-/// [`with_device`] for `chips` Burn devices at once, `TtDevice`s `0..chips`, one a chip, as
+/// [`with_device`] for `chips` Burn devices at once, one a chip, as
 /// data-parallel training holds them: on the simulator the `bh_x2` or `bh_x4` build, every chip
-/// served by the simulator's one thread (`burn_tt::attach_together`); on silicon cards
-/// `0..chips`, each attached as [`with_device`] attaches one.
+/// served by the simulator's one thread (`burn_tt::attach_together`); on silicon the cards
+/// [`CARDS_ENV`] names (the runner's one for one), each attached as [`with_device`] attaches one.
 #[track_caller]
 pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
     need_cards(chips);
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let devices: Vec<TtDevice> = (0..chips as u16).map(TtDevice::new).collect();
+        let devices: Vec<TtDevice> = test_cards(chips).into_iter().map(TtDevice::new).collect();
         let _guards = attach_devices(&devices, config)
             .unwrap_or_else(|e| panic!("could not attach {chips} devices: {e}"));
         f(&devices);
@@ -178,15 +215,16 @@ pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
     }
 }
 
-/// Two Burn devices, `TtDevice`s 0 and 1, as the two cards of a mesh pair
+/// Two Burn devices as the two cards of a mesh pair
 /// (`burn_tt::mesh_pair`): joined by their Ethernet, so `burn_tt::mesh_pair::Ethernet` and
 /// `PairTrace` work between them. On the simulator the `bh_x2` build (its two links), each chip
-/// on the gate tile (or `config.tiles`); on silicon cards 0 and 1, their links discovered.
+/// on the gate tile (or `config.tiles`); on silicon the cards [`CARDS_ENV`] names, their links discovered.
 #[track_caller]
 pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
     need_cards(2);
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let devices = [TtDevice::new(0), TtDevice::new(1)];
+        let cards = test_cards(2);
+        let devices = [TtDevice::new(cards[0]), TtDevice::new(cards[1])];
         let _guards = attach_mesh_pair(devices, config)
             .unwrap_or_else(|e| panic!("could not attach a mesh pair: {e}"));
         f(devices);
@@ -342,7 +380,7 @@ fn attach_mesh(
         device,
         burn_tt::TtConfig::default()
             .topology(burn_tt::Topology::Cards {
-                cards: (0..chips as u16).collect(),
+                cards: test_cards(chips),
                 compute: crate::backend::GATE_TILE,
                 relay: crate::backend::RELAY_TILE,
             })
@@ -1628,7 +1666,25 @@ fn attach_engine(
 
 #[cfg(test)]
 mod lock_tests {
-    use super::cards_refusal;
+    use super::{cards_of, cards_refusal};
+
+    #[test]
+    fn a_test_of_several_cards_opens_those_named_or_the_first() {
+        assert_eq!(cards_of(2, None), Ok(vec![0, 1]));
+        assert_eq!(cards_of(2, Some("2,3")), Ok(vec![2, 3]));
+        assert_eq!(cards_of(2, Some("1, 0,2")), Ok(vec![1, 0]));
+        for (named, why) in [
+            ("1", "opens 2 cards"),
+            ("1,1", "named twice"),
+            ("1,x", "not card numbers"),
+            ("", "not card numbers"),
+        ] {
+            assert!(
+                cards_of(2, Some(named)).is_err_and(|e| e.contains(why)),
+                "{named}"
+            );
+        }
+    }
 
     /// Two cards under a single-card lock are refused on silicon; one card, `all`, no lock or the
     /// simulator are not.

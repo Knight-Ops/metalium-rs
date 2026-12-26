@@ -167,6 +167,7 @@ settings to ship with, and one whose question is closed is deleted
 | Variable | Default | Effect |
 |---|---|---|
 | `TT_SILICON_DEVICE` | `0` | The card a silicon test uses; `cargo xtask silicon --device` sets it. |
+| `TT_SILICON_CARDS` | the cards from 0 on | The cards a silicon test of several opens, with commas between (`2,3`), in order. |
 | `TT_LOCK_CARD`, `TT_LOCK_PCI` | set by the host's card lock | The cards this job holds (`0`, `1`, `all`) and their PCI addresses. The runner refuses a card job without the first ([xtask](../../xtask/README.md)). Do not set them by hand. |
 | `TT_SMI` | `~/.tenstorrent-venv/bin/tt-smi`, else `PATH` | The `tt-smi` that `cargo xtask card-reset` runs. |
 | `TT_TTSIM_LIB`, `TT_TTSIM_LIB_X2`, `TT_TTSIM_LIB_X4` | `vendor/libttsim_bh*.so` | The one-, two- and four-chip simulator libraries. |

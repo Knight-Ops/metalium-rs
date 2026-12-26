@@ -5514,8 +5514,8 @@ mod tests {
         // One exchange: a part made and sent, the other's landed, both read and freed.
         let exchange = |alloc: &mut crate::tensor::DramAlloc| {
             let part = alloc.alloc(n).unwrap();
-            let land = alloc.landing(|a| a.alloc(n)).unwrap();
-            alloc.note_exchange([&part].into_iter(), true);
+            let land = alloc.landing(0, |a| a.alloc(n)).unwrap();
+            alloc.note_exchange(0, [&part].into_iter(), true);
             assert!(alloc.give_to_pool(&part) && alloc.give_to_pool(&land));
             (base(&part), base(&land))
         };
@@ -5542,6 +5542,54 @@ mod tests {
         assert_eq!(kept, 5 * n as u64 * tt_isa::dm::TILE_SLOT);
     }
 
+    /// A card between two others (a gather round a ring): each neighbour's exchanges are counted
+    /// apart, and what one brought and the other was sent on takes the first's next data only once
+    /// the second has it.
+    #[test]
+    fn a_card_with_two_neighbours_counts_each_apart() {
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        alloc.start_pool();
+        let n = alloc.channel_count();
+        let base = |p: &Placement| p.extents().next().unwrap().1;
+        let part = alloc.alloc(n).unwrap();
+        let swap = |alloc: &mut crate::tensor::DramAlloc, side| {
+            alloc.note_exchange(side, [&part].into_iter(), true);
+        };
+        // Past each neighbour's first exchange, whose landings are never reused.
+        swap(&mut alloc, 0);
+        swap(&mut alloc, 1);
+        // Neighbour 0 brings a part, which goes on to neighbour 1 and is freed.
+        let from_0 = alloc.landing(0, |a| a.alloc(n)).unwrap();
+        swap(&mut alloc, 0);
+        alloc.note_exchange(1, [&from_0].into_iter(), true);
+        assert!(alloc.give_to_pool(&from_0));
+        let at = |alloc: &mut crate::tensor::DramAlloc, side| {
+            let p = alloc.landing(side, |a| a.alloc(n)).unwrap();
+            base(&p)
+        };
+        // However many exchanges pass with neighbour 0 alone, neighbour 1 may still be without it.
+        for _ in 0..4 {
+            swap(&mut alloc, 0);
+            assert_ne!(at(&mut alloc, 0), base(&from_0));
+        }
+        // Neighbour 1 has it once the next exchange with it is over; neighbour 0 writes there only
+        // after another exchange of its own, which orders that.
+        swap(&mut alloc, 1);
+        assert_ne!(at(&mut alloc, 0), base(&from_0));
+        swap(&mut alloc, 0);
+        assert_eq!(at(&mut alloc, 0), base(&from_0));
+        // A part sent both ways is the pool's only once both have it.
+        let both = alloc.alloc(n).unwrap();
+        for side in [0, 1] {
+            alloc.note_exchange(side, [&both].into_iter(), true);
+        }
+        assert!(alloc.give_to_pool(&both));
+        swap(&mut alloc, 0);
+        assert_ne!(base(&alloc.alloc(n).unwrap()), base(&both));
+        swap(&mut alloc, 1);
+        assert_eq!(base(&alloc.alloc(n).unwrap()), base(&both));
+    }
+
     /// A tensor sent in the last exchange out of other traces' scratch and given back before the capture
     /// ends outlives it there, since the other card may still read it, but nobody holds it: it has no
     /// serial to wait for. One its caller holds has.
@@ -5555,7 +5603,7 @@ mod tests {
         alloc.start_pool_over(&shared, Default::default());
         let sent = [0, 1].map(|_| {
             let part = alloc.alloc(n).unwrap();
-            alloc.note_exchange([&part].into_iter(), true);
+            alloc.note_exchange(0, [&part].into_iter(), true);
             assert!(alloc.give_to_pool(&part));
             part
         });

@@ -878,6 +878,12 @@ where
         budget: u64,
         reserve_tiles: usize,
     ) -> Result<Self, TtError> {
+        if mesh.len() != 2 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism (Topology::TensorParallel) over {} cards: it takes two",
+                mesh.len()
+            )));
+        }
         let reserves = vec![Reserve::new(Elem::F32), Reserve::new(Elem::BF16)];
         match std::env::var("TT_TP_EXCHANGES").as_deref() {
             Ok("none") => probe_no_exchanges(true),
@@ -5481,7 +5487,7 @@ where
         }
         let t1 = Instant::now();
         let t = self.traces.get(&trace).expect("checked above");
-        let ids = t.traces();
+        let ids = t.traces().to_vec();
         match self.metered.as_mut() {
             Some(m) => {
                 let r = self.mesh.replay_metered(t)?;

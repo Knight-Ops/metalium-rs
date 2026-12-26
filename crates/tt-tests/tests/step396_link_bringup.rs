@@ -136,13 +136,14 @@ fn the_proof_runs_before_the_first_exchange() {
         let got = mesh.exchange([&own[0].1, &own[1].1]).unwrap();
         mesh.sync().unwrap();
         for (s, &(xa, xb)) in LINKS.iter().enumerate() {
-            // The exchange's queue numbered its sends on from the proof's.
+            // The exchange's window numbers its transfers from the start its sender had before the
+            // proof's one send.
             let tx = t(if s == 0 { xa } else { xb });
             let d = mesh.card(s).device();
             let w = d.alloc_window(WindowKind::TwoMib).unwrap();
             let st = Mover::state(d, &w, tx).unwrap();
             assert!(
-                st.sent > 1 && st.acked == st.sent && st.issued == st.sent - 1,
+                st.issued > 0 && st.acked == 1 && st.sent == st.issued,
                 "link {s}'s sender after the exchange: {st:?}"
             );
             d.free_window(w);
