@@ -961,9 +961,11 @@ impl DramAlloc {
         p
     }
 
-    /// Give `p`'s slots back; nothing, for a view.
+    /// Give `p`'s slots back; nothing, for a view. What an open capture made goes back to its pool, as an op
+    /// refused after its result was placed gives that back: the slots may be other traces' scratch, or ones that an
+    /// earlier op of the capture writes at each replay.
     pub fn free(&mut self, p: &Placement) {
-        if !p.owned {
+        if !p.owned || self.give_to_pool(p) {
             return;
         }
         // By channel, not position: an `alloc_on` placement has one.
