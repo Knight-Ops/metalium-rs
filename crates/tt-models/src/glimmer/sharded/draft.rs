@@ -13,9 +13,11 @@
 //! refused tokens left is written over before anything reads it.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
+use burn_tt::storage::Rows;
 use burn_tt::{BoundedBias, BoundedKeys};
 
 use super::super::dflash::DFlashConfig;
@@ -242,14 +244,8 @@ impl<B: Backend> DraftShard<B> {
         device: &B::Device,
     ) -> Self {
         let (h, d) = (cfg.hidden, cfg.head_dim);
-        let joined = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            let rows = inputs.len();
-            let v = weights.joined(parts, inputs);
-            let cols = v.len() / rows;
-            Tensor::<B, 2>::from_data(TensorData::new(v, [rows, cols]), (device, DType::F32))
-        };
         let matrix = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            (storage.matrix)(joined(parts, inputs))
+            (storage.matrix)(weights.joined(parts, inputs), device)
         };
         let norm = |name: &str| ScaledNorm::new(weights.vector(name), cfg.eps, device);
         // The scores' `1 / sqrt(d)` lies in the queries' gains: attention then scales by 1, as the
@@ -291,17 +287,20 @@ impl<B: Backend> DraftShard<B> {
         });
         let groups = h / cfg.conv_group;
         let spread = (0..groups * h).map(|i| f32::from(i / h == i % h / cfg.conv_group));
-        let spread = TensorData::new(spread.collect::<Vec<f32>>(), [groups, h]);
+        let spread = Rows::new(spread.collect::<Vec<f32>>(), [groups, h]);
         let book = |name: &str| {
             let name = format!("candidate_selector.{name}");
-            (storage.table)(joined(&[(&name, 0..cfg.rank)], 0..cfg.vocab))
+            (storage.table)(
+                weights.joined(&[(&name, 0..cfg.rank)], 0..cfg.vocab),
+                device,
+            )
         };
         Self {
             fc: matrix(&[("fc", share(h, i, n))], 0..cfg.taps.len() * h),
             context_norm: norm("hidden_norm"),
             layers: layers.collect(),
             norm: norm("norm"),
-            spread: (storage.matrix)(Tensor::from_data(spread, (device, DType::F32))),
+            spread: (storage.matrix)(Arc::new(spread), device),
             selector: matrix(
                 &[("candidate_selector.hidden_projection", 0..cfg.rank)],
                 0..h,
@@ -752,7 +751,8 @@ mod tests {
         let (target, draft) = toy();
         for shards in [1, 2] {
             let plain = sharded(&target, shards);
-            let same = |t: Tensor<Flex, 2>| t;
+            let same =
+                |s: Arc<dyn burn_tt::storage::RowSource>, d: &_| super::super::f32s::<Flex>(&*s, d);
             let storage = Storage {
                 matrix: &same,
                 table: &same,

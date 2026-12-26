@@ -763,7 +763,7 @@ pub(crate) mod tests {
             &self,
             parts: &[(&str, std::ops::Range<usize>)],
             inputs: std::ops::Range<usize>,
-        ) -> Vec<f32> {
+        ) -> std::sync::Arc<dyn burn_tt::storage::RowSource> {
             let s = &self.candidate_selector;
             let matrix = |name: &str| match name {
                 "fc" => self.fc.weight.val(),
@@ -791,7 +791,9 @@ pub(crate) mod tests {
             };
             let parts = parts.iter();
             let parts = parts.map(|(name, out)| matrix(name).slice([inputs.clone(), out.clone()]));
-            floats(Tensor::cat(parts.collect(), 1))
+            let joined: Tensor<B, 2> = Tensor::cat(parts.collect(), 1);
+            let shape = joined.dims();
+            std::sync::Arc::new(burn_tt::storage::Rows::new(floats(joined), shape))
         }
 
         fn vector(&self, name: &str) -> Vec<f32> {

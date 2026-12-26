@@ -16,6 +16,8 @@
 //! this crate, not a condition a caller could handle. The runner, which talks
 //! to a device, returns [`runtime::RunError`] instead.
 
+pub use tt_layout::source;
+
 pub mod adc_copy;
 pub mod atomics;
 pub mod attention;

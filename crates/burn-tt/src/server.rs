@@ -130,6 +130,16 @@ pub trait Engine {
     ) -> Result<BufferId, TtError> {
         Err(unsupported())
     }
+    /// [`Engine::upload_bfp`] of a matrix given by the block (`Session::upload_bfp_source`): the same bytes. An engine
+    /// without one takes the whole matrix.
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let [rows, cols] = source.shape();
+        self.upload_bfp(&source.values(), rows, cols, format)
+    }
     /// Materialize operation geometry from replayable mover immediates.
     fn metadata(
         &mut self,
@@ -2412,6 +2422,16 @@ impl DramBuffers {
         Ok(self.insert(t).0)
     }
 
+    pub fn upload_bfp_source<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let t = s.upload_bfp_source(source, format).map_err(TtError::from)?;
+        Ok(self.insert(t).0)
+    }
+
     pub fn upload_bfp<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -4619,6 +4639,7 @@ struct Attached {
     supports_dram: Arc<OnceLock<bool>>,
     /// Whether the engine takes `Engine::matmul_dram_batched_layout`, asked once.
     supports_layout: Arc<OnceLock<bool>>,
+    on_a_mesh: Arc<OnceLock<bool>>,
     /// This attachment's number, unique in the process: what a cache of
     /// device buffers made for it ([`attachment`]) is keyed by, so a later
     /// attachment of the same device never reads them.
@@ -4882,6 +4903,7 @@ where
                     epoch,
                     supports_dram: Arc::default(),
                     supports_layout: Arc::default(),
+                    on_a_mesh: Arc::default(),
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
             );
@@ -5020,6 +5042,7 @@ where
                     epoch,
                     supports_dram: Arc::default(),
                     supports_layout: Arc::default(),
+                    on_a_mesh: Arc::default(),
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 },
             );
@@ -5389,6 +5412,18 @@ pub(crate) fn supports_batched_layout(device: TtDevice) -> bool {
     *known.get_or_init(|| run(device, |engine, _| engine.supports_batched_layout()))
 }
 
+/// Whether `device` is several cards that compute as one ([`mesh_execution`]), which waits for nothing but the first
+/// time it is asked an attachment.
+pub(crate) fn on_a_mesh(device: TtDevice) -> bool {
+    let known = with_attached(|a| {
+        a.get(&device)
+            .filter(|d| d.live())
+            .map(|d| d.on_a_mesh.clone())
+    })
+    .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
+    *known.get_or_init(|| mesh_execution(device).is_some())
+}
+
 /// Can `device` be used for device ops: it has an engine, or the registry
 /// attaches one now? `false` for a device nothing can serve (no such card),
 /// whose tensors then stay on the host. The reason is remembered and the next
@@ -5515,6 +5550,33 @@ pub(crate) fn upload_bfp(
             engine
                 .upload_bfp(&f32s(&values)?, rows, cols, format)
                 .map(|e| (e, [rows, cols]))
+        },
+    )
+    .0
+}
+
+/// [`upload_bfp`] of a matrix given by the block, decoded on the device's thread as it is packed.
+pub(crate) fn upload_bfp_source(
+    device: TtDevice,
+    source: Arc<dyn tt_kernels::source::RowSource>,
+    format: tt_kernels::bfp::BfpFormat,
+) -> BufferId {
+    let dims = source.shape();
+    let [rows, cols] = dims;
+    let packed = tt_isa::format::TileFormat::new(format.l1_format());
+    let tiles = rows.div_ceil(32) * cols.div_ceil(32);
+    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
+    crate::report::uploaded_bytes(bytes as u64);
+    submit(
+        "upload",
+        device,
+        dims,
+        move || format!("upload {format:?} [{rows}, {cols}], read as it is packed"),
+        move |engine, _| {
+            engine
+                .upload_bfp_source(&*source, format)
+                .map(|e| (e, dims))
         },
     )
     .0
@@ -7686,6 +7748,14 @@ where
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
         b.upload_bfp(&mut *self.session, v, rows, cols, format)
     }
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = self.buffers.as_mut().ok_or_else(unsupported)?;
+        b.upload_bfp_source(&mut *self.session, source, format)
+    }
     fn metadata(
         &mut self,
         bits: &[u32],
@@ -9640,6 +9710,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<BufferId, TtError> {
         let b = &mut self.buffers;
         b.upload_bfp(self.fabric.chips[0].session(), v, rows, cols, format)
+    }
+    fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_kernels::source::RowSource,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = &mut self.buffers;
+        b.upload_bfp_source(self.fabric.chips[0].session(), source, format)
     }
     fn metadata(
         &mut self,

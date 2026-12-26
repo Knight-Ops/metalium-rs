@@ -31,7 +31,7 @@ use burn::tensor::{DType, Distribution, IndexingUpdateOp, Int, Tensor, TensorDat
 
 use burn_tt::Zeros;
 
-use super::experts::ExpertBank;
+use super::experts::{ExpertBank, Projection};
 use super::hyper::{write, HyperConnection};
 use super::mtp::Mtp;
 use super::ple::{NgramContext, NgramHash, NgramRows, NgramTable, PleLayer, SyntheticTable};
@@ -45,7 +45,7 @@ use crate::llama::{project, Precision};
 use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
 use crate::moe::{
     bank_experts, dense_experts, routed_experts_swiglu, softmax_routing, swiglu, DenseExperts,
-    ExpertLayout,
+    ExpertLayout, LaidOut,
 };
 use crate::pipeline::{Enter, StagedDecoder};
 use crate::quant::Format;
@@ -2005,7 +2005,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
     ) -> Result<(Self, Loaded), LoadError> {
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let paths: Vec<PathBuf> = weights_files(weights, files);
-        let bank = ExpertBank::open(&paths, config)?;
+        let bank = Arc::new(ExpertBank::open(&paths, config)?);
         let layout = ExpertLayout {
             experts: config.experts,
             ff: config.expert_ff,
@@ -2058,7 +2058,7 @@ fn section<B: Backend>(device: &B::Device, name: &'static str) -> burn_tt::profi
 }
 
 pub(super) fn dense_layer<B: burn_tt::storage::StorageBackend>(
-    bank: &ExpertBank,
+    bank: &Arc<ExpertBank>,
     layer: usize,
     layout: ExpertLayout,
     hidden: usize,
@@ -2068,6 +2068,20 @@ pub(super) fn dense_layer<B: burn_tt::storage::StorageBackend>(
     use burn_tt::storage::TensorStorageExt;
     let (h, ff, e) = (hidden, layout.ff, layout.experts);
     let blocks = layout.blocks();
+    // To a block format on one card each goes straight from the file, packed as it is read.
+    if layout.zeros != Zeros::Halves && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
+    {
+        let [gate, up, down] = [(0, 1), (1, 1), (2, 0)].map(|(which, dim)| {
+            let inner = Projection {
+                bank: bank.clone(),
+                layer,
+                which,
+            };
+            let source = Arc::new(LaidOut { layout, inner, dim });
+            burn_tt::storage::from_source::<B>(source, format.storage(), device)
+        });
+        return DenseExperts::new(gate, up, down);
+    }
     let [gate, up, down] = bank.dense(layer);
     let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
         let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
