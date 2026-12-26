@@ -201,6 +201,33 @@ fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
     }
 }
 
+/// What a pass of several rows (several sequences', a round's) brought back to choose each row's token
+/// from, on the host.
+pub(crate) struct Choices {
+    /// Every row's greedy token; empty where only the logits came.
+    pub greedy: Vec<i32>,
+    /// Every row's logits, end to end: a part of the vocabulary from each card. Empty where no row draws.
+    pub logits: Vec<Vec<f32>>,
+    /// How many rows.
+    pub rows: usize,
+}
+
+impl Choices {
+    /// `sampler`'s token after `row`: a draw where it draws ([`choose_on_host`]), none where it is
+    /// greedy.
+    pub fn choose(&self, row: usize, sampler: &Sampler, draws: &mut Draws) -> i32 {
+        if !sampler.draws() {
+            return self.greedy[row];
+        }
+        let of = |card: &'_ Vec<f32>| {
+            let part = card.len() / self.rows;
+            row * part..(row + 1) * part
+        };
+        let parts: Vec<&[f32]> = self.logits.iter().map(|card| &card[of(card)]).collect();
+        choose_on_host(&parts, sampler, draws.uniform()) as i32
+    }
+}
+
 /// The token `sampler` draws on the host from the logits `parts` hold side by side (each card's),
 /// `u` its uniform in `[0, 1)` ([`Draws::uniform`]); [`argmax`]'s where it is greedy. The distribution
 /// is [`Sampler::Sample`]'s, its cut-offs exact and what lies more than [`REACH`] below the largest left

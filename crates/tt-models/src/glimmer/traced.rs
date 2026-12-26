@@ -11,9 +11,8 @@ use rayon::prelude::*;
 
 use super::sharded::{Link, ShardedCache, ShardedGlimmer};
 use crate::generate::{
-    check_sampler, choose_allowed, choose_on_host, chunk_inputs, clear_unprotected_programs, float,
-    greedy, input, try_read, with_chunk_reuse, Chunk, Draws, GenerateError, Key, Sampler,
-    TracedBackend,
+    check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
+    try_read, with_chunk_reuse, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
 use crate::saved::{Host, PageShapes};
 
@@ -632,16 +631,16 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 Some(_) => return Err(refused("logits")),
             }
         }
+        let of = Choices {
+            greedy: best.into_iter().map(|b| b.0).collect(),
+            logits,
+            rows: n,
+        };
         // A row at a time on the host's cores: a draw reads every logit of its row.
         let rows = picks.par_iter_mut().enumerate().map(|(r, pick)| {
-            let Some((sampler, draws)) = pick.as_mut().filter(|p| p.0.draws()) else {
-                return best[r].0;
-            };
-            let row: Vec<&[f32]> = logits
-                .iter()
-                .map(|v| &v[r * part..(r + 1) * part])
-                .collect();
-            choose_on_host(&row, sampler, draws.uniform()) as i32
+            pick.as_mut().map_or(of.greedy[r], |(sampler, draws)| {
+                of.choose(r, sampler, draws)
+            })
         });
         Ok(rows.collect())
     }

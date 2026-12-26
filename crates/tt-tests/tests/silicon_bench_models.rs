@@ -3057,10 +3057,10 @@ fn guessed_generation<B: tt_models::generate::TracedBackend>(
             // The first case warms up: not timed.
             let mut timed = Vec::new();
             for step in 0..new - 1 {
-                let (t0, r0) = (Instant::now(), g.rounds().0);
+                let (t0, r0) = (Instant::now(), g.rounds().rounds);
                 let at = case.prompt.len() + step;
                 next = (g.decode_token_with(next, at, &sampler, &mut draws)).unwrap();
-                timed.push((ms(t0.elapsed()), g.rounds().0 > r0));
+                timed.push((ms(t0.elapsed()), g.rounds().rounds > r0));
             }
             let all = g.slot_times();
             let of_rounds = all.len() - all.len() % 3;
@@ -3081,8 +3081,8 @@ fn guessed_generation<B: tt_models::generate::TracedBackend>(
             "host",
             Stats::of(a_token),
         );
-        let (n, chosen) = g.rounds();
-        let (n, chosen) = (n - before.0, chosen - before.1);
+        let all = g.rounds();
+        let (n, chosen) = (all.rounds - before.rounds, all.tokens - before.tokens);
         if n == 0 {
             continue;
         }
