@@ -184,8 +184,9 @@ mover, queue, stream, role and barrier words (`DataMover::dump_stall`), then eve
   compute.
 - Tensix, baby cores and NoC all run at 1.35 GHz. The tile timestamper counts the same clock.
 
-- **The ARC firmware writes L1 `0x10` of every Tensix tile at any time** (bundle 19.3.0 on; `TensixTile/L1.md`): a counter of its throttle changes, odd while kernels should slow down. `l1::ARC_COUNTER` keeps `0x10..0x20`
-  free: RISCV B's image starts with a jump over it, and its link fails if code lies there.
+- **The ARC firmware writes L1 `0x10` of every Tensix tile at any time** (bundle 19.3.0 on; `TensixTile/L1.md`): a
+  counter of its throttle changes, odd while kernels should slow down. `l1::ARC_COUNTER` keeps `0x10..0x20` free: RISCV
+  B's image starts with a jump over it, and its link fails if code lies there.
 
 ## Reset, and what outlives a program
 
@@ -201,7 +202,7 @@ and GDDR survive the process.
 | Unpack modes such as `Haloize_mode` | programs | Configurations write the whole word, with the mode clear. |
 | `SFPLOADMACRO` configuration | programs | Restore it with `MacroConfig::teardown`. |
 | `cfg0` (CSR `0x7c0`) | programs; not a core reset, which gives the CSRs their reset values (`SoftReset.md`) | Images set the bits they need unconditionally. |
-| The Vector Unit's lane flags, `LaneConfig`, constants, macros | programs, processes, the backend pulse | `datapath::vector_unit_reset`, run by every `session::reset_thread_state`. |
+| The Vector Unit's lane flags and flag stack, `LaneConfig`, constants, macros | programs, processes, the backend pulse | `datapath::vector_unit_reset`, run by every `session::reset_thread_state`. |
 
 - **Bit 10 of `SOFT_RESET_0` is never set, only cleared.** `SoftReset.md` makes setting it undefined on
   Blackhole: asserted as a Matrix Unit instruction starts, it can leave that instruction's thread waiting for good, and a
@@ -209,8 +210,17 @@ and GDDR survive the process.
   only bit that reset the Matrix and Vector Units, so:
   - the pulse is `tensix::BACKEND_PULSE_MASK`, every other backend bit. It still takes the `Src` banks back and zeroes
     their data (bits 15, 16 and 19 to 22);
-  - `vector_unit_reset` sets what the Vector Unit's reset gave (`step472_vector_unit_reset`), except the flag stack's
-    depth, which no instruction sets, and the PRNG, which each program that draws from it seeds.
+  - `session::reset_thread_state` sets what bit 10 gave (`step472_vector_unit_reset`): the Vector Unit's registers and
+    flag stack (`datapath::vector_unit_reset`), and its PRNG and the Matrix Unit's from seed 0. The pulse left every
+    lane's PRNG at 0; the seed gives each lane its own state. `LReg[16]`, which only macros read, keeps its value.
+- **The Vector Unit's flag stack outlives a program cut short, and must be emptied.** Its depth is a four-bit count that
+  no instruction reads. Scopes left open add up over sessions; once a push brings the count to 16 the stack reads as
+  empty, and the pop then enables every lane, not those saved.
+  - An integer remainder, four scopes deep, is right with up to 12 left. With 13 or 14 **every result is wrong and
+    nothing says so**; with 15 its domain check refuses it. A float remainder is wrong, silently, with 15 (`1798253750`).
+  - The fault shows elsewhere: 14 left on tile (3, 4) stopped a Glimmer chunk on tile (11, 10), whose mover read the
+    ring rows (3, 4) had computed (`1798255437`).
+  - `datapath::empty_flag_stack` pops until each lane finds the stack empty, in every `session::reset_thread_state`.
 
 - **The backend soft-reset pulse does not free every thread.**
   - A thread blocked in `SEMWAIT` survives it. `session::reset_thread_state` releases every semaphore first (row 65).

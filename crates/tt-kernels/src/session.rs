@@ -943,8 +943,15 @@ pub fn reset_thread_state<T: Transport>(
     // semaphore, which the backend pulse does not (row 65); otherwise thread 1
     // or 2's reset would queue behind it forever.
     let first = [datapath::release_semaphores(), program.clone()].concat();
-    // The three threads share one Vector Unit: the math role, whose programs it is, resets it.
-    let second = [program.clone(), datapath::vector_unit_reset()].concat();
+    // The three threads share one Vector Unit: the math role, whose programs it is, resets it. Its
+    // PRNG too, from a fixed seed (the Matrix Unit's are seeded by the same write): what draws from
+    // it without a seed of its own (`Session::hardware_round`) starts a session where every other did.
+    let second = [
+        crate::prng::seed_program(0).to_vec(),
+        program.clone(),
+        datapath::vector_unit_reset(),
+    ]
+    .concat();
     // And the role cores, before pushing anything, release from the RISC-V
     // side a semaphore their own thread is blocked on: thread 0's reset could
     // not, queued behind the block (`mailbox::UNWEDGE`).
@@ -1444,6 +1451,9 @@ pub struct Session<T: Transport> {
     /// Moves on whenever a tile's state is lost -- a reset, a mover restart --
     /// which every trace captured before is [`TraceError::Stale`] against.
     epoch: u64,
+    /// The last failure on the card, and the epoch when it was reported, which its recovery moves on
+    /// then or as each mover starts again: what a capture open then reports ([`TraceError::Lost`]).
+    lost: Option<(u64, String)>,
     /// Units recovered after a failed queue ([`Session::recover`]): a measured candidate that
     /// moves it failed on the card.
     recoveries: u64,
@@ -4279,6 +4289,7 @@ impl<T: Transport> Session<T> {
             next_trace: 0,
             captures_begun: 0,
             epoch: 0,
+            lost: None,
             recoveries: 0,
             broken: None,
             _cleanup: Vec::new(),
@@ -6762,6 +6773,7 @@ impl<T: Transport> Session<T> {
                 self.units[u].queued.clear();
                 self.recover(&[(u, had_kernels)]);
             }
+            self.lost = Some((self.epoch, e.to_string()));
             self.restart_barriers();
             let _ = self.reset_barrier_words();
             self.apply_pending_frees();
@@ -7167,7 +7179,16 @@ impl<T: Transport> Session<T> {
             unreachable!("a unit with a mover above")
         };
         let dev = &mut self.dev;
-        let (what, number) = unit.queued.front().map_or(("", 0), |q| (q.what, q.number));
+        // The list the mover names, where it is one still queued: those before it finished, and only
+        // the first unfinished one is at the front of a queue that stopped otherwise.
+        let named = match &result {
+            Err(crate::dm::DmError::Queued { list, .. }) => {
+                unit.queued.iter().find(|q| q.number == *list)
+            }
+            _ => None,
+        };
+        let failed = named.or(unit.queued.front());
+        let (what, number) = failed.map_or(("", 0), |q| (q.what, q.number));
         let operation = dev
             .read32(
                 r.window(),
@@ -9623,31 +9644,12 @@ impl<T: Transport> Session<T> {
             give_back(self, freed);
             return Err(e);
         }
-        if epoch != self.epoch {
+        let lost = self.lost.as_ref().filter(|(at, _)| *at >= epoch);
+        let lost = lost.map(|(_, why)| why.clone());
+        let stale = epoch != self.epoch;
+        if let Some(e) = trace::refusal(stale, lost, failed, [scattered, crowded]) {
             give_back(self, freed);
-            return Err(TraceError::Stale.into());
-        }
-        if let Some(why) = failed {
-            give_back(self, freed);
-            if scattered {
-                return Err(TraceError::ProgramsScattered(format!(
-                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
-                     once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
-                     its programs pack"
-                ))
-                .into());
-            }
-            if crowded {
-                return Err(TraceError::ProgramsCrowded(format!(
-                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
-                     with its small ops dealt from other units (`Session::set_spread_capture`), \
-                     its programs may fit"
-                ))
-                .into());
-            }
-            return Err(TensorError::Shape(format!(
-                "an op failed during the trace capture ({why}): nothing was kept"
-            )));
+            return Err(e);
         }
         // With a persistent region, every op planned below it: what a replay leaves there
         // survives the op.

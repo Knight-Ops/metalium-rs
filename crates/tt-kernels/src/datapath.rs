@@ -613,19 +613,22 @@ pub fn thread_state_reset() -> Vec<Instruction> {
 /// Put what the Vector Unit keeps between programs at the values its soft reset gives it
 /// (`SoftReset.md`, "Vector Unit (SFPU) soft reset"), which nothing may ask for on Blackhole
 /// (`tt_isa::tensix::BACKEND_PULSE_MASK`): every lane enabled, `LaneConfig` zero, no macro that
-/// schedules anything (`MacroConfig::teardown`), `LReg[11]` to `LReg[14]` their constants and
-/// `LReg[0]` to `LReg[7]` zero.
+/// schedules anything (`MacroConfig::teardown`), `LReg[11]` to `LReg[14]` their constants,
+/// `LReg[0]` to `LReg[7]` zero, and the flag stack empty ([`empty_flag_stack`]).
 ///
-/// Our programs set each of these they read but `LaneConfig`, whose bits redirect `SFPLOAD`,
-/// `SFPSTORE`, `SFPSWAP` and the `MOV*2*` of any program: what ran on the tile before, ours or
-/// not, may have left them.
+/// Our programs set each of these they read but two, which what ran on the tile before, ours or
+/// not, may have left: `LaneConfig`, whose bits redirect `SFPLOAD`, `SFPSTORE`, `SFPSWAP` and the
+/// `MOV*2*` of any program, and the flag stack's depth.
 ///
-/// Two things stay as they are. The PRNG, which a program that draws from it seeds itself. And the
-/// flag stack's depth, which no instruction sets or reads: ours leave it where they found it, and
-/// one cut short leaves its open scopes on it, at most three. The stack is a ring of eight whose
-/// use stays balanced wherever it starts (`VectorUnit.md`, `FlagStack`), until sixteen are left
-/// over; a chip reset empties it.
+/// Two things are not set here. The PRNG takes a store by the RISC-V core, not an instruction
+/// (`prng::seed_program`, which `session::reset_thread_state` puts before this). `LReg[16]` is
+/// written and read by instructions a macro schedules alone, and a macro that reads it wrote it.
 pub fn vector_unit_reset() -> Vec<Instruction> {
+    [vector_unit_registers(), empty_flag_stack()].concat()
+}
+
+/// [`vector_unit_reset`] but for the flag stack: what ttsim runs too.
+pub fn vector_unit_registers() -> Vec<Instruction> {
     use tt_isa::sfpu::{self, load_macro};
     const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
     const LANE_CONFIG: u32 = 15;
@@ -655,6 +658,48 @@ pub fn vector_unit_reset() -> Vec<Instruction> {
     for l in 0..8 {
         p.extend(sfpu::load_f32(l, 0).unwrap());
     }
+    p.push(sfpu::nop());
+    // From `LReg[0]`'s zero: the macros' instruction templates, which no immediate reaches, and
+    // `LaneConfig` whole, whose top two bits an immediate leaves.
+    for target in [0, 1, 2, 3, LANE_CONFIG] {
+        p.extend([encode::sfpconfig(0, target, 0).unwrap(), sfpu::nop()]);
+    }
+    p
+}
+
+/// Empty the Vector Unit's flag stack from any depth, which no instruction sets or reads
+/// (`VectorUnit.md`, `FlagStack`). Needs `LaneConfig` zero; leaves it so, and every lane enabled.
+///
+/// A program cut short leaves its open scopes on the stack, and the depth is a four-bit count: once
+/// enough are left over, a scope's own push brings it to 16, which is 0, an empty stack, and its
+/// pop then enables every lane instead of those saved. A remainder's inner scopes failed so, and
+/// gave indices past their table (`1798246817`).
+///
+/// Eight pushes make every entry one that disables its lane, so that a peek leaves a lane enabled
+/// only where the stack is empty. There `SFPCONFIG` then takes `DISABLE_BACKDOOR_LOAD` back, without
+/// which an `SFPPOPC` to `VD` 12 is a write of a macro template, one no sequence names, and pops
+/// nothing. An empty stack
+/// never sees a push past its eight entries or a pop too many, which are not contractual; one of
+/// `d` scopes left over sees `d` pushes past them, whose effect the page gives.
+pub fn empty_flag_stack() -> Vec<Instruction> {
+    use tt_isa::sfpu;
+    const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
+    const DISABLE_BACKDOOR_LOAD: u32 = 1 << 1;
+    let lane_config = |v| [encode::sfpconfig(v, 15, VALUE).unwrap(), sfpu::nop()];
+    let every_lane = encode::sfpencc(2, 0, 2 | 8).unwrap();
+    // Flags clear and heeded: every lane off.
+    let mut p = vec![encode::sfpencc(1, 0, 2 | 8).unwrap()];
+    p.extend([encode::sfppushc(0, 0).unwrap(); 8]);
+    // At most 15 entries: the count's largest value.
+    for _ in 0..15 {
+        p.push(every_lane);
+        p.extend(lane_config(DISABLE_BACKDOOR_LOAD));
+        p.push(encode::sfppopc(0, 1).unwrap()); // the flags of the top entry, which stays
+        p.extend(lane_config(0));
+        p.push(encode::sfppopc(12, 0).unwrap());
+    }
+    p.push(every_lane);
+    p.extend(lane_config(0));
     p
 }
 
