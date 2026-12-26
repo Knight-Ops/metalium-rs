@@ -27,6 +27,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
+use burn_tt::storage::RowSource;
 use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 
 use super::GlimmerConfig;
@@ -75,18 +76,21 @@ impl<B: Backend> Link<B> for Echo {
 /// the checkpoint without its prefix (`layers.3.self_attn.q_proj`) and read as Burn lays it out,
 /// `[inputs, outputs]`.
 pub trait Weights {
-    /// Rows `inputs` of the matrices `parts` (each with the outputs wanted of it) side by side,
-    /// row-major: `[inputs, sum of the outputs]`.
-    fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Vec<f32>;
+    /// Rows `inputs` of the matrices `parts` (each with the outputs wanted of it) side by side:
+    /// `[inputs, sum of the outputs]`.
+    fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource>;
     fn vector(&self, name: &str) -> Vec<f32>;
 }
 
+/// Puts the matrix a source gives on a device, in the format it is held in.
+pub type Stored<B, D> = dyn Fn(Arc<dyn RowSource>, &D) -> Tensor<B, 2>;
+
 /// How a shard holds its values.
 pub struct Storage<'a, B: Backend> {
-    /// A projection's matrix, given in F32.
-    pub matrix: &'a dyn Fn(Tensor<B, 2>) -> Tensor<B, 2>,
-    /// The token table, given in F32.
-    pub table: &'a dyn Fn(Tensor<B, 2>) -> Tensor<B, 2>,
+    /// A projection's matrix on a device.
+    pub matrix: &'a Stored<B, B::Device>,
+    /// The token table on one.
+    pub table: &'a Stored<B, B::Device>,
     /// The dtype the products read their activations in; the stream is F32 either way.
     pub operand: DType,
     /// The keys' and values' dtype.
@@ -574,6 +578,12 @@ impl<B: Backend> ShardedCache<B> {
     }
 }
 
+/// The whole of `source` on `device`, in F32.
+pub(super) fn f32s<B: Backend>(source: &dyn RowSource, device: &B::Device) -> Tensor<B, 2> {
+    let data = TensorData::new(crate::fp8::whole(source), source.shape());
+    Tensor::from_data(data, (device, DType::F32))
+}
+
 /// `i`th of `n` equal parts of `0..total`.
 fn share(total: usize, i: usize, n: usize) -> Range<usize> {
     assert_eq!(total % n, 0, "{total} in {n} equal parts");
@@ -591,13 +601,8 @@ impl<B: Backend> Shard<B> {
     ) -> Self {
         let h = cfg.hidden;
         let d = cfg.head_dim;
-        let f32s = |v: Vec<f32>, inputs: usize| {
-            let outputs = v.len() / inputs;
-            Tensor::<B, 2>::from_data(TensorData::new(v, [inputs, outputs]), (device, DType::F32))
-        };
         let matrix = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            let count = inputs.len();
-            (storage.matrix)(f32s(weights.joined(parts, inputs), count))
+            (storage.matrix)(weights.joined(parts, inputs), device)
         };
         let centred = |name: String, eps: f64| {
             let scale = weights.vector(&name).into_iter().map(|w| 1.0 + w).collect();
@@ -640,7 +645,7 @@ impl<B: Backend> Shard<B> {
         let table = weights.joined(&[("embed_tokens", share(h, i, n))], 0..cfg.vocab);
         let q_scale = (cfg.qk_scale / (d as f64).sqrt()) as f32;
         Self {
-            table: (storage.table)(f32s(table, cfg.vocab)),
+            table: (storage.table)(table, device),
             embed_norm: ScaledNorm::new(vec![1.0; h], cfg.eps, device),
             layers,
             qk_norm: ScaledNorm::new(
@@ -1222,6 +1227,7 @@ mod tests {
     use super::super::Glimmer;
     use super::*;
     use burn_flex::{Flex, FlexDevice};
+    use burn_tt::storage::Rows;
 
     /// A model in memory as a source of weights.
     struct InMemory<'a>(&'a Glimmer<Flex>);
@@ -1255,12 +1261,19 @@ mod tests {
     }
 
     impl Weights for InMemory<'_> {
-        fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Vec<f32> {
+        fn joined(
+            &self,
+            parts: &[(&str, Range<usize>)],
+            inputs: Range<usize>,
+        ) -> Arc<dyn RowSource> {
             let parts = parts
                 .iter()
                 .map(|(name, out)| self.matrix(name).slice([inputs.clone(), out.clone()]))
                 .collect();
-            Tensor::cat(parts, 1).into_data().to_vec().unwrap()
+            let joined = Tensor::cat(parts, 1);
+            let shape = joined.dims();
+            let values: Vec<f32> = joined.into_data().to_vec().unwrap();
+            Arc::new(Rows::new(values, shape))
         }
 
         fn vector(&self, name: &str) -> Vec<f32> {
@@ -1269,7 +1282,7 @@ mod tests {
     }
 
     fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Flex> {
-        let same = |t: Tensor<Flex, 2>| t;
+        let same = |s: Arc<dyn RowSource>, d: &FlexDevice| f32s(&*s, d);
         let storage = Storage {
             matrix: &same,
             table: &same,

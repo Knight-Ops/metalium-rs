@@ -57,6 +57,7 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::tensor::activation::sigmoid;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
+use burn_tt::storage::RowSource;
 use rayon::prelude::*;
 
 use crate::fp8::e4m3;
@@ -1151,44 +1152,14 @@ impl ExpertBank {
         }
         // Each value dequantised straight into its place, in parallel over disjoint rows of each
         // result: `rows`' values, bit for bit, with no expert's own copy.
-        let (h, ff, e) = (self.hidden, self.ff, range.len());
-        let packed = &self.layers[layer];
-        let width = e * ff;
-        let side_by_side = |which: usize| {
-            // `gate` (`which` 0) / `up` (1): `[hidden, n ff]`, expert `x`'s row `c` at
-            // `[c, x ff..]`, from w13's rows `2 f + which` (`[2 ff, h]`).
-            let mut out = vec![0f32; h * width];
-            out.par_chunks_mut(32 * width)
-                .enumerate()
-                .for_each(|(k, rows)| {
-                    let cs = k * 32..((k + 1) * 32).min(h);
-                    for (x, expert) in range.clone().enumerate() {
-                        let w13 = self.reader(&packed.w13, expert, 2 * ff, h);
-                        for f in 0..ff {
-                            let row = (2 * f + which) * h;
-                            for c in cs.clone() {
-                                rows[(c - cs.start) * width + x * ff + f] = w13(row + c);
-                            }
-                        }
-                    }
-                });
-            out
-        };
-        let gate = side_by_side(0);
-        let up = side_by_side(1);
-        // `down`: `[n ff, hidden]`, expert `x`'s `[ff, h]` (w2 `[h, ff]` transposed) at rows `x ff..`.
-        let mut down = vec![0f32; e * ff * h];
-        down.par_chunks_mut(ff * h)
-            .zip(range.clone().into_par_iter())
-            .for_each(|(rows, expert)| {
-                let w2 = self.reader(&packed.w2, expert, h, ff);
-                for r in 0..h {
-                    for c in 0..ff {
-                        rows[c * h + r] = w2(r * ff + c);
-                    }
-                }
-            });
-        [gate, up, down]
+        [0, 1, 2].map(|which| {
+            crate::fp8::whole(&Projection {
+                bank: self,
+                layer,
+                range: range.clone(),
+                which,
+            })
+        })
     }
 
     /// Value `i` (row-major) of `w`'s `rows x cols` matrix of expert `expert`, as [`Self::rows`]
@@ -1255,6 +1226,66 @@ impl ExpertBank {
             down.extend_from_slice(&ex.down);
         }
         [gate, up, down]
+    }
+}
+
+/// One of [`ExpertBank::dense`]'s three matrices of a layer (0 `gate`, 1 `up`, 2 `down`), dequantised by the block from
+/// the mapped file. Not of a bank that rounds.
+pub struct Projection<B> {
+    pub bank: B,
+    pub layer: usize,
+    pub range: std::ops::Range<usize>,
+    pub which: usize,
+}
+
+impl<B: std::ops::Deref<Target = ExpertBank> + Send + Sync> RowSource for Projection<B> {
+    fn shape(&self) -> [usize; 2] {
+        let wide = self.range.len() * self.bank.ff;
+        match self.which {
+            2 => [wide, self.bank.hidden],
+            _ => [self.bank.hidden, wide],
+        }
+    }
+
+    fn fill(
+        &self,
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        let bank = &*self.bank;
+        assert!(bank.format.is_none(), "a bank that rounds gives no source");
+        let (h, ff) = (bank.hidden, bank.ff);
+        let packed = &bank.layers[self.layer];
+        // The experts lie along `gate` and `up`'s columns and `down`'s rows, `ff` each.
+        let down = self.which == 2;
+        let along = if down { rows.clone() } else { cols.clone() };
+        let mut at = along.start;
+        while at < along.end {
+            let x = at / ff;
+            let until = ((x + 1) * ff).min(along.end);
+            let expert = self.range.start + x;
+            if down {
+                // w2 is `[h, ff]`: its columns are the block's rows.
+                let w2 = bank.reader(&packed.w2, expert, h, ff);
+                for (k, r) in cols.clone().enumerate() {
+                    for row in at..until {
+                        out[(row - rows.start) * stride + k] = w2(r * ff + row - x * ff);
+                    }
+                }
+            } else {
+                // w13 is `[2 ff, h]`, gate's row `f` at `2 f` and up's at `2 f + 1`.
+                let w13 = bank.reader(&packed.w13, expert, 2 * ff, h);
+                for col in at..until {
+                    let row = (2 * (col - x * ff) + self.which) * h;
+                    for (k, c) in rows.clone().enumerate() {
+                        out[k * stride + col - cols.start] = w13(row + c);
+                    }
+                }
+            }
+            at = until;
+        }
     }
 }
 
@@ -2523,7 +2554,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ) -> Result<(Self, Loaded), LoadError> {
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
-        let bank = ExpertBank::open(&path[0], config)?;
+        let bank = Arc::new(ExpertBank::open(&path[0], config)?);
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
             .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
             .collect();
@@ -2548,7 +2579,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ) -> Result<(Self, Loaded), LoadError> {
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
-        let bank = ExpertBank::open(&path[0], config)?;
+        let bank = Arc::new(ExpertBank::open(&path[0], config)?);
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
             .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
             .collect();
@@ -2880,7 +2911,7 @@ fn plan_onto(
 /// Layer `layer`'s experts from `bank` as [`Moe`]'s dense chunks on `device`, stored in `format`:
 /// each matrix passes through the card as F32 once, one at a time.
 fn dense_layer<B: burn_tt::storage::StorageBackend>(
-    bank: &ExpertBank,
+    bank: &Arc<ExpertBank>,
     layer: usize,
     cfg: &InklingConfig,
     format: Format,
@@ -2906,6 +2937,26 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
         };
         Param::from_tensor(t)
     };
+    // To a block format on one card each goes straight from the file, packed as it is read.
+    let packed = matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2);
+    if packed && !cfg.expert_halves {
+        return (0..cfg.experts / n)
+            .map(|c| {
+                let [gate, up, down] = [0, 1, 2].map(|which| {
+                    let source = Projection {
+                        bank: bank.clone(),
+                        layer,
+                        range: c * n..(c + 1) * n,
+                        which,
+                    };
+                    let source = Arc::new(source);
+                    burn_tt::storage::from_source::<B>(source, format.storage(), device)
+                });
+                let [gate, up, down] = [gate, up, down].map(Param::from_tensor);
+                DenseChunk { gate, up, down }
+            })
+            .collect();
+    }
     (0..cfg.experts / n)
         .map(|c| {
             use burn_tt::startup::{timed, Stage};
@@ -3515,6 +3566,24 @@ mod tests {
                         a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
                         "layer {layer} {range:?} matrix {m}"
                     );
+                    // By a block that begins and ends inside experts.
+                    let source = Projection {
+                        bank: &bank,
+                        layer,
+                        range: range.clone(),
+                        which: m,
+                    };
+                    let [rows, cols] = source.shape();
+                    let (r, c) = (5..rows - 7, 9..cols - 3);
+                    let mut out = vec![f32::NAN; r.len() * c.len()];
+                    source.fill(r.clone(), c.clone(), &mut out, c.len());
+                    for (row, line) in r.zip(out.chunks(c.len())) {
+                        let want = &b[row * cols..][c.clone()];
+                        assert!(line
+                            .iter()
+                            .zip(want)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()));
+                    }
                 }
             }
         }
