@@ -146,6 +146,9 @@ The programs of one trace, or of several, need not fit the cache together.
   waits until the store itself has landed; without that fence the roles would run zeros.
 - **Within one trace:** where a capture's own programs fill a unit, it begins a *program segment*: from there on the
   stream itself copies back each program before the kernels that run it.
+  Such a trace ends with its last programs in the cache, so every replay begins by putting its first ones back. The list
+  of those copies lies in GDDR beside the program store, and a replay calls it with one queued entry a unit; the host
+  sends copies one by one only where few are missing (`trace::stored_restores_pay`).
 
 Capture the same step for every slot before going on to the next step, so that the slots find their programs in the same
 places. Captured a slot at a time, two Qwen4 slots put 11-13 MB back a call instead of 0.1.
