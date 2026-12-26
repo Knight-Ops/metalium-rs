@@ -409,10 +409,10 @@ fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     // Every unit reads its strip before its first subblock ends: GDDR's rate.
     let load = (units * s.rows * k_part) as f64 * slots.a as f64 / 450e3;
     // A chunk: its kernel, or its sender's part, whichever is longer.
-    let kernel = 0.3 * s.kq as f64;
-    let send = 4.0 + 0.11 * s.kq as f64 * slots.b as f64 / 1152.0;
+    let kernel = 0.27 * s.kq as f64;
+    let send = 2.7 + 0.17 * s.kq as f64 * slots.b as f64 / 1152.0;
     // A subblock whose partial is both loaded and handed on.
-    let handed = if s.parts > 2 { 3.5 } else { 0.0 };
+    let handed = if s.parts > 2 { 1.0 } else { 0.0 };
     load + (subblocks + s.parts - 1) as f64 * (chunks as f64 * (kernel.max(send) + 0.1) + handed)
 }
 
@@ -526,6 +526,38 @@ fn refused<T>(why: impl std::fmt::Display) -> tensor::Result<T> {
     Err(TensorError::Shape(format!(
         "a weight-stream product: {why}"
     )))
+}
+
+/// The reads of `B`'s tiles `[k0..k0 + count, j0..j0 + cols]`, laid by column, into `at` a column
+/// after another: what a [`record::GATHER`] of them reads, as entries of a list. The mover takes
+/// some 0.4 us a read to walk that record by column, 3.3 a chunk of the 5.7 its sender has, and
+/// every unit of the group waits for its sender.
+fn column_reads(
+    b: &DramTensor,
+    (j0, cols, k0, count): (usize, usize, usize, usize),
+    at: u64,
+    slot: u64,
+) -> Vec<[u32; 8]> {
+    let nt = b.grid()[1];
+    let most = tt_isa::noc::niu::MAX_REQUEST_BYTES as usize / slot as usize;
+    let mut reads = Vec::new();
+    for j in 0..cols {
+        for k in (0..count).step_by(most) {
+            let from = b.placement.slot((k0 + k) * nt + j0 + j);
+            let n = most.min(count - k) as u64;
+            reads.push([
+                tt_isa::dm::op::READ,
+                from.channel().index() as u32,
+                (j + k / most) as u32 % 2,
+                from.offset() as u32,
+                (at + (j * count + k) as u64 * slot) as u32,
+                (n * slot) as u32,
+                0,
+                0,
+            ]);
+        }
+    }
+    reads
 }
 
 struct Place {
@@ -785,7 +817,11 @@ pub(crate) fn jobs(
                                         use tt_isa::dataflow::Action;
                                         let of = geometry(c);
                                         read.push(transfer(Action::Reserve));
-                                        read.extend(gather(record::GATHER_A_RESIDENT, of, slot(c)));
+                                        read.extend(match b_by_column {
+                                            true => column_reads(b, of, slot(c), slots.b),
+                                            false => gather(record::GATHER_A_RESIDENT, of, slot(c))
+                                                .into(),
+                                        });
                                         read.push(transfer(Action::Push));
                                         write.push(transfer(Action::Wait));
                                         let frees = ((c / s.ring + 1) * readers) as u32;
