@@ -1724,6 +1724,56 @@ fn a_window_moves_what_may_go_in_order_and_signals_each_after_its_data() {
     }
 }
 
+/// A landing slot is not sent to again before it is written out: the first transfer's 700 small
+/// pieces take far longer to write than the transfers behind it take to arrive, so one sent into its
+/// slot early would be what its last pieces carry.
+#[test]
+fn a_transfer_slow_to_write_out_keeps_its_slot() {
+    in_two_chips(|a, wa, b, wb| {
+        const WINDOW: u32 = 4;
+        let sink = tensix(2, 3);
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let image = tt_firmware_images::ETH_E1;
+        let mut m =
+            Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, WINDOW)
+                .unwrap();
+        let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+        let whole = (m.max_transfer() - 16) / 64 * 64;
+        let (mut list, mut want) = (Vec::new(), Vec::new());
+        for i in 0..12u32 {
+            let (count, len) = if i % 6 == 0 { (700, 64) } else { (1, whole) };
+            let (mut pieces, mut all) = (Vec::new(), Vec::new());
+            for p in 0..count {
+                let at = 0x10_0000 + u64::from(i) * 0x2_0000 + u64::from(p) * 128;
+                let src = ga.channel((i % 8) as u8).unwrap();
+                let dst = gb.channel(((i + 1) % 8) as u8).unwrap();
+                let src = src.range(at, len.into()).unwrap();
+                let dst = dst.range(at + 0x400_0000, len.into()).unwrap();
+                let data = pattern(len as usize, (i * 31 + p * 7) as u8);
+                a.dram_write(wa, src, &data).unwrap();
+                pieces.push(Piece {
+                    src: Source::Dram(src),
+                    dst: Dest::Dram(dst),
+                    len,
+                });
+                all.push((dst, data));
+            }
+            let signal = Signal::Tensix(sink, CREDIT);
+            list.push(Entry::Pieces { pieces, signal });
+            want.push(all);
+        }
+        m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &list, 0)
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, 12).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 12)
+            .unwrap();
+        for (i, w) in want.iter().enumerate() {
+            landed(b, wb, i, w, true);
+        }
+    });
+}
+
 /// What a window refuses: a depth that is none, a list the other way, a transfer past a slot or of
 /// no pieces, and a host-posted send once its slots are in use; and a receiver stops at a record
 /// from past the one it waits for.

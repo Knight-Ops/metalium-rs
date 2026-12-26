@@ -454,6 +454,15 @@ fn exchanges_past_a_links_window_arrive_bit_for_bit() {
     });
 }
 
+/// The simulator's twin of `silicon_tp_gather::exchanges_are_read_as_they_land`: its NoC answers at
+/// once, so it holds the order of a window's transfers but not what they wait for.
+#[test]
+fn exchanges_are_read_as_they_land() {
+    with_mesh(|mesh| {
+        tt_tests::tp::exchanges_are_read_as_they_land(mesh, &[(1, 32), (32, 256), (128, 512)], 2);
+    });
+}
+
 /// `Mesh::exchange_many`: several tensors of different shapes each way in one
 /// exchange (one op a card on the summed counts), eager and in a trace replayed
 /// with new values; each arrives bit for bit in order. A count mismatch is

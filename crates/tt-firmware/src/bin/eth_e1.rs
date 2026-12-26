@@ -1225,7 +1225,7 @@ struct Moving {
 /// The NIU takes a request only once it has room for its data (~0.25 us for 16 KiB), so no step
 /// waits for it: one that finds it busy goes on with the queue and the acknowledgements
 /// ([`Window::ask`]). Small requests never find it busy, so a pass also stops after
-/// [`REQUESTS_A_PASS`] of them while another transfer is under way.
+/// [`REQUESTS_A_PASS`] of them while another transfer is under way or the sender is owed a count.
 struct Window {
     depth: u32,
     filled: u32,
@@ -1438,7 +1438,7 @@ impl Window {
         let ctrl = me.niu.base() + tt_isa::noc::niu::initiator::CMD_CTRL;
         let others = match into_local {
             true => self.record || self.sent != self.filled,
-            false => self.done != self.issued,
+            false => self.done != self.issued || self.told != [self.done, self.taken],
         };
         let mut left = if others { REQUESTS_A_PASS } else { u32::MAX };
         while m.next < m.pieces {

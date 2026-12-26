@@ -210,9 +210,8 @@ transfer is read while the last one is on the wire or being written.
 - `mesh::deal` takes an exchange's transfers from the GDDR channels in turn. In address order, transfers under way
   together would all be one channel's. Card 1 begins half the channels on, because its reads share the memory with card
   0's writes.
-- More, smaller slots move a large exchange faster but lengthen the list. A list past the descriptor region is streamed
-  by the host, which costs more than the slots gain
-  ([failed approaches](../learnings/failed-approaches.md#two-cards)).
+- Four slots of 64 KiB. Smaller ones lengthen the list, and a list past the descriptor region is streamed by the host,
+  which cost Muse Glimmer's drafting round 4.5 ms when it happened.
 - The host sets the first transfer's number (`queue::ISSUED`, `mover::RECEIVED`); slots follow from the number.
 
 ### An exchange
