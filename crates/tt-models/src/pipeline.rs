@@ -376,6 +376,30 @@ fn snapshot_name(lane: usize, key: Key) -> String {
     format!("{lane} {key:?}")
 }
 
+/// Both stages of a pipeline loaded at once, each on a thread of its own (in turn where they are on one card):
+/// `load(s, device)` is stage `s`. What a card is sent and in which order is as if they were loaded in turn. The
+/// first stage's error if both have one.
+pub fn load_stages<M: Send, E: Send>(
+    devices: [TtDevice; 2],
+    load: impl Fn(usize, TtDevice) -> Result<M, E> + Sync,
+) -> Result<[M; 2], E> {
+    if devices[0] == devices[1] {
+        return Ok([load(0, devices[0])?, load(1, devices[1])?]);
+    }
+    let load = &load;
+    let [a, b] = std::thread::scope(|scope| {
+        let threads = [0, 1].map(|s| {
+            let thread = std::thread::Builder::new().name(format!("load stage {s}"));
+            let run = move || load(s, devices[s]);
+            thread
+                .spawn_scoped(scope, run)
+                .expect("a thread to load on")
+        });
+        threads.map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+    });
+    Ok([a?, b?])
+}
+
 /// One index, as a trace's input.
 fn one(x: usize) -> Option<InputPayload> {
     Some(InputPayload::Bits(vec![x as u32]))

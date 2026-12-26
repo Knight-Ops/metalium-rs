@@ -1692,6 +1692,9 @@ fn copy_rows(src: &[u8], rows: usize, src_stride: usize, dst: &mut [u8], dst_str
     });
 }
 
+/// Writes the given tiles packed, one every so many bytes, from the end of the first one's header on.
+type PackTiles<'a> = &'a dyn Fn(std::ops::Range<usize>, &mut [u8], usize);
+
 /// What an upload or write takes: FP32 values, or any element's datums as
 /// their bits -- tilized from either without converting the other.
 #[derive(Copy, Clone)]
@@ -5196,9 +5199,40 @@ impl<T: Transport> Session<T> {
                 values.len()
             )));
         }
-        let span = crate::startup::span(crate::startup::Stage::Upload);
         let host = format.host();
-        let image = host.image();
+        let row = |r: usize| &values[r * stride + col0..][..cols];
+        self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
+            crate::matmul::pack_bfp_into(&row, rows, cols, tiles, host, out, slot)
+        })
+    }
+
+    /// [`Session::upload_bfp`] of a matrix given by the block: the same bytes on the card, decoded as they are
+    /// packed, with no F32 matrix in host memory.
+    pub fn upload_bfp_source(
+        &mut self,
+        source: &dyn tt_layout::source::RowSource,
+        format: crate::bfp::BfpFormat,
+    ) -> Result<DramTensor, TensorError> {
+        let [rows, cols] = source.shape();
+        let layout = self.stored_layout([rows.div_ceil(32), cols.div_ceil(32)])?;
+        let host = format.host();
+        let t = self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
+            crate::matmul::pack_source_into(source, tiles, host, out, slot)
+        })?;
+        Ok(DramTensor::from_bfp(t))
+    }
+
+    /// A new `[rows, cols]` tensor in `format`, its tiles as `pack` writes them.
+    fn upload_packed(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        format: crate::bfp::BfpFormat,
+        layout: tensor::Layout,
+        pack: PackTiles<'_>,
+    ) -> Result<crate::bfp::BfpTensor, TensorError> {
+        let span = crate::startup::span(crate::startup::Stage::Upload);
+        let image = format.host().image();
         let data = (image.total_bytes() - image.header_bytes()) as u64;
         debug_assert_eq!(image.header_bytes() as u64, tt_isa::dm::TILE_DATA);
         let grid = [rows.div_ceil(32), cols.div_ceil(32)];
@@ -5213,7 +5247,7 @@ impl<T: Transport> Session<T> {
         if let Some(d) = self.dram.as_mut() {
             d.alloc.note_host_written(&t.placement);
         }
-        let written = self.write_packed(&t, values, [stride, col0], slot as usize, data);
+        let written = self.write_packed(&t, pack, slot as usize, data);
         if let Err(e) = written {
             let _ = self.free_bfp(t);
             return Err(e);
@@ -5221,22 +5255,16 @@ impl<T: Transport> Session<T> {
         Ok(t)
     }
 
-    /// `values` packed into `t`'s slots: by the card from pinned host memory where there is
+    /// What `pack` gives written into `t`'s slots: by the card from pinned host memory where there is
     /// some and nothing is being captured, else through the BAR a tile at a time.
     fn write_packed(
         &mut self,
         t: &crate::bfp::BfpTensor,
-        values: &[f32],
-        [stride, col0]: [usize; 2],
+        pack: PackTiles<'_>,
         slot: usize,
         data: u64,
     ) -> Result<(), TensorError> {
-        let (rows, cols, format) = (t.rows(), t.cols(), t.format().host());
         let tiles = t.tile_count();
-        let row = |r: usize| &values[r * stride + col0..][..cols];
-        let pack = |range: std::ops::Range<usize>, out: &mut [u8]| {
-            crate::matmul::pack_bfp_into(&row, rows, cols, range, format, out, slot)
-        };
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;
             for first in (0..tiles).step_by(per) {
@@ -5250,6 +5278,7 @@ impl<T: Transport> Session<T> {
                         pack(
                             first..first + n,
                             &mut buf[at + tt_isa::dm::TILE_DATA as usize..],
+                            slot,
                         )
                     });
                 }
@@ -5270,7 +5299,11 @@ impl<T: Transport> Session<T> {
             return Ok(());
         }
         let mut images = vec![0u8; tiles * slot];
-        pack(0..tiles, &mut images[tt_isa::dm::TILE_DATA as usize..]);
+        pack(
+            0..tiles,
+            &mut images[tt_isa::dm::TILE_DATA as usize..],
+            slot,
+        );
         let Session { dev, dram, .. } = self;
         let d = dram
             .as_mut()

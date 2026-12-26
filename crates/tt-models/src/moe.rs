@@ -3,8 +3,10 @@
 //! experts ([`Routing`]); the routed form reads only those experts, the dense form (every expert,
 //! the unrouted weighted zero) takes [`Routing::dense`].
 
+use burn_tt::storage::RowSource;
 use burn_tt::Zeros;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use burn::module::{Module, Param};
@@ -284,6 +286,58 @@ impl ExpertLayout {
                     });
                 out
             }
+        }
+    }
+}
+
+/// [`ExpertLayout::lay_out`] of a matrix given by the block: `inner` with the layout's zero blocks along `dim`.
+pub struct LaidOut<S> {
+    pub layout: ExpertLayout,
+    pub inner: S,
+    pub dim: usize,
+}
+
+impl<S: RowSource> RowSource for LaidOut<S> {
+    fn shape(&self) -> [usize; 2] {
+        let mut shape = self.inner.shape();
+        shape[self.dim] = self.layout.blocks() * self.layout.ff;
+        shape
+    }
+
+    fn fill(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [f32], stride: usize) {
+        let (runs, held) = self.layout.closed();
+        let along = if self.dim == 0 { &rows } else { &cols };
+        if runs == 0 {
+            return self.inner.fill(rows, cols, out, stride);
+        }
+        // Each `run` positions of experts are followed by `ff` of zeros.
+        let run = held * self.layout.ff;
+        let period = run + self.layout.ff;
+        let (start, end) = (along.start, along.end);
+        let mut at = start;
+        while at < end {
+            let (h, within) = (at / period, at % period);
+            let zeros = within >= run;
+            let until = (h * period + if zeros { period } else { run }).min(end);
+            let (r, c, to) = match self.dim {
+                0 => (at..until, cols.clone(), (at - start) * stride),
+                _ => (rows.clone(), at..until, at - start),
+            };
+            let out = &mut out[to..];
+            if zeros {
+                for k in 0..r.len() {
+                    out[k * stride..][..c.len()].fill(0.0);
+                }
+            } else {
+                // The same block of `inner`, which has none of the `h` zero blocks before it.
+                let back = h * self.layout.ff;
+                let (r, c) = match self.dim {
+                    0 => (r.start - back..r.end - back, c),
+                    _ => (r, c.start - back..c.end - back),
+                };
+                self.inner.fill(r, c, out, stride);
+            }
+            at = until;
         }
     }
 }
@@ -740,12 +794,46 @@ mod tests {
     use burn::tensor::Distribution;
     use burn_flex::{Flex, FlexDevice};
 
+    /// A source laid out gives what the matrix laid out holds, whole and by blocks that begin and end
+    /// anywhere, zero blocks and experts alike.
+    fn a_source_has_them_too() {
+        use burn_tt::storage::Rows;
+        for zeros in [Zeros::None, Zeros::Last, Zeros::Halves] {
+            let layout = ExpertLayout {
+                experts: 4,
+                ff: 3,
+                zeros,
+            };
+            for (dim, [rows, cols]) in [(0, [12, 5]), (1, [5, 12])] {
+                let v: Vec<f32> = (1..=60).map(|i| i as f32).collect();
+                let want = layout.lay_out(v.clone(), rows, cols, dim);
+                let source = LaidOut {
+                    layout,
+                    inner: Rows::new(v, [rows, cols]),
+                    dim,
+                };
+                let [r, c] = source.shape();
+                assert_eq!(source.values(), want, "{zeros:?} along {dim}");
+                for (r0, r1, c0, c1) in [(0, r, 2, 4), (1, 4, 0, c), (2, r, 1, c), (3, 5, 3, 5)] {
+                    let stride = c1 - c0 + 2;
+                    let mut out = vec![f32::NAN; (r1 - r0) * stride];
+                    source.fill(r0..r1, c0..c1, &mut out, stride);
+                    for (k, line) in out.chunks(stride).enumerate() {
+                        assert_eq!(line[..c1 - c0], want[(r0 + k) * c + c0..][..c1 - c0]);
+                        assert!(line[c1 - c0..].iter().all(|x| x.is_nan()), "past the block");
+                    }
+                }
+            }
+        }
+    }
+
     /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
     /// three tokens, five experts, two a token.
     /// Each layout with zero blocks, against it built row by row: a zero block after each half, or
     /// after the last expert, along either dimension.
     #[test]
     fn a_layout_puts_its_zero_blocks_where_it_says() {
+        a_source_has_them_too();
         let ff = 3;
         for (zeros, runs) in [(Zeros::None, 0), (Zeros::Last, 1), (Zeros::Halves, 2)] {
             let layout = ExpertLayout {

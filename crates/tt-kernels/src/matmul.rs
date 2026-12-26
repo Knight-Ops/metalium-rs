@@ -3681,10 +3681,35 @@ pub fn pack_bfp_into<'a>(
     out: &mut [u8],
     stride: usize,
 ) {
+    over_tiles(tiles, out, stride, &|run, out| {
+        tt_layout::bfp::pack_tiles(row, rows, cols, run, format, out, stride)
+    })
+}
+
+/// [`pack_bfp_into`] of a matrix given by the block, decoded by the threads that pack it.
+pub fn pack_source_into(
+    source: &dyn tt_layout::source::RowSource,
+    tiles: std::ops::Range<usize>,
+    format: tt_layout::bfp::BfpFormat,
+    out: &mut [u8],
+    stride: usize,
+) {
+    over_tiles(tiles, out, stride, &|run, out| {
+        tt_layout::bfp::pack_source(source, run, format, out, stride)
+    })
+}
+
+/// `pack` over `tiles`, each `stride` bytes of `out`, in runs over the host's threads.
+fn over_tiles(
+    tiles: std::ops::Range<usize>,
+    out: &mut [u8],
+    stride: usize,
+    pack: &(impl Fn(std::ops::Range<usize>, &mut [u8]) + Sync),
+) {
     let n = tiles.len();
     let threads = host_threads(n);
     if threads <= 1 {
-        return tt_layout::bfp::pack_tiles(row, rows, cols, tiles, format, out, stride);
+        return pack(tiles, out);
     }
     let per = n.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -3696,9 +3721,7 @@ pub fn pack_bfp_into<'a>(
             let take = (run.len() * stride).min(rest.len());
             let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
-            scope.spawn(move || {
-                tt_layout::bfp::pack_tiles(row, rows, cols, run, format, chunk, stride)
-            });
+            scope.spawn(move || pack(run, chunk));
             first += per;
         }
     });

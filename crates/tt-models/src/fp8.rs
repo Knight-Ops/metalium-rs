@@ -14,6 +14,25 @@
 
 use tt_isa::tile::fp32_to_bf16_round;
 
+/// The whole matrix `source` gives, row-major, filled in parallel: for a store that takes no source.
+pub fn whole(source: &dyn burn_tt::storage::RowSource) -> Vec<f32> {
+    use rayon::prelude::*;
+    // A tile's rows: what a transposed source reads a run of its file's columns once for.
+    const ROWS: usize = 32;
+    let [rows, cols] = source.shape();
+    let mut out = vec![0f32; rows * cols];
+    if out.is_empty() {
+        return out;
+    }
+    out.par_chunks_mut(ROWS * cols)
+        .enumerate()
+        .for_each(|(k, part)| {
+            let first = k * ROWS;
+            source.fill(first..first + part.len() / cols, 0..cols, part, cols);
+        });
+    out
+}
+
 /// An E4M3 (`float8_e4m3fn`) byte's value: bias 7, no infinities, `S.1111.111` NaN.
 pub fn e4m3(b: u8) -> f32 {
     let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
@@ -41,8 +60,8 @@ pub fn e4m3_looked_up(b: u8) -> f32 {
 }
 
 /// A `[rows, cols]` E4M3 matrix with block scales, as [`dequantize_blocks`] reads it, dequantised
-/// and transposed into rows `cs` of its transpose: column `c` of the matrix (for `c` in `cs`) is
-/// written as `out[(c - cs.start) * stride + col0..][..rows]`. The values are
+/// and transposed: the block of its transpose that is its columns `cs` by its rows `rs`, column `c`
+/// written as `out[(c - cs.start) * stride + col0..][..rs.len()]`. The values are
 /// [`dequantize_blocks`]' bit for bit (`e4m3(v) * scale`, one F32 rounding); only where they land
 /// differs, so a caller assembles a transposed matrix, or several side by side, without an
 /// intermediate copy. Shapes are checked, never guessed.
@@ -53,6 +72,7 @@ pub fn dequantize_blocks_transposed(
     scales: &[f32],
     [br, bc]: [usize; 2],
     cs: std::ops::Range<usize>,
+    rs: std::ops::Range<usize>,
     out: &mut [f32],
     stride: usize,
     col0: usize,
@@ -65,15 +85,17 @@ pub fn dequantize_blocks_transposed(
         "[{sr}, {sc}] scales for [{rows}, {cols}] in [{br}, {bc}] blocks"
     );
     assert!(cs.end <= cols, "columns {cs:?} of {cols}");
+    assert!(rs.end <= rows, "rows {rs:?} of {rows}");
+    let taken = rs.len();
     assert!(
-        col0 + rows <= stride,
-        "a transposed row of {rows} at {col0} in rows of {stride}"
+        col0 + taken <= stride,
+        "a transposed row of {taken} at {col0} in rows of {stride}"
     );
-    assert!(out.len() >= cs.len().saturating_sub(1) * stride + col0 + rows || cs.is_empty());
+    assert!(out.len() >= cs.len().saturating_sub(1) * stride + col0 + taken || cs.is_empty());
     // A square at a time: decoded and scaled by the row, which vectorises, then transposed.
     let mut square = [[0f32; SQUARE]; SQUARE];
-    for r0 in (0..rows).step_by(SQUARE) {
-        let height = SQUARE.min(rows - r0);
+    for r0 in rs.clone().step_by(SQUARE) {
+        let height = SQUARE.min(rs.end - r0);
         for c0 in cs.clone().step_by(SQUARE) {
             let width = SQUARE.min(cs.end - c0);
             for (r, line) in (r0..).zip(&mut square[..height]) {
@@ -91,7 +113,7 @@ pub fn dequantize_blocks_transposed(
                 }
             }
             for k in 0..width {
-                let to = &mut out[(c0 + k - cs.start) * stride + col0 + r0..][..height];
+                let to = &mut out[(c0 + k - cs.start) * stride + col0 + r0 - rs.start..][..height];
                 for (v, line) in to.iter_mut().zip(&square) {
                     *v = line[k];
                 }
@@ -239,6 +261,7 @@ mod tests {
             &scales,
             block,
             0..100,
+            0..rows,
             a,
             stride,
             col0,
@@ -249,6 +272,7 @@ mod tests {
             &scales,
             block,
             100..cols,
+            0..rows,
             b,
             stride,
             col0,
@@ -260,6 +284,26 @@ mod tests {
                     want[r * cols + c].to_bits(),
                     "({r}, {c})"
                 );
+            }
+        }
+        // A block that starts inside a scale's both ways.
+        let (cs, rs) = (90..200, 117..290);
+        let mut block_out = vec![f32::NAN; cs.len() * rs.len()];
+        dequantize_blocks_transposed(
+            &values,
+            [rows, cols],
+            &scales,
+            block,
+            cs.clone(),
+            rs.clone(),
+            &mut block_out,
+            rs.len(),
+            0,
+        );
+        for (i, c) in cs.enumerate() {
+            for (j, r) in rs.clone().enumerate() {
+                let got = block_out[i * rs.len() + j].to_bits();
+                assert_eq!(got, want[r * cols + c].to_bits(), "({r}, {c})");
             }
         }
     }

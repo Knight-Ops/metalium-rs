@@ -473,7 +473,8 @@ fn qwen4_pipeline<R>(
         .map_err(|e| format!("attaching cards {cards:?} as a pipeline: {e}"))?;
     let t0 = Instant::now();
     let layers = QWEN4_35B_A3B.mixer.layers;
-    let load = |span: std::ops::Range<usize>, d: TtDevice| {
+    let load = |s: usize, d: TtDevice| {
+        let span = [0..layers / 2, layers / 2..layers][s].clone();
         burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
         Qwen4::<burn_tt::Tt>::stage_for_inference(
             &QWEN4_35B_A3B,
@@ -487,10 +488,7 @@ fn qwen4_pipeline<R>(
         .map(|(stage, _)| stage)
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
-    let mut stages = [
-        load(0..layers / 2, devices[0])?,
-        load(layers / 2..layers, devices[1])?,
-    ];
+    let mut stages = tt_models::pipeline::load_stages(devices, load)?;
     if config.guess {
         let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
         Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])
