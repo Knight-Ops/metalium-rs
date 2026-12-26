@@ -95,7 +95,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
 - [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
-- [ ] Rounds over full caches: what a round costs over a step at 262,144 positions.
+- [ ] A long prompt's copy to the host's memory is made at its end: 2.47 s at 262,144 positions, in which nobody gets a token.
+  Make it a chunk at a time as the prompt is read.
 - [ ] Agreement with the base model past 8,192 positions.
 
 **Inkling 2 Mini, on hold** ([README](../../crates/tt-models/src/inkling/README.md))

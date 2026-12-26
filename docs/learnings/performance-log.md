@@ -27,7 +27,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
-| [Muse Glimmer 1.5 guesses its tokens](#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1) | 2026-12-26 | @INDEX@ |
+| [Muse Glimmer 1.5 guesses its tokens](#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1) | 2026-12-26 | a round of 8 for four users 81.4 ms, 3.66 tokens a slot, against 57.1 ms a step; at 262,144 positions 102.7 ms against 73.9; 30 minutes of its server |
 | [Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one](#muse-glimmer-15-a-short-prompt-goes-ahead-of-the-rest-of-a-long-one-2026-12-26-cards-0-and-1) | 2026-12-26 | under 960 tokens to read, the first token after 1.1 s median, not 26.2; over 8,000, ~99 s, not ~61 |
 | [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
 | [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
@@ -478,9 +478,37 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 ## Muse Glimmer 1.5 guesses its tokens (2026-12-26, cards 0 and 1)
 
 Rounds of the DFlash-2 draft and the model's check in one trace ([how](../../crates/tt-models/src/glimmer/README.md#guessed-tokens)).
-Performance contract, HiFi2, release. Measured 2026-12-23 to 26 on the branch as it grew; each figure has its run.
+Performance contract, HiFi2, release. This section starts with the merged branch (`1e04cce2`, four slots, rounds of 8, one run each);
+from "The prompt set" on, it was measured 2026-12-23 to 25 on the branch as it grew.
 
-@SERVER@
+| | a token a step | rounds of 8 |
+|---|--:|--:|
+| a pass for four users, slots of 4,800 positions | 57.07 ms (`1798266519`) | **81.42 ms** (`1798266961`) |
+| tokens a slot a pass, eight greedy replies of 256 | 1 | 3.66 |
+| a pass, 262,144 positions, every slot full | 73.90 ms (`1798234776`) | **102.65 ms** (`1798259443`) |
+| a prompt that fills them | 262,377 tokens in 164.0 s | 262,280 in 167.2 s |
+| GDDR free a card, on the fullest channel | | 0.971 GB, 0.064 GB |
+
+Tokens a round by reply: tides 2.41, story 2.32, lru 2.63, translate 3.32, trains 5.61, bug 5.93, extract 6.38, count 6.54. The reply over
+full caches quotes its prompt: 4.0 tokens a round (116 in 29).
+
+**Agreement** (`step398_glimmer::four_sequences`, `1798257286`, 116 positions): checked eight at a time top-1 99.14%, top-5 100%, PCC mean
+0.999797, least 0.997757; a token a step 99.14%, 100%, 0.999774, 0.995729.
+
+**Its server, 30 minutes** (`1798260562`: six clients on four slots of 263,033 positions, prompts to 87,283 tokens, greedy and sampled):
+318 requests, no failure, 3.91 million prompt tokens of which 1.79 not read again, 28,833 written. A reply's token every 51 ms (median over
+replies of more than 20 tokens, prompts being read beside them; p90 75), against 116 (150) in the ten minutes without rounds (`1798252409`).
+The first token after 1.2 s for a prompt with under 960 tokens to read (median; most 32.3), 44 s to 8,000, 77 s over that.
+
+**Stress** (`stress_glimmer::both_halves_on_two_cards`, `1798256355`, four layers, 10 minutes): 9,096 chunks and 3,032 rounds, each the tokens it
+gave the first time. **Forced calls** (`silicon_serve::glimmer_makes_the_calls_it_is_asked_for`, `1798258214`): right, and 196 tokens chosen
+again from passes of up to 8 as they were first, 10.9 ms each.
+
+A full prompt's commit takes 2.47 s, most of it likely its copy to the host's memory, which is made at the prompt's end; not separated.
+
+**The same replies both ways** (`1798266519` a token a step, `1798266961` in rounds, one build): four of eight are the same for all 256 tokens.
+The other four part at tokens 29 to 179, each to the step's second choice, which was 0.025 to 0.061 of a logit behind. The steps
+themselves part from those of 2026-12-24 in three replies, at gaps of 0.029 to 0.063.
 
 **The prompt set, on a host** (`tt_models::prompt_sets::muse_glimmer_1_5`: four chat prompts at `reasoning_effort="low"`,
 greedy continuations of 20, 32, 32 and 32 tokens; F32, burn-flex, 2026-12-23). The target's own greedy choice equals the
@@ -562,7 +590,7 @@ both captures keep their L1 plan (refused before: `xtask plan --filter glimmer_h
 Where a round of 8 goes at 4 layers (profile `1798090705`, 24.1 ms): masks and indices 1.3 ms, the draft's five layers 10.8, its head,
 pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argmax 2.0.
 
-**Full caches**
+**Full caches, before attention read each key once for a few rows**
 
 - At 262,144 positions, three slots, rounds of 8 (`1798157350`, performance contract, one run): builds with 2.07 GB a card
   free (0.234 GB on the fullest channel) once traces share their scratch and a chunk's weights stream; a prompt of 262,633
