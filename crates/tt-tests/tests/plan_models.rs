@@ -914,6 +914,17 @@ fn glimmer_on_a_pair() {
         eprintln!("TAKEN {what}: {:.1} MB a card", *bytes as f64 / 1e6);
     }
     free("built");
+    let left = || devices.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
+    let before = left();
+    for slot in (0..plan.slots).cycle().take(2 * plan.slots) {
+        let t = Instant::now();
+        g.park(slot, 0).unwrap();
+        eprintln!(
+            "PARK slot {slot}: {:.2} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    assert_eq!(left(), before, "GDDR the first request still had to take");
     burn_tt::snapshot::wait();
     eprintln!("{} builds put back", burn_tt::snapshot::restored());
     let report = burn_tt::startup::report().to_string();

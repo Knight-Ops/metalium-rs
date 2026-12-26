@@ -136,14 +136,14 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                 report(&key, "ms", "host", Stats::of(of));
             }
 
-            let t = Instant::now();
-            for slot in 0..g.slots() {
+            // The first copies what of the prompt is not in the host's memory yet too.
+            let commits = (0..g.slots()).map(|slot| {
+                let t = Instant::now();
                 g.commit(0, slot, prompt.len()).unwrap();
-            }
-            println!(
-                "COMMIT {:.1} ms a slot",
-                t.elapsed().as_secs_f64() * 1e3 / g.slots() as f64
-            );
+                format!("{:.1}", t.elapsed().as_secs_f64() * 1e3)
+            });
+            let commits: Vec<_> = commits.collect();
+            println!("COMMIT by slot, ms: {}", commits.join(" "));
             // Every slot goes on from the whole prompt, so a step reads four full caches.
             let mut reply = vec![first.unwrap()];
             let mut times = Vec::new();
