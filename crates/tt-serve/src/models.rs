@@ -618,6 +618,14 @@ impl SlotDecoder for Glimmer<'_> {
         self.0.commit(slot, len)
     }
 
+    fn parks(&self) -> bool {
+        self.slots() > 1
+    }
+
+    fn park(&self, _staging: usize, slot: usize, at: usize) -> Result<(), GenerateError> {
+        self.0.park(slot, at)
+    }
+
     fn recalls(&self, prompt: &[i32], common: usize) -> usize {
         self.0.recalls(prompt, common)
     }

@@ -27,6 +27,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one](#muse-glimmer-15-a-short-prompt-goes-ahead-of-the-rest-of-a-long-one-2026-12-26-cards-0-and-1) | 2026-12-26 | under 960 tokens to read, the first token after 1.1 s median, not 26.2; over 8,000, ~99 s, not ~61 |
 | [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
 | [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
 | [Muse Glimmer 1.5: a chunk's exponentials on the pack role, kept](#muse-glimmer-15-a-chunks-exponentials-on-the-pack-role-kept-2026-12-25-card-0) | 2026-12-25 | the op alone, same bits: a chunk of 960 rows over 263,040 keys 23.72 -> 20.32 ms; drafted rounds got slower by it and keep the math role's |
@@ -472,6 +473,34 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one (2026-12-26, cards 0 and 1)
+
+One staging cache reads every prompt, so a short one waited for whole long ones. Between two chunks the long one is now set aside in
+its slot (`SlotDecoder::park`) and brought back after ([rule](../../crates/tt-serve/README.md#slots-conversations-and-limits)). Performance contract.
+
+**Ten minutes of the server, as in the section below** (six clients, four slots of 263,040 positions, prompts to 87,283 tokens; before
+`1798245033`, after `1798252409`; one run each, the load a closed loop). First token, by the tokens a request had to read:
+
+| to read | requests, before / after | median | mean | most |
+|---|--:|--:|--:|--:|
+| under 960 | 34 / 41 | 26.2 -> **1.1 s** | 27.0 -> 1.7 | 70.5 -> 6.3 |
+| 960 to 8,000 | 25 / 24 | 32.5 -> 22.7 | 35.0 -> 35.4 | 94.7 -> 102.7 |
+| 8,000 to 30,000 | 16 / 17 | 60.7 -> 99.1 | 57.5 -> 97.6 | 83.9 -> 143.1 |
+| over 30,000 | 4 / 4 | 62.1 -> 100.4 | 58.8 -> 92.4 | 75.8 -> 128.7 |
+| all | 79 / 86 | | 37.3 -> 34.3 | |
+
+It is a trade, not speed: the cards read as much in both (638 and 657 thousand tokens). The long ones' wait grew by more than the short
+ones' work. A client whose short prompt is answered at once asks again at once, so more of the six wait with long ones; that part is
+the closed loop's, and how much it is was not separated. No failures; between a reply's tokens 56 ms median, 573 ms p95 (60, 576).
+
+**The copy** (card 0, half of four layers, one of them global, four slots): a slot written 2.76 ms and read back 2.51 at 263,040
+positions, beside a chunk of 47.2 ms (`1798250869`); 0.86 and 0.64 at 8,640, a chunk 26.8 (`1798250676`). The whole model has 13 global
+layers; its copy was not timed.
+
+**Bit for bit** (`step398_glimmer::a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards`, `1798252344`, four layers): 5,100 tokens set aside
+after 960 and after 3,840, another prompt read and eight steps of every slot between. The control, the other prompt's slot brought
+back: PCC 0.997468 and 0.994974.
 
 ## Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server (2026-12-26, cards 0 and 1)
 
