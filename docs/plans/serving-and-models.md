@@ -21,7 +21,7 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
 - **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400; Muse
   Glimmer weight loading finishes reading all shards even after `SIGTERM`.
 - **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md));
-  Glimmer drafting (`glimmer/drafting`) awaits `#266`/`#268`; Glimmer exchanges are F32 (~4 ms/step above BFP8).
+  Glimmer drafting (`glimmer/drafting`) is the next piece; Glimmer exchanges are F32 (~4 ms/step above BFP8).
 - **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB); four retired knobs
   remain in code (`TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, `dm::READ_FAST`).
 - **Inkling 2 Mini remains on hold** (see end of this plan).

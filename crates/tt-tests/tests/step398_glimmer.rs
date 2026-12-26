@@ -357,6 +357,7 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
         }
         assert!(least >= PCC, "{least}");
         goes_on_from_a_slot(&model, &plan, &prompt, &want);
+        goes_on_from_the_host(&model, &plan, &prompt);
     });
 }
 
@@ -420,4 +421,64 @@ fn goes_on_from_a_slot(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32], 
     let [dropped, control] = [held, prompt.len()].map(|h| pearson(&again(h), &want[0]));
     println!("gone on from its prompt alone at {at}: {dropped:.6}; by its own rings {control:.6}");
     assert!(dropped >= PCC && control < dropped, "{dropped} {control}");
+}
+
+/// A conversation whose slot and staging cache were both given to another, gone on from by what the
+/// host's memory kept of it: the logits of its next prompt are, bit for bit, those of reading it whole,
+/// for one slot and for several, and only its last chunk is read again. The controls: the same tail read
+/// after the other conversation, and a store with no room, which recalls nothing.
+fn goes_on_from_the_host(model: &ShardedGlimmer<Tt>, plan: &Plan, prompt: &[i32]) {
+    for slots in [1, 2] {
+        let plan = Plan {
+            slots,
+            ..plan.clone()
+        };
+        let g = Traced::new(model, &plan).unwrap();
+        let read = |prompt: &[i32], from: usize| {
+            let mut last = Vec::new();
+            for (i, chunk) in prompt[from..].chunks(CHUNK).enumerate() {
+                last = g.chunk_logits(chunk, from + i * CHUNK).unwrap();
+            }
+            last
+        };
+        let next = [prompt, &FORCED, &prompt[..CHUNK / 2]].concat();
+        let mut other = next.clone();
+        other.reverse();
+        let whole = read(&next, 0);
+
+        assert_eq!(g.keep_on_host(0).unwrap(), 0);
+        read(prompt, 0);
+        g.commit(0, prompt.len()).unwrap();
+        assert_eq!(g.recalls(&next, next.len() - 1), 0);
+
+        assert!(g.keep_on_host(8 << 30).unwrap() >= plan.max_len);
+        read(prompt, 0);
+        g.commit(0, prompt.len()).unwrap();
+        // A reply, which goes round the rings of the slot, and with one slot of the staging cache too.
+        for (i, &token) in FORCED.iter().enumerate() {
+            let (mut tokens, mut positions) = (vec![0; slots], vec![0; slots]);
+            (tokens[0], positions[0]) = (token, prompt.len() + i);
+            g.step_logits(&tokens, &positions).unwrap();
+        }
+        for slot in 0..slots {
+            read(&other, 0);
+            g.commit(slot, other.len()).unwrap();
+        }
+        let at = prompt.len() / CHUNK * CHUNK;
+        let control = read(&next, at);
+        assert_eq!(g.recalls(&next, next.len() - 1), at);
+        // One that parts from it earlier has no rings to go on from.
+        assert_eq!(g.recalls(&next, at - 1), 0);
+        let t0 = std::time::Instant::now();
+        assert_eq!(g.recall(&next, next.len() - 1).unwrap(), at);
+        let took = t0.elapsed();
+        let again = read(&next, at);
+        println!(
+            "{slots} slots, gone on from the host's memory at {at} in {took:?}: PCC {:.6}, the control {:.6}",
+            pearson(&again, &whole),
+            pearson(&control, &whole)
+        );
+        assert!(again == whole, "not the bits of reading it whole");
+        assert!(control != whole, "the control");
+    }
 }

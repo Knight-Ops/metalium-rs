@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 
+use burn::tensor::TensorMetadata;
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::mesh_pair::{exchange_many, PairStateTraces};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
@@ -14,6 +15,7 @@ use crate::generate::{
     greedy, input, try_read, with_chunk_reuse, Chunk, Draws, GenerateError, Key, Sampler,
     TracedBackend,
 };
+use crate::saved::{Host, PageShapes};
 
 /// How the model's products run on a card: the two phases that take all of a BFP8 weight and all of a
 /// BF16 activation but its last bit (the model's README has the agreement it is held to).
@@ -309,8 +311,21 @@ pub struct Traced<'m, B: TracedBackend> {
     rings: Vec<Vec<TtTensor>>,
     /// The tokens of the prompt committed to each slot.
     prompts: Vec<std::cell::Cell<usize>>,
+    /// What the staging cache holds, and what each slot does.
+    staged: RefCell<Staged>,
+    fed: RefCell<Vec<Vec<i32>>>,
+    /// Earlier prompts in the host's memory ([`Self::keep_on_host`]).
+    host: RefCell<Option<Host>>,
     /// The last pass, where it chose.
     chose: RefCell<Option<Chose>>,
+}
+
+/// The staging cache's sequence: its tokens, and the position its rings were written up to, padding
+/// and all.
+#[derive(Default)]
+struct Staged {
+    tokens: Vec<i32>,
+    written: usize,
 }
 
 /// A pass whose logits are on the cards until the next.
@@ -436,6 +451,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             sets,
             rings,
             prompts: vec![Default::default(); slots],
+            staged: RefCell::default(),
+            fed: RefCell::new(vec![Vec::new(); slots]),
+            host: RefCell::default(),
             chose: RefCell::default(),
         })
     }
@@ -546,7 +564,18 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             n: tokens.len(),
         };
         let inputs = chunk_inputs(padded, chunk);
-        self.sets[0].replay(Key::Chunk { c, len }, inputs, wanted)
+        let mut staged = self.staged.borrow_mut();
+        // Of a chunk that fails nothing says what it wrote.
+        let mut before = std::mem::take(&mut *staged).tokens;
+        let outs = self.sets[0].replay(Key::Chunk { c, len }, inputs, wanted)?;
+        // Past a gap the rows are another sequence's.
+        if start <= before.len() {
+            before.truncate(start);
+            before.extend_from_slice(tokens);
+            staged.tokens = before;
+        }
+        staged.written = start + c;
+        Ok(outs)
     }
 
     /// `n` rows of logits, each the cards' parts side by side ([`LOGITS`] alone read back).
@@ -617,8 +646,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(rows.collect())
     }
 
-    /// The staging cache's sequence, a prompt of `len` tokens, copied into `slot`. Nothing where there
-    /// is one slot, whose cache is the staging cache.
+    /// The staging cache's sequence, a prompt of `len` tokens, copied into `slot`, and what of it can be
+    /// gone on from into the host's memory. With one slot, whose cache is the staging cache, only that.
     pub fn commit(&self, slot: usize, len: usize) -> Result<(), GenerateError> {
         if self.sets.len() > 1 {
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
@@ -626,7 +655,93 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             copy_block(&self.rings(), slot, &staged, |i| self.slides(i), Way::In)?;
             self.prompts[slot].set(len);
         }
+        self.fed.borrow_mut()[slot].clone_from(&self.staged.borrow().tokens);
+        self.keep(len);
         Ok(())
+    }
+
+    /// Keep prompts from here on in `bytes` of the host's memory, so that one that goes on from an earlier
+    /// one is not read again though its slot has been given to another: the positions there is room for,
+    /// or 0 and none kept where one whole sequence would not fit.
+    pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
+        *self.host.borrow_mut() = None;
+        let (states, chunk) = (self.sets[0].state(), self.largest());
+        let of = |state: &&[TtTensor]| {
+            let dims = |t: &TtTensor| {
+                let d: Result<[usize; 4], _> = t.shape().to_vec().try_into();
+                (d.expect("a cache's tensors"), t.dtype())
+            };
+            let state: Vec<_> = state.iter().map(dims).collect();
+            let rings: Vec<_> = (0..state.len()).filter(|&i| self.slides(i)).collect();
+            PageShapes::of_state(&state, &rings, &[], self.plan.max_len, chunk)
+        };
+        let Some(shapes) = states.iter().map(of).collect::<Option<Vec<_>>>() else {
+            return Ok(0);
+        };
+        let host = Host::new(chunk, shapes, bytes, self.plan.max_len / chunk, &states)?;
+        let pages = host.as_ref().map_or(0, Host::pages);
+        *self.host.borrow_mut() = host;
+        Ok(pages * chunk)
+    }
+
+    fn largest(&self) -> usize {
+        self.plan.chunks.iter().copied().max().unwrap_or(1)
+    }
+
+    /// The staging cache's rings, on each card.
+    fn staged_rings(&self) -> Vec<Vec<&TtTensor>> {
+        let states = self.sets[0].state().into_iter();
+        let rings = states.map(|s| s.iter().enumerate().filter(|&(i, _)| self.slides(i)));
+        rings.map(|s| s.map(|(_, t)| t).collect()).collect()
+    }
+
+    /// The staging cache's prompt of `len` tokens into the host's memory, as far as its last boundary
+    /// that the rings can be gone on from.
+    fn keep(&self, len: usize) {
+        let mut host = self.host.borrow_mut();
+        let (Some(host), staged) = (host.as_mut(), self.staged.borrow()) else {
+            return;
+        };
+        let at = self.resumes_staged(len, len);
+        if at == 0 || staged.tokens.len() != len {
+            return;
+        }
+        let rings = self.staged_rings();
+        host.save(&staged.tokens, &[at], &self.sets[0].state(), |card, _| {
+            Ok(rings[card].clone())
+        });
+    }
+
+    /// The furthest position `prompt` can go on from, its first `common` tokens at most, by what the
+    /// host's memory holds of earlier ones ([`Self::keep_on_host`]).
+    pub fn recalls(&self, prompt: &[i32], common: usize) -> usize {
+        let host = self.host.borrow();
+        host.as_ref().map_or(0, |h| h.furthest(prompt, common))
+    }
+
+    /// The staging cache's sequence made what the host's memory holds of `prompt`: where it goes on from,
+    /// as [`Self::recalls`] said.
+    pub fn recall(&self, prompt: &[i32], common: usize) -> Result<usize, GenerateError> {
+        let mut host = self.host.borrow_mut();
+        let Some(host) = host.as_mut() else {
+            return Ok(0);
+        };
+        let mut staged = self.staged.borrow_mut();
+        let before = std::mem::take(&mut *staged).tokens;
+        let live = before.iter().zip(prompt).take_while(|(a, b)| a == b);
+        let (live, states) = (live.count(), self.sets[0].state());
+        let (at, _) = host.load(prompt, common, live, &states, &self.staged_rings())?;
+        staged.tokens = prompt[..at].to_vec();
+        // The rings as the kept prompt's last chunk left them.
+        staged.written = at + self.largest();
+        Ok(at)
+    }
+
+    /// [`Plan::resumes`] in the staging cache, which holds `held` tokens and may have been written on
+    /// past them.
+    pub fn resumes_staged(&self, held: usize, common: usize) -> usize {
+        let written = held.max(self.staged.borrow().written);
+        self.plan.resumes(self.model.config(), written, common)
     }
 
     /// Where a prompt may start that shares its first `common` tokens with the `held` of `slot`, whose
@@ -645,6 +760,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// `at`, which [`Self::resumes`] gave.
     pub fn reload(&self, slot: usize, held: usize, at: usize) -> Result<(), GenerateError> {
         if self.sets.len() > 1 {
+            *self.staged.borrow_mut() = Staged::default();
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
             let own = self.plan.resumes(self.model.config(), held + 1, at) == at;
             let from_own = |i: usize| own || !self.slides(i);
@@ -652,6 +768,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             if !own {
                 copy_block(&self.rings(), slot, &staged, |i| self.slides(i), Way::Out)?;
             }
+            let fed = &self.fed.borrow()[slot];
+            *self.staged.borrow_mut() = Staged {
+                tokens: fed[..at.min(fed.len())].to_vec(),
+                written: at + self.largest(),
+            };
         }
         Ok(())
     }
@@ -739,6 +860,13 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             bits(tokens.iter().map(|&t| t as u32).collect()),
             bits(positions.iter().map(|&p| p as u32).collect()),
         ];
+        for ((fed, &token), &p) in self.fed.borrow_mut().iter_mut().zip(tokens).zip(positions) {
+            // Past a gap the rows are another sequence's.
+            if p <= fed.len() {
+                fed.truncate(p);
+                fed.push(token);
+            }
+        }
         let set = &self.sets[self.sets.len() - 1];
         set.replay(Key::Step(len), inputs, wanted)
     }

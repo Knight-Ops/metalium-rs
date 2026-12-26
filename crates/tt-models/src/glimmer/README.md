@@ -68,6 +68,9 @@ the two are one cache.
   boundary of 960 tokens the two share, if the rings still hold the window before it (`Plan::resumes`). One that
   extends the last always does; one that was cut back by more than about a chunk starts over.
 - Each slot's rings are kept as its prompt left them too, since a reply writes round them.
+- A conversation whose slot went to another comes back from the host's memory (`keep_on_host`, `recall`), bit for bit:
+  the global layers' keys and values a chunk at a time, about 6.4 MB a card each, and the rings whole at a prompt's end,
+  about 61 MB a card. It can be gone on from where rings were kept, and only there.
 
 **Sampling.** A greedy token is the larger of the two halves' largest. Once any slot draws, every slot's logits are
 read back and the host draws (`choose_on_host`). Because of that a reply cannot be held to a grammar: the server
