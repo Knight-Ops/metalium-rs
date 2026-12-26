@@ -95,7 +95,9 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
 - [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
-- [ ] Drafting with `Muse-Glimmer-1.5-30B-assistant`: its acceptance and the cost of a pass over its tokens decide it.
+- [ ] A long prompt's copy to the host's memory is made at its end: over 2 s at 262,144 positions, in which nobody gets a token.
+  Make it a chunk at a time as the prompt is read.
+- [ ] The first request after a build without saved traces waits 7 s for its slots' rings to be put on the cards: put them there in the build.
 - [ ] Agreement with the base model past 8,192 positions.
 
 **Inkling 2 Mini, on hold** ([README](../../crates/tt-models/src/inkling/README.md))
@@ -136,8 +138,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
   products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
   the block. One more cold start each way, on a quiet host.
-- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, and for generators other
-  than `TracedPipeline`.
+- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, once served
+  models have started from them for a while.
 - [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.
@@ -208,9 +210,10 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] Room in B's image: run `cargo xtask fw-size` before a large change. The first candidate is the `profile` stamps
   inlined into `run_record`. Cold op families could load as validated L1 code.
 - [ ] Barrier pruning checked against declared tensors: the L1 half. The GDDR half is in `step283_l2_graph`.
-- [ ] `matmul::gpr_step` has no `gpr_settled` before its `WRCFG`s: show that it is safe, or add the wait.
-- [ ] What goes wrong when `UnpackToDst` fills the free half of `Dst` beside running `MVMUL`s. A cause would allow
-  overlapped reloads.
+- [ ] Units of one op whose multicasts meet on NoC #1 (`sandwich::linked` over several tile rows; opt-in,
+  `TT_OPERAND_REUSE=mcast` and `TT_RESIDENCY_ROWS=mcast`). For `linked`: groups as rectangles of units, one hub each at the
+  highest row and column, then a build-time refusal of an op whose trees meet. One hub makes every inverse of its
+  group: measure a Glimmer chunk.
 - [ ] Recovery after a refusal inside a launched pair is unverified on silicon (`step413_combine_dense`).
 - [ ] Reclaim B's mailbox bytes left by the deleted encoded reads (`dm::RESERVED_ENDPOINTS`).
 - [ ] The `ttinsn_t1` experiment image overflows T1's slot: slim or retire it.
@@ -219,9 +222,8 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] FP16 packing of special values against silicon constants (`measured::SILICON` in `step143`).
 - [ ] Negative controls for the `step79`, `step80` and `step81` gates.
 - [ ] A check of the ARC firmware's version; upstream errata reconciled (tt-metal#16439).
-- [ ] The pinned ISA documentation brought up to date (`PINS.toml`).
 - [ ] 8- and 16-bit integer dtypes (each of Burn's integer operations wrapped to its width): only with a consumer. FP8
-  (E4M3) weight storage, if a five-bit-exponent product pays. For either, first `step473_eight_bit_formats` on a card.
+  (E4M3) weight storage, if a five-bit-exponent product pays.
 - [ ] Burn's portable quantization: only with a consumer.
 - [ ] If a bit-exact gate fails once and passes on a rerun, suspect Blackhole's di/dt non-determinism before the code,
   and record it in the operating notes.

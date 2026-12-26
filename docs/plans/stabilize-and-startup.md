@@ -14,8 +14,8 @@ firmware room to spare.
 
 | Workload | Startup now | Breakdown / ceiling |
 |---|---|---|
-| Qwen4-35B-A3B, two cards, 131,072 positions | 90 s from saved traces, 241 s warm without them, 625 s cold | load 72 s ([scoreboard](../learnings/performance-scoreboard.md)) |
-| Muse Glimmer 1.5, two cards, 262,144 positions | ~25 min | trace captures dominate ([tt-serve](../../crates/tt-serve/README.md)) |
+| Qwen4-35B-A3B, two cards, 131,072 positions | 45 s from saved traces, 559 s with empty caches | the load, 30 s, half of it packing ([scoreboard](../learnings/performance-scoreboard.md)) |
+| Muse Glimmer 1.5, two cards, 262,144 positions | 43 s from saved traces, 803 s with empty caches | packing the weights, about 28 s |
 | `safe` firmware (`cargo xtask fw-size`) | `dm_b` 48,260 / 58,368 (10,108 B free), `dm_nc` 19,872 / 24,576 (4,704 B free), `role_t0..t2` ~1,200 B free | healthy |
 | `profile` firmware (`cargo xtask fw-size`) | `dm_b` 57,476 / 58,368 (**892 B** free), `dm_nc` 24,392 / 24,576 (**184 B** free), `role_t0..t2` **284-296 B** free | near link overflow |
 
@@ -33,7 +33,6 @@ PR `#279` (`serve/status`: `/health` while loading and cached prompt token count
 | `#89`-`#94` | 1 Open, 5 Draft | Batch-rebase and merge | Type-safety cleanups: `VcMode`, `CaptureFailure`, `CatchUp`, `Grown`, `PlainTranspose`, profiler `Mailbox` |
 | `#262` `perf/startup-card-threads` | Draft | Silicon-validate, then merge | Per-card server threads in `mesh_pair.rs`; cuts dummy Qwen4 warm trace build 173 s -> 89-104 s |
 | `#194` `fix/e1-receiver-hardening` | Draft | Silicon-validate, then merge | Random session starts, strict sequence checks, 10 ms anomaly abort on E1 (+380 B of 61,440 B) |
-| `glimmer/drafting` (local branch) | Un-PR'd | Next | Assistant-model speculative drafting for Glimmer (3 users at 256k, rounds of 8) |
 | `#104` `perrun/chain` | Draft | Park / close | Persistent 8-matmul decode chain experiment (124.9 vs 171.0 us); keep summary in learnings |
 | `#67` `nvme-kv-staging` | Open | Defer | Wait for paged KV cache in [serving-and-models.md](serving-and-models.md); host RAM prefix cache covers immediate need |
 
