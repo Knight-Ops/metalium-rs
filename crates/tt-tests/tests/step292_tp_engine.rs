@@ -81,6 +81,7 @@ use burn_tt::tp::TpEngine;
 use burn_tt::{BufferId, Engine, InputPayload, OutputKind, OutputPayload};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
+use tt_kernels::index::Repeats;
 use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
@@ -1060,10 +1061,22 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
         )
         .unwrap();
     if in_place {
-        e.scatter_rows_into(l.cache[0], i.rows, whole(k, [1, kvw]), true)
-            .unwrap();
-        e.scatter_rows_into(l.cache[1], i.rows, block(qw + kvw, kvw), true)
-            .unwrap();
+        e.scatter_rows_into(
+            l.cache[0],
+            i.rows,
+            whole(k, [1, kvw]),
+            true,
+            Repeats::LastWins,
+        )
+        .unwrap();
+        e.scatter_rows_into(
+            l.cache[1],
+            i.rows,
+            block(qw + kvw, kvw),
+            true,
+            Repeats::LastWins,
+        )
+        .unwrap();
     } else {
         let mv = BlockMove {
             from: [0, qw + kvw],
@@ -1611,8 +1624,14 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
             for side in &mut sides {
                 if p == 1 {
                     for (c, v) in side.iter().zip(kv) {
-                        e.scatter_rows_into(*c, i.rows, whole(v, [1, kvw]), true)
-                            .unwrap();
+                        e.scatter_rows_into(
+                            *c,
+                            i.rows,
+                            whole(v, [1, kvw]),
+                            true,
+                            Repeats::LastWins,
+                        )
+                        .unwrap();
                     }
                 } else {
                     for (c, v) in side.iter_mut().zip(kv) {
