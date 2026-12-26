@@ -658,31 +658,31 @@ impl DramAlloc {
         out
     }
 
-    /// The card's ops so far end in an exchange that sends its neighbour `side` `sent`, `both`
-    /// where each sends the other something: only then does its end say the other card has reached
-    /// it.
-    pub(crate) fn note_exchange<'a>(
-        &mut self,
-        side: usize,
-        sent: impl Iterator<Item = &'a Placement>,
-        both: bool,
-    ) {
+    /// The card's ops so far end in an exchange, one op whatever it carries: `sends` each
+    /// neighbour it sends to, what, and whether that one sends something back: only then does the
+    /// exchange's end say that the neighbour has reached it.
+    pub(crate) fn note_exchange(&mut self, sends: &[(usize, Vec<&Placement>, bool)]) {
         let Some(pool) = self.pool.as_mut() else {
             return;
         };
         let x = &mut pool.exchanges;
-        for p in sent {
-            x.sent.entry(p.serial).or_default()[side] = x.made[side] + 2;
+        for (side, sent, _) in sends {
+            for p in sent {
+                x.sent.entry(p.serial).or_default()[*side] = x.made[*side] + 2;
+            }
         }
-        if !both {
-            return;
+        // Every neighbour counted before anything is freed: the op rings one while it still waits
+        // for the other, so what it learns of one is told to the other by the exchange after it.
+        for (side, ..) in sends.iter().filter(|s| s.2) {
+            x.made[*side] += 1;
         }
-        x.made[side] += 1;
         let made = x.made;
         for l in &mut x.landed {
-            if l.due[side] != 0 && l.due[side] <= made[side] {
-                l.due[side] = 0;
-                l.from[1 - side] = l.from[1 - side].max(made[1 - side]);
+            for side in [0, 1] {
+                if l.due[side] != 0 && l.due[side] <= made[side] {
+                    l.due[side] = 0;
+                    l.from[1 - side] = l.from[1 - side].max(made[1 - side]);
+                }
             }
         }
         let (due, held) = std::mem::take(&mut x.held)

@@ -5515,7 +5515,7 @@ mod tests {
         let exchange = |alloc: &mut crate::tensor::DramAlloc| {
             let part = alloc.alloc(n).unwrap();
             let land = alloc.landing(0, |a| a.alloc(n)).unwrap();
-            alloc.note_exchange(0, [&part].into_iter(), true);
+            alloc.note_exchange(&[(0, vec![&part], true)]);
             assert!(alloc.give_to_pool(&part) && alloc.give_to_pool(&land));
             (base(&part), base(&land))
         };
@@ -5553,7 +5553,7 @@ mod tests {
         let base = |p: &Placement| p.extents().next().unwrap().1;
         let part = alloc.alloc(n).unwrap();
         let swap = |alloc: &mut crate::tensor::DramAlloc, side| {
-            alloc.note_exchange(side, [&part].into_iter(), true);
+            alloc.note_exchange(&[(side, vec![&part], true)]);
         };
         // Past each neighbour's first exchange, whose landings are never reused.
         swap(&mut alloc, 0);
@@ -5561,7 +5561,7 @@ mod tests {
         // Neighbour 0 brings a part, which goes on to neighbour 1 and is freed.
         let from_0 = alloc.landing(0, |a| a.alloc(n)).unwrap();
         swap(&mut alloc, 0);
-        alloc.note_exchange(1, [&from_0].into_iter(), true);
+        alloc.note_exchange(&[(1, vec![&from_0], true)]);
         assert!(alloc.give_to_pool(&from_0));
         let at = |alloc: &mut crate::tensor::DramAlloc, side| {
             let p = alloc.landing(side, |a| a.alloc(n)).unwrap();
@@ -5580,14 +5580,45 @@ mod tests {
         assert_eq!(at(&mut alloc, 0), base(&from_0));
         // A part sent both ways is the pool's only once both have it.
         let both = alloc.alloc(n).unwrap();
-        for side in [0, 1] {
-            alloc.note_exchange(side, [&both].into_iter(), true);
-        }
+        alloc.note_exchange(&[(1, vec![&both], true), (0, vec![&both], true)]);
         assert!(alloc.give_to_pool(&both));
         swap(&mut alloc, 0);
         assert_ne!(base(&alloc.alloc(n).unwrap()), base(&both));
         swap(&mut alloc, 1);
         assert_eq!(base(&alloc.alloc(n).unwrap()), base(&both));
+    }
+
+    /// One exchange with both neighbours (a gather's step) rings the first while it still waits for
+    /// the second: that the second has what was passed on is news to the first only by the exchange
+    /// after, in whichever order the op's sends are named.
+    #[test]
+    fn an_exchange_with_both_neighbours_tells_neither_of_the_other() {
+        for order in [[0, 1], [1, 0]] {
+            let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+            alloc.start_pool();
+            let n = alloc.channel_count();
+            let base = |p: &Placement| p.extents().next().unwrap().1;
+            let part = alloc.alloc(n).unwrap();
+            let both = |alloc: &mut crate::tensor::DramAlloc, up: &Placement| {
+                // Neighbour 1 is sent `up`, neighbour 0 the card's own part.
+                let sends = order.map(|side| (side, vec![[&part, up][side]], true));
+                alloc.note_exchange(&sends);
+            };
+            both(&mut alloc, &part);
+            let landed = alloc.landing(0, |a| a.alloc(n)).unwrap();
+            both(&mut alloc, &part);
+            both(&mut alloc, &landed);
+            assert!(alloc.give_to_pool(&landed));
+            let at = |alloc: &mut crate::tensor::DramAlloc| {
+                let p = alloc.landing(0, |a| a.alloc(n)).unwrap();
+                base(&p)
+            };
+            assert_ne!(at(&mut alloc), base(&landed), "{order:?}: being sent on");
+            both(&mut alloc, &part);
+            assert_ne!(at(&mut alloc), base(&landed), "{order:?}: untold");
+            both(&mut alloc, &part);
+            assert_eq!(at(&mut alloc), base(&landed), "{order:?}");
+        }
     }
 
     /// A tensor sent in the last exchange out of other traces' scratch and given back before the capture
@@ -5603,7 +5634,7 @@ mod tests {
         alloc.start_pool_over(&shared, Default::default());
         let sent = [0, 1].map(|_| {
             let part = alloc.alloc(n).unwrap();
-            alloc.note_exchange(0, [&part].into_iter(), true);
+            alloc.note_exchange(&[(0, vec![&part], true)]);
             assert!(alloc.give_to_pool(&part));
             part
         });

@@ -5023,16 +5023,17 @@ impl<T: Transport> Session<T> {
             .landing(side, |a| DramTensor::alloc_elem(a, rows, cols, elem))
     }
 
-    /// An exchange with neighbour `side` in a mesh, sending it `sent`, queued after every op so far
-    /// ([`Session::landing`]); `both` where each card sends the other something.
+    /// An exchange in a mesh, queued after every op so far ([`Session::landing`]): `sends` each
+    /// neighbour this card sends to, what, and whether that one sends something back.
     pub(crate) fn note_exchange(
         &mut self,
-        side: usize,
-        sent: &[&DramTensor],
-        both: bool,
+        sends: &[(usize, &[&DramTensor], bool)],
     ) -> Result<(), TensorError> {
-        let sent = sent.iter().map(|t| &t.placement);
-        self.dram_state()?.alloc.note_exchange(side, sent, both);
+        let sends: Vec<_> = sends
+            .iter()
+            .map(|(side, sent, both)| (*side, sent.iter().map(|t| &t.placement).collect(), *both))
+            .collect();
+        self.dram_state()?.alloc.note_exchange(&sends);
         Ok(())
     }
 

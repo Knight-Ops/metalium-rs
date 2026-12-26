@@ -1085,16 +1085,19 @@ impl<T: Transport> Mesh<T> {
             OpDesc::new("mesh exchange", sent.copied(), into.copied()).moved_by("E1")
         });
         self.run_exchange(&lists, descs.collect())?;
-        for m in moves {
-            // Where each sends the other something, the exchange's end says where both are. Folded
-            // exchanges are one op at the fold's end: none says yet where the other card is.
-            let back = self
-                .lane(m.to, m.from)
-                .is_some_and(|l| !lists[l].is_empty());
-            let both = self.fold.is_none() && back && !m.sent.is_empty();
-            let c = &mut self.cards[m.from];
-            let side = c.side(m.to);
-            (c.session.note_exchange(side, m.sent, both)).map_err(on(m.from))?;
+        for (n, c) in self.cards.iter_mut().enumerate() {
+            let sends = moves.iter().filter(|m| m.from == n).map(|m| {
+                // Where each sends the other something, the exchange's end says where both are.
+                // Folded exchanges are one op at the fold's end: none says yet where the other
+                // card is.
+                let back = moves
+                    .iter()
+                    .any(|o| (o.from, o.to) == (m.to, n) && !o.sent.is_empty());
+                let both = self.fold.is_none() && back && !m.sent.is_empty();
+                (c.side(m.to), m.sent, both)
+            });
+            let sends: Vec<_> = sends.collect();
+            c.session.note_exchange(&sends).map_err(on(n))?;
         }
         for (t, o) in moves.iter().flat_map(|m| m.sent.iter().zip(m.into)) {
             o.set_pad(t.pad());
