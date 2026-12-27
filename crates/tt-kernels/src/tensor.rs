@@ -19332,4 +19332,14 @@ mod measured_choices_on_disk {
             assert_eq!(decode_thin(bad), None, "{bad:?}");
         }
     }
+
+    /// A chunk of `K` so long that a row of `A` is wider than its address: Muse Glimmer's `o`.
+    #[test]
+    fn a_block_of_a_long_chunk_fits() {
+        let route = SrcRoute::edges(TileFormat::BF16, TileFormat::BFP8).unwrap();
+        let block = BlockStream::Fixed([1, 64, 4]);
+        let tiles = [1, 64, 208];
+        let shape = block_stream_choice(block, tiles, 96, f64::INFINITY, route, Fidelity::HiFi2);
+        assert!(shape.is_some_and(|s| s.tiles[1] > 60), "{shape:?}");
+    }
 }

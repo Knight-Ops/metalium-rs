@@ -1891,7 +1891,9 @@ pub(crate) fn block_stream_kernel_subblocked(
     let a_row_step = units(count as u64 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
     let a_first = a_at + layout.a_offset(0);
-    set(&mut unpack, A_ROW_GPR, units(a_first) - a_row_step);
+    // `ADDDMAREG` adds modulo 2^32, so a step longer than `A`'s own address comes out right.
+    let a_row = units(a_first).wrapping_sub(a_row_step);
+    set(&mut unpack, A_ROW_GPR, a_row);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
     if continuing {
         set(&mut unpack, PRIOR_GPR, units(prior0) - slot);
