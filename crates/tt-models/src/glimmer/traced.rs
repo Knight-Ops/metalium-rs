@@ -15,6 +15,7 @@ use crate::generate::{
     check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
     try_read, with_chunk_reuse, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
+use crate::quant::Format;
 use crate::saved::{Host, PageShapes};
 use crate::speculative::{accept, Rounds};
 
@@ -1327,12 +1328,14 @@ fn outputs(picks: &[Option<Pick<'_>>]) -> &'static [usize] {
     }
 }
 
-/// How a card holds the model: BFP8 matrices, a BF16 token table, BF16 activations into the
-/// products and BF16 keys and values.
+/// How a card holds the model: matrices in the format they were rounded for, BFP8 where they were
+/// for none, a BF16 token table, BF16 activations into the products and BF16 keys and values.
 pub fn card_storage<B: TracedBackend>() -> super::sharded::Storage<'static, B> {
     use burn_tt::storage::{from_source, StorageFormat};
     super::sharded::Storage {
-        matrix: &|s, d| from_source(s, StorageFormat::Bfp8, d),
+        matrix: &|s, format, d| {
+            from_source(s, format.map_or(StorageFormat::Bfp8, Format::storage), d)
+        },
         table: &|s, d| super::sharded::f32s(&*s, d).cast(DType::BF16),
         operand: DType::BF16,
         kv: DType::BF16,

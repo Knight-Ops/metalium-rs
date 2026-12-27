@@ -40,7 +40,7 @@ pub struct Unit {
     pub cost: [f64; 3],
 }
 
-const ORDER: [BfpFormat; 3] = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2];
+pub(crate) const ORDER: [BfpFormat; 3] = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2];
 
 /// The matrices of `matrices` by the stored matrix they are part of, in model order.
 pub fn stored(matrices: &[Matrix]) -> Vec<(String, Vec<&Matrix>)> {

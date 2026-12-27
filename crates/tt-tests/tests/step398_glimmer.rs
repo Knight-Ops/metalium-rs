@@ -1,14 +1,20 @@
 //! Muse Glimmer 1.5 on two cards, tensor parallel, against its reference (crates/tt-models/src/glimmer/README.md).
 
+use std::ops::Range;
+use std::sync::Arc;
+
+use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
+use burn_tt::storage::RowSource;
 use burn_tt::Tt;
 use tt_models::glimmer::checkpoint::Checkpoint;
-use tt_models::glimmer::sharded::{SameDevice, ShardedGlimmer};
+use tt_models::glimmer::sharded::{Likeness, SameDevice, ShardedGlimmer, Storage, Weights};
 use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
 use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
 use tt_models::prompt_sets::{agreement, muse_glimmer_1_5::CASES, pearson};
+use tt_models::quant::{bfp_round_trip, Format};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
 /// burn-flex's F32 logits at every position that predicts a continuation token, each case in one
@@ -40,6 +46,20 @@ fn teacher() -> Vec<Vec<Vec<f32>>> {
     CASES.iter().zip(logits).map(rows).collect()
 }
 
+/// The model's matrices and what holds them: BFP8, or as `tt-quant export` left them in
+/// `TT_QUANT_CHECKPOINT`.
+fn whole_checkpoint() -> (String, Checkpoint) {
+    let depth = MUSE_GLIMMER_1_5.layers;
+    match std::env::var_os("TT_QUANT_CHECKPOINT") {
+        None => ("BFP8".into(), Checkpoint::muse_glimmer_1_5(depth).unwrap()),
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            let read = Checkpoint::muse_glimmer_1_5_quantized(&dir, depth).unwrap();
+            (dir.display().to_string(), read)
+        }
+    }
+}
+
 /// The whole model under the performance contract (BFP8 matrices, BF16 activations, table, keys and
 /// values), teacher-forced over HuggingFace's prompt set: each case's prompt a chunk into the
 /// staging cache and a slot of its own, then the four continuations decoded **at once**, a token of
@@ -56,14 +76,14 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
         for d in devices {
             burn_tt::set_capture_reuse(d, true).unwrap();
         }
-        let weights = Checkpoint::muse_glimmer_1_5(MUSE_GLIMMER_1_5.layers).unwrap();
+        let (held, weights) = whole_checkpoint();
         let model = ShardedGlimmer::<Tt>::new(
             &MUSE_GLIMMER_1_5,
             MUSE_GLIMMER_1_5.layers,
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            Arc::new(Ethernet),
         );
         const ROWS: usize = 8;
         let plan = Plan {
@@ -130,7 +150,7 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
                 println!("case {i}, {how}: {a}");
             }
             let a = agreement(&CASES, &got, &flex);
-            println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots, {how}: {a}");
+            println!("AGREEMENT Muse Glimmer 1.5, {held}, two cards, four slots, {how}: {a}");
             assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{how}: {a}");
             assert!(a.pcc_mean >= PCC, "{how}: {a}");
         }
@@ -262,10 +282,127 @@ fn the_first_layers_on_one_card_are_burn_flex_s() {
                 &weights,
                 &card_storage(),
                 &[d, d],
-                std::sync::Arc::new(SameDevice),
+                Arc::new(SameDevice),
             );
             let least = least(&format!("{depth} layers"), &eagerly(&model), want);
             assert!(least >= PCC, "{least}");
+        }
+    });
+}
+
+/// `base` with its first layer's matrix `name` said to be rounded for `format`, which holding it then
+/// does.
+struct Coarse<'a> {
+    base: &'a Checkpoint,
+    name: &'a str,
+    format: Format,
+}
+
+impl Weights for Coarse<'_> {
+    fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource> {
+        self.base.joined(parts, inputs)
+    }
+
+    fn vector(&self, name: &str) -> Vec<f32> {
+        self.base.vector(name)
+    }
+
+    fn format(&self, name: &str) -> Option<Format> {
+        (name.strip_prefix("layers.0.") == Some(self.name)).then_some(self.format)
+    }
+}
+
+/// The mean divergence each matrix of the first layer brings in BFP4 and in BFP2, from the layer all
+/// BFP8, over a text's every fourth position: what `tt_quant::glimmer::costs` measures.
+fn costs<B: Backend>(
+    model: &mut ShardedGlimmer<B>,
+    base: &Checkpoint,
+    storage: &Storage<'_, B>,
+) -> Vec<(String, f64)> {
+    let text = &CASES[0].prompt[..TEXT];
+    let rows: Vec<usize> = (3..TEXT).step_by(4).collect();
+    let reader = model.reader(TEXT);
+    let before = model.read(&reader, text);
+    let end = |model: &ShardedGlimmer<B>| {
+        let mut on = before.clone();
+        model.read_on(&reader, &mut on, 1);
+        model.read_logits(&on, &rows)
+    };
+    let like = Likeness::new(end(model));
+    let mut out = Vec::new();
+    for name in [
+        "self_attn.qkvg",
+        "self_attn.o_proj",
+        "mlp.gate_up",
+        "mlp.down_proj",
+    ] {
+        for format in [Format::Bfp4, Format::Bfp2] {
+            let coarse = Coarse { base, name, format };
+            let changed = model.matrix(0, name, &coarse, storage);
+            let old = model.swap(0, name, changed);
+            let apart = like.divergence(&end(model));
+            model.swap(0, name, old);
+            let mean = apart.iter().sum::<f64>() / rows.len() as f64;
+            out.push((format!("{name} {format:?}"), mean));
+        }
+    }
+    let still = like.divergence(&end(model));
+    assert!(still.iter().all(|d| d.abs() < 1e-5), "put back: {still:?}");
+    out
+}
+
+/// Tokens of the text, `burn_tt::attention_bounded`'s whole tiles.
+const TEXT: usize = 128;
+
+/// What a matrix costs in fewer bits, both halves of the first layer on one card, against the same on
+/// burn-flex with the values each format holds. The solver ranks costs that lie orders of magnitude
+/// apart, so a tenth of one is no matter to it; the control is the spread itself.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::a_matrix_in"
+)]
+fn a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host() {
+    let want = tt_ttsim::outside_fork(|| {
+        let base = Checkpoint::muse_glimmer_1_5(1).unwrap();
+        fn held(s: Arc<dyn RowSource>, format: Option<Format>, d: &FlexDevice) -> Tensor<Flex, 2> {
+            let [rows, cols] = s.shape();
+            let mut w = vec![0f32; rows * cols];
+            s.fill(0..rows, 0..cols, &mut w, cols);
+            if let Some(format) = format {
+                w = bfp_round_trip(&w, cols, format);
+            }
+            Tensor::from_data(TensorData::new(w, [rows, cols]), d)
+        }
+        let storage = Storage {
+            matrix: &|s, format, d| held(s, Some(format.unwrap_or(Format::Bfp8)), d),
+            table: &|s, d| held(s, None, d),
+            operand: DType::F32,
+            kv: DType::F32,
+        };
+        let link = Arc::new(SameDevice);
+        let devices = [FlexDevice; 2];
+        let mut model =
+            ShardedGlimmer::<Flex>::new(&MUSE_GLIMMER_1_5, 1, &base, &storage, &devices, link);
+        costs(&mut model, &base, &storage)
+    });
+    with_device(whole_grid(), |d| {
+        let base = Checkpoint::muse_glimmer_1_5(1).unwrap();
+        let storage = card_storage();
+        let link = Arc::new(SameDevice);
+        let got = burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let mut model =
+                ShardedGlimmer::<Tt>::new(&MUSE_GLIMMER_1_5, 1, &base, &storage, &[d, d], link);
+            costs(&mut model, &base, &storage)
+        });
+        for ((name, got), (_, want)) in got.iter().zip(&want) {
+            println!("COST {name}: {got:.6} on the card, {want:.6} on the host");
+        }
+        let sizes = want.iter().map(|w| w.1);
+        let (least, most) = sizes.fold((f64::INFINITY, 0f64), |(a, b), x| (a.min(x), b.max(x)));
+        assert!(most > 10.0 * least, "the costs do not differ: {want:?}");
+        for ((name, got), (_, want)) in got.iter().zip(&want) {
+            assert!((got - want).abs() <= 0.1 * want, "{name}: {got}, {want}");
         }
     });
 }
@@ -333,7 +470,7 @@ fn four_layers_on_two_cards_are_burn_flex_s() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            Arc::new(Ethernet),
         );
         let eager = least("eager", &eagerly(&model), &want);
         let traced = least(
@@ -419,7 +556,7 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            Arc::new(Ethernet),
         );
         let got = traced(&model, &plan, &prompt);
         let least = least("a long prompt", &got, &want);
@@ -589,7 +726,7 @@ fn a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            Arc::new(Ethernet),
         );
         let g = Traced::new(&model, &plan).unwrap();
         let read = |prompt: &[i32], from: usize| {

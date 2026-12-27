@@ -38,13 +38,11 @@ would have chosen wrongly, `--align` having the least error in the early ones. W
 
 ### The models that matter
 
-Both are too large for how SmolLM2 is handled: neither fits in host memory in F32, and a bank of three BF16 copies would
-take about 180 GB for Glimmer and 210 GB for Qwen4. They need layers streamed from the shards, and a bank of packed tiles
-(about 1.95 B a weight for all three formats) or none.
+Both are too large for how SmolLM2 is handled: neither fits in host memory in F32, and a bank of BF16 copies takes about
+60 GB a format for Glimmer and 70 GB for Qwen4. Keep BFP4 and BFP2 only, or packed tiles (about 0.8 B a weight for the two).
 
-- [ ] **Muse Glimmer 1.5** (30B, two cards). Calibrating it a layer at a time works, on a card. Left: a bank small enough for the
-  disk (packed, or BFP4 alone), the cost of each matrix's format without a model held whole, a format for each matrix in the
-  sharded loader, and the mix's agreement on two cards.
+- [ ] **Muse Glimmer 1.5** (30B, two cards). Every step has its command ([README](../../crates/tt-quant/README.md#running-it)). Left:
+  the runs. All 52 layers' moments and bank, the costs, a mix, its agreement and its speed on two cards.
 - [ ] **Qwen4-35B-A3B**: `Stages`, with a second moment an expert from the tokens routed to it. Eight of 256 experts take a
   token, so 98k tokens give an expert about 3,000 on average for matrices of 2,048 inputs, and the rare ones far fewer:
   plan on 500k tokens or more, and on rounding without calibration under a floor. Check first whether the grouped-expert

@@ -233,6 +233,11 @@ const LONG: &[(&str, u64)] = &[
         "step398_glimmer::the_first_layers_on_one_card_are_burn_flex_s",
         240,
     ),
+    // One layer sixteen times over 128 tokens, on burn-flex and on one card: not yet timed.
+    (
+        "step398_glimmer::a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host",
+        600,
+    ),
     // Two loads and builds of four layers' traces, one card.
     (
         "step398_glimmer::a_chunk_s_streamed_products_keep_every_logit",
@@ -796,6 +801,8 @@ pub const SMOKE: &[&str] = &[
     "step397_attention_bounded::",
     // Muse Glimmer 1.5: its first layers against burn-flex, both halves on one card.
     "step398_glimmer::the_first_layers_on_one_card",
+    // What its matrices cost in BFP4 and BFP2, as `tt-quant solve` measures it, against burn-flex.
+    "step398_glimmer::a_matrix_in_fewer",
     // Its traced chunk with the products streaming their weights and without: the same logits.
     "step398_glimmer::a_chunk_s_streamed",
     "step399_sum_norm_add::",

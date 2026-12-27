@@ -35,17 +35,35 @@ TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_CHECKPOINT=<absolute dir> cargo xtask 
     --filter silicon_bench_models::traced_generation_stream_ceiling                    # its speed; BFP8 without the dir
 ```
 
-`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct. `moments` and
-`quantize` take `--model muse-glimmer-1.5` too, one layer in memory at a time (`src/glimmer.rs`; `--layers N` for the first N). The
-other commands need a model held whole and do not take it yet.
+`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct unless `--model` says otherwise.
+
+**Muse Glimmer 1.5** (`--model muse-glimmer-1.5`, `src/glimmer.rs`) fits neither a host in F32 nor one card, so its commands
+differ, and `bench` and `refine` do not take it:
+
+```bash
+D=target/quant/muse-glimmer-1.5; M="--model muse-glimmer-1.5 --data $D"
+/mnt/nvme/tt-lock.sh 0 cargo run --release -p tt-quant -- moments $M --card 0   # a layer at a time, on one card
+cargo run --release -p tt-quant -- quantize $M --formats bfp4,bfp2              # on the host, about 3 minutes a layer
+/mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M            # on both cards, against the BFP8 model
+cargo run --release -p tt-quant -- export $M --max-kl <X> --out <dir>           # the BFP4 and BFP2 matrices alone
+/mnt/nvme/tt-lock.sh all env TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device all \
+    --filter step398_glimmer::four_sequences                                    # its agreement
+```
+
+- **`solve`** holds the model in BFP8 on both cards, puts one matrix at a time in BFP4 or BFP2, and reads the texts on from that
+  matrix's layer. The divergence is summed on the cards, so no logits come back. It is taken from the BFP8 model, not from F32.
+  `step398_glimmer::a_matrix_in_fewer` holds a layer's costs to the host's.
+- **`export`** writes only the matrices that change. `Checkpoint::muse_glimmer_1_5_quantized` reads them over the model's own
+  files, and the manifest gives each matrix's format to the loader (`Weights::format`).
+- Its layers norm what they add to the stream, so an error in a matrix's overall size costs nothing.
 
 Another model needs `Stages` (`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices
-inference fuses. To be scored, exported or refined it needs `Whole` as well.
+inference fuses. A model a host can hold whole also gets `bench`, `refine` and the host's `solve` and `export` from `Whole`.
 
 | Command | What it does |
 |---|---|
 | `moments` | What each matrix reads over the calibration set, as second moments: a file a layer in `DIR/moments`, about 1 GB for Glimmer. Goes on from the first layer missing |
-| `quantize` | Computes the moments that are missing, on the host. Rounds each matrix to all three formats against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
+| `quantize` | Computes the moments that are missing, on the host. Rounds each matrix to all three formats (or `--formats`) against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
 | `bench` | Holds one kind of matrix in one format, the rest as the performance contract does (BFP8 from the packer), and scores it against the F32 model. Compares `packer` (what storing a weight does by itself), `nearest` and `gptq` |
 | `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved |
 | `export` | Writes one of those mixes as a checkpoint |

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::TtDevice;
 use tt_layout::bfp::BfpFormat;
+use tt_models::glimmer::checkpoint::Checkpoint;
+use tt_models::glimmer::sharded::ShardedGlimmer;
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
 use tt_models::load::weights_path;
@@ -16,7 +18,7 @@ use tt_quant::bench::{held_name, hold, Held, Judge, Score};
 use tt_quant::calibrate::{self, leak, Sequence};
 use tt_quant::card::{batch_of, Card, SIDE};
 use tt_quant::checkpoint;
-use tt_quant::glimmer::{calibrator, Streamed};
+use tt_quant::glimmer::{calibrator, costs, scores, Streamed};
 use tt_quant::moments::{Index, Moments};
 use tt_quant::refine::{refine, Host, Options};
 use tt_quant::solve::{frontier, sensitivity, Mix, Unit};
@@ -27,12 +29,12 @@ tt-quant moments --data DIR [--model NAME] [--layers N] [--card N]
     What each matrix's inputs look like over DIR/calibration.jsonl, a file a layer in DIR/moments, going
     on from the first one missing. --layers: only the first N layers. --card: on card N (under
     /mnt/nvme/tt-lock.sh), for muse-glimmer-1.5.
-tt-quant quantize --data DIR [--bank DIR] [--equalize] [--model NAME] [--layers N]
+tt-quant quantize --data DIR [--bank DIR] [--equalize] [--model NAME] [--layers N] [--formats LIST]
     Every matrix in BFP8, BFP4 and BFP2 (GPTQ against those moments, computed on the host where they
-    are missing), into the bank.
+    are missing), into the bank. --formats: only these, as in bfp4,bfp2.
     --equalize: with outputs of a size put side by side first, which the other commands follow.
     --model: smollm2-1.7b-instruct (default) or muse-glimmer-1.5, read a layer at a time, which only
-    moments and quantize take so far. --layers: its first N layers, to time or try something.
+    moments, quantize, solve and export take so far. --layers: its first N layers, to time or try something.
 tt-quant bench --data DIR [--bank DIR] [--held-out N] [--only TEXT | --checkpoint DIR]
     What each format and method costs, by kind of matrix, on the prompt set and on N sequences of
     DIR/held-out.jsonl (default 16). A row a line, and DIR/bench.jsonl. --only: rows whose name has TEXT.
@@ -40,9 +42,12 @@ tt-quant bench --data DIR [--bank DIR] [--held-out N] [--only TEXT | --checkpoin
 tt-quant solve --data DIR [--bank DIR] [--held-out N] [--text N]
     What each stored matrix costs in BFP4 and BFP2 over N calibration sequences (default 8; kept in
     BANK/sensitivity.json), and mixes from all BFP8 to all BFP2 scored as bench does.
+    --model muse-glimmer-1.5: on both cards (under /mnt/nvme/tt-lock.sh all), against the model held in
+    BFP8, a mix by its KL divergence alone. Stopped, it goes on from the last matrix kept.
 tt-quant export --data DIR --out DIR --max-kl X | --target-gb X [--bank DIR]
     The smallest mix solve predicts under X nats, or the best that fits X GB, as a checkpoint
-    and its quant_manifest.json.
+    and its quant_manifest.json. --model muse-glimmer-1.5: the BFP4 and BFP2 matrices alone, to be read
+    over the model's own files.
 tt-quant refine --data DIR --all FORMAT | --max-kl X | --target-gb X [--out DIR] [--bank DIR]
                 [--equalize] [--align] [--tune STEPS] [--held-out N] [--card N] [--fold N]
     One mix (every matrix in FORMAT: bfp8, bfp4 or bfp2; or solve's, as export picks it) quantized
@@ -72,8 +77,13 @@ struct Args {
     card: Option<u16>,
     fold: Option<usize>,
     out: Option<PathBuf>,
+    formats: Vec<BfpFormat>,
     max_kl: Option<f64>,
     target_gb: Option<f64>,
+}
+
+fn named(format: &str) -> Option<BfpFormat> {
+    FORMATS.into_iter().find(|f| format_name(*f) == format)
 }
 
 fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -93,6 +103,7 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
         card: None,
         fold: None,
         out: None,
+        formats: FORMATS.to_vec(),
         max_kl: None,
         target_gb: None,
     };
@@ -125,9 +136,10 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
             "--fold" => a.fold = Some(count()?),
             "--card" => a.card = Some(count()? as u16),
             "--tune" => a.tune = count()?,
-            "--all" => {
-                let named = FORMATS.into_iter().find(|f| format_name(*f) == value);
-                a.all = Some(named.ok_or(bad("no such format".into()))?);
+            "--all" => a.all = Some(named(&value).ok_or(bad("no such format".into()))?),
+            "--formats" => {
+                let formats: Option<Vec<_>> = value.split(',').map(named).collect();
+                a.formats = formats.ok_or(bad("no such format".into()))?;
             }
             "--max-kl" => a.max_kl = Some(number()?),
             "--target-gb" => a.target_gb = Some(number()?),
@@ -148,15 +160,23 @@ fn main() {
     let task = argv.next();
     let whole = |a: Args| match a.model.as_str() {
         NAME => Ok(a),
-        other => Err(format!("{other}: only moments and quantize take it so far")),
+        other => Err(format!(
+            "{other}: only moments, quantize, solve and export take it so far"
+        )),
     };
     let done = match task.as_deref() {
         Some("moments") => args(argv).and_then(|a| on_model(&a, Task::Moments)),
         Some("quantize") => args(argv).and_then(|a| on_model(&a, Task::Quantize)),
         Some("bench") => args(argv).and_then(whole).and_then(|a| bench(&a)),
-        Some("solve") => args(argv).and_then(whole).and_then(|a| solve(&a)),
+        Some("solve") => args(argv).and_then(|a| match a.model.as_str() {
+            GLIMMER => solve_on_cards(&a),
+            _ => whole(a).and_then(|a| solve(&a)),
+        }),
         Some("refine") => args(argv).and_then(whole).and_then(|a| refined(&a)),
-        Some("export") => args(argv).and_then(whole).and_then(|a| export(&a)),
+        Some("export") => args(argv).and_then(|a| match a.model.as_str() {
+            GLIMMER => export_changed(&a),
+            _ => whole(a).and_then(|a| export(&a)),
+        }),
         _ => Err(USAGE.to_string()),
     };
     if let Err(e) = done {
@@ -268,17 +288,26 @@ fn run<M: Stages>(
     }
     let tokens = set.iter().map(|s| s.tokens.len()).sum();
     let of = (&*held.index.calibration, tokens);
-    let bank = Bank::build(&a.bank, &a.model, model, to, of, a.equalize, |layer| {
-        held.fill(model, set, layer + 1, &mut on)?;
-        held.read(layer)
-    })?;
+    let bank = Bank::build(
+        &a.bank,
+        &a.model,
+        model,
+        to,
+        &a.formats,
+        of,
+        a.equalize,
+        |layer| {
+            held.fill(model, set, layer + 1, &mut on)?;
+            held.read(layer)
+        },
+    )?;
     let matrices: Vec<Matrix> = model.matrices();
     let matrices: Vec<&Matrix> = matrices.iter().filter(|m| m.layer < to).collect();
     // The squared error of a product as a share of its square, by kind (geometric mean).
     let kinds = kinds(matrices.iter().copied());
     println!("| matrix | format | packer | nearest | gptq |\n|---|---|--:|--:|--:|");
     for kind in kinds {
-        for format in ["bfp8", "bfp4", "bfp2"] {
+        for format in a.formats.iter().map(|f| format_name(*f)) {
             let mean = |method: Method| {
                 let key = format!("{format}/{}", method.name());
                 let logs: Vec<f64> = matrices
@@ -315,6 +344,14 @@ fn sensitivity_file(a: &Args) -> PathBuf {
     a.bank.join("sensitivity.json")
 }
 
+/// The mixes scored, from all BFP8 to all BFP2.
+const POINTS: usize = 16;
+
+/// Matrices in BFP8, BFP4 and BFP2.
+fn counts(mix: &Mix) -> [usize; 3] {
+    FORMATS.map(|f| mix.formats.values().filter(|g| **g == f).count())
+}
+
 fn solve(a: &Args) -> Result<(), String> {
     let cases = &smollm2_1_7b::CASES;
     let (text, _) = sequences(&a.data.join("calibration.jsonl"), cases)?;
@@ -339,19 +376,15 @@ fn solve(a: &Args) -> Result<(), String> {
         "| GB | BFP8 / 4 / 2 | predicted KL | top-1 | top-5 | PCC (least) | KL | text top-1 |\n\
          |--:|---|--:|--:|--:|--:|--:|--:|"
     );
-    const POINTS: usize = 16;
     for p in 0..=POINTS {
         let mix = &mixes[p * (mixes.len() - 1) / POINTS];
         let score = judge.score(&hold(&model, &matrices, &bank, |m| {
             Some((mix.formats[&m.stored], Method::Gptq))
         })?);
-        let count = |f| mix.formats.values().filter(|g| **g == f).count();
+        let [eight, four, two] = counts(mix);
         println!(
-            "| {:.3} | {} / {} / {} | {:.4} | {:.2}% | {:.2}% | {:.5} ({:.4}) | {:.4} | {:.2}% |",
+            "| {:.3} | {eight} / {four} / {two} | {:.4} | {:.2}% | {:.2}% | {:.5} ({:.4}) | {:.4} | {:.2}% |",
             mix.bytes as f64 / 1e9,
-            count(BfpFormat::Bfp8),
-            count(BfpFormat::Bfp4),
-            count(BfpFormat::Bfp2),
             mix.predicted,
             100.0 * score.prompt_top1,
             100.0 * score.prompt_top5,
@@ -362,6 +395,92 @@ fn solve(a: &Args) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// [`solve`] for Glimmer, on the two cards that hold it.
+fn solve_on_cards(a: &Args) -> Result<(), String> {
+    use burn_tt::mesh_pair::{attach_kmd, PairConfig};
+    use tt_models::glimmer::traced::{card_storage, Ethernet, FIDELITY};
+
+    let cases = &muse_glimmer_1_5::CASES;
+    let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
+    let matrices = Streamed::muse_glimmer_1_5(depth)?.matrices();
+    let bank = Bank::open(&a.bank)?;
+    if let Some(m) = (matrices.iter()).find(|m| !bank.has(m, &[BfpFormat::Bfp4, BfpFormat::Bfp2])) {
+        return Err(format!(
+            "the bank lacks {} in BFP4 or BFP2: run quantize",
+            m.name
+        ));
+    }
+    let tokens = |set: Vec<Sequence>, n| -> Vec<Vec<i32>> {
+        spread(&set, n).into_iter().map(|s| s.tokens).collect()
+    };
+    let text = tokens(
+        sequences(&a.data.join("calibration.jsonl"), cases)?.0,
+        a.text,
+    );
+    let held_out = tokens(
+        sequences(&a.data.join("held-out.jsonl"), cases)?.0,
+        a.held_out,
+    );
+    // A position in four, past the text's first ones.
+    let rows = |text: &[Vec<i32>]| (0..text[0].len()).skip(3).step_by(4).collect::<Vec<_>>();
+    let path = sensitivity_file(a);
+    let kept: Vec<Unit> = match std::fs::read(&path) {
+        Ok(kept) => serde_json::from_slice(&kept).map_err(|e| e.to_string())?,
+        Err(_) => Vec::new(),
+    };
+    let base = Checkpoint::muse_glimmer_1_5(depth).map_err(|e| e.to_string())?;
+    let devices = [0, 1].map(TtDevice::new);
+    let config = PairConfig {
+        fidelity: FIDELITY,
+        ..PairConfig::default()
+    };
+    let _attached =
+        attach_kmd(devices, burn_tt::TileChoice::All, config).map_err(|e| e.to_string())?;
+    let storage = card_storage();
+    burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+        let mut model = ShardedGlimmer::<burn_tt::Tt>::new(
+            &MUSE_GLIMMER_1_5,
+            depth,
+            &base,
+            &storage,
+            &devices,
+            std::sync::Arc::new(Ethernet),
+        );
+        let model = &mut model;
+        let (on, at) = (&*text, rows(&text));
+        let units = costs(
+            model,
+            &base,
+            &bank,
+            &matrices,
+            &storage,
+            on,
+            &at,
+            kept,
+            |u| {
+                let kept = serde_json::to_vec_pretty(u).map_err(|e| e.to_string())?;
+                std::fs::write(&path, kept).map_err(|e| e.to_string())
+            },
+        )?;
+        let mixes = frontier(&units);
+        let mixes: Vec<&Mix> = (0..=POINTS)
+            .map(|p| &mixes[p * (mixes.len() - 1) / POINTS])
+            .collect();
+        let (on, at) = (&*held_out, rows(&held_out));
+        let kl = scores(model, &base, &bank, &matrices, &storage, on, &at, &mixes);
+        println!("| GB | BFP8 / 4 / 2 | predicted KL | KL |\n|--:|---|--:|--:|");
+        for (mix, kl) in mixes.iter().zip(kl) {
+            let [eight, four, two] = counts(mix);
+            println!(
+                "| {:.3} | {eight} / {four} / {two} | {:.4} | {kl:.4} |",
+                mix.bytes as f64 / 1e9,
+                mix.predicted
+            );
+        }
+        Ok(())
+    })
 }
 
 /// The mix `--max-kl` or `--target-gb` asks for.
@@ -416,6 +535,25 @@ fn export(a: &Args) -> Result<(), String> {
     write(out, &held, &mix.formats, bank.index.calibration)?;
     println!(
         "{}: matrices {:.3} GB, predicted KL {:.4}",
+        out.display(),
+        mix.bytes as f64 / 1e9,
+        mix.predicted
+    );
+    Ok(())
+}
+
+/// [`export`] for Glimmer: the matrices that change alone, to be read over its own files.
+fn export_changed(a: &Args) -> Result<(), String> {
+    let out = a.out.as_ref().ok_or("--out is needed")?;
+    let mix = chosen(a)?;
+    let bank = Bank::open(&a.bank)?;
+    let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
+    let matrices = Streamed::muse_glimmer_1_5(depth)?.matrices();
+    let file_name = |name: &str| format!("model.language_model.{name}");
+    checkpoint::write_changed(out, &bank, &matrices, file_name, &mix.formats)?;
+    let [eight, four, two] = counts(&mix);
+    println!(
+        "{}: {eight} BFP8, {four} BFP4, {two} BFP2, matrices {:.3} GB, predicted KL {:.4}",
         out.display(),
         mix.bytes as f64 / 1e9,
         mix.predicted

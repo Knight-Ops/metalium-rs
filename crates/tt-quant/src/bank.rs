@@ -93,6 +93,31 @@ pub struct Bank {
     pub index: Index,
 }
 
+/// One matrix of a bank in one format, read from its file as it is asked for.
+pub struct Held {
+    map: memmap2::Mmap,
+    at: usize,
+    /// `[inputs, outputs]`, and the other way around.
+    pub dims: [usize; 2],
+    pub turned: [usize; 2],
+}
+
+impl Held {
+    /// Input `row`'s values from output `from` on.
+    pub fn read(&self, row: usize, from: usize, out: &mut [f32]) {
+        let [k, n] = self.dims;
+        assert!(
+            row < k && from + out.len() <= n,
+            "past a matrix of {k} by {n}"
+        );
+        let at = self.at + 2 * (row * n + from);
+        let words = self.map[at..at + 2 * out.len()].chunks_exact(2);
+        for (o, w) in out.iter_mut().zip(words) {
+            *o = f32::from_bits((u16::from_le_bytes([w[0], w[1]]) as u32) << 16);
+        }
+    }
+}
+
 fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
     t.into_data().to_vec::<f32>().expect("an F32 matrix")
 }
@@ -113,15 +138,17 @@ impl Bank {
         })
     }
 
-    /// Quantizes every matrix of `model`'s first `depth` layers (`equalized` or not) into `dir`, each layer against its
-    /// `moments` over a calibration set, given by its digest and tokens. A bank of the same set that
-    /// stopped part way goes on from its first missing layer: `moments` is asked for those alone, in
-    /// order.
+    /// Quantizes every matrix of `model`'s first `depth` layers (`equalized` or not) into `dir`, in
+    /// each of `formats`, each layer against its `moments` over a calibration set, given by its
+    /// digest and tokens. A bank of the same set that stopped part way goes on from its first layer
+    /// that lacks a format: `moments` is asked for those alone, in order.
+    #[allow(clippy::too_many_arguments)]
     pub fn build<M: Stages>(
         dir: &Path,
         name: &str,
         model: &M,
         depth: usize,
+        formats: &[BfpFormat],
         calibration: (&str, usize),
         equalized: bool,
         mut moments: impl FnMut(usize) -> Result<BTreeMap<String, Moment>, String>,
@@ -162,7 +189,7 @@ impl Bank {
                     && matrices
                         .iter()
                         .filter(|m| m.layer == l)
-                        .all(|m| bank.index.losses.contains_key(&m.name))
+                        .all(|m| bank.has(m, formats))
             })
             .count();
         for layer in from..depth {
@@ -182,8 +209,10 @@ impl Bank {
                     let [k, n] = w.dims();
                     let w = values(w);
                     let whole = factor.squared(&w, n);
+                    // The layer's file is written anew: what it no longer holds has no loss either.
                     let losses = bank.index.losses.entry(m.name.clone()).or_default();
-                    for format in FORMATS {
+                    losses.clear();
+                    for &format in formats {
                         for method in METHODS {
                             let q = match method {
                                 Method::Gptq => factor.round(&w, n, format).values,
@@ -208,6 +237,13 @@ impl Bank {
         Ok(bank)
     }
 
+    /// Whether matrix `m` was quantized in each of `formats`.
+    pub fn has(&self, m: &Matrix, formats: &[BfpFormat]) -> bool {
+        let key = |f: &BfpFormat| format!("{}/{}", format_name(*f), Method::Gptq.name());
+        (self.index.losses.get(&m.name))
+            .is_some_and(|l| formats.iter().all(|f| l.contains_key(&key(f))))
+    }
+
     fn write(&self, layer: usize, tensors: &[(String, [usize; 2], Vec<u8>)]) -> Result<(), String> {
         let views = tensors
             .iter()
@@ -226,6 +262,40 @@ impl Bank {
         std::fs::write(self.dir.join("index.json"), index).map_err(|e| e.to_string())
     }
 
+    fn map(&self, layer: usize) -> Result<memmap2::Mmap, String> {
+        let path = layer_file(&self.dir, layer);
+        let at = |e: std::io::Error| format!("{}: {e}", path.display());
+        let file = std::fs::File::open(&path).map_err(at)?;
+        // SAFETY: a bank's files are written whole and renamed into place, never changed.
+        unsafe { memmap2::Mmap::map(&file) }.map_err(at)
+    }
+
+    /// Matrix `m` as GPTQ left it in `format`.
+    pub fn held(&self, m: &Matrix, format: BfpFormat) -> Result<Held, String> {
+        let map = self.map(m.layer)?;
+        let name = format!("{}/{}", m.name, format_name(format));
+        let (at, dims) = {
+            let tensors = safetensors::SafeTensors::deserialize(&map).map_err(|e| e.to_string())?;
+            let t = tensors.tensor(&name).map_err(|e| format!("{name}: {e}"))?;
+            let at = t.data().as_ptr() as usize - map.as_ptr() as usize;
+            (at, [t.shape()[0], t.shape()[1]])
+        };
+        let turned = [dims[1], dims[0]];
+        Ok(Held {
+            map,
+            at,
+            dims,
+            turned,
+        })
+    }
+
+    /// `[inputs, outputs]` of matrix `m`, held in any format.
+    pub fn dims(&self, m: &Matrix) -> Result<[usize; 2], String> {
+        let format = FORMATS.into_iter().find(|f| self.has(m, &[*f]));
+        let format = format.ok_or(format!("the bank has no {}", m.name))?;
+        Ok(self.held(m, format)?.dims)
+    }
+
     /// The GPTQ matrices `wanted` names, each in its format, as F32 tensors.
     pub fn load(
         &self,
@@ -239,9 +309,7 @@ impl Bank {
         for (layer, wanted) in by_layer {
             let path = layer_file(&self.dir, layer);
             let at = |e: String| format!("{}: {e}", path.display());
-            let file = std::fs::File::open(&path).map_err(|e| at(e.to_string()))?;
-            // SAFETY: a bank's files are written whole and renamed into place, never changed.
-            let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| at(e.to_string()))?;
+            let map = self.map(layer)?;
             let tensors =
                 safetensors::SafeTensors::deserialize(&map).map_err(|e| at(e.to_string()))?;
             for (m, format) in wanted {

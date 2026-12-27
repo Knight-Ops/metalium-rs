@@ -6,6 +6,8 @@
 //!
 //! `glimmer_on_cards` runs both shards on the two cards, joined by their Ethernet: the model's own
 //! results, its greedy answer to the reference's chat prompt compared token by token.
+//!
+//! `TT_GEN_CHECKPOINT` (an absolute directory) times what `tt-quant export` wrote there.
 
 #![cfg(feature = "silicon")]
 
@@ -48,6 +50,17 @@ fn listed(key: &str) -> Vec<usize> {
 
 /// `model` with its draft where the plan has rounds. Of fewer layers than its last tap is after, the
 /// draft reads the last layer for each missing one: its cost, not its drafts.
+fn checkpoint(depth: usize) -> Checkpoint {
+    match std::env::var_os("TT_GEN_CHECKPOINT") {
+        None => Checkpoint::muse_glimmer_1_5(depth).unwrap(),
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            println!("MATRICES as {} has them", dir.display());
+            Checkpoint::muse_glimmer_1_5_quantized(&dir, depth).unwrap()
+        }
+    }
+}
+
 fn drafting(model: ShardedGlimmer<burn_tt::Tt>) -> ShardedGlimmer<burn_tt::Tt> {
     if listed("TT_GEN_ROUNDS").is_empty() {
         return model;
@@ -277,7 +290,7 @@ fn glimmer_half_layers() {
     with_device(config(), |d| {
         burn_tt::set_capture_reuse(d, true).unwrap();
         for depth in list("TT_GEN_LAYERS", "4") {
-            let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+            let weights = checkpoint(depth);
             let storage = card_storage();
             let config = &MUSE_GLIMMER_1_5;
             let model = ShardedGlimmer::lone(config, depth, &weights, &storage, &d, 2);
@@ -322,7 +335,7 @@ fn glimmer_on_cards() {
         }
         let depth: usize = env("TT_GEN_LAYERS", "52").parse().unwrap();
         let t = Instant::now();
-        let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
+        let weights = checkpoint(depth);
         let model = ShardedGlimmer::<burn_tt::Tt>::new(
             &MUSE_GLIMMER_1_5,
             depth,
