@@ -88,7 +88,8 @@ The barrier between ops costs 2.2 ms a card besides (`1798399037`), waiting for 
 1. **Many small ops.** The hyper-connections are half of all ops. Their fused kernels (`hyper_write_norm`,
    `hyper_read_mix`) run only from 32 rows (`SLICED_ROWS` in [`hyper.rs`](../hyper.rs)), so a pass of three rows is
    composed of small ops.
-2. **Requests, not bandwidth.** Memory is waited for 1.3 ms a card, while issuing requests takes 16. A read inside a
+2. **Requests, not bandwidth.** Card 0 reads and writes 4.50 GB in 45.7 ms, 8.8 ms' worth at 512 GB/s. Memory is waited for
+   1.3 ms a card, while issuing requests takes 16. A read inside a
    gather record costs about 300 cycles, an indexed one about 1,080, an L1 move 360. A bare loop issues a read in 90-105
    ([probe](../../../../../docs/learnings/performance-log.md#read-loop-probe-what-the-interpreter-costs-per-read-entry-2026-10-13-card-0)).
    At 100 cycles for every request a pass would be at most 11-12 ms shorter. That is a ceiling: part of the cost may be
