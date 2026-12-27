@@ -445,7 +445,11 @@ pub(crate) fn choose(
         let Some(groups) = (1..=most.min(nt)).rev().find(|&g| even(nt, g)) else {
             continue;
         };
-        let least = if parts > 1 { 3 } else { 1 };
+        let least = match parts {
+            1 if nt.div_ceil(groups) <= WIDTH => 1,
+            1 => 2,
+            _ => 3,
+        };
         for chunks in least..=CHUNKS.min(k_part) {
             let s = Shape {
                 rows: ROWS,
@@ -686,6 +690,8 @@ pub(crate) fn jobs(
         let chunks = part_of(0).len().div_ceil(s.kq);
         if (0..s.parts).any(|p| part_of(p).len().div_ceil(s.kq) != chunks)
             || (s.parts > 1 && chunks < 3)
+            // The packer runs two chunks ahead of NC, and a unit has one slot for its results.
+            || (subblocks > 1 && chunks < 2)
         {
             return refused(format!(
                 "{kt} K tiles in {} parts of {}-tile chunks",
@@ -1075,8 +1081,15 @@ mod tests {
     use tt_isa::dm::CREDIT_WORDS;
     use tt_isa::dram::Dram;
 
+    /// A product's jobs and its units' tiles.
+    type Built = (Vec<Job>, Vec<(u8, u8)>);
+
     /// `[m, k, n]` tiles cut as `s` on a card's columns, ten rows: the jobs and their tiles.
-    fn product([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> (Vec<Job>, Vec<(u8, u8)>) {
+    fn product(tiles: [usize; 3], s: Shape, feed: Feed) -> Built {
+        built(tiles, s, feed).unwrap()
+    }
+
+    fn built([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> tensor::Result<Built> {
         let mut alloc = DramAlloc::new(&Dram::FULL);
         let a = DramTensor::alloc_elem(&mut alloc, m * 32, k * 32, Elem::F32).unwrap();
         let b = DramTensor::alloc_elem(&mut alloc, k * 32, n * 32, Elem::F32).unwrap();
@@ -1094,9 +1107,8 @@ mod tests {
             feed,
             &tiles,
             None,
-        )
-        .unwrap();
-        (work.jobs, tiles)
+        )?;
+        Ok((work.jobs, tiles))
     }
 
     /// One unit: RISCV B's entries, each chunk's kernel as `(B's slot and what it must hold, the
@@ -1443,6 +1455,18 @@ mod tests {
             crate::l1::set_arena_end(before);
             println!("{chosen} of the sweep's shapes stream below {end:#x}");
             assert!(chosen > least, "{chosen}");
+        }
+    }
+
+    /// All of `K` in one chunk and several subblocks: each chunk ends a subblock, so the packer, two
+    /// chunks ahead of NC, would write a result over one not yet sent. One subblock has no next.
+    #[test]
+    fn several_subblocks_of_one_chunk_each_are_refused() {
+        for feed in [Feed::Own, Feed::Stream] {
+            for (n, kq, builds) in [(24, 3, true), (24, 9, false), (2 * WIDTH, 9, true)] {
+                let s = Shape { kq, ..CASES[0].1 };
+                assert_eq!(built([30, 9, n], s, feed).is_ok(), builds, "{n} {kq}");
+            }
         }
     }
 
