@@ -46,7 +46,7 @@ parts cross over Ethernet and are summed in F32 in shard order on both cards, so
 `tt_models::parallel::RingLink` is that exchange. `Echo`, beside it, stands in for the other card, to time one card's
 work alone; its results are not the model's.
 
-**Formats** (`card_storage`): BFP8 matrices (or each in the format a quantized checkpoint names), a BF16 table, BF16 activations
+**Formats** (`card_storage`): BFP8 matrices (or each in the format a quantized checkpoint names, `tt-serve --quantized`), a BF16 table, BF16 activations
 into the products, BF16 keys and values, the stream and all sums in F32. The parts that cross between the cards are BFP8 in a
 chunk of 960 (`Storage::parts`; `None`
 sends them as the activations are), whose products pack them so as they are made (`burn_tt::packs_bfp8`), and BF16 in a chunk of 128,

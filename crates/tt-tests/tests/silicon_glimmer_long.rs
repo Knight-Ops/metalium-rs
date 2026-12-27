@@ -80,6 +80,7 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             max_len: env("TT_GEN_MAX_LEN", m.default_max_len()),
             chunks: Some(vec![128, 960]),
             experts: tt_models::quant::Format::Bfp8,
+            quantized: None,
             slots: env("TT_GEN_SLOTS", m.default_slots()),
             policy: Default::default(),
             keep: None,

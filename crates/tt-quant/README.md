@@ -51,6 +51,7 @@ cargo run --release -p tt-quant -- original $M --prompts                        
 cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         # the BFP4 and BFP2 matrices alone
 /mnt/nvme/tt-lock.sh all env TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device all \
     --filter step398_glimmer::four_sequences                                    # its agreement
+tt-serve --model muse-glimmer-1.5 --quantized <dir>                             # served
 ```
 
 - **`solve`** holds the model in BFP8 on both cards and reads the texts as one trace. A matrix in BFP4 or BFP2 is written over
@@ -62,6 +63,9 @@ cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         
   texts, which have many more positions.
 - **`export`** writes only the matrices that change. `Checkpoint::muse_glimmer_1_5_quantized` reads them over the model's own
   files, and the manifest gives each matrix's format to the loader (`Weights::format`).
+- **Which mix is served** is `tt-serve`'s `--quantized`; without it the server keeps BFP8. The goal is chosen here, when a mix
+  is exported, and the server says at its start what the manifest holds of it. Whether the answers are still right is for
+  [`tt-serve-answers`](../tt-serve/README.md#whether-its-answers-are-right): agreement does not say it.
 - Its layers norm what they add to the stream, so an error in a matrix's overall size costs nothing.
 
 Another model needs `Stages` (`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices

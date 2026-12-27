@@ -50,6 +50,7 @@ for a 200. It holds its cards for as long as it runs, and knows nothing of other
 | `--context <n>` (`--max-len`) | the table above | `9216`, `32k`, `1m` (`k` is 1,024) |
 | `--chunks <a,b,..>` | the table above | prompt chunk sizes |
 | `--experts <format>` | `bfp8` | Inkling's experts: `bfp8` or `bfp4` |
+| `--quantized <dir>` | BFP8 throughout | Muse Glimmer's matrices in fewer bits, as [`tt-quant export`](../tt-quant/README.md) wrote them: less memory and a faster token for some accuracy, which is said at the start |
 | `--slots <n>` | 4 for Muse Glimmer, else 1 | requests decoded at once, each with the whole context (Muse Glimmer, Qwen4) |
 | `--decode-share <x>` | 0.5 | the share of the time replies keep while a prompt is read, 0 to 0.9 |
 | `--keep <GB>` | what is free, less 2 GB | each card's memory for earlier conversations |
@@ -179,6 +180,22 @@ tt-serve-replay --record ~/tt-record --at 127.0.0.1:8000 --greedy    # ask it al
 - To compare two models or builds, replay one record against each with `--greedy` (`--model` asks for another model
   than the recorded one).
 
+### Whether its answers are right
+
+`tt-serve-answers` asks tasks with known answers: Python and Rust functions, which are run against their tests in a
+sandbox (`bwrap`), and tool calls, compared with the ones wanted. Two servers of one model that differ in something small,
+like the formats of its weights, are compared task by task, with the chance of so one-sided a difference between equals.
+
+```bash
+D=target/tasks    # humaneval/HumanEval.jsonl; multipl-e/rs-0.json, rs-100.json; bfcl/<set>.json, <set>.answers.json
+tt-serve-answers ask --at 127.0.0.1:8000 --model muse-glimmer-1.5 --tasks $D --to a.jsonl    # goes on where it stopped
+tt-serve-answers score --tasks $D --from a.jsonl --against b.jsonl                           # needs no server
+```
+
+The sets are OpenAI's HumanEval, its Rust translation in MultiPL-E (`humaneval-rs`, two pages of the Hugging Face datasets
+server's `rows`), and version 3 of the Berkeley Function-Calling Leaderboard (`BFCL_v3_<set>.json` and its
+`possible_answer`).
+
 ## With no card
 
 `tt-serve-scripted` is this server with written replies in place of a model, to try a client or a protocol: `cargo run
@@ -291,7 +308,7 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 | `models` | `Model`, `EngineConfig` (checked before loading), and each model loaded as its benches load it, on an engine thread that owns the cards |
 | `api` | Router, Chat Completions and Completions; under it `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
 | `watch`, `stuck` | The log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
-| `record`, `score` | Requests and replies as files; how good a reply is |
+| `record`, `score` | Requests and replies as files; how good a reply is (`tt-serve-replay`, `tt-serve-answers`) |
 | `service`, `stop`, `switch` | Options from a file, the key, what is missing to start; signals; several models behind one address |
 | `scripted` | Written replies in place of a model, in its own markup |
 
