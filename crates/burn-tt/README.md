@@ -109,6 +109,7 @@ instead; the doc comment is the contract.
 |---|---|
 | Norms, rotary embedding | `rms_norm`, `rms_norm_heads`, `rms_norm_grouped`, `sum_norm_add`, `rope` |
 | Products with a named result dtype | `matmul_as`, `matmul_wide`, `attention_wide`, `silu_mul_as`, `rms_norm_as` |
+| A product's result in a block format | `matmul_stored`, `packs_bfp8` |
 | Attention over long caches ([guide](../../docs/guide/attention.md)) | `attention_online`, `attention_bounded`, `attention_sinks`, `attention_partials`, `attention_chosen`, `select_blocks`, `write_block_cache` |
 | Mixture of experts ([guide](../../docs/guide/mixture-of-experts.md)) | `matmul_routed`, `matmul_grouped`, `route_pages`, `top_k_pick_normalize`, `moe_grouped_fused` |
 | Linear attention, short convolutions | `delta_rule`, `delta_wy`, `causal_conv` |

@@ -19,8 +19,7 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
   all cards, so two 1-card models cannot share a 2-card machine (nor two 2-card models share a 4-card machine).
 - **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400; Muse
   Glimmer weight loading finishes reading all shards even after `SIGTERM`.
-- **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md));
-  Glimmer exchanges are F32 (~4 ms/step above BFP8).
+- **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md)).
 - **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
@@ -103,11 +102,8 @@ Follow [prefill.md](prefill.md) to close the remaining **171 ms** on 8,192-token
    allowed uploads.
 
 #### Muse Glimmer 1.5
-1. **BFP8 inter-card exchanges.** Compress the two shard-sum exchanges per layer from F32 to BFP8 (half the bytes,
-   ~4 ms/step estimated win). Re-run the agreement gate (top-1 >= 98%, top-5 >= 99%, PCC >= 0.995) before enabling by
-   default.
-2. **Merge attention combine** (3 ops -> 1 op) and hoist masks/indices to once per step (~0.5 ms).
-3. **Long-context agreement:** Measure agreement against the base model past 8,192 positions.
+1. **Merge attention combine** (3 ops -> 1 op) and hoist masks/indices to once per step (~0.5 ms).
+2. **Long-context agreement:** Measure agreement against the base model past 8,192 positions.
 
 #### Inkling 2 Mini (on hold)
 No card time or feature work while the owner hold remains in effect. When un-held, it plugs directly into:
@@ -138,6 +134,4 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 - [ ] `presence_penalty` and `logprobs` work in `tt-serve`; Glimmer stops cleanly midway through weight loading.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
-- [ ] BFP8 exchanges of Glimmer's are either kept (with measured win + passing ADR 0008
-  floors) or logged in [failed-approaches.md](../learnings/failed-approaches.md) and removed.
 - [ ] `session.rs` is split into submodules with identical trace digests.

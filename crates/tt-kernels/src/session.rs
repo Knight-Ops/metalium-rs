@@ -14736,7 +14736,7 @@ impl<T: Transport> Session<T> {
             tensor::Elem::BF16 => tensor::result_elem(
                 crate::sfpu::ops::kind_sfpu::DIV,
                 crate::sfpu::kernel::Formats {
-                    bf16_in: false,
+                    input: crate::sfpu::kernel::Input::Fp32,
                     out: tensor::bf16_result(),
                 },
             ),
@@ -15342,6 +15342,7 @@ impl<T: Transport> Session<T> {
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
+            tensor::Elem::BFP8 => crate::matmul::Out::Bfp8,
             got => {
                 return Err(TensorError::Elem {
                     op: "a weight-stream product".into(),
@@ -15774,6 +15775,7 @@ impl<T: Transport> Session<T> {
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
+            tensor::Elem::BFP8 => crate::matmul::Out::Bfp8,
             other => {
                 return Err(TensorError::Elem {
                     op: "a matmul's result".into(),
@@ -15893,6 +15895,29 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
+        // Only a stream of whole tile rows packs BFP8 itself. Any other product is made in F32 and
+        // converted, the packer's work either way and so the same bits.
+        if out == crate::matmul::Out::Bfp8 && (streamed.is_none() || a.rows % 32 != 0) {
+            if into.is_some() || runs.is_some() || dense.is_some() {
+                return Err(TensorError::Shape(
+                    "a BFP8 result into a tensor, or of picked rows, is not made".into(),
+                ));
+            }
+            let f32 = tensor::Elem::F32;
+            let wide = self.matmul_dram_as(
+                a,
+                a_transposed,
+                b,
+                b_transposed,
+                route,
+                fidelity,
+                budget,
+                f32,
+            )?;
+            let narrow = self.bfp_from_f32(&wide, crate::bfp::BfpFormat::Bfp8);
+            self.free(wide)?;
+            return narrow.map(DramTensor::from_bfp);
+        }
         if measuring && max_k_tiles.is_none() && streamed.is_none() {
             let k = if a_transposed { a.rows } else { a.cols };
             let n = if b_transposed { b.rows } else { b.cols };
@@ -16528,6 +16553,7 @@ impl<T: Transport> Session<T> {
             crate::matmul::Out::Bf16 | crate::matmul::Out::Bf16Unrounded => {
                 tt_isa::format::TileFormat::BF16
             }
+            crate::matmul::Out::Bfp8 => tt_isa::format::TileFormat::BFP8,
             crate::matmul::Out::Fp32 | crate::matmul::Out::Bf16AsFp32 => {
                 tt_isa::format::TileFormat::FP32
             }

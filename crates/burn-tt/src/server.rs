@@ -295,19 +295,24 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// [`Engine::matmul_dram`] with a BF16 result (roadmap W1, native BF16 arithmetic): the F32
-    /// product narrowed once, ties-even (`Session::bf16_from_f32`'s rounding). An engine with its
-    /// own native product (`Session::matmul_dram_as`, each output rounded in `Dst` before a BF16
-    /// pack, bit for bit this) takes it; the default runs the composition.
-    fn matmul_dram_bf16(
+    /// [`Engine::matmul_dram`] with a result of `out`: BF16 (roadmap W1, native BF16 arithmetic),
+    /// the F32 product narrowed once, ties-even (`Session::bf16_from_f32`'s rounding), or BFP8, the
+    /// F32 product stored so (`Session::bfp_from_f32`'s). An engine with its own native product
+    /// (`Session::matmul_dram_as`, bit for bit this) takes it; the default runs the composition.
+    fn matmul_dram_as(
         &mut self,
         a: BufferId,
         a_transposed: bool,
         b: BufferId,
         b_transposed: bool,
+        out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (c, _) = self.matmul_dram(a, a_transposed, b, b_transposed)?;
-        let out = self.cast_float(c, true);
+        let (c, dims) = self.matmul_dram(a, a_transposed, b, b_transposed)?;
+        let out = match out {
+            Elem::F32 => return Ok((c, dims)),
+            Elem::BFP8 => self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8)),
+            _ => self.cast_float(c, true),
+        };
         self.free(c);
         out
     }
@@ -6832,14 +6837,15 @@ pub(crate) fn matmul_dram(
     })
 }
 
-/// [`matmul_dram`] with a BF16 result (`Engine::matmul_dram_bf16`; roadmap W1), without waiting. At
-/// a fidelity override, the product at it narrowed once (`cast_float`), which the native one is.
-pub(crate) fn matmul_dram_bf16(
+/// [`matmul_dram`] with a BF16 result (roadmap W1) or a BFP8 one (`Engine::matmul_dram_as`), without
+/// waiting. At a fidelity override, the product at it narrowed once, which the native one is.
+pub(crate) fn matmul_dram_as(
     device: TtDevice,
     a: BufferId,
     a_transposed: bool,
     b: BufferId,
     b_transposed: bool,
+    out: Elem,
 ) -> (BufferId, [usize; 2]) {
     let ([ar, ac], [br, bc]) = (dims_of(a), dims_of(b));
     let m = if a_transposed { ac } else { ar };
@@ -6848,16 +6854,21 @@ pub(crate) fn matmul_dram_bf16(
         "matmul_dram",
         device,
         [m, n],
-        move || "matmul, a BF16 result".into(),
+        move || format!("matmul, a {out:?} result"),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
             move |engine, ids| {
                 let (a, b) = (ids.get(a)?, ids.get(b)?);
                 match fidelity {
-                    None => engine.matmul_dram_bf16(a, a_transposed, b, b_transposed),
+                    None => engine.matmul_dram_as(a, a_transposed, b, b_transposed, out),
                     Some(f) => {
                         let (c, _) = engine.matmul_dram_at(a, a_transposed, b, b_transposed, f)?;
-                        let out = engine.cast_float(c, true);
+                        let out = match out {
+                            Elem::BFP8 => {
+                                engine.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8))
+                            }
+                            _ => engine.cast_float(c, true),
+                        };
                         engine.free(c);
                         out
                     }
@@ -7857,12 +7868,13 @@ where
             self.budget,
         )
     }
-    fn matmul_dram_bf16(
+    fn matmul_dram_as(
         &mut self,
         a: BufferId,
         ta: bool,
         b: BufferId,
         tb: bool,
+        out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_as(
@@ -7874,7 +7886,7 @@ where
             self.route,
             self.fidelity,
             self.budget,
-            Elem::BF16,
+            out,
         )
     }
     fn matmul_dram_at(

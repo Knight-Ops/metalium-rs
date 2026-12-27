@@ -22,7 +22,7 @@ use burn_tt::{BoundedBias, BoundedKeys};
 
 use super::super::dflash::DFlashConfig;
 use super::{
-    bounded, cast, product, product_as, split, swiglu, Index, Pass, ScaledNorm, ShardedCache,
+    bounded, cast, product, product_as, split, swiglu, Index, Part, Pass, ScaledNorm, ShardedCache,
     ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
 };
 use crate::generate::{float_input, input, TracedBackend};
@@ -609,7 +609,11 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let c = product(cast(x.clone(), self.operand), &conv.projection);
                 let x = conv.filter(&shard.spread, blocks[s], x, &c, 0);
                 let x = cast(x, self.operand);
-                parts.push(swiglu(x, &layer.gate_up, &layer.down, self.operand));
+                let part = Part {
+                    operand: self.operand,
+                    stored: None,
+                };
+                parts.push(swiglu(x, &layer.gate_up, &layer.down, part));
                 coefficients.push(c);
             }
             for (s, y) in summed(parts).into_iter().enumerate() {
@@ -762,6 +766,7 @@ mod tests {
                 matrix: &same,
                 table: &same,
                 operand: DType::F32,
+                parts: None,
                 kv: DType::F32,
             };
             let m = sharded(&target, shards).with_draft(&TOY, &draft, &storage);

@@ -32,7 +32,9 @@ use tt_isa::isa::Instruction;
 
 use crate::code::Code;
 use crate::l1::{Placed, Requirements};
-use crate::sfpu::kernel::{self as sk, Formats, Operands, Out, A_ROW, B_ROW, C_ROW, OUT_ROW};
+use crate::sfpu::kernel::{
+    self as sk, Formats, Input, Operands, Out, A_ROW, B_ROW, C_ROW, OUT_ROW,
+};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::reduce::{self, row_offsets};
 use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
@@ -75,6 +77,50 @@ pub fn takes(cols: usize) -> bool {
 
 fn error(what: impl std::fmt::Display) -> TensorError {
     TensorError::Shape(format!("a stream's sum and norm: {what}"))
+}
+
+/// How a sum's two parts, both of `elem`, are read ([`Formats`]).
+fn parts_input(elem: Elem) -> Result<Input> {
+    match elem {
+        Elem::F32 => Ok(Input::Fp32),
+        Elem::BF16 => Ok(Input::Bf16),
+        Elem::BFP8 => Ok(Input::Bfp8),
+        _ => Err(error(format!("parts of {elem:?}"))),
+    }
+}
+
+/// The reads of a part's tiles `at..at + n` into slots from `to` on. A BFP tensor's slots are none
+/// a record names (`TensorRef::slot`): its tiles are read an entry each.
+fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entries {
+    if t.elem != Elem::BFP8 {
+        let r = t.tensor_ref().encode();
+        let ct = t.grid()[1] as u32;
+        let head = [
+            record::READ_RUN,
+            at as u32,
+            n as u32,
+            to as u32,
+            0,
+            ct,
+            0,
+            0,
+        ];
+        return vec![head, r[0], r[1]];
+    }
+    let read = |k: usize| {
+        let tile = t.placement.slot(at + k);
+        [
+            op::READ,
+            tile.channel().index() as u32,
+            k as u32 % tt_isa::dram::PORTS as u32,
+            tile.offset() as u32,
+            (to + k as u64 * TILE_SLOT) as u32,
+            tile.len() as u32,
+            0,
+            0,
+        ]
+    };
+    (0..n).map(read).collect()
 }
 
 /// `body` over the row groups of a tile that hold its first `rows` rows.
@@ -294,12 +340,12 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
             x.what
         )));
     }
-    let bf16_in = x.a.elem == Elem::BF16;
+    let input = parts_input(x.a.elem)?;
     for t in [Some(x.a), Some(x.b), x.c, x.held].into_iter().flatten() {
-        t.expect(x.what, if bf16_in { Elem::BF16 } else { Elem::F32 })?;
+        t.expect(x.what, x.a.elem)?;
     }
     let formats = Formats {
-        bf16_in,
+        input,
         out: match (x.out, tensor::bf16_result()) {
             (Elem::F32, _) => Out::Fp32,
             // Already rounded by the program.
@@ -357,15 +403,9 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
             if let Some(h) = x.held {
                 reads.extend(run(h, record::READ_RUN, row, 1, layout.a_at));
             }
-            reads.extend(run(
-                x.a,
-                record::READ_RUN,
-                at,
-                tiles,
-                slot(layout.a_at, head),
-            ));
+            reads.extend(part_reads(x.a, at, tiles, slot(layout.a_at, head)));
             let b = if scaled { first } else { at };
-            reads.extend(run(x.b, record::READ_RUN, b, tiles, slot(b_at, head)));
+            reads.extend(part_reads(x.b, b, tiles, slot(b_at, head)));
             if let (Some(c), Some(c_at)) = (x.c, layout.c_at) {
                 reads.extend(run(c, record::READ_RUN, at, tiles, slot(c_at, head)));
             }
@@ -634,13 +674,8 @@ pub(crate) fn linked(
             scales.map(|g| g.map(shape))
         )));
     }
-    let bf16_in = a.elem == Elem::BF16;
-    for t in [a, b] {
-        t.expect(
-            "a stream's part",
-            if bf16_in { Elem::BF16 } else { Elem::F32 },
-        )?;
-    }
+    let input = parts_input(a.elem)?;
+    b.expect("a stream's part", a.elem)?;
     for t in scales.into_iter().flatten().chain([x]) {
         t.expect("a stream", Elem::F32)?;
     }
@@ -713,7 +748,10 @@ pub(crate) fn linked(
     let out = then.map(|t| t.2);
     let formats = |pass: Pass| -> Result<Formats> {
         Ok(Formats {
-            bf16_in: bf16_in && pass == Pass::Sum,
+            input: match pass {
+                Pass::Sum => input,
+                _ => Input::Fp32,
+            },
             out: match (pass, out) {
                 (Pass::Scale { bf16: true }, _) => match tensor::bf16_result() {
                     Out::Bf16 | Out::Bf16Unrounded => Out::Bf16Unrounded,
@@ -912,8 +950,8 @@ pub(crate) fn linked(
                 };
                 for i in 0..group.len() {
                     let mut reads = Vec::new();
-                    reads.extend(run(a, record::READ_RUN, at(i), n, slot(sums_at(i), 1)));
-                    reads.extend(run(b, record::READ_RUN, at(i), n, slot(second_at(i), 1)));
+                    reads.extend(part_reads(a, at(i), n, slot(sums_at(i), 1)));
+                    reads.extend(part_reads(b, at(i), n, slot(second_at(i), 1)));
                     let mut writes = send(0, i);
                     if sent && hub(0, i) == p {
                         // The group told that this unit's slots are the op's, ahead of the

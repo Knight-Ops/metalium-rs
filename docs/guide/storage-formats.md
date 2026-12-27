@@ -50,8 +50,12 @@ whole matrix.
   values the weight decodes to**.
 - **At the pack.** An op computes in FP32 `Dst` and rounds once, to its result's format. Narrow types are not replayed
   op by op: compute in F32 and round where a consumer needs the narrow type. `burn_tt::{rms_norm_as, silu_mul_as,
-  matmul_as, matmul_wide}` are the ops whose result dtype is named.
-- **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy.
+  matmul_as, matmul_wide}` are the ops whose result dtype is named. `matmul_stored` names the result's **storage**: a
+  logical F32 tensor held in BFP8, for values that are moved more than they are read, such as a shard's part of a sum. A
+  product streamed over its weight packs it as it is made (`packs_bfp8` says from how many rows); any other makes F32
+  and converts it.
+- **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy. The
+  exception is `sum_norm_add`, which reads two BFP8 parts where they lie.
 
 A packed weight is read in place only where it is a plain matrix: not a transposed view, not a slice, no batch
 dimension. Otherwise it is widened at every call, which is slow and says nothing. So store the transpose
@@ -66,6 +70,7 @@ What storage a result has:
 | unary, or with a scalar | the input's |
 | binary, matmul of two packed operands | the higher precision: F32, BF16, BFP8, BFP4, BFP2 |
 | an F32 `A` by a packed weight | F32 |
+| `matmul_stored` | the format asked for |
 | reductions, softmax, attention, pooling, selects and gathers | F32 |
 | views that keep groups of 16 columns whole | the same storage, shared |
 | rearrangements that make new groups | F32, exact; cast again to compress |
@@ -204,6 +209,7 @@ FP16 is a checkpoint's format and a dtype, not a weight storage: BF16 takes the 
 |---|---|
 | BFP images, storage, Burn rules | `step92_bfp_formats`, `step94_bfp_storage`, `step95_burn_bfp`, `step96_mixed_bfp_mnist` |
 | FP8, INT8, UINT8, INT16 into `Src` | `step473_eight_bit_formats` |
+| BFP8 results of a product, BFP8 parts of a sum | `step445_weight_stream`, `step399_sum_norm_add` |
 | BF16 weights | `step232_mixed_src_formats`, `step233_bf16_weight_products`, `step234_bf16_weight_storage` |
 | BFP weights | `step239_packed_weight_products`, `step240_bfp_weight_storage` |
 | Every pair of formats | `step241_one_matmul_builder` |

@@ -6,6 +6,9 @@
 //! partial handed on), ragged strips, subblocks and chunks. Each unit leaves its credit words at
 //! zero. The negative control: chunks multicast one tile past their slots change the product.
 //!
+//! A BFP8 result is the F32 product's values as the host's packer rounds them (`tt_tests::bfp8`), by
+//! the stream and by the product that is converted after it.
+//!
 //! What ttsim cannot show, its requests completing in order, a slot overwritten in use, the unit
 //! tests' random interleavings and the card's replays do. A BF16 result, and the planner's own
 //! choice of a stream in a trace, on a card only: ttsim refuses a BF16 pack and has no grid of
@@ -378,6 +381,90 @@ fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
                 .filter(|(x, y)| x.to_bits() != y.to_bits())
                 .count();
             assert_eq!(differ, 0, "[{m}, {k}, {n}] {out:?}: of {}", want.len());
+            s.free(a).unwrap();
+            s.free(b).unwrap();
+            zeroed(s);
+        }
+    });
+}
+
+/// A product of a chunk's shape into BFP8, which the stream packs itself, and of a step's, made in
+/// F32 and converted: both the host packer's rounding of the F32 product, over replays. The control:
+/// that is not the F32 product, nor its BF16 rounding.
+#[cfg(feature = "silicon")]
+#[test]
+fn a_bfp8_result_is_the_f32_products_values_packed() {
+    use tt_tests::bfp8::round_trip;
+    open(TileChoice::All, |s| {
+        const REPLAYS: usize = 20;
+        // `(tiles, rows, streamed)`: whole tile rows, one of them ragged, and a step's few rows.
+        for ([k, n], rows, streamed) in [
+            ([64, 208], 960, true),
+            ([312, 208], 960, true),
+            ([64, 208], 950, false),
+            ([64, 208], 32, false),
+        ] {
+            let (cols, inner) = (n * 32, k * 32);
+            let short = |x: &f32| (x.to_bits() >> 16) as u16;
+            let a: Vec<u16> = values(rows * inner, 3, false).iter().map(short).collect();
+            let a = s.upload_bf16(&a, rows, inner).unwrap();
+            let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
+            let b = values(inner * cols, 5, false);
+            let b = s.upload_bfp(&b, inner, cols, BfpFormat::Bfp8).unwrap();
+            let mut traced = |out: Elem| {
+                let before = weight_stream::built();
+                s.begin_trace().unwrap();
+                let c = s
+                    .matmul_dram_as(
+                        &a,
+                        false,
+                        &b,
+                        false,
+                        SrcRoute::Tf32FromFp32,
+                        Fidelity::HiFi2,
+                        BUDGET,
+                        out,
+                    )
+                    .unwrap();
+                let id = s.end_trace().unwrap();
+                if streamed {
+                    assert!(
+                        weight_stream::built() > before,
+                        "[{rows}, {k}, {n}] {out:?}"
+                    );
+                }
+                for _ in 0..REPLAYS {
+                    s.replay(id).unwrap();
+                }
+                s.sync().unwrap();
+                let v = match out {
+                    Elem::F32 => s.download(&c).unwrap(),
+                    _ => s.download_bfp(&c.as_bfp().unwrap()).unwrap(),
+                };
+                s.release_trace(id).unwrap();
+                s.free(c).unwrap();
+                v
+            };
+            let (wide, got) = (traced(Elem::F32), traced(Elem::BFP8));
+            let want = round_trip(&wide, rows, cols);
+            let differ = |x: &[f32], y: &[f32]| {
+                let pairs = x.iter().zip(y);
+                pairs.filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+            };
+            assert_eq!(
+                differ(&got, &want),
+                0,
+                "[{rows}, {k}, {n}]: of {}",
+                want.len()
+            );
+            let bf16: Vec<f32> = wide
+                .iter()
+                .map(|x| f32::from_bits(u32::from(short(x)) << 16))
+                .collect();
+            assert!(
+                differ(&got, &bf16) > want.len() / 4,
+                "BFP8 rounds more than BF16"
+            );
             s.free(a).unwrap();
             s.free(b).unwrap();
             zeroed(s);

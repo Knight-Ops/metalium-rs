@@ -249,6 +249,7 @@ fn b_runs(
 pub(crate) fn result_elem(out: matmul::Out) -> Elem {
     match out {
         matmul::Out::Bf16 | matmul::Out::Bf16Unrounded => Elem::BF16,
+        matmul::Out::Bfp8 => Elem::BFP8,
         matmul::Out::Fp32 | matmul::Out::Bf16AsFp32 => Elem::F32,
     }
 }
