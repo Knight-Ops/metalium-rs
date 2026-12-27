@@ -256,4 +256,17 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(found, Ok(Some(2)));
     }
+
+    /// Costs read back from their file are those written, to the last bit: a run that has some of
+    /// them in memory finds the scores of one that read them all, and the other way round.
+    #[test]
+    fn costs_read_back_are_the_costs_written() {
+        let costs: Vec<f64> = (1..10_000)
+            .map(|i| (i as f64).sqrt() * 1e-3 / 7.0)
+            .collect();
+        let text = serde_json::to_vec_pretty(&costs).unwrap();
+        let read: Vec<f64> = serde_json::from_slice(&text).unwrap();
+        let apart = costs.iter().zip(&read).filter(|(a, b)| a != b).count();
+        assert_eq!(apart, 0, "of {}", costs.len());
+    }
 }

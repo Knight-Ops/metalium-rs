@@ -20,5 +20,6 @@ memmap2 = "0.9"
 rayon = "1.12"
 safetensors = "0.7"
 serde = { workspace = true, features = ["std"] }
-serde_json = "1"
+# Costs read back must be those written, to the last bit: scores are kept by their digest.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
