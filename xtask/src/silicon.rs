@@ -619,6 +619,7 @@ pub const SMOKE: &[&str] = &[
     "step215_prefetch_txn::",
     // A product's own units reading their first job's `B` ahead, in a capture (opt-in).
     "step216_busy_prefetch::",
+    "step480_product_temporaries::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
@@ -904,9 +905,7 @@ pub const SMOKE: &[&str] = &[
     "step117_niu_completion::silicon::silicon_niu_rtz_source_follows_completion",
     "step117_niu_completion::silicon::silicon_niu_rtz_source_is_sticky_until_cleared",
     "step117_niu_completion::silicon::silicon_niu_rtz_is_not_a_multicast_completion",
-    "step118_mover_fast_path::silicon::silicon_x6_fast_read_path_matches_the_slow_one",
-    "step118_mover_fast_path::silicon::silicon_x6_rejects_a_skipped_destination",
-    "step118_mover_fast_path::silicon::silicon_x6_oracle_rejects_a_flipped_bit",
+    "step118_mover_fast_path::silicon::",
     "step115_noc_multicast::silicon::",
     "step107_mmio_regs::silicon::",
     "step140_prng_model::lane_initialisation_matches_the_model",
@@ -1685,8 +1684,10 @@ mod lock_tests {
         "with_mesh_device(",
         "with_devices(",
         "with_mesh_pair(",
+        "with_mesh_group(",
         "attach_mesh(",
         "Mesh::new(",
+        "Mesh::new_ring(",
         "open_card(1)",
         "\"tp:",
     ];

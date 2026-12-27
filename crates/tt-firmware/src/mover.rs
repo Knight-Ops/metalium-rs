@@ -108,8 +108,7 @@ const PUMP_TURN: u32 = 1;
 /// `most` `u32::MAX`, every one left (waiting for room). Bounded because a read completes faster
 /// than the mover issues the next (divergence row 72 on ttsim, and ~0.27 us an issue on silicon):
 /// room alone would issue them all before the next entry. Each is a plain read checked as any
-/// (`Descriptor::decode`), issued through initiator 0 (`noc::issue_dram_on`), so the fast path's
-/// initiator keeps what it holds.
+/// (`Descriptor::decode`).
 #[inline(never)]
 fn pump(most: u32) {
     let all = most == u32::MAX;
@@ -158,7 +157,7 @@ fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> bool {
             }
         };
         issued_any = true;
-        let issued = read_general(me, usable, &e, PREFETCH_TXN, false);
+        let issued = read_general(me, usable, &e, PREFETCH_TXN);
         if let Err(code) = issued {
             pump_fail(code);
             return issued_any;
@@ -234,7 +233,7 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
                     0,
                     0,
                 ];
-                let issued = read_general(me, usable, &e, FETCH_TXN, false);
+                let issued = read_general(me, usable, &e, FETCH_TXN);
                 // A read the descriptor refuses is left for the pair's own fetch to refuse.
                 if issued.is_ok() {
                     unsafe { AHEAD = Some([channel, offset, entries]) };
@@ -272,12 +271,10 @@ fn pump_finish() -> Result<(), u32> {
     }
 }
 
-/// Send B's reads out on `txn` from now on. The fast read path keeps the request tag, which holds
-/// the ID, from one read to the next: it is told to write every register again.
+/// Send B's reads out on `txn` from now on.
 fn set_read_txn(txn: TxnId) {
     // SAFETY: as `read_txn`.
     unsafe { READ_TXN = txn };
-    noc::set_read_path(noc::read_fast());
 }
 
 /// The coordinator's last release: `NIU_MST_WR_ACK_RECEIVED` before it, and the
@@ -414,7 +411,7 @@ fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
 #[link_section = ".text.hot"]
 fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     if !IS_NC && d.op == op::READ {
-        return read_move(me, d, read_txn(), noc::read_fast());
+        return read_move(me, d, read_txn());
     }
     // B only reads and NC only writes (`Mover::permits`): the write path is
     // NC's alone, and NC has no read path.
@@ -596,22 +593,10 @@ fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor, port: u8) -> Result<
     let txn = if IS_NC || write { TXN } else { read_txn() };
     let mv = DramMove::new(d.range, port, d.l1, write, me, txn, niu)
         .map_err(|_| dm::error::ALIGNMENT)?;
-    // B's reads on NoC #0 only, and only when the host chose the fast path
-    // (`dm::READ_FAST`): each request then writes just the initiator words
-    // that changed (`noc::issue_read`). One loop either way, so the image
-    // holds one copy of the move's checks and encoding.
-    let fast = !NOC1 && !IS_NC && noc::read_fast();
     for r in mv.words() {
-        if fast {
-            noc::room_for_read(txn);
-            noc::issue_read(
-                r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
-            );
-        } else {
-            noc::issue_dram_on::<NOC1>(
-                r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
-            );
-        }
+        noc::issue_dram_on::<NOC1>(
+            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
+        );
     }
     Ok(())
 }
@@ -619,9 +604,7 @@ fn issue_via<const NOC1: bool>(me: (u8, u8), d: Descriptor, port: u8) -> Result<
 /// RISCV B's record expansion ([`record::expand_reads_into`]): a plain read of one request (each of
 /// a gather's tiles, which arrive as their words, [`record::Sink::read`]) goes straight to the NoC
 /// ([`dm::ReadPlan`]: the general path's checks and request, made from values the record's reads
-/// share); every other entry runs as an entry. On the fast read path a run of them is one
-/// [`noc::ReadBatch`] (the in-flight room and the initiator's key held for the run, one fence at
-/// its end), ended before any other entry runs and when the record ends ([`PlannedReads::end`]).
+/// share); every other entry runs as an entry.
 struct PlannedReads {
     me: (u8, u8),
     usable: u32,
@@ -629,32 +612,9 @@ struct PlannedReads {
     plan: dm::ReadPlan,
     /// The chip's endpoints, read in place in local data RAM ([`read_table`]).
     table: &'static dm::ReadTable,
-    batch: Option<noc::ReadBatch>,
     /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
     #[cfg(feature = "profile")]
     probe: u32,
-}
-
-impl PlannedReads {
-    #[inline(always)]
-    fn issue(&mut self, r: tt_isa::noc::niu::DramRequest) {
-        if noc::read_fast() {
-            let txn = self.txn;
-            self.batch
-                .get_or_insert_with(|| noc::ReadBatch::begin(txn))
-                .issue(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len);
-        } else {
-            issue_request(r, self.txn);
-        }
-    }
-
-    /// End the batch, if one is open: before any other entry, and at the record's end.
-    #[inline(always)]
-    fn end(&mut self) {
-        if let Some(b) = self.batch.take() {
-            b.end();
-        }
-    }
 }
 
 #[cfg(feature = "profile")]
@@ -675,7 +635,7 @@ impl PlannedReads {
             self.plan.read(channel, port, offset, to, len)?
         };
         match r {
-            Some(r) if self.probe & SKIP_ISSUE == 0 => self.issue(r),
+            Some(r) if self.probe & SKIP_ISSUE == 0 => noc::issue_dram_read(r, self.txn),
             Some(_) => {}
             None => return Err(dm::error::RANGE),
         }
@@ -710,8 +670,8 @@ fn remake_read_table(table: &mut dm::ReadTable, usable: u32) {
 }
 
 /// A gather row's whole tiles ([`record::Sink::row`]) as RISCV B reads them: one small function,
-/// its state in registers, each tile's request made from the read table and issued, the read
-/// path chosen once. The same reads in the same order, refused where the per-tile path refuses.
+/// its state in registers, each tile's request made from the read table and issued. The same
+/// reads in the same order, refused where the per-tile path refuses.
 #[inline(never)]
 fn planned_row(
     sink: &mut PlannedReads,
@@ -727,7 +687,7 @@ fn planned_row(
         let (ch, off) = cursor.next_with_slot(len as u64)?;
         let at = to + k * len;
         match sink.plan.read_from(sink.table, ch, port, off, at, len)? {
-            Some(r) => sink.issue(r),
+            Some(r) => noc::issue_dram_read(r, sink.txn),
             None => record::Sink::entry(sink, [op::READ, ch, port, off, at, len, 0, 0])?,
         }
         port = if port + 1 == PORTS { 0 } else { port + 1 };
@@ -744,11 +704,10 @@ impl record::Sink for PlannedReads {
     fn entry(&mut self, e: [u32; 8]) -> Result<(), u32> {
         match self.plan.request(&e)? {
             Some(r) => {
-                self.issue(r);
+                noc::issue_dram_read(r, self.txn);
                 Ok(())
             }
             None => {
-                self.end();
                 record_entry(self.me, self.usable, e)
             }
         }
@@ -762,7 +721,7 @@ impl record::Sink for PlannedReads {
         }
         match self.plan.read_from(self.table, channel, port, offset, to, len)? {
             Some(r) => {
-                self.issue(r);
+                noc::issue_dram_read(r, self.txn);
                 Ok(())
             }
             None => self.entry([op::READ, channel, port, offset, to, len, 0, 0]),
@@ -791,18 +750,6 @@ impl record::Sink for PlannedReads {
             return Ok(());
         }
         planned_row(self, cursor, count, port0, to, len)
-    }
-}
-
-/// One GDDR read request on NoC #0 under `txn`, made and checked already ([`dm::ReadPlan`]):
-/// through the fast read path when the host chose it, as [`issue_via`] issues each of a move's.
-#[inline(always)]
-fn issue_request(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
-    if noc::read_fast() {
-        noc::room_for_read(txn);
-        noc::issue_read(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
-    } else {
-        noc::issue_dram_read(r, txn);
     }
 }
 
@@ -842,52 +789,37 @@ fn read_l1_at(me: (u8, u8), at: (u8, u8), from: u32, to: u32, len: u32) -> Resul
 
 /// A list's plain READ entry `w` on RISCV B: checked and encoded once by
 /// [`dm::ReadPlan::read_from`], the endpoint looked up, as a record's tile reads are. A read of no
-/// bytes or of more than one request, and every read on the fast read path, go to
-/// [`read_general`], which refuses, splits or issues them as before. Every refusal is
-/// `Entry::decode`'s, code for code (`tt_isa::dm`'s tests hold the two equal).
+/// bytes or of more than one request goes to [`read_general`], which refuses or splits it.
+/// Every refusal is `Entry::decode`'s, code for code (`tt_isa::dm`'s tests hold the two equal).
 #[inline(always)]
 fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
     let txn = read_txn();
-    if noc::read_fast() {
-        return read_general(me, usable, w, txn, true);
-    }
     let plan = dm::ReadPlan::new(usable, me, txn);
     match plan.read_from(read_table(usable), w[1], w[2], w[3], w[4], w[5])? {
         Some(r) => noc::issue_dram_read(r, txn),
-        None => return read_general(me, usable, w, txn, false),
+        None => return read_general(me, usable, w, txn),
     }
     Ok(())
 }
 
 /// A plain READ by the general path: decoded ([`Descriptor::decode`]), then a whole move: the
-/// prefetch's reads, a record's that its plan leaves, and a list's on the fast read path.
+/// prefetch's reads, and what a record's or a list's plan leaves.
 #[cold]
 #[inline(never)]
-fn read_general(
-    me: (u8, u8),
-    usable: u32,
-    w: &[u32; 8],
-    txn: TxnId,
-    fast: bool,
-) -> Result<(), u32> {
+fn read_general(me: (u8, u8), usable: u32, w: &[u32; 8], txn: TxnId) -> Result<(), u32> {
     let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], w[4], w[5])?;
-    read_move(me, d, txn, fast)
+    read_move(me, d, txn)
 }
 
 /// A checked descriptor's read on RISCV B, of any length: through the port of its channel that
 /// NoC #0 owns, in requests of at most 16 KiB.
 #[inline(never)]
-fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId, fast: bool) -> Result<(), u32> {
+fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId) -> Result<(), u32> {
     let port = d.range.channel().port_for(Niu::Noc0, d.port);
     let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
         .map_err(|_| dm::error::ALIGNMENT)?;
     for r in mv.words() {
-        if fast {
-            noc::room_for_read(txn);
-            noc::issue_read(r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn);
-        } else {
-            noc::issue_dram_read(r, txn);
-        }
+        noc::issue_dram_read(r, txn);
     }
     Ok(())
 }
@@ -900,15 +832,13 @@ fn prefetch_cap() -> u32 {
     }
 }
 
-/// What the host may change between lists: the in-flight cap, on B the read
-/// path (`dm::READ_FAST`) and split barriers (`dm::SPLIT_BARRIERS`) and, on NC, the NIU the
-/// writes go out on.
+/// What the host may change between lists: the in-flight cap, on B split barriers
+/// (`dm::SPLIT_BARRIERS`) and, on NC, the NIU the writes go out on.
 fn list_settings() {
     noc::set_cap(TXN, rd(M.at(dm::IN_FLIGHT_CAP)));
     if !IS_NC {
         // Nothing is in flight on it: the last list's end drained it.
         noc::set_cap(PREFETCH_TXN, prefetch_cap());
-        noc::set_read_path(rd(M.at(dm::READ_FAST)) != 0);
         // SAFETY: one core, no interrupts; no barrier is pending between lists.
         unsafe { SPLIT = SPLIT_BUILT && rd(M.at(dm::SPLIT_BARRIERS)) == 1 };
         return;
@@ -2970,7 +2900,7 @@ fn run_entries_based(
 fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
     if !IS_NC {
         return if e[0] == op::READ {
-            read_general(me, usable, &e, read_txn(), noc::read_fast())
+            read_general(me, usable, &e, read_txn())
         } else {
             exec(me, usable, e)
         };
@@ -3050,20 +2980,16 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         }
         // A plain read of one request (each of a gather's tiles) goes from its entry straight to
         // the NoC (`dm::ReadPlan`, the general path's checks and request); the rest as entries.
-        // On the fast read path a run of them is one `noc::ReadBatch` (the in-flight room and the
-        // initiator's key held for the run, one fence at its end), ended before any other entry.
         let mut sink = PlannedReads {
             me,
             usable,
             txn: read_txn(),
             plan: dm::ReadPlan::new(usable, me, read_txn()),
             table: read_table(usable),
-            batch: None,
             #[cfg(feature = "profile")]
             probe: if GATHER_PROBE { dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))) } else { 0 },
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
-        sink.end();
         if stream {
             noc::set_cap_in_flight(TXN, own);
         }

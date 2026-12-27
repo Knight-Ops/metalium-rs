@@ -16,8 +16,10 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
+| [A weight stream's sender does not wait for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1) | 2026-12-27 | `gate\|up` 1,378 -> 1,282 us, `down` 824 -> 738, bit for bit; Muse Glimmer's chunk of 960 314.7 -> 305.6 ms |
 | [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
-| [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB); no mix with BFP2 does |
+| [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB) and takes 5% off a decode step; no mix with BFP2 passes |
 | [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
 | [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
 | [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
@@ -361,6 +363,80 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## The mover without its opt-in fast read path (2026-12-27, card 0)
+
+`dm::READ_FAST`, `noc::ReadBatch` and `niu::Batch` deleted: B issues every read one way, the one that was the default. The
+default path before (`ec319cd6`) against after (`24a0b214`), three release runs each, the after runs first, not
+interleaved; medians of the three. Before: `1798347787`, `1798347892`, `1798347996`. After: `1798347032`, `1798347136`,
+`1798347240`.
+
+`silicon_probe_read_cost::shipped_records`, cycles a read at 1,350 MHz:
+
+| Record | Units | Cap 8, before -> after | Cap 32, before -> after |
+|---|---:|---:|---:|
+| `GATHER_INDEXED`, 1,152 B | 1 | 161.2 -> 160.1 | 151.4 -> 150.5 |
+| | 8 | 163.8 -> 162.6 | 154.0 -> 153.1 |
+| | 32 | 164.9 -> 164.3 | 155.5 -> 154.2 |
+| | 120 | 408.1 -> 407.0 | 419.4 -> 418.7 |
+| `SELECT_ROWS`, 64 B | 1 | 196.7 -> 197.2 | 187.1 -> 187.4 |
+| | 8 | 197.4 -> 196.9 | 187.8 -> 187.7 |
+| | 32 | 197.9 -> 198.1 | 188.8 -> 188.7 |
+| | 120 | 251.3 -> 252.9 | 351.4 -> 350.9 |
+
+`silicon_perf::mover_read_shapes`, a list of plain `READ` entries on one unit:
+
+| List | Before | After |
+|---|---:|---:|
+| 256 x 64 B | 87.0 us | 88.9 us |
+| 256 x 4 KiB, one port | 87.4 us | 89.0 us |
+| 256 x 4 KiB, three ports | 87.6 us | 88.9 us |
+| 256 x 4 KiB, all channels | 87.6 us | 89.0 us |
+| 64 x 16 KiB, one port | 30.0 us | 30.0 us |
+| 16 x 64 KiB, all channels | 15.9 us | 15.9 us |
+
+A plain entry of one request costs 7-10 cycles (5-7 ns) more, in every run. The code it runs lost a branch and gained
+nothing, so where the code now lies in the instruction cache is the likely cause; that was not tested. No model was timed.
+
+## A weight stream's sender does not wait for its own results (2026-12-27, cards 0 and 1)
+
+Contract: performance's formats (BF16 `A`, BFP8 `B`, HiFi2); the bits are the blocked product's, eager and replayed. A streamed product's
+kernels alone, `B` never read, take 1,210 us of `gate|up`'s 1,378 and 680-690 of `down`'s 824 (`1798326753`, `1798326766`): the senders held
+the rest back, twice.
+
+- **A refill waited for a whole batch.** A sender multicasts chunk `c + 1` at the head of batch `c`'s scatter, and refills that ring slot three
+  chunks later. `streaming_segments` saw a gather land on what an earlier scatter reads and waited (`op::RELEASED`) until that batch was packed
+  and written. The transfer stream's reserve, in the same gather, already says the send is acknowledged. The batch is now waited for only where
+  no reserve covers the send, or where the refill lands on its results (`session::BatchTouch`).
+- **The mover walked a by-column `GATHER` at ~0.4 us a read.** The sender's reads are now plain `READ` entries (`weight_stream::column_reads`).
+
+| us, traced, card 1 | before (`1798326903`) | the first alone (`1798327534`) | both (`1798327860`) |
+|---|--:|--:|--:|
+| `gate\|up` `[30, 208, 624]` | 1,377.6 | 1,353.7 | **1,281.7** |
+| `down` `[30, 312, 208]` | 824.4 | 806.9 | **738.2** |
+| `q\|k\|v\|gate` `[30, 208, 136]` | 419.7 | 407.8 | **400.0** |
+| `o` `[30, 64, 208]` | - | 216.9 | 219.5 |
+
+| Muse Glimmer 1.5, eight layers over two cards, medians, ABAB | before (`1798333237`, `1798333874`) | after (`1798333554`, `1798333927`) |
+|---|--:|--:|
+| a chunk of 960 rows | 65.09, 64.55 ms | **63.61, 63.67 ms** (-1.8%) |
+| a round of 8 tokens a slot | 28.36, 28.12 ms | 28.06, 27.94 ms |
+
+Four layers on the card's clock (`1798331980`): `gate|up` 1,463 -> ~1,325 us, `down` 957 -> 909, `q|k|v|gate` 442 -> 414, the chunk 34.47 -> 33.58 ms.
+
+| The whole model, 52 layers, four slots of 8,192, medians, ABBA | before (`1798338416`, `1798339490`) | after (`1798338874`, `1798339328`) |
+|---|--:|--:|
+| a chunk of 960 rows (32 a run) | 316.5, 312.9 ms | **306.0, 305.2 ms** (-2.9%) |
+| a round of 8 tokens a slot, greedy | 78.44, 78.34 ms | 78.33, 78.36 ms |
+
+One earlier run of the change had said 312.1 ms (`1798329320`), against 312.8 before it on another day (`1798323469`): a chunk's median moves by a
+few ms from run to run, so a gain of 3% needs the arms in turn.
+
+What is left of the kernels' time over the arithmetic is at a subblock's end: the partial's load and the pack, about a third. What did not
+work: [failed-approaches.md](failed-approaches.md), "Weight streaming's senders".
+
+**A latent fault, fixed.** With all of `K` in one chunk and several subblocks a unit, the packer, two chunks ahead of NC, writes a result over one
+not yet sent. No product of Glimmer's is cut so; the builder now refuses it and `choose` takes two chunks.
+
 ## A cache's write is dealt over the units (2026-12-26, cards 0 and 1)
 
 A profile of Muse Glimmer's chunk (four layers, `1798320216`) had ops far above what their bytes need, on few units or a datum at a time:
@@ -417,7 +493,18 @@ prompt set of 232 positions, and 16 held-out texts without their first position.
 - **On card 0**, stored and run as the performance contract does (BF16 activations into products, BF16 cache, traced), that mix has
   top-1 99.14%, top-5 100% and PCC 0.99608 (least 0.9812) on the prompt set: `step475_quantized_checkpoint`, `1798323231`, 237 s.
   The host's F32 score of the same file was 99.14%, 100% and 0.99609.
-- **Not measured:** what the mix does to the speed of a token.
+- **On a token's time** the mix saves about 5%. Card 0, performance contract, 512-position cache, `traced_generation_stream_ceiling`
+  (medians of 9; `TT_GEN_CHECKPOINT` for the mix), in the order BFP8, mix, mix, BFP8 on 2026-12-27; whether card 1 was busy was not
+  recorded:
+
+  | ms | BFP8 (`1798331134`, `1798334083`) | 72 / 24 / 0 (`1798331734`, `1798332906`) | |
+  |---|--:|--:|--:|
+  | decode step after 32 tokens | 7.510, 7.499 | **7.101, 7.085** | -5.5% |
+  | decode step after 256 | 8.271, 8.249 | **7.854, 7.850** | -4.9% |
+  | prefill of 32 | 23.10, 22.17 | 22.77, 22.16 | within the runs' spread |
+  | prefill of 256 | 44.64, 43.64 | 43.85, 42.83 | within the runs' spread |
+
+  The matrices are 14% smaller, so only part of a step follows their bytes; the rest is small ops and barriers.
 
 ## SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add (2026-12-26, cards 0 and 1)
 
@@ -479,6 +566,9 @@ release, one run an arm; the exchanges F32, traced, both cards sending.
   an early signal. Broken firmware now fails: a slot sent to before it is written out in `step290_eth_queue`, and data sent before its
   reads landed in `silicon_tp_gather::exchanges_are_read_as_they_land` (`1798316524`). A signal before the writes are acknowledged was not
   caught in 560 exchanges: the write arrives before the reader's request. Nothing orders the two, so the wait stays, ungated.
+- **A mesh that may be a ring costs a pair nothing.** `Mesh` holding a lane a direction in place of two fixed senders, main, ring, ring,
+  main (`1798332819`, `1798332833`, `1798332847`, `1798332861`): a chained exchange of 64 KiB 9.03 -> 9.05 us, of 256 KiB 17.26 -> 17.29,
+  12.8 MB each way 373.1 -> 371.2 us; over `silicon_bench_mesh_exchange`'s 176 medians the middle change is 0.0%.
 
 ## A trace keeps the list that puts its first programs back (2026-12-26, cards 0 and 1)
 

@@ -103,7 +103,6 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_OPERAND_REUSE` † | `auto` | `off`, `auto`, `pull[:h[,b]]`, `mcast[:a\|b\|ab]`: how units share reads of an operand. |
 | `TT_DST_SUBBLOCKS` | on | Blocked products hold their outputs in `Dst` subblocks. |
 | `TT_PAIR_ORDER` † | `auto` | `faces`, `phases`, `auto`; `srca`, `srcb` and `tiles` are probes. The order the Matrix Unit visits tile pairs in. |
-| `TT_BF16_PLANS` † | `f32` | `f32`, `ring`, `wide`: how many columns a job of a product with a BF16 `B` takes. |
 | `TT_DERIVED_FIDELITY` | off | Only the fidelity phases the operands' formats need. The bits differ where a product overflows F32. |
 | `TT_WEIGHT_COLUMNS` | on | Stored weights laid by column, one copy. |
 | `TT_EVEN_DEAL` | on | A one-row product deals its columns evenly over the units that read ahead too. |
@@ -114,7 +113,6 @@ settings to ship with, and one whose question is closed is deleted
 | Variable | Default | Values |
 |---|---|---|
 | `TT_STREAM_PREFETCH`, `TT_BUSY_PREFETCH`, `TT_READ_AHEAD_EARLY` | on | The next product's weights read before its barrier. |
-| `TT_IDLE_AHEAD_EARLY` | off | The same for units idle in the op between. |
 | `TT_PREFETCH_UNITS`, `TT_STREAM_PREFETCH_UNITS` | 40 | Units that read ahead. |
 | `TT_THIN_STREAM_UNITS`, `TT_THIN_STREAM_UNITS_BF16` | 64, 96 | Units a one-row product runs on, by the weight's format. |
 | `TT_PREFETCH_ANCHOR` | the unit's own last product | `last` (the last streaming product), `own-oldest`: what a unit's read-ahead waits for. |
@@ -133,7 +131,6 @@ settings to ship with, and one whose question is closed is deleted
 | `TT_L1_REGION` | 0 | Bytes kept at the top of each unit's `DATA`. |
 | `TT_TRACE_ARENA` | on | The region may go above `DATA` where `DATA` has too little room. |
 | `TT_BARRIER_RELEASE`, `TT_BARRIER_PRUNE` | on | Unit 0 multicasts a barrier's release instead of every unit polling it; a capture drops barriers nothing depends on. |
-| `TT_FOLLOW_RUNS` | off | An element-wise op takes the units that made its first operand. |
 | `TT_MOVER_RESTORE` | on | The movers restore a trace's evicted programs from GDDR. |
 | `TT_TTINSN` | on | The math role runs fused `.ttinsn` code ([kernel-fusion.md](kernel-fusion.md)). |
 
@@ -167,6 +164,7 @@ settings to ship with, and one whose question is closed is deleted
 | Variable | Default | Effect |
 |---|---|---|
 | `TT_SILICON_DEVICE` | `0` | The card a silicon test uses; `cargo xtask silicon --device` sets it. |
+| `TT_SILICON_CARDS` | the cards from 0 on | The cards a silicon test of several opens, with commas between (`2,3`), in order. |
 | `TT_LOCK_CARD`, `TT_LOCK_PCI` | set by the host's card lock | The cards this job holds (`0`, `1`, `all`) and their PCI addresses. The runner refuses a card job without the first ([xtask](../../xtask/README.md)). Do not set them by hand. |
 | `TT_SMI` | `~/.tenstorrent-venv/bin/tt-smi`, else `PATH` | The `tt-smi` that `cargo xtask card-reset` runs. |
 | `TT_TTSIM_LIB`, `TT_TTSIM_LIB_X2`, `TT_TTSIM_LIB_X4` | `vendor/libttsim_bh*.so` | The one-, two- and four-chip simulator libraries. |

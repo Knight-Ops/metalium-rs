@@ -88,6 +88,11 @@ until a reset ([a multicast that never ends](#a-multicast-that-never-ends)).
 - **After killing a run, reset the cards it opened.** A two-card run killed during a trace build left card 0 refusing
   every host DMA upload in later processes (`descriptor 1 did not finish (last finished: 0)`), and bring-up did not
   clear it. Prefer `--timeout-secs`; on a timeout xtask kills the test's whole process group and waits for it to go.
+- **A hard-killed server's cards may serve the next one, or not.** Muse Glimmer on two cards, `kill -9` under load
+  (2026-12-27): without a reset two restarts of three worked, and the third's first upload never finished
+  (`descriptor 1 did not finish`, tile (1, 2)). With `tt-smi -r` of both cards after each kill nine of nine worked, one of
+  them killed while it loaded: 43 s for the reset, 36 to 61 s to load, the same greedy replies. What the kill leaves
+  behind was not found. The service unit and `tt-serve-switch --reset` do this ([tt-serve](../../crates/tt-serve/README.md)).
 - **A process must stop its cards before it exits.** `tt-serve` once ended without waiting for the thread that owned
   them; the next seven jobs on card 0 timed out reading host memory until both cards were reset. The exit is the
   likely cause, not proven: a card may still have been reading its pinned memory. The server now joins that thread.

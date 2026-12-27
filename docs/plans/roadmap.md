@@ -26,14 +26,12 @@ In execution order:
 
 1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`, `#194`),
    the `#266` multicast hang (unblocking `#268` and Glimmer drafting) and `profile` firmware headroom.
-2. [configurable-multi-card.md](configurable-multi-card.md) — ring-only N-card extension point, `mesh_group` and
-   `LayoutSpec` (1- and 2-card configurable now; 4-card gated on `ttsim-x4`), and cross-model runtime generalization.
-3. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
+2. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
    ([`tt-quant`](../../crates/tt-quant/README.md)), on SmolLM2, then Glimmer and Qwen4.
-4. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
+3. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
-5. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
-6. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+4. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
+5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 
 ## Prefill
@@ -156,7 +154,16 @@ it is scheduled.
 - [ ] Mesh training traces; packed BF16 on a mesh (widened to F32 today).
 - [ ] The Ethernet mover: TX queue 2's accept-ahead, a landing check of RX queue 2, a pause while the link retrains, a
   doorbell pushed into E1's L1 instead of polled.
-- [ ] More than two cards; a physical p300.
+- [ ] A ring of three or more real cards, and a physical p300: only the simulator has run more than two. `tt-dummy`
+  replays no trace of a ring.
+- [ ] Qwen4's stages cut by measured layer times: `partition_layers` is given equal ones, so the cut is by count. Two
+  cards first, where `slot_times` says what the halves lose.
+- [ ] Layouts no model has: Muse Glimmer in stages, or in stages of two shards (`ShardedGlimmer` holds every layer, and
+  its rings would be the stages' running state); Qwen4 in shards. Muse Glimmer has two key/value heads, so four shards
+  need a cache that two cards share.
+- [ ] One runner in place of `TracedGenerator`, `TracedPipeline` and `glimmer::traced::Traced`. They share their
+  traces' state, the kept conversations and the acceptance of guesses; what differs is how they schedule: Muse Glimmer
+  puts its slots in one pass, a pipeline one slot in each stage. Worth it with a third model that needs both.
 
 ## Training
 
@@ -226,8 +233,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 ## Code
 
-- [ ] **Losing knobs still in the code:** `TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, `dm::READ_FAST`
-  ([failed-approaches.md](../learnings/failed-approaches.md)). `TT_ROW_PRODUCTS`' comment says it was deleted.
 - [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
   `gather_rows` as they are touched.
@@ -241,8 +246,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 - [ ] `cargo xtask parity`: both stacks on one card, one table.
 - [ ] `cargo xtask conformance --silicon` does not check the card lock, as `silicon` and `bench` do.
-- [ ] `with_devices` and `with_mesh_device` open cards `0..n` whatever `--device` says. The lock guard refuses what it
-  knows.
 - [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
   say which commit, card and settings it was run with.
 - [ ] Plans that predict time better: matrix products beyond `matmul_dram_inner`, and the changes in `plan-misses.tsv`.

@@ -4,7 +4,7 @@
 reclaim `profile` firmware headroom (`dm_nc` has **184 B** free), and cut 5-25 minute warm server startups down to
 **60 s or less** via verified on-disk trace snapshots.
 
-This covers Phases 0 and 1. It runs **before** [configurable-multi-card.md](configurable-multi-card.md) and
+This covers Phases 0 and 1. It runs **before**
 [blackhole-native-ptq.md](blackhole-native-ptq.md), so architectural work lands on a stable two-card baseline with
 firmware room to spare.
 
@@ -58,8 +58,8 @@ PR `#279` (`serve/status`: `/health` while loading and cached prompt token count
 ### Step 2: Silicon-validate and merge `#262` and `#194`
 
 #### `#262` (`perf/startup-card-threads`)
-Per-card server threads in [mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs) are the direct precursor to the N-card
-thread pool in [configurable-multi-card.md](configurable-multi-card.md). It has only run on dummy cards so far.
+Per-card server threads in [mesh_group.rs](../../crates/burn-tt/src/mesh_group.rs) are what [mesh groups](../guide/multi-card.md#mesh-groups-a-device-a-card)
+run on. It has only run on dummy cards so far.
 
 1. Run the paired-card gates under the full-card lock:
    ```bash
@@ -73,7 +73,7 @@ thread pool in [configurable-multi-card.md](configurable-multi-card.md). It has 
 3. Merge once all gates and the server start pass with matching logits/tokens.
 
 #### `#194` (`fix/e1-receiver-hardening`)
-Hardens `eth_e1` before we add ring forwarding in [configurable-multi-card.md](configurable-multi-card.md).
+Hardens `eth_e1`.
 
 1. Run the full Ethernet and mesh silicon gates under `/mnt/nvme/tt-lock.sh all`:
    ```bash

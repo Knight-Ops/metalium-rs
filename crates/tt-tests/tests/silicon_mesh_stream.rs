@@ -72,7 +72,7 @@ fn chain_replays(
     cols: usize,
     replays: usize,
     seed: u64,
-) -> [Option<tt_kernels::link::StreamStats>; 2] {
+) -> Vec<Option<tt_kernels::link::StreamStats>> {
     assert!(chain % 2 == 0);
     let x = [fractions(seed, cols), fractions(seed + 1, cols)];
     let start: Vec<DramTensor> = (0..2)

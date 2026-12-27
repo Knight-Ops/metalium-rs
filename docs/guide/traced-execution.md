@@ -23,7 +23,7 @@ build costs and what it keeps on disk. Related:
 | A decoder with fixed shapes | `tt_models::generate::TracedGenerator` | `crates/tt-models/src/generate.rs` |
 | A training step | `burn_tt::TracedTrainingStep` | `crates/burn-tt/src/trace.rs` |
 | Part of a training step (backward here, update after an all-reduce) | `TracedInference::capture_training` | same |
-| Two cards, a layer pipeline | `burn_tt::mesh_pair::{PairTrace, PairStateTraces}`, `tt_models::pipeline` | `crates/burn-tt/src/mesh_pair.rs` |
+| Several cards, a layer pipeline | `burn_tt::mesh_group::{GroupTrace, GroupStateTraces}`, `tt_models::pipeline` | `crates/burn-tt/src/mesh_group.rs` |
 | No Burn | `Session::begin_trace`, `end_trace`, `replay` | `crates/tt-kernels/src/{session,trace}.rs` |
 
 ### Inference
@@ -239,8 +239,8 @@ Every traced generator can:
 | Generator | Kept as |
 |---|---|
 | One card (`TracedGenerator`) | one file |
-| Layer pipeline (`TracedPipeline`) | a file a card: the cards' traces do not wait for each other |
-| Tensor parallel by pair traces (Glimmer's `Traced`) | one file for both cards, with what each card's Ethernet tiles send; both halves are put back or neither is |
+| Layer pipeline (`TracedPipeline`) | a file a stage: the stages' traces do not wait for each other |
+| Tensor parallel by pair traces (Glimmer's `Traced`) | one file for its cards, with what each card's Ethernet tiles send; every card's part is put back or none is |
 
 The tensor-parallel device (`burn_tt::tp`, one Burn device on two cards) keeps none and says so.
 

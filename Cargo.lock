@@ -5379,6 +5379,8 @@ dependencies = [
  "toktrie_hf_tokenizers",
  "toml",
  "tower",
+ "tt-isa",
+ "tt-kmd",
  "tt-models",
 ]
 

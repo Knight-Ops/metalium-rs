@@ -924,7 +924,7 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
                  got {skip:#x}",
                 mover::error::RECORD_SEQ,
                 received + 1
-            )) && why.contains("its unit 0 not aborted"),
+            )) && why.contains("none of its units aborted"),
             "{why}"
         );
         let r = mesh.card(1).download(&got[1]).unwrap();
@@ -976,7 +976,7 @@ fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
                  {ahead:#x}",
                 mover::error::ACK_SEQ,
                 sender.sent
-            )) && why.contains("its unit 0 not aborted"),
+            )) && why.contains("none of its units aborted"),
             "{why}"
         );
         let r = mesh.card(0).download(&got[0]).unwrap();

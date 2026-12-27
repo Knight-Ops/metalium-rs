@@ -23,10 +23,8 @@ left to do.
 
 ### SmolLM2-1.7B, the test vehicle
 
-Its accuracy is settled: 24 of 96 matrices in BFP4 pass on card 0, none in BFP2
+Settled: 24 of 96 matrices in BFP4 pass on card 0 and take about 5% off a decode step, none passes in BFP2
 ([performance-log.md](../learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0)).
-
-- [ ] Time a decode step and a prefill of that mix against BFP8 alone, on card 0.
 
 ### Choosing the options for each model
 
