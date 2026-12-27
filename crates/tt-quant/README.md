@@ -1,0 +1,117 @@
+# tt-quant
+
+Offline post-training quantization into the block-float formats Blackhole unpacks (BFP8, BFP4, BFP2), and what each
+format costs a model. It runs on the host. **Development only** (`DEV_ONLY` in `xtask/src/ship.rs`).
+
+The result is an ordinary BF16 safetensors checkpoint whose matrices already lie on their formats' grids, and a
+`quant_manifest.json` that names each matrix's format (`tt_models::quant::QuantManifest`). BF16 holds every BFP8, BFP4
+and BFP2 value, so the usual loader packs the file without loss. Nothing is added at inference: no op, no firmware.
+
+## What the hardware fixes
+
+- **Sixteen consecutive outputs of one input channel share an exponent.** Weights are stored `[inputs, outputs]` and a
+  group is a face row. The calibration moment is over the inputs, so it weighs a whole group alike, and the best exponent
+  is a plain least-squares choice. Scaling an *input* channel (SmoothQuant) scales a group and its error together: it
+  changes nothing for a power of two and next to nothing otherwise. What helps is acting on the *outputs*.
+- **The packer truncates.** It rounds a weight to 7 magnitude bits, then drops the low ones: 3 stay for BFP4, 1 for BFP2.
+  Values already on the format's grid pack exactly, so the rounding is ours to choose.
+- **A BFP2 value is -1, 0 or 1** times its group's power of two, a BFP4 value -7 to 7.
+
+## Running it
+
+```bash
+cargo xtask fetch-weights --model smollm2-1.7b-instruct
+uv run crates/tt-quant/reference/calibration_set.py \
+    --tokenizer vendor/weights/smollm2-1.7b-instruct --out target/quant/smollm2-1.7b
+D=target/quant/smollm2-1.7b
+cargo run --release -p tt-quant -- quantize --data $D            # every matrix in every format: the bank
+cargo run --release -p tt-quant -- bench --data $D               # each format and method, by kind of matrix
+cargo run --release -p tt-quant -- solve --data $D               # each matrix's cost, and mixes from BFP8 to BFP2
+cargo run --release -p tt-quant -- export --data $D --target-gb 1.565 --out <dir>       # the mix of at most that size
+cargo run --release -p tt-quant -- bench --data $D --held-out 128 --checkpoint <dir>   # the result, by source of text
+TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device 0 \
+    --filter step475_quantized_checkpoint --include-ignored                            # on a card
+```
+
+`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct; another needs `Stages`
+(`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices inference fuses.
+
+| Command | What it does |
+|---|---|
+| `quantize` | Rounds each matrix to all three formats against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
+| `bench` | Holds one kind of matrix in one format, the rest as the performance contract does (BFP8 from the packer), and scores it against the F32 model. Compares `packer` (what storing a weight does by itself), `nearest` and `gptq` |
+| `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved |
+| `export` | Writes one of those mixes as a checkpoint |
+| `refine` | Quantizes one chosen mix again, with the options below, scores it and writes it |
+
+## How a matrix is rounded
+
+1. **`grid`**: the nearest values a group can hold, over the exponents worth trying.
+2. **`gptq`**: rows rounded one input at a time, the most active first, each one's target moved by the errors already
+   made, weighted by the inputs' second moment `X^T X`. No inverse is formed: with `X^T X = L L^T` the update is
+   `W_i - (1 / L_ii) sum_{j > i} L_ji E_j`.
+
+`refine` has three independent options on top. Each keeps inference as it is.
+
+| Option | What it does |
+|---|---|
+| (always) | Layers in order: a layer is calibrated on what the *quantized* layers before it give |
+| `--equalize` | Puts outputs of a size side by side: MLP neurons and each head's values reordered, `up`'s and `v`'s outputs scaled (and unscaled by `down`'s and `o`'s inputs), the residual stream's channels reordered everywhere. The model computes the same function (`src/equalize.rs`) |
+| `--align` | Fits each matrix to the *original* product from the quantized inputs, which undoes part of the error made before it (`src/refine.rs`) |
+| `--tune STEPS` | Moves a layer's rounding, and its norms' gains by up to 2%, down the gradient of the whole layer's error (`src/tune.rs`). The result is chosen on sequences the steps do not see, so no layer ends worse on them |
+
+**The mix decides, not these options.** SmolLM2-1.7B passes the performance contract's floors with 24 of its 96 matrices in
+BFP4 (1.560 GB of matrices against 1.812), on the host and on card 0. 36 fail, and so does any mix with BFP2:
+[performance-log.md](../../docs/learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0).
+
+None of the options is worth using on SmolLM2-1.7B. With every matrix in BFP4, plain GPTQ from the bank and in-order calibration
+score alike (KL 0.074); `--equalize` agrees on slightly more top-1 tokens (91.1% against 90.4%) at a higher KL (0.080), and
+unsettles each text's first position; `--align` is worse or level from one fold to the next; `--equalize --align` is far
+worse (0.25 to 0.30). `--tune` has not been compared. Another model may differ. The figures:
+[performance-log.md](../../docs/learnings/performance-log.md#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1).
+
+The per-layer error `refine` prints does not rank options: `--align` has half the error of plain in-order calibration in
+the first layers, and in the last, and a worse score.
+
+## On a card
+
+`refine --card 0`, run under `/mnt/nvme/tt-lock.sh 0`, computes the large products on a Blackhole and leaves the rounding,
+which is sequential and small, on the host. `src/card.rs` captures one trace a site and one for the step to the next
+layer, and writes each layer's weights over the last one's. The products must be traced: planned afresh each time they
+take over ten times as long. The moments use `MatmulMode::Accurate`, since a few
+positions with activations hundreds of times the others' (SmolLM2's layer 7 has one a sequence, with 98% of the energy)
+make a fast product's rounding larger than the damping. `step476_quantizer_products` holds them to the host's. A line
+"damped by ..." in the log means a moment was not positive as it should be: do not trust that layer.
+
+It writes the checkpoint (`--out`) and does not score it, so that the card is not held while the host does:
+`bench --checkpoint` scores it afterwards.
+
+## One run does not rank two options
+
+A few positions in ten thousand come out wholly wrong, and which ones do turns on next to nothing: over layers 0 and 1 of
+SmolLM2 (`--all bfp4 --align`, on the host) summing the calibration sequences in the reverse order moved the error by 8%,
+and leaving one of 192 out by up to 15%. Compare options over several `--fold`s, and a card's run with a host's likewise.
+
+## The text
+
+`reference/calibration_set.py` draws both sets from pinned public datasets and records nothing else; each set's SHA-256
+identifies it. Both hold prose, chat, short and longer Python, Rust files, Rust tasks, tool calls and worked mathematics.
+The calibration set leans to code and problem solving. The held-out set has equal shares and comes from other splits, so
+`bench --checkpoint` can show whether one kind of text suffers more. A set that shares 24 tokens in a row with the scored
+prompts is refused.
+
+Two scores are reported. The **prompt set** is the performance contract's gate
+([ADR 0008](../../docs/adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)); it has 232 positions,
+so one is worth 0.43 points and it cannot rank two good mixes. The **held-out set** ranks them, by the KL divergence of
+the next-token distribution. A text's first position is left out of it and shown in a column of its own (`first KL`): it
+predicts from one token, which no prompt asks for, and models keep very large activations there, which the last layer must
+cancel. With `--equalize` those positions alone, one in 255, took the mean KL from 0.087 to 0.187. Neither
+score says whether an answer is right.
+
+Matrices only are quantized in these scores: activations and the cache stay F32 on the host. The card gate covers both.
+
+## Sources
+
+A checkpoint's matrices may be F32, F16, BF16 or FP8. An FP8 matrix's scales are dropped with its codes. Open work, and
+the ideas not built (a low-rank correction beside a BFP2 matrix), are in the
+[plan](../../docs/plans/blackhole-native-ptq.md).

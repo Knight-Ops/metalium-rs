@@ -1424,9 +1424,11 @@ fn sim_chips_factory(
             indices: burn_tt::BufferId,
             values: burn_tt::BlockArg,
             column: bool,
+            repeats: tt_kernels::index::Repeats,
         ) -> Result<(), TtError> {
+            let s = &mut self.session;
             self.buffers
-                .scatter_rows_into(&mut self.session, table, indices, values, column)
+                .scatter_rows_into(s, table, indices, values, column, repeats)
         }
         fn scatter_row_segments_into(
             &mut self,
