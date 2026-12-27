@@ -7,8 +7,7 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
 **Dependencies.** Builds on:
 - [stabilize-and-startup.md](stabilize-and-startup.md) (Phases 0-1: `#264`, `#280`, `#281`, `#262`, `#194`, `#266`,
   `#268`, trace snapshots),
-- [configurable-multi-card.md](configurable-multi-card.md) (Phase 2: `LayoutSpec`, `mesh_group`, ring N-card,
-  `TracedRunner`, `Saved`, `DraftVerify`),
+- [multi-card.md](../guide/multi-card.md) (`LayoutSpec`, mesh groups, shards and stages),
 - [blackhole-native-ptq.md](blackhole-native-ptq.md) (Phase 3: `.ttq` mixed-precision checkpoints and optional BFP8 KV
   cache).
 
@@ -115,7 +114,7 @@ Follow [prefill.md](prefill.md) to close the remaining **171 ms** on 8,192-token
 No card time or feature work while the owner hold remains in effect. When un-held, it plugs directly into:
 - Phase 2: `pp=2` or `ShardedModel` (fixing replicated attention/KV without needing `TpEngine` bias/sink forms);
 - Phase 3: `.ttq` BFP4 PTQ (closing its 99.22% -> 92.19% 1-card RTN drop);
-- Phase 4: paged KV + `DraftVerify` for DSpark on-card verification + raising `tt-serve` defaults above 2,048 / 8-row
+- Phase 4: paged KV + DSpark verified on the card + raising `tt-serve` defaults above 2,048 / 8-row
   chunks.
 
 ### Step 5: Code hygiene (`tt-kernels` and `tt-isa`)

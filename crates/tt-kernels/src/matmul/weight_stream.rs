@@ -398,9 +398,9 @@ pub enum Feed {
 }
 
 /// What `[m, k, n]` tiles cut as `s` take on a card, us: a fit to cuts of Muse Glimmer 1.5's four
-/// chunk products (BF16 by BFP8, HiFi2, `docs/learnings/performance-log.md`, "Weight streaming").
-/// Within 6% of seven of the nine cuts of run `1798096133`, 9% and 15% under the other two; of
-/// eight products it was not fitted to (`1798117192`), within 8% of seven and 19% under one.
+/// chunk products (BF16 by BFP8, HiFi2; runs `1798327860` and `1798328108`,
+/// `docs/learnings/performance-log.md`, "A weight stream's sender"). Within 5% of fourteen cuts of
+/// three of them, and from 14% under to 7% over five of the smallest (`[30, 64, 208]`).
 fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     let k_part = kt.div_ceil(s.parts);
     let chunks = k_part.div_ceil(s.kq);
@@ -409,10 +409,10 @@ fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     // Every unit reads its strip before its first subblock ends: GDDR's rate.
     let load = (units * s.rows * k_part) as f64 * slots.a as f64 / 450e3;
     // A chunk: its kernel, or its sender's part, whichever is longer.
-    let kernel = 0.3 * s.kq as f64;
-    let send = 4.0 + 0.11 * s.kq as f64 * slots.b as f64 / 1152.0;
+    let kernel = 0.27 * s.kq as f64;
+    let send = 2.7 + 0.17 * s.kq as f64 * slots.b as f64 / 1152.0;
     // A subblock whose partial is both loaded and handed on.
-    let handed = if s.parts > 2 { 3.5 } else { 0.0 };
+    let handed = if s.parts > 2 { 1.0 } else { 0.0 };
     load + (subblocks + s.parts - 1) as f64 * (chunks as f64 * (kernel.max(send) + 0.1) + handed)
 }
 
@@ -445,7 +445,11 @@ pub(crate) fn choose(
         let Some(groups) = (1..=most.min(nt)).rev().find(|&g| even(nt, g)) else {
             continue;
         };
-        let least = if parts > 1 { 3 } else { 1 };
+        let least = match parts {
+            1 if nt.div_ceil(groups) <= WIDTH => 1,
+            1 => 2,
+            _ => 3,
+        };
         for chunks in least..=CHUNKS.min(k_part) {
             let s = Shape {
                 rows: ROWS,
@@ -526,6 +530,38 @@ fn refused<T>(why: impl std::fmt::Display) -> tensor::Result<T> {
     Err(TensorError::Shape(format!(
         "a weight-stream product: {why}"
     )))
+}
+
+/// The reads of `B`'s tiles `[k0..k0 + count, j0..j0 + cols]`, laid by column, into `at` a column
+/// after another: what a [`record::GATHER`] of them reads, as entries of a list. The mover takes
+/// some 0.4 us a read to walk that record by column, 3.3 a chunk of the 5.7 its sender has, and
+/// every unit of the group waits for its sender.
+fn column_reads(
+    b: &DramTensor,
+    (j0, cols, k0, count): (usize, usize, usize, usize),
+    at: u64,
+    slot: u64,
+) -> Vec<[u32; 8]> {
+    let nt = b.grid()[1];
+    let most = tt_isa::noc::niu::MAX_REQUEST_BYTES as usize / slot as usize;
+    let mut reads = Vec::new();
+    for j in 0..cols {
+        for k in (0..count).step_by(most) {
+            let from = b.placement.slot((k0 + k) * nt + j0 + j);
+            let n = most.min(count - k) as u64;
+            reads.push([
+                tt_isa::dm::op::READ,
+                from.channel().index() as u32,
+                (j + k / most) as u32 % 2,
+                from.offset() as u32,
+                (at + (j * count + k) as u64 * slot) as u32,
+                (n * slot) as u32,
+                0,
+                0,
+            ]);
+        }
+    }
+    reads
 }
 
 struct Place {
@@ -654,6 +690,8 @@ pub(crate) fn jobs(
         let chunks = part_of(0).len().div_ceil(s.kq);
         if (0..s.parts).any(|p| part_of(p).len().div_ceil(s.kq) != chunks)
             || (s.parts > 1 && chunks < 3)
+            // The packer runs two chunks ahead of NC, and a unit has one slot for its results.
+            || (subblocks > 1 && chunks < 2)
         {
             return refused(format!(
                 "{kt} K tiles in {} parts of {}-tile chunks",
@@ -785,7 +823,11 @@ pub(crate) fn jobs(
                                         use tt_isa::dataflow::Action;
                                         let of = geometry(c);
                                         read.push(transfer(Action::Reserve));
-                                        read.extend(gather(record::GATHER_A_RESIDENT, of, slot(c)));
+                                        read.extend(match b_by_column {
+                                            true => column_reads(b, of, slot(c), slots.b),
+                                            false => gather(record::GATHER_A_RESIDENT, of, slot(c))
+                                                .into(),
+                                        });
                                         read.push(transfer(Action::Push));
                                         write.push(transfer(Action::Wait));
                                         let frees = ((c / s.ring + 1) * readers) as u32;
@@ -1039,8 +1081,15 @@ mod tests {
     use tt_isa::dm::CREDIT_WORDS;
     use tt_isa::dram::Dram;
 
+    /// A product's jobs and its units' tiles.
+    type Built = (Vec<Job>, Vec<(u8, u8)>);
+
     /// `[m, k, n]` tiles cut as `s` on a card's columns, ten rows: the jobs and their tiles.
-    fn product([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> (Vec<Job>, Vec<(u8, u8)>) {
+    fn product(tiles: [usize; 3], s: Shape, feed: Feed) -> Built {
+        built(tiles, s, feed).unwrap()
+    }
+
+    fn built([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> tensor::Result<Built> {
         let mut alloc = DramAlloc::new(&Dram::FULL);
         let a = DramTensor::alloc_elem(&mut alloc, m * 32, k * 32, Elem::F32).unwrap();
         let b = DramTensor::alloc_elem(&mut alloc, k * 32, n * 32, Elem::F32).unwrap();
@@ -1058,9 +1107,8 @@ mod tests {
             feed,
             &tiles,
             None,
-        )
-        .unwrap();
-        (work.jobs, tiles)
+        )?;
+        Ok((work.jobs, tiles))
     }
 
     /// One unit: RISCV B's entries, each chunk's kernel as `(B's slot and what it must hold, the
@@ -1407,6 +1455,18 @@ mod tests {
             crate::l1::set_arena_end(before);
             println!("{chosen} of the sweep's shapes stream below {end:#x}");
             assert!(chosen > least, "{chosen}");
+        }
+    }
+
+    /// All of `K` in one chunk and several subblocks: each chunk ends a subblock, so the packer, two
+    /// chunks ahead of NC, would write a result over one not yet sent. One subblock has no next.
+    #[test]
+    fn several_subblocks_of_one_chunk_each_are_refused() {
+        for feed in [Feed::Own, Feed::Stream] {
+            for (n, kq, builds) in [(24, 3, true), (24, 9, false), (2 * WIDTH, 9, true)] {
+                let s = Shape { kq, ..CASES[0].1 };
+                assert_eq!(built([30, 9, n], s, feed).is_ok(), builds, "{n} {kq}");
+            }
         }
     }
 

@@ -239,8 +239,8 @@ Every traced generator can:
 | Generator | Kept as |
 |---|---|
 | One card (`TracedGenerator`) | one file |
-| Layer pipeline (`TracedPipeline`) | a file a card: the cards' traces do not wait for each other |
-| Tensor parallel by pair traces (Glimmer's `Traced`) | one file for both cards, with what each card's Ethernet tiles send; both halves are put back or neither is |
+| Layer pipeline (`TracedPipeline`) | a file a stage: the stages' traces do not wait for each other |
+| Tensor parallel by pair traces (Glimmer's `Traced`) | one file for its cards, with what each card's Ethernet tiles send; every card's part is put back or none is |
 
 The tensor-parallel device (`burn_tt::tp`, one Burn device on two cards) keeps none and says so.
 

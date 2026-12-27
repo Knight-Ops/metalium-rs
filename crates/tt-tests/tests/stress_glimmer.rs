@@ -20,8 +20,9 @@ use tt_models::generate::{Draws, Sampler};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
+use tt_models::parallel::RingLink;
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
 const CHUNK: usize = 960;
@@ -146,7 +147,7 @@ fn both_halves_on_two_cards() {
             &weights,
             &card_storage(),
             &devices,
-            Arc::new(Ethernet),
+            Arc::new(RingLink),
         ));
     });
 }

@@ -26,11 +26,17 @@ serves a model better.
 
 `tt-serve` picks a model's split by default ([tt-serve](../../crates/tt-serve/README.md)):
 
-| `--topology` | Meaning | Served so |
+| `--layout` | Meaning | Served so |
 |---|---|---|
 | `0` | one card | the default of SmolLM2 and Qwen3.5; Inkling with `--experts bfp4` |
 | `tp:0,1` | two cards computing as one | Muse Glimmer (its only form, as two shards); Inkling with BFP8 experts (its default format, so give it this) |
-| `pipeline:0,1` | a layer pipeline | Qwen4 (its only form) |
+| `pipeline:0,1` | a layer pipeline | Qwen4 (its only form, over two to four cards) |
+
+`--layout` takes a `LayoutSpec` ([mesh groups](#mesh-groups-a-device-a-card)): any cards, in the order they are to
+have. What a model is served in is one row of `Model::layouts` (`crates/tt-serve/src/models.rs`): its shards, its
+stages and what its weights take. Any other layout, and one whose weights leave a card no room for a cache, is
+refused before a card is opened, with the model's default named. More than two cards have run on the simulator only:
+no such host has served a model.
 
 ## Tensor parallelism
 
@@ -113,9 +119,10 @@ their own card as on a card alone. In addition:
   the mesh's cards;
 - `send_into`: from cards to their neighbours, one way, into existing F32 buffers, finished when it returns. Sends
   between different pairs of cards are one exchange;
-- `GroupTrace`: all the cards' work with its exchanges, one trace a card, replayed together; `GroupStateTraces` keeps
-  several over one state (KV caches);
+- `GroupTrace`: the work of all the mesh's cards or of some, with their exchanges, one trace a card, replayed together;
+  `GroupStateTraces` keeps several over one state (KV caches). While one is captured, only its own cards may exchange;
 - `run_slot`: a trace of each card alone, or of some of the cards, replayed at the same time;
+- `run_groups`: several `GroupTrace`s replayed at the same time, each of cards of its own: stages of several shards;
 - `Ethernet`: the transport for `burn_tt::distributed`, over any such group.
 
 `burn_tt::mesh_pair` is the same for two cards, its arguments and results as arrays (`exchange`, `exchange_many`,
@@ -133,9 +140,20 @@ what its cards do not make. Every other stage numbers its shards backwards, so t
 its neighbour: two shards by two stages are cards 0 and 1, then 3 and 2. More than two stages of several shards, or
 three shards or more by several stages, have hops that are not between neighbours, and are refused.
 
-**Two shards.** `ShardedGlimmer` (`crates/tt-models/src/glimmer/`) holds one shard a device and calls a `Link` for each
-sum of parts. The link is the cards' Ethernet; `SameDevice` and `Echo` run the same code on one device, for tests. It
-suits a model whose split the engine has no forms for.
+### Shards and stages
+
+`tt_models::parallel` has what a model dealt over cards needs, whichever model it is:
+
+- **`Link`**: every shard gets every shard's part of a sum or a row, in shard order. `RingLink` is the cards' Ethernet,
+  for any number of shards that are each a neighbour of the one before; `SameDevice` and `Echo` run the same code on one
+  device, for tests and for timing one shard's work.
+- **`ShardSpec`** gives a shard its equal share of a width; **`StageSpec`** a stage its layers and whether the
+  embedding and the head are there. **`partition_layers`** cuts layers into stages so that the slowest is as fast as can
+  be, from what each layer and each end takes.
+- **`StateTraces`**: traces over one cache, on one card or on each shard's.
+
+`ShardedGlimmer` (`crates/tt-models/src/glimmer/`) is a model written this way: one shard a device, a `Link` for each
+sum of parts. It suits a model whose split the engine has no forms for.
 
 ## Layer pipeline
 
@@ -150,6 +168,12 @@ suits a model whose split the engine has no forms for.
   one stage is the whole model on one card. Every stage's hop to the next is in one eager `send_into` between two slots,
   all cards idle, straight into the next stage's captured input; it is in no trace. A prompt of `n` chunks over `s`
   stages takes `n + s - 1` slots.
+- **Stages of shards.** A model whose stages are each dealt over several cards implements `ShardedDecoder`: the same
+  passes, with what they take and leave by shard, and a cache a shard. Every shard leaves the whole streams, equal bit
+  for bit, and shard `r` hands them to shard `r` of the next stage; the first shard's logits are read. A
+  `StagedDecoder` is a stage of one shard. The cards are given a stage's shards after another's, in the order
+  `LayoutSpec::stage_cards` has them. No model is served so: `step479_many_stages` holds a small decoder in two and four
+  shards, and in two stages of two, to one card's bits on four simulated chips.
 - **What a slot loses** is the difference between its stages plus the hop: `slot_times` reports both. Balance the cut by
   time, not by layer count.
 - **Host work for a chunk** (Qwen4's n-gram rows) is made on a second thread during the slot before it. Made between
