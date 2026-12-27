@@ -5,7 +5,7 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
 `tt-kernels`.
 
 **Dependencies.** Builds on:
-- [stabilize-and-startup.md](stabilize-and-startup.md) (Phases 0-1: `#264`, `#280`, `#281`, `#262`, `#194`, `#266`,
+- [stabilize-and-startup.md](stabilize-and-startup.md) (Phases 0-1: `#264`, `#280`, `#281`, `#262`, `#266`,
   `#268`, trace snapshots),
 - [multi-card.md](../guide/multi-card.md) (`LayoutSpec`, mesh groups, shards and stages),
 - [blackhole-native-ptq.md](blackhole-native-ptq.md) (Phase 3: `.ttq` mixed-precision checkpoints and optional BFP8 KV

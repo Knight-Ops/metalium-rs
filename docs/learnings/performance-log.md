@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
 | [A weight stream's sender does not wait for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1) | 2026-12-27 | `gate\|up` 1,378 -> 1,282 us, `down` 824 -> 738, bit for bit; Muse Glimmer's chunk of 960 314.7 -> 305.6 ms |
 | [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
@@ -362,6 +363,42 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Checking every record's number on a link costs Muse Glimmer nothing (2026-12-27, cards 0 and 1)
+
+Every session numbers its transfers from a random start, and E1 takes only the record or acknowledgement that is next
+([multi-card.md](../guide/multi-card.md)). Main against that, B A A B, release. Exchanges are F32, traced, both cards sending, medians
+in us; `[1, n]` rows are links of one chain with nothing between them.
+
+| exchange | main (`1798370505`, `1798370546`) | checked (`1798370519`, `1798370532`) |
+|---|--:|--:|
+| 4 KiB | 3.92, 3.93 | 3.92, 3.98 |
+| **16 KiB** | **5.47, 5.49** | **8.05, 8.05** |
+| **32 KiB** | **8.05, 8.04** | **10.20, 10.29** |
+| 64 KiB | 9.12, 9.12 | 9.16, 9.16 |
+| 128 KiB | 13.41, 13.40 | 13.36, 13.36 |
+| 256 KiB | 17.26, 17.28 | 17.27, 17.25 |
+| 1.6 MiB | 66.2, 71.8 | 70.2, 69.6 |
+| 6.1 MiB | 193.9, 197.9 | 194.1, 193.2 |
+| 12.2 MiB | 367.5, 371.9 | 362.5, 362.9 |
+
+| Muse Glimmer, 52 layers, performance contract | main (`1798352035`, `1798362446`) | checked (`1798352515`, `1798362266`) |
+|---|--:|--:|
+| a chunk of 960 rows | 319.8 ms | 318.3 ms |
+| a round of 8 tokens a slot, greedy | 78.33 ms | 78.30 ms |
+| the same, every slot sampled | 83.65 ms | 83.65 ms |
+
+Means of two runs. The model ran before main's mesh became a ring (#310 to #315); the E1 firmware is the same since, and the exchanges
+above are from after it.
+
+- **16 and 32 KiB follow the benchmark's rhythm, not the checks' cost.** A chain at these sizes settles into one of two periods. Main's own
+  image with its window loop laid out together and no check in it takes the slow one, too: 8.10 and 8.12 us at 16 KiB, 10.42 and 10.34 at
+  32 (`1798345550`, `1798345591`). Leaving out either half of the checks did not bring the fast one back (`1798341565` to `1798341606`).
+  What sets the period is not known. **Glimmer does not test this size**: a row of its hidden state is 104 tiles, so its exchanges are
+  larger. Work that waits on one exchange of 16 or 32 KiB after another could lose up to 2.6 us on each.
+- **A window's place by mask, not by remainder.** Numbers from a random start are large, and a remainder of a large number is slow on E1:
+  with `%`, 64 KiB took 9.55-9.60 us and 6.1 MiB 207.7-210.1 (`1798341523`, `1798341648`), with the mask 9.12-9.16 and 193.5-193.9
+  (`1798345522`, `1798345619`).
 
 ## The mover without its opt-in fast read path (2026-12-27, card 0)
 
