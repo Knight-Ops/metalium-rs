@@ -3130,6 +3130,71 @@ fn lead_with(seg: &mut Segment, entry: [u32; 8]) -> bool {
     true
 }
 
+/// A list's transfer credits of `action` (`tile_op::multicast::transfer`).
+fn transfer_credits(entries: &[[u32; 8]], action: tt_isa::dataflow::Action) -> usize {
+    let credit = crate::tile_op::multicast::transfer(action);
+    entries.iter().filter(|e| **e == credit).count()
+}
+
+type Footprint = Option<Vec<std::ops::Range<u64>>>;
+
+/// What a streamed batch's lists touch in L1, for whether its gather may run before an earlier
+/// batch's scatter is over.
+///
+/// A multicast sender's scatter starts with what it sends ahead of its results, up to its last
+/// transfer pop, and sends it from the slots a later gather refills. The scatter as a whole is over
+/// only once that batch's results are packed and written, long after the sends. But a gather's reads
+/// that follow a transfer reserve run only once the transfer that many before it was popped, which
+/// NC does with its writes acknowledged: those sends need no other wait.
+struct BatchTouch {
+    /// The gather's reads before its first transfer reserve, all of them where it has none, and
+    /// after it.
+    gather: [Footprint; 2],
+    /// The scatter's sends ahead, and the rest.
+    scatter: [Footprint; 2],
+    /// The transfers popped before the gather's first transfer reserve passes.
+    popped: usize,
+    /// The transfers up to this batch's last.
+    sent: usize,
+}
+
+impl BatchTouch {
+    /// Of a batch's lists, `None` where nothing asks what it touches, after `reserved` transfer
+    /// reserves and `sent` pops in the batches before it.
+    fn of(
+        gather: Option<&Vec<[u32; 8]>>,
+        scatter: Option<&Vec<[u32; 8]>>,
+        (reserved, sent): (usize, usize),
+    ) -> Self {
+        use crate::tile_op::multicast::{is_transfer_pop, transfer};
+        let reserve = transfer(tt_isa::dataflow::Action::Reserve);
+        let first = gather.and_then(|g| g.iter().position(|e| *e == reserve));
+        let ahead = |s: &[[u32; 8]]| s.iter().rposition(is_transfer_pop).map_or(0, |p| p + 1);
+        let split = |list: Option<&Vec<[u32; 8]>>, at: usize, gather: bool| {
+            list.map_or([None, None], |l| {
+                [&l[..at], &l[at..]].map(|part| l1_footprint(part, gather))
+            })
+        };
+        Self {
+            gather: split(gather, first.or(gather.map(Vec::len)).unwrap_or(0), true),
+            scatter: split(scatter, scatter.map_or(0, |s| ahead(s)), false),
+            popped: first.map_or(0, |_| (reserved + 1).saturating_sub(reserve[3] as usize)),
+            sent: sent + scatter.map_or(0, |s| transfer_credits(s, tt_isa::dataflow::Action::Pop)),
+        }
+    }
+
+    /// Whether this batch's gather must wait until NC has finished with `earlier`.
+    fn waits_for(&self, earlier: &Self) -> bool {
+        let [before, after] = &self.gather;
+        let [ahead, results] = &earlier.scatter;
+        let guarded = earlier.sent <= self.popped;
+        footprints_meet(before, results)
+            || footprints_meet(after, results)
+            || footprints_meet(before, ahead)
+            || (!guarded && footprints_meet(after, ahead))
+    }
+}
+
 /// A unit's steps as ownership regions and control lists, for a program cache
 /// of `cache` bytes (`Session::limit_program_cache`).
 fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, TensorError> {
@@ -3207,20 +3272,18 @@ fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, Tens
         // scatter at least `depth` batches before the end: a region of
         // `depth` batches or fewer (one block per unit, often) needs none.
         let batches = blocks.len();
-        let footprints: Vec<_> = blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| {
-                (
-                    (index >= depth)
-                        .then(|| l1_footprint(&block.gather.1, true))
-                        .flatten(),
-                    (index + depth < batches)
-                        .then(|| l1_footprint(&block.scatter.1, false))
-                        .flatten(),
-                )
-            })
-            .collect();
+        let mut touched = Vec::with_capacity(batches);
+        let (mut reserved, mut sent) = (0, 0);
+        for (index, block) in blocks.iter().enumerate() {
+            let batch = BatchTouch::of(
+                (index >= depth).then_some(&block.gather.1),
+                (index + depth < batches).then_some(&block.scatter.1),
+                (reserved, sent),
+            );
+            reserved += transfer_credits(&block.gather.1, Action::Reserve);
+            sent += transfer_credits(&block.scatter.1, Action::Pop);
+            touched.push(batch);
+        }
         for (index, block) in blocks.into_iter().enumerate() {
             if segment.what.is_empty() {
                 segment.what = block.gather.0;
@@ -3238,11 +3301,12 @@ fn streaming_segments(steps: Vec<Step>, cache: u64) -> Result<Vec<Segment>, Tens
             // -- NC may lag `2 * depth - 1` behind, by the output credits --
             // must also be released if this gather lands on what its scatter
             // reads, as an unknown footprint is taken to. Disjoint, the gather
-            // overlaps NC's writes.
+            // overlaps NC's writes. What a multicast sender's batch sends ahead of its
+            // results, the transfer stream's reserve may already guard ([`BatchTouch`]).
             let reuse = (index + 1).saturating_sub(depth);
             let released = ((index + 1).saturating_sub(2 * depth)..reuse)
                 .rev()
-                .find(|&k| footprints_meet(&footprints[index].0, &footprints[k].1))
+                .find(|&k| touched[index].waits_for(&touched[k]))
                 .map_or(0, |k| k + 1);
             if released > 0 {
                 reader.push([op::RELEASED, released as u32, 0, 0, 0, 0, 0, 0]);
@@ -21634,6 +21698,106 @@ mod tests {
             assert_eq!(regions[0].kernel_roles.len(), super::GROUP_MAX);
             assert_eq!(regions[1].kernel_roles.len(), 3);
         }
+    }
+
+    /// A multicast sender's gather refills the slot it sent an earlier strip from once that send is
+    /// popped, not once the batch it went ahead of is written out. Where fewer transfers are popped
+    /// by then, where the refill comes before the reserve, and where it lands on the results, it
+    /// waits for the batch.
+    #[test]
+    fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
+        use crate::tile_op::multicast::transfer;
+        use tt_isa::dataflow::Action;
+        const RESULTS: u32 = 0x5_0000;
+        let slot = |c: u32| 0x2_0000 + c % 3 * 0x1_0000;
+        let read = |to: u32| [op::READ, 0, 0, 0, to, 4096, 0, 0];
+        let corners = tt_isa::dm::mcast_corners((1, 2), (2, 3));
+        // Batch `c` sends strip `c + 1`, the first one strip 0 too, from a ring of three slots.
+        let waits = |refill: &dyn Fn(u32) -> Vec<[u32; 8]>, first: std::ops::Range<u32>| {
+            let mut steps = Vec::new();
+            for c in 0..6u32 {
+                let strips = if c == 0 { first.clone() } else { c + 1..c + 2 };
+                let mut scatter = Vec::new();
+                for s in strips.clone() {
+                    scatter.push(transfer(Action::Wait));
+                    let at = slot(s);
+                    scatter.push([op::WRITE_L1_MCAST, corners, 0, at, at, 4096, 0, 0]);
+                    scatter.push(transfer(Action::Pop));
+                }
+                scatter.push([op::WRITE, 0, 0, 0, RESULTS, 4096, 0, 0]);
+                steps.extend([
+                    Step::List {
+                        what: "gather",
+                        entries: strips.flat_map(refill).collect(),
+                    },
+                    Step::Kernel {
+                        roles: Arc::new([Vec::new(), Vec::new(), Vec::new()]),
+                        init: Vec::new(),
+                        mop: Box::new([None; 3]),
+                        loops: Default::default(),
+                        half: Some((c % 2) as u8),
+                    },
+                    Step::List {
+                        what: "scatter",
+                        entries: scatter,
+                    },
+                ]);
+            }
+            let regions = streaming_segments(steps, tt_isa::l1::PROGRAM_CACHE.len()).unwrap();
+            assert_eq!(regions.len(), 1);
+            let released = regions[0].entries.iter();
+            let released = released.filter(|e| e[0] == op::RELEASED && e[2] == 0);
+            released.map(|e| e[1]).collect::<Vec<u32>>()
+        };
+        let guarded = |s: u32| {
+            let [reserve, push] = [Action::Reserve, Action::Push].map(transfer);
+            vec![reserve, read(slot(s)), push]
+        };
+        assert_eq!(waits(&guarded, 0..2), [0u32; 0]);
+        // Controls. Batch 2's strip 3 refills strip 0's slot, sent with batch 0, and so on.
+        let early = |s: u32| {
+            let [reserve, push] = [Action::Reserve, Action::Push].map(transfer);
+            vec![read(slot(s)), reserve, push]
+        };
+        assert_eq!(waits(&early, 0..2), [1, 1, 2, 3]);
+        let onto_results = |s: u32| {
+            let mut list = guarded(s);
+            list.insert(2, read(RESULTS));
+            list
+        };
+        assert_eq!(waits(&onto_results, 0..2), [1, 2, 3, 4]);
+    }
+
+    /// A strip refilled from the slot of the one just before it, whose send the reserve does not
+    /// guard: the transfer stream is two deep.
+    #[test]
+    fn a_reserve_guards_only_the_sends_popped_before_it() {
+        use crate::tile_op::multicast::transfer;
+        use tt_isa::dataflow::Action;
+        let gather = vec![
+            transfer(Action::Reserve),
+            [op::READ, 0, 0, 0, 0x2_0000, 4096, 0, 0],
+        ];
+        let corners = tt_isa::dm::mcast_corners((1, 2), (2, 3));
+        let scatter = vec![
+            transfer(Action::Wait),
+            [
+                op::WRITE_L1_MCAST,
+                corners,
+                0,
+                0x2_0000,
+                0x2_0000,
+                4096,
+                0,
+                0,
+            ],
+            transfer(Action::Pop),
+        ];
+        // Batches of one transfer each: batch `k`, after `k` reserves and `k` pops.
+        let batch = |k| super::BatchTouch::of(Some(&gather), Some(&scatter), (k, k));
+        assert!(!batch(2).waits_for(&batch(0)));
+        assert!(batch(2).waits_for(&batch(1)));
+        assert!(batch(1).waits_for(&batch(0)));
     }
 
     /// A gather that cannot land on what an older batch's scatter reads waits

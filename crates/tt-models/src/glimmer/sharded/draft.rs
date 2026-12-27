@@ -22,10 +22,11 @@ use burn_tt::{BoundedBias, BoundedKeys};
 
 use super::super::dflash::DFlashConfig;
 use super::{
-    bounded, cast, product, product_as, share, split, swiglu, Index, Pass, ScaledNorm,
-    ShardedCache, ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
+    bounded, cast, product, product_as, split, swiglu, Index, Pass, ScaledNorm, ShardedCache,
+    ShardedGlimmer, Storage, Weights, STEP_ROWS, TILE_ROWS,
 };
 use crate::generate::{float_input, input, TracedBackend};
+use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
 /// A shard's storage of the matrices named, side by side, of the input rows given.
@@ -238,7 +239,7 @@ impl<B: Backend> Conv<B> {
 impl<B: Backend> DraftShard<B> {
     fn new(
         cfg: &DFlashConfig,
-        [i, n]: [usize; 2],
+        shard: ShardSpec,
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
         device: &B::Device,
@@ -254,8 +255,8 @@ impl<B: Backend> DraftShard<B> {
             let gains = weights.vector(name).into_iter();
             gains.map(|g| g * (d as f32).powf(-0.5)).collect()
         };
-        let (q, kv) = (share(cfg.heads * d, i, n), share(cfg.kv_heads * d, i, n));
-        let ff = share(cfg.ff, i, n);
+        let (q, kv) = (shard.share(cfg.heads * d), shard.share(cfg.kv_heads * d));
+        let ff = shard.share(cfg.ff);
         let layers = (0..cfg.layers).map(|l| {
             let at = |name: &str| format!("layers.{l}.{name}");
             let conv = |name: &str| Conv::new(&at(name), cfg, weights, &matrix, device);
@@ -296,7 +297,7 @@ impl<B: Backend> DraftShard<B> {
             )
         };
         Self {
-            fc: matrix(&[("fc", share(h, i, n))], 0..cfg.taps.len() * h),
+            fc: matrix(&[("fc", shard.share(h))], 0..cfg.taps.len() * h),
             context_norm: norm("hidden_norm"),
             layers: layers.collect(),
             norm: norm("norm"),
@@ -306,7 +307,7 @@ impl<B: Backend> DraftShard<B> {
                 0..h,
             ),
             starts: {
-                let first = (i * cfg.vocab / n) as f32;
+                let first = shard.share(cfg.vocab).start as f32;
                 let row = [0.0, first].map(|x| vec![x; cfg.candidates]).concat();
                 let row = TensorData::new(row, [1, 2 * cfg.candidates]);
                 Tensor::from_data(row, (device, DType::F32))
@@ -439,7 +440,10 @@ impl<B: Backend> ShardedGlimmer<B> {
             "{config:?} over {of} shards of {} layers",
             self.depth()
         );
-        let shard = |(i, device)| DraftShard::new(config, [i, of], weights, storage, device);
+        let shard = |(rank, device)| {
+            let shard = ShardSpec { rank, world: of };
+            DraftShard::new(config, shard, weights, storage, device)
+        };
         let devices = self.devices();
         self.draft = Some(ShardedDraft {
             config: *config,
