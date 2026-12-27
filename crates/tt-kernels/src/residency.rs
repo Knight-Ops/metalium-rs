@@ -1079,8 +1079,8 @@ impl Graph {
     }
 
     /// [`Graph::from_capture`] with each list read ahead charged to the op it reads for
-    /// ([`crate::trace::OpRecord::ahead`]), not to the op whose entries it was moved among (an idle
-    /// unit's `PREFETCH` list moved before its anchor's barrier, `Session::set_idle_ahead_early`): an
+    /// ([`crate::trace::OpRecord::ahead`]), not to the op whose entries it was moved among
+    /// (a busy unit's list moved back, `Session::set_busy_prefetch`): an
     /// op's own tensors, as the L2 graph names them ([`crate::graph::check_against`]) and the profile
     /// mode counts their bytes. The residency plan keeps the stream's order ([`Graph::from_capture`]).
     pub(crate) fn from_capture_by_owner(c: &Capture, allocs: &[Placement]) -> Graph {

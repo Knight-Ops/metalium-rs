@@ -22,8 +22,7 @@ close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps,
   Glimmer weight loading finishes reading all shards even after `SIGTERM`.
 - **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md));
   Glimmer exchanges are F32 (~4 ms/step above BFP8).
-- **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB); four retired knobs
-  remain in code (`TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, `dm::READ_FAST`).
+- **Code hygiene.** [session.rs](../../crates/tt-kernels/src/session.rs) is ~21k LOC (939 KB).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
 ## Implementation steps
@@ -128,12 +127,7 @@ No card time or feature work while the owner hold remains in effect. When un-hel
    - `session/trace_ops.rs`
    - `session/transfers.rs`
    Verify with `TT_PROBE_TRACE_DIGEST=1` that trace digests are byte-identical before and after every move.
-2. **Delete retired losing knobs** still in code ([failed-approaches.md](../learnings/failed-approaches.md)):
-   - `TT_FOLLOW_RUNS`
-   - `TT_BF16_PLANS`
-   - `TT_IDLE_AHEAD_EARLY`
-   - `dm::READ_FAST`
-   Also fix the stale comment on `TT_ROW_PRODUCTS` and the misattached doc comments in `inkling.rs`, `moe.rs`, and
+2. Fix the misattached doc comments in `inkling.rs`, `moe.rs`, and
    `qwen4/model.rs`.
 
 ## Done when
@@ -147,4 +141,4 @@ No card time or feature work while the owner hold remains in effect. When un-hel
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
 - [ ] BFP8 exchanges of Glimmer's are either kept (with measured win + passing ADR 0008
   floors) or logged in [failed-approaches.md](../learnings/failed-approaches.md) and removed.
-- [ ] `session.rs` is split into submodules with identical trace digests, and all four dead knobs are deleted.
+- [ ] `session.rs` is split into submodules with identical trace digests.
