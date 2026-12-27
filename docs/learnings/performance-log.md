@@ -490,6 +490,9 @@ release, one run an arm; the exchanges F32, traced, both cards sending.
   an early signal. Broken firmware now fails: a slot sent to before it is written out in `step290_eth_queue`, and data sent before its
   reads landed in `silicon_tp_gather::exchanges_are_read_as_they_land` (`1798316524`). A signal before the writes are acknowledged was not
   caught in 560 exchanges: the write arrives before the reader's request. Nothing orders the two, so the wait stays, ungated.
+- **A mesh that may be a ring costs a pair nothing.** `Mesh` holding a lane a direction in place of two fixed senders, main, ring, ring,
+  main (`1798332819`, `1798332833`, `1798332847`, `1798332861`): a chained exchange of 64 KiB 9.03 -> 9.05 us, of 256 KiB 17.26 -> 17.29,
+  12.8 MB each way 373.1 -> 371.2 us; over `silicon_bench_mesh_exchange`'s 176 medians the middle change is 0.0%.
 
 ## A trace keeps the list that puts its first programs back (2026-12-26, cards 0 and 1)
 

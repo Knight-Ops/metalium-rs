@@ -1,8 +1,9 @@
 # Two cards
 
 How this stack computes on two Blackhole cards joined by Ethernet: which way to split the work, how a model opts in,
-what the link layer guarantees, and the rules that keep both cards from hanging or reading wrong bits. Everything here
-is for exactly **two** cards; only `Topology::Cards` and the host-staged all-reduce take more.
+what the link layer guarantees, and the rules that keep both cards from hanging or reading wrong bits. Every split here
+is for exactly **two** cards; only the link layer's [ring](#two-cards-or-a-ring), `Topology::Cards` and the host-staged
+all-reduce take more.
 
 Tensor parallelism is the long-term direction for models past one card: do not delete its code, even where a pipeline
 serves a model better.
@@ -194,7 +195,7 @@ Rules for a training loop:
 | E1 firmware | `crates/tt-firmware/src/bin/eth_e1.rs` | moves data on RISC-V E1 of an Ethernet tile |
 | Protocol | `tt_isa::eth::mover` | mailbox, queue mode, ring mode, error codes |
 | Link | `tt_kernels::link` | discovers cabled tiles (`discover`), starts and parks movers, loads lists |
-| Mesh | `tt_kernels::mesh::Mesh` | two sessions and two links; exchanges, traces, failure handling |
+| Mesh | `tt_kernels::mesh::Mesh` | a session a card and a link each way between neighbours; exchanges, traces, failure handling |
 
 E1 pulls data over the NoC into its L1, sends it by TT-link (at most 128 KiB a transfer), and the receiving E1 writes it
 out and acknowledges. Our cards have two links. Card 0 sends on the first and card 1 on the second, so each E1 only
@@ -214,9 +215,26 @@ and a transfer is read while others are on the wire or being written.
   which cost Muse Glimmer's drafting round 4.5 ms when it happened.
 - The host sets the first transfer's number (`queue::ISSUED`, `mover::RECEIVED`); slots follow from the number.
 
+### Two cards, or a ring
+
+`Mesh::new` joins two cards. `Mesh::new_ring` joins the cards of a `RingTopology`: a pair, or three or more in a closed
+ring, each a neighbour of the one named after it.
+
+- **Two links between neighbours**, one each way. `RingTopology::discover` reads them from the cards and refuses a ring
+  that lacks one (`MeshError::Topology`), naming every such hop, and the order that would work if there is one.
+- **A tile a neighbour.** The words an exchange counts on are fixed ones, so a card's second neighbour's are on its
+  unit 1: a card between two others needs two tiles.
+- `Mesh::move_into` copies tensors from any cards to their neighbours in one op a card. A card two hops away is
+  refused: nothing routes past a neighbour.
+- `Mesh::all_gather(group, parts)` gives every card of the group every part. Parts travel both ways at once, so a whole
+  ring of `n` takes `n / 2` exchanges and a line of `n` (part of a ring, or a pair) `n - 1`.
+- An all-reduce is that gather and a sum in the group's order on each card, as `burn_tt::distributed` does it.
+
+This has run on ttsim's four chips and, with two cards, on cards. No larger ring of cards has been run.
+
 ### An exchange
 
-`Mesh::exchange` and its forms (`_into`, `_many`, `_many_into`) enqueue one op on unit 0 of each card:
+`Mesh::exchange` and its forms (`_into`, `_many`, `_many_into`) enqueue one op on unit 0 of each card of a pair:
 
 1. `CREDIT` the doorbell word `BELL`. The op follows the producer's barrier, so the data is in GDDR. E1 reads the word
    over the NoC and starts sending.
@@ -250,7 +268,9 @@ uses the ring.
   while this card still runs the ops before its half; a sent buffer is read by E1 after this card's op has passed.
   So a landing buffer takes fresh slots or an earlier landing buffer's, never slots another tensor of this card used,
   and a landing or sent buffer freed after exchange `f` is reused from exchange `f + 2`. `Session::landing` and
-  `TpEngine`'s reserve implement this. Breaking it gives wrong bits that depend on timing.
+  `TpEngine`'s reserve implement this. Breaking it gives wrong bits that depend on timing. A card with two neighbours
+  counts each one's exchanges apart, and a part it passed on is the first neighbour's to write again only once the
+  second has it.
 - **`Mesh::settle` before freeing a tensor sent eagerly.**
 - **The exchange op is a dependency on every unit.** The trace's barrier pruning keeps the barriers around it
   (`tt_kernels::barriers`, credit words `BELL` and `ARRIVED`): the bell must follow all writers, and readers must
@@ -270,6 +290,7 @@ duplicate. The command checks all four ends and resets again if one is out of st
 
 | Symptom | Meaning | Do |
 |---|---|---|
+| `no ring: cards A and B have N of the 2 links ...` | a cable is missing or down, or the cards are named out of order | name them in the order given, if one is; else check the cable, then `card-reset` |
 | `N of 2 links ... up after 10 s` | base firmware reports a link down | `card-reset` |
 | `MeshError::LinkProof` when a mesh opens | a payload or its acknowledgement did not cross within 250 ms; the message names the link and direction | `card-reset` |
 | `the E1 mover gave up with code N (NAME)` | a bounded wait in E1 ended: `NOC`, `NOC_CMD` (a request not completed or not taken), `LINK` (TX queue busy), `NOC_INHERITED` (left by an earlier image) | `card-reset` before any other Ethernet use |
@@ -302,7 +323,8 @@ numbers or the Ethernet tiles' NIU counters ([divergence log](../learnings/ttsim
 are forged there and proved on cards.
 
 **Helpers** in `tt_tests::burn_device`: `with_mesh_pair` (a pair), `with_devices` (one device a chip),
-`with_mesh_device` (`Topology::Cards`). On silicon they open cards `0..n` whatever `--device` says.
+`with_mesh_device` (`Topology::Cards`). On silicon a test of several cards opens the first ones, or those
+`TT_SILICON_CARDS` names (`2,3`), whatever `--device` says; a test of one opens `--device`'s.
 
 **Cards.** Take both cards' lock; under one card's lock the runner refuses a test that opens two.
 
@@ -318,6 +340,7 @@ Use `--device 0`: `--device all` runs the same two-card test once a card.
 | E1 queue, ring, pushes from a Tensix | `step290_eth_queue`, `step298_eth_ring`, `step297_eth_push`; `silicon_probe_eth_hang` (stress) |
 | Bring-up proof | `step396_link_bringup`, `silicon_link_bringup` |
 | Exchanges, traces, streamed lists | `step291_mesh_gather`, `silicon_tp_gather`, `silicon_mesh_stream` |
+| A ring of four | `step477_ring_mesh` (simulator) |
 | Tensor-parallel engine | `step292_tp_engine`, `step299_column_views`, `silicon_tp_decode` |
 | Dealt experts | `step302_tp_experts`, `silicon_tp_inkling`, `silicon_tp_qwen4` |
 | Pipeline | `step388_layer_pipeline`, `silicon_pipeline_qwen4` |

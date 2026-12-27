@@ -156,7 +156,8 @@ it is scheduled.
 - [ ] Mesh training traces; packed BF16 on a mesh (widened to F32 today).
 - [ ] The Ethernet mover: TX queue 2's accept-ahead, a landing check of RX queue 2, a pause while the link retrains, a
   doorbell pushed into E1's L1 instead of polled.
-- [ ] More than two cards; a physical p300.
+- [ ] More than two cards in Burn and the models ([plan](configurable-multi-card.md)); a ring of real cards, and a
+  physical p300: only the simulator has run more than two.
 
 ## Training
 
@@ -241,8 +242,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 - [ ] `cargo xtask parity`: both stacks on one card, one table.
 - [ ] `cargo xtask conformance --silicon` does not check the card lock, as `silicon` and `bench` do.
-- [ ] `with_devices` and `with_mesh_device` open cards `0..n` whatever `--device` says. The lock guard refuses what it
-  knows.
 - [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
   say which commit, card and settings it was run with.
 - [ ] Plans that predict time better: matrix products beyond `matmul_dram_inner`, and the changes in `plan-misses.tsv`.

@@ -32,26 +32,29 @@ use tt_isa::eth::mover::event as ev;
 pub struct ExchangeRecord {
     /// Card 0's op label when the exchange was enqueued (`Session::op_label`).
     pub label: String,
-    /// Per sender (card `s`'s sends): its transfers (list entries).
-    pub transfers: [u32; 2],
-    /// Per sender: the pieces its vectored entries name.
-    pub pieces: [u32; 2],
-    /// Per sender: the data bytes its entries move.
-    pub bytes: [u64; 2],
-    /// Per sender: the bytes of the tile slots of the tensors it sends, counted from the
+    /// Per lane (on a pair, `s` is card `s`'s sends): its transfers (list entries).
+    pub transfers: Vec<u32>,
+    /// Per lane: the pieces its vectored entries name.
+    pub pieces: Vec<u32>,
+    /// Per lane: the data bytes its entries move.
+    pub bytes: Vec<u64>,
+    /// Per lane: the bytes of the tile slots of the tensors it sends, counted from the
     /// tensors themselves (so a packing that dropped or repeated a byte would differ).
-    pub tensor_bytes: [u64; 2],
+    pub tensor_bytes: Vec<u64>,
 }
 
 impl ExchangeRecord {
-    /// An exchange of `lists` (card `s`'s sends in `lists[s]`), labelled `label`.
-    pub(crate) fn of(label: &str, lists: &[Vec<Entry>; 2], tensor_bytes: [u64; 2]) -> Self {
+    /// An exchange of `lists` (lane `l`'s sends in `lists[l]`), labelled `label`.
+    pub(crate) fn of(label: &str, lists: &[Vec<Entry>], tensor_bytes: Vec<u64>) -> Self {
+        let n = lists.len();
         let mut r = ExchangeRecord {
             label: label.to_string(),
+            transfers: vec![0; n],
+            pieces: vec![0; n],
+            bytes: vec![0; n],
             tensor_bytes,
-            ..Default::default()
         };
-        for s in 0..2 {
+        for s in 0..n {
             r.transfers[s] = lists[s].len() as u32;
             for e in &lists[s] {
                 match e {
@@ -67,24 +70,23 @@ impl ExchangeRecord {
     }
 }
 
-/// Every E1's trace ring of a mesh: `[s][0]` card `s`'s sending end, `[s][1]` the other card's
-/// receiving end of the same link.
-pub type E1Rings = [[Vec<EthEvent>; 2]; 2];
+/// Every E1's trace ring of a mesh: `[l][0]` lane `l`'s sending end, `[l][1]` its
+/// receiving end.
+pub type E1Rings = Vec<[Vec<EthEvent>; 2]>;
 
 /// One replay of a mesh trace: its exchanges, each sender's numbering and every E1's ring.
 #[derive(Clone, Debug)]
 pub struct MeteredReplay {
     pub exchanges: Vec<ExchangeRecord>,
-    /// Per sender: the number of the replay's first transfer (`ISSUED` + 1 before it).
-    pub first_seq: [u32; 2],
-    /// Per sender: how far its `ISSUED` advanced over the replay (its list's length when the
+    /// Per lane: the number of the replay's first transfer (`ISSUED` + 1 before it).
+    pub first_seq: Vec<u32>,
+    /// Per lane: how far its `ISSUED` advanced over the replay (its list's length when the
     /// numbering holds).
-    pub sent: [u32; 2],
-    /// `[s][0]` card `s`'s sending end, `[s][1]` the other card's receiving end of the same
-    /// link, in order. `None` on the simulator.
+    pub sent: Vec<u32>,
+    /// `[l][0]` lane `l`'s sending end, `[l][1]` its receiving end, in order. `None` on the simulator.
     pub rings: Option<E1Rings>,
     /// Whether each ring filled: its events are then a prefix of the replay's.
-    pub filled: [[bool; 2]; 2],
+    pub filled: Vec<[bool; 2]>,
 }
 
 /// One sender's transfers of one exchange, in its E1s' cycles, summed over the transfers.
@@ -118,14 +120,15 @@ pub struct Stages {
 #[derive(Clone, Debug)]
 pub struct ExchangeSpans {
     pub record: ExchangeRecord,
-    pub stages: [Option<Stages>; 2],
+    pub stages: Vec<Option<Stages>>,
 }
 
 impl MeteredReplay {
     /// Whether every sender's `ISSUED` advanced by exactly its transfers in the records: the
     /// numbering [`MeteredReplay::spans`] joins by.
     pub fn numbered(&self) -> bool {
-        (0..2).all(|s| self.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>() == self.sent[s])
+        (0..self.sent.len())
+            .all(|s| self.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>() == self.sent[s])
     }
 
     /// Each exchange's stages, joined by transfer number.
@@ -135,13 +138,13 @@ impl MeteredReplay {
             .iter()
             .map(|r| ExchangeSpans {
                 record: r.clone(),
-                stages: [None, None],
+                stages: vec![None; self.sent.len()],
             })
             .collect();
         let Some(rings) = &self.rings else {
             return out;
         };
-        for s in 0..2 {
+        for s in 0..self.sent.len() {
             let (tx, rx) = (&rings[s][0], &rings[s][1]);
             let at = |t: &[EthEvent], e: u32, seq: u32| {
                 t.iter()
@@ -235,7 +238,7 @@ mod tests {
     fn record(label: &str, n: [u32; 2]) -> ExchangeRecord {
         ExchangeRecord {
             label: label.into(),
-            transfers: n,
+            transfers: n.into(),
             ..Default::default()
         }
     }
@@ -255,10 +258,10 @@ mod tests {
                 record("b", [0, 0]),
                 record("c", [1, 1]),
             ],
-            first_seq: [7, 100],
-            sent: [3, 2],
-            rings: Some([[tx0, rx0], [tx1, rx1]]),
-            filled: Default::default(),
+            first_seq: vec![7, 100],
+            sent: vec![3, 2],
+            rings: Some(vec![[tx0, rx0], [tx1, rx1]]),
+            filled: vec![[false; 2]; 2],
         };
         assert!(m.numbered());
         let s = m.spans();
@@ -284,16 +287,19 @@ mod tests {
         tx.pop();
         let m = MeteredReplay {
             exchanges: vec![record("a", [1, 0]), record("b", [1, 0])],
-            first_seq: [1, 1],
-            sent: [2, 0],
-            rings: Some([[tx, rx], [vec![], vec![]]]),
-            filled: [[true, false], [false, false]],
+            first_seq: vec![1, 1],
+            sent: vec![2, 0],
+            rings: Some(vec![[tx, rx], [vec![], vec![]]]),
+            filled: vec![[true, false], [false, false]],
         };
         let s = m.spans();
         assert!(s[0].stages[0].is_some());
         assert_eq!(s[1].stages[0], None, "never reported as zero");
         // Numbered off by one: the join would be wrong, and says so.
-        let off = MeteredReplay { sent: [3, 0], ..m };
+        let off = MeteredReplay {
+            sent: vec![3, 0],
+            ..m
+        };
         assert!(!off.numbered());
     }
 }

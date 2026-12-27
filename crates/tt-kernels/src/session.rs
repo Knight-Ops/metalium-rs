@@ -5008,28 +5008,32 @@ impl<T: Transport> Session<T> {
             .uploading(|a| a.unlogged(|a| DramTensor::alloc_elem(a, rows, cols, elem)))
     }
 
-    /// [`Session::empty`] for what the other card of a mesh sends: in a capture that reuses its
+    /// [`Session::empty`] for what neighbour `side` of this card in a mesh sends (its first or its
+    /// second): in a capture that reuses its
     /// GDDR, slots no op here can still be using when the other card writes them.
-    pub fn landing(
+    pub(crate) fn landing(
         &mut self,
+        side: usize,
         rows: usize,
         cols: usize,
         elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
         self.dram_state()?
             .alloc
-            .landing(|a| DramTensor::alloc_elem(a, rows, cols, elem))
+            .landing(side, |a| DramTensor::alloc_elem(a, rows, cols, elem))
     }
 
-    /// An exchange with the other card of a mesh, sending `sent`, queued after every op so far
-    /// ([`Session::landing`]); `both` where each card sends the other something.
+    /// An exchange in a mesh, queued after every op so far ([`Session::landing`]): `sends` each
+    /// neighbour this card sends to, what, and whether that one sends something back.
     pub(crate) fn note_exchange(
         &mut self,
-        sent: &[&DramTensor],
-        both: bool,
+        sends: &[(usize, &[&DramTensor], bool)],
     ) -> Result<(), TensorError> {
-        let sent = sent.iter().map(|t| &t.placement);
-        self.dram_state()?.alloc.note_exchange(sent, both);
+        let sends: Vec<_> = sends
+            .iter()
+            .map(|(side, sent, both)| (*side, sent.iter().map(|t| &t.placement).collect(), *both))
+            .collect();
+        self.dram_state()?.alloc.note_exchange(&sends);
         Ok(())
     }
 
@@ -18185,15 +18189,16 @@ impl<T: Transport> Session<T> {
         self.submit_jobs_on(jobs, desc, units, budget)
     }
 
-    /// Jobs for unit 0 alone: `crate::mesh`'s ring-and-wait op, which `desc` says what it
-    /// exchanges.
+    /// Jobs for the first units, job `i` on unit `i`: `crate::mesh`'s ring-and-wait op, which
+    /// `desc` says what it exchanges.
     pub(crate) fn submit_jobs_on_first(
         &mut self,
         jobs: Vec<tensor::Job>,
         desc: crate::graph::OpDesc,
     ) -> Result<(), TensorError> {
         self.pin_first = true;
-        let queued = self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET);
+        let units = jobs.len();
+        let queued = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
         self.pin_first = false;
         queued
     }
@@ -20187,11 +20192,11 @@ impl<T: Transport> Session<T> {
             .and_then(|c| c.plan_mismatch.as_deref())
     }
 
-    /// In a planned capture, whether an op of `steps` on the first unit that moves no tensor (a
+    /// In a planned capture, whether an op of `jobs` on the first units that moves no tensor (a
     /// mesh exchange's signals) is its plan's next op. Where it is not, the plan stops here, as it
     /// would were the op queued ([`Session::plan_stopped`]): for a caller that must know before it
     /// does what cannot be taken back (the mesh, before loading its senders). `true` outside one.
-    pub(crate) fn plan_takes_signal(&mut self, steps: Vec<Step>) -> bool {
+    pub(crate) fn plan_takes_signal(&mut self, jobs: &[tensor::Job]) -> bool {
         let Some(c) = self.capture.as_mut().filter(|c| c.planned) else {
             return true;
         };
@@ -20199,7 +20204,7 @@ impl<T: Transport> Session<T> {
             return c.plan_mismatch.is_none();
         };
         let k = c.ops.len();
-        let takes = applied.shapes.get(k) == Some(&shape_of(&[steps]))
+        let takes = applied.shapes.get(k) == Some(&shape_of(jobs))
             && applied
                 .graph
                 .ops

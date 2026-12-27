@@ -1,20 +1,22 @@
-//! Two cards as one tensor-parallel mesh: a session on each card, on as many
+//! Several cards as one mesh: a session on each card, on as many
 //! tiles as the caller opened it with (every tile, for a model), joined by
 //! card-to-card transfers the devices start themselves
 //! (`docs/guide/multi-card.md`).
 //!
-//! **What joins the cards.** Each direction has its own Ethernet link and its
-//! E1 mover in queue mode ([`crate::link`], `tt_isa::eth::mover::queue`): card
-//! 0 sends on `links[0]`, card 1 on `links[1]`, so each E1 only sends or only
-//! receives. An exchange ([`Mesh::exchange`]) loads each sender's list with the
-//! tiles of its card's tensor and the other card's slots for them, then
-//! enqueues one op on each card (unit 0, a list of three entries):
+//! **What joins the cards.** Two cards are neighbours; more are a ring
+//! ([`RingTopology`]). Between neighbours is a lane each way, with its own
+//! Ethernet link and E1 mover in queue mode ([`crate::link`], `tt_isa::eth::mover::queue`), so
+//! each E1 only sends or only receives. An exchange ([`Mesh::move_into`]; on a
+//! pair, [`Mesh::exchange`]) loads each sender's list with the
+//! tiles of its card's tensor and the receiving card's slots for them, then
+//! enqueues one op on each card: a list of three entries a neighbour, the
+//! first neighbour's on unit 0, a second's on unit 1:
 //!
 //! 1. `CREDIT` the card's doorbell word by the number of transfers it sends: the
 //!    op follows the producer's barrier, so its tensor is in GDDR; E1 reads the
 //!    word over the NoC and sends;
 //! 2. `WAIT_CREDIT` on the card's arrival word for the transfers it receives:
-//!    the other card's E1 adds one by a NoC atomic after each transfer's data;
+//!    the neighbour's E1 adds one by a NoC atomic after each transfer's data;
 //! 3. `CREDIT` the arrival word back down by the same count, so every exchange
 //!    (and every replay of a trace of them) waits for its own counts.
 //!
@@ -26,7 +28,7 @@
 //! **Bit for bit.** A transfer copies tile slots; nothing is added. A product
 //! split along `N` and joined by an exchange is the single card's product.
 //!
-//! **Words.** Each card's unit 0 holds the two words, credit words
+//! **Words.** A neighbour's unit holds its two words, credit words
 //! [`BELL`] and [`ARRIVED`] (`tt_isa::dm::credit_word`), above the ones the
 //! session's ops use (`tile_op::reuse`, 0-5).
 
@@ -44,11 +46,13 @@ use crate::tensor::{DramTensor, Step, TensorError};
 use crate::trace::TraceId;
 
 pub mod meter;
+mod ring;
 pub use meter::{E1Rings, ExchangeRecord, ExchangeSpans, MeteredReplay, Stages};
+pub use ring::RingTopology;
 
-/// Unit 0's credit word its card's sends are rung by.
+/// The credit word a card's sends to a neighbour are rung by, on that neighbour's unit.
 pub const BELL: u32 = 6;
-/// Unit 0's credit word the other card's transfers are counted in.
+/// The credit word a neighbour's transfers are counted in, on that neighbour's unit.
 pub const ARRIVED: u32 = 7;
 const _: () = assert!(BELL > crate::tile_op::reuse::FREED_B[1]);
 const _: () = assert!(ARRIVED > crate::tile_op::reuse::FREED_B[1]);
@@ -64,9 +68,12 @@ pub enum MeshError {
     },
     /// A request this mesh refuses (`why`).
     Refused(String),
+    /// The cards' cables do not join them in the ring asked for: every hop
+    /// that has none is named ([`RingTopology`]).
+    Topology(String),
     /// A replay whose sender list was streamed ([`Mesh::replay`]) failed while
     /// its cards ran: card `card`'s sender stopped short of its transfers
-    /// (`why`). Both cards' exchange waits were cancelled ([`STREAM_ABORT`]),
+    /// (`why`). Every card's exchange waits were cancelled ([`STREAM_ABORT`]),
     /// so their syncs report it rather than wait out their deadlines; the
     /// mesh's senders are not usable after it ([`MeshError::Stopped`]).
     Stream {
@@ -84,8 +91,8 @@ pub enum MeshError {
     /// [`Mesh::new`]'s bring-up proof failed: a direction of a link did not
     /// carry a fresh payload and its acknowledgement within
     /// [`LINK_PROOF_BOUND`]. `failed` names each direction that failed and
-    /// why (`link N, card X -> card Y: ...`); `ends` is the four Ethernet
-    /// ends' TT-link receive state ([`tt_device::ethernet::TtLinkSeq`]),
+    /// why (`link N, card X -> card Y: ...`); `ends` is every Ethernet
+    /// end's TT-link receive state ([`tt_device::ethernet::TtLinkSeq`]),
     /// read on this path only. The usual cause on silicon: one card was reset
     /// apart from the other, so the two ends of a link disagree on TT-link
     /// sequence numbers and one end drops everything the other sends as a
@@ -97,7 +104,7 @@ pub enum MeshError {
     },
 }
 
-/// How long [`Mesh::new`] waits for both links' round trips on silicon: a
+/// How long [`Mesh::new`] waits for every link's round trip on silicon: a
 /// healthy one takes microseconds; TT-link resends a lost packet after its
 /// own time-out, well within this.
 pub const LINK_PROOF_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
@@ -106,7 +113,7 @@ const LINK_PROOF_TICKS: u64 = 4_000_000;
 /// The bytes each direction's proof carries.
 pub const LINK_PROOF_BYTES: usize = 32;
 
-/// The code a failed streamed replay cancels both cards' exchange waits with
+/// The code a failed streamed replay cancels every card's exchange waits with
 /// (`crate::channel::cancel`, `tt_isa::dataflow::ABORT`).
 pub const STREAM_ABORT: u32 = 0x5E_E1_57;
 
@@ -122,6 +129,7 @@ impl std::fmt::Display for MeshError {
             MeshError::Link(e) => write!(f, "{e}"),
             MeshError::Tensor { card, error } => write!(f, "card {card}: {error}"),
             MeshError::Refused(why) => write!(f, "{why}"),
+            MeshError::Topology(why) => write!(f, "no ring: {why}"),
             MeshError::Stream { card, why } => {
                 write!(f, "card {card}'s streamed sender list: {why}")
             }
@@ -132,8 +140,12 @@ impl std::fmt::Display for MeshError {
             ),
             MeshError::LinkProof { failed, ends } => write!(
                 f,
-                "{}; reset both cards in one call (cargo xtask card-reset); the four ends: {ends}",
-                failed.join("; ")
+                "{}; reset both cards in one call (cargo xtask card-reset); the {} ends: {ends}",
+                failed.join("; "),
+                match ends.matches("; ").count() + 1 {
+                    4 => "four".to_string(),
+                    n => n.to_string(),
+                }
             ),
         }
     }
@@ -150,38 +162,119 @@ fn on(card: usize) -> impl Fn(TensorError) -> MeshError {
 struct Card<T: Transport> {
     session: Session<T>,
     window: Window,
-    /// Unit 0's tile: where [`BELL`] and [`ARRIVED`] are.
-    words: NocCoord<Noc0>,
-    /// The doorbell count this card's ops ring it to, once every op enqueued
-    /// so far has run: what its sender's `ISSUED` reaches when it is idle.
-    rung: u32,
+    /// The cards it has lanes to and from, at most two, in the order of the lanes. Neighbour `p`'s
+    /// [`BELL`] and [`ARRIVED`] are unit `p`'s.
+    peers: Vec<usize>,
+    /// Those units' tiles.
+    words: Vec<NocCoord<Noc0>>,
 }
 
-/// One direction's transfers recorded during a capture, with the counts each
-/// card's ops ring and wait for.
-#[derive(Clone, Default)]
+impl<T: Transport> Card<T> {
+    /// Which of its neighbours `peer` is.
+    fn side(&self, peer: usize) -> usize {
+        let at = self.peers.iter().position(|&p| p == peer);
+        at.expect("a lane's cards are neighbours")
+    }
+}
+
+/// One direction between two neighbours, over a link of its own.
+struct Lane {
+    from: usize,
+    to: usize,
+    mover: Mover,
+    /// `from`'s unit whose [`BELL`] rings it.
+    bell: NocCoord<Noc0>,
+    /// `to`'s unit whose [`ARRIVED`] counts what it brings.
+    arrived: NocCoord<Noc0>,
+    /// The doorbell count `from`'s ops ring it to, once every op enqueued so
+    /// far has run: what its sender's `ISSUED` reaches when it is idle.
+    rung: u32,
+    /// Which mesh trace's transfers its sender's list holds, loaded when the
+    /// sender was idle, so that its entries line up with every replay's
+    /// transfers (`queue::BASE`): `None` after any other load.
+    loaded: Option<u64>,
+    /// What its sender's stream saw in the last replay that streamed its
+    /// list ([`Mesh::stream_stats`]).
+    streamed: Option<StreamStats>,
+}
+
+impl Lane {
+    /// The two cards, the one at the link's `a` end first: the lower-numbered.
+    fn ends(&self) -> [usize; 2] {
+        [self.from.min(self.to), self.from.max(self.to)]
+    }
+
+    fn dir(&self) -> Dir {
+        dir(self.from, self.to)
+    }
+
+    fn doorbell(&self) -> Doorbell {
+        Doorbell::Tensix(self.bell, tt_isa::dm::credit_word(BELL))
+    }
+
+    /// Its link's end on `card`, one of its two.
+    fn end_on(&self, card: usize) -> tt_isa::eth::EthTile {
+        let link = self.mover.link();
+        match self.ends().iter().position(|&c| c == card) {
+            Some(0) => link.a,
+            Some(_) => link.b,
+            None => unreachable!("card {card} is not on this link"),
+        }
+    }
+
+    /// What its end on `card` does.
+    fn role(&self, card: usize) -> &'static str {
+        if card == self.from {
+            "sender"
+        } else {
+            "receiver"
+        }
+    }
+}
+
+/// The direction a lane sends in on its link.
+fn dir(from: usize, to: usize) -> Dir {
+    if from < to {
+        Dir::AToB
+    } else {
+        Dir::BToA
+    }
+}
+
+/// Tensors to copy from one card to a neighbour ([`Mesh::move_into`]).
+#[derive(Clone, Copy)]
+pub struct Move<'a> {
+    pub from: usize,
+    pub to: usize,
+    pub sent: &'a [&'a DramTensor],
+    /// On `to`, one a sent tensor, of its shape and element.
+    pub into: &'a [&'a DramTensor],
+}
+
+/// Each lane's transfers recorded during a capture, with the counts the
+/// cards' ops ring and wait for.
+#[derive(Clone)]
 struct Captured {
-    lists: [Vec<Entry>; 2],
+    lists: Vec<Vec<Entry>>,
     /// Each exchange's part of `lists`, in order ([`meter`]).
     exchanges: Vec<ExchangeRecord>,
 }
 
-/// Exchanges folded together: each sender's transfers and each card's
-/// entries, in order, what each card's entries ring, and each card's
-/// exchanged tensors (its op's description, joined).
-#[derive(Default)]
-struct Fold {
-    lists: [Vec<Entry>; 2],
-    entries: [Vec<[u32; 8]>; 2],
-    k_out: [u32; 2],
-    descs: [Option<OpDesc>; 2],
+impl Captured {
+    fn of(lanes: usize) -> Self {
+        Captured {
+            lists: vec![Vec::new(); lanes],
+            exchanges: Vec::new(),
+        }
+    }
 }
 
-/// Card `c`'s exchange op as the L2 graph and the barrier analysis see it
-/// (`crate::graph::OpDesc::moved_by`): it reads what its card sends and
-/// writes what its card receives, through the E1s, not its own movers.
-fn exchange_desc(name: &'static str, sent: &[&DramTensor], into: &[&DramTensor]) -> OpDesc {
-    OpDesc::new(name, sent.iter().copied(), into.iter().copied()).moved_by("E1")
+/// Exchanges folded together: each lane's transfers, and each card's entries a neighbour, in
+/// order, and its exchanged tensors (its op's description, joined).
+struct Fold {
+    lists: Vec<Vec<Entry>>,
+    entries: Vec<Vec<Vec<[u32; 8]>>>,
+    descs: Vec<Option<OpDesc>>,
 }
 
 /// What an exchange's transfer rings on the card it lands on, whose words are at `words`.
@@ -192,51 +285,45 @@ fn arrived_at(words: NocCoord<Noc0>) -> Signal {
 /// A mesh trace: each card's session trace and the transfers its replay
 /// sends, in order.
 pub struct MeshTrace {
-    traces: [TraceId; 2],
+    traces: Vec<TraceId>,
     captured: Captured,
     /// This mesh's number for it: which trace's transfers a sender's list holds
     /// ([`Mesh::replay`] reloads a list only when it holds another's).
     id: u64,
 }
 
-/// Two cards, a session on each, and a link each way.
+/// Two neighbouring cards or a ring of more, a session on each, and a lane each way between
+/// neighbours.
 pub struct Mesh<T: Transport> {
-    cards: [Card<T>; 2],
-    /// `movers[s]` carries card `s`'s sends: `links[0]` `a` -> `b`, `links[1]`
-    /// `b` -> `a` (card 0 at each link's `a` end).
-    movers: [Mover; 2],
+    cards: Vec<Card<T>>,
+    /// A pair's lane 0 is card 0's to card 1 and lane 1 card 1's to card 0; a ring's lanes `2 p`
+    /// and `2 p + 1` are card `p`'s to the next card and back.
+    lanes: Vec<Lane>,
     capture: Option<Captured>,
     /// Exchanges being folded into one op a card ([`Mesh::fold_begin`]).
     fold: Option<Fold>,
-    /// Which mesh trace's transfers each sender's list holds, loaded when the
-    /// sender was idle, so that its entries line up with every replay's
-    /// transfers (`queue::BASE`): `None` after any other load.
-    loaded: [Option<u64>; 2],
     /// The next [`MeshTrace`] number.
     next_trace: u64,
-    /// What each sender's stream saw in the last replay that streamed its
-    /// list ([`Mesh::stream_stats`]).
-    streamed: [Option<StreamStats>; 2],
     /// Why the senders stopped, after a streamed replay failed
     /// ([`MeshError::Stopped`]): `None` while they are usable.
     stopped: Option<String>,
-    /// The thread that runs card 1's half of [`Mesh::each_card`], started
-    /// on its first use on silicon and kept for the mesh's life: a thread
-    /// spawned a call cost ~0.07-0.1 ms (run `1795972743`).
-    worker: Option<Worker>,
-    /// The last [`Mesh::on_both`]: when each card's half returned and whether it issued, for a
+    /// The threads that run the cards' parts of [`Mesh::each_card`] past card
+    /// 0's, one a card, started on its first use on silicon and kept for the
+    /// mesh's life: a thread spawned a call cost ~0.07-0.1 ms (run `1795972743`).
+    workers: Vec<Worker>,
+    /// The last [`Mesh::on_every`]: when each card's part returned and whether it issued, for a
     /// failure's report ([`Mesh::diagnose`]). Host clock reads only; nothing on the cards.
-    last_issue: [Option<(std::time::Instant, bool)>; 2],
+    last_issue: Vec<Option<(std::time::Instant, bool)>>,
     /// What the bring-up proof carried on each link ([`Mesh::link_proofs`]).
-    proofs: [LinkProof; 2],
+    proofs: Vec<LinkProof>,
 }
 
 /// What [`Mesh::new`]'s bring-up proof carried on one link
-/// ([`Mesh::link_proofs`]): `links[s]` carried card `s`'s proof to the other
-/// card, and the other card's acknowledgement back.
+/// ([`Mesh::link_proofs`]): a lane's payload to its receiving card, and that
+/// card's acknowledgement back.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LinkProof {
-    /// The payload card `s` sent, fresh for every mesh: what landed in the
+    /// The payload sent, fresh for every mesh: what landed in the
     /// receiving E1's landing buffer (`mover::RX_LAND`).
     pub nonce: [u8; LINK_PROOF_BYTES],
 }
@@ -248,7 +335,7 @@ pub struct LinkProof {
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProofFault {
-    /// Link `n`'s receiving E1 parked before the proof is rung: what card `n`
+    /// Link `n`'s receiving E1 parked before the proof is rung: what its lane
     /// sends never reaches the other card's mover.
     LoseData(usize),
     /// Link `n`'s acknowledgement lost: once the receiver has the proof, the
@@ -310,8 +397,8 @@ fn fresh_nonce(link: usize) -> [u8; LINK_PROOF_BYTES] {
     out
 }
 
-/// One link's proof as the host reads it: card `s`'s sender and the other
-/// card's receiver (`mover` mailbox words).
+/// One link's proof as the host reads it: its sender and its
+/// receiver (`mover` mailbox words).
 #[derive(Copy, Clone, Debug, Default)]
 struct ProofRead {
     sent: u32,
@@ -328,8 +415,8 @@ impl ProofRead {
     }
 }
 
-/// A job for [`Worker`]: card 1's half of one [`Mesh::each_card`], its
-/// borrows' lifetimes erased (see there).
+/// A job for [`Worker`]: one card's part of one [`Mesh::each_card`], its
+/// borrows' lifetimes erased (see [`fan`]).
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 /// One persistent thread that runs jobs one at a time and reports each one's
@@ -341,11 +428,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn() -> Worker {
+    /// Card `card`'s.
+    fn spawn(card: usize) -> Worker {
         let (jobs, rx) = std::sync::mpsc::channel::<Job>();
         let (tx, done) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("mesh card 1".into())
+            .name(format!("mesh card {card}"))
             .spawn(move || {
                 for job in rx {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -354,7 +442,7 @@ impl Worker {
                     }
                 }
             })
-            .expect("the mesh's card-1 thread");
+            .expect("a mesh card's thread");
         Worker {
             jobs: Some(jobs),
             done,
@@ -363,42 +451,57 @@ impl Worker {
     }
 }
 
-impl Worker {
-    /// `f(0, a)` on this thread and `f(1, b)` on the worker, at once; both
-    /// results, in order. A panic in either half is raised here once both
-    /// have ended.
-    fn both<A: Send, R: Send>(
-        &self,
-        a: &mut A,
-        b: &mut A,
-        f: &(impl Fn(usize, &mut A) -> R + Sync),
-    ) -> [R; 2] {
-        let mut r1: Option<R> = None;
-        let r0 = {
-            let slot = &mut r1;
-            let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || *slot = Some(f(1, b)));
-            // SAFETY: the job borrows `b`, `r1` and `f` for this call only.
-            // `joined` waits, on every path out of this block (a panic in the
-            // first half included, through its `Drop`), until the worker has
-            // run the job and dropped it, so no borrow outlives what it
-            // borrows; and nothing else touches them meanwhile (the first
-            // half borrows `a` only). The scoped-thread pattern, with a thread
-            // kept instead of spawned a call.
+/// `f(c, items[c])` for every item at once: the first on this thread, item `c` on
+/// `workers[c - 1]`; the results, in order. A panic in any is raised here once
+/// all have ended.
+fn fan<A: Send, R: Send>(
+    workers: &[Worker],
+    items: &mut [&mut A],
+    f: &(impl Fn(usize, &mut A) -> R + Sync),
+) -> Vec<R> {
+    let Some((first, rest)) = items.split_first_mut() else {
+        return Vec::new();
+    };
+    assert!(
+        workers.len() >= rest.len(),
+        "a worker an item past the first"
+    );
+    let mut others: Vec<Option<R>> = rest.iter().map(|_| None).collect();
+    let r0 = {
+        // Dropped before `others`, on every path out of this block.
+        let mut joined: Vec<Joined> = Vec::with_capacity(rest.len());
+        for (i, ((worker, item), slot)) in workers.iter().zip(rest).zip(&mut others).enumerate() {
+            let item: &mut A = item;
+            let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || *slot = Some(f(i + 1, item)));
+            // SAFETY: the job borrows its item, its slot of `others` and `f` for this call
+            // only. `joined` waits, on every path out of this block (a panic in the first
+            // part or in a later send included, through its `Drop`), until the worker has run
+            // the job and dropped it, so no borrow outlives what it borrows; and nothing else
+            // touches them meanwhile (each job has its own item and slot, the first part
+            // `first` only). The scoped-thread pattern, with threads kept instead of spawned a
+            // call.
             let job: Job = unsafe { std::mem::transmute(job) };
-            let jobs = self.jobs.as_ref().expect("a live worker");
-            jobs.send(job).expect("the mesh's card-1 thread");
-            let mut joined = Joined {
-                done: &self.done,
+            let jobs = worker.jobs.as_ref().expect("a live worker");
+            jobs.send(job).expect("a mesh card's thread");
+            joined.push(Joined {
+                done: &worker.done,
                 finished: false,
-            };
-            let r0 = f(0, a);
-            if let Err(panic) = joined.wait() {
-                std::panic::resume_unwind(panic);
+            });
+        }
+        let r0 = f(0, first);
+        let mut panicked = None;
+        for j in &mut joined {
+            if let Err(panic) = j.wait() {
+                panicked.get_or_insert(panic);
             }
-            r0
-        };
-        [r0, r1.expect("the second half ran")]
-    }
+        }
+        if let Some(panic) = panicked {
+            std::panic::resume_unwind(panic);
+        }
+        r0
+    };
+    let others = others.into_iter().map(|r| r.expect("every part ran"));
+    std::iter::once(r0).chain(others).collect()
 }
 
 impl Drop for Worker {
@@ -412,8 +515,8 @@ impl Drop for Worker {
 }
 
 /// Waits, when dropped, for the job a [`Worker`] was sent: what makes the
-/// job's borrows sound, on every path out of [`Mesh::each_card`] (a panic in
-/// card 0's half included).
+/// job's borrows sound, on every path out of [`fan`] (a panic in card 0's
+/// part included).
 struct Joined<'a> {
     done: &'a std::sync::mpsc::Receiver<std::thread::Result<()>>,
     /// The job's end has been received.
@@ -429,7 +532,7 @@ impl Joined<'_> {
         self.finished = true;
         self.done
             .recv()
-            .unwrap_or_else(|_| Err(Box::new("the mesh's card-1 thread is gone")))
+            .unwrap_or_else(|_| Err(Box::new("a mesh card's thread is gone")))
     }
 }
 
@@ -439,13 +542,29 @@ impl Drop for Joined<'_> {
     }
 }
 
-/// The link direction card `s` sends in.
-fn dir(s: usize) -> Dir {
-    if s == 0 {
-        Dir::AToB
-    } else {
-        Dir::BToA
-    }
+/// A word read for a failure's report.
+fn word<T: Transport>(
+    d: &mut tt_device::Device<T>,
+    window: &Window,
+    at: NocCoord<Noc0>,
+    addr: u64,
+) -> String {
+    let read = d.read32(window, at, addr);
+    read.map_or_else(|_| "?".to_string(), |v| format!("{v:#x}"))
+}
+
+/// `v[i]` and `v[j]`, `i < j`.
+fn two<X>(v: &mut [X], i: usize, j: usize) -> (&mut X, &mut X) {
+    let (left, right) = v.split_at_mut(j);
+    (&mut left[i], &mut right[0])
+}
+
+/// A pair's array.
+fn pair<X>(v: Vec<X>) -> [X; 2] {
+    let Ok(two) = v.try_into() else {
+        unreachable!("a pair has two cards")
+    };
+    two
 }
 
 impl<T: Transport> Mesh<T> {
@@ -470,63 +589,117 @@ impl<T: Transport> Mesh<T> {
                 "the two directions need two different links".into(),
             ));
         }
-        let [mut s0, mut s1] = sessions;
-        let w0 = s0
-            .device()
-            .alloc_window(tt_device::tlb::WindowKind::TwoMib)
-            .map_err(LinkError::from)?;
-        let w1 = s1
-            .device()
-            .alloc_window(tt_device::tlb::WindowKind::TwoMib)
-            .map_err(LinkError::from)?;
-        let mut movers = Vec::new();
-        for (l, dir) in links.into_iter().zip([Dir::AToB, Dir::BToA]) {
-            movers.push(Mover::start_one_way(
-                s0.device(),
-                &w0,
-                s1.device(),
-                &w1,
-                l,
-                e1_image,
-                niu,
-                dir,
-                LINK_WINDOW,
-            )?);
+        let lanes = [(0, 1, links[0]), (1, 0, links[1])];
+        Self::start(sessions.into(), &lanes, e1_image, niu)
+    }
+
+    /// Join `sessions`, two or more with GDDR enabled, as `topology` found their cards cabled:
+    /// `e1_image` (the `eth_e1` mover) is started on both ends of a link each way between
+    /// neighbours, and each card's mesh words are zeroed. A card of more than two needs two tiles.
+    pub fn new_ring(
+        sessions: Vec<Session<T>>,
+        topology: &RingTopology,
+        e1_image: &[u8],
+    ) -> Result<Self> {
+        if sessions.len() != topology.cards().len() {
+            return Err(MeshError::Refused(format!(
+                "{} sessions for a ring of {} cards",
+                sessions.len(),
+                topology.cards().len()
+            )));
         }
-        let movers: [Mover; 2] = movers.try_into().map_err(|_| unreachable!()).unwrap();
-        let cards = [(s0, w0), (s1, w1)].map(|(session, window)| {
-            let words = session.tile();
-            Card {
+        let lanes = topology.lanes();
+        Self::start(sessions, &lanes, e1_image, tt_isa::noc::niu::Niu::Noc1)
+    }
+
+    /// `lanes`: from, to and the link, the lower-numbered card at its `a` end, no Ethernet tile on
+    /// two.
+    fn start(
+        sessions: Vec<Session<T>>,
+        lanes: &[(usize, usize, Link)],
+        e1_image: &[u8],
+        niu: tt_isa::noc::niu::Niu,
+    ) -> Result<Self> {
+        let n = sessions.len();
+        let cards = sessions.into_iter().enumerate().map(|(c, mut session)| {
+            let window = session
+                .device()
+                .alloc_window(tt_device::tlb::WindowKind::TwoMib)
+                .map_err(LinkError::from)?;
+            let mut peers = Vec::new();
+            for &(from, to, _) in lanes {
+                let peer = match c {
+                    _ if c == from => to,
+                    _ if c == to => from,
+                    _ => continue,
+                };
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+            debug_assert!(peers.len() <= 2, "a line's or a ring's card");
+            let mut words = session.tiles();
+            if words.len() < peers.len() {
+                return Err(MeshError::Refused(format!(
+                    "card {c} has {} neighbours, each with a tile of its own to count on, and \
+                     computes on {}",
+                    peers.len(),
+                    words.len()
+                )));
+            }
+            words.truncate(peers.len());
+            Ok(Card {
                 session,
                 window,
+                peers,
                 words,
-                rung: 0,
-            }
+            })
         });
         // From here a failure drops the mesh, which parks every E1 it started.
         let mut mesh = Mesh {
-            cards,
-            movers,
+            cards: cards.collect::<Result<Vec<_>>>()?,
+            lanes: Vec::with_capacity(lanes.len()),
             capture: None,
             fold: None,
-            loaded: [None, None],
             next_trace: 0,
-            streamed: [None, None],
             stopped: None,
-            worker: None,
-            last_issue: [None; 2],
-            proofs: [LinkProof {
-                nonce: [0; LINK_PROOF_BYTES],
-            }; 2],
+            workers: Vec::new(),
+            last_issue: vec![None; n],
+            proofs: Vec::new(),
         };
+        for &(from, to, link) in lanes {
+            let (a, b) = two(&mut mesh.cards, from.min(to), from.max(to));
+            let mover = Mover::start_one_way(
+                a.session.device(),
+                &a.window,
+                b.session.device(),
+                &b.window,
+                link,
+                e1_image,
+                niu,
+                dir(from, to),
+                LINK_WINDOW,
+            )?;
+            let words = |c: usize, peer| mesh.cards[c].words[mesh.cards[c].side(peer)];
+            mesh.lanes.push(Lane {
+                from,
+                to,
+                bell: words(from, to),
+                arrived: words(to, from),
+                mover,
+                rung: 0,
+                loaded: None,
+                streamed: None,
+            });
+        }
         mesh.prove_links()?;
         for c in &mut mesh.cards {
-            for w in [BELL, ARRIVED] {
+            for (&tile, w) in (c.words.iter()).flat_map(|t| [(t, BELL), (t, ARRIVED)]) {
                 c.session
                     .device()
                     .write_fenced(
                         &c.window,
-                        c.words,
+                        tile,
                         u64::from(tt_isa::dm::credit_word(w)),
                         &[0; 16],
                     )
@@ -536,22 +709,38 @@ impl<T: Transport> Mesh<T> {
         Ok(mesh)
     }
 
-    /// What the bring-up proof carried on each link: `[s]` on `links[s]`,
-    /// card `s`'s payload to the other card.
-    pub fn link_proofs(&self) -> [LinkProof; 2] {
-        self.proofs
+    /// How many cards it has.
+    #[allow(clippy::len_without_is_empty)] // Never fewer than two.
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    /// The cards that card `c` exchanges with directly.
+    pub fn neighbours(&self, c: usize) -> &[usize] {
+        &self.cards[c].peers
+    }
+
+    /// The lane from one card to another, if they are neighbours.
+    fn lane(&self, from: usize, to: usize) -> Option<usize> {
+        self.lanes.iter().position(|l| (l.from, l.to) == (from, to))
+    }
+
+    /// What the bring-up proof carried on each link, a lane each: on a pair,
+    /// `[s]` is card `s`'s payload to the other card.
+    pub fn link_proofs(&self) -> Vec<LinkProof> {
+        self.proofs.clone()
     }
 
     /// The bring-up proof, before the first exchange can be issued: both
-    /// directions of both links carry a checked round trip. Each sender sends
+    /// directions of every link carry a checked round trip. Each sender sends
     /// one transfer of a payload no earlier proof carried ([`fresh_nonce`])
     /// from its staging buffer to the receiver's landing buffer through
     /// today's E1 protocol (a host-posted send, [`Mover::post`]: no firmware
     /// change), and the receiver acknowledges it over the same link the other
-    /// way. Passed when, for both links within [`LINK_PROOF_BOUND`], the
+    /// way. Passed when, for every link within [`LINK_PROOF_BOUND`], the
     /// sender's record arrived, its acknowledgement came back and the landing
     /// buffer holds the payload; refused otherwise, naming each direction that
-    /// failed and the four ends' TT-link receive state
+    /// failed and every end's TT-link receive state
     /// ([`MeshError::LinkProof`]). The exchanges' queues number their sends on
     /// from the proof's (`Mover::load_entries`); their doorbell counts
     /// (`queue::ISSUED`, [`Card::rung`]) are untouched.
@@ -563,25 +752,26 @@ impl<T: Transport> Mesh<T> {
     fn prove_links(&mut self) -> Result<()> {
         let fault = proof_fault();
         let begun = std::time::Instant::now();
-        let mut nonces = [[0u8; LINK_PROOF_BYTES]; 2];
+        let n = self.lanes.len();
+        let nonces: Vec<_> = (0..n).map(fresh_nonce).collect();
         if let Some(ProofFault::LoseData(n)) = fault {
-            let r = 1 - n;
-            let end = self.end_on(n, r);
+            let r = self.lanes[n].to;
+            let end = self.lanes[n].end_on(r);
             let c = &mut self.cards[r];
             c.session
                 .device()
                 .park_e1(&c.window, end)
                 .map_err(LinkError::from)?;
         }
-        for s in 0..2 {
-            nonces[s] = fresh_nonce(s);
-            let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
+        for (lane, nonce) in self.lanes.iter_mut().zip(&nonces) {
+            let dir = lane.dir();
+            let (c, m) = (&mut self.cards[lane.from], &mut lane.mover);
             let d = c.session.device();
-            m.stage(d, &c.window, dir(s), &nonces[s])?;
+            m.stage(d, &c.window, dir, nonce)?;
             m.post(
                 d,
                 &c.window,
-                dir(s),
+                dir,
                 Source::Staged,
                 Dest::Landed,
                 LINK_PROOF_BYTES as u32,
@@ -592,9 +782,9 @@ impl<T: Transport> Mesh<T> {
         let mut ticks = 0u64;
         let mut ack_lost = false;
         // When the host first saw each link's round trip done.
-        let mut passed: [Option<std::time::Duration>; 2] = [None; 2];
+        let mut passed: Vec<Option<std::time::Duration>> = vec![None; n];
         let reads = loop {
-            let reads = [self.proof_read(0)?, self.proof_read(1)?];
+            let reads: Vec<_> = (0..n).map(|l| self.proof_read(l)).collect::<Result<_>>()?;
             for (p, r) in passed.iter_mut().zip(&reads) {
                 if p.is_none() && r.done() {
                     *p = Some(begun.elapsed());
@@ -603,8 +793,9 @@ impl<T: Transport> Mesh<T> {
             if let Some(ProofFault::LoseAck(n)) = fault {
                 if !ack_lost && reads[n].sent != 0 && reads[n].received == reads[n].sent {
                     ack_lost = true;
-                    let end = self.end_on(n, n);
-                    let c = &mut self.cards[n];
+                    let from = self.lanes[n].from;
+                    let end = self.lanes[n].end_on(from);
+                    let c = &mut self.cards[from];
                     let d = c.session.device();
                     d.park_e1(&c.window, end).map_err(LinkError::from)?;
                     d.write32(&c.window, end.coord(), tt_isa::eth::mover::ACKED, 0)
@@ -640,7 +831,7 @@ impl<T: Transport> Mesh<T> {
         };
         let mut failed = Vec::new();
         for (s, r) in reads.iter().enumerate() {
-            let (x, y) = (s, 1 - s);
+            let (x, y) = (self.lanes[s].from, self.lanes[s].to);
             if r.sender_error != 0 || r.receiver_error != 0 {
                 let (card, code) = if r.sender_error != 0 {
                     (x, r.sender_error)
@@ -672,8 +863,8 @@ impl<T: Transport> Mesh<T> {
                 ));
             } else {
                 let mut landed = [0u8; LINK_PROOF_BYTES];
-                let (c, m) = (&mut self.cards[y], &self.movers[s]);
-                m.landed(c.session.device(), &c.window, dir(s), &mut landed)?;
+                let (c, lane) = (&mut self.cards[y], &self.lanes[s]);
+                (lane.mover).landed(c.session.device(), &c.window, lane.dir(), &mut landed)?;
                 let mut want = nonces[s];
                 if fault == Some(ProofFault::Stale(s)) {
                     want[0] ^= 1;
@@ -693,39 +884,33 @@ impl<T: Transport> Mesh<T> {
             eprintln!("mesh bring-up: {e}");
             return Err(e);
         }
-        for s in 0..2 {
-            self.proofs[s] = LinkProof { nonce: nonces[s] };
-        }
-        // The proof's cost, one line a mesh (host clock: staging and posting both sends, then
-        // polling until both round trips are seen done).
-        let ms = |d: Option<std::time::Duration>| d.unwrap_or_default().as_secs_f64() * 1e3;
+        let proofs = nonces.into_iter().map(|nonce| LinkProof { nonce });
+        self.proofs = proofs.collect();
+        // The proof's cost, one line a mesh (host clock: staging and posting every send, then
+        // polling until every round trip is seen done).
+        let ms = |d: &Option<std::time::Duration>| d.unwrap_or_default().as_secs_f64() * 1e3;
+        let each = passed.iter().enumerate();
+        let each: Vec<_> = each
+            .map(|(l, d)| format!("link {l} {:.2} ms", ms(d)))
+            .collect();
         eprintln!(
-            "mesh: link proof passed in {:.2} ms (link 0 {:.2} ms, link 1 {:.2} ms)",
+            "mesh: link proof passed in {:.2} ms ({})",
             begun.elapsed().as_secs_f64() * 1e3,
-            ms(passed[0]),
-            ms(passed[1])
+            each.join(", ")
         );
         Ok(())
     }
 
-    /// Link `l`'s end on card `card` (card 0 at each link's `a` end).
-    fn end_on(&self, l: usize, card: usize) -> tt_isa::eth::EthTile {
-        let link = self.movers[l].link();
-        if card == 0 {
-            link.a
-        } else {
-            link.b
-        }
-    }
-
-    /// Link `s`'s proof as it stands: card `s`'s sender's `SENT`, `ACKED`
-    /// and error, the other card's receiver's `RECEIVED` and error.
+    /// Link `s`'s proof as it stands: its sender's `SENT`, `ACKED`
+    /// and error, its receiver's `RECEIVED` and error.
     fn proof_read(&mut self, s: usize) -> Result<ProofRead> {
         use tt_isa::eth::mover;
-        let (tx, rx) = (self.end_on(s, s), self.end_on(s, 1 - s));
+        let lane = &self.lanes[s];
+        let (from, to) = (lane.from, lane.to);
+        let (tx, rx) = (lane.end_on(from), lane.end_on(to));
         let mut r = ProofRead::default();
         {
-            let c = &mut self.cards[s];
+            let c = &mut self.cards[from];
             let d = c.session.device();
             r.sent = d
                 .read32(&c.window, tx.coord(), mover::SENT)
@@ -737,7 +922,7 @@ impl<T: Transport> Mesh<T> {
                 .read32(&c.window, tx.coord(), mover::ERROR)
                 .map_err(LinkError::from)?;
         }
-        let c = &mut self.cards[1 - s];
+        let c = &mut self.cards[to];
         let d = c.session.device();
         r.received = d
             .read32(&c.window, rx.coord(), mover::RECEIVED)
@@ -751,7 +936,7 @@ impl<T: Transport> Mesh<T> {
     /// Link `l`'s end on card `card` as a receiver of TT-link packets: why
     /// what was sent to it did not arrive, in its RX queue's words.
     fn arrival(&mut self, l: usize, card: usize) -> String {
-        let end = self.end_on(l, card);
+        let end = self.lanes[l].end_on(card);
         let c = &mut self.cards[card];
         let d = c.session.device();
         if d.transport().is_simulated() {
@@ -771,20 +956,25 @@ impl<T: Transport> Mesh<T> {
         }
     }
 
-    /// The four Ethernet ends' TT-link receive state on the data queue
+    /// Every Ethernet end's TT-link receive state on the data queue
     /// ([`tt_device::ethernet::TtLinkSeq`]): read on a failure's path only.
     fn ends_seq(&mut self) -> String {
         if self.cards[0].session.device().transport().is_simulated() {
-            return "link 0 card 0 (sender), link 0 card 1 (receiver), link 1 card 0 \
-                    (receiver), link 1 card 1 (sender) not read (ttsim does not model TT-link \
-                    sequence numbers, divergence row 62)"
-                .into();
+            let mut names = Vec::new();
+            for (l, lane) in self.lanes.iter().enumerate() {
+                let ends = lane.ends();
+                names.extend(ends.map(|c| format!("link {l} card {c} ({})", lane.role(c))));
+            }
+            return format!(
+                "{} not read (ttsim does not model TT-link sequence numbers, divergence row 62)",
+                names.join("; ")
+            );
         }
         let mut out = Vec::new();
-        for l in 0..2 {
-            for card in 0..2 {
-                let end = self.end_on(l, card);
-                let role = if card == l { "sender" } else { "receiver" };
+        for (l, lane) in self.lanes.iter().enumerate() {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
+                let role = lane.role(card);
                 let c = &mut self.cards[card];
                 let q = c
                     .session
@@ -802,21 +992,21 @@ impl<T: Transport> Mesh<T> {
         &mut self.cards[i].session
     }
 
-    /// Wait until card `s`'s sender has sent everything its ops have rung
+    /// Wait until lane `l`'s sender has sent everything its card's ops have rung
     /// (its E1 has read every source), so its list may be reloaded and the
     /// sources freed.
-    fn settle_sender(&mut self, s: usize) -> Result<()> {
+    fn settle_sender(&mut self, l: usize) -> Result<()> {
         self.usable()?;
-        let (c, m) = (&mut self.cards[s], &self.movers[s]);
-        let link = m.link();
-        let end = if s == 0 { link.a } else { link.b };
-        m.wait_word(
+        let lane = &self.lanes[l];
+        let end = lane.end_on(lane.from);
+        let c = &mut self.cards[lane.from];
+        lane.mover.wait_word(
             c.session.device(),
             &c.window,
             end,
             end.coord(),
             tt_isa::eth::mover::queue::ISSUED,
-            c.rung,
+            lane.rung,
         )?;
         Ok(())
     }
@@ -830,106 +1020,236 @@ impl<T: Transport> Mesh<T> {
         }
     }
 
-    /// Wait until both senders have sent everything rung so far: then every
+    /// Wait until every sender has sent everything rung so far: then every
     /// tensor an exchange sent may be freed. ([`Session::sync`] on a card
     /// waits for its ops, which wait for what it receives, not for what it
     /// sent.)
     pub fn settle(&mut self) -> Result<()> {
-        self.settle_sender(0)?;
-        self.settle_sender(1)
+        (0..self.lanes.len()).try_for_each(|l| self.settle_sender(l))
     }
 
-    /// Each card's `sent[c]` into a new tensor of its shape on the other card:
-    /// returns `[on card 0 (card 1's), on card 1 (card 0's)]`. Device-driven
-    /// and asynchronous: the ops that follow on each card run after the data
-    /// is there. A sent tensor may be freed only after [`Mesh::settle`] (or a
-    /// later exchange, which settles first). Allocating the new tensors is an
-    /// op on each card; [`Mesh::exchange_into`] writes into existing ones.
-    pub fn exchange(&mut self, sent: [&DramTensor; 2]) -> Result<[DramTensor; 2]> {
-        let mut out: Vec<DramTensor> = Vec::new();
-        for r in 0..2 {
-            let t = sent[1 - r];
-            let o = self.cards[r]
-                .session
-                .landing(t.rows, t.cols, t.elem)
-                .map_err(on(r))?;
-            out.push(o);
-        }
-        if let Err(e) = self.exchange_into(sent, [&out[0], &out[1]]) {
-            for (r, o) in out.into_iter().enumerate() {
-                let _ = self.cards[r].session.free(o);
-            }
-            return Err(e);
-        }
-        let [o0, o1]: [DramTensor; 2] = out.try_into().map_err(|_| unreachable!()).unwrap();
-        Ok([o0, o1])
-    }
-
-    /// [`Mesh::exchange`] into existing tensors: `into[r]`, on card `r`, takes
-    /// the other card's `sent[1 - r]`, which must have its shape and element.
-    /// No op but the exchange's own runs on either card.
-    pub fn exchange_into(&mut self, sent: [&DramTensor; 2], into: [&DramTensor; 2]) -> Result<()> {
-        let mut lists: [Vec<Entry>; 2] = Default::default();
-        for r in 0..2 {
-            let (t, o) = (sent[1 - r], into[r]);
-            if (t.rows, t.cols, t.elem) != (o.rows, o.cols, o.elem) {
+    /// Tensors copied from cards to their neighbours, all in one exchange: each [`Move`]'s `sent`
+    /// into its `into`, no two moves between the same cards the same way. Device-driven and
+    /// asynchronous: the ops that follow on each card run after the data is there. A lane's tensors
+    /// go in as few vectored transfers as fit, and each card runs one op for the lot, so the
+    /// exchange's fixed cost is paid once, not once a tensor (the data-parallel lane's gradient
+    /// exchanges). A sent tensor may be freed only after [`Mesh::settle`] (or a later exchange on
+    /// its lane, which settles first). No op but the exchange's own runs on any card.
+    pub fn move_into(&mut self, moves: &[Move]) -> Result<()> {
+        let mut lists: Vec<Vec<Entry>> = vec![Vec::new(); self.lanes.len()];
+        let mut bytes = vec![0; self.lanes.len()];
+        for (i, m) in moves.iter().enumerate() {
+            let (from, to) = (m.from, m.to);
+            let l = self.lane(from, to).ok_or_else(|| {
+                MeshError::Refused(format!(
+                    "card {from} has no link to card {to}: a tensor goes from a card to its \
+                     neighbours"
+                ))
+            })?;
+            if moves[..i].iter().any(|o| (o.from, o.to) == (from, to)) {
                 return Err(MeshError::Refused(format!(
-                    "card {r}'s destination is [{}, {}] {:?}, the other card sends [{}, {}] {:?}",
-                    o.rows, o.cols, o.elem, t.rows, t.cols, t.elem
+                    "two moves from card {from} to card {to} in one exchange: name every tensor in \
+                     one"
                 )));
             }
-            lists[1 - r] =
-                transfers_many(&[(t, o)], self.cards[r].words, self.max_transfer(), 1 - r);
+            if m.sent.len() != m.into.len() {
+                return Err(MeshError::Refused(format!(
+                    "card {to} has {} destinations for card {from}'s {} tensors",
+                    m.into.len(),
+                    m.sent.len()
+                )));
+            }
+            for (i, (t, o)) in m.sent.iter().zip(m.into).enumerate() {
+                if (t.rows, t.cols, t.elem) != (o.rows, o.cols, o.elem) {
+                    return Err(MeshError::Refused(format!(
+                        "card {to}'s destination {i} is [{}, {}] {:?}, card {from} sends [{}, {}] \
+                         {:?}",
+                        o.rows, o.cols, o.elem, t.rows, t.cols, t.elem
+                    )));
+                }
+            }
+            let pairs: Vec<_> = m.sent.iter().copied().zip(m.into.iter().copied()).collect();
+            lists[l] = transfers_many(&pairs, self.lanes[l].arrived, self.max_transfer(), from);
+            bytes[l] = slot_bytes(m.sent.iter().copied());
         }
-        for (r, o) in into.iter().enumerate() {
-            self.cards[r].session.drop_twin(o).map_err(on(r))?;
+        for m in moves {
+            for o in m.into {
+                (self.cards[m.to].session.drop_twin(o)).map_err(on(m.to))?;
+            }
         }
-        let descs = [0, 1].map(|c| exchange_desc("mesh exchange", &[sent[c]], &[into[c]]));
-        let both = self.fold.is_none();
-        self.run_exchange(&lists, descs)?;
-        for r in 0..2 {
-            let session = &mut self.cards[r].session;
-            session.note_exchange(&[sent[r]], both).map_err(on(r))?;
-            into[r].set_pad(sent[1 - r].pad());
+        let descs = (0..self.len()).map(|c| {
+            let sent = moves.iter().filter(|m| m.from == c).flat_map(|m| m.sent);
+            let into = moves.iter().filter(|m| m.to == c).flat_map(|m| m.into);
+            // It reads what its card sends and writes what its card receives, through the E1s,
+            // not its own movers.
+            OpDesc::new("mesh exchange", sent.copied(), into.copied()).moved_by("E1")
+        });
+        self.run_exchange(&lists, descs.collect())?;
+        for (n, c) in self.cards.iter_mut().enumerate() {
+            let sends = moves.iter().filter(|m| m.from == n).map(|m| {
+                // Where each sends the other something, the exchange's end says where both are.
+                // Folded exchanges are one op at the fold's end: none says yet where the other
+                // card is.
+                let back = moves
+                    .iter()
+                    .any(|o| (o.from, o.to) == (m.to, n) && !o.sent.is_empty());
+                let both = self.fold.is_none() && back && !m.sent.is_empty();
+                (c.side(m.to), m.sent, both)
+            });
+            let sends: Vec<_> = sends.collect();
+            c.session.note_exchange(&sends).map_err(on(n))?;
         }
-        self.captured(lists, [0, 1].map(|c| slot_bytes([sent[c]])));
+        for (t, o) in moves.iter().flat_map(|m| m.sent.iter().zip(m.into)) {
+            o.set_pad(t.pad());
+        }
+        self.captured(lists, bytes);
         Ok(())
     }
 
-    /// Several tensors each way in one exchange: card `c`'s `sent[c]` (any
-    /// number, any shapes) into new tensors on the other card, returned in
-    /// order, `[on card 0 (card 1's), on card 1 (card 0's)]`. Every tensor's
-    /// slots go in as few vectored transfers as fit, and each card runs one op
-    /// (one `CREDIT`, one `WAIT_CREDIT`) for the lot, so the exchange's fixed
-    /// cost is paid once, not once a tensor (the data-parallel lane's gradient
-    /// exchanges).
-    pub fn exchange_many(&mut self, sent: [&[&DramTensor]; 2]) -> Result<[Vec<DramTensor>; 2]> {
-        let mut out: [Vec<DramTensor>; 2] = Default::default();
-        for r in 0..2 {
-            for t in sent[1 - r] {
-                match self.cards[r].session.landing(t.rows, t.cols, t.elem) {
-                    Ok(o) => out[r].push(o),
+    /// [`Mesh::move_into`] into new tensors: for each `(from, to, sent)`, the tensors made on card
+    /// `to`, in order. Allocating them is an op on that card.
+    pub fn moved(
+        &mut self,
+        moves: &[(usize, usize, &[&DramTensor])],
+    ) -> Result<Vec<Vec<DramTensor>>> {
+        let mut out: Vec<Vec<DramTensor>> = Vec::with_capacity(moves.len());
+        let mut landed = Ok(());
+        'moves: for &(from, to, sent) in moves {
+            out.push(Vec::with_capacity(sent.len()));
+            // A move with no lane is `move_into`'s to refuse.
+            let Some(side) = self.lane(from, to).map(|_| self.cards[to].side(from)) else {
+                break;
+            };
+            for t in sent {
+                let c = &mut self.cards[to].session;
+                match c.landing(side, t.rows, t.cols, t.elem) {
+                    Ok(o) => out.last_mut().expect("pushed above").push(o),
                     Err(e) => {
-                        for (rr, os) in out.into_iter().enumerate() {
-                            for o in os {
-                                let _ = self.cards[rr].session.free(o);
-                            }
-                        }
-                        return Err(MeshError::Tensor { card: r, error: e });
+                        landed = Err(on(to)(e));
+                        break 'moves;
                     }
                 }
             }
         }
-        let into: [Vec<&DramTensor>; 2] = [out[0].iter().collect(), out[1].iter().collect()];
-        if let Err(e) = self.exchange_many_into(sent, [&into[0], &into[1]]) {
-            for (r, os) in out.into_iter().enumerate() {
+        out.resize_with(moves.len(), Vec::new);
+        let made = landed.and_then(|()| {
+            let into: Vec<Vec<&DramTensor>> = out.iter().map(|os| os.iter().collect()).collect();
+            let each = moves.iter().zip(&into);
+            let each = each.map(|(&(from, to, sent), into)| Move {
+                from,
+                to,
+                sent,
+                into,
+            });
+            self.move_into(&each.collect::<Vec<_>>())
+        });
+        if let Err(e) = made {
+            for (&(_, to, _), os) in moves.iter().zip(out) {
                 for o in os {
-                    let _ = self.cards[r].session.free(o);
+                    let _ = self.cards[to].session.free(o);
                 }
             }
             return Err(e);
         }
         Ok(out)
+    }
+
+    /// Every card of `group`'s tensors on every card of it: `parts[i]` are card `group[i]`'s, and
+    /// `[i][j]` of what is returned, on card `group[i]`, card `group[j]`'s, in order; nothing where
+    /// `i == j` (the caller's own). Shapes may differ from card to card.
+    ///
+    /// `group` lists cards in order, each a neighbour of the one before. Parts travel both ways at
+    /// once, each card passing on what the last exchange brought it: `len / 2` exchanges where the
+    /// group is a whole ring, `len - 1` along a line (part of a ring, or a pair: one).
+    ///
+    /// A part may be freed only after [`Mesh::settle`], and so may a returned tensor, which its
+    /// card may have passed on.
+    pub fn all_gather(
+        &mut self,
+        group: &[usize],
+        parts: &[&[&DramTensor]],
+    ) -> Result<Vec<Vec<Vec<DramTensor>>>> {
+        let k = group.len();
+        if parts.len() != k {
+            return Err(MeshError::Refused(format!(
+                "parts of {} cards for a group of {k}",
+                parts.len()
+            )));
+        }
+        for (i, c) in group.iter().enumerate() {
+            let apart = i > 0 && self.lane(group[i - 1], *c).is_none();
+            if apart || *c >= self.len() || group[..i].contains(c) {
+                return Err(MeshError::Refused(format!(
+                    "a group is cards in order, each once and each a neighbour of the one before, \
+                     of this mesh's {}: got {group:?}",
+                    self.len()
+                )));
+            }
+        }
+        let mut out: Vec<Vec<Vec<DramTensor>>> = Vec::new();
+        out.resize_with(k, || (0..k).map(|_| Vec::new()).collect());
+        for hops in ring::gather_steps(k, k > 2 && k == self.len()) {
+            let sent: Vec<Vec<&DramTensor>> = (hops.iter())
+                .map(|h| match h.part == h.from {
+                    true => parts[h.part].to_vec(),
+                    false => out[h.from][h.part].iter().collect(),
+                })
+                .collect();
+            let moves: Vec<_> = (hops.iter().zip(&sent))
+                .map(|(h, sent)| (group[h.from], group[h.to], sent.as_slice()))
+                .collect();
+            match self.moved(&moves) {
+                Ok(got) => {
+                    for (h, ts) in hops.iter().zip(got) {
+                        out[h.to][h.part] = ts;
+                    }
+                }
+                Err(e) => {
+                    // What was passed on may be sent from still.
+                    let _ = self.settle();
+                    for (&c, of) in group.iter().zip(out) {
+                        for t in of.into_iter().flatten() {
+                            let _ = self.cards[c].session.free(t);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Refused unless this mesh is a pair.
+    fn a_pair(&self) -> Result<()> {
+        match self.len() {
+            2 => Ok(()),
+            n => Err(MeshError::Refused(format!(
+                "an exchange of a pair, on a mesh of {n} cards"
+            ))),
+        }
+    }
+
+    /// On a pair, each card's `sent[c]` into a new tensor of its shape on the other card:
+    /// returns `[on card 0 (card 1's), on card 1 (card 0's)]` ([`Mesh::moved`]).
+    /// [`Mesh::exchange_into`] writes into existing ones.
+    pub fn exchange(&mut self, sent: [&DramTensor; 2]) -> Result<[DramTensor; 2]> {
+        let got = self.exchange_many([&[sent[0]], &[sent[1]]])?;
+        Ok(got.map(|ts| ts.into_iter().next().expect("one sent")))
+    }
+
+    /// [`Mesh::exchange`] into existing tensors: `into[r]`, on card `r`, takes
+    /// the other card's `sent[1 - r]`, which must have its shape and element.
+    pub fn exchange_into(&mut self, sent: [&DramTensor; 2], into: [&DramTensor; 2]) -> Result<()> {
+        self.exchange_many_into([&[sent[0]], &[sent[1]]], [&[into[0]], &[into[1]]])
+    }
+
+    /// Several tensors each way in one exchange of a pair: card `c`'s `sent[c]` (any
+    /// number, any shapes) into new tensors on the other card, returned in
+    /// order, `[on card 0 (card 1's), on card 1 (card 0's)]`.
+    pub fn exchange_many(&mut self, sent: [&[&DramTensor]; 2]) -> Result<[Vec<DramTensor>; 2]> {
+        self.a_pair()?;
+        let got = self.moved(&[(1, 0, sent[1]), (0, 1, sent[0])])?;
+        Ok(pair(got))
     }
 
     /// [`Mesh::exchange_many`] into existing tensors: `into[r][i]`, on card
@@ -939,52 +1259,18 @@ impl<T: Transport> Mesh<T> {
         sent: [&[&DramTensor]; 2],
         into: [&[&DramTensor]; 2],
     ) -> Result<()> {
-        let mut lists: [Vec<Entry>; 2] = Default::default();
-        for r in 0..2 {
-            let (ts, os) = (sent[1 - r], into[r]);
-            if ts.len() != os.len() {
-                return Err(MeshError::Refused(format!(
-                    "card {r} has {} destinations for the other card's {} tensors",
-                    os.len(),
-                    ts.len()
-                )));
-            }
-            for (i, (t, o)) in ts.iter().zip(os).enumerate() {
-                if (t.rows, t.cols, t.elem) != (o.rows, o.cols, o.elem) {
-                    return Err(MeshError::Refused(format!(
-                        "card {r}'s destination {i} is [{}, {}] {:?}, the other card sends [{}, {}] {:?}",
-                        o.rows, o.cols, o.elem, t.rows, t.cols, t.elem
-                    )));
-                }
-            }
-            let pairs: Vec<(&DramTensor, &DramTensor)> =
-                ts.iter().copied().zip(os.iter().copied()).collect();
-            lists[1 - r] = transfers_many(&pairs, self.cards[r].words, self.max_transfer(), 1 - r);
-        }
-        for (r, os) in into.iter().enumerate() {
-            for o in *os {
-                self.cards[r].session.drop_twin(o).map_err(on(r))?;
-            }
-        }
-        let descs = [0, 1].map(|c| exchange_desc("mesh exchange", sent[c], into[c]));
-        // Folded exchanges are one op at the fold's end: none says yet where the other card is.
-        let both = self.fold.is_none() && lists.iter().all(|l| !l.is_empty());
-        self.run_exchange(&lists, descs)?;
-        for (c, sent) in sent.iter().enumerate() {
-            let session = &mut self.cards[c].session;
-            session.note_exchange(sent, both).map_err(on(c))?;
-        }
-        for r in 0..2 {
-            for (t, o) in sent[1 - r].iter().zip(into[r]) {
-                o.set_pad(t.pad());
-            }
-        }
-        self.captured(lists, [0, 1].map(|c| slot_bytes(sent[c].iter().copied())));
-        Ok(())
+        self.a_pair()?;
+        let way = |from: usize, to: usize| Move {
+            from,
+            to,
+            sent: sent[from],
+            into: into[to],
+        };
+        self.move_into(&[way(1, 0), way(0, 1)])
     }
 
     /// An exchange's transfers kept by an open capture, with its record ([`meter`]).
-    fn captured(&mut self, lists: [Vec<Entry>; 2], tensor_bytes: [u64; 2]) {
+    fn captured(&mut self, lists: Vec<Vec<Entry>>, tensor_bytes: Vec<u64>) {
         let label = self.cards[0].session.op_label();
         if let Some(c) = self.capture.as_mut() {
             c.exchanges
@@ -995,27 +1281,39 @@ impl<T: Transport> Mesh<T> {
         }
     }
 
+    /// Card `c`'s entries for one exchange, a neighbour each: ring its sender by what its lane
+    /// takes in `lists`, wait for what comes back.
+    fn entries_of(&self, c: usize, lists: &[Vec<Entry>]) -> Vec<Vec<[u32; 8]>> {
+        let card = &self.cards[c];
+        let len = |from, to| {
+            let lane = self
+                .lane(from, to)
+                .expect("neighbours have a lane each way");
+            lists[lane].len() as u32
+        };
+        let sides = card.peers.iter().zip(&card.words);
+        sides
+            .map(|(&p, &words)| exchange_entries(words, len(c, p), len(p, c)))
+            .collect()
+    }
+
     /// Load each sender's list (once it is idle) and enqueue each card's
-    /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`), card
+    /// ring-and-wait op for `lists` (lane `l`'s sends in `lists[l]`), card
     /// `c`'s op described by `descs[c]`.
-    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
+    fn run_exchange(&mut self, lists: &[Vec<Entry>], descs: Vec<OpDesc>) -> Result<()> {
         self.usable()?;
+        let entries: Vec<_> = (0..self.len()).map(|c| self.entries_of(c, lists)).collect();
         // A planned capture whose plan stopped queues no op more (`Session::plan_stopped`), and
-        // its end refuses it: its card would never ring, the other card's transfers would wait
-        // out their deadline, and the other card's op would wait for arrivals that never come. So
-        // neither card exchanges, nothing loaded and nothing rung, where either card's plan has
+        // its end refuses it: its card would never ring, its neighbours' transfers would wait
+        // out their deadline, and their ops would wait for arrivals that never come. So
+        // no card exchanges, nothing loaded and nothing rung, where any card's plan has
         // stopped or would stop at this exchange's op (asked before anything is loaded).
         if self.fold.is_none() {
             let mut takes = true;
-            for c in 0..2 {
-                let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
-                let entries = exchange_entries(self.cards[c].words, k_out, k_in);
-                if !entries.is_empty() {
-                    let steps = vec![Step::List {
-                        what: "mesh exchange",
-                        entries,
-                    }];
-                    takes &= self.cards[c].session.plan_takes_signal(steps);
+            for (card, entries) in self.cards.iter_mut().zip(&entries) {
+                let jobs = signal_jobs("mesh exchange", entries.clone());
+                if !jobs.is_empty() {
+                    takes &= card.session.plan_takes_signal(&jobs);
                 }
             }
             if !takes
@@ -1031,7 +1329,8 @@ impl<T: Transport> Mesh<T> {
             // A trace's list that the region does not hold whole is streamed at its replay
             // ([`Mesh::replay`]); only an entry no ring holds is refused, and the probe's room.
             let most = RingShape::with_slots(2).map_or(0, |r| r.pieces);
-            for (s, (held, new)) in c.lists.iter().zip(lists).enumerate() {
+            for ((held, new), lane) in c.lists.iter().zip(lists).zip(&self.lanes) {
+                let s = lane.from;
                 if let Some(n) = new.iter().map(|e| list_size(std::iter::once(e)).1).max() {
                     if n > most {
                         return Err(MeshError::Refused(format!(
@@ -1053,12 +1352,13 @@ impl<T: Transport> Mesh<T> {
             }
         }
         if let Some(f) = self.fold.as_mut() {
-            for (c, desc) in descs.into_iter().enumerate() {
-                let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
-                f.lists[c].extend_from_slice(&lists[c]);
-                let words = self.cards[c].words;
-                f.entries[c].extend(exchange_entries(words, k_out, k_in));
-                f.k_out[c] += k_out;
+            for (to, list) in f.lists.iter_mut().zip(lists) {
+                to.extend_from_slice(list);
+            }
+            for (c, (desc, new)) in descs.into_iter().zip(entries).enumerate() {
+                for (to, new) in f.entries[c].iter_mut().zip(new) {
+                    to.extend(new);
+                }
                 f.descs[c] = Some(match f.descs[c].take() {
                     Some(d) => d.join(desc),
                     None => desc,
@@ -1066,31 +1366,30 @@ impl<T: Transport> Mesh<T> {
             }
             return Ok(());
         }
-        for (s, list) in lists.iter().enumerate() {
+        for (l, list) in lists.iter().enumerate() {
             if !list.is_empty() {
-                self.load(s, list)?;
+                self.load(l, list)?;
             }
         }
-        let mut descs = descs.map(Some);
-        self.on_both(|m, c| {
-            let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
-            let desc = descs[c].take().expect("each card's op once");
-            m.ring_and_wait(c, k_out, k_in, desc)
+        let mut parts: Vec<_> = descs.into_iter().zip(entries).map(Some).collect();
+        self.on_every(|m, c| {
+            let (desc, entries) = parts[c].take().expect("each card's op once");
+            m.ring_and_wait(c, "mesh exchange", entries, lists, desc)
         })
     }
 
-    /// Run `f` for card 0, then card 1, with any sync either card's session
-    /// would make at once (the profile mode, batching off) held until both
-    /// have issued: each card's half of an exchange waits for the other
-    /// card's data, so a card that synced before the other issued would wait
+    /// Run `f` for each card in turn, with any sync a card's session
+    /// would make at once (the profile mode, batching off) held until all
+    /// have issued: each card's part of an exchange waits for its
+    /// neighbours' data, so a card that synced before they issued would wait
     /// out its deadline (`Session::defer_sync`).
-    fn on_both(&mut self, mut f: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
+    fn on_every(&mut self, mut f: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
         for c in &mut self.cards {
             c.session.defer_sync(true);
         }
         let mut issued = Ok(());
-        self.last_issue = [None; 2];
-        for c in 0..2 {
+        self.last_issue.fill(None);
+        for c in 0..self.len() {
             issued = f(self, c);
             self.last_issue[c] = Some((std::time::Instant::now(), issued.is_ok()));
             if issued.is_err() {
@@ -1109,12 +1408,12 @@ impl<T: Transport> Mesh<T> {
         issued.and(finished)
     }
 
-    /// Both cards' side of the exchanges, for a failure's report: read on the failure path only.
-    /// For each card, unit 0's last list queued and finished ([`Session::probe_unit_queue`]) and
-    /// its [`BELL`] and [`ARRIVED`] words (the doorbell its ops ring for its sender, and the
-    /// credits the other card's sender has given it), the count its ops rang, and its sender's
-    /// `ISSUED` and error words; and whether the last [`Mesh::on_both`] issued each card's half,
-    /// and the host time between the two. What tells a card that lags, a half never issued and a
+    /// Every card's side of the exchanges, for a failure's report: read on the failure path only.
+    /// For each card and neighbour, that unit's last list queued and finished
+    /// ([`Session::probe_unit_queue`]) and its [`BELL`] and [`ARRIVED`] words (the doorbell the
+    /// card's ops ring for its sender, and the credits the neighbour's sender has given it), the
+    /// count its ops rang, and its sender's `ISSUED` and error words; and whether the last [`Mesh::on_every`] issued each card's half,
+    /// and the host time from the first to the last. What tells a card that lags, a half never issued and a
     /// credit sent but lost apart.
     pub fn diagnose(&mut self) -> String {
         // Each piece printed as it is read, host facts first and each card read announced before it
@@ -1124,32 +1423,41 @@ impl<T: Transport> Mesh<T> {
             eprintln!("mesh diagnosis: {line}");
             out.push(line);
         };
-        say(match self.last_issue {
-            [Some((t0, ok0)), Some((t1, ok1))] => format!(
-                "the last exchange issued card 0's half {}, card 1's {}, {:.3} ms apart",
-                if ok0 { "ok" } else { "FAILED" },
-                if ok1 { "ok" } else { "FAILED" },
-                t1.duration_since(t0).as_secs_f64() * 1e3
+        let issued: Vec<_> = self.last_issue.iter().map_while(|i| *i).collect();
+        let how = |ok: bool| if ok { "ok" } else { "FAILED" };
+        let halves = issued.iter().enumerate().map(|(c, i)| match c {
+            0 => format!("card 0's half {}", how(i.1)),
+            c => format!("card {c}'s {}", how(i.1)),
+        });
+        let halves = halves.collect::<Vec<_>>().join(", ");
+        say(match (issued.first(), issued.last()) {
+            (Some(first), Some(last)) if issued.len() == self.len() => format!(
+                "the last exchange issued {halves}, {:.3} ms apart",
+                last.0.duration_since(first.0).as_secs_f64() * 1e3
             ),
-            [Some((_, ok0)), None] => format!(
-                "the last exchange issued card 0's half {} and NOT card 1's",
-                if ok0 { "ok" } else { "FAILED" }
+            (Some(_), _) => format!(
+                "the last exchange issued {halves} and NOT card {}'s",
+                issued.len()
             ),
             _ => "no exchange issued since the mesh opened".to_string(),
         });
         for (s, c) in self.cards.iter().enumerate() {
-            let queued = c.session.probe_queued(0);
-            let names: Vec<String> = queued
-                .iter()
-                .take(20)
-                .map(|(n, w)| format!("{n} {w}"))
-                .collect();
-            say(format!(
-                "card {s} (host's record): its ops rang {:#x}; unit 0's queued lists [{}]{}",
-                c.rung,
-                names.join(", "),
-                if queued.len() > 20 { " ..." } else { "" }
-            ));
+            for (u, &peer) in c.peers.iter().enumerate() {
+                let queued = c.session.probe_queued(u);
+                let names: Vec<String> = queued
+                    .iter()
+                    .take(20)
+                    .map(|(n, w)| format!("{n} {w}"))
+                    .collect();
+                let lane = self.lane(s, peer).expect("neighbours have a lane each way");
+                say(format!(
+                    "card {s} (host's record): its ops rang {:#x} for card {peer}; unit {u}'s \
+                     queued lists [{}]{}",
+                    self.lanes[lane].rung,
+                    names.join(", "),
+                    if queued.len() > 20 { " ..." } else { "" }
+                ));
+            }
             let units = c.session.probe_unfinished();
             say(format!(
                 "card {s} (host's record): {} units with lists not seen finished: {}",
@@ -1157,57 +1465,63 @@ impl<T: Transport> Mesh<T> {
                 units.join("; ")
             ));
         }
-        for s in 0..2 {
-            let link = self.movers[s].link();
-            let end = if s == 0 { link.a } else { link.b };
+        for s in 0..self.len() {
+            let sends = self.lanes.iter().filter(|l| l.from == s);
+            let senders: Vec<_> = sends.map(|l| (l.to, l.end_on(s))).collect();
             let Card {
                 session,
                 window,
                 words,
                 ..
             } = &mut self.cards[s];
-            if s == 1 {
-                say("reading card 1's ARC telemetry (is card 1 on the bus?)".to_string());
+            if s > 0 {
+                say(format!(
+                    "reading card {s}'s ARC telemetry (is card {s} on the bus?)"
+                ));
                 let alive = session
                     .device()
                     .chip_telemetry(window)
                     .map_or_else(|e| format!("refused: {e}"), |_| "read".to_string());
-                say(format!("card 1's ARC telemetry: {alive}"));
+                say(format!("card {s}'s ARC telemetry: {alive}"));
             }
-            say(format!("reading card {s}'s unit 0 queue"));
-            let queue = session.probe_unit_queue(0);
-            say(format!(
-                "card {s}'s unit 0 lists queued/finished {}",
-                queue.map_or("(mover not running)".to_string(), |(q, f)| format!(
-                    "{q:#x}/{f:#x}"
-                ))
-            ));
-            let d = session.device();
-            let mut read = |at: NocCoord<Noc0>, a: u64| {
-                d.read32(window, at, a)
-                    .map_or_else(|_| "?".to_string(), |v| format!("{v:#x}"))
-            };
-            say(format!(
-                "reading card {s}'s unit 0 credit words BELL and ARRIVED"
-            ));
-            let bell = read(*words, tt_isa::dm::credit_word(BELL) as u64);
-            let arrived = read(*words, tt_isa::dm::credit_word(ARRIVED) as u64);
-            say(format!("card {s}'s unit 0 BELL {bell}, ARRIVED {arrived}"));
-            // The sender's own queue words in E1's L1, read as `settle_sender` reads them: reads
+            for (u, words) in words.iter().enumerate() {
+                say(format!("reading card {s}'s unit {u} queue"));
+                let queue = session.probe_unit_queue(u);
+                say(format!(
+                    "card {s}'s unit {u} lists queued/finished {}",
+                    queue.map_or("(mover not running)".to_string(), |(q, f)| format!(
+                        "{q:#x}/{f:#x}"
+                    ))
+                ));
+                say(format!(
+                    "reading card {s}'s unit {u} credit words BELL and ARRIVED"
+                ));
+                let d = session.device();
+                let bell = word(d, window, *words, tt_isa::dm::credit_word(BELL) as u64);
+                let arrived = word(d, window, *words, tt_isa::dm::credit_word(ARRIVED) as u64);
+                say(format!(
+                    "card {s}'s unit {u} BELL {bell}, ARRIVED {arrived}"
+                ));
+            }
+            // The senders' own queue words in E1's L1, read as `settle_sender` reads them: reads
             // only, nothing of E0 or the firmware's own L1 is touched.
-            say(format!(
-                "reading card {s}'s sender (E1) ISSUED and error words"
-            ));
-            let issued = read(end.coord(), tt_isa::eth::mover::queue::ISSUED);
-            let error = read(end.coord(), tt_isa::eth::mover::ERROR);
-            say(format!("card {s}'s sender ISSUED {issued}, error {error}"));
+            for (to, end) in senders {
+                say(format!(
+                    "reading card {s}'s sender (E1) to card {to}, ISSUED and error words"
+                ));
+                let d = session.device();
+                let issued = word(d, window, end.coord(), tt_isa::eth::mover::queue::ISSUED);
+                let error = word(d, window, end.coord(), tt_isa::eth::mover::ERROR);
+                say(format!(
+                    "card {s}'s sender to card {to} ISSUED {issued}, error {error}"
+                ));
+            }
         }
-        // Every Ethernet end (link `l` carries card `l`'s sends, card 0 at each link's `a` end):
-        // its mover's words and its TT-link receive state, reads only.
-        for l in 0..2 {
-            for card in 0..2 {
-                let tile = self.end_on(l, card);
-                let role = if card == l { "sender" } else { "receiver" };
+        // Every Ethernet end: its mover's words and its TT-link receive state, reads only.
+        for (l, lane) in self.lanes.iter().enumerate() {
+            for card in lane.ends() {
+                let tile = lane.end_on(card);
+                let role = lane.role(card);
                 let (x, y) = (tile.coord().x(), tile.coord().y());
                 let Card {
                     session, window, ..
@@ -1229,37 +1543,44 @@ impl<T: Transport> Mesh<T> {
         out.join("; ")
     }
 
-    fn load(&mut self, s: usize, list: &[Entry]) -> Result<()> {
-        self.loaded[s] = None;
-        self.settle_sender(s)?;
-        let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
-        let issued = m.load_entries(
-            c.session.device(),
-            &c.window,
-            dir(s),
-            Doorbell::Tensix(c.words, tt_isa::dm::credit_word(BELL)),
-            list,
-            0,
-        )?;
-        if issued != c.rung {
+    fn load(&mut self, l: usize, list: &[Entry]) -> Result<()> {
+        self.lanes[l].loaded = None;
+        self.settle_sender(l)?;
+        let lane = &mut self.lanes[l];
+        let (dir, bell) = (lane.dir(), lane.doorbell());
+        let c = &mut self.cards[lane.from];
+        let issued =
+            (lane.mover).load_entries(c.session.device(), &c.window, dir, bell, list, 0)?;
+        if issued != lane.rung {
             return Err(MeshError::Refused(format!(
-                "card {s}'s sender has sent {issued} transfers, its ops rang {}",
-                c.rung
+                "card {}'s sender has sent {issued} transfers, its ops rang {}",
+                lane.from, lane.rung
             )));
         }
         Ok(())
     }
 
-    /// Card `c`'s op: ring its sender by `k_out`, wait for `k_in` arrivals and
+    /// Card `c`'s op, `entries` a neighbour ([`Mesh::entries_of`]): ring its senders by what
+    /// `lists` holds of their lanes, wait for the neighbours' arrivals and
     /// take them back off the count; `desc` names the tensors exchanged.
-    fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32, desc: OpDesc) -> Result<()> {
-        let card = &mut self.cards[c];
-        let entries = exchange_entries(card.words, k_out, k_in);
-        if entries.is_empty() {
+    fn ring_and_wait(
+        &mut self,
+        c: usize,
+        what: &'static str,
+        entries: Vec<Vec<[u32; 8]>>,
+        lists: &[Vec<Entry>],
+        desc: OpDesc,
+    ) -> Result<()> {
+        let jobs = signal_jobs(what, entries);
+        if jobs.is_empty() {
             return Ok(());
         }
-        signal_op(&mut card.session, "mesh exchange", entries, desc).map_err(on(c))?;
-        card.rung = card.rung.wrapping_add(k_out);
+        signal_op(&mut self.cards[c].session, jobs, desc).map_err(on(c))?;
+        for (lane, list) in self.lanes.iter_mut().zip(lists) {
+            if lane.from == c {
+                lane.rung = lane.rung.wrapping_add(list.len() as u32);
+            }
+        }
         Ok(())
     }
 
@@ -1269,14 +1590,20 @@ impl<T: Transport> Mesh<T> {
     /// sender's list once and submits one list a card with every exchange's
     /// entries -- no op and no barrier an exchange. Exchange `i + 1`'s ring
     /// follows exchange `i`'s wait on each card, so a chain keeps its order;
-    /// only unit 0 waits, so the ops between folded exchanges must not be
+    /// only the neighbours' units wait, so the ops between folded exchanges must not be
     /// enqueued meanwhile (a probe of the exchange path's floor, not an API).
     #[doc(hidden)]
     pub fn fold_begin(&mut self) -> Result<()> {
         if self.fold.is_some() {
             return Err(MeshError::Refused("already folding".into()));
         }
-        self.fold = Some(Fold::default());
+        self.fold = Some(Fold {
+            lists: vec![Vec::new(); self.lanes.len()],
+            entries: (self.cards.iter())
+                .map(|c| vec![Vec::new(); c.peers.len()])
+                .collect(),
+            descs: vec![None; self.len()],
+        });
         Ok(())
     }
 
@@ -1287,33 +1614,21 @@ impl<T: Transport> Mesh<T> {
             .fold
             .take()
             .ok_or_else(|| MeshError::Refused("not folding".into()))?;
-        for (s, list) in f.lists.iter().enumerate() {
+        for (l, list) in f.lists.iter().enumerate() {
             if !list.is_empty() {
-                self.load(s, list)?;
+                self.load(l, list)?;
             }
         }
-        let mut descs = f.descs.clone();
-        self.on_both(|m, c| {
-            if f.entries[c].is_empty() {
-                return Ok(());
-            }
-            let desc = descs[c]
-                .take()
-                .unwrap_or_else(|| OpDesc::new("mesh exchanges, folded", [], []).moved_by("E1"));
-            let card = &mut m.cards[c];
-            signal_op(
-                &mut card.session,
-                "mesh exchanges, folded",
-                f.entries[c].clone(),
-                desc,
-            )
-            .map_err(on(c))?;
-            card.rung = card.rung.wrapping_add(f.k_out[c]);
-            Ok(())
+        let (what, lists) = ("mesh exchanges, folded", f.lists);
+        let mut parts: Vec<_> = f.descs.into_iter().zip(f.entries).map(Some).collect();
+        self.on_every(|m, c| {
+            let (desc, entries) = parts[c].take().expect("each card's op once");
+            let desc = desc.unwrap_or_else(|| OpDesc::new(what, [], []).moved_by("E1"));
+            m.ring_and_wait(c, what, entries, &lists, desc)
         })
     }
 
-    /// Open a capture on both cards: the ops and exchanges until
+    /// Open a capture on every card: the ops and exchanges until
     /// [`Mesh::end_trace`] run now and are recorded.
     pub fn begin_trace(&mut self) -> Result<()> {
         if self.capture.is_some() {
@@ -1322,7 +1637,7 @@ impl<T: Transport> Mesh<T> {
         for (c, card) in self.cards.iter_mut().enumerate() {
             card.session.begin_trace().map_err(on(c))?;
         }
-        self.capture = Some(Captured::default());
+        self.capture = Some(Captured::of(self.lanes.len()));
         Ok(())
     }
 
@@ -1335,13 +1650,13 @@ impl<T: Transport> Mesh<T> {
             .map(|_| ())
     }
 
-    /// Whether either card's last plan pass made a plan ([`Session::has_pending_plan`]).
+    /// Whether any card's last plan pass made a plan ([`Session::has_pending_plan`]).
     pub fn has_pending_plan(&self) -> bool {
         self.cards.iter().any(|c| c.session.has_pending_plan())
     }
 
     /// A capture applying each card's last plan ([`Session::begin_trace_planned_as`], kept under
-    /// `key`); a card without one captures plainly. `false`, beginning nothing, if neither has one.
+    /// `key`); a card without one captures plainly. `false`, beginning nothing, if none has one.
     pub fn begin_trace_planned(&mut self, key: u64) -> Result<bool> {
         if !self.has_pending_plan() {
             return Ok(false);
@@ -1358,7 +1673,7 @@ impl<T: Transport> Mesh<T> {
 
     /// Whether [`Mesh::begin_trace_cached`] would apply a plan: a card keeps one under `key`, and
     /// each that does not is known to plan nothing. One card's file of an earlier process lost, the
-    /// other's is not used either: both plan again.
+    /// others' are not used either: all plan again.
     pub fn has_plan(&mut self, key: u64) -> bool {
         // Every card asked: each reads its own.
         let has: Vec<bool> = (self.cards.iter_mut())
@@ -1374,7 +1689,7 @@ impl<T: Transport> Mesh<T> {
     }
 
     /// A capture applying each card's plan kept under `key` ([`Session::begin_trace_cached`]); a
-    /// card without one captures plainly. `false`, beginning nothing, if neither keeps one.
+    /// card without one captures plainly. `false`, beginning nothing, if none keeps one.
     pub fn begin_trace_cached(&mut self, key: u64) -> Result<bool> {
         if !self.has_plan(key) {
             return Ok(false);
@@ -1410,7 +1725,7 @@ impl<T: Transport> Mesh<T> {
                 }
             }
         }
-        self.capture = Some(Captured::default());
+        self.capture = Some(Captured::of(self.lanes.len()));
         Ok(any)
     }
 }
@@ -1421,50 +1736,54 @@ where
 {
     /// Close the capture: each card's end of trace (its barrier analysis, pruning and store) on
     /// its own thread at once ([`Mesh::each_card`]), as a replay is issued. Each touches only its
-    /// card's session; the two halves are the same size, so one after the other half the time
+    /// card's session; the cards' parts are the same size, so one after the other most of the time
     /// was serial for nothing (two-card Qwen4: ~98 s of a 389-s build). A
-    /// card that fails gives back the other's trace.
+    /// card that fails gives back the others' traces.
     pub fn end_trace(&mut self) -> Result<MeshTrace> {
         let captured = self
             .capture
             .take()
             .ok_or_else(|| MeshError::Refused("no mesh capture is open".into()))?;
         let ended = self.each_card(|_, s| s.end_trace());
-        let traces = match ended {
-            [Ok(a), Ok(b)] => [a, b],
-            [a, b] => {
-                let mut first = None;
-                for (c, r) in [a, b].into_iter().enumerate() {
-                    match r {
-                        Ok(t) => {
-                            let _ = self.cards[c].session.release_trace(t);
-                        }
-                        Err(e) => {
-                            first.get_or_insert(on(c)(e));
-                        }
+        let mut traces = Vec::with_capacity(ended.len());
+        if ended.iter().all(|r| r.is_ok()) {
+            traces.extend(ended.into_iter().flatten());
+        } else {
+            let mut first = None;
+            for (c, r) in ended.into_iter().enumerate() {
+                match r {
+                    Ok(t) => {
+                        let _ = self.cards[c].session.release_trace(t);
+                    }
+                    Err(e) => {
+                        first.get_or_insert(on(c)(e));
                     }
                 }
-                return Err(first.expect("a card failed"));
             }
-        };
+            return Err(first.expect("a card failed"));
+        }
         let id = self.next_trace;
         self.next_trace += 1;
         // What each sender's loaded list holds against what its descriptors fit, in the startup
         // report: which trace a larger shape would push past `queue::fits`.
-        let sizes = captured.lists.each_ref().map(|l| list_size(l.iter()));
+        let sizes = captured.lists.iter().zip(&self.lanes).map(|(l, lane)| {
+            let size = list_size(l.iter());
+            format!(
+                "card {}'s sender {} entries, {} pieces ({} B)",
+                lane.from,
+                size.0,
+                size.1,
+                list_bytes(size)
+            )
+        });
+        let sizes: Vec<_> = sizes.collect();
         crate::startup::note(
             "mesh trace exchanges",
             std::time::Duration::ZERO,
             format!(
-                "mesh trace {id}: {} exchanges; card 0's sender {} entries, {} pieces ({} B), \
-                 card 1's {} entries, {} pieces ({} B), of {} B (a list past it is streamed)",
+                "mesh trace {id}: {} exchanges; {}, of {} B (a list past it is streamed)",
                 captured.exchanges.len(),
-                sizes[0].0,
-                sizes[0].1,
-                list_bytes(sizes[0]),
-                sizes[1].0,
-                sizes[1].1,
-                list_bytes(sizes[1]),
+                sizes.join(", "),
                 tt_isa::eth::mover::queue::DESCRIPTORS_END - tt_isa::eth::mover::queue::LIST,
             ),
         );
@@ -1475,7 +1794,7 @@ where
         })
     }
 
-    /// Run a mesh trace again: both cards' traces replayed, each sender's list
+    /// Run a mesh trace again: every card's trace replayed, each sender's list
     /// holding the capture's transfers. The replayed ops ring and wait for
     /// the same counts the capture's did.
     ///
@@ -1496,19 +1815,19 @@ where
     /// `ISSUED`, rewrites the slots and pieces E1 has sent with the next entries, fences them
     /// and advances `LIMIT` (the hazard rule is `link::stream`'s). This replay then returns
     /// only once every entry is written, the host polling meanwhile. A refill that fails, or
-    /// a stall ([`STREAM_STALL`]), fails the replay ([`MeshError::Stream`]) and cancels both
-    /// cards' exchange waits ([`STREAM_ABORT`]). [`Mesh::stream_stats`] says how near each E1
+    /// a stall ([`STREAM_STALL`]), fails the replay ([`MeshError::Stream`]) and cancels every
+    /// card's exchange waits ([`STREAM_ABORT`]). [`Mesh::stream_stats`] says how near each E1
     /// came to its bound.
     ///
-    /// **Both cards' replays are issued at once** ([`Mesh::each_card`]): a
+    /// **Every card's replay is issued at once** ([`Mesh::each_card`]): a
     /// replay's start is a few uncached writes a unit (~1.8 us; 120 units a
     /// card), so issued one card after the other, card 1 started ~0.22 ms
     /// after card 0 and every exchange waited for it (the data-parallel
     /// lane's meter, MNIST's 0.435-ms replay issue).
     pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
         self.usable()?;
-        let mut streams: [Option<QueueStream>; 2] = [None, None];
-        for s in 0..2 {
+        let mut streams: Vec<Option<QueueStream>> = self.lanes.iter().map(|_| None).collect();
+        for s in 0..self.lanes.len() {
             let list = &t.captured.lists[s];
             if list.is_empty() {
                 continue;
@@ -1516,11 +1835,11 @@ where
             let (entries, pieces) = list_size(list.iter());
             let probe = PROBE_STREAM_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
             if probe == 0 && tt_isa::eth::mover::queue::fits(entries, pieces) {
-                if self.loaded[s] == Some(t.id) {
+                if self.lanes[s].loaded == Some(t.id) {
                     self.settle_sender(s)?;
                 } else {
                     self.load(s, list)?;
-                    self.loaded[s] = Some(t.id);
+                    self.lanes[s].loaded = Some(t.id);
                 }
             } else {
                 streams[s] = Some(self.stream_start(s, list, probe)?);
@@ -1529,7 +1848,7 @@ where
         for c in &mut self.cards {
             c.session.defer_sync(true);
         }
-        let traces = t.traces;
+        let traces = &t.traces;
         let issued = self.each_card(|c, s| s.replay(traces[c]));
         // Refilled while both cards run, before any sync a card's session deferred: a sync
         // would wait for exchanges whose transfers are not yet written.
@@ -1550,7 +1869,7 @@ where
         };
         for (s, st) in streams.iter().enumerate() {
             if let Some(st) = st {
-                self.streamed[s] = Some(st.stats());
+                self.lanes[s].streamed = Some(st.stats());
             }
         }
         let mut first = Ok(());
@@ -1560,8 +1879,9 @@ where
             if first.is_ok() {
                 first = r.and(finished).map_err(on(c));
             }
-            let sent = t.captured.lists[c].len() as u32;
-            card.rung = card.rung.wrapping_add(sent);
+        }
+        for (lane, list) in self.lanes.iter_mut().zip(&t.captured.lists) {
+            lane.rung = lane.rung.wrapping_add(list.len() as u32);
         }
         // A card whose replay was not issued says why; otherwise a failed stream does.
         match all_issued {
@@ -1570,41 +1890,38 @@ where
         }
     }
 
-    /// What each sender's stream saw in the last replay that streamed its list: how near E1
+    /// What each lane's stream saw in the last replay that streamed its list: how near E1
     /// came to its bound (`min_ahead`) and how long it waited there (`stalled`). `None` for a
     /// sender whose lists were all loaded whole.
-    pub fn stream_stats(&self) -> [Option<StreamStats>; 2] {
-        self.streamed
+    pub fn stream_stats(&self) -> Vec<Option<StreamStats>> {
+        self.lanes.iter().map(|l| l.streamed).collect()
     }
 
-    /// Start streaming card `s`'s sends through its sender's ring (`link::QueueStream`): the
+    /// Start streaming lane `s`'s sends through its sender's ring (`link::QueueStream`): the
     /// sender settled, every entry checked, the first window written. `probe`: a ring of that
     /// many slots ([`probe_stream`]), 0 the list's own ([`RingShape::for_list`]).
     fn stream_start(&mut self, s: usize, list: &[Entry], probe: u32) -> Result<QueueStream> {
-        self.loaded[s] = None;
+        self.lanes[s].loaded = None;
         self.settle_sender(s)?;
-        let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
+        let lane = &mut self.lanes[s];
+        let (from, dir, bell) = (lane.from, lane.dir(), lane.doorbell());
+        let (c, m) = (&mut self.cards[from], &mut lane.mover);
         let encoded = m.encode(list)?;
         let ring = match probe {
             0 => RingShape::for_list(&encoded),
             n => RingShape::with_slots(n),
         }
         .ok_or_else(|| {
-            MeshError::Refused(format!("card {s}'s sender list has an entry no ring holds"))
+            MeshError::Refused(format!(
+                "card {from}'s sender list has an entry no ring holds"
+            ))
         })?;
-        let mut st = m.stream_start(
-            c.session.device(),
-            &c.window,
-            dir(s),
-            Doorbell::Tensix(c.words, tt_isa::dm::credit_word(BELL)),
-            encoded,
-            ring,
-        )?;
-        if st.base() != c.rung {
+        let mut st = m.stream_start(c.session.device(), &c.window, dir, bell, encoded, ring)?;
+        if st.base() != lane.rung {
             return Err(MeshError::Refused(format!(
-                "card {s}'s sender has sent {} transfers, its ops rang {}",
+                "card {from}'s sender has sent {} transfers, its ops rang {}",
                 st.base(),
-                c.rung
+                lane.rung
             )));
         }
         st.set_fault(
@@ -1621,7 +1938,7 @@ where
     /// Refill each stream as its sender sends, until every entry is written: E1 sends the rest
     /// with no host. Fails, naming the card, on a refill's error or a stall: no stream's
     /// sender has sent anything for [`STREAM_STALL`] (on the simulator, that many polls' cycles).
-    fn stream(&mut self, streams: &mut [Option<QueueStream>; 2]) -> Result<()> {
+    fn stream(&mut self, streams: &mut [Option<QueueStream>]) -> Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
         let simulated = self
             .cards
@@ -1638,11 +1955,13 @@ where
                     continue;
                 };
                 pending.get_or_insert(s);
-                let (c, m) = (&mut self.cards[s], &self.movers[s]);
+                let lane = &self.lanes[s];
+                let c = &mut self.cards[lane.from];
                 let before = st.sent();
-                m.stream_refill(c.session.device(), &c.window, st)
+                (lane.mover)
+                    .stream_refill(c.session.device(), &c.window, st)
                     .map_err(|e| MeshError::Stream {
-                        card: s,
+                        card: lane.from,
                         why: e.to_string(),
                     })?;
                 moved |= st.sent() != before;
@@ -1660,9 +1979,9 @@ where
             };
             if stalled {
                 let st = streams[s].as_ref().expect("pending");
-                let (c, m) = (&mut self.cards[s], &self.movers[s]);
-                let end = m.link();
-                let end = if s == 0 { end.a } else { end.b };
+                let from = self.lanes[s].from;
+                let end = self.lanes[s].end_on(from);
+                let c = &mut self.cards[from];
                 let code = c
                     .session
                     .device()
@@ -1672,7 +1991,7 @@ where
                     self.dump_ends();
                 }
                 return Err(MeshError::Stream {
-                    card: s,
+                    card: from,
                     why: format!(
                         "its sender sent nothing for {} with {} of {} transfers written and {} \
                          sent (E1's error code {code})",
@@ -1696,28 +2015,31 @@ where
         }
     }
 
-    /// Each card's sending Ethernet tile's NoC #1 interface, on stderr (`TT_STALL_DUMP=1`): what E1
+    /// Each card's Ethernet tiles' NoC #1 interface, on stderr (`TT_STALL_DUMP=1`): what E1
     /// had asked of the network when its exchange stalled.
     fn dump_ends(&mut self) {
         for (s, c) in self.cards.iter_mut().enumerate() {
-            for (l, m) in self.movers.iter().enumerate() {
-                let end = if s == 0 { m.link().a } else { m.link().b };
+            let on_card = self.lanes.iter().enumerate();
+            for (l, lane) in on_card.filter(|(_, l)| l.ends().contains(&s)) {
+                let end = lane.end_on(s);
                 let state = Mover::niu1(c.session.device(), &c.window, end);
                 eprintln!("card {s}, link {l}'s end, NoC #1: {state:x?}");
             }
         }
     }
 
-    /// Cancel both cards' exchange waits ([`STREAM_ABORT`]): each card's exchange op waits on
-    /// its unit 0's [`ARRIVED`] word, and every credit poll reads that tile's abort word.
+    /// Cancel every card's exchange waits ([`STREAM_ABORT`]): each card's exchange op waits on
+    /// its neighbours' units' [`ARRIVED`] words, and every credit poll reads that tile's abort word.
     fn abort_exchanges(&mut self) {
         for c in &mut self.cards {
-            let _ = crate::channel::cancel(c.session.device(), &c.window, c.words, STREAM_ABORT);
+            for &tile in &c.words {
+                let _ = crate::channel::cancel(c.session.device(), &c.window, tile, STREAM_ABORT);
+            }
         }
     }
 
-    /// [`Mesh::replay`] once with every E1's trace ring on ([`meter`]): both cards idle and
-    /// both senders settled before and after, each sender's `SENT` read on either side, and
+    /// [`Mesh::replay`] once with every E1's trace ring on ([`meter`]): every card idle and
+    /// every sender settled before and after, each sender's `SENT` read on either side, and
     /// the rings taken (a filled ring as its prefix). On the simulator, which does not model
     /// E1's counter, no ring is recorded: the records and the numbering alone. Slower than a
     /// replay (the host reads every ring): a meter, not a timing.
@@ -1746,44 +2068,57 @@ where
         let after = self.senders_sent()?;
         let (rings, filled) = match rings {
             Some((r, f)) => (Some(r), f),
-            None => (None, Default::default()),
+            None => (None, vec![[false; 2]; self.lanes.len()]),
         };
         Ok(MeteredReplay {
             exchanges: t.exchanges().to_vec(),
-            first_seq: before.map(|n| n.wrapping_add(1)),
-            sent: [0, 1].map(|s| after[s].wrapping_sub(before[s])),
+            first_seq: before.iter().map(|n| n.wrapping_add(1)).collect(),
+            sent: (after.iter().zip(&before))
+                .map(|(a, b)| a.wrapping_sub(*b))
+                .collect(),
             rings,
             filled,
         })
     }
 
-    /// `f` on both cards' sessions at once, card 0's on this thread and card
-    /// 1's on the mesh's own second thread (started once, kept), where the
-    /// transports allow it (silicon: two devices, each its own file); one
+    /// `f` on every card's session at once, card 0's on this thread and each
+    /// other's on a thread of the mesh's own (started once, kept), where the
+    /// transports allow it (silicon: each device its own file); one
     /// after the other, card 0 first, on a simulator (ttsim is one
     /// process-wide library and is not reentrant). Each card's result, in
-    /// card order; a panic in either half is raised here once both ended.
+    /// card order; a panic in any part is raised here once all ended.
     /// For the host's per-card work around a replay that need not wait for
-    /// the other card: its start, a trace's inputs written, its outputs read.
-    pub fn each_card<R: Send>(&mut self, f: impl Fn(usize, &mut Session<T>) -> R + Sync) -> [R; 2] {
+    /// another card: its start, a trace's inputs written, its outputs read.
+    pub fn each_card<R: Send>(&mut self, f: impl Fn(usize, &mut Session<T>) -> R + Sync) -> Vec<R> {
         let simulated = self
             .cards
             .iter_mut()
             .any(|c| c.session.device().transport().is_simulated());
-        let [c0, c1] = &mut self.cards;
+        let sessions = self.cards.iter_mut().map(|c| &mut c.session);
         if simulated {
-            let r0 = f(0, &mut c0.session);
-            return [r0, f(1, &mut c1.session)];
+            return sessions.enumerate().map(|(c, s)| f(c, s)).collect();
         }
-        let worker = self.worker.get_or_insert_with(Worker::spawn);
-        worker.both(&mut c0.session, &mut c1.session, &f)
+        let mut sessions: Vec<_> = sessions.collect();
+        for c in self.workers.len() + 1..sessions.len() {
+            self.workers.push(Worker::spawn(c));
+        }
+        fan(&self.workers, &mut sessions, &f)
+    }
+
+    /// [`Mesh::each_card`] on a pair: `[card 0's, card 1's]`.
+    pub fn both_cards<R: Send>(
+        &mut self,
+        f: impl Fn(usize, &mut Session<T>) -> R + Sync,
+    ) -> [R; 2] {
+        assert_eq!(self.len(), 2, "a pair's two cards");
+        pair(self.each_card(f))
     }
 }
 
 impl MeshTrace {
-    /// Each card's session trace: `[card 0's, card 1's]`.
-    pub fn traces(&self) -> [TraceId; 2] {
-        self.traces
+    /// Each card's session trace, in card order.
+    pub fn traces(&self) -> &[TraceId] {
+        &self.traces
     }
 
     /// The capture's exchanges, in order, each with what its senders send ([`meter`]).
@@ -1795,21 +2130,21 @@ impl MeshTrace {
 impl<T: Transport> Mesh<T> {
     /// The Ethernet tiles the exchanges go over: a snapshot is of a mesh joined as this one.
     pub fn joined(&self) -> String {
-        let links = self.movers.each_ref().map(Mover::link);
+        let links: Vec<_> = self.lanes.iter().map(|l| l.mover.link()).collect();
         format!("{links:?}")
     }
 
-    /// `t` as [`Mesh::read_trace`] reads it, for a snapshot of both cards
+    /// `t` as [`Mesh::read_trace`] reads it, for a snapshot of every card
     /// (`Session::take_snapshot_beside`): which trace each card's is, and what its senders send.
     /// Refused where a transfer is not what a capture makes ([`pack`]).
     pub fn write_trace(&self, t: &MeshTrace, w: &mut Writer) -> Result<()> {
         t.traces.iter().for_each(|id| w.u64(id.raw()));
-        for (s, list) in t.captured.lists.iter().enumerate() {
+        for (list, lane) in t.captured.lists.iter().zip(&self.lanes) {
             w.len(list.len());
             for e in list {
                 let made = match e {
                     Entry::Pieces { pieces, signal } => {
-                        (*signal == arrived_at(self.cards[1 - s].words)).then_some(pieces)
+                        (*signal == arrived_at(lane.arrived)).then_some(pieces)
                     }
                     Entry::One(_) => None,
                 };
@@ -1847,37 +2182,46 @@ impl<T: Transport> Mesh<T> {
         for (c, card) in self.cards.iter_mut().enumerate() {
             channels.push(card.session.dram_channels().map_err(on(c))?);
         }
-        let words = [0, 1].map(|c| self.cards[c].words);
+        let (n, lanes) = (self.lanes.len(), &self.lanes);
         let read = |r: &mut Reader| {
-            let traces = [TraceId::from_raw(r.u64()?), TraceId::from_raw(r.u64()?)];
+            let traces: Option<Vec<_>> = (channels.iter())
+                .map(|_| r.u64().map(TraceId::from_raw))
+                .collect();
+            let traces = traces?;
             let place = |r: &mut Reader, c: usize| {
                 let (channel, at) = (r.u64()?, r.u64()?);
                 let mut of = channels[c].iter();
                 let channel = of.find(|k| u64::from(k.index()) == channel)?;
                 Some((*channel, at))
             };
-            let list = |r: &mut Reader, s: usize| {
+            let list = |r: &mut Reader, lane: &Lane| {
                 r.all(|r| {
                     let pieces = r.all(|r| {
-                        let (from, to, len) = (place(r, s)?, place(r, 1 - s)?, r.u64()?);
+                        let (from, to, len) = (place(r, lane.from)?, place(r, lane.to)?, r.u64()?);
                         Some(Piece {
                             src: Source::Dram(from.0.range(from.1, len)?),
                             dst: Dest::Dram(to.0.range(to.1, len)?),
                             len: len.try_into().ok()?,
                         })
                     })?;
-                    let signal = arrived_at(words[1 - s]);
+                    let signal = arrived_at(lane.arrived);
                     Some(Entry::Pieces { pieces, signal })
                 })
             };
-            let lists = [list(r, 0)?, list(r, 1)?];
+            let lists: Option<Vec<_>> = lanes.iter().map(|l| list(r, l)).collect();
+            let lists = lists?;
             let exchanges = r.all(|r| {
+                let label = r.text()?.into();
+                let counts = |r: &mut Reader| (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>();
+                let (transfers, pieces) = (counts(r)?, counts(r)?);
+                let sizes = |r: &mut Reader| (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>();
+                let (bytes, tensor_bytes) = (sizes(r)?, sizes(r)?);
                 Some(ExchangeRecord {
-                    label: r.text()?.into(),
-                    transfers: [r.u32()?, r.u32()?],
-                    pieces: [r.u32()?, r.u32()?],
-                    bytes: [r.u64()?, r.u64()?],
-                    tensor_bytes: [r.u64()?, r.u64()?],
+                    label,
+                    transfers,
+                    pieces,
+                    bytes,
+                    tensor_bytes,
                 })
             })?;
             Some((traces, Captured { lists, exchanges }))
@@ -1895,31 +2239,27 @@ impl<T: Transport> Mesh<T> {
 
     /// Release a mesh trace's session traces.
     pub fn release(&mut self, t: MeshTrace) -> Result<()> {
-        for l in &mut self.loaded {
-            if *l == Some(t.id) {
-                *l = None;
+        for l in &mut self.lanes {
+            if l.loaded == Some(t.id) {
+                l.loaded = None;
             }
         }
-        for c in 0..2 {
-            self.cards[c]
-                .session
-                .release_trace(t.traces[c])
-                .map_err(on(c))?;
+        for (c, card) in self.cards.iter_mut().enumerate() {
+            card.session.release_trace(t.traces[c]).map_err(on(c))?;
         }
         Ok(())
     }
 
-    /// Hold card `r`'s receiving E1 in reset: nothing sent to card `r` lands
+    /// Hold card `r`'s receiving E1s in reset: nothing sent to card `r` lands
     /// (a negative control's broken link). The mesh cannot exchange again.
     #[doc(hidden)]
     pub fn park_receiver(&mut self, r: usize) -> Result<()> {
-        let link = self.movers[1 - r].link();
-        let end = if r == 0 { link.a } else { link.b };
-        let c = &mut self.cards[r];
-        c.session
-            .device()
-            .park_e1(&c.window, end)
-            .map_err(LinkError::from)?;
+        for lane in self.lanes.iter().filter(|l| l.to == r) {
+            let c = &mut self.cards[r];
+            (c.session.device())
+                .park_e1(&c.window, lane.end_on(r))
+                .map_err(LinkError::from)?;
+        }
         Ok(())
     }
 
@@ -1932,7 +2272,7 @@ impl<T: Transport> Mesh<T> {
     pub fn null_exchange(&mut self) -> Result<()> {
         for (c, card) in self.cards.iter_mut().enumerate() {
             // Each card's op waits only for its own word.
-            let (x, y) = (card.words.x() as u32, card.words.y() as u32);
+            let (x, y) = (card.words[0].x() as u32, card.words[0].y() as u32);
             let arrived = tt_isa::dm::credit_word(ARRIVED);
             let entries = vec![
                 [tt_isa::dm::op::CREDIT, x, y, arrived, 1, 0, 0, 0],
@@ -1948,15 +2288,12 @@ impl<T: Transport> Mesh<T> {
                     0,
                 ],
             ];
-            signal_op(
-                &mut card.session,
-                "mesh exchange, no transfer",
-                entries,
-                OpDesc::new("mesh exchange, no transfer", [], []),
-            )
-            .map_err(on(c))?;
+            let what = "mesh exchange, no transfer";
+            let jobs = signal_jobs(what, vec![entries]);
+            signal_op(&mut card.session, jobs, OpDesc::new(what, [], [])).map_err(on(c))?;
         }
-        self.captured(Default::default(), [0, 0]);
+        let n = self.lanes.len();
+        self.captured(vec![Vec::new(); n], vec![0; n]);
         Ok(())
     }
 
@@ -1964,61 +2301,61 @@ impl<T: Transport> Mesh<T> {
     /// each E1's own cycle counter). Only between exchanges: call
     /// [`Mesh::settle`] first. Silicon-only (ttsim does not model the counter).
     pub fn set_e1_trace(&mut self, on: bool) -> Result<()> {
-        for s in 0..2 {
-            let link = self.movers[s].link();
-            for (card, end) in [(0usize, link.a), (1, link.b)] {
+        for lane in &mut self.lanes {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
                 let c = &mut self.cards[card];
-                self.movers[s].set_trace(c.session.device(), &c.window, end, on)?;
+                lane.mover
+                    .set_trace(c.session.device(), &c.window, end, on)?;
             }
         }
         Ok(())
     }
 
-    /// What every E1 recorded since [`Mesh::set_e1_trace`]: `[s][0]` card `s`'s
-    /// sending end, `[s][1]` the other card's receiving end of the same link.
-    pub fn take_e1_traces(&mut self) -> Result<[[Vec<crate::link::EthEvent>; 2]; 2]> {
-        let mut out: [[Vec<crate::link::EthEvent>; 2]; 2] = Default::default();
-        for s in 0..2 {
-            let link = self.movers[s].link();
-            for (card, end) in [(0usize, link.a), (1, link.b)] {
+    /// What every E1 recorded since [`Mesh::set_e1_trace`]: `[l][0]` lane `l`'s
+    /// sending end, `[l][1]` its receiving end.
+    pub fn take_e1_traces(&mut self) -> Result<E1Rings> {
+        let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
+        for (s, lane) in self.lanes.iter_mut().enumerate() {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
                 let c = &mut self.cards[card];
-                let t = self.movers[s].take_trace(c.session.device(), &c.window, end)?;
-                out[s][usize::from(card != s)] = t;
+                let t = lane.mover.take_trace(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != lane.from)] = t;
             }
         }
         Ok(out)
     }
 
     /// [`Mesh::take_e1_traces`], a ring that filled returned as the prefix it holds, flagged
-    /// (`[s][0]` card `s`'s sending end, `[s][1]` the receiving end).
-    pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, [[bool; 2]; 2])> {
-        let mut out: E1Rings = Default::default();
-        let mut filled = [[false; 2]; 2];
-        for s in 0..2 {
-            let link = self.movers[s].link();
-            for (card, end) in [(0usize, link.a), (1, link.b)] {
+    /// (`[l][0]` lane `l`'s sending end, `[l][1]` the receiving end).
+    pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, Vec<[bool; 2]>)> {
+        let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
+        let mut filled = vec![[false; 2]; self.lanes.len()];
+        for (s, lane) in self.lanes.iter_mut().enumerate() {
+            for card in lane.ends() {
+                let end = lane.end_on(card);
                 let c = &mut self.cards[card];
                 let (t, full) =
-                    self.movers[s].take_trace_prefix(c.session.device(), &c.window, end)?;
-                out[s][usize::from(card != s)] = t;
-                filled[s][usize::from(card != s)] = full;
+                    (lane.mover).take_trace_prefix(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != lane.from)] = t;
+                filled[s][usize::from(card != lane.from)] = full;
             }
         }
         Ok((out, filled))
     }
 
-    /// The most bytes one transfer of an exchange takes ([`Mover::max_transfer`], both alike).
+    /// The most bytes one transfer of an exchange takes ([`Mover::max_transfer`], all alike).
     fn max_transfer(&self) -> u32 {
-        self.movers[0].max_transfer()
+        self.lanes[0].mover.max_transfer()
     }
 
     /// Each sender's `queue::ISSUED`: the number of its last transfer.
-    fn senders_sent(&mut self) -> Result<[u32; 2]> {
-        let mut out = [0; 2];
-        for (s, sent) in out.iter_mut().enumerate() {
-            let link = self.movers[s].link();
-            let end = if s == 0 { link.a } else { link.b };
-            let c = &mut self.cards[s];
+    fn senders_sent(&mut self) -> Result<Vec<u32>> {
+        let mut out = vec![0; self.lanes.len()];
+        for (lane, sent) in self.lanes.iter().zip(&mut out) {
+            let end = lane.end_on(lane.from);
+            let c = &mut self.cards[lane.from];
             *sent = c
                 .session
                 .device()
@@ -2028,7 +2365,7 @@ impl<T: Transport> Mesh<T> {
         Ok(out)
     }
 
-    /// Wait for both cards' ops and both senders.
+    /// Wait for every card's ops and every sender.
     pub fn sync(&mut self) -> Result<()> {
         for (c, card) in self.cards.iter_mut().enumerate() {
             card.session.sync().map_err(on(c))?;
@@ -2072,13 +2409,13 @@ type Ranges = Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)>;
 /// `ranges` cut to whole transfers of `max` bytes, taken from each range in turn, and what is left of
 /// each. A range is one channel's, on both cards, and a link has the next transfer's reads and the
 /// last one's writes under way at once (`queue::WINDOW`): in the ranges' own order those would all be
-/// one channel's. Card 1 begins half the ranges on, for its reads are at the memory that card 0's
-/// transfers are written to.
+/// one channel's. Every other card begins half the ranges on, for its reads are at the memory that a
+/// neighbour's transfers are written to.
 fn deal(mut ranges: Ranges, max: u32, sender: usize) -> (Ranges, Ranges) {
     // Room for the piece, and for data that begins off a 64-byte line.
     let whole = u64::from(max) / 64 * 64 - 64;
     let half = ranges.len() / 2;
-    ranges.rotate_left(if sender == 0 { 0 } else { half });
+    ranges.rotate_left(if sender % 2 == 0 { 0 } else { half });
     let part = |(src, dst): &(tt_isa::dram::DramRange, tt_isa::dram::DramRange), at, len| {
         let of = |r: &tt_isa::dram::DramRange| r.channel().range(r.offset() + at, len);
         (of(src).expect("inside"), of(dst).expect("inside"))
@@ -2300,9 +2637,9 @@ impl<T: Transport> Drop for Mesh<T> {
     /// Park every E1 the mesh started, before the sessions close: a queue
     /// left loaded would go on reading its doorbell over the NoC.
     fn drop(&mut self) {
-        for m in &self.movers {
-            let l = m.link();
-            for (card, tile) in [(0, l.a), (1, l.b)] {
+        for lane in &self.lanes {
+            for card in lane.ends() {
+                let tile = lane.end_on(card);
                 let c = &mut self.cards[card];
                 let _ = crate::link::park_quiesced(c.session.device(), &c.window, tile);
             }
@@ -2310,16 +2647,26 @@ impl<T: Transport> Drop for Mesh<T> {
     }
 }
 
-/// A card's entries for one exchange: ring its sender by `k_out`, wait for
-/// `k_in` arrivals and take them back off the count.
-/// Submit a card's exchange op: `entries` on its first unit, which only ring and wait on the
+/// The jobs of a card's exchange op: `entries[p]` on its neighbour `p`'s unit; none where the card
+/// neither sends nor receives. A neighbour with nothing to do past the last with something has none.
+fn signal_jobs(what: &'static str, mut entries: Vec<Vec<[u32; 8]>>) -> Vec<Vec<Step>> {
+    while entries.last().is_some_and(|e| e.is_empty()) {
+        entries.pop();
+    }
+    let job = |entries: Vec<[u32; 8]>| match entries.is_empty() {
+        true => Vec::new(),
+        false => vec![Step::List { what, entries }],
+    };
+    entries.into_iter().map(job).collect()
+}
+
+/// Submit a card's exchange op: `jobs` on its first units, which only ring and wait on the
 /// card's credit words (fixed L1, `tt_isa::dm::credit_word`), never in `DATA`. Its record says
 /// so (`crate::l1::note_planned`, `DATA.base`): a capture holding it can then be planned for L1
 /// residency and keep a region (`Session::set_residency`), which an op of unknown layout refuses.
 fn signal_op<T: Transport>(
     session: &mut Session<T>,
-    what: &'static str,
-    entries: Vec<[u32; 8]>,
+    jobs: Vec<Vec<Step>>,
     desc: OpDesc,
 ) -> std::result::Result<(), TensorError> {
     let none = tt_isa::l1::DATA.base;
@@ -2327,9 +2674,11 @@ fn signal_op<T: Transport>(
         top: none,
         need: none,
     });
-    session.submit_jobs_on_first(vec![vec![Step::List { what, entries }]], desc)
+    session.submit_jobs_on_first(jobs, desc)
 }
 
+/// A card's entries for one exchange with a neighbour, whose words are at `words`: ring its sender
+/// by `k_out`, wait for `k_in` arrivals and take them back off the count.
 fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8]> {
     let (x, y) = (words.x() as u32, words.y() as u32);
     let (bell, arrived) = (
@@ -2358,49 +2707,62 @@ fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8
 
 #[cfg(test)]
 mod worker {
-    use super::Worker;
+    use super::{fan, Worker};
 
     #[test]
-    fn both_halves_run_at_once_on_one_kept_thread() {
-        let w = Worker::spawn();
-        let (mut a, mut b) = (vec![0u32], vec![0u32]);
-        // Each half waits for the other: run one after the other, this
-        // would never return.
-        let meet = std::sync::Barrier::new(2);
-        let ids = w.both(&mut a, &mut b, &|c, v: &mut Vec<u32>| {
-            meet.wait();
-            v.push(c as u32);
-            std::thread::current().id()
-        });
-        assert_ne!(ids[0], ids[1]);
-        assert_eq!((a, b), (vec![0, 0], vec![0, 1]));
-        // The same thread every call.
-        for _ in 0..1000 {
-            let again = w.both(&mut 0u32, &mut 0u32, &|_, _| std::thread::current().id());
-            assert_eq!(again[1], ids[1]);
+    fn the_parts_run_at_once_on_kept_threads() {
+        for n in 1..=4 {
+            let w: Vec<Worker> = (1..n).map(Worker::spawn).collect();
+            let mut items = vec![vec![0u32]; n];
+            // Each part waits for the others: run one after the other, this
+            // would never return.
+            let meet = std::sync::Barrier::new(n);
+            let ids = fan(
+                &w,
+                &mut items.iter_mut().collect::<Vec<_>>(),
+                &|c, v: &mut Vec<u32>| {
+                    meet.wait();
+                    v.push(c as u32);
+                    std::thread::current().id()
+                },
+            );
+            let distinct: std::collections::HashSet<_> = ids.iter().collect();
+            assert_eq!(distinct.len(), n);
+            for (c, v) in items.iter().enumerate() {
+                assert_eq!(v, &[0, c as u32]);
+            }
+            // The same threads every call.
+            for _ in 0..1000 {
+                let mut items = vec![0u32; n];
+                let again = fan(&w, &mut items.iter_mut().collect::<Vec<_>>(), &|_, _| {
+                    std::thread::current().id()
+                });
+                assert_eq!(again, ids);
+            }
         }
     }
 
     #[test]
-    fn a_panic_in_either_half_is_raised_after_both_end() {
-        let w = Worker::spawn();
-        for bad in [0usize, 1] {
+    fn a_panic_in_any_part_is_raised_after_all_end() {
+        let w: Vec<Worker> = (1..3).map(Worker::spawn).collect();
+        for bad in [0usize, 1, 2] {
             let ended = std::sync::atomic::AtomicU32::new(0);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                w.both(&mut (), &mut (), &|c, _| {
+                fan(&w, &mut [&mut (), &mut (), &mut ()], &|c, _| {
                     if c == bad {
-                        panic!("half {c}");
+                        panic!("part {c}");
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 })
             }));
-            assert!(r.is_err(), "half {bad}'s panic");
-            // The other half had finished before the panic left `both`.
-            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(r.is_err(), "part {bad}'s panic");
+            // The other parts had finished before the panic left `fan`.
+            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 2);
         }
-        // The worker survives a panic in its half.
-        assert_eq!(w.both(&mut 1u8, &mut 2u8, &|_, v| *v), [1, 2]);
+        // The workers survive a panic in their parts.
+        let got = fan(&w, &mut [&mut 1u8, &mut 2, &mut 3], &|_, v| *v);
+        assert_eq!(got, [1, 2, 3]);
     }
 }
 
