@@ -25,6 +25,11 @@ pub const FIDELITY: burn_tt::Fidelity = burn_tt::Fidelity::HiFi2;
 /// The shortest length [`Plan::for_context`] attends to is at least this.
 const SHORTEST_LEN: usize = 4096;
 
+/// The longest length whose next shorter one is a quarter of it; a longer one's is half. A pass's global
+/// layers read every key of its length, so what a sequence pays for keys it has not got grows with the
+/// length, and past this one it is worth another trace.
+const LONGEST_QUARTERED: usize = 96 * 1024;
+
 /// The longest length a chunk smaller than the plan's largest attends to. Such a chunk makes a short
 /// prompt's first token sooner; past this many positions the chunks before it took seconds, and its
 /// trace, whose GDDR grows with the length, buys nothing.
@@ -52,15 +57,17 @@ pub struct Plan {
 
 impl Plan {
     /// A plan for `slots` sequences of at least `positions` each, prompts in chunks of `chunks`: a
-    /// cache of whole largest chunks, attended to by quarters of it down to about 8,192 positions,
-    /// so that a short sequence does not pay for a long one's cache.
+    /// cache of whole largest chunks, attended to by halves of it down to [`LONGEST_QUARTERED`] and by
+    /// quarters from there to about 8,192 positions, so that a short sequence does not pay for a long
+    /// one's cache.
     pub fn for_context(positions: usize, slots: usize, chunks: &[usize]) -> Self {
         let largest = chunks.iter().copied().max().unwrap_or(32).max(32);
         let max_len = positions.next_multiple_of(largest);
         let mut lens = vec![max_len];
         while let Some(&l) = lens.last().filter(|&&l| l / 4 >= SHORTEST_LEN) {
-            let shorter = (l / 4).next_multiple_of(largest);
-            // A chunk near a quarter of the cache rounds back up to it.
+            let part = if l > LONGEST_QUARTERED { 2 } else { 4 };
+            let shorter = (l / part).next_multiple_of(largest);
+            // A chunk near that part of the cache rounds back up to it.
             if shorter >= l {
                 break;
             }
@@ -1197,14 +1204,15 @@ mod tests {
     #[test]
     fn a_chunk_runs_the_smallest_trace_that_holds_it() {
         let plan = Plan::for_context(262_144, 4, &[128, 960]);
-        assert_eq!(plan.lens, [263_040, 66_240, 17_280, 4_800]);
+        assert_eq!(plan.lens, [263_040, 131_520, 66_240, 17_280, 4_800]);
         let small: Vec<_> = plan.chunk_keys().filter(|k| k.0 == 128).collect();
         assert_eq!(small, [(128, 17_280), (128, 4_800)]);
-        assert_eq!(plan.chunk_keys().count(), 6);
+        assert_eq!(plan.chunk_keys().count(), 7);
         assert_eq!(plan.chunk_for(20, 0).unwrap(), (128, 4_800));
         assert_eq!(plan.chunk_for(129, 0).unwrap(), (960, 4_800));
         assert_eq!(plan.chunk_for(128, 16_320).unwrap(), (128, 17_280));
         assert_eq!(plan.chunk_for(1, 17_280).unwrap(), (960, 66_240));
+        assert_eq!(plan.chunk_for(1, 66_240).unwrap(), (960, 131_520));
         assert_eq!(plan.chunk_for(1, 262_080).unwrap(), (960, 263_040));
         assert!(plan.chunk_for(1, 263_040).is_err());
         assert!(plan.chunk_for(0, 0).is_err());
@@ -1212,7 +1220,7 @@ mod tests {
         // One size attends to every length, however small it is.
         let one = Plan::for_context(262_144, 1, &[128]);
         assert_eq!(one.chunk_keys().count(), one.lens.len());
-        // A chunk of a quarter of the cache or more: no length rounds back up to the one before.
+        // A chunk of a half or a quarter of the cache, or more: no length rounds back up to the one before.
         for chunk in [16_384, 65_536, 262_144] {
             let lens = Plan::for_context(262_144, 4, &[chunk]).lens;
             assert!(lens.windows(2).all(|w| w[1] < w[0]), "{chunk}: {lens:?}");
