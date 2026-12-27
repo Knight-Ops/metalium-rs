@@ -4,10 +4,11 @@ use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::Tt;
 use tt_models::glimmer::checkpoint::Checkpoint;
-use tt_models::glimmer::sharded::{SameDevice, ShardedGlimmer};
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::sharded::ShardedGlimmer;
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
+use tt_models::parallel::{RingLink, SameDevice};
 use tt_models::prompt_sets::{agreement, muse_glimmer_1_5::CASES, pearson};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
 
@@ -63,7 +64,7 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         const ROWS: usize = 8;
         let plan = Plan {
@@ -333,7 +334,7 @@ fn four_layers_on_two_cards_are_burn_flex_s() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         let eager = least("eager", &eagerly(&model), &want);
         let traced = least(
@@ -419,7 +420,7 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         let got = traced(&model, &plan, &prompt);
         let least = least("a long prompt", &got, &want);
@@ -589,7 +590,7 @@ fn a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         let g = Traced::new(&model, &plan).unwrap();
         let read = |prompt: &[i32], from: usize| {

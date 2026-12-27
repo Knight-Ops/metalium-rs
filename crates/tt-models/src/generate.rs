@@ -720,18 +720,17 @@ pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, Gen
         .map_err(|e| GenerateError::Refused(format!("the logits came back as {e:?}")))
 }
 
-/// `sampler`'s token of those `allowed` from the logits after row `row` of the `rows` that `trace`'s last
-/// replay left on the card, read back: for a caller that refuses the one that was chosen from all of
+/// `sampler`'s token of those `allowed` from the logits after row `row` of the `rows` that a trace's last
+/// replay left on the card (`logits`), read back: for a caller that refuses the one that was chosen from all of
 /// them. So chosen, the token is as likely as if only those allowed had been there from the first.
 pub(crate) fn choose_among(
-    trace: &burn_tt::TracedInference,
+    logits: TtTensor,
     [row, rows]: [usize; 2],
     allowed: &dyn Fn(usize) -> bool,
     sampler: &Sampler,
     draws: &mut Draws,
 ) -> Result<i32, GenerateError> {
-    let left =
-        Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(trace.output_tensor(0)?));
+    let left = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
     let mut all = try_read(left)?;
     if row >= rows || all.len() % rows != 0 {
         return Err(GenerateError::Refused(format!(
@@ -2047,31 +2046,30 @@ pub(crate) fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError>
     }
 }
 
-/// Where the build called `build` of `model` begins on `device`, every weight there: `None` where `model` keeps
-/// no snapshot, or none are made ([`burn_tt::snapshot`]).
-pub(crate) fn snapshot_point<B: TracedBackend, M: FixedShapeDecoder<B>>(
-    model: &M,
+/// Where the build called `build` of the model `of` ([`FixedShapeDecoder::snapshot_identity`]) begins on
+/// `devices`, every weight there: `None` where the model keeps no snapshot, or none are made
+/// ([`burn_tt::snapshot`]).
+pub(crate) fn snapshot_point<B: TracedBackend>(
+    of: Option<burn_tt::snapshot::Identity>,
     build: &str,
-    device: &TtDevice,
+    devices: &[TtDevice],
 ) -> Result<Option<burn_tt::snapshot::Point>, GenerateError> {
-    let Some(of) = (model.snapshot_identity()).filter(|_| burn_tt::snapshot::enabled()) else {
+    let Some(of) = of.filter(|_| burn_tt::snapshot::enabled()) else {
         return Ok(None);
     };
-    B::sync(device).map_err(|e| GenerateError::Refused(format!("the weights: {e:?}")))?;
-    Ok(burn_tt::snapshot::Point::here(&[*device], &of, build))
+    for device in devices {
+        B::sync(device).map_err(|e| GenerateError::Refused(format!("the weights: {e:?}")))?;
+    }
+    Ok(burn_tt::snapshot::Point::here(devices, &of, build))
 }
 
-/// A cache of `model` over the state a snapshot gave back, that state, and the kept boundaries' copies: taken
-/// from the front of `tensors`, the state then [`Kept::tensors`]. `None` where they are not a cache's.
-#[allow(clippy::type_complexity)]
-pub(crate) fn cache_over<B: TracedBackend, M: FixedShapeDecoder<B>>(
-    model: &M,
-    max_len: usize,
+/// `cache`, a new one, over the state a snapshot gave back instead of its own, that state, and the kept
+/// boundaries' copies: taken from the front of `tensors`, the state then [`Kept::tensors`]. `None` where they
+/// are not such a cache's.
+pub(crate) fn cache_over<B: TracedBackend, C: FixedShapeCache<B>>(
+    mut cache: C,
     tensors: &mut impl Iterator<Item = TtTensor>,
-    device: &TtDevice,
-) -> Option<(M::Cache, Vec<TtTensor>, Kept)> {
-    // For what a cache is besides its state; the state it made is dropped.
-    let mut cache = model.new_cache(max_len, device);
+) -> Option<(C, Vec<TtTensor>, Kept)> {
     let shape = |t: &Tensor<B, 4>| (t.dims().to_vec(), t.dtype());
     let made: Vec<_> = cache.state().iter().map(shape).collect();
     let state: Vec<TtTensor> = tensors.by_ref().take(made.len()).collect();
@@ -2165,21 +2163,20 @@ impl SampledChoices {
         (captured, s.len() - captured)
     }
 
-    /// The token `sampler`, which draws, chooses from the logits `trace`'s last replay left on the
-    /// card, its noise read from `draws`. Only the token is read back.
+    /// The token `sampler`, which draws, chooses from the `logits` that the last replay of the trace
+    /// `of` left on the card, its noise read from `draws`. Only the token is read back.
     pub(crate) fn choose(
         &self,
-        trace: &burn_tt::TracedInference,
+        (of, logits): (usize, TtTensor),
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         // On two cards a column-parallel head leaves its logits split by columns: the captured
         // choice holds their join, each of its replays joining this replay's columns.
-        let logits = trace.output_tensor(0)?;
         let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
         let vocab = x.dims()[1];
         let (k, p) = cut_offs(sampler, vocab);
-        let key = (trace as *const burn_tt::TracedInference as usize, k, p);
+        let key = (of, k, p);
         let (noise, layout) = gumbel_values(draws, vocab, sampler);
         let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
         // A replay of the choice captured after this trace: the noise and the parameters written,
@@ -2361,7 +2358,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let (shapes, keys) = &of[which.expect("restored as one of them")];
         let mut tensors = kept.tensors.into_iter();
         let Some((cache, state, own)) =
-            cache_over::<B, M>(model, shapes.max_len, &mut tensors, device)
+            cache_over::<B, _>(model.new_cache(shapes.max_len, device), &mut tensors)
         else {
             return Ok(None);
         };
@@ -2406,7 +2403,11 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let max_len = shapes.max_len;
         let point = match private {
             true => None,
-            false => snapshot_point::<B, M>(model, &format!("a card's, {shapes:?}"), device)?,
+            false => snapshot_point::<B>(
+                model.snapshot_identity(),
+                &format!("a card's, {shapes:?}"),
+                &[*device],
+            )?,
         };
         if let Some(point) = &point {
             let back = Self::put_back(model, point, &shapes, device, &sampler, numerics)?;
@@ -3085,7 +3086,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             return token(trace.run_outputs(inputs, &[1])?.outputs);
         }
         trace.run_outputs(inputs, &[])?;
-        self.choices.choose(trace, sampler, draws)
+        let of = std::ptr::from_ref(trace) as usize;
+        let left = (of, trace.output_tensor(0)?);
+        self.choices.choose(left, sampler, draws)
     }
 
     /// Feed `prompt` from position 0 and return the token the sampler chooses after its last,
@@ -3162,7 +3165,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = trace.ok_or_else(|| {
             GenerateError::Refused(format!("another choice after position {position}"))
         })?;
-        choose_among(trace, [0, 1], allowed, sampler, draws)
+        choose_among(trace.output_tensor(0)?, [0, 1], allowed, sampler, draws)
     }
 
     /// The tokens a [`Self::round`] takes, 0 where the model has none.

@@ -22,16 +22,16 @@ for a 200. It holds its cards for as long as it runs, and knows nothing of other
 
 ## Models
 
-| `--model` | Cards (`--topology`) | Default context | Longest | Prompt chunks | Slots | Tools |
+| `--model` | Cards (`--layout`) | Default context | Longest | Prompt chunks | Slots | Tools |
 |---|---|---|---|---|---|---|
 | [`smollm2-1.7b-instruct`](../tt-models/src/llama/README.md) | `0`, or `tp:0,1` | 4,096 | 8,192 | by context, 64 to 1,024; 32 on two cards | 1 | no |
 | [`qwen3.5-4b`](../tt-models/src/qwen35/README.md) | `0` | 4,096 | 262,144 | by context; 32 on two cards | 1 | yes |
 | [`inkling-2-mini`](../tt-models/src/inkling/README.md) | `tp:0,1`; `0` only with `--experts bfp4` | 2,048 | 1,048,576 | 8 | 1 | yes |
-| [`qwen4-35b-a3b`](../tt-models/src/qwen4/README.md) | `pipeline:0,1`, half the layers a card | 9,216 | 1,048,576 | 64, 256, 1,024; past 24,576 positions 1,024 alone | 1, or more | yes |
+| [`qwen4-35b-a3b`](../tt-models/src/qwen4/README.md) | `pipeline:0,1`, half the layers a card; three or four cards by the same rule | 9,216 | 1,048,576 | 64, 256, 1,024; past 24,576 positions 1,024 alone | 1, or more | yes |
 | [`muse-glimmer-1.5`](../tt-models/src/glimmer/README.md) | `tp:0,1` | 262,144 | 1,048,576 | 128, 960 | 4 | yes |
 
 - *Longest* is what the model was trained for; more is refused at once. What the cards hold is less and found by
-  building: a context that does not fit is an error that says what would need less memory. Inkling needs `--topology
+  building: a context that does not fit is an error that says what would need less memory. Inkling needs `--layout
   tp:0,1` given: its default is one card, which its default experts do not fit.
 - All run under the performance contract
   ([ADR 0006](../../docs/adr/0006-two-numeric-contracts-reference-and-performance.md)).
@@ -46,7 +46,7 @@ for a 200. It holds its cards for as long as it runs, and knows nothing of other
 | Option | Default | |
 |---|---|---|
 | `--model <name>` | required | |
-| `--topology <cards>` | the table above | `0`, `tp:0,1`, `pipeline:0,1` |
+| `--layout <cards>` (`--topology`) | the table above | `0`, `tp:0,1`, `pipeline:0,1`: any cards, in the order given ([layouts](../../docs/guide/multi-card.md#which-split)) |
 | `--context <n>` (`--max-len`) | the table above | `9216`, `32k`, `1m` (`k` is 1,024) |
 | `--chunks <a,b,..>` | the table above | prompt chunk sizes |
 | `--experts <format>` | `bfp8` | Inkling's experts: `bfp8` or `bfp4` |

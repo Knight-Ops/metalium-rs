@@ -32,7 +32,7 @@ state. What sets it apart:
 | [`checkpoint.rs`](checkpoint.rs) | `Checkpoint`: the mapped shards, from which a card's part of a matrix is read |
 | [`sharded.rs`](sharded.rs) | `ShardedGlimmer`: the model in shards that run in lockstep, its caches, its chunk and step |
 | [`dflash.rs`](dflash.rs), [`sharded/draft.rs`](sharded/draft.rs) | The draft model on a host, and its halves on two cards with the round it takes part in |
-| [`traced.rs`](traced.rs) | `Plan` (shapes) and `Traced` (the traces, slots, resuming), `Ethernet` (the exchange), `card_storage` (formats) |
+| [`traced.rs`](traced.rs) | `Plan` (shapes) and `Traced` (the traces, slots, resuming), `card_storage` (formats) |
 
 The sharded form does not go through `TracedGenerator`: its steps take a token of each slot at the slot's own
 position, and its caches are rings.
@@ -42,7 +42,8 @@ position, and its caches are rings.
 **Placement.** Each card has half of every layer: 16 query heads and the key/value head they read, half of the MLP's
 width, half of the token table's columns and of the head's vocabulary. Norms are on both. After `o` and `down` the two
 parts cross over Ethernet and are summed in F32 in shard order on both cards, so the streams stay equal bit for bit.
-`sharded::Echo` stands in for the other card, to time one card's work alone; its results are not the model's.
+`tt_models::parallel::RingLink` is that exchange. `Echo`, beside it, stands in for the other card, to time one card's
+work alone; its results are not the model's.
 
 **Formats** (`card_storage`): BFP8 matrices, a BF16 table, BF16 activations into the products, BF16 keys and values,
 the stream and all sums in F32. The products run at **HiFi2** (`traced::FIDELITY`), which takes all of a BFP8 weight

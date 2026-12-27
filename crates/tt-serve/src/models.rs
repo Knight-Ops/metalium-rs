@@ -4,16 +4,17 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use burn_tt::mesh_pair::{self, PairConfig};
-use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, TtError, Zeros};
+use burn_tt::mesh_group::{self, GroupConfig};
+use burn_tt::{LayoutSpec, Numerics, TileChoice, Topology, TtConfig, TtDevice, TtError, Zeros};
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenerator};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
+use tt_models::parallel::{partition_layers, RingLink};
 use tt_models::pipeline::TracedPipeline;
 use tt_models::quant::Format;
 use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
@@ -36,54 +37,32 @@ pub enum Model {
     MuseGlimmer1_5,
 }
 
-/// The cards a model is served on, and how it lies on them.
+/// What runs a model over the cards of a layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Cards {
-    /// One Burn device: a card, or two computing every layer together.
+enum Run {
+    /// One Burn device: a card, or two computing every layer together (`burn_tt::tp`).
     Device(Topology),
-    /// The first half of the layers on the first card, the rest on the second
-    /// ([`TracedPipeline`]).
-    Pipeline([u16; 2]),
+    /// The layers in as many stages as there are cards ([`TracedPipeline`]).
+    Stages(Vec<TtDevice>),
+    /// Every layer in a shard a card, as the model writes it ([`ShardedGlimmer`]).
+    Shards(Vec<TtDevice>),
 }
 
-impl Cards {
-    /// `"0"`, `"tp:0,1"` ([`Topology::parse`]) or `"pipeline:0,1"`.
-    pub fn parse(s: &str) -> Result<Cards, String> {
-        let Some(rest) = s.trim().strip_prefix("pipeline:") else {
-            return Topology::parse(s)
-                .map(Cards::Device)
-                .map_err(|e| e.to_string());
-        };
-        let cards: Result<Vec<u16>, _> = rest.split(',').map(|c| c.trim().parse()).collect();
-        match cards.as_deref() {
-            Ok([a, b]) if a != b => Ok(Cards::Pipeline([*a, *b])),
-            _ => Err(format!(
-                "{s:?}: a pipeline takes two cards, e.g. \"pipeline:0,1\""
-            )),
-        }
-    }
+/// The layouts a model is served in.
+struct Layouts {
+    /// How many shards every layer can be in, and how many stages the layers.
+    tp: &'static [usize],
+    pp: &'static [usize],
+    /// What its weights take as they are stored, over all the cards, where that rules a layout out.
+    weights: u64,
+    /// The first choice, on the first cards.
+    default: &'static str,
 }
 
-impl Cards {
-    /// The Burn devices the engine attaches them as.
-    fn devices(&self) -> Vec<TtDevice> {
-        match self {
-            // Glimmer attaches each card of a pair, every other model the pair as one device, 0; one
-            // that is not attached has no error.
-            Cards::Device(Topology::TensorParallel { cards }) | Cards::Pipeline(cards) => {
-                let cards = cards.iter().copied().chain([0]);
-                cards.map(TtDevice::new).collect()
-            }
-            Cards::Device(_) => vec![TtDevice::new(0)],
-        }
-    }
-}
-
-impl From<Topology> for Cards {
-    fn from(t: Topology) -> Cards {
-        Cards::Device(t)
-    }
-}
+/// A card's GDDR, and what of it a model needs beside its weights at the least: its caches, its traces and
+/// [`SPARE`].
+const CARD: u64 = 8 * tt_isa::dram::CHANNEL_BYTES;
+const WORKING: u64 = 4 << 30;
 
 impl Model {
     pub const ALL: [Model; 5] = [
@@ -121,12 +100,77 @@ impl Model {
         }
     }
 
-    /// The cards when `--topology` is not given.
-    pub fn default_cards(self) -> Cards {
+    fn layouts(self) -> Layouts {
         match self {
-            Model::Qwen4_35bA3b => Cards::Pipeline([0, 1]),
-            Model::MuseGlimmer1_5 => Cards::Device(Topology::TensorParallel { cards: [0, 1] }),
-            _ => Cards::Device(Topology::single(0)),
+            // Two shards are the tensor-parallel engine's, which joins two cards.
+            Model::Smollm2_1_7bInstruct | Model::Qwen3_5_4b | Model::Inkling2Mini => Layouts {
+                tp: &[1, 2],
+                pp: &[1],
+                weights: 0,
+                default: "0",
+            },
+            Model::Qwen4_35bA3b => Layouts {
+                tp: &[1],
+                pp: &[1, 2, 3, 4],
+                weights: 37_000_000_000,
+                default: "pipeline:0,1",
+            },
+            // Two key/value heads: two shards at the most.
+            Model::MuseGlimmer1_5 => Layouts {
+                tp: &[1, 2],
+                pp: &[1],
+                weights: 30_900_000_000,
+                default: "tp:0,1",
+            },
+        }
+    }
+
+    /// The layout when `--layout` is not given.
+    pub fn default_layout(self) -> LayoutSpec {
+        LayoutSpec::parse(self.layouts().default).expect("a layout")
+    }
+
+    /// Refuse a layout the model is not served in, before a card opens.
+    fn check_layout(self, layout: &LayoutSpec) -> Result<(), String> {
+        layout.check().map_err(|e| e.to_string())?;
+        let (name, of) = (self.name(), self.layouts());
+        let try_this = format!("its default is --layout {}", of.default);
+        if layout.replicas != 1 {
+            return Err(format!(
+                "{} replicas: a server runs one; start one for each on its own cards",
+                layout.replicas
+            ));
+        }
+        if !of.tp.contains(&layout.tp) || !of.pp.contains(&layout.pp) {
+            return Err(format!(
+                "{name} in {} stages of {} shards: it is served in {:?} stages of {:?} shards; {try_this}",
+                layout.pp, layout.tp, of.pp, of.tp
+            ));
+        }
+        let a_card = of.weights / layout.cards.len() as u64;
+        if a_card + WORKING > CARD {
+            let gb = |bytes: u64| bytes as f64 / 1e9;
+            return Err(format!(
+                "{name} on {} card(s): {:.1} GB of weights a card, and at the least {:.1} GB for its cache and \
+                 its traces, do not fit a card's {:.1} GB; {try_this}",
+                layout.cards.len(),
+                gb(a_card),
+                gb(WORKING),
+                gb(CARD)
+            ));
+        }
+        Ok(())
+    }
+
+    /// What runs it in `layout`, which it is served in.
+    fn run(self, layout: &LayoutSpec) -> Run {
+        let of_stage = |s| layout.stage_cards(s).into_iter().map(TtDevice::new);
+        let devices = || (0..layout.pp).flat_map(of_stage).collect();
+        match (self, &layout.cards[..]) {
+            (Model::Qwen4_35bA3b, _) => Run::Stages(devices()),
+            (Model::MuseGlimmer1_5, _) => Run::Shards(devices()),
+            (_, &[a, b]) => Run::Device(Topology::TensorParallel { cards: [a, b] }),
+            (_, cards) => Run::Device(Topology::single(cards[0])),
         }
     }
 
@@ -166,10 +210,10 @@ impl Model {
         }
     }
 
-    /// The prompt chunk sizes on `cards`, for a cache of `max_len`, when `--chunks` is not given:
+    /// The prompt chunk sizes in `layout`, for a cache of `max_len`, when `--chunks` is not given:
     /// `None` for `Shapes::for_cache`'s.
-    pub fn default_chunks(self, cards: &Cards, max_len: usize) -> Option<Vec<usize>> {
-        let two_cards = matches!(cards, Cards::Device(Topology::TensorParallel { .. }));
+    pub fn default_chunks(self, layout: &LayoutSpec, max_len: usize) -> Option<Vec<usize>> {
+        let two_cards = layout.tp == 2;
         match self {
             // On two cards a row-parallel weight (`o`, `down`) is read by at most 32 rows of `A`
             // (`TT_ROW_PARALLEL=halves`, its one-card oracle, refuses more by name); the
@@ -214,7 +258,7 @@ const QWEN4_SMALL_CHUNKS_LEN: usize = 24_576;
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub model: Model,
-    pub cards: Cards,
+    pub layout: LayoutSpec,
     pub max_len: usize,
     /// Prompt chunk sizes; `Shapes::for_cache`'s for the cache's length where `None`.
     pub chunks: Option<Vec<usize>>,
@@ -336,30 +380,7 @@ impl EngineConfig {
                 }
             ));
         }
-        match (self.model, &self.cards) {
-            (Model::MuseGlimmer1_5, Cards::Device(Topology::TensorParallel { .. })) => {}
-            (Model::MuseGlimmer1_5, _) => {
-                return Err(format!(
-                    "{} is served on two cards computing as one: --topology tp:0,1",
-                    self.model.name()
-                ))
-            }
-            (Model::Qwen4_35bA3b, Cards::Pipeline(_)) => {}
-            (Model::Qwen4_35bA3b, Cards::Device(_)) => {
-                return Err(format!(
-                    "{} is served as a layer pipeline over two cards: --topology pipeline:0,1",
-                    self.model.name()
-                ))
-            }
-            (_, Cards::Pipeline(_)) => {
-                return Err(format!(
-                    "{} is not split into a pipeline's stages: serve it on one card (--topology \
-                     0) or two computing as one (--topology tp:0,1)",
-                    self.model.name()
-                ))
-            }
-            _ => {}
-        }
+        self.model.check_layout(&self.layout)?;
         if let Some(rows) = self.guess {
             let (name, blocks) = (self.model.name(), self.model.blocks());
             if blocks.is_empty() {
@@ -370,12 +391,12 @@ impl EngineConfig {
             }
         }
         if self.model == Model::Inkling2Mini
-            && matches!(self.cards, Cards::Device(Topology::Single { .. }))
+            && self.layout.cards.len() == 1
             && self.experts == Format::Bfp8
         {
             return Err(
                 "inkling-2-mini with BFP8 experts does not fit one card beside its traces: \
-                 serve it on two cards (--topology tp:0,1), or with --experts bfp4"
+                 serve it on two cards (--layout tp:0,1), or with --experts bfp4"
                     .into(),
             );
         }
@@ -453,8 +474,8 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &config.shapes(), device)
         .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
-    let (kept, kept_host) = match &config.cards {
-        Cards::Device(Topology::TensorParallel { .. }) => (0, 0),
+    let (kept, kept_host) = match config.layout.tp {
+        2.. => (0, 0),
         _ => (
             keep_sequences(|bytes| g.keep_sequences(bytes), config, &[*device])?,
             keep_on_host(|bytes| g.keep_on_host(bytes), config),
@@ -471,20 +492,20 @@ fn traced<M: FixedShapeDecoder<burn_tt::Tt>, R>(
     Ok(f(&g, ready))
 }
 
-/// Qwen4-35B-A3B as a layer pipeline, its layers in two halves on `cards`, loaded as its bench loads it
+/// Qwen4-35B-A3B as a layer pipeline, as many of its layers on each of `devices`, loaded as its bench loads it
 /// (`silicon_bench_models::qwen4_pipeline_generation_on_cards`), and `f` on its traced pipeline.
 fn qwen4_pipeline<R>(
     config: &EngineConfig,
-    cards: [u16; 2],
+    devices: &[TtDevice],
     f: impl FnOnce(&TracedPipeline<'_, Qwen4<burn_tt::Tt>, burn_tt::Tt>, Ready) -> R,
 ) -> Result<R, String> {
-    let devices = cards.map(TtDevice::new);
-    let _attached = mesh_pair::attach_kmd(devices, TileChoice::All, PairConfig::default())
-        .map_err(|e| format!("attaching cards {cards:?} as a pipeline: {e}"))?;
+    let _attached = mesh_group::attach_kmd(devices, TileChoice::All, GroupConfig::default())
+        .map_err(|e| format!("attaching {devices:?} as a pipeline: {e}"))?;
     let t0 = Instant::now();
-    let layers = QWEN4_35B_A3B.mixer.layers;
+    let layers = vec![1.0; QWEN4_35B_A3B.mixer.layers];
+    let spans = partition_layers(&layers, [0.0; 2], devices.len());
     let load = |s: usize, d: TtDevice| {
-        let span = [0..layers / 2, layers / 2..layers][s].clone();
+        let span = spans[s].clone();
         burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
         Qwen4::<burn_tt::Tt>::stage_for_inference(
             &QWEN4_35B_A3B,
@@ -498,19 +519,20 @@ fn qwen4_pipeline<R>(
         .map(|(stage, _)| stage)
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
-    let mut stages = tt_models::pipeline::load_stages(&devices, load)?;
+    let mut stages = tt_models::pipeline::load_stages(devices, load)?;
+    let last = devices.last().expect("a stage");
     if config.guess.is_some() {
         let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
-        Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])
+        Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, last)
             .map_err(|e| format!("loading {}'s guessing layer: {e}", config.model.name()))?;
     }
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
-    let (halves, shapes) = ([&stages[0], &stages[1]], config.shapes());
-    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(halves, &shapes, devices, config.slots)
+    let (stages, shapes) = (stages.iter().collect::<Vec<_>>(), config.shapes());
+    let g = TracedPipeline::<_, burn_tt::Tt>::with_slots(&stages, &shapes, devices, config.slots)
         .map_err(|e| unbuilt(config, &e.to_string()))?;
     let build_secs = t0.elapsed().as_secs_f64();
-    let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, &devices)?;
+    let kept = keep_sequences(|bytes| g.keep_sequences(bytes), config, devices)?;
     let kept_host = keep_on_host(|bytes| g.keep_on_host(bytes), config);
     let ready = Ready {
         max_len: g.max_len(),
@@ -538,9 +560,10 @@ pub fn with_decoder<R>(
             config.slots
         ));
     }
-    let topology = match &config.cards {
-        Cards::Device(t) => t.clone(),
-        Cards::Pipeline(cards) => return qwen4_pipeline(config, *cards, |g, ready| f(g, ready)),
+    let topology = match config.model.run(&config.layout) {
+        Run::Device(topology) => topology,
+        Run::Stages(on) => return qwen4_pipeline(config, &on, |g, ready| f(g, ready)),
+        Run::Shards(_) => unreachable!("served by slots"),
     };
     let d = TtDevice::new(0);
     let _attached = burn_tt::attach_with(d, TtConfig::default().topology(topology.clone()))
@@ -710,28 +733,28 @@ pub fn with_slots<R>(
     f: impl FnOnce(&dyn SlotDecoder, Ready) -> R,
 ) -> Result<R, String> {
     config.check()?;
-    if let (true, Cards::Pipeline(cards)) = (config.by_slots(), &config.cards) {
-        return qwen4_pipeline(config, *cards, |g, ready| f(&Overlapped(g), ready));
-    }
-    let (Model::MuseGlimmer1_5, Cards::Device(Topology::TensorParallel { cards })) =
-        (config.model, &config.cards)
-    else {
-        return Err(format!(
-            "{} is served by `with_decoder`",
-            config.model.name()
-        ));
+    let devices = match config.model.run(&config.layout) {
+        Run::Stages(on) if config.by_slots() => {
+            return qwen4_pipeline(config, &on, |g, ready| f(&Overlapped(g), ready));
+        }
+        Run::Shards(on) => on,
+        _ => {
+            return Err(format!(
+                "{} is served by `with_decoder`",
+                config.model.name()
+            ))
+        }
     };
-    let devices = cards.map(TtDevice::new);
-    let _attached = mesh_pair::attach_kmd(
-        devices,
+    let _attached = mesh_group::attach_kmd(
+        &devices,
         TileChoice::All,
-        PairConfig {
+        GroupConfig {
             fidelity: tt_models::glimmer::traced::FIDELITY,
-            ..PairConfig::default()
+            ..GroupConfig::default()
         },
     )
-    .map_err(|e| format!("attaching cards {cards:?} as a pair: {e}"))?;
-    for d in devices {
+    .map_err(|e| format!("attaching {devices:?} as shards: {e}"))?;
+    for &d in &devices {
         burn_tt::set_capture_reuse(d, true).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
@@ -743,7 +766,7 @@ pub fn with_slots<R>(
         &weights,
         &card_storage(),
         &devices,
-        std::sync::Arc::new(Ethernet),
+        std::sync::Arc::new(RingLink),
     );
     let model = match config.guess {
         None => model,
@@ -787,7 +810,10 @@ pub fn start(config: EngineConfig, stop: &Stop) -> Result<Engine, String> {
     let thread = std::thread::Builder::new()
         .name("tt-serve engine".into())
         .spawn(move || {
-            let devices = config.cards.devices();
+            // Two cards computing as one attach as device 0, every other card as its own; one that is
+            // not attached has no error.
+            let cards = config.layout.cards.iter().copied().chain([0]);
+            let devices: Vec<TtDevice> = cards.map(TtDevice::new).collect();
             let is_lost = |e: &GenerateError| lost(&devices, e);
             // The receiver waits for `ready`; if it is gone, so is the server.
             let served = match config.by_slots() {
@@ -878,7 +904,7 @@ mod tests {
     fn a_model_that_does_not_fit_says_what_would_need_less() {
         let mut config = EngineConfig {
             model: Model::Inkling2Mini,
-            cards: Topology::single(0).into(),
+            layout: LayoutSpec::single(0),
             max_len: 512,
             chunks: None,
             experts: Format::Bfp8,
@@ -959,7 +985,7 @@ mod tests {
     fn inkling_s_bfp8_experts_on_one_card_are_refused_by_name() {
         let config = EngineConfig {
             model: Model::Inkling2Mini,
-            cards: Topology::single(0).into(),
+            layout: LayoutSpec::single(0),
             max_len: 512,
             chunks: None,
             experts: Format::Bfp8,
@@ -971,7 +997,7 @@ mod tests {
         };
         assert!(config.check().unwrap_err().contains("two cards"));
         let two = EngineConfig {
-            cards: Topology::TensorParallel { cards: [0, 1] }.into(),
+            layout: LayoutSpec::parse("tp:0,1").unwrap(),
             ..config
         };
         assert!(two.check().is_ok());
@@ -980,10 +1006,9 @@ mod tests {
     #[test]
     fn a_context_is_whole_chunks_and_within_the_model_s() {
         let config = |model: Model, max_len, chunks: Option<Vec<usize>>| {
-            let cards = model.default_cards();
             EngineConfig {
                 model,
-                cards,
+                layout: model.default_layout(),
                 max_len,
                 chunks,
                 experts: Format::Bfp4,
@@ -1026,39 +1051,78 @@ mod tests {
     }
 
     #[test]
-    fn a_pipeline_is_qwen4_s_and_qwen4_a_pipeline_s() {
-        let pipeline = Cards::parse("pipeline:1,0").unwrap();
-        assert_eq!(pipeline, Cards::Pipeline([1, 0]));
-        assert_eq!(
-            Cards::parse("tp:0,1").unwrap(),
-            Cards::Device(Topology::TensorParallel { cards: [0, 1] })
-        );
-        for bad in [
-            "pipeline:0",
-            "pipeline:0,0",
-            "pipeline:0,1,2",
-            "pipeline:",
-            "x",
-        ] {
-            assert!(Cards::parse(bad).is_err(), "{bad}");
-        }
-        for model in Model::ALL {
-            let config = |cards: Cards| EngineConfig {
+    fn each_model_is_served_in_its_own_layouts_and_the_rest_are_refused_by_name() {
+        let config = |model: Model, layout: &str| {
+            let layout = LayoutSpec::parse(layout).unwrap();
+            EngineConfig {
                 model,
-                chunks: model.default_chunks(&cards, model.default_max_len()),
-                cards,
+                chunks: model.default_chunks(&layout, model.default_max_len()),
+                layout,
                 max_len: model.default_max_len(),
-                experts: Format::Bfp8,
+                experts: Format::Bfp4,
                 slots: model.default_slots(),
                 policy: Policy::default(),
                 keep: None,
                 keep_host: None,
                 guess: model.blocks().first().copied(),
-            };
-            let staged = model == Model::Qwen4_35bA3b;
-            assert_eq!(config(pipeline.clone()).check().is_ok(), staged);
-            let tp = Cards::parse("tp:0,1").unwrap();
-            assert_eq!(config(tp).check().is_ok(), !staged);
+            }
+        };
+        let said = |model, layout| config(model, layout).check().err();
+        for model in Model::ALL {
+            assert_eq!(said(model, model.layouts().default), None);
+            let (staged, one) = (
+                model == Model::Qwen4_35bA3b,
+                !matches!(model, Model::Qwen4_35bA3b | Model::MuseGlimmer1_5),
+            );
+            for (layout, served) in [
+                ("0", one),
+                ("1", one),
+                ("tp:0,1", !staged),
+                ("tp:1,0", !staged),
+                ("pipeline:0,1", staged),
+                ("pp:1,0", staged),
+                ("pipeline:0,1,2", staged),
+                ("pipeline:0,1,2,3", staged),
+                ("tp:0,1,2,3", false),
+                ("cards=0,1,2,3;tp=2;pp=2", false),
+            ] {
+                let said = said(model, layout);
+                assert_eq!(said.is_none(), served, "{model:?} {layout}: {said:?}");
+                if let Some(said) = said {
+                    assert!(said.contains(model.name()) && said.contains(model.layouts().default));
+                }
+            }
+            let twice = said(model, "cards=0,1;replicas=2").unwrap();
+            assert!(twice.contains("start one for each"), "{twice}");
         }
+        for (model, a_card) in [
+            (Model::Qwen4_35bA3b, "37.0"),
+            (Model::MuseGlimmer1_5, "30.9"),
+        ] {
+            let said = said(model, "0").unwrap();
+            assert!(said.contains(a_card) && said.contains("34.2 GB"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_layout_is_run_on_the_cards_it_names_in_their_order() {
+        let run = |model: Model, layout: &str| model.run(&LayoutSpec::parse(layout).unwrap());
+        let on = |cards: &[u16]| cards.iter().copied().map(TtDevice::new).collect();
+        let (small, qwen4) = (Model::Smollm2_1_7bInstruct, Model::Qwen4_35bA3b);
+        assert_eq!(run(small, "1"), Run::Device(Topology::single(1)));
+        assert_eq!(
+            run(small, "tp:1,0"),
+            Run::Device(Topology::TensorParallel { cards: [1, 0] })
+        );
+        assert_eq!(run(qwen4, "pp:1,0"), Run::Stages(on(&[1, 0])));
+        assert_eq!(run(qwen4, "pp:2,1,0"), Run::Stages(on(&[2, 1, 0])));
+        assert_eq!(
+            run(Model::MuseGlimmer1_5, "tp:1,0"),
+            Run::Shards(on(&[1, 0]))
+        );
+        // Two cards: as the stages were cut before there could be more.
+        let layers = QWEN4_35B_A3B.mixer.layers;
+        let halves = partition_layers(&vec![1.0; layers], [0.0; 2], 2);
+        assert_eq!(halves, [0..layers / 2, layers / 2..layers]);
     }
 }

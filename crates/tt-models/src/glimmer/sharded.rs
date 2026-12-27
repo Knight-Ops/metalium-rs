@@ -39,6 +39,7 @@ use draft::{DraftIndex, ShardedDraft};
 
 use super::GlimmerConfig;
 use crate::generate::{float_input, input, TracedBackend};
+use crate::parallel::{Echo, Link, ShardSpec};
 use crate::qwen35::rms;
 use crate::rope::{LongRope, Rope};
 
@@ -52,35 +53,6 @@ pub const STEP_ROWS: [usize; 5] = [1, 4, 8, 16, 32];
 
 /// Rows a ring is whole multiples of: the most keys the card's op takes a block.
 const RING_BLOCK: usize = 256;
-
-/// How the shards' tensors reach each other.
-pub trait Link<B: Backend>: Send + Sync {
-    /// Shard `c`'s `parts[c]` on every shard: `out[c][i]` is shard `i`'s part on shard `c`'s
-    /// device, bit for bit.
-    fn all(&self, parts: Vec<Tensor<B, 3>>) -> Vec<Vec<Tensor<B, 3>>>;
-}
-
-/// Shards that share one device: a host test's, or a model of one shard.
-#[derive(Clone, Copy, Debug)]
-pub struct SameDevice;
-
-impl<B: Backend> Link<B> for SameDevice {
-    fn all(&self, parts: Vec<Tensor<B, 3>>) -> Vec<Vec<Tensor<B, 3>>> {
-        parts.iter().map(|_| parts.clone()).collect()
-    }
-}
-
-/// One shard run alone as shard 0 of `n`: every other shard's part is taken to be its own, so the
-/// arithmetic, its shapes and its cost on a card are a shard's and **the result is not the
-/// model's**. For timing half a model on one card.
-#[derive(Clone, Copy, Debug)]
-pub struct Echo(pub usize);
-
-impl<B: Backend> Link<B> for Echo {
-    fn all(&self, parts: Vec<Tensor<B, 3>>) -> Vec<Vec<Tensor<B, 3>>> {
-        parts.into_iter().map(|p| vec![p; self.0]).collect()
-    }
-}
 
 /// Where a shard's weights come from: a checkpoint, or a model in memory. A matrix is named as in
 /// the checkpoint without its prefix (`layers.3.self_attn.q_proj`) and read as Burn lays it out,
@@ -665,17 +637,11 @@ pub(super) fn f32s<B: Backend>(source: &dyn RowSource, device: &B::Device) -> Te
     Tensor::from_data(data, (device, DType::F32))
 }
 
-/// `i`th of `n` equal parts of `0..total`.
-fn share(total: usize, i: usize, n: usize) -> Range<usize> {
-    assert_eq!(total % n, 0, "{total} in {n} equal parts");
-    total / n * i..total / n * (i + 1)
-}
-
 impl<B: Backend> Shard<B> {
     fn new(
         cfg: &GlimmerConfig,
         depth: usize,
-        [i, n]: [usize; 2],
+        shard: ShardSpec,
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
         device: &B::Device,
@@ -687,13 +653,13 @@ impl<B: Backend> Shard<B> {
         };
         let centred = |name: String, eps: f64| {
             let scale = weights.vector(&name).into_iter().map(|w| 1.0 + w).collect();
-            match n {
+            match shard.world {
                 2 => ScaledNorm::of_stream(scale, eps, device),
                 _ => ScaledNorm::new(scale, eps, device),
             }
         };
-        let (q, kv) = (share(cfg.heads * d, i, n), share(cfg.kv_heads * d, i, n));
-        let ff = share(cfg.ff, i, n);
+        let (q, kv) = (shard.share(cfg.heads * d), shard.share(cfg.kv_heads * d));
+        let ff = shard.share(cfg.ff);
         let layers = (0..depth)
             .map(|l| {
                 let at = |name: &str| format!("layers.{l}.{name}");
@@ -723,7 +689,7 @@ impl<B: Backend> Shard<B> {
                 }
             })
             .collect();
-        let table = weights.joined(&[("embed_tokens", share(h, i, n))], 0..cfg.vocab);
+        let table = weights.joined(&[("embed_tokens", shard.share(h))], 0..cfg.vocab);
         let q_scale = (cfg.qk_scale / (d as f64).sqrt()) as f32;
         Self {
             table: (storage.table)(table, device),
@@ -737,7 +703,7 @@ impl<B: Backend> Shard<B> {
             head_norm: ScaledNorm::new(vec![1.0; d], cfg.eps, device),
             q_scale,
             norm: ScaledNorm::new(weights.vector("norm"), cfg.eps, device),
-            head: matrix(&[("lm_head", share(cfg.vocab, i, n))], 0..h),
+            head: matrix(&[("lm_head", shard.share(cfg.vocab))], 0..h),
             device: device.clone(),
         }
     }
@@ -1009,7 +975,10 @@ impl<B: Backend> ShardedGlimmer<B> {
         let shards = devices
             .iter()
             .enumerate()
-            .map(|(i, device)| Shard::new(config, depth, [i, of], weights, storage, device))
+            .map(|(rank, device)| {
+                let shard = ShardSpec { rank, world: of };
+                Shard::new(config, depth, shard, weights, storage, device)
+            })
             .collect();
         Self {
             config: *config,
@@ -1513,7 +1482,7 @@ pub(crate) mod tests {
             &InMemory(model),
             &storage,
             &vec![FlexDevice; shards],
-            Arc::new(SameDevice),
+            Arc::new(crate::parallel::SameDevice),
         )
     }
 

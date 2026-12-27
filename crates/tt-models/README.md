@@ -36,8 +36,9 @@ SHA-256 and land in `vendor/weights/<name>/`, which is not committed. `load::set
 | `kv_cache`, `rope`, `short_conv` | A cache whose passes have the same shapes at every position; rotary tables; causal convolutions and their state |
 | `chosen_keys`, `attention_sinks` | Attention over chosen keys ([sparse attention](../../docs/guide/attention.md#sparse-attention-over-chosen-keys)); attention with a bias and sinks |
 | `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)) |
-| `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's halves on two cards ([guide](../../docs/guide/multi-card.md)) |
+| `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's layers in stages, one a card ([guide](../../docs/guide/multi-card.md)) |
 | `batched` | `TracedBatch`: one step for up to 32 sequences |
+| `parallel` | A model dealt over cards: `Link` between shards, `ShardSpec`, `StageSpec`, `partition_layers`, and `StateTraces` over one card or several |
 | `speculative` | The rule every decoder of guessed tokens accepts by (`accept`), and greedy speculative decoding for any `Verifier` and `Drafter` |
 | `prefix_store`, `saved` | Earlier prompts kept on the card and in the host's memory |
 | `prompt_sets` | Prompts with the reference's continuations and top-5 logits, and `agreement` |

@@ -15,8 +15,9 @@ use tt_models::generate::{Draws, Sampler};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::dflash::{DFlashConfig, MUSE_GLIMMER_1_5_DFLASH};
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
+use tt_models::parallel::RingLink;
 use tt_tests::bench::{report, Stats};
 use tt_tests::burn_device::{with_device, Config};
 
@@ -329,7 +330,7 @@ fn glimmer_on_cards() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         let model = drafting(model);
         println!("LOADED in {:.1} s", ms(t) / 1e3);

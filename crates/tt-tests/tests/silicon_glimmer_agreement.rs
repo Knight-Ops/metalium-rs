@@ -9,8 +9,9 @@
 use safetensors::SafeTensors;
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
+use tt_models::parallel::RingLink;
 use tt_models::prompt_sets::pearson;
 use tt_tests::burn_device::{with_mesh_pair, Config};
 
@@ -100,7 +101,7 @@ fn glimmer_agrees_with_its_f32_after_a_long_text() {
             &weights,
             &card_storage(),
             &devices,
-            std::sync::Arc::new(Ethernet),
+            std::sync::Arc::new(RingLink),
         );
         let g = Traced::new(&model, &Plan::for_context(ids.len(), 1, &[CHUNK])).unwrap();
         println!("lengths {:?}", g.plan().lens);
