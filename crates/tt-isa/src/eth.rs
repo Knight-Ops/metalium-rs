@@ -847,7 +847,8 @@ pub mod mover {
 
         /// Where transfer `n` (from 1) lies in a window of `depth`, at both ends.
         pub const fn window_slot(depth: u32, n: u32) -> u64 {
-            WINDOW_SLOTS + (n.wrapping_sub(1) % depth) as u64 * window_slot_bytes(depth) as u64
+            WINDOW_SLOTS
+                + (n.wrapping_sub(1) & (depth - 1)) as u64 * window_slot_bytes(depth) as u64
         }
 
         /// The list's descriptors, after the transfer buffers: [`LIST`] holds the

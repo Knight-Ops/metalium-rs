@@ -1343,8 +1343,10 @@ impl Window {
         })
     }
 
+    /// Transfer `n`'s place. A window's depth is a power of two (`queue::is_window`): a mask, for a
+    /// session's numbers are large and a remainder of a large number is slow.
     fn at(&self, n: u32) -> usize {
-        (n.wrapping_sub(1) % self.depth) as usize
+        (n.wrapping_sub(1) & (self.depth - 1)) as usize
     }
 
     fn record_at(&self, base: u64, n: u32) -> u64 {
