@@ -143,7 +143,8 @@ Run whole-model gates alone: the host has to hold up to 20 GB for the oracle bes
 attention, as in the whole model.
 
 **Performance:** 38.1 ms a greedy token with guessing, two cards, performance contract
-([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
+([scoreboard](../../../../docs/learnings/performance-scoreboard.md)). [benchmarks/](benchmarks/README.md) has where a
+round's time goes, by part of the model and by op, and the profile itself.
 
 ## Limits
 

@@ -26,6 +26,11 @@ Development-only (`DEV_ONLY` in `xtask/src/ship.rs`, because `burn-flex` is its 
 photographs, 3.8 GB. Every other checkpoint comes only by name. Files are pinned in `PINS.toml` by commit, length and
 SHA-256 and land in `vendor/weights/<name>/`, which is not committed. `load::set_weights_dir` reads another directory.
 
+**Benchmarks.** A model's `benchmarks/` folder, beside its README, holds its current speed, where the time goes, a cut of
+the profile that `cargo xtask profile` reads, and how to measure it again. [Qwen4](src/qwen4/benchmarks/README.md) has
+one; copy its layout. A new measurement replaces the old one, whose history is in the
+[performance log](../../docs/learnings/performance-log.md).
+
 ## Shared machinery
 
 | Module | What |
@@ -131,4 +136,4 @@ cargo xtask bench --release --device 0 --filter silicon_bench_models::smollm2_de
 7. **`for_inference`** under the performance contract, a prompt set, and agreement floors recorded in the gate
    ([ADR 0008](../../docs/adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)).
 8. **Two cards** if it does not fit one ([guide](../../docs/guide/multi-card.md)), a bench, a README beside the
-   module, and [`tt-serve`](../tt-serve/README.md#adding-a-model).
+   module with its [benchmarks](#models), and [`tt-serve`](../tt-serve/README.md#adding-a-model).

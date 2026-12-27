@@ -39,7 +39,7 @@ reference contract. A row without a letter does no model arithmetic.
 
 | Workload | Now | What binds it |
 |---|---|---|
-| **Qwen4-35B-A3B**, 40 layers, two cards as a layer pipeline, *P*, two tokens guessed a round (the default); 4,096 positions | **38.08 ms** a greedy token, 40.14 sampled (`1798130655`, 2026-12-24, [log](performance-log.md#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1)) | a round is 94.6 ms for 2.31 tokens: guesses 10.0, stages 42.4 + 42.3 |
+| **Qwen4-35B-A3B**, 40 layers, two cards as a layer pipeline, *P*, two tokens guessed a round (the default); 4,096 positions | **38.08 ms** a greedy token, 40.14 sampled (`1798130655`, 2026-12-24, [log](performance-log.md#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1)) | a round is 94.6 ms for 2.31 tokens: guesses 10.0, stages 42.4 + 42.3 ([where it goes](../../crates/tt-models/src/qwen4/benchmarks/README.md)) |
 | the same at 131,072 positions | **48.76 ms** greedy, 48.59 sampled, with the live server's block choices (`1798221236`, 2026-12-25) | a round 104.6 ms |
 | the same without guesses (`TT_GEN_GUESS=0`) | 53.08 ms at 9,216 positions (`1798084204`), 55.10 at 131,072 (2026-12-24, [log](performance-log.md#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1)) | |
 | the same, two conversations at once (`--slots 2`), 4,096 positions | **26.9-28.5 ms** a greedy token for the two together, 53.7-57.0 each, 46.8-51.0 one alone (`1798165537`, 2026-12-25, [log](performance-log.md#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1)) | one card idles during the guesses |
@@ -108,7 +108,7 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | A plain GDDR read in a list, B's cycles, alone on an idle card | **194** (`1797805396`, 2026-12-20, profile image) |
 | An L1 move, alone | 268 cycles (`1797916503`, 2026-12-22, profile image) |
 | Inside a Qwen4 1,024-row chunk on 120 units, cycles | GDDR read ~216, copy's check ~247, 64-byte row-select read ~226 (memory-bound), gathered tile ~320, other record moves ~385, waiting for room ~201 a read (`1797911835`, 2026-12-22) |
-| A `GATHER` tile read, 2,112-byte tiles, one tile | 214 cycles (`1795909023`, 2026-11-28, profile image) |
+| A `GATHER` tile read, 2,112-byte tiles, one tile | 201 cycles, 191 with 64 reads in flight (`1798377199`, 2026-12-27, profile image) |
 | An empty kernel, B to T0-T2 to B | 566 cycles (0.42 us) |
 | A credit between two units, 64 B page | 1.81 us; a two-unit barrier 2.59 (`1793200301`, 2026-10-28) |
 | A replay's start and sync, 120 units | issue 100.4 us, sync 121.6 (`1795980527`, 2026-11-29) |
@@ -187,8 +187,8 @@ Derived, not measured:
 | HiFi3 (3) | 1.84 | 221.2 | 202.8 |
 | HiFi4 (4) | 1.38 | 165.9 | 152.1 |
 
-**Unresolved:** tt-metal publishes 168.55 TFLOPS at HiFi4 on 110 tiles, above this table's 152.1. Until a probe times
-`MVMUL` a phase on the card, the per-phase rows are a model.
+tt-metal's best measured products reach ~94% of these rows at HiFi4: 142.42 TFLOPS on 110 tiles, and 168.55 on a grid of 13x10
+(130 tiles, 179.7 by this table). No probe here has timed `MVMUL` a phase on the card.
 
 **What binds `[2048,2048] @ [2048,16384]`** (BF16 HiFi2 / BF16 x BFP8 LoFi, TFLOPS):
 

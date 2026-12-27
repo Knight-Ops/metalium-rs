@@ -54,8 +54,10 @@ Both are too large for how SmolLM2 is handled: neither fits in host memory in F3
 ### Packed tiles on disk
 
 - [ ] Decide with real sizes and load times whether to publish packed tiles (dense, without headers: 1,088 / 576 / 320 B a
-  tile for BFP8 / BFP4 / BFP2) beside or instead of the BF16 checkpoint. The direct weight load of
-  [stabilize-and-startup.md](stabilize-and-startup.md) comes first and may leave too little to gain.
+  tile for BFP8 / BFP4 / BFP2) beside or instead of the BF16 checkpoint. Weights
+  already load packed by the strip
+  ([log](../learnings/performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1)),
+  which may leave too little to gain.
 
 ### BFP8 key/value cache
 
