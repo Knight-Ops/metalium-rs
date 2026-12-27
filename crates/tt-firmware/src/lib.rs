@@ -521,7 +521,7 @@ pub mod cfg {
 /// NIU: NoC #0's or NoC #1's, named per request.
 pub mod noc {
     use core::ptr::{read_volatile, write_volatile};
-    use tt_isa::noc::niu::{self, initiator, Batch, Command, InFlight, Niu, RequestError, TxnId};
+    use tt_isa::noc::niu::{self, initiator, Command, InFlight, Niu, RequestError, TxnId};
 
     const _: () = assert!(niu::NOC1_BASE <= u32::MAX as u64 && niu::NOC0_BASE < niu::NOC1_BASE);
 
@@ -847,53 +847,29 @@ pub mod noc {
         write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
     }
 
-    /// What request initiator 1 of NoC #0 holds for the fast read path
-    /// ([`set_read_path`], [`issue_read`]): whether the path is on, and the
-    /// two registers that change from request to request but usually not --
-    /// the target coordinate and the length -- as one key, `targ_hi | len << 12`,
-    /// as last written, or [`UNKNOWN`]. In local data RAM, as the rest of this
-    /// module's state is; `set_read_path` writes it before any request reads
-    /// it (the mover calls it at the start of every list), since ttsim does not
-    /// zero the RAM (divergence row 25).
-    #[derive(Copy, Clone)]
-    struct ReadPath {
-        fast: bool,
-        key: u32,
-    }
+    /// The two registers of request initiator 1 of NoC #0 that change from request to request but
+    /// usually not -- the target coordinate and the length -- as one key, `targ_hi | len << 12`, as
+    /// [`issue_read`] last wrote them, or [`UNKNOWN`]. In local data RAM, as the rest of this
+    /// module's state is; [`forget_read_initiator`] writes it before any request reads it, since
+    /// ttsim does not zero the RAM (divergence row 25).
+    #[link_section = ".local"]
+    static mut READ_KEY: u32 = UNKNOWN;
 
     /// An impossible key (`targ_hi` is 12 bits, `len` at most 16 KiB): "not
     /// known", so the next request writes every register of the initiator.
     const UNKNOWN: u32 = u32::MAX;
 
-    #[link_section = ".local"]
-    static mut READ_PATH: ReadPath = ReadPath {
-        fast: false,
-        key: UNKNOWN,
-    };
-
-    fn read_path() -> &'static mut ReadPath {
+    fn read_key() -> &'static mut u32 {
         // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(READ_PATH) }
+        unsafe { &mut *core::ptr::addr_of_mut!(READ_KEY) }
     }
 
-    /// Whether GDDR reads go through [`issue_read`].
+    /// The next [`issue_read`] finds the initiator's contents unknown and writes all of it, so
+    /// nothing an earlier process or program left there is relied on: silicon keeps NIU state
+    /// between programs. Called before the first one, and where the tag changes.
     #[inline(always)]
-    pub fn read_fast() -> bool {
-        read_path().fast
-    }
-
-    /// Choose the read path for the lists from now on: `false` for the path that
-    /// writes every register of initiator 0 per request ([`issue_dram_on`]),
-    /// `true` for the fast one ([`issue_read`]). Either way the next request on
-    /// the fast path finds the initiator's contents unknown and writes all of
-    /// it, so nothing an earlier list, process or program left there is relied
-    /// on: silicon keeps NIU state between programs.
-    #[inline(always)]
-    pub fn set_read_path(on: bool) {
-        *read_path() = ReadPath {
-            fast: on,
-            key: UNKNOWN,
-        };
+    pub fn forget_read_initiator() {
+        *read_key() = UNKNOWN;
     }
 
     /// Wait for room under `txn`'s in-flight cap on NoC #0, as
@@ -909,14 +885,16 @@ pub mod noc {
     /// Request initiator 1's offset from initiator 0.
     const INITIATOR_1: u64 = initiator::STRIDE;
 
-    /// One request of a GDDR read through the fast path -- the arguments of
-    /// [`issue_dram_on`] -- tt-metal's `noc_async_read_set_state` and
+    /// One request of a GDDR read that writes only the registers that change -- the arguments of
+    /// [`issue_dram_on`] -- the read-loop probe's alone (`bin/read_loop_b.rs`, `mode::FAST`; in the
+    /// mover it saved 3-4% an entry: `docs/learnings/failed-approaches.md`):
+    /// tt-metal's `noc_async_read_set_state` and
     /// `_with_state` on one initiator. Initiator 1 (`NIU_BASE + 0x800`) is this
     /// path's alone, so nothing else changes what it holds, and the page keeps
     /// every one of its words as software wrote it (`MemoryMap.md`,
     /// `NOC_CMD_CTRL`: Blackhole does not even write translated coordinates
     /// back) except `NOC_CTRL`'s reserved bits, which hardware may change.
-    /// So: the first request after [`set_read_path`] writes every register (the
+    /// So: the first request after [`forget_read_initiator`] writes every register (the
     /// set-state); a later one writes the target and return addresses, the
     /// target coordinate and length only when either differs from the last
     /// request's, `NOC_CTRL`, and the command. The return coordinate and tag
@@ -940,14 +918,14 @@ pub mod noc {
         use initiator::*;
         let niu = Niu::Noc0;
         count_read(len);
-        let p = read_path();
+        let held = read_key();
         let key = targ_hi | len << 12;
         // SAFETY: initiator 1's registers, MMIO in every Tensix and Ethernet tile,
         // written once it reads free.
         unsafe {
             until_free(reg(niu, INITIATOR_1 + CMD_CTRL), txn);
-            if p.key != key {
-                if p.key == UNKNOWN {
+            if *held != key {
+                if *held == UNKNOWN {
                     write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
                     write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_MID), 0);
                     write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_HI), ret_hi);
@@ -956,7 +934,7 @@ pub mod noc {
                 }
                 write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_HI), targ_hi);
                 write_volatile(reg(niu, INITIATOR_1 + AT_LEN_BE), len);
-                p.key = key;
+                *held = key;
             }
             write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_LO), targ);
             write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_LO), ret);
@@ -965,115 +943,6 @@ pub mod noc {
             let _ = read_volatile(reg(niu, INITIATOR_1 + CMD_CTRL));
         }
         in_flight(niu, txn).after_issue();
-    }
-
-    /// A run of GDDR reads through the fast path, [`issue_read`] without its per-request costs: the in-flight
-    /// room and the initiator's last key live in registers for the run, and `CMD_CTRL` is read back once, when
-    /// the run ends or must read a counter (`tt_isa::noc::niu::Batch`), not after each request. The next
-    /// request's wait for the initiator to be free reads the same register behind the same store, so it
-    /// already orders one request's writes before the next; only the counter reads need the fence.
-    /// Every exit from a run calls [`ReadBatch::end`], or the requests it issued are not counted and the
-    /// last one is not fenced.
-    pub struct ReadBatch {
-        batch: Batch,
-        key: u32,
-        txn: TxnId,
-    }
-
-    /// [`Batch::refill`]'s counter polling, with the stall accounting of [`make_room`]. Out of line: the
-    /// issue path holds only the test that decides to come here.
-    #[cold]
-    #[inline(never)]
-    fn refill_batch(batch: &mut Batch, txn: TxnId) {
-        let st = stalls_mut();
-        let t0 = st.clock.map_or(0, |c| c());
-        #[cfg(feature = "profile")]
-        let cycles = st.cycles;
-        let full = batch.refill(in_flight(Niu::Noc0, txn), fence_initiator_1, || {
-            outstanding(Niu::Noc0, txn)
-        });
-        if full != 0 {
-            st.count = st.count.wrapping_add(1);
-            if let Some(c) = st.clock {
-                st.cycles = st.cycles.wrapping_add(c().wrapping_sub(t0));
-                #[cfg(feature = "profile")]
-                count_room(txn, st.cycles.wrapping_sub(cycles));
-            }
-        }
-    }
-
-    /// Read `CMD_CTRL` of initiator 1 back: the posted stores before it have reached the NIU.
-    #[inline(always)]
-    fn fence_initiator_1() {
-        // SAFETY: a read of initiator 1's command register, as `issue_read` makes.
-        unsafe {
-            let _ = read_volatile(reg(Niu::Noc0, INITIATOR_1 + initiator::CMD_CTRL));
-        }
-    }
-
-    impl ReadBatch {
-        /// Start a run of reads under `txn`'s cap on NoC #0. The read path must be on ([`read_fast`]).
-        #[inline(always)]
-        pub fn begin(txn: TxnId) -> Self {
-            ReadBatch {
-                batch: Batch::begin(in_flight(Niu::Noc0, txn)),
-                key: read_path().key,
-                txn,
-            }
-        }
-
-        /// One request: [`issue_read`]'s, with `tag` and `ctrl` known to the caller.
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn issue(
-            &mut self,
-            targ: u32,
-            targ_hi: u32,
-            ret: u32,
-            ret_hi: u32,
-            tag: u32,
-            ctrl: u32,
-            len: u32,
-        ) {
-            use initiator::*;
-            let niu = Niu::Noc0;
-            if self.batch.full() {
-                refill_batch(&mut self.batch, self.txn);
-            }
-            count_read(len);
-            let key = targ_hi | len << 12;
-            // SAFETY: initiator 1's registers, as `issue_read`.
-            unsafe {
-                until_free(reg(niu, INITIATOR_1 + CMD_CTRL), self.txn);
-                if self.key != key {
-                    if self.key == UNKNOWN {
-                        write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
-                        write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_MID), 0);
-                        write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_HI), ret_hi);
-                        write_volatile(reg(niu, INITIATOR_1 + PACKET_TAG), tag);
-                        write_volatile(reg(niu, INITIATOR_1 + AT_DATA), 0);
-                    }
-                    write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_HI), targ_hi);
-                    write_volatile(reg(niu, INITIATOR_1 + AT_LEN_BE), len);
-                    self.key = key;
-                }
-                write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_LO), targ);
-                write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_LO), ret);
-                write_volatile(reg(niu, INITIATOR_1 + CTRL), ctrl);
-                write_volatile(reg(niu, INITIATOR_1 + CMD_CTRL), 1);
-            }
-            self.batch.issued();
-        }
-
-        /// End the run: charge what it issued, keep the initiator's key for the next, and fence the
-        /// last request before anything reads a counter.
-        #[inline(always)]
-        pub fn end(self) {
-            read_path().key = self.key;
-            if self.batch.end(in_flight(Niu::Noc0, self.txn)) {
-                fence_initiator_1();
-            }
-        }
     }
 
     /// One request of a `tt_isa::noc::niu::HostMove` through NoC #0, under
