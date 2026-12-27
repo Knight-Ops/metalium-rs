@@ -223,8 +223,8 @@ pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
 
 /// `cards` Burn devices, two or four, as the cards of one mesh (`burn_tt::mesh_group`): joined by
 /// their Ethernet, so `burn_tt::mesh_group::Ethernet` and `GroupTrace` work between them. On the
-/// simulator the `bh_x2` or `bh_x4` build (its links two a pair), each chip on the gate tile (or
-/// `config.tiles`; four chips take two tiles or more); on silicon the cards [`CARDS_ENV`] names,
+/// simulator the `bh_x2` or `bh_x4` build (its links two a pair), each chip on the gate tile, of
+/// four on two tiles (or `config.tiles`); on silicon the cards [`CARDS_ENV`] names,
 /// their links discovered.
 #[track_caller]
 pub fn with_mesh_group(config: Config, cards: usize, f: impl FnOnce(&[TtDevice])) {
@@ -267,9 +267,11 @@ fn attach_mesh_group(
         let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
         let mut sim = tt_ttsim::Simulator::open_path(lib).map_err(|e| err(&e))?;
         let t = crate::harness::tensix_tile();
-        let tiles = config
-            .tiles
-            .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y()));
+        let tiles = config.tiles.unwrap_or(match numbers.len() {
+            2 => tt_kernels::session::TileChoice::Exactly(t.x(), t.y()),
+            // A card between two others needs a tile a neighbour.
+            _ => tt_kernels::session::TileChoice::Count(2),
+        });
         let mut sessions = Vec::with_capacity(numbers.len());
         for transport in sim.transports() {
             let dev = Device::open(transport).map_err(|e| err(&e))?;

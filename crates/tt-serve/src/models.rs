@@ -498,7 +498,7 @@ fn qwen4_pipeline<R>(
         .map(|(stage, _)| stage)
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
-    let mut stages = tt_models::pipeline::load_stages(devices, load)?;
+    let mut stages = tt_models::pipeline::load_stages(&devices, load)?;
     if config.guess.is_some() {
         let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
         Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])

@@ -1720,9 +1720,9 @@ impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
     fn chunk_before(
         &self,
         enter: Enter<B>,
-        start: Tensor<B, 1, Int>,
-        last: Tensor<B, 1, Int>,
+        [start, last]: [Tensor<B, 1, Int>; 2],
         next: Tensor<B, 2, Int>,
+        rows: Option<Tensor<B, 3>>,
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
@@ -1731,7 +1731,7 @@ impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
             last,
             mask: true,
         };
-        self.fixed(enter, None, at, Some(next), len, cache)
+        self.fixed(enter, rows, at, Some(next), len, cache)
             .outputs()
     }
 

@@ -1119,7 +1119,7 @@ fn qwen4_four_layers_build_as_two_stages_on_dummy_cards() {
     assert_eq!(slots.len(), chunks + 1);
     for (i, s) in slots.iter().enumerate() {
         assert_eq!(
-            s.replay.map(|r| r.is_some()),
+            [0, 1].map(|c| s.replay[c].is_some()),
             [i < chunks, i > 0],
             "slot {i}"
         );

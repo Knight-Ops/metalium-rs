@@ -1037,8 +1037,16 @@ pub fn run_slot<'a>(
     devices: &[TtDevice],
     slots: impl IntoIterator<Item = Option<Slot<'a>>>,
 ) -> Result<Vec<Option<GenericTraceRun>>, TtError> {
+    let mut slots: Vec<_> = slots.into_iter().collect();
+    if let (&[device], [slot]) = (devices, &mut slots[..]) {
+        // A card alone is in no mesh.
+        let Some(slot) = slot.take() else {
+            return Ok(vec![None]);
+        };
+        let (trace, inputs, outputs) = slot.trace.on(device, slot.inputs, slot.outputs)?;
+        return server::run_generic_trace(device, trace, inputs, outputs).map(|r| vec![Some(r)]);
+    }
     let (cards, mesh) = cards_of(devices, "a slot")?;
-    let slots: Vec<_> = slots.into_iter().collect();
     let mut jobs: Vec<Option<SlotJob>> = Vec::new();
     jobs.resize_with(mesh.len(), || None);
     if slots.len() != devices.len() || (1..cards.len()).any(|i| cards[..i].contains(&cards[i])) {

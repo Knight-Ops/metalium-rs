@@ -1,9 +1,9 @@
 # Two cards
 
 How this stack computes on two Blackhole cards joined by Ethernet: which way to split the work, how a model opts in,
-what the link layer guarantees, and the rules that keep both cards from hanging or reading wrong bits. Every split a
-model has here is for exactly **two** cards. [Mesh groups](#mesh-groups-a-device-a-card) and the
-[ring](#two-cards-or-a-ring) below them, `Topology::Cards` and the all-reduce take more.
+what the link layer guarantees, and the rules that keep both cards from hanging or reading wrong bits. Every model
+here is served on one card or **two**. [Mesh groups](#mesh-groups-a-device-a-card), the [ring](#two-cards-or-a-ring)
+below them, the [layer pipeline](#layer-pipeline), `Topology::Cards` and the all-reduce take more.
 
 Tensor parallelism is the long-term direction for models past one card: do not delete its code, even where a pipeline
 serves a model better.
@@ -14,7 +14,7 @@ serves a model better.
 |---|---|---|---|---|
 | **Tensor parallel** (`Topology::TensorParallel`) | one device | half of each weight the model deals, a copy of the rest | one request must be faster than one card's bandwidth, or the weights do not fit one card | exchanges inside every layer; undealt ops run twice |
 | **Two shards** (a mesh group) | two devices in lockstep | half of every layer, written as such by the model | a dense model that writes its own shard (Muse Glimmer) | two exchanges a layer; the model owns the split |
-| **Layer pipeline** (a mesh group) | two devices | half of the layers, whole | long prompts, and two users at once | one request decodes at one card's bandwidth |
+| **Layer pipeline** (a mesh group) | a device a stage | a run of the layers, whole | long prompts, and two users at once | one request decodes at one card's bandwidth |
 | **Data parallel** (a mesh group, or a device a card) | one device a replica | the whole model | training | one gradient exchange a step |
 | **Mesh of cards** (`Topology::Cards`) | one device | everything on chip 0 | tests of a distributed matmul; not a way to go faster | one tile a card, the cards in turn |
 
@@ -143,22 +143,24 @@ suits a model whose split the engine has no forms for.
 
 - **A model** implements `StagedDecoder` (`chunk_from`, `step_from`, and the guessing methods if it drafts tokens).
   `Qwen4::stage_for_inference` loads one card's layers; no weight is held twice.
-- **`Schedule`** turns stages and their cards into slots of at most one stage a card. It knows nothing of the model and
-  allows a model that visits its layers several times. `Schedule::check` refuses a visit before its input, before the
-  previous chunk's visit of the same stage (whose cache it reads), or whose input was overwritten.
-- **`TracedPipeline`** captures the traces and runs the slots. The hop between slots is an eager `send_into` with both
-  cards idle, straight into the next stage's captured input; it is in no trace.
-- **What a slot loses** is the difference between the two stages plus the hop: `slot_times` reports both. Balance the
-  cut by time, not by layer count.
+- **`Schedule`** turns stages and their cards, any number of each, into slots of at most one stage a card. It knows
+  nothing of the model and allows a model that visits its layers several times. `Schedule::check` refuses a visit before
+  its input, before the previous chunk's visit of the same stage (whose cache it reads), or whose input was overwritten.
+- **`TracedPipeline`** captures the traces and runs the slots: a stage a card, each card a neighbour of the one before;
+  one stage is the whole model on one card. Every stage's hop to the next is in one eager `send_into` between two slots,
+  all cards idle, straight into the next stage's captured input; it is in no trace. A prompt of `n` chunks over `s`
+  stages takes `n + s - 1` slots.
+- **What a slot loses** is the difference between its stages plus the hop: `slot_times` reports both. Balance the cut by
+  time, not by layer count.
 - **Host work for a chunk** (Qwen4's n-gram rows) is made on a second thread during the slot before it. Made between
-  slots, it would idle both cards.
+  slots, it would idle every card.
 
-**Several conversations.** One conversation leaves each card idle half of a decode step. `TracedPipeline::with_slots`
-gives each slot its own cache and traces over shared weights, and `step_slots` runs one slot's second stage beside
-another's first. A slot's token therefore comes every second call. Prompts are read in the slot's own cache
-(`prefill_slot`). Each step is captured for every slot in turn, and all steps before any slot's chunks, so that going
-from one slot to another restores no programs. Each slot costs a whole cache and its traces' working memory: two slots
-of 131,072 positions fit for Qwen4 on two cards, since a card's traces [share that
+**Several conversations.** One conversation leaves all cards but one idle through a decode step.
+`TracedPipeline::with_slots` gives each slot its own cache and traces over shared weights, and `step_slots` runs as many
+slots at once as there are stages, one in each. A slot's token therefore comes every `s`-th call. Prompts are read in
+the slot's own cache (`prefill_slot`). Each step is captured for every slot in turn, and all steps before any slot's
+chunks, so that going from one slot to another restores no programs. Each slot costs a whole cache and its traces'
+working memory: two slots of 131,072 positions fit for Qwen4 on two cards, since a card's traces [share that
 memory](traced-execution.md#working-gddr).
 
 ## Data-parallel training
@@ -335,8 +337,8 @@ numbers or the Ethernet tiles' NIU counters ([divergence log](../learnings/ttsim
 are forged there and proved on cards.
 
 **Helpers** in `tt_tests::burn_device`: `with_mesh_group` (two cards or four), `with_mesh_pair`, `with_devices` (one
-device a chip), `with_mesh_device` (`Topology::Cards`). On silicon a test of several cards opens the first ones, or those
-`TT_SILICON_CARDS` names (`2,3`), whatever `--device` says; a test of one opens `--device`'s.
+device a chip), `with_mesh_device` (`Topology::Cards`). On silicon a test of several cards opens the first ones, or
+those `TT_SILICON_CARDS` names (`2,3`), whatever `--device` says; a test of one opens `--device`'s.
 
 **Cards.** Take both cards' lock; under one card's lock the runner refuses a test that opens two.
 
@@ -355,7 +357,7 @@ Use `--device 0`: `--device all` runs the same two-card test once a card.
 | A ring of four | `step477_ring_mesh`, `step478_mesh_group` (simulator); `tt-dummy`'s `group` (a thread a card) |
 | Tensor-parallel engine | `step292_tp_engine`, `step299_column_views`, `silicon_tp_decode` |
 | Dealt experts | `step302_tp_experts`, `silicon_tp_inkling`, `silicon_tp_qwen4` |
-| Pipeline | `step388_layer_pipeline`, `silicon_pipeline_qwen4` |
+| Pipeline | `step388_layer_pipeline`, `step479_many_stages` (four chips, simulator), `silicon_pipeline_qwen4` |
 | All-reduce and data-parallel training | `step293_dp_all_reduce`, `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch` |
 | `Topology::Cards` | `step13_ethernet`, `step65_burn_mesh_and_argmax`, `step88_mesh_module_reference`, `step147_mesh_trace`, `step12_mnist` (sharded) |
 | Costs | `silicon_bench_eth_hop`, `silicon_bench_eth_ring`, `silicon_bench_mesh_exchange` |
