@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tt_layout::bfp::BfpFormat;
 use tt_models::quant::{bfp_round_trip, Format};
 
-use crate::calibrate::{self, Sequence};
+use crate::calibrate::Moment;
 use crate::gptq::Factor;
 use crate::grid::nearest_matrix;
 use crate::stages::{Matrix, Stages};
@@ -113,16 +113,20 @@ impl Bank {
         })
     }
 
-    /// Quantizes every matrix of `model` (`equalized` or not) against `sequences` into `dir`. A bank of the same
-    /// calibration set that stopped part way goes on from its first missing layer.
+    /// Quantizes every matrix of `model`'s first `depth` layers (`equalized` or not) into `dir`, each layer against its
+    /// `moments` over a calibration set, given by its digest and tokens. A bank of the same set that
+    /// stopped part way goes on from its first missing layer: `moments` is asked for those alone, in
+    /// order.
     pub fn build<M: Stages>(
         dir: &Path,
         name: &str,
         model: &M,
-        sequences: &[Sequence],
-        calibration: &str,
+        depth: usize,
+        calibration: (&str, usize),
         equalized: bool,
+        mut moments: impl FnMut(usize) -> Result<BTreeMap<String, Moment>, String>,
     ) -> Result<Self, String> {
+        let (calibration, calibration_tokens) = calibration;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut bank = match Self::open(dir) {
             Ok(b)
@@ -145,14 +149,14 @@ impl Bank {
                 index: Index {
                     model: name.to_string(),
                     calibration: calibration.to_string(),
-                    calibration_tokens: sequences.iter().map(|s| s.tokens.len()).sum(),
+                    calibration_tokens,
                     equalized,
                     losses: BTreeMap::new(),
                 },
             },
         };
         let matrices = model.matrices();
-        let from = (0..model.depth())
+        let from = (0..depth)
             .take_while(|&l| {
                 layer_file(dir, l).exists()
                     && matrices
@@ -161,11 +165,8 @@ impl Bank {
                         .all(|m| bank.index.losses.contains_key(&m.name))
             })
             .count();
-        let mut failed = None;
-        calibrate::run(model, sequences, from, |layer, mut moments| {
-            if failed.is_some() {
-                return;
-            }
+        for layer in from..depth {
+            let mut moments = moments(layer)?;
             let started = std::time::Instant::now();
             let mut tensors: Vec<(String, [usize; 2], Vec<u8>)> = Vec::new();
             let here: Vec<&Matrix> = matrices.iter().filter(|m| m.layer == layer).collect();
@@ -201,15 +202,10 @@ impl Bank {
                     }
                 }
             }
-            if let Err(e) = bank.write(layer, &tensors) {
-                failed = Some(e);
-            }
+            bank.write(layer, &tensors)?;
             eprintln!("layer {layer}: quantized in {:.1?}", started.elapsed());
-        });
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(bank),
         }
+        Ok(bank)
     }
 
     fn write(&self, layer: usize, tensors: &[(String, [usize; 2], Vec<u8>)]) -> Result<(), String> {

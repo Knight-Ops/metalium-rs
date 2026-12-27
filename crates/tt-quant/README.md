@@ -35,16 +35,17 @@ TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_CHECKPOINT=<absolute dir> cargo xtask 
     --filter silicon_bench_models::traced_generation_stream_ceiling                    # its speed; BFP8 without the dir
 ```
 
-`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct. `quantize --model muse-glimmer-1.5` takes
-Muse Glimmer 1.5 too, one layer in memory at a time (`src/glimmer.rs`): on the host about 8 minutes and 2.9 GB of bank a layer
-(`--layers N` for the first N). The other commands need a model held whole and do not take it yet.
+`tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct. `moments` and
+`quantize` take `--model muse-glimmer-1.5` too, one layer in memory at a time (`src/glimmer.rs`; `--layers N` for the first N). The
+other commands need a model held whole and do not take it yet.
 
 Another model needs `Stages` (`src/stages.rs`): its layers one at a time, the activation each matrix reads, and which matrices
 inference fuses. To be scored, exported or refined it needs `Whole` as well.
 
 | Command | What it does |
 |---|---|
-| `quantize` | Rounds each matrix to all three formats against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
+| `moments` | What each matrix reads over the calibration set, as second moments: a file a layer in `DIR/moments`, about 1 GB for Glimmer. Goes on from the first layer missing |
+| `quantize` | Computes the moments that are missing, on the host. Rounds each matrix to all three formats against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
 | `bench` | Holds one kind of matrix in one format, the rest as the performance contract does (BFP8 from the packer), and scores it against the F32 model. Compares `packer` (what storing a weight does by itself), `nearest` and `gptq` |
 | `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved |
 | `export` | Writes one of those mixes as a checkpoint |
@@ -81,6 +82,12 @@ The per-layer error `refine` prints does not rank options: `--align` has half th
 the first layers, and in the last, and a worse score.
 
 ## On a card
+
+`moments --model muse-glimmer-1.5 --card 0`, run under `/mnt/nvme/tt-lock.sh 0`, runs a layer and sums its moments on a Blackhole:
+about 80 s a layer against 290 on the host, after some 10 minutes the first time, while the card times block choices. What the
+matrices read stays on the card, and a moment is summed in square blocks of its lower triangle, so its width is not bounded by the
+card's memory (`Calibrator` in `src/card.rs`, for any model whose layers are alike). The moments are kept, so the rounding needs no
+card and can be done again. `--layers N` in steps lets the card go between them.
 
 `refine --card 0`, run under `/mnt/nvme/tt-lock.sh 0`, computes the large products on a Blackhole and leaves the rounding,
 which is sequential and small, on the host. `src/card.rs` captures one trace a site and one for the step to the next

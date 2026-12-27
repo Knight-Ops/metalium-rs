@@ -71,34 +71,39 @@ pub struct Moment {
 /// Input rows added to a second moment at once: each addition passes over all of it.
 const ROWS: usize = 4096;
 
-/// Runs `model` over `sequences`, handing `each` every layer's index and its sites' [`Moment`]s
-/// from layer `from` on. The layers run with the model's own weights.
-pub fn run<M: Stages>(
-    model: &M,
-    sequences: &[Sequence],
-    from: usize,
-    mut each: impl FnMut(usize, BTreeMap<String, Moment>),
-) {
-    let mut hidden: Vec<Tensor<Flex, 3>> =
-        sequences.iter().map(|s| model.embed(&s.tokens)).collect();
-    for layer in 0..model.depth() {
+/// Where a model's layers run while it is calibrated.
+pub trait Activations {
+    /// Runs layer `index` over every sequence of `hidden`, `[1, t, hidden]` each, leaving its outputs
+    /// there, and gives its sites' [`Moment`]s.
+    fn layer(
+        &mut self,
+        index: usize,
+        hidden: &mut [Tensor<Flex, 3>],
+    ) -> Result<BTreeMap<String, Moment>, String>;
+}
+
+/// [`Activations`] on the host.
+pub struct Host<'a, M>(pub &'a M);
+
+impl<M: Stages> Activations for Host<'_, M> {
+    fn layer(
+        &mut self,
+        index: usize,
+        hidden: &mut [Tensor<Flex, 3>],
+    ) -> Result<BTreeMap<String, Moment>, String> {
         let mut moments: BTreeMap<String, Moment> = BTreeMap::new();
         let mut waiting: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-        let started = std::time::Instant::now();
-        let mut running = std::time::Duration::ZERO;
         // Sequences side by side, their inputs added in order, so the sums do not depend on it.
         for some in hidden.chunks_mut(rayon::current_num_threads()) {
-            let since = std::time::Instant::now();
             let seen: Vec<_> = some
                 .par_iter_mut()
                 .map(|x| {
-                    let (y, sites) = model.layer(layer, x.clone());
+                    let (y, sites) = self.0.layer(index, x.clone());
                     *x = y;
                     sites
                 })
                 .collect();
-            running += since.elapsed();
-            for (site, t) in seen.into_iter().filter(|_| layer >= from).flatten() {
+            for (site, t) in seen.into_iter().flatten() {
                 let [n, t_, width] = t.dims();
                 let values = t.into_data().to_vec::<f32>().expect("F32 activations");
                 let m = moments.entry(site.clone()).or_insert_with(|| Moment {
@@ -120,13 +125,7 @@ pub fn run<M: Stages>(
                 add_second_moment(rows, m.width, &mut m.sum);
             }
         }
-        eprintln!(
-            "layer {layer}: run in {running:.1?}, moments in {:.1?}",
-            started.elapsed() - running
-        );
-        if layer >= from {
-            each(layer, moments);
-        }
+        Ok(moments)
     }
 }
 

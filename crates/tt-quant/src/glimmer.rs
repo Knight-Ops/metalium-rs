@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use tt_models::glimmer::{Glimmer, Layer, LayerCache};
+use burn_tt::{TtBackend, TtDevice};
+use tt_models::glimmer::{Glimmer, GlimmerConfig, Layer};
 use tt_models::llama::Precision;
 
-use crate::stages::{find, Matrix, Sites, Stages};
+use crate::card::Calibrator;
+use crate::stages::{find, Matrix, Sites, Stages, Values};
 
 /// Reads a layer.
 type Read = dyn Fn(usize) -> Result<Layer<Flex>, String> + Send + Sync;
@@ -47,6 +49,11 @@ impl Streamed {
         }))
     }
 
+    /// Layer `index`'s parameter `name`, a path within the layer.
+    fn values(&self, index: usize, name: &str) -> Values {
+        find(&*self.held(index), name)
+    }
+
     fn held(&self, index: usize) -> Arc<Layer<Flex>> {
         let mut held = self.held.lock().unwrap();
         match &*held {
@@ -61,6 +68,27 @@ impl Streamed {
             }
         }
     }
+}
+
+/// The layers of a Glimmer of shape `cfg` on a card, `batch` sequences at a time and `side` inputs a
+/// side of a moment's blocks ([`Calibrator::new`]).
+pub fn calibrator<'a>(
+    model: &'a Streamed,
+    device: TtDevice,
+    batch: usize,
+    side: usize,
+) -> Result<Calibrator<'a, Layer<TtBackend>>, String> {
+    let cfg: GlimmerConfig = *model.model.config();
+    Calibrator::new(
+        Layer::new(&cfg, &device),
+        device,
+        batch,
+        side,
+        Box::new(move |index, name| model.values(index, name)),
+        // Rotated layers run one graph, the others another.
+        Box::new(move |index| usize::from(cfg.rope_theta_of(index).is_some())),
+        Box::new(move |layer, index, x, see| layer.whole(&cfg, index, x, see)),
+    )
 }
 
 impl Stages for Streamed {
@@ -101,13 +129,8 @@ impl Stages for Streamed {
 
     fn layer(&self, index: usize, x: Tensor<Flex, 3>) -> (Tensor<Flex, 3>, Sites) {
         let layer = self.held(index);
-        let cfg = self.model.config();
-        let t = x.dims()[1];
-        let rope = self.model.rope(0, t, DType::F32, &FlexDevice);
-        let rope = cfg.rope_theta_of(index).map(|_| &rope);
-        let mut kv = LayerCache::new(cfg, t, DType::F32, &FlexDevice);
         let mut seen = Sites::new();
-        let y = layer.forward_seen(cfg, index, x, rope, 0, &mut kv, &mut |site, t| {
+        let y = layer.whole(self.model.config(), index, x, &mut |site, t| {
             seen.insert(site.to_string(), t.clone());
         });
         (y, seen)
@@ -119,7 +142,7 @@ impl Stages for Streamed {
             .and_then(|rest| rest.split_once('.'))
             .and_then(|(i, path)| Some((i.parse().ok()?, path)))
             .unwrap_or_else(|| panic!("no matrix '{name}'"));
-        let (dims, values) = find(&*self.held(index), path);
+        let (dims, values) = self.values(index, path);
         Tensor::from_data(TensorData::new(values, dims), &FlexDevice)
     }
 }
@@ -130,7 +153,6 @@ mod tests {
     use crate::stages::replace;
     use burn::module::Module;
     use std::collections::HashMap;
-    use tt_models::glimmer::GlimmerConfig;
 
     const CFG: GlimmerConfig = GlimmerConfig {
         hidden: 32,

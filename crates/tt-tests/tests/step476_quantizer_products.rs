@@ -9,12 +9,16 @@
 //! A moment's error is measured against the damped moment it is used in, not against its size, which
 //! such a token makes up nearly alone. The control: the fast product of the same inputs fails.
 
+use burn::module::Module;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::TtBackend;
+use tt_models::glimmer::{Glimmer, GlimmerConfig, Layer};
 use tt_models::llama::{Llama, LlamaConfig};
+use tt_quant::calibrate::{self, Activations};
 use tt_quant::card::Card;
+use tt_quant::glimmer::{calibrator, Streamed};
 use tt_quant::gptq::DAMP;
 use tt_quant::linalg::{cholesky, damped};
 use tt_quant::refine::{Host, Moment, Products};
@@ -218,6 +222,75 @@ fn a_layers_moments_and_outputs_are_the_hosts() {
                 assert!(e < DAMP, "layer {layer} {which}: {e}");
             }
             (original, entering) = want;
+        }
+    });
+}
+
+/// Muse Glimmer's layers calibrated on a card a layer at a time (`tt_quant::card::Calibrator`): a
+/// rotated layer, an unrotated one, and a rotated one again in the first one's trace. A site's sum is
+/// taken in blocks smaller than the site, one of them ragged. The controls: another layer's moments,
+/// and a sum that went on from the layer before.
+#[test]
+fn a_glimmer_layers_moments_are_the_hosts() {
+    let cfg = GlimmerConfig {
+        hidden: 64,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 32,
+        global_every: 2,
+        sliding_window: 64,
+        rope_theta: 10_000.0,
+        global_rope_theta: None,
+        ff: 176,
+        vocab: 64,
+        layers: 3,
+        eps: 1e-5,
+        post_norm_eps: 1e-8,
+        qk_scale: 3.87,
+        output_multiplier: 0.5,
+        logit_cap: 20.0,
+    };
+    Flex::seed(&FlexDevice, 476);
+    // Moved to its device a parameter is drawn; a clone of an undrawn one draws its own.
+    let held: Vec<Layer<Flex>> = (0..cfg.layers)
+        .map(|_| Layer::new(&cfg, &FlexDevice).to_device(&FlexDevice))
+        .collect();
+    let table = Glimmer::<Flex>::new(&cfg, 0, &FlexDevice).to_device(&FlexDevice);
+    let model = Streamed::new(table, cfg.layers, move |i| Ok(held[i].clone()));
+    let set: Vec<Hidden> = (0..4)
+        .map(|s: i32| {
+            let ids: Vec<i32> = (0..32).map(|i| (s * 13 + i * i * 5 + i) % 64).collect();
+            model.embed(&ids)
+        })
+        .collect();
+    with_device(Config::default(), |d| {
+        let mut card = calibrator(&model, d, 2, 96).unwrap();
+        let mut host = calibrate::Host(&model);
+        let (mut on_card, mut on_host) = (set.clone(), set.clone());
+        let mut last: Option<std::collections::BTreeMap<String, calibrate::Moment>> = None;
+        for layer in 0..cfg.layers {
+            let got = card.layer(layer, &mut on_card).unwrap();
+            let want = host.layer(layer, &mut on_host).unwrap();
+            assert_eq!(got.len(), 4, "layer {layer}: {:?}", got.keys());
+            for (site, want) in &want {
+                let (got, k) = (&got[site], want.width);
+                assert_eq!((got.width, got.tokens), (k, want.tokens));
+                let h = whole(&want.sum, k);
+                let own = felt(&whole(&got.sum, k), &h, &h, k);
+                eprintln!("layer {layer} {site}: off by {own:.2e}");
+                assert!(own < 0.1, "layer {layer} {site}: {own}");
+                if let Some(last) = &last {
+                    let before = whole(&last[site].sum, k);
+                    let stale = felt(&before, &h, &h, k);
+                    let on: Vec<f32> = before.iter().zip(&h).map(|(a, b)| a + b).collect();
+                    let on = felt(&on, &h, &h, k);
+                    assert!(stale > 0.1 && on > 0.1, "control: {stale} {on}");
+                }
+            }
+            let e = off(&values(&on_card), &values(&on_host));
+            eprintln!("layer {layer} outputs: off by {e:.2e}");
+            assert!(e < DAMP, "layer {layer}: {e}");
+            last = Some(want);
         }
     });
 }

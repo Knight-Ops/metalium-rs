@@ -42,7 +42,9 @@ Both are too large for how SmolLM2 is handled: neither fits in host memory in F3
 take about 180 GB for Glimmer and 210 GB for Qwen4. They need layers streamed from the shards, and a bank of packed tiles
 (about 1.95 B a weight for all three formats) or none.
 
-- [ ] **Muse Glimmer 1.5** (30B, two cards): `Stages` for it, streamed a layer at a time; mixed MLP and attention formats.
+- [ ] **Muse Glimmer 1.5** (30B, two cards). Calibrating it a layer at a time works, on a card. Left: a bank small enough for the
+  disk (packed, or BFP4 alone), the cost of each matrix's format without a model held whole, a format for each matrix in the
+  sharded loader, and the mix's agreement on two cards.
 - [ ] **Qwen4-35B-A3B**: `Stages`, with a second moment an expert from the tokens routed to it. Eight of 256 experts take a
   token, so 98k tokens give an expert about 3,000 on average for matrices of 2,048 inputs, and the rare ones far fewer:
   plan on 500k tokens or more, and on rounding without calibration under a floor. Check first whether the grouped-expert

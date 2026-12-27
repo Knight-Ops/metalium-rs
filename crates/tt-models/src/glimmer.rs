@@ -199,8 +199,18 @@ pub struct LayerCache<B: Backend> {
 pub type Seen<'a, B> = dyn FnMut(&'static str, &Tensor<B, 3>) + 'a;
 
 impl<B: Backend> LayerCache<B> {
-    pub fn new(cfg: &GlimmerConfig, max_len: usize, dtype: DType, device: &B::Device) -> Self {
-        let shape = [1, cfg.kv_heads, max_len, cfg.head_dim];
+    fn new(cfg: &GlimmerConfig, max_len: usize, dtype: DType, device: &B::Device) -> Self {
+        Self::for_sequences(1, cfg, max_len, dtype, device)
+    }
+
+    fn for_sequences(
+        n: usize,
+        cfg: &GlimmerConfig,
+        max_len: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Self {
+        let shape = [n, cfg.kv_heads, max_len, cfg.head_dim];
         Self {
             k: Tensor::zeros(shape, (device, dtype)),
             v: Tensor::zeros(shape, (device, dtype)),
@@ -426,6 +436,24 @@ impl<B: Backend> Layer<B> {
         self.forward_seen(cfg, index, x, rope, start, cache, &mut |_, _| {})
     }
 
+    /// Layer `index`'s output for whole sequences `x` (`[n, t, hidden]`) from position 0, `see` as in
+    /// [`Layer::forward_seen`]: a run a layer at a time, many sequences through one before the next.
+    pub fn whole(
+        &self,
+        cfg: &GlimmerConfig,
+        index: usize,
+        x: Tensor<B, 3>,
+        see: &mut Seen<'_, B>,
+    ) -> Tensor<B, 3> {
+        let [n, t, _] = x.dims();
+        let (dtype, device) = (x.dtype(), x.device());
+        let rope = cfg
+            .rope_theta_of(index)
+            .map(|theta| Rope::new(0, t, cfg.head_dim, theta, dtype, &device));
+        let mut cache = LayerCache::for_sequences(n, cfg, t, dtype, &device);
+        self.forward_seen(cfg, index, x, rope.as_ref(), 0, &mut cache, see)
+    }
+
     /// [`Layer::forward`], handing `see` what each of the layer's matrices reads (`attn_in` for the
     /// query, key, value and gate projections, `attn_ctx` for the output's, `mlp_in` for the MLP's
     /// gate and up, `mlp_hidden` for down): what a quantizer calibrates on.
@@ -609,7 +637,7 @@ impl<B: Backend> Glimmer<B> {
     }
 
     /// The rotary tables of positions `start..start + t` (every rotated layer shares the base).
-    pub fn rope(&self, start: usize, t: usize, dtype: DType, device: &B::Device) -> Rope<B> {
+    fn rope(&self, start: usize, t: usize, dtype: DType, device: &B::Device) -> Rope<B> {
         let cfg = &self.config;
         if let Some(global) = cfg.global_rope_theta {
             assert_eq!(
