@@ -243,9 +243,10 @@ const LONG: &[(&str, u64)] = &[
         "step398_glimmer::a_chunk_s_streamed_products_keep_every_logit",
         1200,
     ),
+    // 102 s to 496 s, by how busy the host is; ended at 360 s while still at work (`1798405331`).
     (
         "step398_glimmer::four_layers_on_two_cards_are_burn_flex_s",
-        360,
+        1200,
     ),
     // Three passes of burn-flex over 4,803 tokens: not yet timed.
     (
