@@ -130,7 +130,7 @@ fn glimmer_writes_transcripts() {
         let m = Model::MuseGlimmer1_5;
         let config = EngineConfig {
             model: m,
-            cards: m.default_cards(),
+            layout: m.default_layout(),
             max_len: 8640,
             chunks: Some(vec![128, 960]),
             experts: tt_models::quant::Format::Bfp8,

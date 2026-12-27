@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct
-//! cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1
+//! cargo run -p tt-serve --release -- --model inkling-2-mini --layout tp:0,1
 //! cargo run -p tt-serve --release -- --model qwen4-35b-a3b
 //! cargo run -p tt-serve --release -- --model muse-glimmer-1.5 --slots 4 --context 256k
 //! ```
@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use burn_tt::Topology;
+use burn_tt::LayoutSpec;
 use tt_models::quant::Format;
 use tt_serve::api::{open, router, AppState};
-use tt_serve::models::{self, Cards, EngineConfig, Model};
+use tt_serve::models::{self, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
@@ -32,8 +32,9 @@ OPTIONS:
   --model <name>       smollm2-1.7b-instruct, qwen3.5-4b, inkling-2-mini, qwen4-35b-a3b or
                        muse-glimmer-1.5 (its checkpoint and tokenizer from `cargo xtask
                        fetch-weights --model <name>`)
-  --topology <cards>   a card (`0`, the default), two computing as one (`tp:0,1`), or half the
-                       layers on each of two (`pipeline:0,1`: qwen4's default, and only qwen4's)
+  --layout <cards>     a card (`0`, the default), two computing as one (`tp:0,1`), or some of the
+                       layers on each of two or more (`pipeline:0,1`: qwen4's default, and only
+                       qwen4's). Also `--topology`
   --context <n>        the context in tokens, which a prompt and its reply share: `9216`, `32k`,
                        `1m` (k is 1024); rounded to whole prompt chunks. The default is
                        smollm2/qwen3.5 4096, inkling 2048, qwen4 9216, glimmer 256k. A
@@ -116,7 +117,7 @@ fn tokens(s: &str) -> Option<usize> {
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = service::with_file(args.collect())?.into_iter();
     let mut model = None;
-    let mut cards = None;
+    let mut layout = None;
     let mut max_len = None;
     let mut chunks = None;
     let mut experts = Format::Bfp8;
@@ -150,8 +151,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     format!("no model `{v}`; served: {}", known.join(", "))
                 })?);
             }
-            "--topology" => {
-                cards = Some(Cards::parse(&value()?)?);
+            "--layout" | "--topology" => {
+                layout = Some(LayoutSpec::parse(&value()?).map_err(|e| e.to_string())?);
             }
             "--context" | "--max-len" => {
                 let v = value()?;
@@ -241,9 +242,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     if let Some(dir) = weights {
         tt_models::load::set_weights_dir(dir);
     }
-    let cards = cards.unwrap_or_else(|| model.default_cards());
+    let layout = layout.unwrap_or_else(|| model.default_layout());
     let asked = max_len.unwrap_or(model.default_max_len());
-    let chunks = chunks.or_else(|| model.default_chunks(&cards, asked));
+    let chunks = chunks.or_else(|| model.default_chunks(&layout, asked));
     let block = match guess {
         Guess::Default => model.blocks().first().copied(),
         Guess::On => Some(model.blocks().first().copied().unwrap_or(0)),
@@ -252,7 +253,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     let config = EngineConfig {
         model,
-        cards,
+        layout,
         max_len: asked,
         chunks,
         experts,
@@ -298,17 +299,6 @@ fn main() {
     }
 }
 
-/// The cards' numbers under `/dev/tenstorrent`.
-fn nodes(cards: &Cards) -> Vec<u16> {
-    match cards {
-        Cards::Device(Topology::Single { card, .. }) => vec![*card],
-        Cards::Device(Topology::Cards { cards, .. }) => cards.clone(),
-        Cards::Device(Topology::TensorParallel { cards }) | Cards::Pipeline(cards) => {
-            cards.to_vec()
-        }
-    }
-}
-
 fn run(args: Args) -> Result<(), String> {
     let model = args.config.model;
     let slots = args.config.slots;
@@ -320,7 +310,7 @@ fn run(args: Args) -> Result<(), String> {
         )
     })?;
     if args.check {
-        let missing = service::missing(&model.dir(), &nodes(&args.config.cards), args.bind);
+        let missing = service::missing(&model.dir(), &args.config.layout.cards, args.bind);
         return match missing.is_empty() {
             true => {
                 eprintln!("tt-serve: nothing is missing to serve {}", model.name());
@@ -338,7 +328,7 @@ fn run(args: Args) -> Result<(), String> {
     eprintln!(
         "tt-serve: loading {} on {:?}, {} positions",
         model.name(),
-        args.config.cards,
+        args.config.layout,
         args.config.max_len
     );
     let stop = Stop::on_signals(args.grace)?;

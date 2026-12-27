@@ -113,7 +113,7 @@ The model reads no environment variable. The bench and the probes do ([below](#r
 Serve ([tt-serve](../../../tt-serve/README.md) has the options; `--experts bfp4` is for one card):
 
 ```bash
-cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1
+cargo run -p tt-serve --release -- --model inkling-2-mini --layout tp:0,1
 ```
 
 Bench, on two cards (without the two variables: one card, BFP4):

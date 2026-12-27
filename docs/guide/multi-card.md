@@ -26,11 +26,17 @@ serves a model better.
 
 `tt-serve` picks a model's split by default ([tt-serve](../../crates/tt-serve/README.md)):
 
-| `--topology` | Meaning | Served so |
+| `--layout` | Meaning | Served so |
 |---|---|---|
 | `0` | one card | the default of SmolLM2 and Qwen3.5; Inkling with `--experts bfp4` |
 | `tp:0,1` | two cards computing as one | Muse Glimmer (its only form, as two shards); Inkling with BFP8 experts (its default format, so give it this) |
-| `pipeline:0,1` | a layer pipeline | Qwen4 (its only form) |
+| `pipeline:0,1` | a layer pipeline | Qwen4 (its only form, over two to four cards) |
+
+`--layout` takes a `LayoutSpec` ([mesh groups](#mesh-groups-a-device-a-card)): any cards, in the order they are to
+have. What a model is served in is one row of `Model::layouts` (`crates/tt-serve/src/models.rs`): its shards, its
+stages and what its weights take. Any other layout, and one whose weights leave a card no room for a cache, is
+refused before a card is opened, with the model's default named. More than two cards have run on the simulator only:
+no such host has served a model.
 
 ## Tensor parallelism
 

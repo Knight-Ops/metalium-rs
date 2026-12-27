@@ -99,20 +99,9 @@ Files: [generate.rs](../../crates/tt-models/src/generate.rs), [saved.rs](../../c
        DeltaNet/conv state holding like Qwen4's `settle_held`).
    - Adapt Qwen4 MTP (`Mtp::guess_for`) onto `DraftVerify`, leaving a single integration point for Glimmer assistant
      drafting (in [serving-and-models.md](serving-and-models.md)) and future Inkling DSpark.
-4. **Configurable model layouts in `tt-serve` ([models.rs](../../crates/tt-serve/src/models.rs)).**
-   - Replace per-model match arms in `EngineConfig::check`, `with_decoder`, and `with_slots` with a `ModelDescriptor`
-     table describing:
-     - `supports_tp: bool`, `supports_pp: bool`, `supports_slots: bool`, `supports_guess: bool`,
-     - `default_layout(available_cards: usize) -> LayoutSpec`,
-     - `min_gddr_bytes(quant_manifest, max_len, slots)` (clear pre-flight error message if a chosen layout will not
-       fit, pointing users to PTQ or more cards).
-   - Wire both active models to accept valid `LayoutSpec` values via `--layout` / `--topology` / `config.toml`:
-     - **Qwen4-35B-A3B:** `pp=2` (2-card default), `pp=1` (1-card option once Phase 3 BFP4 PTQ shrinks weights),
-       `tp=2` (experimental shard option), and `pp=4` / `tp=2,pp=2` (4-card ring extension, gated on `ttsim-x4` +
-       `tt-dummy`).
-     - **Muse Glimmer 1.5:** `tp=2` (2-card default), `pp=2` (2-card pipeline option), `tp=1` (1-card option if PTQ
-       fits), and `tp=4` / `tp=2,pp=2` (4-card ring extension, gated on `ttsim-x4` + `tt-dummy`).
-   - Leave **Inkling 2 Mini** unchanged in behavior and marked on hold.
+4. **Layouts in `tt-serve`.** Built: [Which split](../guide/multi-card.md#which-split). Left out, each
+   refused by name: Glimmer in four shards (it has two key/value heads), in stages (`ShardedGlimmer` holds every layer),
+   and Qwen4 in shards (no model code deals it).
 
 ## Done when
 
