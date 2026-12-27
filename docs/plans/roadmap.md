@@ -74,7 +74,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   join and leave, a paged pool instead of a whole cache each. `TracedBatch` shares one position. Its gate needs
   prompts of mixed lengths.
 - [ ] 256-token prompts at batch 32 read together: 8,192 rows overflow the program cache, so they run one at a time.
-- [ ] Batched attention's deal measured in the capture (it moves attention ~5%), and more attended lengths.
+- [ ] Batched attention's deal measured in the capture (it moves attention ~5%).
 - [ ] At 131,072 positions Qwen4's round and guess do not fit the program cache together: about 10.5 MB of programs go
   back a call on the second card, for one user or two. What that costs is not measured.
 - [ ] Several conversations' rows in one pipeline pass, instead of one conversation a pass.

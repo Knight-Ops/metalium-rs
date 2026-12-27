@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
 | [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
 | [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
@@ -367,6 +368,39 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Equal lists are stored once, and Muse Glimmer attends to half its cache (2026-12-27, cards 0 and 1)
+
+Performance contract, 52 layers, four slots of 263,040 positions, chunks of 128 and 960, rounds of 8. A pass attends to the shortest length
+that holds its positions, and each length is a trace. The lengths were quarters of the cache, so a chunk past 66,240 read the keys of all 263,040.
+Lengths above 96 Ki are now halves: 131,520 is one more. Its traces did not fit until equal lists of a unit's traces were stored once
+([traced-execution.md](../guide/traced-execution.md), "Equal long sections").
+
+| `glimmer_reads_a_prompt_that_fills_its_caches`, medians, one run each | five lengths, lists shared (`1798403523`) | four lengths (`1798375148`) |
+|---|--:|--:|
+| the prompt | **132.3 s**, 261,866 tokens | 142.3 s, 261,937 tokens |
+| a chunk of 960 from 0 | 291 ms | 294 ms |
+| from 17,280 to 69,120 | 344-355 ms | 353-382 ms |
+| from 69,120 to 131,520 | **423-450 ms** | 553-579 ms |
+| past it | 569-593 ms | 568-590 ms |
+| a round of 8, every slot full | 98.67 ms | 98.63 ms |
+| GDDR free a card, and on the fullest channel | 0.760 GB, 23 MB | 0.378 GB, 1 MB |
+
+- **What changed between them.** The left run also has #194 (each record's number checked on a link) and #323. The plan on dummy cards gave
+  the free GDDR of both runs to the megabyte. A round at a position between 66,240 and 131,520, which reads the shorter length too, was not timed.
+- **Which lists to share.** All of them saved the most but made a round slower; only those of more than 32 entries (half a fetch) keep 79% of
+  the saving at no cost. 16 layers, lengths 17,280 and 4,800 of 66,240, a round of 8 at 3,000 positions, two runs an arm in mirrored order:
+
+| shared | a round, ms | a chunk of 960, ms | GDDR freed a card | runs |
+|---|--:|--:|--:|---|
+| none | 37.12, 36.93 | 114.9, 115.9 | - | `1798388502`, `1798389714` |
+| all | 37.34, 37.36 (+0.9%) | 115.0, 115.3 | 338 MB | `1798388941`, `1798389585` |
+| **more than 32 entries** | 36.96, 37.06 | 114.8, 114.8 | 266 MB | `1798389069`, `1798389456` |
+| more than 64 | 36.89, 36.97 | 114.8, 114.6 | 109 MB | `1798389199`, `1798389328` |
+
+  Why short ones cost was not measured; they are many, and shared they no longer lie one behind another in the unit's own region.
+- **Gates.** `step482_shared_sections` (`1798400254`) and `step471_trace_snapshot` (`1798400261`) on card 0; `step474`, `step147`, `step448` and all six of
+  `step398_glimmer` on both cards. Freeing the lender's region early makes the first of them fail.
 
 ## Where a Qwen4 round goes: 3,015 ops, held by requests and one unit (2026-12-27, cards 0 and 1)
 
