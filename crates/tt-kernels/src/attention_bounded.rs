@@ -1515,7 +1515,7 @@ pub fn attention_bounded(
         init.clone_from(&at.init);
     }
     let out = DramTensor::alloc(alloc, out_dims[0], out_dims[1])?;
-    let result = (|| {
+    let jobs = {
         let unread = q.tensor_ref().encode();
         // `B`'s `[n, m]` tiles from `t` at `from`, read to `slot`; `A` is resident, so its
         // reference is never read.
@@ -1652,14 +1652,7 @@ pub fn attention_bounded(
             share_semaphore_init(&mut whole);
             lists.push(vec![whole]);
         }
-        Ok(deal(lists, units))
-    })();
-    let jobs = match result {
-        Ok(jobs) => jobs,
-        Err(e) => {
-            alloc.free(&out.placement);
-            return Err(e);
-        }
+        deal(lists, units)
     };
     let mut reads = vec![q, fixed.columns, fixed.ones];
     for s in segments {

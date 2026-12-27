@@ -1,7 +1,7 @@
 //! The L2 graph (`docs/guide/traced-execution.md`): a capture's ops as
 //! nodes, each with what it is ([`OpDesc`]: a [`TileOp`]'s domain, maps, edge formats and deal, or
 //! an opaque op's name), and its edges from tensor identity, the allocation serial a tensor and
-//! its views share (`tensor::Placement`). Built from the enriched [`OpRecord`]s as a capture ends
+//! its views share (`tensor::Slots`). Built from the enriched [`OpRecord`]s as a capture ends
 //! (`Session`'s plan pass), above the lowered words: the graph later passes (G1's sharded edges,
 //! G2's epilogues) decide over, applied at [`TileOp::jobs_from`] keyed by op index and checked by
 //! the op's [`OpDesc::layout_hash`] ([`Decisions`]).
@@ -33,18 +33,21 @@ use std::sync::{Arc, Mutex};
 
 use tt_isa::format::TileFormat;
 
-use crate::tensor::{DramTensor, Placement};
+use crate::tensor::{DramTensor, Placement, Slots};
 use crate::tile_op::distribute::Deal;
 use crate::tile_op::{Iter, TileMap};
 use crate::trace::OpRecord;
 
 /// A tensor's identity: the serial of the allocation it is, or is a view of
-/// (`tensor::Placement`), unique for the session's life.
+/// (`tensor::Slots`), unique for the session's life.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TensorId(u64);
 
 impl TensorId {
-    pub(crate) fn of(p: &Placement) -> TensorId {
+    /// GDDR of the session's own that is no tensor's: a saved trace's regions.
+    const NO_TENSOR: TensorId = TensorId(u64::MAX);
+
+    pub(crate) fn of(p: &Slots) -> TensorId {
         TensorId(p.serial())
     }
 
@@ -94,7 +97,7 @@ impl TileDesc {
 }
 
 /// A tensor an op declares ([`OpDesc`]): its identity, and the GDDR its allocation lies in, as
-/// `(channel, base, bytes)` a channel ([`Placement`]'s extents; a view names its allocation's).
+/// `(channel, base, bytes)` a channel ([`Slots`]'s extents; a view names its allocation's).
 /// A tensor known only by its identity (a unit test's) has none, and nothing checks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
@@ -103,7 +106,7 @@ pub struct Declared {
 }
 
 impl Declared {
-    pub(crate) fn of(p: &Placement) -> Declared {
+    pub(crate) fn of(p: &Slots) -> Declared {
         Declared {
             id: TensorId::of(p),
             gddr: p.extents().collect(),
@@ -225,8 +228,8 @@ impl OpDesc {
     ) -> OpDesc {
         OpDesc {
             name,
-            reads: reads.into_iter().map(Declared::of).collect(),
-            writes: writes.into_iter().map(Declared::of).collect(),
+            reads: reads.into_iter().map(|p| Declared::of(p)).collect(),
+            writes: writes.into_iter().map(|p| Declared::of(p)).collect(),
             tiles: Vec::new(),
             agent: None,
             parts: Vec::new(),
@@ -237,6 +240,16 @@ impl OpDesc {
     /// It also reads `t`.
     pub fn reading(mut self, t: &DramTensor) -> OpDesc {
         self.reads.push(Declared::of_tensor(t));
+        self
+    }
+
+    /// It also reads `ranges`, the session's own GDDR, which is no tensor's.
+    pub(crate) fn reading_ranges(mut self, ranges: &[tt_isa::dram::DramRange]) -> OpDesc {
+        let gddr = |r: &tt_isa::dram::DramRange| (r.channel().index(), r.offset(), r.len());
+        self.reads.push(Declared {
+            id: TensorId::NO_TENSOR,
+            gddr: ranges.iter().map(gddr).collect(),
+        });
         self
     }
 
@@ -448,7 +461,7 @@ pub struct Graph {
 
 impl Graph {
     /// The graph of a capture's `ops`, whose tensors allocated during it are `allocs`, in order.
-    pub(crate) fn from_records(ops: &[OpRecord], allocs: &[Placement]) -> Graph {
+    pub(crate) fn from_records(ops: &[OpRecord], allocs: &[Slots]) -> Graph {
         let serials: HashMap<TensorId, usize> = allocs
             .iter()
             .enumerate()
@@ -862,7 +875,7 @@ mod tests {
 
     /// [`Graph::from_records`] over allocations known only by serial.
     fn from_serials(ops: &[OpRecord], serials: &[u64]) -> Graph {
-        let allocs: Vec<Placement> = serials.iter().map(|&s| Placement::with_serial(s)).collect();
+        let allocs: Vec<Slots> = serials.iter().map(|&s| Slots::with_serial(s)).collect();
         Graph::from_records(ops, &allocs)
     }
 

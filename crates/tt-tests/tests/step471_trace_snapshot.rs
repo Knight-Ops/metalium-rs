@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tt_device::tlb::WindowKind;
 use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::kind;
+use tt_kernels::lease::Restored;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Snapshot, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise, Placement};
@@ -219,13 +220,12 @@ fn built() -> Left {
     }
 }
 
-/// The traces `left` names, on `s`.
-fn named(s: &mut S, left: &Left) -> [(TraceId, DramTensor); 2] {
-    let of = s.dram_channels().unwrap();
+/// The traces `left` names, their outputs held as `of` holds the rest of the snapshot.
+fn named(of: &Restored, left: &Left) -> [(TraceId, DramTensor); 2] {
     let mut r = Reader(&left.traces);
     [0, 1].map(|_| {
         let id = TraceId::from_raw(r.u64().unwrap());
-        (id, DramTensor::read_from(&mut r, &of).unwrap())
+        (id, DramTensor::read_from(&mut r, of).unwrap())
     })
 }
 
@@ -239,11 +239,12 @@ fn traces_put_back_in_another_process_replay_as_where_they_were_captured() {
             let w = weights(s, [0, 1, 2]);
             leave_in_slots(s, &w);
             let (state, contents) = (&left.snapshot.state, &left.snapshot.contents);
-            s.put_snapshot(&left.start, &places(&w), state, contents)
+            let of = s
+                .put_snapshot(&left.start, &places(&w), state, contents)
                 .unwrap();
             let again = s.take_snapshot(&left.start).unwrap();
             assert!(again == left.snapshot, "the same session, DMA {dma}");
-            let traces = named(s, &left);
+            let traces = named(&of, &left);
             assert_eq!(replayed(s, &w[0], &traces), left.outputs, "DMA {dma}");
             // Its own ops find room and programs beside them, and give what the traces do.
             let row = s.upload(&[CONSTANT; 128], 1, 128).unwrap();
@@ -276,9 +277,10 @@ fn a_replay_reads_the_contents_the_snapshot_brought() {
     assert!(altered >= 128, "{altered} words of the constant");
     with_tiles(4, |s| {
         let w = weights(s, [0, 1, 2]);
-        s.put_snapshot(&left.start, &places(&w), &left.snapshot.state, &contents)
+        let of = s
+            .put_snapshot(&left.start, &places(&w), &left.snapshot.state, &contents)
             .unwrap();
-        let traces = named(s, &left);
+        let traces = named(&of, &left);
         let got = replayed(s, &w[0], &traces);
         assert!(got.iter().zip(&left.outputs).all(|(a, b)| a != b));
     });
@@ -318,9 +320,10 @@ fn a_snapshot_is_refused_where_the_card_is_not_as_it_was() {
         }
         // As it was: the whole one is still taken.
         assert_eq!(s.snapshot_state(&places(&w)).unwrap(), left.start);
-        s.put_snapshot(&left.start, &places(&w), state, contents)
+        let of = s
+            .put_snapshot(&left.start, &places(&w), state, contents)
             .unwrap();
-        let traces = named(s, &left);
+        let traces = named(&of, &left);
         assert_eq!(replayed(s, &w[0], &traces), left.outputs);
     });
 }

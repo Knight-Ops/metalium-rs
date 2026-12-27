@@ -1352,7 +1352,6 @@ pub fn attention_rows_into(
     };
     if let Some(t) = twin {
         if out_rows != 1 || (t.rows, t.cols) != (out_cols / 32, 32) {
-            alloc.free(&out.placement);
             return Err(shape_error(format!(
                 "a twin [{}, {}] for a result of [{out_rows}, {out_cols}]",
                 t.rows, t.cols
@@ -1389,7 +1388,7 @@ pub fn attention_rows_into(
             fits.min(cap)
         }
     };
-    let result = (|| {
+    let jobs = {
         let rmask = mask.tensor_ref();
         let rq = q.tensor_ref().encode();
         let deal = deal(heads.len(), units, per_job);
@@ -1661,23 +1660,17 @@ pub fn attention_rows_into(
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
-        Ok(jobs)
-    })();
-    match result {
-        Ok(jobs) => Ok(Work {
-            desc: crate::graph::OpDesc::new(
-                "attention_rows",
-                [q, k, v, mask],
-                [&out].into_iter().chain(twin),
-            ),
-            out,
-            jobs,
-        }),
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+        jobs
+    };
+    Ok(Work {
+        desc: crate::graph::OpDesc::new(
+            "attention_rows",
+            [q, k, v, mask],
+            [&out].into_iter().chain(twin),
+        ),
+        out,
+        jobs,
+    })
 }
 
 /// One block of one key/value head for [`attention_partials`]: `q`, the first of its query rows
@@ -1915,7 +1908,7 @@ pub fn attention_partials(
         return Err(shape_error("two blocks' rows written to one row"));
     }
     let out = DramTensor::alloc(alloc, rows, dv + PARTIALS_EXTRA)?;
-    let result = (|| {
+    let jobs = {
         let rq = q.tensor_ref().encode();
         let steps = kernels(
             [kt, nt, dvt],
@@ -2195,25 +2188,19 @@ pub fn attention_partials(
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
-        Ok(jobs)
-    })();
-    match result {
-        Ok(jobs) => Ok(Work {
-            desc: crate::graph::OpDesc::new(
-                "attention_partials",
-                [q, k, v, mask, bias]
-                    .into_iter()
-                    .chain(index.map(|(ix, _)| ix)),
-                [&out],
-            ),
-            out,
-            jobs,
-        }),
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+        jobs
+    };
+    Ok(Work {
+        desc: crate::graph::OpDesc::new(
+            "attention_partials",
+            [q, k, v, mask, bias]
+                .into_iter()
+                .chain(index.map(|(ix, _)| ix)),
+            [&out],
+        ),
+        out,
+        jobs,
+    })
 }
 
 /// [`Softmax::Online`]'s steps as `build_kernels` lays them: the block's part (`0..part`), the
@@ -2423,7 +2410,7 @@ pub fn attention_online(
     }
     let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
     let out = DramTensor::alloc(alloc, rows, dv)?;
-    let result = (|| {
+    let jobs = {
         let rq = q.tensor_ref().encode();
         let steps = kernels([kt, nt, dvt], g, 32, scale, route, fidelity, true, softmax)?;
         let folded = online_trim(scale).fold_scale;
@@ -2607,24 +2594,16 @@ pub fn attention_online(
                 laid[r * units + u] = job;
             }
         }
-        Ok(laid)
-    })();
-    match result {
-        Ok(jobs) => Ok(Work {
-            desc: match partials {
-                Some(p) => {
-                    crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out, p])
-                }
-                None => crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out]),
-            },
-            out,
-            jobs,
-        }),
-        Err(e) => {
-            alloc.free(&out.placement);
-            Err(e)
-        }
-    }
+        laid
+    };
+    Ok(Work {
+        desc: match partials {
+            Some(p) => crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out, p]),
+            None => crate::graph::OpDesc::new("attention_online", [q, k, v, mask], [&out]),
+        },
+        out,
+        jobs,
+    })
 }
 
 /// The pieces of split chains ([`OnlineChain::partial`]) combined, each [`OnlineMerge`] on one unit:

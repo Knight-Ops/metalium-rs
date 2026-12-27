@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 
 use tt_isa::dm::{op, record};
 
-use crate::tensor::Placement;
+use crate::tensor::Slots;
 use crate::trace::{Capture, UnitCapture};
 
 /// Addresses in the region are multiples of this: a GDDR read's congruence unit, which a tile slot
@@ -77,7 +77,7 @@ pub fn take_plans() -> Vec<(Graph, Plan)> {
 }
 
 /// Plan capture `c`, ending ([`probe_residency_plan`]), print it and keep it.
-pub(crate) fn probe(c: &Capture, allocs: &[Placement]) {
+pub(crate) fn probe(c: &Capture, allocs: &[Slots]) {
     let g = Graph::from_capture(c, allocs);
     let plan = Plan::make(&g, tt_isa::l1::DATA.end, |_, _| true);
     keep(g, plan);
@@ -531,7 +531,7 @@ fn freed_inside(c: &Capture) -> std::collections::HashSet<u64> {
         .iter()
         .chain(&c.pooled)
         .filter(|f| f.owned())
-        .map(Placement::serial)
+        .map(Slots::serial)
         .collect()
 }
 
@@ -694,7 +694,7 @@ pub(crate) struct Index {
 
 impl Index {
     #[cfg(test)]
-    pub(crate) fn new(allocs: &[Placement]) -> Self {
+    pub(crate) fn new(allocs: &[Slots]) -> Self {
         let mut index = Index::default();
         index.extend(allocs);
         index
@@ -703,7 +703,7 @@ impl Index {
     /// Add the allocations of `allocs` past those it holds (`allocs` the same log, grown), each
     /// over whatever it overlaps: those slots were free when it was allocated, so the tensors that
     /// held them before are dead.
-    pub(crate) fn extend(&mut self, allocs: &[Placement]) {
+    pub(crate) fn extend(&mut self, allocs: &[Slots]) {
         for (tensor, p) in allocs.iter().enumerate().skip(self.len) {
             let n = p.extents().count();
             for (pos, (c, base, bytes)) in p.extents().enumerate() {
@@ -812,7 +812,7 @@ struct TimedIndex {
 }
 
 impl TimedIndex {
-    fn build(allocs: &[Placement]) -> Self {
+    fn build(allocs: &[Slots]) -> Self {
         let mut channels: Vec<Vec<TimedExtent>> = Vec::new();
         let mut active: Vec<BTreeMap<u64, usize>> = Vec::new();
         for (tensor, p) in allocs.iter().enumerate() {
@@ -1074,7 +1074,7 @@ fn plain(head: Option<[u32; 8]>, w: [u32; 8]) -> bool {
 impl Graph {
     /// The graph of capture `c`, ending: `allocs` are the tensors allocated during it, in order
     /// ([`crate::tensor::DramAlloc::take_log`]).
-    pub(crate) fn from_capture(c: &Capture, allocs: &[Placement]) -> Graph {
+    pub(crate) fn from_capture(c: &Capture, allocs: &[Slots]) -> Graph {
         Self::from_capture_as(c, allocs, false)
     }
 
@@ -1083,17 +1083,17 @@ impl Graph {
     /// (a busy unit's list moved back, `Session::set_busy_prefetch`): an
     /// op's own tensors, as the L2 graph names them ([`crate::graph::check_against`]) and the profile
     /// mode counts their bytes. The residency plan keeps the stream's order ([`Graph::from_capture`]).
-    pub(crate) fn from_capture_by_owner(c: &Capture, allocs: &[Placement]) -> Graph {
+    pub(crate) fn from_capture_by_owner(c: &Capture, allocs: &[Slots]) -> Graph {
         Self::from_capture_as(c, allocs, true)
     }
 
-    fn from_capture_as(c: &Capture, allocs: &[Placement], by_owner: bool) -> Graph {
+    fn from_capture_as(c: &Capture, allocs: &[Slots], by_owner: bool) -> Graph {
         Self::from_capture_as_threads(c, allocs, by_owner, worker_threads(c.ops.len()))
     }
 
     fn from_capture_as_threads(
         c: &Capture,
-        allocs: &[Placement],
+        allocs: &[Slots],
         by_owner: bool,
         threads: usize,
     ) -> Graph {
@@ -2417,7 +2417,7 @@ impl Applied {
     pub(crate) fn check_op(
         &self,
         index: &Index,
-        allocs: &[Placement],
+        allocs: &[Slots],
         k: usize,
         queues: &[Vec<crate::tensor::Step>],
     ) -> Result<(), String> {
@@ -2575,16 +2575,11 @@ impl Applied {
     /// and none, resident or dropped, wanted there by what the streams do not show: whoever reads it
     /// after the capture, or the other card's E1. A graph alike in every move can differ in those (a
     /// later build's step that also returns a tensor its plan keeps in L1).
-    pub(crate) fn verify(&self, c: &Capture, allocs: &[Placement]) -> Result<(), String> {
+    pub(crate) fn verify(&self, c: &Capture, allocs: &[Slots]) -> Result<(), String> {
         self.verify_threads(c, allocs, worker_threads(c.ops.len()))
     }
 
-    fn verify_threads(
-        &self,
-        c: &Capture,
-        allocs: &[Placement],
-        threads: usize,
-    ) -> Result<(), String> {
+    fn verify_threads(&self, c: &Capture, allocs: &[Slots], threads: usize) -> Result<(), String> {
         if let Some(why) = &c.plan_mismatch {
             return Err(why.clone());
         }
@@ -5510,7 +5505,7 @@ mod tests {
         let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
         alloc.start_pool();
         let n = alloc.channel_count();
-        let base = |p: &Placement| p.extents().next().unwrap().1;
+        let base = |p: &Slots| p.extents().next().unwrap().1;
         // One exchange: a part made and sent, the other's landed, both read and freed.
         let exchange = |alloc: &mut crate::tensor::DramAlloc| {
             let part = alloc.alloc(n).unwrap();
@@ -5550,7 +5545,7 @@ mod tests {
         let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
         alloc.start_pool();
         let n = alloc.channel_count();
-        let base = |p: &Placement| p.extents().next().unwrap().1;
+        let base = |p: &Slots| p.extents().next().unwrap().1;
         let part = alloc.alloc(n).unwrap();
         let swap = |alloc: &mut crate::tensor::DramAlloc, side| {
             alloc.note_exchange(&[(side, vec![&part], true)]);
@@ -5597,9 +5592,9 @@ mod tests {
             let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
             alloc.start_pool();
             let n = alloc.channel_count();
-            let base = |p: &Placement| p.extents().next().unwrap().1;
+            let base = |p: &Slots| p.extents().next().unwrap().1;
             let part = alloc.alloc(n).unwrap();
-            let both = |alloc: &mut crate::tensor::DramAlloc, up: &Placement| {
+            let both = |alloc: &mut crate::tensor::DramAlloc, up: &Slots| {
                 // Neighbour 1 is sent `up`, neighbour 0 the card's own part.
                 let sends = order.map(|side| (side, vec![[&part, up][side]], true));
                 alloc.note_exchange(&sends);
@@ -5661,7 +5656,7 @@ mod tests {
         assert!(alloc.give_to_pool(&p) && alloc.give_to_pool(&a));
         let b = alloc.alloc(2 * n).unwrap();
         let log = alloc.take_log();
-        let at = |q: &Placement| {
+        let at = |q: &Slots| {
             let (c, base, _) = q.extents().next().unwrap();
             (u32::from(c), base as u32)
         };
@@ -5830,8 +5825,8 @@ mod tests {
     fn make_test_capture(
         units: Vec<UnitCapture>,
         ops: Vec<crate::trace::OpRecord>,
-        freed: Vec<Placement>,
-        pooled: Vec<Placement>,
+        freed: Vec<Slots>,
+        pooled: Vec<Slots>,
     ) -> Capture {
         Capture {
             epoch: 0,
@@ -5907,7 +5902,7 @@ mod tests {
         let t2 = alloc.alloc(n).unwrap();
         let t3 = alloc.alloc(n).unwrap();
         let log = alloc.take_log();
-        let addr = |p: &Placement| {
+        let addr = |p: &Slots| {
             let (c, base, _) = p.extents().next().unwrap();
             (u32::from(c), base as u32)
         };
@@ -5959,8 +5954,8 @@ mod tests {
         let c = make_test_capture(
             vec![u0, u1],
             vec![op0, op1, op2, op3],
-            vec![t1.clone()],
-            vec![t0.clone()],
+            vec![(*t1).clone()],
+            vec![(*t0).clone()],
         );
 
         // Verify signatures match format! reference.
@@ -6011,7 +6006,7 @@ mod tests {
         assert!(alloc.give_to_pool(&t0));
         let t2 = alloc.alloc(n).unwrap(); // non-resident output reusing t0's GDDR slots!
         let log = alloc.take_log();
-        let addr = |p: &Placement| {
+        let addr = |p: &Slots| {
             let (c, base, _) = p.extents().next().unwrap();
             (u32::from(c), base as u32)
         };
@@ -6042,8 +6037,8 @@ mod tests {
                 make_test_op_one("c", "w", 3..4, 3, 30),
                 make_test_op_one("d", "r", 4..5, 3, 40),
             ],
-            vec![t1.clone()],
-            vec![t0.clone()],
+            vec![(*t1).clone()],
+            vec![(*t0).clone()],
         );
         let g = Graph::from_capture(&plan_cap, &log);
         let plan = Plan::make_rows(&g, 96 << 10, Rows::Held(2), |_, u| u.plain);
@@ -6088,8 +6083,8 @@ mod tests {
                 make_test_op_one("c", "w", 2..3, 3, 30),
                 make_test_op_one("d", "r", 3..4, 3, 40),
             ],
-            vec![t1.clone()],
-            vec![t0.clone()],
+            vec![(*t1).clone()],
+            vec![(*t0).clone()],
         );
         assert_eq!(applied.verify_threads(&clean, &log, 1), Ok(()));
         assert_eq!(applied.verify_threads(&clean, &log, 4), Ok(()));
@@ -6097,7 +6092,7 @@ mod tests {
 
         // The same moves, and `t0` (resident) or `t1` (dropped) kept past the capture: its reader
         // would find what GDDR held before.
-        let again = |freed: Vec<Placement>, pooled: Vec<Placement>, agent: Option<&Placement>| {
+        let again = |freed: Vec<Slots>, pooled: Vec<Slots>, agent: Option<&Slots>| {
             let mut ops = vec![
                 make_test_op_one("a", "w", 0..1, 2, 10),
                 make_test_op_one("b", "r", 1..2, 2, 20),
@@ -6117,7 +6112,7 @@ mod tests {
             let c = make_test_capture(vec![unit], ops, freed, pooled);
             applied.verify_threads(&c, &log, 1)
         };
-        let (f, p) = (vec![t1.clone()], vec![t0.clone()]);
+        let (f, p) = (vec![(*t1).clone()], vec![(*t0).clone()]);
         assert_eq!(
             again(f.clone(), p.clone(), None),
             Ok(()),
@@ -6160,8 +6155,8 @@ mod tests {
                 make_test_op_one("c", "w", 2..3, 3, 30),
                 make_test_op_one("d", "r", 3..4, 3, 40),
             ],
-            vec![t1.clone()],
-            vec![t0.clone()],
+            vec![(*t1).clone()],
+            vec![(*t0).clone()],
         );
         let want_err = reference_verify(&both_leak);
         assert_eq!(
@@ -6183,8 +6178,8 @@ mod tests {
                 make_test_op_one("c", "w", 2..3, 3, 30),
                 make_test_op_one("d", "r", 3..4, 3, 40),
             ],
-            vec![t1.clone()],
-            vec![t0.clone()],
+            vec![(*t1).clone()],
+            vec![(*t0).clone()],
         );
         let want_err = reference_verify(&dropped_leak);
         assert_eq!(
@@ -6207,7 +6202,7 @@ mod tests {
         let t0 = alloc.alloc(n).unwrap();
         let t1 = alloc.alloc(2 * n).unwrap();
         let log = alloc.take_log();
-        let addr = |p: &Placement| {
+        let addr = |p: &Slots| {
             let (c, base, _) = p.extents().next().unwrap();
             (u32::from(c), base as u32)
         };
@@ -6226,7 +6221,7 @@ mod tests {
                 make_test_op_one("a", "w", 0..1, 1, 1),
                 make_test_op_one("b", "rw", 1..3, 2, 2),
             ],
-            vec![t0.clone()],
+            vec![(*t0).clone()],
             vec![],
         );
         let g = Graph::from_capture(&plan_cap, &log);
@@ -6260,7 +6255,7 @@ mod tests {
 
         // New allocation mismatch at op 1 (wrong tiles on tensor 1) must be caught.
         let bad_t1 = alloc.alloc(n).unwrap(); // n tiles instead of 2*n
-        let bad_log = vec![log[0].clone(), bad_t1];
+        let bad_log = vec![log[0].clone(), (*bad_t1).clone()];
         let mut bad_idx = Index::default();
         bad_idx.extend(&bad_log);
         let err = applied
@@ -6271,7 +6266,7 @@ mod tests {
         // Reusing the same `Applied` on a new capture starting at k = 0 with a bad tensor 0
         // must re-check from 0 and reject it.
         let bad_t0 = alloc.alloc(2 * n).unwrap();
-        let bad_first = vec![bad_t0];
+        let bad_first = vec![(*bad_t0).clone()];
         let mut bad_idx0 = Index::default();
         bad_idx0.extend(&bad_first);
         let err = applied

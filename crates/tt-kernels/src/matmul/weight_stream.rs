@@ -745,7 +745,7 @@ pub(crate) fn jobs(
         None => DramTensor::alloc_elem(alloc, a.rows, b.cols, elem)?,
     };
     let probe = *PROBE.lock().unwrap();
-    let built = (|| {
+    let jobs = {
         let columns_of = |g: usize| g * nt / s.groups..(g + 1) * nt / s.groups;
         let subblocks = columns_of(0).len().div_ceil(WIDTH);
         if !even(nt, s.groups) {
@@ -1178,21 +1178,11 @@ pub(crate) fn jobs(
                 }
             }
         }
-        Ok(jobs)
-    })();
-    match built {
-        Ok(jobs) => {
-            BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let desc = crate::graph::OpDesc::new("weight-stream matmul", [a, b], [&c]);
-            Ok(Work { out: c, jobs, desc })
-        }
-        Err(e) => {
-            if into.is_none() {
-                alloc.free(&c.placement);
-            }
-            Err(e)
-        }
-    }
+        jobs
+    };
+    BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let desc = crate::graph::OpDesc::new("weight-stream matmul", [a, b], [&c]);
+    Ok(Work { out: c, jobs, desc })
 }
 
 #[cfg(test)]

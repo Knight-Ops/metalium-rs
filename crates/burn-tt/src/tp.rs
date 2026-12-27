@@ -1050,8 +1050,10 @@ where
         mut f: impl FnMut(&mut DramBuffers, &mut Session<T>, &Map<'_>) -> Result<R, TtError>,
     ) -> Result<[R; 2], TtError> {
         // A split result read whole is gathered first, and the op run again: ids are mapped as
-        // arguments, before an op does any work.
+        // arguments, before an op does any work. An op one card refuses is neither's: what either
+        // made of it is freed.
         loop {
+            let newest = [0, 1].map(|c| self.bufs[c].newest());
             let missing = std::cell::RefCell::new(Vec::new());
             let Self {
                 placed, bufs, mesh, ..
@@ -1072,7 +1074,16 @@ where
                 }
                 continue;
             }
-            let r0 = r0?;
+            let r0 = match r0 {
+                Ok(r) => r,
+                Err(e) => {
+                    self.free_since(newest);
+                    return Err(e);
+                }
+            };
+            let Self {
+                placed, bufs, mesh, ..
+            } = self;
             let none = std::cell::RefCell::new(Vec::new());
             let m1 = Map {
                 placed,
@@ -1082,8 +1093,20 @@ where
                 rows,
                 local,
             };
-            let r1 = f(&mut bufs[1], mesh.card(1), &m1)?;
-            return Ok([r0, r1]);
+            return match f(&mut bufs[1], mesh.card(1), &m1) {
+                Ok(r1) => Ok([r0, r1]),
+                Err(e) => {
+                    self.free_since(newest);
+                    Err(e)
+                }
+            };
+        }
+    }
+
+    /// Free what each card made after its newest buffer was `newest`'s.
+    fn free_since(&mut self, newest: [BufferId; 2]) {
+        for (c, newest) in newest.into_iter().enumerate() {
+            self.bufs[c].free_since(self.mesh.card(c), newest);
         }
     }
 
@@ -1233,6 +1256,9 @@ where
     /// Both cards' results of one op, one replicated buffer.
     fn rep(&mut self, r: [(BufferId, [usize; 2]); 2]) -> Result<(BufferId, [usize; 2]), TtError> {
         if r[0].1 != r[1].1 {
+            for (c, (i, _)) in r.into_iter().enumerate() {
+                self.bufs[c].free(self.mesh.card(c), i);
+            }
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards made [{}, {}] and [{}, {}] of one op",
                 r[0].1[0], r[0].1[1], r[1].1[0], r[1].1[1]
@@ -1776,7 +1802,8 @@ where
         }
         let [r0, r1] = r;
         let mut out = Vec::with_capacity(xs.len());
-        for ((i0, dims), (i1, _)) in r0.into_iter().zip(r1) {
+        let mut pairs = r0.into_iter().zip(r1);
+        while let Some(((i0, dims), (i1, _))) = pairs.next() {
             let made = match mode {
                 Routed::Columns => {
                     let made = intern(format!(
@@ -1804,6 +1831,10 @@ where
                 Err(e) => {
                     for (i, _) in out {
                         self.free(i);
+                    }
+                    for ((i0, _), (i1, _)) in pairs {
+                        self.bufs[0].free(self.mesh.card(0), i0);
+                        self.bufs[1].free(self.mesh.card(1), i1);
                     }
                     return Err(e);
                 }
@@ -2621,6 +2652,8 @@ where
         }
         let [(i0, d0), (i1, d1)] = made.map(|x| x.expect("made above"));
         if d0 != d1 {
+            self.bufs[0].free(self.mesh.card(0), i0);
+            self.bufs[1].free(self.mesh.card(1), i1);
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards made {d0:?} and {d1:?} of one batched product"
             )));
@@ -2863,13 +2896,14 @@ where
             }
             Ok(())
         })();
+        // Failed, the parts go and the tensor stays as it was; made, the parts replace it.
         for c in 0..2 {
-            if let (Err(_), Some(part)) = (&made, cards[c].first()) {
-                if part.id != BufferId::MAX {
-                    self.bufs[c].free(self.mesh.card(c), part.id);
-                }
-            }
-            self.bufs[c].free(self.mesh.card(c), ids[c]);
+            let gone = match (&made, cards[c].first()) {
+                (Ok(()), _) => ids[c],
+                (Err(_), Some(part)) => part.id,
+                (Err(_), None) => continue,
+            };
+            self.bufs[c].free(self.mesh.card(c), gone);
         }
         made?;
         self.placed
@@ -2933,11 +2967,10 @@ where
             }
             Ok(())
         })();
+        // Failed, the parts go and the weight stays as it was; made, the parts replace it.
         for c in 0..2 {
-            if made.is_err() && parts[c] != BufferId::MAX {
-                self.bufs[c].free(self.mesh.card(c), parts[c]);
-            }
-            self.bufs[c].free(self.mesh.card(c), ids[c]);
+            let gone = if made.is_err() { parts[c] } else { ids[c] };
+            self.bufs[c].free(self.mesh.card(c), gone);
         }
         made?;
         self.placed.insert(

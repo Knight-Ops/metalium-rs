@@ -334,6 +334,58 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
     }
 }
 
+/// The first move of `jobs` that lies in no tensor its op declares: whether it writes, and its
+/// `(channel, from, to)`. The residency plan and the barrier analysis take an op's declaration as
+/// all it touches. A write is held to the tensors the op
+/// writes; a read, to all of them, since an op may read back what it wrote. A move no entry names in
+/// full ([`Access::Unknown`]) is not looked at, nor an op with a tensor known only by its identity.
+pub(crate) fn undeclared_move(
+    jobs: &[crate::tensor::Job],
+    desc: &crate::graph::OpDesc,
+    units: &[(u8, u8)],
+) -> Option<(bool, u8, u64, u64)> {
+    use crate::tensor::Step;
+    let tensors = || desc.writes.iter().chain(&desc.reads);
+    if tensors().any(|d| d.gddr.is_empty()) {
+        return None;
+    }
+    let holds = |d: &crate::graph::Declared, ch: u8, lo: u64, hi: u64| {
+        (d.gddr.iter()).any(|&(c, base, bytes)| c == ch && base <= lo && hi <= base + bytes)
+    };
+    let mut of = Vec::new();
+    for step in jobs.iter().flatten() {
+        of.clear();
+        match step {
+            Step::List { entries, .. } => accesses(entries, units, &mut of),
+            Step::Transfer { batches, .. } => {
+                for b in batches {
+                    accesses(&b.read, units, &mut of);
+                    accesses(&b.write, units, &mut of);
+                }
+            }
+            Step::Kernel { .. } => {}
+        }
+        for a in &of {
+            if let &Access::Range {
+                space: Space::Gddr(ch),
+                lo,
+                hi,
+                write,
+            } = a
+            {
+                let held = match write {
+                    true => desc.writes.iter().any(|d| holds(d, ch, lo, hi)),
+                    false => tensors().any(|d| holds(d, ch, lo, hi)),
+                };
+                if !held {
+                    return Some((write, ch, lo, hi));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The tile rows at each end of a table that bound its channels' extents ([`indexed`]): at least
 /// the longest period of the channels a tile row touches (8, a chip's channels).
 const EDGE_TILE_ROWS: u32 = 16;
@@ -2848,6 +2900,37 @@ pub(crate) mod reference {
 mod tests {
     use super::*;
 
+    /// A write is held to what the op writes, a read to all it declares; a move over a tensor's
+    /// end, or of another channel, is outside it.
+    #[test]
+    fn a_move_outside_the_declared_tensors_is_found() {
+        use crate::graph::{Declared, OpDesc};
+        use crate::tensor::Step;
+        let mut desc = OpDesc::new("test", [], []);
+        desc.reads = vec![Declared::test(1, vec![(3, 0x1000, 0x1000)])];
+        desc.writes = vec![Declared::test(2, vec![(3, 0x4000, 0x1000)])];
+        let found = |desc: &OpDesc, head, ch, at, len| {
+            let entries = vec![[head, ch, 0, at, 0x2_0000, len, 0, 0]];
+            let list = Step::List {
+                what: "test",
+                entries,
+            };
+            undeclared_move(&[vec![list]], desc, &[(1, 2)])
+        };
+        assert_eq!(found(&desc, op::READ, 3, 0x1800, 0x800), None);
+        assert_eq!(found(&desc, op::READ, 3, 0x4000, 0x40), None);
+        assert_eq!(found(&desc, op::WRITE, 3, 0x4000, 0x1000), None);
+        let outside = Some((false, 3, 0x1fc0, 0x2040));
+        assert_eq!(found(&desc, op::READ, 3, 0x1fc0, 0x80), outside);
+        let other = Some((false, 4, 0x1000, 0x1040));
+        assert_eq!(found(&desc, op::READ, 4, 0x1000, 0x40), other);
+        let into_operand = Some((true, 3, 0x1000, 0x1040));
+        assert_eq!(found(&desc, op::WRITE, 3, 0x1000, 0x40), into_operand);
+        // One tensor known by its identity alone: nothing can be said.
+        desc.reads.push(Declared::test(3, vec![]));
+        assert_eq!(found(&desc, op::READ, 4, 0x1000, 0x40), None);
+    }
+
     use crate::trace::{OpRecord, UnitCapture};
 
     /// The probes are process-wide and every analysis reads them: the test that sets them holds
@@ -3369,7 +3452,7 @@ mod tests {
         assert_eq!(a.unseen.len(), 1);
         // ... unless the plan moved `x` into L1.
         let skip = BTreeSet::from([crate::graph::TensorId::of(
-            &crate::tensor::Placement::with_serial(1),
+            &crate::tensor::Slots::with_serial(1),
         )]);
         let a = analyse(&c, &coords(2), &skip);
         assert_eq!(a.classes, [Unneeded, Unneeded]);
@@ -3843,8 +3926,7 @@ mod tests {
         }
         for (k, rec) in c.ops.iter_mut().enumerate() {
             if next(4) == 0 {
-                let id =
-                    crate::graph::TensorId::of(&crate::tensor::Placement::with_serial(k as u64));
+                let id = crate::graph::TensorId::of(&crate::tensor::Slots::with_serial(k as u64));
                 let declared = crate::graph::Declared {
                     id,
                     gddr: vec![(next(4) as u8, 64 * next(48), 64 * (1 + next(4)))],
