@@ -1665,7 +1665,9 @@ pub fn attention_rows_into(
     Ok(Work {
         desc: crate::graph::OpDesc::new(
             "attention_rows",
-            [q, k, v, mask],
+            [q, k, v, mask]
+                .into_iter()
+                .chain(sinks.iter().flat_map(|x| [x.bias, x.sink])),
             [&out].into_iter().chain(twin),
         ),
         out,

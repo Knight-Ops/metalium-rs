@@ -898,6 +898,7 @@ pub const SMOKE: &[&str] = &[
     "step143_fp16_storage::raw_fp16",
     "step143_fp16_storage::widen",
     "step143_fp16_storage::narrowing_matches",
+    "step143_fp16_storage::narrowing_on_several",
     "step143_fp16_storage::physical_fp16",
     "step144_burn_fp16::",
     "step116_noc_atomics::silicon::silicon_noc_atomic_",

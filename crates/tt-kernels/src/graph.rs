@@ -51,6 +51,11 @@ impl TensorId {
         TensorId(p.serial())
     }
 
+    /// The serial of its allocation.
+    pub(crate) fn serial(self) -> u64 {
+        self.0
+    }
+
     /// The identity of `t`, or of the tensor `t` is a view of.
     pub fn of_tensor(t: &DramTensor) -> TensorId {
         TensorId::of(&t.placement)
@@ -116,6 +121,15 @@ impl Declared {
     /// The declaration of `t`, or of the tensor `t` is a view of.
     pub fn of_tensor(t: &DramTensor) -> Declared {
         Declared::of(&t.placement)
+    }
+
+    /// GDDR of the session's own, which is no tensor's.
+    fn of_ranges(ranges: &[tt_isa::dram::DramRange]) -> Declared {
+        let gddr = |r: &tt_isa::dram::DramRange| (r.channel().index(), r.offset(), r.len());
+        Declared {
+            id: TensorId::NO_TENSOR,
+            gddr: ranges.iter().map(gddr).collect(),
+        }
     }
 
     /// A tensor known by its identity alone: nothing checks where it lies.
@@ -245,11 +259,13 @@ impl OpDesc {
 
     /// It also reads `ranges`, the session's own GDDR, which is no tensor's.
     pub(crate) fn reading_ranges(mut self, ranges: &[tt_isa::dram::DramRange]) -> OpDesc {
-        let gddr = |r: &tt_isa::dram::DramRange| (r.channel().index(), r.offset(), r.len());
-        self.reads.push(Declared {
-            id: TensorId::NO_TENSOR,
-            gddr: ranges.iter().map(gddr).collect(),
-        });
+        self.reads.push(Declared::of_ranges(ranges));
+        self
+    }
+
+    /// It also writes `ranges`, the session's own GDDR, which is no tensor's.
+    pub(crate) fn writing_ranges(mut self, ranges: &[tt_isa::dram::DramRange]) -> OpDesc {
+        self.writes.push(Declared::of_ranges(ranges));
         self
     }
 

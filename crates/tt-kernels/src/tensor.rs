@@ -487,6 +487,9 @@ pub struct DramAlloc {
     /// Where dropped placements leave their slots ([`crate::lease`]): the first list its own, the
     /// others those of the snapshots it took on ([`Restored`]).
     returned: Vec<Arc<Returned>>,
+    /// The placements given back, by serial, in a debug build: what an op may name no more
+    /// ([`DramAlloc::first_gone`]).
+    gone: std::collections::HashSet<u64>,
 }
 
 /// A paused capture's log and pool ([`DramAlloc::suspend`]).
@@ -624,6 +627,7 @@ impl DramAlloc {
             keeping: 0,
             narrow_next: 0,
             returned: vec![Arc::default()],
+            gone: Default::default(),
         }
     }
 
@@ -749,6 +753,9 @@ impl DramAlloc {
         if !p.owned || p.serial < pool.from || pool.uploads.contains(&p.serial) {
             return false;
         }
+        if cfg!(debug_assertions) {
+            self.gone.insert(p.serial);
+        }
         let x = &mut pool.exchanges;
         let bytes = p.slots * p.slot_bytes;
         let every = p.channels == self.channels;
@@ -839,6 +846,8 @@ impl DramAlloc {
         debug_assert!(self.at_rest() && free.channels == self.channels);
         (self.free, self.serial) = (free.free, free.serial);
         self.narrow_next = narrow_next;
+        // Its serials are given out again.
+        self.gone.clear();
         self.returned.push(of.returned.clone());
     }
 
@@ -1159,6 +1168,7 @@ impl DramAlloc {
         if self.give_to_pool(p) {
             return;
         }
+        self.note_gone(p);
         // By channel, not position: an `alloc_on` placement has one.
         for (c, &b) in p.channels.iter().zip(&p.base) {
             let i = self
@@ -1168,6 +1178,18 @@ impl DramAlloc {
                 .expect("a placement's channel is the allocator's");
             release(&mut self.free[i], b, p.slots * p.slot_bytes);
         }
+    }
+
+    fn note_gone(&mut self, p: &Slots) {
+        if cfg!(debug_assertions) {
+            self.gone.insert(p.serial);
+        }
+    }
+
+    /// The first of `serials` whose slots were given back already, which may be another tensor's by
+    /// now. Known in a debug build only.
+    pub(crate) fn first_gone(&self, mut serials: impl Iterator<Item = u64>) -> Option<u64> {
+        serials.find(|s| self.gone.contains(s))
     }
 
     /// Where the free space is now ([`FreeSnapshot`]).
@@ -3113,6 +3135,11 @@ static PROBE_UNNAMED_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub fn probe_unnamed_slot(t: Option<&DramTensor>) {
     let v = t.map_or(0, |t| t.placement.serial + 1);
     PROBE_UNNAMED_SLOT.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether [`probe_unnamed_slot`] is on: ops then read outside the tensors they declare.
+pub(crate) fn probing_unnamed_slot() -> bool {
+    PROBE_UNNAMED_SLOT.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
 /// How a GDDR matmul reads `A` ([`matmul_dram_limited`]).
@@ -15477,6 +15504,21 @@ mod tests {
     /// snapshot: what held them was freed and reused since. Before that rule, a slot in use at a
     /// trace's end was the trace's for good, and an eager op's buffer landing on it could not be
     /// freed while the trace lived.
+    /// What is given back is known to be, a tensor still held is not.
+    #[test]
+    fn a_tensor_given_back_is_known_to_be_gone() {
+        let mut alloc = DramAlloc::new(&Dram::FULL);
+        let (kept, dropped) = (alloc.alloc(4).unwrap(), alloc.alloc(4).unwrap());
+        let serials = [kept.serial(), dropped.serial()];
+        let view = dropped.clone();
+        drop(dropped);
+        alloc.reclaim();
+        assert_eq!(alloc.first_gone(serials.into_iter()), None);
+        drop(view);
+        alloc.reclaim();
+        assert_eq!(alloc.first_gone(serials.into_iter()), Some(serials[1]));
+    }
+
     #[test]
     fn a_placement_allocated_after_a_snapshot_was_free_then() {
         let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);

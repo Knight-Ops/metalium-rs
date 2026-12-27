@@ -6826,6 +6826,24 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    /// Panics, in a debug build, where an op about to be queued names GDDR it may not: a move in no
+    /// tensor it declares, or a tensor whose last handle was dropped while the op was being built.
+    fn check_tensors(&self, jobs: &[tensor::Job], desc: &crate::graph::OpDesc) {
+        if tensor::probing_unnamed_slot() {
+            return;
+        }
+        let name = desc.name;
+        let units: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
+        if let Some((write, ch, lo, hi)) = crate::barriers::undeclared_move(jobs, desc, &units) {
+            let does = if write { "writes" } else { "reads" };
+            panic!("{name} {does} channel {ch} {lo:#x}..{hi:#x}, in no tensor it declares");
+        }
+        let serials = (desc.reads.iter().chain(&desc.writes)).map(|d| d.id.serial());
+        if let Some(s) = (self.dram.as_ref()).and_then(|d| d.alloc.first_gone(serials)) {
+            panic!("{name} names tensor {s}, whose GDDR was given back: hold it until the op is queued");
+        }
+    }
+
     /// `p`, which no handle names, given back: now, or put aside for what may still name it, an
     /// open capture, a trace or the queue.
     fn free_slots(&mut self, p: tensor::Slots) -> Result<(), TensorError> {
@@ -7625,16 +7643,7 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .map(|c| c.units.iter().map(|u| u.stream.len()).collect());
         if cfg!(debug_assertions) {
-            let coords: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
-            if let Some((write, ch, lo, hi)) =
-                crate::barriers::undeclared_move(&jobs, &desc, &coords)
-            {
-                panic!(
-                    "{} {} channel {ch} {lo:#x}..{hi:#x}, in no tensor it declares (`OpDesc`)",
-                    desc.name,
-                    if write { "writes" } else { "reads" },
-                );
-            }
+            self.check_tensors(&jobs, &desc);
         }
         let mut what = "";
         let first = self.deal_start(&jobs, &desc, units);
@@ -7823,6 +7832,16 @@ impl<T: Transport> Session<T> {
         let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + width];
         for (j, job) in jobs.into_iter().enumerate() {
             queues[first + j % width].extend(job);
+        }
+        // Units that hand each other data by credits wait for each other themselves.
+        if cfg!(debug_assertions) && linked.is_none() && width > 1 {
+            let coords: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
+            if let Some((r, w, ch, at)) = crate::barriers::read_before_written(&queues, &coords) {
+                panic!(
+                    "an op's unit {r} reads what its unit {w} writes (channel {ch}, {at:#x}), and \
+                     nothing orders them: put both in one job, or submit two ops"
+                );
+            }
         }
         let dealt = queues.len();
         if self.capture.is_some() {

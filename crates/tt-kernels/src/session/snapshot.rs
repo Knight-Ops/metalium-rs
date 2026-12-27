@@ -683,7 +683,7 @@ impl<T: Transport> Session<T> {
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, true, base, units);
             self.staging_busy = true;
-            let desc = crate::graph::OpDesc::placed("snapshot from host", [], []);
+            let desc = crate::graph::OpDesc::new("snapshot from host", [], []).writing_ranges(trip);
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             at += bytes;
         }

@@ -279,6 +279,27 @@ fn route_multicasts(accs: &mut Vec<Access>, from: (u8, u8)) {
 
 /// The footprint of the entries `entries` (a list, a stream range or a section).
 fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
+    accesses_placed(entries, units, Placed::Span, out);
+}
+
+/// How the moves of a record placed by an index ([`indexed`]) are taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    /// One span a channel, which also covers what lies between the blocks and tensors it moves.
+    Span,
+    /// Each move of the indices sampled, on its own.
+    Each,
+    /// Not at all.
+    Skipped,
+}
+
+/// [`accesses`], the records placed by an index as `placed` says.
+fn accesses_placed(
+    entries: &[[u32; 8]],
+    units: &[(u8, u8)],
+    placed: Placed,
+    out: &mut Vec<Access>,
+) {
     let mut i = 0;
     while i < entries.len() {
         let head = entries[i];
@@ -305,7 +326,7 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                         }
                     }
                 }
-                accesses(&body[..body_len], units, out);
+                accesses_placed(&body[..body_len], units, placed, out);
             }
             i += total;
             continue;
@@ -317,7 +338,9 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 return;
             };
             if crate::trace::placed_by_index(head[0]) {
-                indexed(rec, out);
+                if placed != Placed::Skipped {
+                    indexed(rec, placed, out);
+                }
             } else if head[0] != record::POKE_RUN
                 && record::expand(rec, |w| {
                     access(w, units, out);
@@ -334,17 +357,34 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
     }
 }
 
+/// [`accesses_placed`] of one step of a job.
+fn step_accesses(
+    step: &crate::tensor::Step,
+    units: &[(u8, u8)],
+    placed: Placed,
+    out: &mut Vec<Access>,
+) {
+    use crate::tensor::Step;
+    match step {
+        Step::List { entries, .. } => accesses_placed(entries, units, placed, out),
+        Step::Transfer { batches, .. } => {
+            for entries in batches.iter().flat_map(|b| [&b.read, &b.write]) {
+                accesses_placed(entries, units, placed, out);
+            }
+        }
+        Step::Kernel { .. } => {}
+    }
+}
+
 /// The first move of `jobs` that lies in no tensor its op declares: whether it writes, and its
 /// `(channel, from, to)`. The residency plan and the barrier analysis take an op's declaration as
-/// all it touches. A write is held to the tensors the op
-/// writes; a read, to all of them, since an op may read back what it wrote. A move no entry names in
-/// full ([`Access::Unknown`]) is not looked at, nor an op with a tensor known only by its identity.
+/// all it touches. A write is held to the tensors the op writes; a read, to all of them, since an op
+/// may read back what it wrote. A move no entry names in full ([`Access::Unknown`]) is not looked at, nor an op with a tensor known only by its identity.
 pub(crate) fn undeclared_move(
     jobs: &[crate::tensor::Job],
     desc: &crate::graph::OpDesc,
     units: &[(u8, u8)],
 ) -> Option<(bool, u8, u64, u64)> {
-    use crate::tensor::Step;
     let tensors = || desc.writes.iter().chain(&desc.reads);
     if tensors().any(|d| d.gddr.is_empty()) {
         return None;
@@ -355,16 +395,7 @@ pub(crate) fn undeclared_move(
     let mut of = Vec::new();
     for step in jobs.iter().flatten() {
         of.clear();
-        match step {
-            Step::List { entries, .. } => accesses(entries, units, &mut of),
-            Step::Transfer { batches, .. } => {
-                for b in batches {
-                    accesses(&b.read, units, &mut of);
-                    accesses(&b.write, units, &mut of);
-                }
-            }
-            Step::Kernel { .. } => {}
-        }
+        step_accesses(step, units, Placed::Each, &mut of);
         for a in &of {
             if let &Access::Range {
                 space: Space::Gddr(ch),
@@ -386,6 +417,54 @@ pub(crate) fn undeclared_move(
     None
 }
 
+/// Where a unit of one op reads GDDR that another unit of the same op writes, as `(reader, writer,
+/// channel, address)`. `steps` holds each unit's share, in the order it runs it. Nothing orders an
+/// op's units before its barrier, so such a read sees the old bytes or the new ones as it falls:
+/// ttsim, which runs the units in turn, may never show it. Only moves whose addresses are known are
+/// looked at: not one no entry names in full ([`Access::Unknown`]), nor a record placed by an index.
+pub(crate) fn read_before_written(
+    steps: &[Vec<crate::tensor::Step>],
+    units: &[(u8, u8)],
+) -> Option<(usize, usize, u8, u64)> {
+    // Each channel's written ranges by their start, with the unit that writes them, then every
+    // read against them.
+    let mut moves = Vec::new();
+    for (u, steps) in steps.iter().enumerate() {
+        let mut of = Vec::new();
+        for step in steps {
+            step_accesses(step, units, Placed::Skipped, &mut of);
+        }
+        moves.extend(of.into_iter().filter_map(|a| match a {
+            Access::Range {
+                space: Space::Gddr(ch),
+                lo,
+                hi,
+                write,
+            } => Some((ch, lo, hi, write, u)),
+            _ => None,
+        }));
+    }
+    moves.sort_unstable();
+    // In order of their start: two ranges overlap if the later starts before the earlier ends.
+    // Kept open: each unit's furthest end so far, reads and writes apart.
+    let mut open: BTreeMap<(bool, usize), u64> = BTreeMap::new();
+    let mut channel = None;
+    for (ch, lo, hi, write, u) in moves {
+        if channel.replace(ch) != Some(ch) {
+            open.clear();
+        }
+        open.retain(|_, end| *end > lo);
+        let other = open.keys().find(|&&(w, v)| w != write && v != u);
+        if let Some(&(_, v)) = other {
+            let (reader, writer) = if write { (v, u) } else { (u, v) };
+            return Some((reader, writer, ch, lo));
+        }
+        let end = open.entry((write, u)).or_insert(hi);
+        *end = hi.max(*end);
+    }
+    None
+}
+
 /// The tile rows at each end of a table that bound its channels' extents ([`indexed`]): at least
 /// the longest period of the channels a tile row touches (8, a chip's channels).
 const EDGE_TILE_ROWS: u32 = 16;
@@ -403,7 +482,7 @@ const EDGE_TILE_ROWS: u32 = 16;
 /// touch is among the first tile rows and its last among the last. Every tile row was taken: a
 /// chunk's row select from Qwen4's 248,320-row table expanded each record ~15,500 times, 17 s of
 /// one capture's analysis (run `1796696684`).
-fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
+fn indexed(rec: &[[u32; 8]], placed: Placed, out: &mut Vec<Access>) {
     // A `GATHER_INDEXED` with skipped blocks (word 5 of its sixth row, `skip`) reads blocks
     // `0..skip` only, and nothing for any index past them: sampled over those.
     let bound = match rec[0][0] {
@@ -438,9 +517,16 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
         let mut emit = |w: [u32; 8]| {
             if matches!(w[0], op::READ | op::WRITE) {
                 let (lo, hi) = (u64::from(w[3]), u64::from(w[3]) + u64::from(w[5]));
-                let e = extent
-                    .entry(w[1] as u8)
-                    .or_insert((lo, hi, w[0] == op::WRITE));
+                let write = w[0] == op::WRITE;
+                if placed == Placed::Each {
+                    out.push(Access::Range {
+                        space: Space::Gddr(w[1] as u8),
+                        lo,
+                        hi,
+                        write,
+                    });
+                }
+                let e = extent.entry(w[1] as u8).or_insert((lo, hi, write));
                 e.0 = e.0.min(lo);
                 e.1 = e.1.max(hi);
             }
@@ -458,6 +544,9 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     }
     if !ok || extent.is_empty() {
         out.push(Access::Unknown);
+        return;
+    }
+    if placed == Placed::Each {
         return;
     }
     for (c, (lo, hi, write)) in extent {
@@ -2900,6 +2989,38 @@ pub(crate) mod reference {
 mod tests {
     use super::*;
 
+    /// Only a read of what another unit writes is found: not a unit's own, not a neighbouring
+    /// range, not the same address of another channel; and under a longer range that began before.
+    #[test]
+    fn a_read_of_what_another_unit_writes_is_found() {
+        use crate::tensor::{Step, TransferBatch};
+        let of = |head, ch, at, len| [head, ch, 0, at, 0x2_0000, len, 0, 0];
+        let list = |entries| Step::List {
+            what: "test",
+            entries,
+        };
+        let units = [(1, 2), (2, 2)];
+        let write = || list(vec![of(op::WRITE, 3, 0x1000, 0x1000)]);
+        let read = |ch, at| Step::Transfer {
+            what: "test",
+            depth: 1,
+            batches: vec![TransferBatch {
+                read: vec![of(op::READ, 3, 0x800, 0x40), of(op::READ, ch, at, 0x40)],
+                write: vec![],
+            }],
+        };
+        let found = |a, b| read_before_written(&[a, b], &units);
+        assert_eq!(found(vec![write(), read(3, 0x1fc0)], vec![]), None);
+        assert_eq!(found(vec![write()], vec![read(3, 0x2000)]), None);
+        assert_eq!(found(vec![write()], vec![read(4, 0x1000)]), None);
+        assert_eq!(
+            found(vec![write()], vec![read(3, 0x1fc0)]),
+            Some((1, 0, 3, 0x1fc0))
+        );
+        let long = list(vec![of(op::READ, 3, 0, 0x4000)]);
+        assert_eq!(found(vec![long], vec![write()]), Some((0, 1, 3, 0x1000)));
+    }
+
     /// A write is held to what the op writes, a read to all it declares; a move over a tensor's
     /// end, or of another channel, is outside it.
     #[test]
@@ -2926,6 +3047,42 @@ mod tests {
         assert_eq!(found(&desc, op::READ, 4, 0x1000, 0x40), other);
         let into_operand = Some((true, 3, 0x1000, 0x1040));
         assert_eq!(found(&desc, op::WRITE, 3, 0x1000, 0x40), into_operand);
+        // A row select of a 96-row table on two channels, whose indices the card reads: held to
+        // each row it may read, not to the span between them.
+        let table = record::TensorRef {
+            n: 2,
+            channels: [3, 5, 0, 0, 0, 0, 0, 0],
+            base: [0x8000, 0x2_0000, 0, 0, 0, 0, 0, 0],
+            first: 0,
+            ct: 1,
+            col_tiles: 0,
+            slot: 0,
+        }
+        .encode();
+        let select = |rows| {
+            let head = [record::SELECT_ROWS, 0x2_0000, 1, rows, 0, 1, 0x3_0000, 0];
+            let list = Step::List {
+                what: "test",
+                entries: vec![head, table[0], table[1]],
+            };
+            vec![vec![list]]
+        };
+        let slot = tt_isa::dm::TILE_SLOT;
+        // Tiles 0 and 2 on channel 3, declared as two pieces: no one piece holds the span of both.
+        let mut of = OpDesc::new("test", [], []);
+        of.reads = vec![Declared::test(
+            4,
+            vec![
+                (3, 0x8000, slot),
+                (3, 0x8000 + slot, slot),
+                (5, 0x2_0000, slot),
+            ],
+        )];
+        assert_eq!(undeclared_move(&select(96), &of, &[(1, 2)]), None);
+        of.reads[0].gddr.remove(1);
+        let past = undeclared_move(&select(96), &of, &[(1, 2)]);
+        assert!(matches!(past, Some((false, 3, lo, _)) if lo >= 0x8000 + slot));
+        assert_eq!(undeclared_move(&select(64), &of, &[(1, 2)]), None);
         // One tensor known by its identity alone: nothing can be said.
         desc.reads.push(Declared::test(3, vec![]));
         assert_eq!(found(&desc, op::READ, 4, 0x1000, 0x40), None);
@@ -3735,7 +3892,7 @@ mod tests {
                                 r.unwrap();
                             }
                             let mut out = Vec::new();
-                            indexed(&rec, &mut out);
+                            indexed(&rec, Placed::Span, &mut out);
                             let sampled: BTreeMap<u8, (u64, u64)> = out
                                 .iter()
                                 .map(|a| match *a {

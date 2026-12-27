@@ -62,6 +62,11 @@ An operation no Burn trait names is a function of `burn-tt` that takes `Tensor<B
 does not take, so that a model can compose instead (`burn_tt::rms_norm`, `top_k_ids`). On `Fusion<TtBackend>` it is a
 custom operation or a fuser: [kernel-fusion.md](kernel-fusion.md).
 
+An op's jobs run on different units and nothing orders them: the barrier comes after the op. Steps that read what an
+earlier one wrote go in the same job, or in a second op. ttsim runs the units in turn and hides the mistake, so a debug
+build refuses an op one unit of which reads GDDR that another writes; gate a new op on several units
+(`TileChoice::Count`), not only on one.
+
 The jobs the shared builders emit are pinned word for word in `crates/tt-kernels/golden/`. A deliberate change is
 re-blessed with `TT_BLESS=1 cargo test -p tt-kernels golden`; look at the full dump under `target/tile_op_golden/`
 first.
