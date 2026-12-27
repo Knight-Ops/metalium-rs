@@ -241,13 +241,13 @@ impl<T: Bus> Drop for Both<'_, T> {
     }
 }
 
-/// The two engines' buffers, handed to `Mesh::each_card`'s two threads: each touches only its
+/// The two engines' buffers, handed to `Mesh::both_cards`'s two threads: each touches only its
 /// own card's.
 #[derive(Clone, Copy)]
 struct Buffers([*mut Option<DramBuffers>; 2]);
 
 // SAFETY: card `c`'s call reaches only `self.0[c]`, and the two calls are the only users while
-// the pair's thread waits for them (`Mesh::each_card`).
+// the pair's thread waits for them (`Mesh::both_cards`).
 unsafe impl Send for Buffers {}
 unsafe impl Sync for Buffers {}
 
@@ -419,7 +419,7 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         let pair = &mut *both.pair;
         pair.mesh.sync().map_err(mesh_err)?;
         let buffers = Buffers(pair.buffers);
-        let [a, b] = pair.mesh.each_card(|c, s| {
+        let [a, b] = pair.mesh.both_cards(|c, s| {
             let Some(job) = &jobs[c] else {
                 return Ok(None);
             };
@@ -501,10 +501,10 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
             .ok_or_else(|| TtError::Device(format!("no pair trace {trace}")))?;
         pair.mesh.sync().map_err(mesh_err)?;
         // Each card's inputs written and outputs read on its own thread where the transports
-        // allow it (`Mesh::each_card`): the two cards' host work at once. Each call touches
+        // allow it (`Mesh::both_cards`): the two cards' host work at once. Each call touches
         // only its own card's buffers.
         let buffers = Buffers(pair.buffers);
-        let writes = pair.mesh.each_card(|c, s| {
+        let writes = pair.mesh.both_cards(|c, s| {
             let w = Instant::now();
             // SAFETY: card `c`'s buffers only, while the pair's thread waits in `each_card`.
             let b = unsafe { buffers.card(c) }?;
@@ -520,7 +520,7 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         pair.mesh.sync().map_err(mesh_err)?;
         let wait = t2.elapsed();
         let replay = t1.elapsed();
-        let reads = pair.mesh.each_card(|c, s| {
+        let reads = pair.mesh.both_cards(|c, s| {
             let r = Instant::now();
             // SAFETY: as above.
             let b = unsafe { buffers.card(c) }?;
@@ -580,7 +580,7 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
         let of = |c: usize| pair.traces.values().map(move |t| t.traces()[c]);
         let meshed = [0, 1].map(|c| of(c).collect::<Vec<_>>());
         let buffers = Buffers(pair.buffers);
-        let [a, b] = pair.mesh.each_card(|c, s| {
+        let [a, b] = pair.mesh.both_cards(|c, s| {
             // SAFETY: card `c`'s buffers only, while the pair's thread waits in `each_card`.
             let b = unsafe { buffers.card(c) }?;
             b.take_snapshot(s, start[c], &meshed[c])
@@ -619,7 +619,7 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
             ready.push(Mutex::new(Some(card)));
         }
         let buffers = Buffers(pair.buffers);
-        let [a, b] = pair.mesh.each_card(|c, s| {
+        let [a, b] = pair.mesh.both_cards(|c, s| {
             // SAFETY: as above.
             let b = unsafe { buffers.card(c) }?;
             let read = ready[c].lock().unwrap_or_else(|p| p.into_inner()).take();
