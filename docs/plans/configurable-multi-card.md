@@ -20,7 +20,6 @@ layouts configurable now** (`tp`, `pp`, or single-card) while establishing a cle
 | Layer | Today (hardcoded 2-card) | File |
 |---|---|---|
 | Topology config | `Topology::TensorParallel { cards: [u16; 2] }`, `Cards::Pipeline([u16; 2])` | [topology.rs](../../crates/burn-tt/src/topology.rs), [models.rs](../../crates/tt-serve/src/models.rs) |
-| Pipeline schedule | `slots: Vec<[Option<Visit>; 2]>`, `cards.iter().all(\|&c\| c < 2)` | [pipeline.rs](../../crates/tt-models/src/pipeline.rs) |
 | Sharding `Link` | Lives inside `glimmer/sharded.rs`; `Ethernet` assumes 2 shards | [sharded.rs](../../crates/tt-models/src/glimmer/sharded.rs), [traced.rs](../../crates/tt-models/src/glimmer/traced.rs) |
 | Prefix caching | `Saved` supports `SharedStateTraces` only (no Glimmer or TP) | [saved.rs](../../crates/tt-models/src/saved.rs) |
 | Speculative decode | `Verifier`/`Drafter` is host-only greedy; Qwen4 MTP and Glimmer drafting are separate | [speculative.rs](../../crates/tt-models/src/speculative.rs) |
@@ -78,20 +77,15 @@ New file: `crates/tt-models/src/parallel.rs`. Modified: [pipeline.rs](../../crat
      `StageSpec { stage: usize, stages: usize, layers: Range<usize> }`.
    - Helper `partition_layers(total_layers, weights_per_stage, stages) -> Vec<Range<usize>>`: balances stages by
      estimated time (accounting for embeddings on stage 0 and `lm_head` + MTP on the last stage), not bare `layers / S`.
-2. **Generalize `pipeline::Schedule` to `S` stages over `N` cards:**
-   - Change `slots: Vec<[Option<Visit>; 2]>` to `slots: Vec<Vec<Option<Visit>>>` and remove the `c < 2` assert.
-   - Keep every `Schedule::check` invariant: `WrongCard`, `NotOnce`, `BeforeItsInput`, `BeforeItsState`, and
-     `InputOverwritten`.
-   - Support **hybrid `TP x PP`**: each stage owns a `tp`-wide slice of cards (`GroupStateTraces` of size `tp`), and an
-     inter-stage hop sends rank `r` of stage `s` to rank `r` of stage `s + 1` in parallel (`tp` concurrent neighbor
-     sends).
-   - Keep looped-model compatibility (visiting the same stage more than once per chunk) so Inkling can adopt it later
-     without redesign.
+2. **Hybrid `TP x PP`.** `Schedule` and `TracedPipeline` take any number of stages of one card
+   ([Layer pipeline](../guide/multi-card.md#layer-pipeline)). For stages in shards:
+   - A stage owns a `tp`-wide slice of cards, its traces `GroupStateTraces` of those. A mesh trace is of all the mesh's
+     cards today: let one be of some, and let a replay take several of cards that are not each other's.
+   - A hop sends shard `r` of stage `s` to shard `r` of stage `s + 1`, all in one exchange (`mesh_group::send_into`
+     takes it already).
 3. **Gates:**
-   - Unit tests for `Schedule::new` and `Schedule::check` across `S = 1, 2, 3, 4`, looped stages, and hybrid
-     `tp=2, pp=2` schedules, plus negative controls triggering every `Fault` variant.
-   - `ttsim-x4` test running a synthetic 4-layer decoder as `pp=4`, `tp=4`, and `tp=2, pp=2` and asserting exact match
-     against `pp=1, tp=1`.
+   - `ttsim-x4` test running a synthetic 4-layer decoder as `tp=4` and `tp=2, pp=2` and asserting exact match against one
+     card (`step479_many_stages` holds `pp=1` to `pp=4` to it).
 
 ### Step 4: Cross-model runtime generalization and configurable layouts
 

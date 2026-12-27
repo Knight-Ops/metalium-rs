@@ -1,10 +1,10 @@
-//! A layer pipeline over two cards (`docs/guide/multi-card.md`): which chunk of a prompt each
+//! A layer pipeline over several cards (`docs/guide/multi-card.md`): which chunk of a prompt each
 //! card works on, slot by slot ([`Schedule`], which knows nothing of the model), and a decoder in
-//! two stages run that way ([`TracedPipeline`]).
+//! stages run that way ([`TracedPipeline`]).
 //!
 //! A model is a list of **stages**, each a run of layers on one card, and a chunk goes through them
 //! in order. A looped model names a stage once a pass. In a slot each card runs one stage of one
-//! chunk; between slots a stage's results cross to the next stage where that is on the other card.
+//! chunk; between slots a stage's results cross to the next stage where that is on another card.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
-use burn_tt::mesh_pair::{run_slot, send_into, Slot};
+use burn_tt::mesh_group::{run_slot, send_into, Slot};
 use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
@@ -37,9 +37,10 @@ pub struct Visit {
 /// What each card runs, slot by slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
-    /// The card of each stage.
+    /// The card of each stage; for stages in shards, the cards that hold them, as one.
     pub cards: Vec<usize>,
-    pub slots: Vec<[Option<Visit>; 2]>,
+    /// By slot, then by card.
+    pub slots: Vec<Vec<Option<Visit>>>,
 }
 
 /// Why a [`Schedule`] would compute something else ([`Schedule::check`]).
@@ -59,15 +60,13 @@ pub enum Fault {
 }
 
 impl Schedule {
-    /// The shortest schedule of `chunks` chunks over stages on `cards` (0 or 1 each) in which every
-    /// chunk starts the same number of slots after the one before, as many as the busier card has
-    /// stages: after the first chunks that card never waits.
+    /// The shortest schedule of `chunks` chunks over stages on `cards` (numbered from 0) in which
+    /// every chunk starts the same number of slots after the one before, as many as the busiest card
+    /// has stages: after the first chunks that card never waits.
     pub fn new(cards: &[usize], chunks: usize) -> Schedule {
-        assert!(
-            !cards.is_empty() && cards.iter().all(|&c| c < 2),
-            "stages on two cards: {cards:?}"
-        );
-        let period = (0..2)
+        assert!(!cards.is_empty(), "a schedule of no stages");
+        let width = width(cards);
+        let period = (0..width)
             .map(|c| cards.iter().filter(|&&x| x == c).count())
             .max()
             .unwrap_or(0);
@@ -75,7 +74,7 @@ impl Schedule {
         let last = (cards.len() - 1..)
             .find(|&last| place(cards, period, last, &mut offsets))
             .expect("a slot of each period is free for every stage");
-        let mut slots = vec![[None, None]; (chunks.max(1) - 1) * period + last + 1];
+        let mut slots = vec![vec![None; width]; (chunks.max(1) - 1) * period + last + 1];
         for chunk in 0..chunks {
             for (stage, (&at, &card)) in offsets.iter().zip(cards).enumerate() {
                 slots[chunk * period + at][card] = Some(Visit { chunk, stage });
@@ -101,7 +100,7 @@ impl Schedule {
         let visits =
             (0..chunks).flat_map(|chunk| (0..cards.len()).map(move |stage| (chunk, stage)));
         let slots = visits.map(|(chunk, stage)| {
-            let mut slot = [None, None];
+            let mut slot = vec![None; width(cards)];
             slot[cards[stage]] = Some(Visit { chunk, stage });
             slot
         });
@@ -163,6 +162,11 @@ impl Schedule {
         }
         Ok(())
     }
+}
+
+/// How many cards stages on `cards` are on.
+fn width(cards: &[usize]) -> usize {
+    cards.iter().max().map_or(0, |c| c + 1)
 }
 
 /// Slots for the stages of one chunk, ascending from 0 to `last`, no two on one card in the same slot
@@ -239,17 +243,18 @@ pub trait StagedDecoder<B: Backend>: FixedShapeDecoder<B> {
         0
     }
 
-    /// [`Self::chunk_from`] of a stage that guesses, with the token after each row (`next`, `[1, t]`).
+    /// [`Self::chunk_from`] of the last stage where it guesses, with the token after each row (`next`,
+    /// `[1, t]`) and its start and last row together.
     fn chunk_before(
         &self,
         enter: Enter<B>,
-        start: Tensor<B, 1, Int>,
-        last: Tensor<B, 1, Int>,
+        [start, last]: [Tensor<B, 1, Int>; 2],
         next: Tensor<B, 2, Int>,
+        rows: Option<Tensor<B, 3>>,
         len: usize,
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let _ = (enter, start, last, next, len, cache);
+        let _ = (enter, start, last, next, rows, len, cache);
         unreachable!("{} guesses nothing", std::any::type_name::<Self>())
     }
 
@@ -284,48 +289,53 @@ pub trait StagedDecoder<B: Backend>: FixedShapeDecoder<B> {
     }
 }
 
-/// The host's times of one slot ([`TracedPipeline::slot_times`]).
-#[derive(Clone, Copy, Debug, Default)]
+/// The host's times of one slot ([`TracedPipeline::slot_times`]). What is a card's is by stage.
+#[derive(Clone, Debug, Default)]
 pub struct SlotTime {
-    /// The host's work for the slot that both cards waited for: its inputs, where they were not ready.
+    /// The host's work for the slot that every card waited for: its inputs, where they were not
+    /// ready.
     pub host: Duration,
     /// Each card's replay, from its start to its end; `None` for an idle card.
-    pub replay: [Option<Duration>; 2],
+    pub replay: Vec<Option<Duration>>,
     /// Each card's inputs written before its replay, and its outputs read after it.
-    pub write: [Duration; 2],
-    pub read: [Duration; 2],
-    /// Both cards' inputs written, replays and outputs read.
+    pub write: Vec<Duration>,
+    pub read: Vec<Duration>,
+    /// Every card's inputs written, replays and outputs read.
     pub wall: Duration,
-    /// The hop after it, both cards idle; zero without one.
+    /// The hops after it, every card idle; zero without one.
     pub hop: Duration,
     /// Each card's running state kept after it, for a later prompt to go on from, until its copies
     /// are handed over.
-    pub kept: [Duration; 2],
+    pub kept: Vec<Duration>,
 }
 
 impl SlotTime {
-    /// The least the two replays can have run at the same time: what does not fit in the slot one
-    /// after the other.
-    pub fn overlap(&self) -> Duration {
-        let [a, b] = self.replay.map(Option::unwrap_or_default);
-        (a + b).saturating_sub(self.wall)
+    fn replays(&self) -> impl Iterator<Item = Duration> + '_ {
+        self.replay.iter().map(|r| r.unwrap_or_default())
     }
 
-    /// How much longer one card worked than the other, which waited.
+    /// The least that replays can have run at the same time: what does not fit in the slot one after
+    /// the other.
+    pub fn overlap(&self) -> Duration {
+        self.replays().sum::<Duration>().saturating_sub(self.wall)
+    }
+
+    /// How much longer the busiest card worked than the idlest, which waited.
     pub fn difference(&self) -> Duration {
-        let [a, b] = self.replay.map(Option::unwrap_or_default);
-        a.abs_diff(b)
+        let most = self.replays().max().unwrap_or_default();
+        most - self.replays().min().unwrap_or_default()
     }
 }
 
-/// A chunk's inputs at `stage`: its tokens, its position and the host's `rows` of it at the first,
-/// whose streams are already at the second.
+/// A chunk's inputs at `stage`: its tokens, its position and the host's `rows` of it at the first;
+/// at a later one its streams are there already. `follows`: with the token after each row, which the
+/// last stage takes where it guesses.
 fn chunk_payloads(
     prompt: &[i32],
     chunk: Chunk,
     stage: usize,
     rows: Option<Vec<f32>>,
-    guesses: bool,
+    follows: bool,
 ) -> Vec<Option<InputPayload>> {
     let tokens = match stage {
         0 => padded(prompt, chunk).iter().map(|&t| t as u32).collect(),
@@ -335,7 +345,7 @@ fn chunk_payloads(
     if stage > 0 {
         inputs[0] = None;
     }
-    if stage > 0 && guesses {
+    if follows {
         // The token after each row; after the prompt's last, not known yet, anything
         // ([`StagedDecoder::guess`] writes that row again).
         let after = prompt[chunk.start + 1..].iter().map(|&t| t as u32);
@@ -351,7 +361,7 @@ struct Lane<C> {
     cache: C,
     set: SharedStateTraces<Key>,
     catch_up: RefCell<CatchUp>,
-    /// Where its cache can be gone on from: the same positions on both stages.
+    /// Where its cache can be gone on from: the same positions on every stage.
     kept: RefCell<Kept>,
 }
 
@@ -360,7 +370,7 @@ struct Stage<'m, M: FixedShapeDecoder<B>, B: TracedBackend> {
     model: &'m M,
     /// A slot's each ([`TracedPipeline::with_slots`]); one for a pipeline of one sequence.
     lanes: Vec<Lane<M::Cache>>,
-    /// The second stage's streams a hop writes, by a chunk's rows (`None`: a step's one row):
+    /// The streams a hop writes for a stage after the first, by a chunk's rows (`None`: a step's one row):
     /// the input buffer of every trace of that many.
     taken: BTreeMap<Option<usize>, TtTensor>,
     /// The tokens a round takes; 0: it runs none.
@@ -376,28 +386,45 @@ fn snapshot_name(lane: usize, key: Key) -> String {
     format!("{lane} {key:?}")
 }
 
-/// Both stages of a pipeline loaded at once, each on a thread of its own (in turn where they are on one card):
-/// `load(s, device)` is stage `s`. What a card is sent and in which order is as if they were loaded in turn. The
-/// first stage's error if both have one.
+/// The stages of a pipeline loaded at once, each on a thread of its own (in turn where two are on one
+/// card): `load(s, device)` is stage `s`. What a card is sent and in which order is as if they were
+/// loaded in turn. The first stage's error if several have one.
 pub fn load_stages<M: Send, E: Send>(
-    devices: [TtDevice; 2],
+    devices: &[TtDevice],
     load: impl Fn(usize, TtDevice) -> Result<M, E> + Sync,
-) -> Result<[M; 2], E> {
-    if devices[0] == devices[1] {
-        return Ok([load(0, devices[0])?, load(1, devices[1])?]);
+) -> Result<Vec<M>, E> {
+    each_stage(devices, "load", false, |s| load(s, devices[s]))
+}
+
+/// `f` of every stage, each on a thread of its own; `in_turn`, or where two are on one card, one after
+/// another on this one, up to the first error.
+fn each_stage<T: Send, E: Send>(
+    devices: &[TtDevice],
+    what: &str,
+    in_turn: bool,
+    f: impl Fn(usize) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let shared = (1..devices.len()).any(|s| devices[..s].contains(&devices[s]));
+    if in_turn || shared || devices.len() < 2 {
+        return (0..devices.len()).map(f).collect();
     }
-    let load = &load;
-    let [a, b] = std::thread::scope(|scope| {
-        let threads = [0, 1].map(|s| {
-            let thread = std::thread::Builder::new().name(format!("load stage {s}"));
-            let run = move || load(s, devices[s]);
-            thread
-                .spawn_scoped(scope, run)
-                .expect("a thread to load on")
+    let f = &f;
+    let all: Vec<Result<T, E>> = std::thread::scope(|scope| {
+        let threads = (0..devices.len()).map(|s| {
+            std::thread::Builder::new()
+                .name(format!("{what} stage {s}"))
+                .spawn_scoped(scope, move || f(s))
+                .expect("a thread a stage")
         });
-        threads.map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        let threads: Vec<_> = threads.collect();
+        // Every one joined before any panic goes on.
+        let ended: Vec<_> = threads.into_iter().map(|t| t.join()).collect();
+        let ended = ended.into_iter();
+        ended
+            .map(|t| t.unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
     });
-    Ok([a?, b?])
+    all.into_iter().collect()
 }
 
 /// One index, as a trace's input.
@@ -480,7 +507,8 @@ pub enum Prompted<T> {
     Part(usize),
 }
 
-/// A pass between its two stages: what the second is run with. A round's tokens, or a step's one.
+/// A pass between two stages: what the stages after the first are run with. A round's tokens, or a
+/// step's one.
 struct Entered {
     lane: usize,
     tokens: Vec<i32>,
@@ -489,23 +517,25 @@ struct Entered {
     kept: Option<usize>,
 }
 
-/// A decoder in two stages, each on a card of one mesh pair (`burn_tt::mesh_pair`), its traces
-/// captured once and replayed for any prompt. A prompt's chunks overlap: while the second card runs
-/// a chunk's later layers, the first runs the next chunk's earlier ones ([`Schedule`]). A decode step
-/// is the two stages in turn. The other way to use two cards, every layer on both
-/// (`burn_tt::Topology::TensorParallel`), is [`crate::generate::TracedGenerator`]'s; this one is
-/// chosen by loading the model as stages.
+/// A decoder in stages, each on a card of one mesh and a neighbour of the one before
+/// (`burn_tt::mesh_group`), its traces captured once and replayed for any prompt. A prompt's chunks
+/// overlap: while a card runs a chunk's later layers, the one before runs the next chunk's earlier
+/// ones ([`Schedule`]). A decode step is the stages in turn. One stage is the whole model on one card.
+/// The other way to use several cards, every layer on all of them, is
+/// (`burn_tt::Topology::TensorParallel`) [`crate::generate::TracedGenerator`]'s; this one is chosen by
+/// loading the model as stages.
 ///
 /// The last stage chooses the token on its card: greedily in its own trace, or by a request's
 /// sampler from the logits that trace leaves ([`Self::prefill_token_with`]).
 pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
-    stages: [Stage<'m, M, B>; 2],
-    devices: [TtDevice; 2],
+    stages: Vec<Stage<'m, M, B>>,
+    devices: Vec<TtDevice>,
     shapes: Shapes,
     /// By lane.
     sequences: Vec<Sequence>,
-    /// The slot's pass between its two stages, and the slot that entered last ([`Self::step_slots`]).
-    under_way: RefCell<Option<Entered>>,
+    /// The pass that the next call runs through each stage after the first, and the slot that entered
+    /// last ([`Self::step_slots`]).
+    under_way: RefCell<Vec<Option<Entered>>>,
     entered: Cell<usize>,
     times: RefCell<Vec<SlotTime>>,
     /// The sampled choices captured after the last stage's traces, on its card.
@@ -519,9 +549,9 @@ pub struct TracedPipeline<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
 impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> {
     /// Capture each of `models`' steps and chunks on its card, `devices[0]` the first stage's.
     pub fn new(
-        models: [&'m M; 2],
+        models: impl AsRef<[&'m M]>,
         shapes: &Shapes,
-        devices: [TtDevice; 2],
+        devices: impl AsRef<[TtDevice]>,
     ) -> Result<Self, GenerateError>
     where
         M::Cache: Send,
@@ -530,39 +560,54 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     }
 
     /// [`Self::new`] for `slots` sequences at once, each with its own caches and its own traces over them:
-    /// its prompts are read there ([`Self::prefill_slot`]) and decoded there, two slots overlapped, one in
-    /// each stage ([`Self::step_slots`]). Each step is captured for every slot in turn, and all before any
+    /// its prompts are read there ([`Self::prefill_slot`]) and decoded there, as many slots overlapped as
+    /// there are stages, one in each ([`Self::step_slots`]). Each step is captured for every slot in turn, and all before any
     /// slot's chunks: their programs then lie where the first slot's do, and going from one to another puts
     /// back no more than one slot's own steps do. The
     /// calls that name no slot are of slot 0.
     pub fn with_slots(
-        models: [&'m M; 2],
+        models: impl AsRef<[&'m M]>,
         shapes: &Shapes,
-        devices: [TtDevice; 2],
+        devices: impl AsRef<[TtDevice]>,
         slots: usize,
     ) -> Result<Self, GenerateError>
     where
         M::Cache: Send,
     {
         let lanes = slots.max(1);
-        let ends = models.map(|m| m.ends());
-        if ends != [[true, false], [false, true]] || models[0].width() != models[1].width() {
+        let (models, devices) = (models.as_ref(), devices.as_ref());
+        let n = models.len();
+        let ends = models.iter().map(|m| m.ends());
+        let whole = ends
+            .clone()
+            .enumerate()
+            .all(|(s, e)| e == [s == 0, s + 1 == n]);
+        if n == 0 || devices.len() != n || !whole {
             return Err(GenerateError::Refused(format!(
-                "a pipeline of two stages takes a model's first layers, then its last: {ends:?}"
+                "a pipeline of {n} stages on {} cards takes a model's first layers, then the next, \
+                 then its last: {:?}",
+                devices.len(),
+                ends.collect::<Vec<_>>()
             )));
+        }
+        if models.iter().any(|m| m.width() != models[0].width()) {
+            return Err(GenerateError::Refused(
+                "a pipeline of stages of several widths".into(),
+            ));
         }
         if models.iter().any(|m| m.has_fresh_state()) {
             return Err(GenerateError::Refused(
                 "a pipeline of a decoder that starts a prompt apart from its first chunk".into(),
             ));
         }
-        if models[1].host_rows() > 0 {
+        if models[1..].iter().any(|m| m.host_rows() > 0) {
             return Err(GenerateError::Refused(
-                "a pipeline whose second stage takes the host's rows".into(),
+                "a pipeline whose stages after the first take the host's rows".into(),
             ));
         }
-        let (rows, guesses) = (models.map(|m| m.held_rows()), models[1].guesses());
-        if guesses > 0 && rows != [guesses + 1; 2] {
+        let guesses = models[n - 1].guesses();
+        let rows: Vec<usize> = models.iter().map(|m| m.held_rows()).collect();
+        if guesses > 0 && rows.iter().any(|&r| r != guesses + 1) {
             return Err(GenerateError::Refused(format!(
                 "{guesses} guesses a round, in stages whose rounds take {rows:?} tokens"
             )));
@@ -571,11 +616,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         // Propagate each model's contract (or any caller-scoped `with_numerics` when the model
         // leaves it to the device) into the thread that builds its stage: `with_numerics` is
         // thread-local.
-        let numerics = [0, 1].map(|s| {
-            models[s]
-                .numerics()
-                .or_else(|| burn_tt::numerics(devices[s]).ok())
-        });
+        let numerics = models.iter().zip(devices);
+        let numerics = numerics.map(|(m, d)| m.numerics().or_else(|| burn_tt::numerics(*d).ok()));
+        let numerics: Vec<_> = numerics.collect();
         let stage = |s: usize| {
             let build = || Stage::kept(models[s], s, &shapes, guesses, lanes, &devices[s]);
             match numerics[s] {
@@ -583,35 +626,15 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                 None => build(),
             }
         };
-        // `burn_tt::profile::section` (`TT_SECTIONS=1`) uses a process-wide current section name,
-        // and two stages on the same `TtDevice` would collide on its single capture slot; build
-        // sequentially in those cases and concurrently across the two cards otherwise.
-        let stages = if devices[0] == devices[1] || burn_tt::profile::sections_on() {
-            [stage(0)?, stage(1)?]
-        } else {
-            let [s0, s1] = std::thread::scope(|scope| {
-                let h0 = std::thread::Builder::new()
-                    .name("pipeline stage 0".into())
-                    .spawn_scoped(scope, || stage(0))
-                    .expect("spawn pipeline stage 0 thread");
-                let h1 = std::thread::Builder::new()
-                    .name("pipeline stage 1".into())
-                    .spawn_scoped(scope, || stage(1))
-                    .expect("spawn pipeline stage 1 thread");
-                let r0 = h0.join();
-                let r1 = h1.join();
-                let r0 = r0.unwrap_or_else(|e| std::panic::resume_unwind(e));
-                let r1 = r1.unwrap_or_else(|e| std::panic::resume_unwind(e));
-                [r0, r1]
-            });
-            [s0?, s1?]
-        };
+        // `burn_tt::profile::section` (`TT_SECTIONS=1`) uses a process-wide current section name.
+        let in_turn = burn_tt::profile::sections_on();
+        let stages = each_stage(devices, "pipeline", in_turn, stage)?;
         Ok(Self {
             stages,
-            devices,
+            devices: devices.to_vec(),
             shapes,
             sequences: (0..lanes).map(|_| Sequence::default()).collect(),
-            under_way: RefCell::new(None),
+            under_way: RefCell::new((1..n).map(|_| None).collect()),
             entered: Cell::new(0),
             times: RefCell::new(Vec::new()),
             choices: SampledChoices::new(),
@@ -620,9 +643,13 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         })
     }
 
+    fn last(&self) -> &Stage<'m, M, B> {
+        self.stages.last().expect("a stage")
+    }
+
     /// How many tokens [`Self::decode_token_with`] guesses at a time; 0: it runs a step a token.
     pub fn guesses(&self) -> usize {
-        self.stages[1].model.guesses()
+        self.last().model.guesses()
     }
 
     /// The rounds run so far and the tokens they chose, those the caller did not ask for included.
@@ -651,9 +678,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     }
 
     /// Each card's traces' room ([`burn_tt::SetFootprint`]).
-    pub fn footprint(&self) -> Result<[burn_tt::SetFootprint<String>; 2], GenerateError> {
-        let [a, b] = &self.stages;
-        Ok([a.footprint()?, b.footprint()?])
+    pub fn footprint(&self) -> Result<Vec<burn_tt::SetFootprint<String>>, GenerateError> {
+        self.stages.iter().map(Stage::footprint).collect()
     }
 
     /// A line a trace: its card, its fullest unit's program-cache bytes, its stream's GDDR and the
@@ -677,8 +703,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(out)
     }
 
-    /// The slots since the last prompt began, in order: the prompt's, then each step's two, or a
-    /// round's three (its guesses on the second card, then the two stages).
+    /// The slots since the last prompt began, in order: the prompt's, then each step's, one a stage, or
+    /// a round's (its guesses on the last card, then the stages).
     pub fn slot_times(&self) -> Vec<SlotTime> {
         self.times.borrow().clone()
     }
@@ -696,15 +722,11 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     /// [`Self::resumes`] for a prompt read into `slot`, whose last one began with the same `common` tokens.
     pub fn resumes_slot(&self, slot: usize, common: usize) -> usize {
         let largest = self.shapes.largest_chunk();
-        let [a, b] = [0, 1].map(|s| {
-            self.stages[s].lanes[slot]
-                .kept
-                .borrow()
-                .resumes(common, largest)
-        });
-        // They differ where a prompt failed between the two.
-        match a == b {
-            true => a,
+        let of = |s: &Stage<'m, M, B>| s.lanes[slot].kept.borrow().resumes(common, largest);
+        let first = of(&self.stages[0]);
+        // They differ where a prompt failed between two.
+        match self.stages.iter().all(|s| of(s) == first) {
+            true => first,
             false => 0,
         }
     }
@@ -712,7 +734,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     /// As [`crate::generate::TracedGenerator::keep_sequences`], in `bytes` of each card.
     pub fn keep_sequences(&self, bytes: u64) -> Result<usize, GenerateError> {
         let chunk = self.shapes.largest_chunk();
-        let shapes = [0, 1].map(|s| PageShapes::of::<B, _>(&self.stages[s].lanes[0].cache, chunk));
+        let shapes = self.stages.iter();
+        let shapes = shapes.map(|s| PageShapes::of::<B, _>(&s.lanes[0].cache, chunk));
+        let shapes: Vec<_> = shapes.collect();
         self.saved.borrow_mut().leave_card();
         let Some(room) = saved::room(&shapes, bytes, self.shapes.max_len / chunk) else {
             return Ok(0);
@@ -725,24 +749,24 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(room[0] * chunk)
     }
 
-    /// As [`crate::generate::TracedGenerator::keep_on_host`], both cards' in `bytes`.
+    /// As [`crate::generate::TracedGenerator::keep_on_host`], every card's in `bytes`.
     pub fn keep_on_host(&self, bytes: u64) -> Result<usize, GenerateError> {
         let chunk = self.shapes.largest_chunk();
-        let lanes = [0, 1].map(|s| &self.stages[s].lanes[0]);
-        let shapes = lanes.map(|l| PageShapes::of::<B, _>(&l.cache, chunk));
-        let of = lanes.map(|l| &l.set);
+        let lanes = || self.stages.iter().map(|s| &s.lanes[0]);
+        let shapes = lanes().map(|l| PageShapes::of::<B, _>(&l.cache, chunk));
+        let shapes: Vec<_> = shapes.collect();
+        let of: Vec<_> = lanes().map(|l| &l.set).collect();
         let least = self.shapes.max_len / chunk;
         let mut saved = self.saved.borrow_mut();
-        Ok(saved.keep_on_host(chunk, shapes.into(), bytes, least, &of)? * chunk)
+        Ok(saved.keep_on_host(chunk, shapes, bytes, least, &of)? * chunk)
     }
 
     /// Keep the prompt just read into `lane` ([`Self::keep_sequences`]).
     fn save(&self, lane: usize) {
-        let [mut a, mut b] = [0, 1].map(|s| self.stages[s].lanes[lane].kept.borrow_mut());
-        let mut of = [
-            (&self.stages[0].lanes[lane].set, &mut *a),
-            (&self.stages[1].lanes[lane].set, &mut *b),
-        ];
+        let lanes = || self.stages.iter().map(|s| &s.lanes[lane]);
+        let mut kept: Vec<_> = lanes().map(|l| l.kept.borrow_mut()).collect();
+        let of = lanes().zip(&mut kept).map(|(l, k)| (&l.set, &mut **k));
+        let mut of: Vec<_> = of.collect();
         let history = self.sequences[lane].history.lock().unwrap();
         self.saved.borrow_mut().save(&history, &mut of);
     }
@@ -771,15 +795,15 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let mut history = self.sequences[slot].history.lock().unwrap();
         let live = std::mem::take(&mut *history);
         let live = live.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let [mut a, mut b] = [0, 1].map(|s| self.stages[s].lanes[slot].kept.borrow_mut());
-        let mut of = [
-            (&self.stages[0].lanes[slot].set, &mut *a),
-            (&self.stages[1].lanes[slot].set, &mut *b),
-        ];
-        let loaded = saved.load(prompt, common, live, &mut of);
+        let lanes = || self.stages.iter().map(|s| &s.lanes[slot]);
+        let mut kept: Vec<_> = lanes().map(|l| l.kept.borrow_mut()).collect();
+        let loaded = {
+            let of = lanes().zip(&mut kept).map(|(l, k)| (&l.set, &mut **k));
+            saved.load(prompt, common, live, &mut of.collect::<Vec<_>>())
+        };
         match loaded {
             Ok(at) => *history = prompt[..at].to_vec(),
-            Err(_) => [a, b].iter_mut().for_each(|k| k.forget()),
+            Err(_) => kept.iter_mut().for_each(|k| k.forget()),
         }
         loaded
     }
@@ -795,7 +819,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         self.prefill_slot(0, tokens, start, pick)
     }
 
-    /// [`Self::prefill_on`] into `slot`. A pass of the sequence it held that is between the stages is
+    /// [`Self::prefill_on`] into `slot`. A pass of the sequence it held that is between two stages is
     /// dropped: nobody waits for it.
     pub fn prefill_slot(
         &self,
@@ -811,7 +835,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     }
 
     /// [`Self::prefill_slot`] as long as `go_on` says so, which is asked before each chunk enters the first
-    /// stage. Once it does not, those begun go through both, and what was read is kept as a prompt of so
+    /// stage. Once it does not, those begun go through them all, and what was read is kept as a prompt of so
     /// many tokens is: a later one goes on from it.
     pub fn prefill_while(
         &self,
@@ -927,7 +951,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         self.choose(0, Key::Step(self.shapes.step_len(position)), sampler, draws)
     }
 
-    /// A round: the guesses after `fed`, the token at `position`, then `fed` and they through both
+    /// A round: the guesses after `fed`, the token at `position`, then `fed` and they through the
     /// stages at once, and `sampler`'s token after each up to the first that is not the guess: at least
     /// one, the last of them not fed yet. `None` where the cache has no room for one, or the last pass
     /// left nothing to guess from.
@@ -979,7 +1003,9 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let inputs = vec![Some(InputPayload::Bits(chosen)), one(start), one(last)];
         let which: Vec<usize> = (0..t - 1).collect();
         let key = Key::Guess(self.shapes.step_len(position + t - 1));
-        let out = self.slot([None, Some((lane, key, inputs, true))], &which, t0)?;
+        let mut passes = self.idle();
+        passes[self.stages.len() - 1] = Some((lane, key, inputs, true));
+        let out = self.slot(passes, &which, t0)?;
         let mut tokens = vec![fed];
         for guess in out.expect("the guesses") {
             tokens.push(token(vec![guess])?);
@@ -1052,7 +1078,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
     }
 
-    /// `tokens` from `position` through both stages at once, the tokens of the round before it that are
+    /// `tokens` from `position` through the stages at once, the tokens of the round before it that are
     /// kept settled first; the last stage's output `which`: 0 its logits, 1 its greedy tokens.
     fn pass(
         &self,
@@ -1062,15 +1088,37 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
     ) -> Result<Vec<OutputPayload>, GenerateError> {
         let t0 = Instant::now();
         let (entered, first) = self.enter(0, tokens.to_vec(), position)?;
-        self.slot([Some(first), None], &[], t0)?;
-        let t0 = Instant::now();
-        let out = self.slot([None, Some(self.second(&entered))], &[which], t0)?;
-        self.arrive(&entered);
+        self.through(&entered, first, &[which], t0)
+    }
+
+    /// The pass that `entered` through every stage in turn, the first running `first`: the last one's
+    /// outputs `which`.
+    fn through(
+        &self,
+        entered: &Entered,
+        first: Pass,
+        which: &[usize],
+        mut began: Instant,
+    ) -> Result<Vec<OutputPayload>, GenerateError> {
+        let mut first = Some(first);
+        let mut out = None;
+        for s in 0..self.stages.len() {
+            let mut passes = self.idle();
+            passes[s] = Some(first.take().unwrap_or_else(|| self.later(entered, s)));
+            out = self.slot(passes, which, began)?;
+            began = Instant::now();
+        }
+        self.arrive(entered);
         out.ok_or_else(|| GenerateError::Refused("a pass without the last stage's output".into()))
     }
 
+    /// No stage's pass.
+    fn idle(&self) -> Vec<Option<Pass>> {
+        self.stages.iter().map(|_| None).collect()
+    }
+
     /// What the first stage runs of a round of `tokens` in `lane` from `position` ([`Self::pass`]), or
-    /// of a step of one. Until the second stage has run ([`Self::arrive`]) nothing is known of the
+    /// of a step of one. Until the last stage has run ([`Self::arrive`]) nothing is known of the
     /// caches; an error leaves it so.
     fn enter(
         &self,
@@ -1114,17 +1162,18 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             kept,
         };
         let key = self.key_of(&entered);
-        Ok((entered, (lane, key, first, false)))
+        Ok((entered, (lane, key, first, self.stages.len() == 1)))
     }
 
-    /// What the second stage runs of the pass that `entered`.
-    fn second(&self, entered: &Entered) -> Pass {
+    /// What stage `s`, not the first, runs of the pass that `entered`.
+    fn later(&self, entered: &Entered, s: usize) -> Pass {
         let mut inputs = vec![None, one(entered.position)];
         inputs.extend(entered.kept.map(one));
-        (entered.lane, self.key_of(entered), inputs, true)
+        let last = s + 1 == self.stages.len();
+        (entered.lane, self.key_of(entered), inputs, last)
     }
 
-    /// Both stages have run the pass that `entered`.
+    /// Every stage has run the pass that `entered`.
     fn arrive(&self, entered: &Entered) {
         let (sequence, at) = (&self.sequences[entered.lane], entered.position);
         sequence.pending.set(entered.kept.map(|_| at));
@@ -1140,7 +1189,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         }
     }
 
-    /// Before a step at `position` in `lane`: the pending round's tokens before it settled on both cards.
+    /// Before a step at `position` in `lane`: the pending round's tokens before it settled on every card.
     fn settle(&self, lane: usize, position: usize) -> Result<(), GenerateError> {
         let sequence = &self.sequences[lane];
         let kept = sequence.kept_before(position, self.guesses() + 1)?;
@@ -1158,15 +1207,15 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         self.sequences.len()
     }
 
-    /// Whether `slot`'s pass is between the two stages.
+    /// Whether `slot`'s pass is between two stages.
     pub fn is_under_way(&self, slot: usize) -> bool {
-        self.under_way
-            .borrow()
-            .as_ref()
-            .is_some_and(|e| e.lane == slot)
+        let under_way = self.under_way.borrow();
+        let found = under_way.iter().flatten().any(|e| e.lane == slot);
+        found
     }
 
-    /// One slot's pass through the second stage, and another's through the first beside it. `fed[s]`
+    /// Each pass under way through its next stage, and beside them another slot's through the first.
+    /// `fed[s]`
     /// is slot `s`'s token and its position, `None` for a slot that is idle; `picks[s]` chooses for it.
     /// The tokens after it, for the slot whose pass ended: at least one, all but the last of them fed.
     /// None for the others, which are fed the same again until theirs has.
@@ -1188,11 +1237,15 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         }
         // A pass whose request has left ends here; its slot is written again before it is used.
         let same = |e: &Entered| fed[e.lane] == Some((e.tokens[0], e.position));
-        let ends = self.under_way.borrow_mut().take().filter(same);
-        let ending = ends.as_ref().map(|e| e.lane);
+        let mut under_way = std::mem::take(&mut *self.under_way.borrow_mut());
+        // An error leaves nothing under way.
+        *self.under_way.borrow_mut() = under_way.iter().map(|_| None).collect();
+        under_way
+            .iter_mut()
+            .for_each(|e| *e = e.take().filter(same));
         let from = self.entered.get() + 1;
         let next = (from..from + slots).map(|s| s % slots);
-        let next = next.filter(|&s| Some(s) != ending);
+        let next = next.filter(|&s| !under_way.iter().flatten().any(|e| e.lane == s));
         let begins = next.filter_map(|s| fed[s].map(|f| (s, f))).next();
         let mut first = None;
         let mut entered = None;
@@ -1209,19 +1262,27 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             (entered, first) = (Some(e), Some(pass));
             self.entered.set(slot);
         }
-        let mut pick = ending.and_then(|s| picks[s].take());
+        // By the stage each runs now; the last one's ends.
+        let mut running = vec![entered];
+        running.append(&mut under_way);
+        let last = running.len() - 1;
+        let mut pick = running[last].as_ref().and_then(|e| picks[e.lane].take());
         let which = usize::from(!pick.as_ref().is_some_and(|(sampler, _)| sampler.draws()));
-        let second = ends.as_ref().map(|e| self.second(e));
+        let mut passes = vec![first];
+        for (s, e) in running.iter().enumerate().skip(1) {
+            passes.push(e.as_ref().map(|e| self.later(e, s)));
+        }
         let mut out = vec![Vec::new(); slots];
-        if first.is_none() && second.is_none() {
+        if passes.iter().all(Option::is_none) {
             return Ok(out);
         }
-        let read = self.slot([first, second], &[which], Instant::now())?;
-        if let (Some(e), Some(read), Some((sampler, draws))) = (&ends, read, pick.as_mut()) {
+        let read = self.slot(passes, &[which], Instant::now())?;
+        let ended = running.pop().expect("a stage");
+        if let (Some(e), Some(read), Some((sampler, draws))) = (&ended, read, pick.as_mut()) {
             self.arrive(e);
             out[e.lane] = self.chosen(e.lane, &e.tokens, read, sampler, draws)?;
         }
-        *self.under_way.borrow_mut() = entered;
+        *self.under_way.borrow_mut() = running;
         Ok(out)
     }
 
@@ -1233,7 +1294,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         sampler: &Sampler,
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        let trace = self.stages[1].lanes[lane]
+        let trace = self.last().lanes[lane]
             .set
             .get(key)
             .ok_or_else(|| GenerateError::Refused(format!("no trace of {key:?}")))?;
@@ -1257,7 +1318,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let of = sequence.seen.get().zip(sequence.chose.get());
         let of = of.and_then(|((first, rows), key)| {
             let row = position.checked_sub(first).filter(|&r| r < rows)?;
-            Some((self.stages[1].lanes[slot].set.get(key)?, [row, rows]))
+            Some((self.last().lanes[slot].set.get(key)?, [row, rows]))
         });
         let (trace, row) = of.ok_or_else(|| {
             GenerateError::Refused(format!(
@@ -1299,7 +1360,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(out)
     }
 
-    /// `tokens` from position `start` on ([`Self::prefill_on`]) through both stages, as [`Schedule`]
+    /// `tokens` from position `start` on ([`Self::prefill_on`]) through the stages, as [`Schedule`]
     /// orders their chunks: outputs `which` of the last chunk's last stage. `plan`: a gate's schedule
     /// instead.
     fn prompt(
@@ -1334,10 +1395,12 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
             whole
         };
         let prompt = &whole[..];
-        self.under_way.borrow_mut().take_if(|e| e.lane == lane);
+        for e in self.under_way.borrow_mut().iter_mut() {
+            e.take_if(|e| e.lane == lane);
+        }
         // The running state is put back where it was at `start`: nothing is pending there.
         self.sequences[lane].leave();
-        let guesses = self.guesses() > 0;
+        let (guesses, end) = (self.guesses() > 0, self.stages.len() - 1);
         self.stages[0].model.prefetch_host_rows(prompt);
         for stage in &self.stages {
             let mut kept = stage.lanes[lane].kept.borrow_mut();
@@ -1346,7 +1409,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         }
         let largest = self.shapes.largest_chunk();
         let chunks = schedule_from(start, tokens.len(), &self.shapes.chunks);
-        let plan = plan.unwrap_or_else(|| Schedule::new(&[0, 1], chunks.len()));
+        let cards: Vec<usize> = (0..self.stages.len()).collect();
+        let plan = plan.unwrap_or_else(|| Schedule::new(&cards, chunks.len()));
         self.times.borrow_mut().clear();
         let model = self.stages[0].model;
         // The chunk that enters the first stage in slot `i`, and the host's rows of it.
@@ -1360,8 +1424,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         let mut read = chunks.len();
         let out = std::thread::scope(|scope| {
             let mut out = None;
-            // Each chunk's rows are made while the slot before it runs: made between slots, both
-            // cards wait for them.
+            // Each chunk's rows are made while the slot before it runs: made between slots, every
+            // card waits for them.
             let mut ahead = enters(0).map(|v| scope.spawn(move || rows(v)));
             for (i, slot) in plan.slots.iter().enumerate() {
                 if read == chunks.len() && plan.begun(i) < read && !go_on() {
@@ -1373,7 +1437,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                         of.kept.borrow_mut().arrived(&of.set, end, true)?;
                     }
                 }
-                let slot = slot.map(|v| v.filter(|v| v.chunk < read));
+                let slot = slot.iter().map(|v| v.filter(|v| v.chunk < read));
+                let slot: Vec<Option<Visit>> = slot.collect();
                 if slot.iter().flatten().next().is_none() {
                     break;
                 }
@@ -1382,24 +1447,24 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
                     .take()
                     .and_then(|made| made.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
                 ahead = enters(i + 1).map(|v| scope.spawn(move || rows(v)));
-                let passes = slot.map(|v| {
+                let passes = slot.iter().map(|v| {
                     v.map(|v| {
                         let chunk = chunks[v.chunk];
                         let key = Key::Chunk {
                             c: chunk.c,
                             len: self.shapes.chunk_len(chunk),
                         };
-                        let reads = v.chunk + 1 == chunks.len() && v.stage == 1;
+                        let reads = v.chunk + 1 == chunks.len() && v.stage == end;
                         let rows = if v.stage == 0 { made.take() } else { None };
                         (
                             lane,
                             key,
-                            chunk_payloads(prompt, chunk, v.stage, rows, guesses),
+                            chunk_payloads(prompt, chunk, v.stage, rows, guesses && v.stage == end),
                             reads,
                         )
                     })
                 });
-                out = self.slot(passes, which, t0)?.or(out);
+                out = self.slot(passes.collect(), which, t0)?.or(out);
                 // Between two slots: the next runs each stage's next chunk over the state.
                 for v in slot.iter().flatten() {
                     let (of, chunk) = (&self.stages[v.stage].lanes[lane], chunks[v.chunk]);
@@ -1430,7 +1495,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         Ok(Prompted::All(out.expect("a prompt has a chunk")))
     }
 
-    /// One token through both stages in turn: outputs `which` of the last.
+    /// One token through the stages in turn: outputs `which` of the last.
     fn step(
         &self,
         token: i32,
@@ -1445,63 +1510,72 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B> + Sync> TracedPipeline<'m, M, B> 
         }
         let t0 = Instant::now();
         let (entered, first) = self.enter(0, vec![token], position)?;
-        self.slot([Some(first), None], &[], t0)?;
-        let t0 = Instant::now();
-        let out = self.slot([None, Some(self.second(&entered))], which, t0)?;
-        self.arrive(&entered);
+        let out = self.through(&entered, first, which, t0)?;
         if self.stages[0].model.host_rows() > 0 {
             self.sequences[0].history.lock().unwrap().push(token);
         }
-        Ok(out.expect("the last stage's output"))
+        Ok(out)
     }
 
-    /// One slot: each card's pass, if it has one, at once, then the first stage's streams sent to the
-    /// second's card. The outputs `which` of the pass that reads them. The host began on its inputs at
+    /// One slot: each card's pass, if it has one, at once, then each stage's streams sent to the
+    /// next one's card, all in one exchange. The outputs `which` of the pass that reads them. The host began on its inputs at
     /// `began`.
     fn slot(
         &self,
-        passes: [Option<Pass>; 2],
+        passes: Vec<Option<Pass>>,
         which: &[usize],
         began: Instant,
     ) -> Result<Option<Vec<OutputPayload>>, GenerateError> {
-        let mut slots = [None, None];
-        let mut sent = None;
+        let last = self.stages.len() - 1;
+        let mut slots = Vec::with_capacity(passes.len());
+        let mut hops = Vec::new();
         let mut reads = false;
         for (s, pass) in passes.into_iter().enumerate() {
             let Some((lane, key, inputs, read)) = pass else {
+                slots.push(None);
                 continue;
             };
             let trace = self.stages[s].trace(lane, key)?;
-            if s == 0 {
-                sent = Some((key, trace));
+            // A trace that is no pass sends nothing on: a round's guesses are the last stage's.
+            if s < last {
+                hops.push((s, key, trace));
             }
             reads |= read;
-            slots[s] = Some(Slot {
+            slots.push(Some(Slot {
                 trace,
                 inputs,
                 outputs: if read { which } else { &[] },
-            });
+            }));
         }
         let t0 = Instant::now();
-        let runs = run_slot(self.devices, slots)?;
+        let mut runs = run_slot(&self.devices, slots)?;
+        let of = |f: fn(&burn_tt::GenericTraceRun) -> Duration| {
+            let each = runs.iter().map(|r| r.as_ref().map_or(Duration::ZERO, f));
+            each.collect::<Vec<_>>()
+        };
         let mut time = SlotTime {
             host: t0 - began,
-            replay: [0, 1].map(|c| runs[c].as_ref().map(|r| r.replay)),
-            write: [0, 1].map(|c| runs[c].as_ref().map_or(Duration::ZERO, |r| r.write)),
-            read: [0, 1].map(|c| runs[c].as_ref().map_or(Duration::ZERO, |r| r.read)),
+            replay: runs.iter().map(|r| r.as_ref().map(|r| r.replay)).collect(),
+            write: of(|r| r.write),
+            read: of(|r| r.read),
             wall: t0.elapsed(),
             hop: Duration::ZERO,
-            kept: [Duration::ZERO; 2],
+            kept: vec![Duration::ZERO; self.stages.len()],
         };
-        if let Some((key, trace)) = sent {
+        if !hops.is_empty() {
             let t0 = Instant::now();
-            let into = self.stages[1].taken[&self.stages[0].rows_of(key)].clone();
-            send_into(&[trace.output_tensor(0)?], &[into])?;
+            let ends = hops.into_iter().map(|(s, key, trace)| {
+                let into = &self.stages[s + 1].taken[&self.stages[s].rows_of(key)];
+                Ok(([trace.output_tensor(0)?], [into.clone()]))
+            });
+            let ends: Vec<_> = ends.collect::<Result<_, GenerateError>>()?;
+            let sends: Vec<_> = ends.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+            send_into(&sends)?;
             time.hop = t0.elapsed();
         }
         self.times.borrow_mut().push(time);
-        let [_, last] = runs;
-        Ok(last.filter(|_| reads).map(|r| r.outputs))
+        let out = runs.pop().flatten();
+        Ok(out.filter(|_| reads).map(|r| r.outputs))
     }
 }
 
@@ -1525,7 +1599,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         Ok(stage)
     }
 
-    /// Stage `s` of two, captured on `device`, and where its build began if it is to be kept
+    /// Stage `s`, captured on `device`, and where its build began if it is to be kept
     /// ([`Stage::keep`]): as `TracedGenerator`'s build, every shape run eagerly
     /// first, so what the model keeps between calls is made before the captures.
     fn build(
@@ -1601,7 +1675,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
             let [start, last] = at.clone();
             match key {
                 Key::Chunk { len, .. } if follows => {
-                    model.chunk_before(enter, start, last, next.clone(), len, cache)
+                    let rows = rows.clone();
+                    model.chunk_before(enter, [start, last], next.clone(), rows, len, cache)
                 }
                 // Its second place is the tokens kept of the round before.
                 Key::Round(len) => model.round_from(enter, start, last, rows.clone(), len, cache),
@@ -1899,10 +1974,10 @@ mod tests {
         assert_eq!(
             s.slots,
             [
-                [visit(0, 0), None],
-                [visit(1, 0), visit(0, 1)],
-                [visit(2, 0), visit(1, 1)],
-                [None, visit(2, 1)],
+                vec![visit(0, 0), None],
+                vec![visit(1, 0), visit(0, 1)],
+                vec![visit(2, 0), visit(1, 1)],
+                vec![None, visit(2, 1)],
             ]
         );
         assert_eq!(Schedule::new(QWEN4, 16).slots.len(), 17);
@@ -1916,7 +1991,37 @@ mod tests {
         assert_eq!(first, [0, 1, 2, 3, 5, 6, 7, 8]);
     }
 
-    /// Every list of up to seven stages, for a few chunk counts, passes the check.
+    /// Four stages on four cards: a chunk is a slot behind the one before it on every card, and each
+    /// card but the first starts as many slots late as there are stages before it.
+    #[test]
+    fn four_stages_overlap_by_three_chunks() {
+        let s = Schedule::new(&[0, 1, 2, 3], 5);
+        assert_eq!(s.slots.len(), 5 + 3);
+        for (k, slot) in s.slots.iter().enumerate() {
+            for (stage, v) in slot.iter().enumerate() {
+                let chunk = k.checked_sub(stage).filter(|&c| c < 5);
+                assert_eq!(*v, chunk.and_then(|c| visit(c, stage)), "slot {k}");
+            }
+        }
+        assert_eq!(Schedule::new(&[0], 5).slots.len(), 5);
+    }
+
+    /// Every list of up to five stages on up to four cards, looped ones and cards of no stage
+    /// included.
+    #[test]
+    fn every_schedule_over_more_cards_is_sound() {
+        for n in 1..=5u32 {
+            for code in 0..4usize.pow(n) {
+                let cards: Vec<usize> = (0..n).map(|i| code / 4usize.pow(i) % 4).collect();
+                for chunks in [1, 2, 7] {
+                    let s = Schedule::new(&cards, chunks);
+                    assert_eq!(s.check(chunks), Ok(()), "{cards:?}, {chunks} chunks");
+                }
+            }
+        }
+    }
+
+    /// Every list of up to seven stages on two cards, for a few chunk counts, passes the check.
     #[test]
     fn every_schedule_made_is_sound() {
         for n in 1..=7u32 {
@@ -1945,12 +2050,12 @@ mod tests {
     /// changing places with what is there, is refused.
     #[test]
     fn a_visit_moved_by_one_slot_is_refused() {
-        for cards in [QWEN4, LOOPED] {
+        for cards in [QWEN4, LOOPED, &[0, 1, 2], &[0, 1, 2, 3]] {
             let chunks = 5;
             let good = Schedule::new(cards, chunks);
             let (mut moved, mut kept) = (0, Vec::new());
             for k in 0..good.slots.len() - 1 {
-                for card in 0..2 {
+                for card in 0..good.slots[k].len() {
                     if good.slots[k][card] == good.slots[k + 1][card] {
                         continue;
                     }
@@ -1964,10 +2069,10 @@ mod tests {
                     }
                 }
             }
-            // Two stages leave no slack at all. The looped model has idle slots a visit can move
+            // A stage a card leaves no slack at all. The looped model has idle slots a visit can move
             // into and still follow its input and its state.
             assert!(moved > 0);
-            if cards == QWEN4 {
+            if cards != LOOPED {
                 assert!(kept.is_empty(), "{kept:?}");
             }
         }
@@ -1992,7 +2097,7 @@ mod tests {
         // Chunk 0's second stage held back while chunk 1's first overwrites its input.
         assert_eq!(
             faults(&|s| {
-                s.slots.insert(2, [None, visit(0, 1)]);
+                s.slots.insert(2, vec![None, visit(0, 1)]);
                 s.slots[1][1] = None;
             }),
             Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
@@ -2003,7 +2108,7 @@ mod tests {
                 s.slots[2][1] = visit(1, 1);
                 s.slots[1][1] = None;
                 s.slots[3][1] = visit(0, 1);
-                s.slots.push([None, visit(2, 1)]);
+                s.slots.push(vec![None, visit(2, 1)]);
             }),
             Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
         );

@@ -3002,7 +3002,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
             let runs = Stats::of(runs.collect::<Vec<f64>>());
             let slots = g.slot_times();
             for (i, s) in slots.iter().enumerate() {
-                let [a, b] = s.replay.map(|r| r.map_or(0.0, ms));
+                let [a, b] = [0, 1].map(|c| s.replay[c].map_or(0.0, ms));
                 eprintln!(
                     "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
                      overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms, host before it \
@@ -3035,7 +3035,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
                 ("host between slots", slots.iter().map(|s| ms(s.host)).sum()),
                 (
                     "state kept",
-                    slots.iter().flat_map(|s| s.kept).map(ms).sum(),
+                    slots.iter().flat_map(|s| &s.kept).map(|d| ms(*d)).sum(),
                 ),
             ] {
                 let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
@@ -3050,7 +3050,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
             let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
             let slots = g.slot_times();
             for two in slots[slots.len() - 2 * 31..].chunks(2) {
-                (0..2).for_each(|c| phases[c].push(two[c]));
+                (0..2).for_each(|c| phases[c].push(two[c].clone()));
             }
             if i == 0 {
                 eprintln!("tokens: {:?}", run.tokens);
