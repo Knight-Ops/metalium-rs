@@ -357,6 +357,10 @@ fn run(args: Args) -> Result<(), Failed> {
     if let Some(weights) = model.dir().parent() {
         burn_tt::snapshot::on_by_default(&weights.join(".trace-snapshots"));
     }
+    let held = service::in_use(&args.config.layout.cards);
+    if !held.is_empty() {
+        return Err(held.join("\nerror: ").into());
+    }
     serve(args, text, open, stop).map_err(Failed::Cards)
 }
 

@@ -138,7 +138,7 @@ cards open can leave them needing a reset.
 
 **A lost card** ends the server with status 1, after every request it holds has failed. The cards then have to be reset,
 all of them in one call, before another server can be sure to start: the unit above does it. Status 2 is a server that
-ended before it opened a card.
+ended before it opened a card, one that another process uses among the reasons.
 
 ## Several models behind one address
 

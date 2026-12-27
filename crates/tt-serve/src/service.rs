@@ -115,10 +115,24 @@ pub fn missing(weights: &Path, cards: &[u16], bind: SocketAddr) -> Vec<String> {
             ));
         }
     }
+    out.extend(in_use(cards));
     if let Err(e) = TcpListener::bind(bind) {
         out.push(format!("{bind} cannot be listened on: {e}"));
     }
     out
+}
+
+/// Those of `cards` that another process holds, each in a sentence. Asked before any is opened: a server
+/// that opened one and failed has the cards reset after it ([`NOT_STARTED`]), and these are another's.
+pub fn in_use(cards: &[u16]) -> Vec<String> {
+    let held = |c: &&u16| {
+        // What cannot be opened or asked is told by the load, by name.
+        let lock = tt_kmd::Kmd::open(**c).and_then(|card| card.lock_card());
+        matches!(lock, Ok(false))
+    };
+    let held = cards.iter().filter(held);
+    held.map(|c| format!("card {c} is in use by another process"))
+        .collect()
 }
 
 /// What of a checkpoint's weights is not in `dir`: files are named `..-00001-of-00012.safetensors`.

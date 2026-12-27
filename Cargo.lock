@@ -5380,6 +5380,7 @@ dependencies = [
  "toml",
  "tower",
  "tt-isa",
+ "tt-kmd",
  "tt-models",
 ]
 
