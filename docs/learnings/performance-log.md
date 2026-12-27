@@ -16,7 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
-| [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB); no mix with BFP2 does |
+| [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB) and takes 5% off a decode step; no mix with BFP2 passes |
 | [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
 | [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
 | [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
@@ -393,7 +393,18 @@ prompt set of 232 positions, and 16 held-out texts without their first position.
 - **On card 0**, stored and run as the performance contract does (BF16 activations into products, BF16 cache, traced), that mix has
   top-1 99.14%, top-5 100% and PCC 0.99608 (least 0.9812) on the prompt set: `step475_quantized_checkpoint`, `1798323231`, 237 s.
   The host's F32 score of the same file was 99.14%, 100% and 0.99609.
-- **Not measured:** what the mix does to the speed of a token.
+- **On a token's time** the mix saves about 5%. Card 0, performance contract, 512-position cache, `traced_generation_stream_ceiling`
+  (medians of 9; `TT_GEN_CHECKPOINT` for the mix), in the order BFP8, mix, mix, BFP8 on 2026-12-27; whether card 1 was busy was not
+  recorded:
+
+  | ms | BFP8 (`1798331134`, `1798334083`) | 72 / 24 / 0 (`1798331734`, `1798332906`) | |
+  |---|--:|--:|--:|
+  | decode step after 32 tokens | 7.510, 7.499 | **7.101, 7.085** | -5.5% |
+  | decode step after 256 | 8.271, 8.249 | **7.854, 7.850** | -4.9% |
+  | prefill of 32 | 23.10, 22.17 | 22.77, 22.16 | within the runs' spread |
+  | prefill of 256 | 44.64, 43.64 | 43.85, 42.83 | within the runs' spread |
+
+  The matrices are 14% smaller, so only part of a step follows their bytes; the rest is small ops and barriers.
 
 ## SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add (2026-12-26, cards 0 and 1)
 
