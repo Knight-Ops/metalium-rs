@@ -10,10 +10,11 @@ use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenera
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
 use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
+use tt_models::parallel::RingLink;
 use tt_models::pipeline::TracedPipeline;
 use tt_models::quant::Format;
 use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
@@ -743,7 +744,7 @@ pub fn with_slots<R>(
         &weights,
         &card_storage(),
         &devices,
-        std::sync::Arc::new(Ethernet),
+        std::sync::Arc::new(RingLink),
     );
     let model = match config.guess {
         None => model,

@@ -66,17 +66,10 @@ Built: [Mesh groups](../guide/multi-card.md#mesh-groups-a-device-a-card). What l
 
 ### Step 3: Shared sharding and N-stage pipeline abstractions
 
-New file: `crates/tt-models/src/parallel.rs`. Modified: [pipeline.rs](../../crates/tt-models/src/pipeline.rs),
-[sharded.rs](../../crates/tt-models/src/glimmer/sharded.rs).
+Files: [parallel.rs](../../crates/tt-models/src/parallel.rs), [pipeline.rs](../../crates/tt-models/src/pipeline.rs).
 
-1. **Create `crates/tt-models/src/parallel.rs`:**
-   - Move `Link<B>`, `SameDevice`, and `Echo` out of [sharded.rs](../../crates/tt-models/src/glimmer/sharded.rs) and
-     re-export them from `glimmer::sharded` during migration.
-   - Add `RingLink` backed by `mesh_group::all_gather` over the shards' cards.
-   - Define `ShardSpec { rank: usize, world: usize }` and
-     `StageSpec { stage: usize, stages: usize, layers: Range<usize> }`.
-   - Helper `partition_layers(total_layers, weights_per_stage, stages) -> Vec<Range<usize>>`: balances stages by
-     estimated time (accounting for embeddings on stage 0 and `lm_head` + MTP on the last stage), not bare `layers / S`.
+1. **Shared parts.** Built: [Shards and stages](../guide/multi-card.md#shards-and-stages). `partition_layers` is not
+   used yet: Qwen4 is still cut in two halves by layer count, until its layers' and ends' times are measured.
 2. **Hybrid `TP x PP`.** `Schedule` and `TracedPipeline` take any number of stages of one card
    ([Layer pipeline](../guide/multi-card.md#layer-pipeline)). For stages in shards:
    - A stage owns a `tp`-wide slice of cards, its traces `GroupStateTraces` of those, a slot one `run_groups`.

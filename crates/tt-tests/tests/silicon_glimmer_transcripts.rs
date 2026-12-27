@@ -14,8 +14,9 @@ use tt_models::generate::{Draws, Sampler};
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::traced::{card_storage, Plan, Traced, FIDELITY};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
+use tt_models::parallel::RingLink;
 use tt_serve::models::{with_slots, EngineConfig, Model};
 use tt_serve::slots::{Pick, SlotDecoder};
 use tt_serve::text::Text;
@@ -243,7 +244,7 @@ fn glimmer_drafts_its_transcripts() {
         let depth = MUSE_GLIMMER_1_5.layers;
         let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
         let storage = card_storage();
-        let link = std::sync::Arc::new(Ethernet);
+        let link = std::sync::Arc::new(RingLink);
         let model = ShardedGlimmer::<burn_tt::Tt>::new(
             &MUSE_GLIMMER_1_5,
             depth,

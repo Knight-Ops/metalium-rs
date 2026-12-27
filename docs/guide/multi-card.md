@@ -134,9 +134,20 @@ what its cards do not make. Every other stage numbers its shards backwards, so t
 its neighbour: two shards by two stages are cards 0 and 1, then 3 and 2. More than two stages of several shards, or
 three shards or more by several stages, have hops that are not between neighbours, and are refused.
 
-**Two shards.** `ShardedGlimmer` (`crates/tt-models/src/glimmer/`) holds one shard a device and calls a `Link` for each
-sum of parts. The link is the cards' Ethernet; `SameDevice` and `Echo` run the same code on one device, for tests. It
-suits a model whose split the engine has no forms for.
+### Shards and stages
+
+`tt_models::parallel` has what a model dealt over cards needs, whichever model it is:
+
+- **`Link`**: every shard gets every shard's part of a sum or a row, in shard order. `RingLink` is the cards' Ethernet,
+  for any number of shards that are each a neighbour of the one before; `SameDevice` and `Echo` run the same code on one
+  device, for tests and for timing one shard's work.
+- **`ShardSpec`** gives a shard its equal share of a width; **`StageSpec`** a stage its layers and whether the
+  embedding and the head are there. **`partition_layers`** cuts layers into stages so that the slowest is as fast as can
+  be, from what each layer and each end takes.
+- **`StateTraces`**: traces over one cache, on one card or on each shard's.
+
+`ShardedGlimmer` (`crates/tt-models/src/glimmer/`) is a model written this way: one shard a device, a `Link` for each
+sum of parts. It suits a model whose split the engine has no forms for.
 
 ## Layer pipeline
 

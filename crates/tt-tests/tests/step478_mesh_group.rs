@@ -3,6 +3,8 @@
 //!
 //! * the all-reduce over their Ethernet is the host-staged one bit for bit, over all four and over
 //!   two that leave card 0 out;
+//! * a model's shards get each other's parts bit for bit over their link
+//!   (`tt_models::parallel::RingLink`), four of them or two that leave card 0 out;
 //! * two shards hand their results to the next stage's in one exchange, across the ring's joins as
 //!   `LayoutSpec` numbers them;
 //! * a step of all four cards that gathers and updates each card's state replays, its inputs new
@@ -24,6 +26,7 @@ use burn_tt::mesh_group::{
 use burn_tt::{
     InputPayload, LayoutSpec, TileChoice, TracedInference, TtBackend, TtDevice, TtTensor,
 };
+use tt_models::parallel::{Link, RingLink};
 use tt_tests::burn_device::{with_mesh_group, Config};
 
 const N: usize = 4;
@@ -90,6 +93,27 @@ fn an_all_reduce_over_ethernet_is_the_host_staged_one() {
                 let host = all_reduce_with(&HostStaged, parts.clone(), op).unwrap();
                 for (r, (a, b)) in over.iter().zip(&host).enumerate() {
                     assert_eq!(read(a), read(b), "{op:?} over {ranks:?}, rank {r}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn shards_get_each_other_s_parts_in_shard_order() {
+    four(|d| {
+        for shards in [d, &[d[3], d[2]]] {
+            let v = |r: usize| values(30 + r as u64, 40 * 64);
+            let part = |(r, d): (usize, &TtDevice)| on(v(r), [40, 64], d).unsqueeze::<3>();
+            let parts = shards.iter().enumerate().map(part).collect();
+            let got = Link::<TtBackend>::all(&RingLink, parts);
+            assert_eq!(got.len(), shards.len());
+            for (c, of) in got.into_iter().enumerate() {
+                assert_eq!(of.len(), shards.len());
+                for (r, t) in of.into_iter().enumerate() {
+                    assert_eq!(t.device(), shards[c], "shard {r}'s part on shard {c}");
+                    let t = native(&t.squeeze_dim::<2>(0));
+                    assert_eq!(read(&t), bits(&v(r)), "shard {r}'s part on shard {c}");
                 }
             }
         }
