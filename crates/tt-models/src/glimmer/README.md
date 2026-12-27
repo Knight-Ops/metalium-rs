@@ -46,7 +46,9 @@ parts cross over Ethernet and are summed in F32 in shard order on both cards, so
 work alone; its results are not the model's.
 
 **Formats** (`card_storage`): BFP8 matrices, a BF16 table, BF16 activations into the products, BF16 keys and values,
-the stream and all sums in F32. The products run at **HiFi2** (`traced::FIDELITY`), which takes all of a BFP8 weight
+the stream and all sums in F32. The parts that cross between the cards are BFP8 in a chunk of 960 (`Storage::parts`; `None`
+sends them as the activations are), whose products pack them so as they are made (`burn_tt::packs_bfp8`), and BF16 in a chunk of 128,
+a step, a round and the draft. The products run at **HiFi2** (`traced::FIDELITY`), which takes all of a BFP8 weight
 and all but the last bit of a BF16 activation. There is no reference-contract form on the cards: in F32 the model fits
 nowhere.
 
@@ -162,8 +164,8 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `TT_GEN_CHUNK_RUNS` replays the chunk that many more times, so that a profile times all its ops (45 does).
 
 **Performance:** a round for four users takes 81.4 ms and gives each 3.66 tokens over eight replies (2.3 to 2.4 in prose);
-a step without guesses takes 57.1. A chunk of 960 takes 313 ms at 8,192 positions; a prompt that fills 262,144 positions
-is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`). Two cards, performance contract
+a step without guesses takes 57.1. A chunk of 960 takes 278 ms at 8,192 positions; a prompt that fills 262,144 positions
+is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`, before the chunk's later speed work). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
 
 ## Limits
@@ -173,7 +175,7 @@ is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`). Two cards, 
   about 3.5 GB. A longer context means fewer slots.
 - Agreement with the base model is measured up to 32,736 tokens: over the last 96, a step each, top-1 97.9%, top-5 100%,
   PCC 0.9997, no worse than after the text's last 1,920 tokens alone (`silicon_glimmer_agreement`, `1798154124`, before
-  the drafter and the later speed work). Past the window, four layers are held to burn-flex; at 262,028 tokens only
-  recalled facts are checked. The reference is the F32 model on the host, some 5 hours for those tokens.
+  the drafter and the later speed work), and to 7,776 tokens as the model now runs: 99.0%, 100%, 0.9995 (`1798374110`).
+  Past the window, four layers are held to burn-flex; at 262,028 tokens only recalled facts are checked. The reference is the F32 model on the host, some 5 hours for those tokens.
 - The weights are read to their end even when the server is stopped while loading them.
 - Open work: [roadmap](../../../../docs/plans/roadmap.md).

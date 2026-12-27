@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
+| [A chunk's parts cross between the cards in BFP8](#a-chunks-parts-cross-between-the-cards-in-bfp8-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk of 960 305.7 -> 277.6 ms, a round unchanged; agreement floors held |
 | [A weight stream's sender does not wait for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1) | 2026-12-27 | `gate\|up` 1,378 -> 1,282 us, `down` 824 -> 738, bit for bit; Muse Glimmer's chunk of 960 314.7 -> 305.6 ms |
 | [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
 | [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB) and takes 5% off a decode step; no mix with BFP2 passes |
@@ -396,6 +397,34 @@ interleaved; medians of the three. Before: `1798347787`, `1798347892`, `17983479
 
 A plain entry of one request costs 7-10 cycles (5-7 ns) more, in every run. The code it runs lost a branch and gained
 nothing, so where the code now lies in the instruction cache is the likely cause; that was not tested. No model was timed.
+
+## A chunk's parts cross between the cards in BFP8 (2026-12-27, cards 0 and 1)
+
+Performance contract. Two tensor-parallel shards each make a part of `o`'s and `down`'s result, two exchanges a layer. In a chunk of 960
+rows of Muse Glimmer 1.5 the parts were BF16; now the streamed product packs them as BFP8, they cross so, and `sum_norm_add`
+reads them so. The sum and the stream stay F32. It is a field of the model's formats (`Storage::parts`), so the other arm is the same code with
+`None`.
+
+| 52 layers, four slots of 8,192, medians, ABAB | BFP8 (`1798362647`, `1798363562`) | BF16 (`1798363110`, `1798363727`) |
+|---|--:|--:|
+| a chunk of 960 rows (32 a run) | **277.2, 278.1 ms** (-9.2%) | 303.6, 307.7 ms |
+| a round of 8 tokens a slot, greedy (BF16 in both) | 78.44, 78.34 ms | 78.34, 78.32 ms |
+
+- **More than was predicted.** A screen of eight layers with shortened transfers, before anything was built, said 63.3 -> 60.8 ms (`1798352930`, `1798349410`;
+  `1798352765`, `1798353043`), 16-17 ms over 52 layers; the whole change gives 28. It also halves the parts' writes and reads in GDDR, which the
+  screen left whole. The gain was not split by op.
+- **Bits.** A product's BFP8 result is its F32 result converted, bit for bit (`step445_weight_stream`, `1798354145`); four layers give the same
+  logits with the products streamed and blocked (`step398_glimmer::a_chunk_s`, `1798363889`).
+- **Agreement** (`step398_glimmer::four_sequences`, `1798363889`, 116 positions after prompts read by the chunk of 960): a token a step top-1 100%,
+  top-5 100%, PCC mean 0.999685 (least 0.994070); eight at a time 100%, 100%, 0.999691 (least 0.994772).
+  With BF16 parts (`1798341710`) it was 99.14%, 100%, 0.999774 (least 0.995729) and 99.14%, 100%, 0.999797 (least 0.997757): the rounding costs
+  about 0.0001 of the mean correlation, and one top-1 token in 116 is no evidence either way.
+- **After a long text** (`silicon_glimmer_agreement`, `1798374110`; 7,776 tokens, 7,680 read by the chunk of 960 and the last
+  96 a step each, against the F32 model on the host): the steps, top-1 98.96%, top-5 100%, PCC mean 0.999465 (least 0.993544); the same steps after only the text's last
+  1,920 tokens 100%, 100%, 0.999695 (least 0.998237); the chunks' last rows, 8 positions, 100%, 100%, 0.999366 (least 0.998133). The
+  one top-1 miss is between two tokens 0.023 apart in the reference. BF16 parts were not run at this length.
+- **Gates.** 60 on card 0 (`1798367252`), 27 on both cards (`1798368846`), `step399` (`1798354245`).
+- **Not a round's.** Its products have one tile row, are not streamed and do not pack BFP8; a screen put the gain at ~1 of 78 ms.
 
 ## A weight stream's sender does not wait for its own results (2026-12-27, cards 0 and 1)
 
