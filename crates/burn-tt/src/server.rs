@@ -2575,6 +2575,23 @@ impl DramBuffers {
         }
     }
 
+    /// The newest buffer's number: what is made from here on has a greater one
+    /// ([`DramBuffers::free_since`]).
+    pub(crate) fn newest(&self) -> BufferId {
+        self.next
+    }
+
+    /// Free every buffer made after `newest` was the newest: what an op that failed had made.
+    pub(crate) fn free_since<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        newest: BufferId,
+    ) {
+        for id in newest + 1..=self.next {
+            self.free(s, id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn matmul<T: tt_device::Transport>(
         &mut self,
@@ -3950,10 +3967,9 @@ impl DramBuffers {
                 e.insert(s.route_plan(shape).map_err(TtError::from)?)
             }
         };
-        let pages = s.route_pages(&ti, plan).map_err(TtError::from)?;
-        let page_ids = match halves_at {
-            None => pages.page_ids,
-            Some(h) => {
+        let made = s.as_one_op(|s| {
+            let mut pages = s.route_pages(&ti, plan)?;
+            if let Some(h) = halves_at {
                 use tt_kernels::sfpu::ops::kind_sfpu;
                 let int = |v: usize| f32::from_bits(v as i32 as u32);
                 let op = |kind, scalar| tt_kernels::tensor::Eltwise {
@@ -3961,23 +3977,20 @@ impl DramBuffers {
                     scalar,
                     scalar2: 0.0,
                 };
-                let past = s
-                    .eltwise(op(kind_sfpu::INT_GE_S, int(h)), &pages.page_ids, None)
-                    .map_err(TtError::from)?;
-                let moved = s
-                    .eltwise(
-                        op(kind_sfpu::INT_ADD, 0.0),
-                        &pages.page_ids,
-                        Some(&past.retyped(Elem::I32).map_err(TtError::from)?),
-                    )
-                    .map_err(TtError::from)?;
-                s.free(past).map_err(TtError::from)?;
-                s.free(pages.page_ids).map_err(TtError::from)?;
-                moved
+                let past = s.eltwise(op(kind_sfpu::INT_GE_S, int(h)), &pages.page_ids, None)?;
+                let moved = s.eltwise(
+                    op(kind_sfpu::INT_ADD, 0.0),
+                    &pages.page_ids,
+                    Some(&past.retyped(Elem::I32)?),
+                )?;
+                s.free(past)?;
+                s.free(std::mem::replace(&mut pages.page_ids, moved))?;
             }
-        };
+            Ok(pages)
+        });
+        let pages = made.map_err(|e: tt_kernels::tensor::TensorError| TtError::from(e))?;
         Ok(vec![
-            self.insert(page_ids),
+            self.insert(pages.page_ids),
             self.insert(pages.page_rows),
             self.insert(pages.page_picks),
             self.insert(pages.slot_of),

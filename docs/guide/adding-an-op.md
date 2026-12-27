@@ -82,6 +82,13 @@ them unrepresentable or refuses them, and a new helper must do the same:
 Establish every piece of state the kernel uses. Silicon keeps configuration between programs and processes; the
 simulator starts clean, so a missing write passes there.
 
+### Nothing kept on failure
+
+Put `#[all_or_nothing]` on the public `Session` method: when it returns `Err`, whatever it allocated is freed, so a
+later step may fail with a plain `?`. On success its temporaries are still yours to free. An op over two cards undoes
+both (`TpEngine::each`): one card may refuse what the other has made. Add an op of several allocations to
+`step480_failed_ops_keep_nothing`, which refuses each of them in turn.
+
 ### Padding declared
 
 A tensor whose shape is not a multiple of 32 has padding in its last tiles: `Pad::Zero` or `Pad::Undefined`. A

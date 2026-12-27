@@ -1,0 +1,11 @@
+[package]
+name = "tt-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The attribute every GDDR op of `tt_kernels::session::Session` carries. No dependencies: it wraps
+# a body and reads nothing of it.
+[lib]
+proc-macro = true

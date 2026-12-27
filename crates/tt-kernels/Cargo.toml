@@ -13,5 +13,6 @@ tt-isa.workspace = true
 libm.workspace = true
 tt-device.workspace = true
 tt-layout.workspace = true
+tt-macros.workspace = true
 tt-kmd.workspace = true
 libc.workspace = true

@@ -5291,6 +5291,7 @@ dependencies = [
  "tt-isa",
  "tt-kmd",
  "tt-layout",
+ "tt-macros",
 ]
 
 [[package]]
@@ -5309,6 +5310,10 @@ dependencies = [
  "proptest",
  "tt-isa",
 ]
+
+[[package]]
+name = "tt-macros"
+version = "0.1.0"
 
 [[package]]
 name = "tt-mnist"

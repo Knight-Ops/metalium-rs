@@ -40,6 +40,7 @@ const SHIPPABLE: &[&str] = &[
     "tt-device",
     "tt-kmd",
     "tt-layout",
+    "tt-macros",
     "tt-kernels",
     "tt-firmware-images",
     "burn-tt",

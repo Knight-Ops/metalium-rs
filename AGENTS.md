@@ -12,6 +12,7 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
 - `tt-device` / `tt-kmd`: `Transport`, device discovery and access, and the silicon driver binding.
 - `tt-layout`: host tilize/detilize and format conversion.
 - `tt-kernels`: program builders, `Session`, GDDR tensors, L1 planning, caches, streaming, traces, mesh execution.
+- `tt-macros`: `#[all_or_nothing]`, for `Session` methods that allocate.
 - `tt-firmware`: RISC-V firmware, a separate workspace. `tt-firmware-images/build.rs` builds, validates and embeds it.
 - `burn-tt`: native Burn storage, operation routing, fusers and device server threads.
 - Dev-only: `tt-tests` (cross-crate gates and benches), `burn-tt-conformance` (Burn's own tests against `burn-tt`),
@@ -133,6 +134,8 @@ Burn routing is `OVERRIDDEN` in `xtask/src/gen_burn.rs`; an unsupported method n
 - **Declare buffers and semaphores through `tt_kernels::l1::Requirements`;** fixed regions are in `tt_isa::l1`. Preserve
   concurrent lifetimes, cache pins, trace holds and deferred frees. Establish program state explicitly and write whole
   mailbox descriptors: silicon retains state between programs and processes.
+- **A failed op keeps no GDDR.** A `DramTensor` frees nothing when dropped: a public `Session` method that allocates is
+  `#[all_or_nothing]`, and an op over several cards frees on each what any refused.
 - **Declare padding through `Pad`/`OpPadding`;** test ragged producers followed by reductions and matmul. Repairing a view
   must not alter its parent's padding claims.
 - **Two numeric contracts.** The bit-exact *reference* contract ([ADR 0006](docs/adr/0006-two-numeric-contracts-reference-and-performance.md))

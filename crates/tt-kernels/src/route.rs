@@ -22,6 +22,7 @@ use crate::sfpu::reduce::{Axis, ReduceOp};
 use crate::sfpu::scan::ScanOp;
 use crate::tensor::{BlockOperand, DramTensor, Elem, Eltwise, TensorError};
 use tt_device::Transport;
+use tt_macros::all_or_nothing;
 
 type Result<T> = std::result::Result<T, TensorError>;
 
@@ -221,6 +222,7 @@ impl<T: Transport> Session<T> {
     /// The constants a route table of `shape` reads ([`RoutePlan`]): index metadata uploaded once,
     /// independent of the ids. An upload is allowed in a capture (it is the host's, not the
     /// replay's), so a plan may be made where its first table is.
+    #[all_or_nothing]
     pub fn route_plan(&mut self, shape: RouteShape) -> Result<RoutePlan> {
         shape.check()?;
         let (t, k, e, w, p) = (
@@ -307,6 +309,7 @@ impl<T: Transport> Session<T> {
     /// A token's ids on the card must be distinct (a top-k's are): a token's two picks of one
     /// expert would share a slot. An id in `E..w` (`w` [`RouteShape::width`]) is taken as `E`; one
     /// past it stops the mover's pick with `DOMAIN`.
+    #[all_or_nothing]
     pub fn route_pages(&mut self, ids: &DramTensor, plan: &RoutePlan) -> Result<RoutePages> {
         let shape = plan.shape;
         ids.expect("a route table's ids", Elem::I32)?;

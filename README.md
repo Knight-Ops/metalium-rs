@@ -63,6 +63,7 @@ Never run silicon tests with plain `cargo test`. Details: [test tiers](docs/lear
 | [`tt-kmd`](crates/tt-kmd/README.md) | yes | The silicon `Transport`: `/dev/tenstorrent/N` through the tt-kmd driver |
 | [`tt-layout`](crates/tt-layout/README.md) | yes | Host tilize, detilize and format conversion |
 | [`tt-kernels`](crates/tt-kernels/README.md) | yes | Tensix kernels, `Session`, GDDR tensors, L1 planning, traces, mesh |
+| [`tt-macros`](crates/tt-macros/README.md) | yes | `#[all_or_nothing]`: a failed op frees what it allocated |
 | [`tt-firmware`](crates/tt-firmware/README.md) | embedded | Bare-metal `riscv32im` firmware, a separate workspace |
 | [`tt-firmware-images`](crates/tt-firmware-images/README.md) | yes | Builds, checks and embeds the firmware |
 | [`burn-tt`](crates/burn-tt/README.md) | yes | The Burn backend |

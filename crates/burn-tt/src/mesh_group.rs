@@ -456,7 +456,14 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let got = group.mesh.all_gather(members, &refs).map_err(mesh_err)?;
         // Outside a capture the sources may be freed right after; inside one the trace holds
         // them. Settled either way: the capture runs the exchange now.
-        group.mesh.settle().map_err(mesh_err)?;
+        if let Err(e) = group.mesh.settle() {
+            for (&c, of) in members.iter().zip(got) {
+                for t in of.into_iter().flatten() {
+                    let _ = group.mesh.card(c).free(t);
+                }
+            }
+            return Err(mesh_err(e));
+        }
         let mut out = Vec::with_capacity(got.len());
         for (&c, of) in members.iter().zip(got) {
             let b = group.buffers(c)?;

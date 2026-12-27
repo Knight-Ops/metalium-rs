@@ -23,6 +23,7 @@
 //! ([`Narrowing::Rounded`], [`Narrowing::RawPacker`], [`Widening::SrcRaw`]) so
 //! the probe can record what they do.
 use std::sync::Arc;
+use tt_macros::all_or_nothing;
 
 use tt_device::Transport;
 use tt_isa::{
@@ -590,12 +591,14 @@ const RESET_BUDGET: u64 = crate::session::RESET_BUDGET;
 impl<T: Transport> crate::session::Session<T> {
     /// Narrow resident F32 to physically packed IEEE binary16: ties-even,
     /// overflow and infinity to infinity, NaN to a quiet NaN, exact subnormals.
+    #[all_or_nothing]
     pub fn fp16_from_f32(&mut self, input: &DramTensor) -> Result<Fp16Tensor> {
         self.fp16_narrow(input, Narrowing::Integer)
     }
 
     /// The coprocessor's own FP32-to-FP16 conversions, for the T7 measurement:
     /// `Rounded` (SFPU rounds, packer encodes) or `RawPacker` (packer only).
+    #[all_or_nothing]
     pub fn fp16_from_f32_with(
         &mut self,
         input: &DramTensor,
@@ -625,12 +628,14 @@ impl<T: Transport> crate::session::Session<T> {
     }
 
     /// Widen packed binary16 to F32 exactly.
+    #[all_or_nothing]
     pub fn fp16_to_f32(&mut self, input: &Fp16Tensor) -> Result<DramTensor> {
         self.fp16_to_f32_with(input, Widening::Integer)
     }
 
     /// Widen through the chosen route; `SrcRaw` is the unpacker's reading, for
     /// the T7 measurement.
+    #[all_or_nothing]
     pub fn fp16_to_f32_with(
         &mut self,
         input: &Fp16Tensor,
@@ -649,6 +654,7 @@ impl<T: Transport> crate::session::Session<T> {
     }
 
     /// Upload binary16 storage bits without converting their values.
+    #[all_or_nothing]
     pub fn upload_fp16(&mut self, bits: &[u16], rows: usize, cols: usize) -> Result<Fp16Tensor> {
         Ok(Fp16Tensor::from_raw(self.upload_bf16(bits, rows, cols)?))
     }
@@ -659,6 +665,7 @@ impl<T: Transport> crate::session::Session<T> {
     }
 
     /// Bit-preserving gather of elements into a new matrix.
+    #[all_or_nothing]
     pub fn repack_fp16(
         &mut self,
         input: &Fp16Tensor,
@@ -673,11 +680,13 @@ impl<T: Transport> crate::session::Session<T> {
     }
 
     /// Positive-zero FP16 storage (`0x0000`).
+    #[all_or_nothing]
     pub fn zeros_fp16(&mut self, dims: [usize; 2]) -> Result<Fp16Tensor> {
         Ok(Fp16Tensor::from_raw(self.zeros_bf16(dims)?))
     }
 
     /// Copy raw FP16 storage bits through Tensix, with physically zero padding.
+    #[all_or_nothing]
     pub fn copy_fp16_xmov(&mut self, source: &Fp16Tensor) -> Result<Fp16Tensor> {
         Ok(Fp16Tensor::from_raw(self.copy_bf16_xmov(&source.as_raw())?))
     }

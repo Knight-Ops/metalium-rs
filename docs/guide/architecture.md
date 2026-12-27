@@ -47,6 +47,7 @@ tt-mnist   tt-models   tt-serve          applications
 | `tt-firmware` | The programs of the RISC-V cores, in a workspace of their own | Do arithmetic on tensors |
 | `tt-firmware-images` | Builds, checks and embeds those programs | |
 | `tt-kernels` | Every op's kernel, `Session`, planning, traces, meshes | Know about Burn |
+| `tt-macros` | The attribute that makes a failed op free what it allocated | Depend on anything |
 | `burn-tt` | Burn's operations over `tt-kernels` | Fall back to the host for arithmetic |
 | `tt-ttsim`, `tt-ttsim-sys` | The simulator's `Transport` | Reach a shipped crate |
 | `tt-dummy` | A `Transport` that executes nothing, for planning without a card | Reach a shipped crate |

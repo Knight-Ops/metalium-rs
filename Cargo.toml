@@ -7,6 +7,7 @@ members = [
     "crates/tt-device",
     "crates/tt-kmd",
     "crates/tt-layout",
+    "crates/tt-macros",
     "crates/tt-kernels",
     "crates/tt-firmware-images",
     "crates/burn-tt",
@@ -35,6 +36,7 @@ tt-ttsim = { path = "crates/tt-ttsim" }
 tt-device = { path = "crates/tt-device" }
 tt-kmd = { path = "crates/tt-kmd" }
 tt-layout = { path = "crates/tt-layout" }
+tt-macros = { path = "crates/tt-macros" }
 tt-kernels = { path = "crates/tt-kernels" }
 tt-firmware-images = { path = "crates/tt-firmware-images" }
 burn-tt = { path = "crates/burn-tt" }

@@ -34,6 +34,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use tt_macros::all_or_nothing;
 
 use tt_device::core_control::WaitError;
 use tt_device::tlb::WindowKind;
@@ -4961,7 +4962,7 @@ impl<T: Transport> Session<T> {
         let window = self.dev.alloc_window(WindowKind::TwoMib)?;
         let dram = self.dev.dram_grid(&window)?;
         self.dram = Some(DramState {
-            alloc: DramAlloc::new(&dram),
+            alloc: DramAlloc::new(&dram).for_ops(),
             dram,
             image: b_image,
             nc_image,
@@ -5039,6 +5040,67 @@ impl<T: Transport> Session<T> {
             .ok_or_else(|| TensorError::Shape("GDDR is not enabled on this session".into()))
     }
 
+    /// An op that allocates begins ([`all_or_nothing`], which every method that allocates
+    /// carries): where its own allocations start.
+    pub(crate) fn open_op(&mut self) -> Option<u64> {
+        self.dram.as_mut().map(|d| d.alloc.open_op())
+    }
+
+    /// The op [`Session::open_op`] gave `op` ends. Failed, everything it allocated and still holds
+    /// is freed, newest first, as [`Session::free`] frees: after what is queued and may still
+    /// touch it. What the session keeps for later ops ([`Session::keeps`]) stays.
+    pub(crate) fn close_op(&mut self, op: Option<u64>, failed: bool) {
+        let Some(from) = op else { return };
+        if failed {
+            let left = |s: &mut Self| s.dram.as_mut()?.alloc.unfreed_since(from);
+            while let Some(p) = left(self) {
+                if !self.keeps(&p) {
+                    // The op's own error is the one to report, and `p` is off the account.
+                    let _ = self.free_placement(p);
+                }
+            }
+        }
+        if let Some(d) = self.dram.as_mut() {
+            d.alloc.close_op();
+        }
+    }
+
+    /// `f` as one op of this session: failed, all it allocated is freed, whichever of its ops made
+    /// it. For a caller that builds one op of its own from several of these.
+    pub fn as_one_op<R, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, E>) -> Result<R, E> {
+        let op = self.open_op();
+        let made = f(self);
+        self.close_op(op, made.is_err());
+        made
+    }
+
+    /// Whether `p` is a tensor the session itself keeps past the op that made it: a twin (freed
+    /// with the tensor it is of) or a constant. A field that keeps a tensor an op allocated must
+    /// be here: a failed op's other tensors are freed ([`Session::close_op`]).
+    fn keeps(&self, p: &tensor::Placement) -> bool {
+        let twins = self.twins.iter().map(|(_, t)| t);
+        let others = [
+            &self.constant_twins,
+            &self.stale_twins,
+            &self.volatile_twins,
+        ];
+        let others = others.into_iter().flatten().map(|(_, t)| t);
+        let constants = self.dram.iter().flat_map(|d| {
+            let zeros = d.zero_rows.iter().map(|z| &z.2);
+            let zeros = zeros.chain(d.capture_zero_rows.iter().map(|z| &z.3));
+            let masks = d.softmax_masks.iter().map(|m| &m.1);
+            let masks = masks.chain(d.capture_softmax_masks.iter().map(|m| &m.2));
+            zeros
+                .chain(masks)
+                .chain(d.attention_constants.iter().flat_map(|c| &c.1))
+        });
+        let mut kept = twins
+            .chain(others)
+            .chain(constants)
+            .chain(&self.probe_scratch);
+        kept.any(|t| t.placement.serial() == p.serial())
+    }
+
     /// Whether the transport is the simulator, which picks the PRNG
     /// model's lane initialisation (`prng::Target`).
     pub fn is_simulated(&mut self) -> bool {
@@ -5051,6 +5113,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Allocate device storage without uploading tensor data.
+    #[all_or_nothing]
     pub fn empty(
         &mut self,
         rows: usize,
@@ -5066,6 +5129,7 @@ impl<T: Transport> Session<T> {
     /// it stays allocated past the trace's release until freed, and is not the capture's own
     /// tensor (its log leaves it out): a later capture of the same graph, which finds it
     /// allocated, sees the same tensors (a residency plan pass and the capture applying its plan).
+    #[all_or_nothing]
     pub fn empty_outside_pool(
         &mut self,
         rows: usize,
@@ -5080,6 +5144,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::empty`] for what neighbour `side` of this card in a mesh sends (its first or its
     /// second): in a capture that reuses its
     /// GDDR, slots no op here can still be using when the other card writes them.
+    #[all_or_nothing]
     pub(crate) fn landing(
         &mut self,
         side: usize,
@@ -5108,6 +5173,7 @@ impl<T: Transport> Session<T> {
 
     /// Convert resident F32 data to physically packed BF16 using ties-even.
     /// NaNs are quieted; BF16 subnormals become signed zero.
+    #[all_or_nothing]
     pub fn bf16_from_f32(
         &mut self,
         input: &DramTensor,
@@ -5139,6 +5205,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Widen physically packed BF16 through SrcA and MOVA2D on Tensix.
+    #[all_or_nothing]
     pub fn bf16_to_f32(
         &mut self,
         input: &crate::bf16::Bf16Tensor,
@@ -5164,6 +5231,7 @@ impl<T: Transport> Session<T> {
     /// elements. Its tiles are dealt as any block op's over the block's own tiles, so a reader
     /// of the block dealt the same way (a row scatter of a value head's columns into a cache)
     /// reads each tile on the unit that wrote it, with no barrier between them.
+    #[all_or_nothing]
     pub fn cast_block(
         &mut self,
         block: tensor::BlockOperand<'_>,
@@ -5189,6 +5257,7 @@ impl<T: Transport> Session<T> {
     /// `input` wherever `input` holds BF16 values (a BF16 checkpoint widened to F32). The
     /// conversion is [`Session::bf16_from_f32`]'s (ties-even, NaNs quieted, BF16 subnormals to
     /// signed zero, as `Src` flushes them anyway); its padding is zero.
+    #[all_or_nothing]
     pub fn store_bf16(&mut self, input: &DramTensor) -> Result<DramTensor, TensorError> {
         let _span = crate::startup::span(crate::startup::Stage::Pack);
         input.expect("BF16 storage", tensor::Elem::F32)?;
@@ -5205,6 +5274,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::store_bf16`]'s result, exactly these bits, padding zero): a BF16 checkpoint's
     /// own values, with no conversion on the card (which ttsim cannot run: divergence "BF16 late
     /// narrowing").
+    #[all_or_nothing]
     pub fn upload_bf16_weight(
         &mut self,
         bits: &[u16],
@@ -5220,6 +5290,7 @@ impl<T: Transport> Session<T> {
 
     /// `input` stored as a BFP weight ([`tensor::Elem::Packed`]), laid as stored weights are
     /// ([`Session::set_column_weights`]): [`Session::bfp_from_f32`]'s conversion.
+    #[all_or_nothing]
     pub fn store_bfp(
         &mut self,
         input: &DramTensor,
@@ -5236,6 +5307,7 @@ impl<T: Transport> Session<T> {
     /// packed on the host (`tt_layout::bfp`, the card's packer bit for bit) and uploaded packed:
     /// [`Session::store_bfp`]'s result over an upload of `values`, the same bytes in every slot,
     /// with no F32 copy in GDDR and a quarter (BFP8) of the bytes over PCIe.
+    #[all_or_nothing]
     pub fn upload_bfp(
         &mut self,
         values: &[f32],
@@ -5256,6 +5328,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::upload_bfp`] into a tensor laid as `layout` says.
+    #[all_or_nothing]
     pub fn upload_bfp_laid(
         &mut self,
         values: &[f32],
@@ -5270,6 +5343,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::upload_bfp`] of the `[rows, cols]` block at column `col0` of a wider row-major
     /// matrix whose rows are `stride` values apart (`values` holding its rows), laid as stored
     /// weights are: a part of a matrix packed where it lies, with no copy of the part.
+    #[all_or_nothing]
     pub fn upload_bfp_part(
         &mut self,
         values: &[f32],
@@ -5308,6 +5382,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::upload_bfp`] of a matrix given by the block: the same bytes on the card, decoded as they are
     /// packed, with no F32 matrix in host memory.
+    #[all_or_nothing]
     pub fn upload_bfp_source(
         &mut self,
         source: &dyn tt_layout::source::RowSource,
@@ -5459,6 +5534,7 @@ impl<T: Transport> Session<T> {
 
     /// A stored BF16 weight ([`Session::store_bf16`]) widened to a new FP32 tensor, for any op
     /// but a product's `B`.
+    #[all_or_nothing]
     pub fn widen_bf16(&mut self, stored: &DramTensor) -> Result<DramTensor, TensorError> {
         stored.expect("widening a stored BF16 weight", tensor::Elem::BF16)?;
         let t = stored.as_bf16().expect("a stored BF16 weight");
@@ -5473,6 +5549,7 @@ impl<T: Transport> Session<T> {
 
     /// Cast logical F32 to deterministic resident BFP storage. Zero padding
     /// cannot influence an exponent group. A dirty view is repaired via a copy.
+    #[all_or_nothing]
     pub fn bfp_from_f32(
         &mut self,
         input: &DramTensor,
@@ -5482,6 +5559,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::bfp_from_f32`] into a tensor laid as `layout` says.
+    #[all_or_nothing]
     pub fn bfp_from_f32_laid(
         &mut self,
         input: &DramTensor,
@@ -5510,6 +5588,7 @@ impl<T: Transport> Session<T> {
 
     /// Decode BFP storage to resident F32 through SrcA/MOVA2D on Tensix.
     /// Decoded subnormals normalize to zero, matching the measured Src path.
+    #[all_or_nothing]
     pub fn bfp_to_f32(&mut self, input: &crate::bfp::BfpTensor) -> Result<DramTensor, TensorError> {
         let work = crate::bfp::expand(&mut self.dram_state()?.alloc, input)?;
         self.execute(work, RESET_BUDGET)
@@ -5520,6 +5599,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Ordinary readback returns decoded logical F32, never packed numerics.
+    #[all_or_nothing]
     pub fn download_bfp(&mut self, input: &crate::bfp::BfpTensor) -> Result<Vec<f32>, TensorError> {
         self.refuse_while_capturing("download")?;
         let decoded = self.bfp_to_f32(input)?;
@@ -5554,6 +5634,7 @@ impl<T: Transport> Session<T> {
             .collect()
     }
 
+    #[all_or_nothing]
     pub fn repack_bf16(
         &mut self,
         input: &crate::bf16::Bf16Tensor,
@@ -5569,6 +5650,7 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    #[all_or_nothing]
     pub(crate) fn repack_bf16_padded(
         &mut self,
         input: &crate::bf16::Bf16Tensor,
@@ -5614,6 +5696,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Upload BF16 storage bits without converting their values.
+    #[all_or_nothing]
     pub fn upload_bf16(
         &mut self,
         values: &[u16],
@@ -5708,6 +5791,7 @@ impl<T: Transport> Session<T> {
 
     /// Opt-in BF16 Src pooling of a resident 16x16 block. General F32
     /// reductions retain their SFPU numerical contracts.
+    #[all_or_nothing]
     pub fn fpu_pool_block(
         &mut self,
         tensor: &DramTensor,
@@ -5720,6 +5804,7 @@ impl<T: Transport> Session<T> {
     /// Transpose a resident 16x16 F32-storage face through an explicit Src
     /// conversion. This operation truncates operands according to `route`;
     /// raw tensor copies and payload-preserving transpose use repack instead.
+    #[all_or_nothing]
     pub fn transpose_src_block(
         &mut self,
         tensor: &DramTensor,
@@ -5731,6 +5816,7 @@ impl<T: Transport> Session<T> {
 
     /// Pool a physically packed BF16 16x16 block directly through SrcA.
     /// The result is F32; BF16 inputs do not undergo another rounding step.
+    #[all_or_nothing]
     pub fn bf16_pool_block(
         &mut self,
         tensor: &crate::bf16::Bf16Tensor,
@@ -5742,6 +5828,7 @@ impl<T: Transport> Session<T> {
 
     /// Traceable shape/index constants encoded as mover immediates. Callers
     /// must use upload for tensor data; this API is for operation metadata.
+    #[all_or_nothing]
     pub fn metadata(
         &mut self,
         bits: &[u32],
@@ -5753,6 +5840,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Upload a row-major `[rows, cols]` matrix to GDDR.
+    #[all_or_nothing]
     pub fn upload(
         &mut self,
         values: &[f32],
@@ -5764,6 +5852,7 @@ impl<T: Transport> Session<T> {
 
     /// Upload a row-major `[rows, cols]` matrix of `elem` datums, as their
     /// bits (`DramTensor::upload_bits`).
+    #[all_or_nothing]
     pub fn upload_bits(
         &mut self,
         values: &[u32],
@@ -6823,6 +6912,9 @@ impl<T: Transport> Session<T> {
     fn free_placement(&mut self, p: tensor::Placement) -> Result<(), TensorError> {
         if !p.owned() {
             return Ok(());
+        }
+        if let Some(d) = self.dram.as_mut() {
+            d.alloc.note_freed(&p);
         }
         while let Some(i) = self.twins.iter().position(|(q, _)| *q == p) {
             let (_, twin) = self.twins.swap_remove(i);
@@ -12090,6 +12182,7 @@ impl<T: Transport> Session<T> {
     /// Overwrite `t`'s values in place (`DramTensor::write`): a trace's input
     /// between replays. Queued behind what is queued, which may read it
     /// (`Session::dma_upload`); through the BAR, it waits for that instead.
+    #[all_or_nothing]
     pub fn write(&mut self, t: &DramTensor, values: &[f32]) -> Result<(), TensorError> {
         self.refuse_while_capturing("write")?;
         self.drop_twin(t)?;
@@ -12099,6 +12192,7 @@ impl<T: Transport> Session<T> {
 
     /// Overwrite `t`'s values in place as raw bits: a trace's integer, bool,
     /// or bit-encoded input between replays.
+    #[all_or_nothing]
     pub fn write_bits(&mut self, t: &DramTensor, values: &[u32]) -> Result<(), TensorError> {
         self.refuse_while_capturing("write")?;
         self.drop_twin(t)?;
@@ -12112,6 +12206,7 @@ impl<T: Transport> Session<T> {
 
     /// Explicit reduced-Src matrix arithmetic; outputs accumulate/store F32.
     /// Only RHS row, column and scalar broadcasts are accepted.
+    #[all_or_nothing]
     pub fn matrix_eltwise(
         &mut self,
         op: crate::matrix_eltwise::MatrixEltwiseOp,
@@ -12149,6 +12244,7 @@ impl<T: Transport> Session<T> {
     /// Two matrix stages with an explicit truncated Src precision boundary.
     /// Accepts equal-shape resident F32 operands; allocates only the final F32
     /// output. Padding is undefined, as for matrix elementwise arithmetic.
+    #[all_or_nothing]
     pub fn matrix_eltwise_chain(
         &mut self,
         first: crate::matrix_eltwise::MatrixEltwiseOp,
@@ -12189,6 +12285,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Packed BF16 operands stay packed through unpack; the result is F32.
+    #[all_or_nothing]
     pub fn matrix_eltwise_bf16(
         &mut self,
         op: crate::matrix_eltwise::MatrixEltwiseOp,
@@ -12223,6 +12320,7 @@ impl<T: Transport> Session<T> {
     /// Element-wise `a (op) b` in GDDR, on the SFPU ([`tensor::sfpu_eltwise`]).
     /// An op with no SFPU program is refused: the data mover does no
     /// arithmetic.
+    #[all_or_nothing]
     pub fn eltwise(
         &mut self,
         op: tensor::Eltwise,
@@ -12234,6 +12332,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::eltwise`] with a ternary op's third operand
     /// (`sfpu::ops::kind_sfpu::MASK_WHERE`): the SFPU's alone.
+    #[all_or_nothing]
     pub fn eltwise3(
         &mut self,
         op: tensor::Eltwise,
@@ -12248,6 +12347,7 @@ impl<T: Transport> Session<T> {
     /// (`tensor::eltwise_formats_as`): `Elem::BF16` for an op whose result is F32 on F32 operands
     /// rounds that result once, ties-even, before its BF16 pack -- bit for bit the op then
     /// [`Session::bf16_from_f32`]'s narrowing, as one op.
+    #[all_or_nothing]
     pub fn eltwise3_as(
         &mut self,
         op: tensor::Eltwise,
@@ -12304,6 +12404,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::eltwise3`] over blocks of resident tensors
     /// ([`tensor::sfpu_eltwise_blocks`]): each operand read where it lies, at
     /// its parent's row stride, the result a new tensor of `a`'s block's dims.
+    #[all_or_nothing]
     pub fn eltwise_blocks(
         &mut self,
         op: tensor::Eltwise,
@@ -12316,6 +12417,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::eltwise_blocks`] with the result's element type asked for, as
     /// [`Session::eltwise3_as`] takes it.
+    #[all_or_nothing]
     pub fn eltwise_blocks_as(
         &mut self,
         op: tensor::Eltwise,
@@ -12378,6 +12480,7 @@ impl<T: Transport> Session<T> {
     /// parallelism's element-wise op on each card's columns of a whole-width tensor, which an
     /// exchange then completes with no join (`docs/guide/multi-card.md`). Any twin
     /// of `into`'s allocation is dropped.
+    #[all_or_nothing]
     pub fn eltwise_blocks_into(
         &mut self,
         op: tensor::Eltwise,
@@ -12425,6 +12528,7 @@ impl<T: Transport> Session<T> {
     /// SFPU op (`POW`, `POW_S`, `POW_I`); within `sfpu::ops::pow_bound`. `y`
     /// the same shape as `x`, a scalar, or an `I32` tensor (`as f32` in the
     /// program).
+    #[all_or_nothing]
     pub fn pow(&mut self, x: &DramTensor, y: PowExponent<'_>) -> Result<DramTensor, TensorError> {
         use crate::sfpu::ops::kind_sfpu::*;
         let op = |kind, scalar| tensor::Eltwise {
@@ -12452,6 +12556,7 @@ impl<T: Transport> Session<T> {
     /// movement only, any element type.
     /// `t` (BF16, `[2..=8, K]`, `K` whole tiles) stacked ([`tensor::stack_rows`]): what a product of
     /// those rows reads as its `A` ([`Session::set_stacked_a`]).
+    #[all_or_nothing]
     pub fn stack_rows(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
         let units = self.spread_for(t.grid()[1]);
         let work = tensor::stack_rows(&mut self.dram_state()?.alloc, t, units)?;
@@ -12460,6 +12565,7 @@ impl<T: Transport> Session<T> {
 
     /// `t` (`[1, K]`, `K` whole tiles) laid out `[K / 32, 32]` ([`tensor::pack_row`]), on every
     /// unit: what a one-row product reads as its packed `A` ([`Session::set_packed_thin_a`]).
+    #[all_or_nothing]
     pub fn pack_row(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
         let units = self.units.len();
         let work = tensor::pack_row(&mut self.dram_state()?.alloc, t, units)?;
@@ -12519,6 +12625,7 @@ impl<T: Transport> Session<T> {
     /// between (a row-parallel product's partial as one exchange moves it,
     /// `docs/guide/multi-card.md`). `into` keeps the row form.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_half_dense(
         &mut self,
         a: &DramTensor,
@@ -12561,6 +12668,7 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    #[all_or_nothing]
     pub fn copy(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
         let units = self.spread_for(tiles_of(t));
         let work = tensor::copy(&mut self.dram_state()?.alloc, t, units)?;
@@ -12576,11 +12684,13 @@ impl<T: Transport> Session<T> {
     /// Copy logical datums bit for bit through the Tensix L1 mover. Output
     /// padding is physically zero. Explicit, single-card operation; row views
     /// are supported. B reads on NoC0 and NC writes on NoC1.
+    #[all_or_nothing]
     pub fn copy_xmov(&mut self, source: &DramTensor) -> Result<DramTensor, TensorError> {
         self.movement_xmov(Some(source), [source.rows, source.cols], source.elem)
     }
 
     /// Create physically zeroed 32-bit storage through the Tensix L1 mover.
+    #[all_or_nothing]
     pub fn zeros_xmov(
         &mut self,
         dims: [usize; 2],
@@ -12616,6 +12726,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Copy raw BF16 storage bits through Tensix, with physically zero padding.
+    #[all_or_nothing]
     pub fn copy_bf16_xmov(
         &mut self,
         source: &crate::bf16::Bf16Tensor,
@@ -12624,6 +12735,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Create raw BF16 positive zero storage through the Tensix L1 mover.
+    #[all_or_nothing]
     pub fn zeros_bf16_xmov(
         &mut self,
         dims: [usize; 2],
@@ -12663,6 +12775,7 @@ impl<T: Transport> Session<T> {
     /// Copy an F32 rectangle through unpacker XY counters and Dst, bit for bit.
     /// Column origin and width must be multiples of sixteen; row boundaries
     /// may be ragged. Only logical datums are read; output padding is zero.
+    #[all_or_nothing]
     pub fn copy_rect_adc(
         &mut self,
         source: &DramTensor,
@@ -12678,6 +12791,7 @@ impl<T: Transport> Session<T> {
     /// oldest first) at `dilation`, then `epilogue`, as one op (`crate::causal_conv`): bit for bit
     /// the window's `cat`, a slice, product and sum a tap in tap order, and the epilogue's own
     /// ops. `[t, c]`, its padding undefined. The state is read, not advanced.
+    #[all_or_nothing]
     pub fn causal_conv(
         &mut self,
         x: &DramTensor,
@@ -12692,6 +12806,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::causal_conv`] of the column window `x_cols` of `x` (`None`: all of it), read
     /// where it lies: a column slice of a joined projection needs no copy
     /// (`crate::causal_conv::Cols`). The same bits as the op on a copy of the window.
+    #[all_or_nothing]
     pub fn causal_conv_cols(
         &mut self,
         x: &DramTensor,
@@ -12721,6 +12836,7 @@ impl<T: Transport> Session<T> {
     /// (`crate::causal_conv::carry_index`, I32 `[past + 2, 32]`) names, as one op of moves
     /// (`crate::causal_conv::build_carry`): bit for bit the window's row select. Its padding is
     /// undefined.
+    #[all_or_nothing]
     pub fn conv_carry(
         &mut self,
         x: &DramTensor,
@@ -12743,6 +12859,7 @@ impl<T: Transport> Session<T> {
     /// Copy complete F32 Y/X planes from a W/Z rectangle, preserving raw bits.
     /// Source storage is `[W * Z * Y, X]`; output is `[dims[0] * dims[1] * Y, X]`.
     /// Reads only logical datums and produces zero padding, including ragged planes.
+    #[all_or_nothing]
     pub fn copy_planes_adc(
         &mut self,
         source: &DramTensor,
@@ -12837,6 +12954,7 @@ impl<T: Transport> Session<T> {
     /// A one-row F32 result over a long row writes its packed twin as it is assembled
     /// (`tensor::row_twins`, [`Session::set_packed_twins`]): a product or a norm after it reads
     /// the row with no packing op.
+    #[all_or_nothing]
     pub fn repack(
         &mut self,
         t: &DramTensor,
@@ -12855,6 +12973,7 @@ impl<T: Transport> Session<T> {
     /// has source tiles. Bit for bit; padding undefined. One F32 output row of whole tiles writes
     /// its packed twin as it moves, as [`Session::repack`]'s does (one row of a multi-row result,
     /// read by a norm or a product).
+    #[all_or_nothing]
     pub fn split_row(
         &mut self,
         t: &DramTensor,
@@ -12889,6 +13008,7 @@ impl<T: Transport> Session<T> {
     /// A `[1, n]` row of 32-bit datums folded into `dims` (`[ceil(n / cols), cols]`), the
     /// positions past `n` set to `fill`'s bits ([`tensor::fold_row`]): a wide row's tiles, one row
     /// of 32 each, as tiles of 32. Bit for bit; host work a few entries a row.
+    #[all_or_nothing]
     pub fn fold_row(
         &mut self,
         t: &DramTensor,
@@ -12906,6 +13026,7 @@ impl<T: Transport> Session<T> {
 
     /// `t` (`[rows, k]`) laid out as a column-block operand ([`tensor::spread_cols`]): a job an
     /// output tile, on as many units as jobs. Its rows past `t`'s are undefined.
+    #[all_or_nothing]
     pub fn spread_cols(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
         let work = tensor::spread_cols(&mut self.dram_state()?.alloc, t)?;
         let units = work.jobs.len().clamp(1, self.units.len().max(1));
@@ -12919,6 +13040,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::spread_cols`]: bit for bit the op over that operand spread to `a`'s shape. A
     /// one-row result writes its packed twin as [`Session::eltwise3`]'s does. Its padding is
     /// undefined.
+    #[all_or_nothing]
     pub fn eltwise3_spread(
         &mut self,
         op: tensor::Eltwise,
@@ -12965,6 +13087,7 @@ impl<T: Transport> Session<T> {
 
     /// Copy raw datums from multiple resident inputs using logical geometry.
     /// A one-row result writes its packed twin as [`Session::repack`]'s does.
+    #[all_or_nothing]
     pub fn repack_many(
         &mut self,
         inputs: &[&DramTensor],
@@ -13000,6 +13123,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Initialize physically packed BF16 zeros using replayable native fills.
+    #[all_or_nothing]
     pub fn zeros_bf16(&mut self, dims: [usize; 2]) -> Result<crate::bf16::Bf16Tensor, TensorError> {
         let (out, jobs, desc) = crate::bf16::zeros(&mut self.dram_state()?.alloc, dims)?;
         if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
@@ -13016,6 +13140,7 @@ impl<T: Transport> Session<T> {
     /// indices a row along the last dimension (cross-entropy's pick of each row's target, `k` 1;
     /// a mixture-of-experts router's scores of its chosen experts). Past one index a row
     /// (`index::pick_many_jobs`), rows whose picks fit one transfer batch (`index::picks_fit`).
+    #[all_or_nothing]
     pub fn pick_columns(
         &mut self,
         input: &DramTensor,
@@ -13066,6 +13191,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Raw resident selection from a matrix with at most 32 logical rows.
+    #[all_or_nothing]
     pub fn gather_indexed(
         &mut self,
         input: &DramTensor,
@@ -13102,6 +13228,7 @@ impl<T: Transport> Session<T> {
     /// Where an F32 table's rows are picked many times over ([`crate::index::dense_pays`]: a
     /// mixture of experts' dispatch), through a dense copy of it
     /// ([`Session::select_rows_dense`]), the same bits.
+    #[all_or_nothing]
     pub fn select_rows(
         &mut self,
         table: &DramTensor,
@@ -13116,6 +13243,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::select_rows`] through a copy of `table` with its rows laid dense: two ops, the
     /// copy ([`Session::dense_rows`]) and a gather that reads each pick's datums in pieces of up
     /// to 2 KB, not two face rows a tile column ([`Session::select_dense`]). An F32 table.
+    #[all_or_nothing]
     pub fn select_rows_dense(
         &mut self,
         table: &DramTensor,
@@ -13131,6 +13259,7 @@ impl<T: Transport> Session<T> {
     /// what [`Session::select_dense`] picks rows from. Each source tile read once, laid out as
     /// rows on the unit as [`Session::dense_build`] says, and each row's piece of a slot written
     /// in one write.
+    #[all_or_nothing]
     pub fn dense_rows(
         &mut self,
         table: &DramTensor,
@@ -13163,6 +13292,7 @@ impl<T: Transport> Session<T> {
     /// pieces of up to 2 KB and laid out as tiles by B ([`crate::index::select_dense_jobs`]). An
     /// index outside `0..table.rows` is `DOMAIN` from the mover. The rows past `n` are zero, the
     /// columns past `table.cols` what the table's padding claim says.
+    #[all_or_nothing]
     pub fn select_dense(
         &mut self,
         table: &crate::index::DenseRows,
@@ -13200,6 +13330,7 @@ impl<T: Transport> Session<T> {
     /// SFPU and packed in face order (`tensor::combine_dense_jobs`). An index outside
     /// `0..table.rows` is `DOMAIN` from the mover. The rows past `t` are zero, the columns past
     /// `table.cols` what the table's padding claim says (as a select's, and their sum's).
+    #[all_or_nothing]
     pub fn combine_dense(
         &mut self,
         table: &crate::index::DenseRows,
@@ -13245,6 +13376,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::select_rows`] by face rows, two 64-byte reads a tile column of each pick.
+    #[all_or_nothing]
     pub fn select_face_rows(
         &mut self,
         table: &DramTensor,
@@ -13258,6 +13390,7 @@ impl<T: Transport> Session<T> {
     /// `indices[i] block` on, bit for bit ([`crate::index::select_rows_jobs`]), a block a read of
     /// each face. An index outside the table's whole blocks is `DOMAIN` from the mover. The padding is
     /// [`Session::select_rows`]'.
+    #[all_or_nothing]
     pub fn select_row_blocks(
         &mut self,
         table: &DramTensor,
@@ -13297,6 +13430,7 @@ impl<T: Transport> Session<T> {
     /// Every tap but the last takes the table's padding columns into its own,
     /// so they are made zero too whenever `taps > 1` (a matmul's `K` runs over
     /// them). Bit for bit; an index past the bound is `DOMAIN` from the mover.
+    #[all_or_nothing]
     pub fn select_taps(
         &mut self,
         table: &DramTensor,
@@ -13372,6 +13506,7 @@ impl<T: Transport> Session<T> {
         result
     }
 
+    #[all_or_nothing]
     pub fn gather_indexed_bf16(
         &mut self,
         input: &crate::bf16::Bf16Tensor,
@@ -13409,6 +13544,7 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    #[all_or_nothing]
     pub fn repack_many_bf16(
         &mut self,
         inputs: &[&crate::bf16::Bf16Tensor],
@@ -13428,6 +13564,7 @@ impl<T: Transport> Session<T> {
     /// ([`tensor::copy_blocks`]): a tile-moving reshape or permute, on the
     /// card. Its padding is `t`'s: a block ragged at all is ragged at both
     /// tensors' edges.
+    #[all_or_nothing]
     pub fn copy_blocks(
         &mut self,
         t: &DramTensor,
@@ -13451,6 +13588,7 @@ impl<T: Transport> Session<T> {
     /// whose tiles no block names are unwritten. The same moves as [`Session::copy_blocks`]'s,
     /// so the same bits where they write. Tensor parallelism's copy of the blocks a card holds
     /// (`docs/guide/multi-card.md`). The result's padding is undefined.
+    #[all_or_nothing]
     pub fn copy_blocks_partial(
         &mut self,
         t: &DramTensor,
@@ -13489,6 +13627,7 @@ impl<T: Transport> Session<T> {
     /// where no row is a hole, its padding rows are (none, or zeroed) and its columns' padding,
     /// moved with each row, is (every source's is, or the columns fill whole tiles), so a product
     /// whose `K` is the gathered rows refills nothing (`docs/learnings/performance-log.md`).
+    #[all_or_nothing]
     pub fn gather_rows(
         &mut self,
         sources: &[&DramTensor],
@@ -13594,6 +13733,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::copy`]). Burn's `slice_assign` of whole rows, a cache write:
     /// the host builds a few run records for the copy and entries for the
     /// written rows only, and `t` is not written.
+    #[all_or_nothing]
     pub fn assign_rows(
         &mut self,
         t: &DramTensor,
@@ -13711,6 +13851,7 @@ impl<T: Transport> Session<T> {
     /// ([`Session::scatter_rows_into`] over a tile copy, [`Session::copy`]):
     /// Burn's `scatter_nd` with `Assign` over whole rows, a cache write at a
     /// position the card holds. `table` is not written.
+    #[all_or_nothing]
     pub fn scatter_rows(
         &mut self,
         table: &DramTensor,
@@ -13734,6 +13875,7 @@ impl<T: Transport> Session<T> {
     /// named twice takes its additions in index order (Flex's loop, bit for bit). The indices
     /// are first laid out as a column (a repack). An index outside `t`'s rows is the row
     /// select's `DOMAIN` error.
+    #[all_or_nothing]
     pub fn select_add_rows(
         &mut self,
         t: &DramTensor,
@@ -13785,6 +13927,7 @@ impl<T: Transport> Session<T> {
     /// tile copy of `t` ([`tensor::write_rows`]). The work grows with the
     /// indices and the most any row repeats, not with `t`'s rows beyond one
     /// copy.
+    #[all_or_nothing]
     pub fn rows_add(
         &mut self,
         t: &DramTensor,
@@ -13849,6 +13992,7 @@ impl<T: Transport> Session<T> {
 
     /// The sum over rows of `a`, `[1, cols]`, in `burn-flex`'s order
     /// ([`tensor::sum_rows`]).
+    #[all_or_nothing]
     pub fn sum_rows(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         let units = self.spread_for(tiles_of(a));
@@ -13865,6 +14009,7 @@ impl<T: Transport> Session<T> {
     /// product never written. Refused unless [`tensor::sum_products_fits`]. Its padding is zero
     /// where `w` has no padding columns, else undefined (a padding column's products with a
     /// non-finite `x` are not zero).
+    #[all_or_nothing]
     pub fn sum_products_rows(
         &mut self,
         w: &DramTensor,
@@ -13889,6 +14034,7 @@ impl<T: Transport> Session<T> {
     /// (`[32 n, w.cols]`, `[1, w.cols]` for one column; every other row zero, the padding as
     /// [`Session::sum_products_rows`]'). A router's `t` rows of logits (`x` its hidden rows
     /// transposed).
+    #[all_or_nothing]
     pub fn sum_products_columns(
         &mut self,
         w: &DramTensor,
@@ -13915,6 +14061,7 @@ impl<T: Transport> Session<T> {
     /// Flex's order ([`Session::sum_rows`]).
     /// Padding is masked in the kernel, so `a`'s is never read; the output's
     /// padding holds copies of the result (over columns) or is undefined.
+    #[all_or_nothing]
     pub fn reduce(
         &mut self,
         a: &DramTensor,
@@ -13928,6 +14075,7 @@ impl<T: Transport> Session<T> {
     /// ([`tensor::sfpu_reduce_then`]): one op where there were two, bit for bit. Refused for a
     /// sum over rows (Flex's order, its own kernel) and a reduction too long for one tile that is
     /// not split ([`Session::reduce_in`]).
+    #[all_or_nothing]
     pub fn reduce_then(
         &mut self,
         a: &DramTensor,
@@ -13945,6 +14093,7 @@ impl<T: Transport> Session<T> {
     /// ([`ReduceOp::any_order`](crate::sfpu::reduce::ReduceOp::any_order)). A sum or product is
     /// another order's, fixed by the shape (`sfpu::reduce::reference_split`), so only with
     /// `reorder`: the performance contract's (ADR 0008).
+    #[all_or_nothing]
     pub fn reduce_in(
         &mut self,
         a: &DramTensor,
@@ -13988,6 +14137,7 @@ impl<T: Transport> Session<T> {
     /// for rows `r % mask.rows`: attention's scale, mask and softmax as one op, bit for bit the
     /// six ops it replaces (`crate::softmax`), one job a tile row. Refused unless
     /// `crate::softmax::fits`.
+    #[all_or_nothing]
     pub fn softmax_rows(
         &mut self,
         x: &DramTensor,
@@ -14027,6 +14177,7 @@ impl<T: Transport> Session<T> {
     /// `MUL_SCALAR` (if scaled), [`Session::reduce`] (`Max`), `SUB_EXP` by its column,
     /// [`Session::reduce`] (`Sum`) and `DIV` by its column, its padding zeroed and claimed so
     /// (`Pad::Zero`). Refused unless [`Session::softmax_short_takes`].
+    #[all_or_nothing]
     pub fn softmax_short(
         &mut self,
         x: &DramTensor,
@@ -14082,6 +14233,7 @@ impl<T: Transport> Session<T> {
     /// `ADD_SCALAR` (`eps`, if given), `DIV` by that column and `MUL_SCALAR` (`scale`, if given),
     /// its padding unclaimed (`Pad::Undefined`, as theirs). Refused unless
     /// [`Session::pick_normalize_takes`].
+    #[all_or_nothing]
     pub fn pick_normalize(
         &mut self,
         x: &DramTensor,
@@ -14135,6 +14287,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::pick_normalize`] of `source` at those ids, the pick reading both from the
     /// top-k's L1. The ids' padding as [`Session::top_k_ids`]' (`tensor::TopKIds`), the weights'
     /// unclaimed. Refused unless [`Session::top_k_pick_normalize_takes`].
+    #[all_or_nothing]
     pub fn top_k_pick_normalize(
         &mut self,
         select: &DramTensor,
@@ -14184,6 +14337,7 @@ impl<T: Transport> Session<T> {
     /// one job takes are split (`sfpu::norm::splits`; a single row is read packed instead, still in
     /// order): their sums are of another order, so not those ops' bits but within the sum's
     /// rounding of them. The caller chooses that by asking for such a row.
+    #[all_or_nothing]
     pub fn rms(&mut self, a: &DramTensor, eps: f32) -> Result<DramTensor, TensorError> {
         let kt = a.cols / 32;
         if self.packed_rms
@@ -14242,6 +14396,7 @@ impl<T: Transport> Session<T> {
     /// a stream of wide rows, in five passes that write only what a later one reads
     /// (`crate::sandwich`, which states the contract: not bit for bit those ops composed). `a` and
     /// `b` F32 or both BF16, `x` F32; the scales `[32, cols]` F32, every row the same.
+    #[all_or_nothing]
     pub fn sum_norm_add(
         &mut self,
         [a, b]: [&DramTensor; 2],
@@ -14407,6 +14562,7 @@ impl<T: Transport> Session<T> {
     /// `[rows, 1]` (`sfpu::norm::Statistic::L2Clip`): one op, bit for bit the eight `Tt` composes
     /// it from (`MUL`, the sum over columns, `SQRT`, `ADD_SCALAR`, `RECIP`, `MUL_SCALAR`, `GT_S`,
     /// `MASK_FILL`). A job a tile row, as [`Session::rms`]'s.
+    #[all_or_nothing]
     pub fn l2_clip_factor(
         &mut self,
         a: &DramTensor,
@@ -14430,6 +14586,7 @@ impl<T: Transport> Session<T> {
     /// [`row_stat_apply_fits`] (a decode step's heads) run as one op
     /// ([`tensor::row_statistic_apply`], with [`row_stat_apply`] on): the factor and the product
     /// with no barrier between them; others as the two ops.
+    #[all_or_nothing]
     pub fn l2_clip(
         &mut self,
         a: &DramTensor,
@@ -14510,6 +14667,7 @@ impl<T: Transport> Session<T> {
     /// [`row_stat_apply_fits`] (a decode step's heads, up to 32 rows of up to 256 columns) run as
     /// one op too ([`tensor::row_statistic_apply`], with [`row_stat_apply`] on): the statistic,
     /// the division and the scale with no barrier between them.
+    #[all_or_nothing]
     pub fn rms_norm(
         &mut self,
         a: &DramTensor,
@@ -14531,6 +14689,7 @@ impl<T: Transport> Session<T> {
     /// tiles (32 columns) dividing the row, one wider than a statistic job takes
     /// (`sfpu::norm::fits`), a tensor not F32, and a math mode whose division is not
     /// `kind_sfpu::DIV`.
+    #[all_or_nothing]
     pub fn rms_norm_grouped_as(
         &mut self,
         a: &DramTensor,
@@ -14606,6 +14765,7 @@ impl<T: Transport> Session<T> {
     /// width]`, bit for bit what the norm of the copy gives (the same tiles into the same
     /// slots). `gamma` is `[1, groups width]` or `[1, width]` (every group's own scale).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn rms_norm_grouped_blocks_as(
         &mut self,
         src: &DramTensor,
@@ -14663,6 +14823,7 @@ impl<T: Transport> Session<T> {
     /// ties-even, in `Dst` before a BF16 pack (the norm's last op, the scale's product or the
     /// division) -- bit for bit the F32 norm then [`Session::bf16_from_f32`], with no F32 result
     /// written: what a product reads as its BF16 `A`. A decode row's packed twin is BF16 too.
+    #[all_or_nothing]
     pub fn rms_norm_as(
         &mut self,
         a: &DramTensor,
@@ -14779,6 +14940,7 @@ impl<T: Transport> Session<T> {
     /// Rotary position embedding as one op ([`tensor::rope_blocks`]): `x cos + rotate(x) sin` over
     /// blocks of resident tensors whose columns are heads of `head` columns, bit for bit the two
     /// products and the sum.
+    #[all_or_nothing]
     pub fn rope(
         &mut self,
         x: tensor::BlockOperand<'_>,
@@ -14791,6 +14953,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::rope`] with its result `out`: BF16 rounds it once at the pack (a BF16 KV
     /// cache's keys, written as RoPE leaves them), bit for bit the F32 result narrowed.
+    #[all_or_nothing]
     pub fn rope_as(
         &mut self,
         x: tensor::BlockOperand<'_>,
@@ -14814,6 +14977,7 @@ impl<T: Transport> Session<T> {
     /// exchange completes (`docs/guide/multi-card.md`). The same jobs as
     /// [`Session::rope_as`]'s, so the same bits; any twin of `into`'s allocation is dropped, and
     /// nothing of `into` is freed on an error.
+    #[all_or_nothing]
     pub fn rope_into(
         &mut self,
         x: tensor::BlockOperand<'_>,
@@ -14845,6 +15009,7 @@ impl<T: Transport> Session<T> {
     /// of the block's dims, its element `into`'s: tensor parallelism's cast of each card's
     /// columns (a value head's, to a BF16 cache's type) into its columns of a whole-width tensor.
     /// The same jobs, so the same bits; nothing of `into` is freed on an error.
+    #[all_or_nothing]
     pub fn cast_block_into(
         &mut self,
         block: tensor::BlockOperand<'_>,
@@ -14870,6 +15035,7 @@ impl<T: Transport> Session<T> {
     ///
     /// More than 32 rows, of at most `32` [`tensor::ARGMAX_RUN_MAX`] columns, are one op
     /// ([`tensor::argmax_tall`]).
+    #[all_or_nothing]
     pub fn argmax_row(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
         if a.rows > 32 {
             let work = tensor::argmax_tall(&mut self.dram_state()?.alloc, a)?;
@@ -14892,6 +15058,7 @@ impl<T: Transport> Session<T> {
     /// smaller index), so the levels it is chosen in do not matter. The same jobs as
     /// `argmax_row`'s up to the last; any twin of `into`'s allocation is dropped, and nothing of
     /// `into` is freed on an error.
+    #[all_or_nothing]
     pub fn argmax_partial_into(
         &mut self,
         a: &DramTensor,
@@ -14914,6 +15081,7 @@ impl<T: Transport> Session<T> {
     /// [`crate::sfpu::select`] side by side: [`Session::argmax_partial_into`]'s), as
     /// [`Session::argmax_row`] chooses among its own: an I32 `[rows, 1]`. `partials` is read,
     /// not freed.
+    #[all_or_nothing]
     pub fn argmax_of_partials(&mut self, partials: &DramTensor) -> Result<DramTensor, TensorError> {
         partials.expect("an argmax's partials", tensor::Elem::F32)?;
         if partials.cols % 32 != 0 {
@@ -14981,6 +15149,7 @@ impl<T: Transport> Session<T> {
     /// keeps its `k` best among its first `limits[r]` (I32 `[rows, 1]`), of equals the earliest, as
     /// a Bool `[rows, cols]` ([`tensor::leave_out_rows`], `crate::sfpu::choose`): three ops, the
     /// rows packed, a job a row, and its result's rows put back.
+    #[all_or_nothing]
     pub fn leave_out(
         &mut self,
         scores: &DramTensor,
@@ -15004,6 +15173,7 @@ impl<T: Transport> Session<T> {
     /// that count has them first, then `fill`. `k` up to [`crate::sfpu::choose_ids::MAX_K`], `cols`
     /// any: the rows packed, then a level a [`crate::sfpu::choose_ids::fan_in`] of the length, a job a
     /// segment. [`Session::top_k_ids`] is the choice for `k` up to 16.
+    #[all_or_nothing]
     pub fn wide_top_k_ids(
         &mut self,
         scores: &DramTensor,
@@ -15039,6 +15209,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::leave_out`]'s result in the packed rows' form: its first two ops.
+    #[all_or_nothing]
     pub fn leave_out_rows(
         &mut self,
         scores: &DramTensor,
@@ -15052,6 +15223,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::leave_out_rows`]' first op: `scores`' rows packed dense ([`tensor::pack_rows`]).
+    #[all_or_nothing]
     pub fn leave_out_packed(&mut self, scores: &DramTensor) -> Result<DramTensor, TensorError> {
         let units = self.units.len();
         let work = tensor::pack_rows(&mut self.dram_state()?.alloc, scores, units)?;
@@ -15059,6 +15231,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::leave_out_rows`]' second op, of rows already packed.
+    #[all_or_nothing]
     pub fn leave_out_dense(
         &mut self,
         dense: &DramTensor,
@@ -15083,6 +15256,7 @@ impl<T: Transport> Session<T> {
     /// partial, then levels of folds while more partials remain than one choice takes
     /// ([`tensor::TOP_K_FAN_IN`]), then the choice, one op each. `k` up to
     /// [`crate::sfpu::topk::MAX_K`].
+    #[all_or_nothing]
     pub fn top_k_ids(&mut self, a: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
         let ct = a.grid()[1];
         let out = if ct <= tensor::TOP_K_RUN_MAX {
@@ -15136,6 +15310,7 @@ impl<T: Transport> Session<T> {
     ///
     /// Its levels are `top_k_ids`' down to one partial, which is this form
     /// ([`crate::sfpu::topk::partial_finish`]); no gather reads the row again.
+    #[all_or_nothing]
     pub fn top_k_pairs(
         &mut self,
         a: &DramTensor,
@@ -15172,6 +15347,7 @@ impl<T: Transport> Session<T> {
     /// min/max -- these preserve the selected datum's bits -- or the wrapping
     /// and signed I32 scans, which take and give an I32 tensor
     /// ([`crate::sfpu::scan::ScanOp::elem`]).
+    #[all_or_nothing]
     pub fn scan(
         &mut self,
         a: &DramTensor,
@@ -15186,6 +15362,7 @@ impl<T: Transport> Session<T> {
     /// Opt-in hardware precision reduction. Stochastic state is inherited
     /// from each executing core, so replay advances it. See the functional
     /// model for documented non-IEEE zero/NaN and rounding behavior.
+    #[all_or_nothing]
     pub fn hardware_round(
         &mut self,
         a: &DramTensor,
@@ -15272,6 +15449,7 @@ impl<T: Transport> Session<T> {
     /// `op(A) @ op(B)` with every operand and the result in GDDR
     /// ([`tensor::matmul_dram`]), on the resident roles.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram(
         &mut self,
         a: &DramTensor,
@@ -15299,6 +15477,7 @@ impl<T: Transport> Session<T> {
     /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
     /// (`tile_op::matmul()`). A BF16 result has no K-blocked schedule and no packed twin.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_as(
         &mut self,
         a: &DramTensor,
@@ -15329,6 +15508,7 @@ impl<T: Transport> Session<T> {
     /// ([`crate::matmul::weight_stream`]), cut as `shape`: the bits of
     /// [`Session::matmul_dram_as`].
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_weight_stream(
         &mut self,
         a: &DramTensor,
@@ -15386,6 +15566,7 @@ impl<T: Transport> Session<T> {
     /// so the same bits; no packed twin of the result is made (a twin names a whole tensor), and
     /// any twin of `into`'s allocation is dropped. `into`'s padding claim is the product's.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_into(
         &mut self,
         a: &DramTensor,
@@ -15457,6 +15638,7 @@ impl<T: Transport> Session<T> {
     /// columns, but one ending at `into`'s last column; the runs are disjoint. Anything else is
     /// refused by name. `into`'s padding claim drops to [`tensor::Pad::Undefined`].
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_into_runs(
         &mut self,
         a: &DramTensor,
@@ -15545,6 +15727,7 @@ impl<T: Transport> Session<T> {
     /// Anything else is refused by name. A packed operand's values are exact in either `Src`
     /// type: its edge picks the route, as every product's does.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_half_into(
         &mut self,
         a: &DramTensor,
@@ -15611,6 +15794,7 @@ impl<T: Transport> Session<T> {
     /// in F32 on the SFPU (an add correctly rounded), the sum rounded once at the pack to `out`
     /// (F32, or BF16 for a consumer that reads BF16). A new tensor `[partials' rows, n]`; each
     /// block starts a tile column and its whole tiles lie in `partials`.
+    #[all_or_nothing]
     pub fn halves_sum_as(
         &mut self,
         partials: &DramTensor,
@@ -15664,6 +15848,7 @@ impl<T: Transport> Session<T> {
     /// tensor-parallel card's destination lies), then the halves added, half 0 first, and rounded
     /// once at the pack to `out` ([`Session::halves_sum_as`]). Anything else is refused by name.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_halves_as(
         &mut self,
         a: &DramTensor,
@@ -16278,6 +16463,7 @@ impl<T: Transport> Session<T> {
     /// the rows, `tensor::pack_rows`) rather than `t` (`tensor::matmul_routed_rows`;
     /// `docs/guide/mixture-of-experts.md`).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_routed(
         &mut self,
         a: &DramTensor,
@@ -16302,6 +16488,7 @@ impl<T: Transport> Session<T> {
     /// (`graph::OpDesc::parts`): none touches another's result, so they share one launch and one
     /// barrier, and one read of `a`'s packed row. Several rows as [`Session::matmul_routed`].
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_routed_many(
         &mut self,
         a: &DramTensor,
@@ -16322,6 +16509,7 @@ impl<T: Transport> Session<T> {
     /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
     /// to 32 tokens. Under the performance contract (ADR 0008); its padding is undefined.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_grouped(
         &mut self,
         a: &DramTensor,
@@ -16339,6 +16527,7 @@ impl<T: Transport> Session<T> {
     /// no tokens (`docs/guide/mixture-of-experts.md`): they read nothing and their rows are
     /// undefined, but the last page's (the slot a pick not on the card reads).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_grouped_skipping(
         &mut self,
         a: &DramTensor,
@@ -16378,6 +16567,7 @@ impl<T: Transport> Session<T> {
     /// `docs/guide/mixture-of-experts.md`; a capture's own (`profile_mode::OpBytes`) reads
     /// every id as 0.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_grouped_bytes(
         &mut self,
         a: &DramTensor,
@@ -16414,6 +16604,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::rows_write`] says (face rows also narrow the runs: the same datums). `K` must
     /// stay whole in `Dst` (refused otherwise).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_grouped_dense(
         &mut self,
         a: &DramTensor,
@@ -16461,6 +16652,7 @@ impl<T: Transport> Session<T> {
     /// with zero GDDR round-trips for `xp`, `g`, `u`, `h`, writing dense output rows consumed
     /// unchanged by [`Session::combine_dense`].
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn moe_grouped_fused(
         &mut self,
         x: &DramTensor,
@@ -16492,6 +16684,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::moe_grouped_fused`] reading `x` from an already-built [`crate::index::DenseRows`].
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn moe_grouped_fused_from_dense(
         &mut self,
         dense_x: &crate::index::DenseRows,
@@ -16595,6 +16788,7 @@ impl<T: Transport> Session<T> {
     /// `x_next = x + w_s * y` and `xn = rms_norm_grouped(x_next, scale, H, eps)` keeping `x_next`
     /// wholly in L1 between the two phases (zero GDDR read-back of `x_next`).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn hyper_write_norm(
         &mut self,
         x: &DramTensor,
@@ -16651,6 +16845,7 @@ impl<T: Transport> Session<T> {
     /// Fused L1-resident hyper-connection read mix (`Slice 2`): computes
     /// `mean_s(sigmoid(m_low @ w_up_s) * xn_s)` keeping `W_up` for all `S` streams, `m_low`,
     /// `logits`, and the running sum wholly in L1.
+    #[all_or_nothing]
     pub fn hyper_read_mix(
         &mut self,
         m_low: &DramTensor,
@@ -16956,6 +17151,7 @@ impl<T: Transport> Session<T> {
     /// product's output starts on a tile row of its own, and one row gather
     /// stacks the products' rows.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_batched(
         &mut self,
         a: &DramTensor,
@@ -16987,6 +17183,7 @@ impl<T: Transport> Session<T> {
     /// made ([`Session::set_packed_twins`]). The projection after attention reads it with no
     /// repack and no packing op. Its padding is undefined.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn attention_rows(
         &mut self,
         q: &DramTensor,
@@ -17010,6 +17207,7 @@ impl<T: Transport> Session<T> {
     /// (`attention::Softmax::BiasSink`, `sinks`: one head a job, the query rows stacked), or
     /// without (`None`, the same op).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn attention_rows_with(
         &mut self,
         q: &DramTensor,
@@ -17084,6 +17282,7 @@ impl<T: Transport> Session<T> {
     /// (`s` itself, in place), else into a new tensor, returned second. One head a job, a unit a
     /// head while there are units.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn delta_rule_with(
         &mut self,
         operands: [&DramTensor; 6],
@@ -17140,6 +17339,7 @@ impl<T: Transport> Session<T> {
     /// ([`crate::delta_blocks::slices`]: as many as divide its tiles while every job has a unit),
     /// each job a slice's state, `U` and outputs, bit for bit the head's own columns there.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn delta_blocks_with(
         &mut self,
         operands: [&DramTensor; 8],
@@ -17201,6 +17401,7 @@ impl<T: Transport> Session<T> {
     /// ([`crate::delta_blocks::delta_blocks_raw`]). `T` need not be whole blocks: the last block's
     /// missing rows are rows of zeros, bit for bit (`step428_delta_wy_raw`).
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn delta_blocks_raw_with(
         &mut self,
         operands: [&DramTensor; 6],
@@ -17373,6 +17574,7 @@ impl<T: Transport> Session<T> {
     /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
     /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn attention_partials(
         &mut self,
         q: &DramTensor,
@@ -17422,6 +17624,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Attention of rows that each chose their keys ([`crate::chosen_attention::attention_chosen`]).
+    #[all_or_nothing]
     pub fn attention_chosen(
         &mut self,
         of: crate::chosen_attention::Operands<'_>,
@@ -17457,6 +17660,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Chosen blocks of a cache laid by block, as rows ([`crate::block_cache::take_blocks`]).
+    #[all_or_nothing]
     pub fn take_blocks(
         &mut self,
         cache: &DramTensor,
@@ -17474,6 +17678,7 @@ impl<T: Transport> Session<T> {
     /// A flash-style attention's whole rows as one op (`attention::attention_online`): each chain's
     /// heads against its blocks in order on one unit, the running state in L1, `O / L` written.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn attention_online(
         &mut self,
         q: &DramTensor,
@@ -17599,6 +17804,7 @@ impl<T: Transport> Session<T> {
     /// blocks cut into as many pieces as that leaves units for
     /// (`attention_bounded::cut`) and the pieces added up by a second op.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn attention_bounded(
         &mut self,
         q: &DramTensor,
@@ -17790,6 +17996,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::attention_rows`]'s for these items, so the same bits; no twin is made, any
     /// twin of `into`'s allocation is dropped, and nothing of `into` is freed on an error.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn attention_rows_into(
         &mut self,
         q: &DramTensor,
@@ -17844,6 +18051,7 @@ impl<T: Transport> Session<T> {
     /// products (attention's scores, from `Q K^T` to `P V`) skips the stacking
     /// gather after the first and the operand gather before the second.
     #[allow(clippy::too_many_arguments)]
+    #[all_or_nothing]
     pub fn matmul_dram_batched_with(
         &mut self,
         a: &DramTensor,

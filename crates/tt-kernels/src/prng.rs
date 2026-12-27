@@ -60,6 +60,7 @@ use tt_isa::dm::record;
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::numerics::stochastic::advance;
+use tt_macros::all_or_nothing;
 
 use crate::code::Loop;
 use crate::session::Session;
@@ -342,6 +343,7 @@ impl<T: Transport> Session<T> {
     /// A `[rows, cols]` tensor of tile kernel output: tile `t` (row-major tile
     /// order) is seeded `tile_seed(base, t, role)`. Edge-tile padding holds
     /// random words ([`Pad::Undefined`]).
+    #[all_or_nothing]
     pub fn random_tiles(
         &mut self,
         dims: [usize; 2],
@@ -457,6 +459,7 @@ impl<T: Transport> Session<T> {
     /// roundings (`s = fl(hi - lo)`, `fl(fl(u s) + lo)`), then a clamp to the
     /// float below `hi` so the half-open interval is exact. Within
     /// [`uniform_bound`] of the real affine map.
+    #[all_or_nothing]
     pub fn random_uniform(
         &mut self,
         dims: [usize; 2],
@@ -481,6 +484,7 @@ impl<T: Transport> Session<T> {
     /// `1.0` where `u < p`, else `0.0` (`as_int`: `I32` `1`/`0`), for the unit
     /// uniform `u`: the probability of one is `ceil(p 2^23) / 2^23`, within
     /// `2^-23` above `p`.
+    #[all_or_nothing]
     pub fn random_bernoulli(
         &mut self,
         dims: [usize; 2],
@@ -512,6 +516,7 @@ impl<T: Transport> Session<T> {
     /// cosine half) from two independent unit draws, on the existing
     /// `LOG`/`SQRT`/`COS` programs; `1 - u1` is exact and in `(0, 1]`, so the
     /// tail is cut at `sqrt(-2 ln 2^-23) = 5.64` sigma.
+    #[all_or_nothing]
     pub fn random_normal(
         &mut self,
         dims: [usize; 2],
@@ -553,6 +558,7 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::random_normal`] truncated toward zero to `I32` (saturating),
     /// as Rust's `f64 as i32` and so Burn's integer `Distribution::Normal`.
+    #[all_or_nothing]
     pub fn random_normal_int(
         &mut self,
         dims: [usize; 2],
@@ -569,6 +575,7 @@ impl<T: Transport> Session<T> {
     /// evenly as integers allow: every result has `floor(2^23 / R)` or
     /// `ceil(2^23 / R)` of them, so the modulo bias is at most `R / 2^23`
     /// relative ([`int_range_bias`]); `R` is limited to [`INT_RANGE_MAX`].
+    #[all_or_nothing]
     pub fn random_int_range(
         &mut self,
         dims: [usize; 2],
@@ -591,6 +598,7 @@ impl<T: Transport> Session<T> {
 
     /// Integers uniform over all 32 bits (Burn's `Distribution::Default` for
     /// `i32`): the mixed words, raw.
+    #[all_or_nothing]
     pub fn random_int_words(
         &mut self,
         dims: [usize; 2],

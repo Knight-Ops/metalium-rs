@@ -459,6 +459,17 @@ pub struct DramAlloc {
     /// The channel the next narrow weight laid by column starts on ([`DramAlloc::alloc_laid`]):
     /// each starts where the last ended, so narrow weights spread over every channel.
     narrow_next: usize,
+    /// The ops running now, while a session allocates for them ([`DramAlloc::for_ops`]).
+    ops: Option<Ops>,
+}
+
+/// What the ops running now, one inside another, have allocated and not given back
+/// (`Session::open_op`).
+#[derive(Debug, Default)]
+struct Ops {
+    depth: usize,
+    /// By serial, so what an op allocated is what is from its first serial on.
+    made: BTreeMap<u64, Placement>,
 }
 
 /// A paused capture's log and pool ([`DramAlloc::suspend`]).
@@ -595,6 +606,63 @@ impl DramAlloc {
             pool: None,
             keeping: 0,
             narrow_next: 0,
+            ops: None,
+        }
+    }
+
+    /// Allocate for a session's ops from now on: only inside one ([`DramAlloc::open_op`]), which
+    /// a debug build checks at each allocation. An allocator alone, as unit tests use one, keeps
+    /// no such account.
+    pub(crate) fn for_ops(mut self) -> Self {
+        self.ops = Some(Ops::default());
+        self
+    }
+
+    /// An op begins, maybe inside another: the serial its first allocation will have.
+    pub(crate) fn open_op(&mut self) -> u64 {
+        if let Some(ops) = &mut self.ops {
+            ops.depth += 1;
+        }
+        self.serial
+    }
+
+    /// The innermost op ends. What it allocated and did not give back is now the
+    /// op's around it, or nobody's to undo.
+    pub(crate) fn close_op(&mut self) {
+        if let Some(ops) = &mut self.ops {
+            ops.depth -= 1;
+            if ops.depth == 0 {
+                ops.made.clear();
+            }
+        }
+    }
+
+    /// The newest placement made from serial `from` on that was not given back, taken off the
+    /// account: a failed op's to free.
+    pub(crate) fn unfreed_since(&mut self, from: u64) -> Option<Placement> {
+        let made = &mut self.ops.as_mut()?.made;
+        let last = made.last_entry().filter(|e| *e.key() >= from)?;
+        Some(last.remove())
+    }
+
+    /// `p` is given back, now or once nothing reads it: no op's to free any more.
+    pub(crate) fn note_freed(&mut self, p: &Placement) {
+        if let Some(ops) = self.ops.as_mut().filter(|_| p.owned) {
+            ops.made.remove(&p.serial);
+        }
+    }
+
+    /// `p` was allocated: the running op's, if it fails.
+    fn note_made(&mut self, p: &Placement) {
+        if let Some(ops) = &mut self.ops {
+            debug_assert!(
+                ops.depth > 0,
+                "GDDR allocated outside an op: the `Session` method that allocates needs \
+                 `#[all_or_nothing]`, or its tensors are kept when it fails"
+            );
+            if ops.depth > 0 {
+                ops.made.insert(p.serial, p.clone());
+            }
         }
     }
 
@@ -950,6 +1018,8 @@ impl DramAlloc {
                 let mut p = self.alloc_slots(cols.div_ceil(n) * n * rows, slot_bytes)?;
                 debug_assert_eq!(p.slots, (cols.div_ceil(n) * rows) as u64);
                 (p.tiles, p.by_column) = (tiles, Some([rows, cols]));
+                self.note_freed(&p);
+                self.note_made(&p);
                 if let Some(log) = &mut self.log {
                     if let Some(last) = log.last_mut().filter(|l| l.serial == p.serial) {
                         *last = p.clone();
@@ -1004,6 +1074,7 @@ impl DramAlloc {
             owned: true,
             serial: self.serial - 1,
         };
+        self.note_made(&p);
         if let Some(log) = &mut self.log {
             log.push(p.clone());
         }
@@ -1092,6 +1163,7 @@ impl DramAlloc {
             owned: true,
             serial: self.serial - 1,
         };
+        self.note_made(&p);
         if let Some(log) = &mut self.log {
             log.push(p.clone());
         }
@@ -1102,6 +1174,7 @@ impl DramAlloc {
     /// refused after its result was placed gives that back: the slots may be other traces' scratch, or ones that an
     /// earlier op of the capture writes at each replay.
     pub fn free(&mut self, p: &Placement) {
+        self.note_freed(p);
         if !p.owned || self.give_to_pool(p) {
             return;
         }

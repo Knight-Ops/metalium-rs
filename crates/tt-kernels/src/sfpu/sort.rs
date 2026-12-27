@@ -64,6 +64,7 @@
 //! Axis lengths up to [`MAX_AXIS`] are sorted; beyond it is refused.
 
 use std::sync::{Arc, Mutex, OnceLock};
+use tt_macros::all_or_nothing;
 
 use tt_device::Transport;
 use tt_isa::backend::{self, Before, ConfigWords};
@@ -721,6 +722,7 @@ impl<T: Transport> Session<T> {
     ///
     /// Only `spec.n` positions of each problem are meaningful; the padding
     /// positions and lanes are read and ignored. The outputs hold garbage there.
+    #[all_or_nothing]
     pub fn sort_planes(&mut self, planes: &DramTensor, spec: Spec) -> Result<Sorted, TensorError> {
         spec.check()?;
         planes.expect("a sort", spec.elem)?;
@@ -745,16 +747,14 @@ impl<T: Transport> Session<T> {
         let [_, ct] = planes.grid();
         let alloc = self.dram_alloc()?;
         let keys = DramTensor::alloc_elem(alloc, planes.rows, planes.cols, spec.elem)?;
-        let indices = if spec.indices {
-            match DramTensor::alloc_elem(alloc, planes.rows, planes.cols, Elem::I32) {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    alloc.free(&keys.placement);
-                    return Err(e);
-                }
-            }
-        } else {
-            None
+        let indices = match spec.indices {
+            true => Some(DramTensor::alloc_elem(
+                alloc,
+                planes.rows,
+                planes.cols,
+                Elem::I32,
+            )?),
+            false => None,
         };
         let run = |tensor: &DramTensor, tile: usize, at: u64, write: bool| {
             let r = tensor.tensor_ref().encode();
@@ -858,18 +858,7 @@ impl<T: Transport> Session<T> {
             } else {
                 crate::graph::OpDesc::new("sort", results.iter().copied(), results.iter().copied())
             };
-            if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
-                // Only before any stage is queued are the results nobody's: a queued stage still
-                // names them.
-                if n == 0 {
-                    let alloc = self.dram_alloc()?;
-                    alloc.free(&keys.placement);
-                    if let Some(i) = &indices {
-                        alloc.free(&i.placement);
-                    }
-                }
-                return Err(e);
-            }
+            self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET)?;
         }
         Ok(Sorted { keys, indices })
     }

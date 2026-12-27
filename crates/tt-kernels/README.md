@@ -84,6 +84,10 @@ block.
   give the same bits under the reference contract.
 - **Declare padding.** Tiles past a tensor's edge are undefined unless its `Pad` says otherwise. Repairing a view does
   not change its parent's claim.
+- **A failed op keeps nothing.** A `DramTensor` frees nothing when dropped, so a public `Session` method that allocates
+  is `#[all_or_nothing]` ([tt-macros](../tt-macros/README.md)): returning `Err`, it frees all it allocated. A debug build
+  panics at an allocation outside one. A field that keeps a tensor for later ops is named in `Session::keeps`, or a
+  failed op frees it. An op composed outside this crate uses `Session::as_one_op`.
 - **State survives.** Silicon keeps `Dst`, `Config` and mailboxes between programs and processes, so set everything a
   program reads and write whole descriptors.
 - Encoder `unwrap`s in the builders mark bugs in this crate. Failures on the device come back as `RunError` or

@@ -619,7 +619,7 @@ pub const SMOKE: &[&str] = &[
     "step215_prefetch_txn::",
     // A product's own units reading their first job's `B` ahead, in a capture (opt-in).
     "step216_busy_prefetch::",
-    "step480_product_temporaries::",
+    "step480_failed_ops_keep_nothing::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
