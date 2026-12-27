@@ -46,6 +46,8 @@ D=target/quant/muse-glimmer-1.5; M="--model muse-glimmer-1.5 --data $D"
 cargo run --release -p tt-quant -- quantize $M --formats bfp4,bfp2              # on the host, about 3 minutes a layer
 cargo run --release -p tt-quant -- original $M                                  # the original's answers, on the host
 /mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M --min-pcc 0.99    # on both cards
+cargo run --release -p tt-quant -- original $M --prompts                        # and to the prompt set
+/mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M --prompts --min-top1 0.98    # what passes there
 cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         # the BFP4 and BFP2 matrices alone
 /mnt/nvme/tt-lock.sh all env TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device all \
     --filter step398_glimmer::four_sequences                                    # its agreement
@@ -55,6 +57,9 @@ cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         
   the BFP8 one the trace reads (`burn_tt::overwrite`): BFP8 has every value of both, so one trace measures every mix. Logits
   are compared on the cards. A matrix's own cost is taken from the BFP8 model; a whole mix is held to the original in F32,
   whose answers `original` works out once. `step398_glimmer::a_matrix_in_fewer` holds a layer's costs to the host's.
+- **`--prompts`** scores the mixes on the prompt set of the model's own gate (`step398_glimmer::four_sequences`), at the
+  positions the gate scores. A mix that fails there needs no export and no gate run. `export` still chooses by the held-out
+  texts, which have many more positions.
 - **`export`** writes only the matrices that change. `Checkpoint::muse_glimmer_1_5_quantized` reads them over the model's own
   files, and the manifest gives each matrix's format to the loader (`Weights::format`).
 - Its layers norm what they add to the stream, so an error in a matrix's overall size costs nothing.

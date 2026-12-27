@@ -18,6 +18,7 @@ use tt_models::glimmer::sharded::{Likeness, Reads, Weights};
 use tt_models::glimmer::{Glimmer, GlimmerConfig, Layer};
 use tt_models::llama::Precision;
 use tt_models::load::LoadError;
+use tt_models::prompt_sets::Case;
 use tt_models::quant::{Format, Kept};
 
 use crate::bank::{plan_format, Bank, Held};
@@ -216,7 +217,7 @@ pub struct Scorer<'a, B: Backend> {
     base: &'a dyn Weights,
     bank: &'a Bank,
     matrices: &'a [Matrix],
-    text: &'a [Vec<i32>],
+    asked: &'a Asked,
     like: Vec<Likeness<B>>,
     held: BTreeMap<String, BfpFormat>,
 }
@@ -236,7 +237,7 @@ impl<'a, B: Backend> Scorer<'a, B> {
             base,
             bank,
             matrices,
-            text: &original.text,
+            asked: &original.asked,
             like,
             held: BTreeMap::new(),
         }
@@ -253,9 +254,10 @@ impl<'a, B: Backend> Scorer<'a, B> {
             }
         }
         let mut sum = Kept::default();
-        for (text, like) in self.text.iter().zip(&self.like) {
+        let asked = self.asked.text.iter().zip(&self.asked.scored);
+        for ((text, scored), like) in asked.zip(&self.like) {
             let got = self.reads.read(text).map_err(|e| e.to_string())?;
-            for row in like.compare(&got) {
+            for row in &like.compare(&got)[scored.clone()] {
                 sum.positions += 1;
                 sum.pcc += row.pcc;
                 sum.kl += row.kl;
@@ -272,13 +274,14 @@ impl<'a, B: Backend> Scorer<'a, B> {
     }
 }
 
-/// The original model's logits after positions `rows` of each of `text`, whose sequences are all as
-/// long: worked out once on the host, in F32, a layer in memory at a time.
-pub struct Original {
+/// Texts of one length to compare models on, and the positions they are compared at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
     pub text: Vec<Vec<i32>>,
+    /// The positions whose logits are read, the same in every text.
     pub rows: Vec<usize>,
-    /// `[rows, vocab]` a text.
-    pub logits: Vec<Vec<f32>>,
+    /// Those of `rows` that count, a text.
+    pub scored: Vec<Range<usize>>,
 }
 
 /// A position in four, past a text's first ones.
@@ -286,19 +289,71 @@ pub fn every_fourth(tokens: usize) -> Vec<usize> {
     (3..tokens).step_by(4).collect()
 }
 
+impl Asked {
+    /// Every fourth position of texts of one length.
+    pub fn spread(text: Vec<Vec<i32>>) -> Self {
+        let rows = every_fourth(text[0].len());
+        let scored = vec![0..rows.len(); text.len()];
+        Self { text, rows, scored }
+    }
+
+    /// The positions a prompt set is scored at (`tt_models::prompt_sets::agreement`): the one before
+    /// each token of a continuation. What fills a text up to the length of all comes after them,
+    /// where no position scored attends to it.
+    pub fn cases(cases: &[Case]) -> Self {
+        let fed = |c: &Case| c.prompt.len() + c.continuation.len() - 1;
+        let first = cases.iter().map(|c| c.prompt.len() - 1).min();
+        let first = first.expect("a case");
+        let end = cases.iter().map(fed).max().expect("a case");
+        let text = cases.iter().map(|c| {
+            let mut text = [c.prompt, c.continuation].concat();
+            text.resize(fed(c), 0);
+            text.resize(end.next_multiple_of(CHUNK), 0);
+            text
+        });
+        let scored = cases
+            .iter()
+            .map(|c| c.prompt.len() - 1 - first..fed(c) - first);
+        Self {
+            text: text.collect(),
+            rows: (first..end).collect(),
+            scored: scored.collect(),
+        }
+    }
+
+    fn digest(&self, depth: usize) -> String {
+        let numbers = self.text.iter().flatten().copied();
+        let numbers = numbers.chain(self.rows.iter().map(|&r| r as i32));
+        let bytes: Vec<u8> = numbers.flat_map(i32::to_le_bytes).collect();
+        let digest = crate::calibrate::digest(&bytes);
+        format!("{digest} {} {} {depth}", self.text.len(), self.rows.len())
+    }
+}
+
+/// Tokens a prompt set's texts are filled up to a multiple of.
+const CHUNK: usize = 128;
+
+/// The original model's logits at the positions `asked` reads: worked out once on the host, in F32, a
+/// layer in memory at a time.
+pub struct Original {
+    pub asked: Asked,
+    /// `[rows, vocab]` a text.
+    pub logits: Vec<Vec<f32>>,
+}
+
 impl Original {
-    /// What `file` keeps for `text`, or, if it is of other texts or not there, `None`.
-    pub fn open(file: &Path, text: &[Vec<i32>], depth: usize) -> Option<Self> {
+    /// What `file` keeps for `asked`, or, if it is of other texts or not there, `None`.
+    pub fn open(file: &Path, asked: &Asked, depth: usize) -> Option<Self> {
         let map = std::fs::File::open(file).ok()?;
         // SAFETY: written whole and renamed into place, never changed.
         let map = unsafe { memmap2::Mmap::map(&map) }.ok()?;
         let (_, header) = safetensors::SafeTensors::read_metadata(&map).ok()?;
         let of = header.metadata().as_ref()?.get("of")?.clone();
-        if of != Self::of(text, depth) {
+        if of != asked.digest(depth) {
             return None;
         }
         let held = safetensors::SafeTensors::deserialize(&map).ok()?;
-        let logits = (0..text.len()).map(|i| {
+        let logits = (0..asked.text.len()).map(|i| {
             let t = held.tensor(&format!("{i:06}")).ok()?;
             let words = t.data().chunks_exact(4);
             Some(
@@ -308,29 +363,21 @@ impl Original {
             )
         });
         Some(Self {
-            text: text.to_vec(),
-            rows: every_fourth(text[0].len()),
+            asked: asked.clone(),
             logits: logits.collect::<Option<_>>()?,
         })
-    }
-
-    fn of(text: &[Vec<i32>], depth: usize) -> String {
-        let tokens = text.iter().flatten().flat_map(|t| t.to_le_bytes());
-        let digest = crate::calibrate::digest(&tokens.collect::<Vec<u8>>());
-        format!("{digest} {} {depth}", text.len())
     }
 
     /// Works them out from the first `depth` layers of `model` and keeps them in `file`.
     pub fn write(
         file: &Path,
-        text: &[Vec<i32>],
+        asked: &Asked,
         model: &Glimmer<Flex>,
         depth: usize,
         layer: impl FnMut(usize) -> Result<Layer<Flex>, LoadError>,
     ) -> Result<(), String> {
-        let rows = every_fourth(text[0].len());
-        let vocab = model.config().vocab;
-        let ids: Vec<&[i32]> = text.iter().map(Vec::as_slice).collect();
+        let (rows, vocab) = (&asked.rows, model.config().vocab);
+        let ids: Vec<&[i32]> = asked.text.iter().map(Vec::as_slice).collect();
         let runs = model.streamed_logits_of(&ids, depth, DType::F32, &FlexDevice, layer);
         let kept = runs.map_err(|e| e.to_string())?.into_iter().map(|y| {
             let y = y.into_data().to_vec::<f32>().expect("F32 logits");
@@ -343,7 +390,7 @@ impl Original {
             let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, dims, b);
             (format!("{i:06}"), view.expect("the bytes of its shape"))
         });
-        let of = HashMap::from([("of".to_string(), Self::of(text, depth))]);
+        let of = HashMap::from([("of".to_string(), asked.digest(depth))]);
         let part = file.with_extension("part");
         let at = |e: String| format!("{}: {e}", file.display());
         safetensors::serialize_to_file(views, Some(of), &part).map_err(|e| at(e.to_string()))?;
@@ -772,7 +819,8 @@ mod tests {
             rows.map(|r| y[r * CFG.vocab..][..CFG.vocab].to_vec())
                 .into()
         };
-        let exact = |formats: &BTreeMap<String, BfpFormat>| -> f64 {
+        // Each row's divergence, a text after another.
+        let each = |formats: &BTreeMap<String, BfpFormat>| -> Vec<Vec<f64>> {
             let held = matrices.iter().filter_map(|m| {
                 let f = *formats.get(&m.stored).filter(|f| **f != BfpFormat::Bfp8)?;
                 let held = bank.held(m, f).unwrap();
@@ -783,12 +831,15 @@ mod tests {
                 Some((m.name.clone(), (held.dims.to_vec(), w)))
             });
             let changed = replace(model.clone(), held.collect());
-            let each = texts.iter().flat_map(|t| {
+            let each = texts.iter().map(|t| {
                 let (p, q) = (logits(&model, t), logits(&changed, t));
                 let rows = p.iter().zip(&q);
                 rows.map(|(p, q)| divergence(p, q, 0).0).collect::<Vec<_>>()
             });
-            each.sum::<f64>() / 8.0
+            each.collect()
+        };
+        let exact = |formats: &BTreeMap<String, BfpFormat>| -> f64 {
+            each(formats).concat().iter().sum::<f64>() / 8.0
         };
         let storage = Storage {
             matrix: &|s, _, d| whole(s, d),
@@ -799,15 +850,24 @@ mod tests {
         let base = InMemory(&model);
         let file = dir.join("original.safetensors");
         let layer = |l: usize| Ok((*streamed.held(l)).clone());
-        Original::write(&file, &texts, &streamed.model, 2, layer).unwrap();
-        let original = Original::open(&file, &texts, 2).unwrap();
+        let mut asked = Asked::spread(texts.to_vec());
+        assert_eq!(asked.rows, rows);
+        Original::write(&file, &asked, &streamed.model, 2, layer).unwrap();
+        let original = Original::open(&file, &asked, 2).unwrap();
         for (t, got) in texts.iter().zip(&original.logits) {
             let far = got.iter().zip(logits(&model, t).concat());
             let far = far.map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             assert!(far < 1e-4, "{far}");
         }
-        assert!(Original::open(&file, &texts[..1], 2).is_none());
-        assert!(Original::open(&file, &texts, 1).is_none());
+        assert!(Original::open(&file, &Asked::spread(texts[..1].to_vec()), 2).is_none());
+        assert!(Original::open(&file, &asked, 1).is_none());
+        let other = Asked {
+            rows: rows.iter().map(|r| r - 1).collect(),
+            ..asked.clone()
+        };
+        assert!(Original::open(&file, &other, 2).is_none(), "other rows");
+        asked.scored = vec![1..3, 0..1];
+        let part = Original::open(&file, &asked, 2).unwrap();
         written_over_its_files_a_mix_is_itself(&dir, &base, &bank, &matrices);
         for shards in [1, 2] {
             let devices = vec![FlexDevice; shards];
@@ -873,7 +933,39 @@ mod tests {
                 assert_eq!(got.pcc > 1.0 - 1e-6, same, "{got:?}");
                 assert!(!same || got.top1 == 1.0);
             }
+            // Of each text only the rows that count.
+            let mut scorer = Scorer::new(&mut reads, &base, &bank, &matrices, &part);
+            let got = scorer.score(some[2]).unwrap();
+            let want = each(&some[2].formats);
+            let want = (want[0][1] + want[0][2] + want[1][0]) / 3.0;
+            assert_eq!(got.positions, 3);
+            assert!((got.kl - want).abs() < 1e-2 * want, "{got:?}, {want}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Scored where `agreement` scores a case: the row before each token of its continuation, from the
+    /// texts as they were, whatever fills them up.
+    #[test]
+    fn a_prompt_set_is_asked_where_its_continuations_are_predicted() {
+        let case = |prompt, continuation| Case {
+            chat: "",
+            prompt,
+            continuation,
+            top5: &[],
+            logits: &[],
+        };
+        let cases = [case(&[1, 2, 3], &[4, 5]), case(&[6, 7], &[8, 9, 10, 11])];
+        let asked = Asked::cases(&cases);
+        assert!(asked.text.iter().all(|t| t.len() == CHUNK));
+        assert_eq!(asked.rows, [1, 2, 3, 4]);
+        for ((case, text), scored) in cases.iter().zip(&asked.text).zip(&asked.scored) {
+            let fed = [case.prompt, case.continuation].concat();
+            let rows = &asked.rows[scored.clone()];
+            assert_eq!(rows.len(), case.continuation.len());
+            for (row, next) in rows.iter().zip(case.continuation) {
+                assert_eq!((&text[..=*row], *next), (&fed[..=*row], fed[row + 1]));
+            }
+        }
     }
 }

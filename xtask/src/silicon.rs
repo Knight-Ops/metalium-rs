@@ -257,9 +257,11 @@ const LONG: &[(&str, u64)] = &[
         "step398_glimmer::a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards",
         1200,
     ),
+    // The reference alone is some 12 minutes on the host; 1,345 s of a mix whose blocks were not yet
+    // timed (`1798377544`), and its limit must not end a run with both cards at work.
     (
         "step398_glimmer::four_sequences_on_two_cards_agree_with_transformers",
-        1400,
+        3600,
     ),
     ("silicon_bench_models::qwen4_pipeline_generation_on_cards", 3600),
     // Two cards: Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
