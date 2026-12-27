@@ -316,6 +316,12 @@ Tensor parallelism on the 1.7B unless named; what is built: [multi-card guide](.
 | Prompt chunks run eagerly instead of traced, with job and program templates (or one GDDR list a layer), so that nothing scales with trace size (2026-12-19; bounded, not built) | Inkling, 512 rows, two dummy cards: 18,429 ops a card at 11.1 ms of host time each, 1.8 ms of it queueing | The host would have to stay under 23 us an op at 1,024 rows and 40 us at 2,048. Lists also cannot cross the BAR (~11 s a chunk even as records) | Host cost an op falls by two orders of magnitude, and lists are fetched from GDDR or pinned memory | [log](performance-log.md#trace-recordsmd-what-an-eager-chunk-costs-the-host-2026-12-19-two-dummy-cards-no-run-id) |
 | Chunks of 1k, 2k, 2k, 2k, 1k rows, to shorten the two-card pipeline's bubble (2026-12-25; arithmetic, never built) | 8,192 tokens of Qwen4: 3,174 ms, against 3,095 for four chunks of 2k and 3,141 for eight of 1k (measured: 3,171 and 3,196) | Both stages take the same time for a chunk, so any order takes the sum of the chunks plus the longest one. The longest stays 2k, and two chunks of 1k cost more than one of 2k | The cards' shares of a chunk differ, or a size has a lower cost a row and a short slot | slot times ~619 and ~349 ms, `1798066413`, `1798065436`; all 34 mixes tried |
 
+## Quantizing weights
+
+| Approach | Result | Why dropped | Retry only if | Evidence |
+|---|---|---|---|---|
+| Each calibration position weighted by one over its size in the original layer's output (`refine --weigh`, deleted), so that a few very large activations do not decide the fit | SmolLM2-1.7B, all BFP4, top-1 on held-out text over three calibration folds: 86.3%, 86.8%, 86.3%, against 90.4%, 90.5%, 91.1% without. With `--align`: 87.5%, 87.7%, 87.4%, against 87.6%, 90.5%, 90.9% | Worse on every fold, and the layers' own error, which it was to lower, doubled. With `--align` it lowered layer 1's by 38% and still lost | A weight taken from the loss's own gradient at each position, not from the activations' size | 2026-12-26, card 0, `--fold 0` to `2` |
+
 ## Losing knobs still in the code
 
 The rule is to delete them; these remain: `TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, and the NIU fast

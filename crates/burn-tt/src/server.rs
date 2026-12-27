@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use tt_kernels::codec::{Reader, Writer};
+use tt_kernels::index::Repeats;
 use tt_kernels::tensor::{Block, BlockMove};
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -662,13 +663,15 @@ pub trait Engine {
     fn capture_failed(&mut self) -> bool {
         false
     }
-    /// [`Engine::scatter_rows`] into `table` itself (`Session::scatter_rows_into`).
+    /// [`Engine::scatter_rows`] into `table` itself (`Session::scatter_rows_with`), `repeats` what
+    /// it promises of a row named twice.
     fn scatter_rows_into(
         &mut self,
         _table: BufferId,
         _indices: BufferId,
         _values: BlockArg,
         _column: bool,
+        _repeats: Repeats,
     ) -> Result<(), TtError> {
         Err(unsupported())
     }
@@ -3117,6 +3120,7 @@ impl DramBuffers {
         indices: BufferId,
         values: BlockArg,
         column: bool,
+        repeats: Repeats,
     ) -> Result<(), TtError> {
         self.refuse_bfp_scatter([table, values.id])?;
         let (tt, tv) = (self.operand(table)?, self.operand(values.id)?);
@@ -3126,7 +3130,7 @@ impl DramBuffers {
             at: values.at,
             dims: values.dims,
         };
-        s.scatter_rows_into_block(&tt, ti, block, column)
+        s.scatter_rows_with(&tt, ti, block, column, repeats)
             .map_err(TtError::from)
     }
 
@@ -8737,9 +8741,10 @@ where
         indices: BufferId,
         values: BlockArg,
         column: bool,
+        repeats: Repeats,
     ) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.scatter_rows_into(&mut *self.session, table, indices, values, column)
+        bufs.scatter_rows_into(&mut *self.session, table, indices, values, column, repeats)
     }
     fn scatter_row_segments_into(
         &mut self,
@@ -9092,7 +9097,8 @@ pub(crate) fn write_state_rows(
             id: ids.get(values.id)?,
             ..values
         };
-        engine.scatter_rows_into(ids.get(table)?, ids.get(indices)?, values, true)
+        let (table, indices) = (ids.get(table)?, ids.get(indices)?);
+        engine.scatter_rows_into(table, indices, values, true, Repeats::LastWins)
     })
 }
 
@@ -9140,9 +9146,10 @@ pub(crate) fn scatter_rows_into(
     indices: BufferId,
     values: BlockArg,
     column: bool,
+    repeats: Repeats,
 ) -> Result<u64, TtError> {
     // `None` for the column flag: the values' rows are one row's segments.
-    write_rows_in_place(device, table, indices, values, Some(column))
+    write_rows_in_place(device, table, indices, values, Some((column, repeats)))
 }
 
 /// [`Engine::scatter_row_segments_into`] into `table`, a state of the open capture, in place, as
@@ -9161,7 +9168,7 @@ fn write_rows_in_place(
     table: BufferId,
     indices: BufferId,
     values: BlockArg,
-    column: Option<bool>,
+    column: Option<(bool, Repeats)>,
 ) -> Result<u64, TtError> {
     if donated_since(table).is_none() {
         return Err(TtError::Device(format!(
@@ -9185,7 +9192,9 @@ fn write_rows_in_place(
         };
         let (table, indices) = (ids.get(table)?, ids.get(indices)?);
         match column {
-            Some(column) => engine.scatter_rows_into(table, indices, values, column),
+            Some((column, repeats)) => {
+                engine.scatter_rows_into(table, indices, values, column, repeats)
+            }
             None => engine.scatter_row_segments_into(table, indices, values),
         }
     })?;
@@ -10529,15 +10538,11 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         indices: BufferId,
         values: BlockArg,
         column: bool,
+        repeats: Repeats,
     ) -> Result<(), TtError> {
         let bufs = &mut self.buffers;
-        bufs.scatter_rows_into(
-            self.fabric.chips[0].session(),
-            table,
-            indices,
-            values,
-            column,
-        )
+        let s = self.fabric.chips[0].session();
+        bufs.scatter_rows_into(s, table, indices, values, column, repeats)
     }
     fn scatter_row_segments_into(
         &mut self,

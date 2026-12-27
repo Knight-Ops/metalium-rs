@@ -136,8 +136,8 @@ fn the_proof_runs_before_the_first_exchange() {
         let got = mesh.exchange([&own[0].1, &own[1].1]).unwrap();
         mesh.sync().unwrap();
         for (s, &(xa, xb)) in LINKS.iter().enumerate() {
-            // The exchange's window numbers its transfers from the start its sender had before the
-            // proof's one send.
+            // A window numbers its transfers by `ISSUED`, and counts what the partner took in words of
+            // its own (`ring::TX_ACKED`): `ACKED` stays at the proof's send.
             let tx = t(if s == 0 { xa } else { xb });
             let d = mesh.card(s).device();
             let w = d.alloc_window(WindowKind::TwoMib).unwrap();

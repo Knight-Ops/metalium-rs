@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use burn_tt::storage::Rows;
 use burn_tt::{BoundedBias, BoundedKeys};
 
@@ -379,10 +379,7 @@ impl<B: Backend> ShardedDraft<B> {
 
     fn write(cache: Tensor<B, 4>, rows: &Tensor<B, 2, Int>, new: Tensor<B, 2>) -> Tensor<B, 4> {
         let shape @ [n, kv, ring, d] = cache.dims();
-        cache
-            .reshape([n * kv * ring, d])
-            .scatter_nd(rows.clone(), new, IndexingUpdateOp::Assign)
-            .reshape(shape)
+        burn_tt::write_rows(cache.reshape([n * kv * ring, d]), rows, new).reshape(shape)
     }
 }
 

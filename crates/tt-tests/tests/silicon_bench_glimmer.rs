@@ -162,7 +162,15 @@ fn time(g: &Traced<'_, burn_tt::Tt>, plan: &Plan, name: &str) {
     for &c in &plan.chunks {
         let tokens: Vec<i32> = (0..c as i32).map(|i| 1000 + 7 * i).collect();
         let mut times = Vec::new();
-        for start in (0..=plan.max_len - c).step_by(c).take(12) {
+        // A profile stamps a few of a chunk's ops a replay: `TT_GEN_CHUNK_RUNS` for all of them.
+        let starts = (0..plan.max_len / c).map(|i| i * c);
+        let runs: usize = env("TT_GEN_CHUNK_RUNS", "0").parse().unwrap();
+        let runs = if runs == 0 {
+            starts.len().min(12)
+        } else {
+            runs
+        };
+        for start in starts.cycle().take(runs) {
             let t = Instant::now();
             g.chunk(&tokens, start, Some(pick(&mut draws))).unwrap();
             times.push(ms(t));

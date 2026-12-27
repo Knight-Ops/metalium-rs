@@ -75,6 +75,7 @@
 use std::collections::HashMap;
 
 use tt_device::Transport;
+use tt_kernels::index::Repeats;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{Mesh, MeshTrace};
 use tt_kernels::session::{BatchedLayout, Session};
@@ -2335,7 +2336,7 @@ where
         indices: BufferId,
         values: BlockArg,
         column: bool,
-        into: bool,
+        into: Option<Repeats>,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let Some(Placed::Parts(p)) = self.placed.get(&table).cloned() else {
             unreachable!("a state placed by heads")
@@ -2354,8 +2355,8 @@ where
                     dims: b.dims,
                 };
                 let s = self.mesh.card(c);
-                if into {
-                    s.scatter_rows_into_block(&part, &ti, block, column)
+                if let Some(repeats) = into {
+                    s.scatter_rows_with(&part, &ti, block, column, repeats)
                         .map_err(TtError::from)?;
                 } else {
                     let copy = s.copy(&part).map_err(TtError::from)?;
@@ -2377,7 +2378,7 @@ where
             }
             return Err(e);
         }
-        if into {
+        if into.is_some() {
             return Ok(None);
         }
         let dims = [p.rows, p.cols];
@@ -5122,7 +5123,7 @@ where
                 at: [0, 0],
                 dims: whole,
             };
-            let made = self.write_heads(table, parts, indices, block, column, false)?;
+            let made = self.write_heads(table, parts, indices, block, column, None)?;
             return Ok(made.expect("a copy"));
         }
         self.rep_op("scatter", |bf, s, m| {
@@ -5138,13 +5139,15 @@ where
         indices: BufferId,
         values: BlockArg,
         column: bool,
+        repeats: Repeats,
     ) -> Result<(), TtError> {
         if let Some(parts) = self.one_part(table) {
-            self.write_heads(table, parts, indices, values, column, true)?;
+            self.write_heads(table, parts, indices, values, column, Some(repeats))?;
             return Ok(());
         }
         self.each("scatter", |bf, s, m| {
-            bf.scatter_rows_into(s, m.id(table)?, m.id(indices)?, m.blk(values)?, column)
+            let values = m.blk(values)?;
+            bf.scatter_rows_into(s, m.id(table)?, m.id(indices)?, values, column, repeats)
         })?;
         Ok(())
     }
