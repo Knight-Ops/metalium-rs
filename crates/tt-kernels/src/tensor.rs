@@ -14356,8 +14356,55 @@ pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32) -> Vec<Wor
     out
 }
 
+/// The source tile `(input, tile row, tile column)` whose datums output tile `(i, j)` of `[rows,
+/// cols]` takes each at its own place, where `source` (an output datum's input and `[row, column]`
+/// there) says so of all 1,024: that tile moves as it lies, no datum copied by itself.
+pub(crate) fn whole_source_tile(
+    source: impl Fn(usize) -> Option<(usize, [usize; 2])>,
+    [rows, cols]: [usize; 2],
+    [i, j]: [usize; 2],
+) -> Option<(usize, [usize; 2])> {
+    if (i + 1) * 32 > rows || (j + 1) * 32 > cols {
+        return None;
+    }
+    let first @ (input, [r0, c0]) = source(i * 32 * cols + j * 32)?;
+    let whole = r0 % 32 == 0
+        && c0 % 32 == 0
+        && (0..1024).all(|k| {
+            let (r, c) = (k / 32, k % 32);
+            source((i * 32 + r) * cols + j * 32 + c) == Some((first.0, [r0 + r, c0 + c]))
+        });
+    whole.then_some((input, [r0 / 32, c0 / 32]))
+}
+
+#[cfg(test)]
+mod whole_tiles {
+    use super::whole_source_tile;
+
+    /// A tile of a map is one source tile only where every datum of it is, each at its own place.
+    #[test]
+    fn a_whole_source_tile_is_every_datum_at_its_own_place() {
+        // Two inputs of `[70, 64]` side by side.
+        let dims = [70, 128];
+        let joined = |at: usize| Some((at / 64 % 2, [at / 128, at % 64]));
+        assert_eq!(whole_source_tile(joined, dims, [1, 3]), Some((1, [1, 1])));
+        assert_eq!(whole_source_tile(joined, dims, [0, 0]), Some((0, [0, 0])));
+        assert_eq!(whole_source_tile(joined, dims, [2, 0]), None, "ragged");
+        // Controls: one datum of another row, another input or none; a source off the grid.
+        let last = 63 * 128 + 127;
+        for other in [Some((1, [62, 63])), Some((0, [63, 63])), None] {
+            let forged = |at| if at == last { other } else { joined(at) };
+            assert_eq!(whole_source_tile(forged, dims, [1, 3]), None, "{other:?}");
+            assert_eq!(whole_source_tile(forged, dims, [1, 2]), Some((1, [1, 0])));
+        }
+        let off = |at: usize| Some((0, [at / 128 + 1, at % 128]));
+        assert_eq!(whole_source_tile(off, dims, [0, 0]), None);
+    }
+}
+
 /// Assemble raw datums from multiple resident tensors using static geometry.
 ///
+/// An output tile that is one source tile is read and written, its datums not copied one by one.
 /// With `twin`, a one-row F32 result's packed twin is written as [`repack`] describes.
 pub fn repack_many(
     alloc: &mut DramAlloc,
@@ -14412,6 +14459,35 @@ pub fn repack_many(
     let mut rereads = false;
     for i in 0..rt {
         for j in 0..ct {
+            if let Some((source, [si, sj])) =
+                whole_source_tile(|at| Some(sources[at]), [rows, cols], [i, j])
+            {
+                let from = inputs[source].tile(si, sj);
+                let [t0, t1] = out.tensor_ref().encode();
+                let run = record::WRITE_RUN;
+                jobs.push(vec![Step::Transfer {
+                    what: "native repack",
+                    depth: 1,
+                    batches: vec![TransferBatch {
+                        read: vec![[
+                            op::READ,
+                            from.channel().index() as u32,
+                            0,
+                            from.offset() as u32,
+                            output as u32,
+                            TILE_SLOT as u32,
+                            0,
+                            0,
+                        ]],
+                        write: vec![
+                            [run, (i * ct + j) as u32, 1, output as u32, 0, 0, 0, 0],
+                            t0,
+                            t1,
+                        ],
+                    }],
+                }]);
+                continue;
+            }
             let mut tiles =
                 std::collections::BTreeMap::<(usize, usize), Vec<(usize, usize)>>::new();
             for r in 0..32.min(rows - i * 32) {

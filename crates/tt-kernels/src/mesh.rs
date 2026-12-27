@@ -2358,7 +2358,8 @@ fn even_share(ranges: &[(tt_isa::dram::DramRange, tt_isa::dram::DramRange)], max
     let piece = tt_isa::eth::mover::queue::PIECE_BYTES;
     let bytes: u64 = ranges.iter().map(|(src, _)| src.len() + piece).sum();
     let share = |n: u64| bytes.div_ceil(n) + piece + CUT_MIN + 64;
-    let n = (bytes.div_ceil(max)..).find(|&n| n == 1 || share(n) <= max);
+    // Nothing left to send (a one-way hop's receiver, ranges of whole transfers) is one share.
+    let n = (bytes.div_ceil(max).max(1)..).find(|&n| n == 1 || share(n) <= max);
     match n {
         Some(n) if n > 1 => share(n),
         _ => max,
@@ -2622,6 +2623,21 @@ mod packing {
         let halves = sizes(&e);
         assert_eq!(halves.len(), 2);
         assert!(halves.iter().all(|&b| b > 28 * 1024), "{halves:?}");
+    }
+
+    #[test]
+    fn a_card_with_nothing_left_to_send_has_no_transfer_for_it() {
+        let words = NocCoord::<Noc0>::new(1, 2).unwrap();
+        let max = queue::window_slot_bytes(4);
+        // A one-way hop, either way: the receiving card's side of the exchange.
+        for sender in 0..2 {
+            assert!(packed(Vec::new(), words, max, sender).is_empty());
+        }
+        // Ranges of exactly two whole transfers each (`deal`), with nothing over.
+        let whole = runs(2 * (u64::from(max) - 64));
+        let e = packed(whole.clone(), words, max, 0);
+        check(&e, &whole, max);
+        assert_eq!(e.len(), 16);
     }
 
     #[test]

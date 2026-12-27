@@ -74,6 +74,7 @@ burn.workspace = true
 tt-mnist = { path = "../tt-mnist" }
 # The model ladder (step165 onward): pretrained models and their loader.
 tt-models = { path = "../tt-models" }
+tt-quant = { path = "../tt-quant" }
 # silicon_serve: the OpenAI-compatible server end to end on the card, driven over its router.
 tt-serve = { path = "../tt-serve" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
