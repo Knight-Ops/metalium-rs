@@ -504,7 +504,7 @@ fn held_out(a: &Args, cases: &[Case]) -> Result<Vec<Sequence>, String> {
 /// [`solve`] for Glimmer, on the two cards that hold it.
 fn solve_on_cards(a: &Args) -> Result<(), String> {
     use burn_tt::mesh_pair::{attach_kmd, PairConfig};
-    use tt_models::glimmer::traced::{card_storage, Ethernet, FIDELITY};
+    use tt_models::glimmer::traced::{card_storage, Ethernet, TracedTexts, FIDELITY};
 
     let cases = &muse_glimmer_1_5::CASES;
     let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
@@ -538,7 +538,7 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
         attach_kmd(devices, burn_tt::TileChoice::All, config).map_err(|e| e.to_string())?;
     let storage = card_storage();
     burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
-        let mut model = ShardedGlimmer::<burn_tt::Tt>::new(
+        let model = ShardedGlimmer::<burn_tt::Tt>::new(
             &MUSE_GLIMMER_1_5,
             depth,
             &base,
@@ -546,8 +546,10 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
             &devices,
             std::sync::Arc::new(Ethernet),
         );
-        let model = &mut model;
-        let (on, at) = (&*text, every_fourth(text[0].len()));
+        let texts = |text: &[Vec<i32>]| {
+            let tokens = text[0].len();
+            TracedTexts::new(&model, tokens, &every_fourth(tokens)).map_err(|e| e.to_string())
+        };
         let started = std::time::Instant::now();
         let in_time = |done: &str| {
             let spent = started.elapsed().as_secs_f64() / 60.0;
@@ -560,13 +562,11 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
         };
         let all = stored(&matrices).len();
         let units = costs(
-            model,
+            &mut texts(&text)?,
             &base,
             &bank,
             &matrices,
-            &storage,
-            on,
-            &at,
+            &text,
             kept,
             |u| {
                 let kept = serde_json::to_vec_pretty(u).map_err(|e| e.to_string())?;
@@ -580,11 +580,12 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
         let mixes = frontier(&units);
         let mut scores = scores(a, &units, &held_out)?;
         let mut done = scores.kept().len();
-        let mut scorer = Scorer::new(model, &base, &bank, &matrices, &storage, &original);
+        let mut reads = texts(&original.text)?;
+        let mut scorer = Scorer::new(&mut reads, &base, &bank, &matrices, &original);
         search(a, &mixes, &mut scores, |mix| {
             in_time(&format!("{done} mixes"))?;
             done += 1;
-            Ok(scorer.score(mix))
+            scorer.score(mix)
         })
     })
 }

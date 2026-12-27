@@ -37,7 +37,7 @@ use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 pub use draft::Round;
 mod reading;
 use draft::{DraftIndex, ShardedDraft};
-pub use reading::{Like, Likeness, Reader, Reading};
+pub use reading::{Eager, Like, Likeness, Reads};
 
 use super::GlimmerConfig;
 use crate::generate::{float_input, input, TracedBackend};
@@ -1276,71 +1276,6 @@ impl<B: Backend> ShardedGlimmer<B> {
         self.gather(rows.collect())
     }
 
-    /// Each shard's stream of `tokens` (as [`Self::embedded`]) before the first layer.
-    fn streams(&self, tokens: &[Tensor<B, 2, Int>]) -> Vec<Stream<B>> {
-        let whole = self.embedded(tokens).into_iter().zip(&self.shards);
-        whole
-            .map(|(x, s)| Stream {
-                x: s.embed_norm.forward(cast(x, DType::F32), DType::F32),
-                normed: None,
-            })
-            .collect()
-    }
-
-    /// The streams `xs` through layer `l`, and each shard's new keys and values.
-    fn layer(
-        &self,
-        l: usize,
-        xs: &mut [Stream<B>],
-        passes: &[Pass<B>],
-        cache: &ShardedCache<B>,
-    ) -> Vec<[Tensor<B, 4>; 2]> {
-        let cfg = &self.config;
-        let heads = self.heads();
-        let mut state = Vec::with_capacity(self.shards.len());
-        let mut parts = Vec::with_capacity(self.shards.len());
-        for (s, shard) in self.shards.iter().enumerate() {
-            let pass = &passes[s];
-            let access = if cfg.is_global(l) {
-                &pass.global
-            } else {
-                &pass.sliding
-            };
-            let kv = [2 * l, 2 * l + 1].map(|i| cache.state[s][i].clone());
-            let layer = &shard.layers[l];
-            let h = xs[s].normed(&layer.input_norm, self.operand);
-            let (part, new) = layer.attention_part(
-                shard,
-                heads,
-                cfg.rope_theta_of(l).map(|_| &pass.rope),
-                access,
-                kv,
-                h,
-                self.operand,
-            );
-            parts.push(part);
-            state.push(new);
-        }
-        self.settle(
-            parts,
-            xs,
-            |s| &s.layers[l].attention_norm,
-            |s| Some(&s.layers[l].mlp_norm),
-        );
-        let parts = self.shards.iter().zip(xs.iter_mut()).map(|(s, x)| {
-            let h = x.normed(&s.layers[l].mlp_norm, self.operand);
-            s.layers[l].mlp_part(h, self.operand)
-        });
-        let parts = parts.collect();
-        self.settle(
-            parts,
-            xs,
-            |s| &s.layers[l].output_norm,
-            |s| s.layers.get(l + 1).map(|next| &next.input_norm),
-        );
-        state
-    }
-
     /// `tokens[c]` (the same ids `[n, t]` on each shard) through every layer, reading `cache` by
     /// each shard's pass: the streams `[n, t, hidden]` and the new state.
     fn layers(
@@ -1349,15 +1284,61 @@ impl<B: Backend> ShardedGlimmer<B> {
         passes: &[Pass<B>],
         cache: &ShardedCache<B>,
     ) -> (Vec<Tensor<B, 3>>, Vec<Vec<Tensor<B, 4>>>) {
-        let mut xs = self.streams(tokens);
+        let cfg = &self.config;
+        let heads = self.heads();
+        let mut xs: Vec<Stream<B>> = self
+            .embedded(tokens)
+            .into_iter()
+            .zip(&self.shards)
+            .map(|(x, s)| Stream {
+                x: s.embed_norm.forward(cast(x, DType::F32), DType::F32),
+                normed: None,
+            })
+            .collect();
         let mut state: Vec<Vec<Tensor<B, 4>>> = vec![Vec::new(); self.shards.len()];
         let taps = self.draft.as_ref().map_or(&[][..], |d| d.config.taps);
         let mut tapped: Vec<Vec<Tensor<B, 3>>> = vec![Vec::new(); self.shards.len()];
         for l in 0..self.depth() {
-            let new = self.layer(l, &mut xs, passes, cache);
-            for (state, new) in state.iter_mut().zip(new) {
-                state.extend(new);
+            let mut parts = Vec::with_capacity(self.shards.len());
+            for (s, shard) in self.shards.iter().enumerate() {
+                let pass = &passes[s];
+                let access = if cfg.is_global(l) {
+                    &pass.global
+                } else {
+                    &pass.sliding
+                };
+                let kv = [2 * l, 2 * l + 1].map(|i| cache.state[s][i].clone());
+                let layer = &shard.layers[l];
+                let h = xs[s].normed(&layer.input_norm, self.operand);
+                let (part, new) = layer.attention_part(
+                    shard,
+                    heads,
+                    cfg.rope_theta_of(l).map(|_| &pass.rope),
+                    access,
+                    kv,
+                    h,
+                    self.operand,
+                );
+                parts.push(part);
+                state[s].extend(new);
             }
+            self.settle(
+                parts,
+                &mut xs,
+                |s| &s.layers[l].attention_norm,
+                |s| Some(&s.layers[l].mlp_norm),
+            );
+            let parts = self.shards.iter().zip(&mut xs).map(|(s, x)| {
+                let h = x.normed(&s.layers[l].mlp_norm, self.operand);
+                s.layers[l].mlp_part(h, self.operand)
+            });
+            let parts = parts.collect();
+            self.settle(
+                parts,
+                &mut xs,
+                |s| &s.layers[l].output_norm,
+                |s| s.layers.get(l + 1).map(|next| &next.input_norm),
+            );
             for _ in taps.iter().filter(|&&tap| tap == l) {
                 for (tapped, stream) in tapped.iter_mut().zip(&xs) {
                     tapped.push(stream.x.clone());
@@ -1404,7 +1385,8 @@ impl<B: Backend> ShardedGlimmer<B> {
     /// (`start + c <= len`): each shard's logits after row `last` ([`Self::logits`]), `[1, vocab /
     /// of]`, and the new state. Each
     /// argument is the same value on each shard (`[1, c]`, `[1]`, `[1]`). Rows past `last` are
-    /// padding: what they write is overwritten or masked before anything reads it.
+    /// padding: what they write is overwritten or masked before anything reads it. `last` may name
+    /// `n` rows, whose logits are then `[n, vocab / of]`.
     pub fn chunk(
         &self,
         tokens: &[Tensor<B, 2, Int>],
@@ -1437,7 +1419,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             .map(|(x, last)| {
                 x.reshape([c, hidden])
                     .select(0, last.clone())
-                    .reshape([1, 1, hidden])
+                    .reshape([1, last.dims()[0], hidden])
             })
             .collect();
         (self.logits(rows), state)

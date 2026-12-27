@@ -13,7 +13,8 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::storage::RowSource;
 use burn_tt::{TtBackend, TtDevice};
 use tt_layout::bfp::BfpFormat;
-use tt_models::glimmer::sharded::{Likeness, Reader, Reading, ShardedGlimmer, Storage, Weights};
+use tt_models::generate::GenerateError;
+use tt_models::glimmer::sharded::{Likeness, Reads, Weights};
 use tt_models::glimmer::{Glimmer, GlimmerConfig, Layer};
 use tt_models::llama::Precision;
 use tt_models::load::LoadError;
@@ -211,57 +212,49 @@ fn place(stored: &str) -> (usize, &str) {
 /// Mixes measured whole on a sharded model, against the original's logits.
 pub struct Scorer<'a, B: Backend> {
     /// Holds the last mix measured; at first all BFP8 of `base`.
-    model: &'a mut ShardedGlimmer<B>,
+    reads: &'a mut dyn Reads<B>,
     base: &'a dyn Weights,
     bank: &'a Bank,
     matrices: &'a [Matrix],
-    storage: &'a Storage<'a, B>,
-    original: &'a Original,
-    reader: Reader<B>,
+    text: &'a [Vec<i32>],
     like: Vec<Likeness<B>>,
     held: BTreeMap<String, BfpFormat>,
 }
 
 impl<'a, B: Backend> Scorer<'a, B> {
     pub fn new(
-        model: &'a mut ShardedGlimmer<B>,
+        reads: &'a mut dyn Reads<B>,
         base: &'a dyn Weights,
         bank: &'a Bank,
         matrices: &'a [Matrix],
-        storage: &'a Storage<'a, B>,
         original: &'a Original,
     ) -> Self {
-        let reader = model.reader(original.text[0].len());
-        let like = original.logits.iter().map(|z| model.likeness(z)).collect();
+        let like = original.logits.iter();
+        let like = like.map(|z| reads.model().likeness(z)).collect();
         Self {
-            model,
+            reads,
             base,
             bank,
             matrices,
-            storage,
-            original,
-            reader,
+            text: &original.text,
             like,
             held: BTreeMap::new(),
         }
     }
 
-    pub fn score(&mut self, mix: &Mix) -> Kept {
+    pub fn score(&mut self, mix: &Mix) -> Result<Kept, String> {
         let mixed = Mixed::new(self.base, self.bank, self.matrices, &mix.formats);
         for (name, format) in &mix.formats {
             if *self.held.get(name).unwrap_or(&BfpFormat::Bfp8) != *format {
                 let (l, kind) = place(name);
-                let changed = self.model.matrix(l, kind, &mixed, self.storage);
-                self.model.swap(l, kind, changed);
+                let held = self.reads.hold(l, kind, &mixed);
+                held.map_err(|e| e.to_string())?;
                 self.held.insert(name.clone(), *format);
             }
         }
         let mut sum = Kept::default();
-        for (text, like) in self.original.text.iter().zip(&self.like) {
-            let mut on = self.model.read(&self.reader, text);
-            self.model
-                .read_on(&self.reader, &mut on, self.model.depth());
-            let got = self.model.read_logits(&on, &self.original.rows);
+        for (text, like) in self.text.iter().zip(&self.like) {
+            let got = self.reads.read(text).map_err(|e| e.to_string())?;
             for row in like.compare(&got) {
                 sum.positions += 1;
                 sum.pcc += row.pcc;
@@ -270,12 +263,12 @@ impl<'a, B: Backend> Scorer<'a, B> {
             }
         }
         let n = sum.positions as f64;
-        Kept {
+        Ok(Kept {
             positions: sum.positions,
             pcc: sum.pcc / n,
             top1: sum.top1 / n,
             kl: sum.kl / n,
-        }
+        })
     }
 }
 
@@ -358,71 +351,54 @@ impl Original {
     }
 }
 
-/// What each stored matrix of `model` (all BFP8, of `base`) costs in BFP4 and BFP2: the
-/// mean KL divergence from the BFP8 model's next tokens after positions `rows` of `text`, whose
-/// sequences are all as long. One matrix is changed at a time and the text read on from its layer.
-/// `kept` is what an earlier call measured, and `keep` is given all so far after each matrix.
-#[allow(clippy::too_many_arguments)]
+/// What each stored matrix of the model `reads` holds (all BFP8, of `base`) costs in BFP4 and BFP2: the
+/// mean KL divergence from the BFP8 model's next tokens over the rows read of `text`. One matrix is
+/// changed at a time. `kept` is what an earlier call measured, and `keep` is given all so far after
+/// each matrix.
 pub fn costs<B: Backend>(
-    model: &mut ShardedGlimmer<B>,
+    reads: &mut dyn Reads<B>,
     base: &dyn Weights,
     bank: &Bank,
     matrices: &[Matrix],
-    storage: &Storage<'_, B>,
     text: &[Vec<i32>],
-    rows: &[usize],
     kept: Vec<Unit>,
     mut keep: impl FnMut(&[Unit]) -> Result<(), String>,
 ) -> Result<Vec<Unit>, String> {
+    let failed = |e: GenerateError| e.to_string();
     let mut units = kept;
-    let depth = model.depth();
-    let reader = model.reader(text[0].len());
-    let mut entering: Vec<Reading<B>> = text.iter().map(|t| model.read(&reader, t)).collect();
-    let ends = |model: &ShardedGlimmer<B>, from: &Reading<B>| {
-        let mut on = from.clone();
-        model.read_on(&reader, &mut on, depth);
-        model.read_logits(&on, rows)
-    };
-    let like: Vec<Likeness<B>> = (entering.iter())
-        .map(|x| Likeness::new(ends(model, x)))
-        .collect();
-    let all = stored(matrices);
-    for l in 0..depth {
-        for (name, parts) in all.iter().filter(|(_, parts)| parts[0].layer == l) {
-            if units.iter().any(|u| u.name == *name) {
+    let like = text.iter().map(|t| Ok(Likeness::new(reads.read(t)?)));
+    let like: Vec<Likeness<B>> = like.collect::<Result<_, _>>().map_err(failed)?;
+    for (name, parts) in stored(matrices) {
+        if units.iter().any(|u| u.name == name) {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let mut unit = Unit {
+            name: name.clone(),
+            bytes: [0; 3],
+            cost: [0.0; 3],
+        };
+        let (l, kind) = place(&name);
+        for (i, format) in ORDER.into_iter().enumerate() {
+            let sizes = parts.iter().map(|m| Ok(bytes(bank.dims(m)?, format)));
+            unit.bytes[i] = sizes.sum::<Result<u64, String>>()?;
+            if i == 0 {
                 continue;
             }
-            let started = std::time::Instant::now();
-            let mut unit = Unit {
-                name: name.clone(),
-                bytes: [0; 3],
-                cost: [0.0; 3],
-            };
-            for (i, format) in ORDER.into_iter().enumerate() {
-                let sizes = parts.iter().map(|m| Ok(bytes(bank.dims(m)?, format)));
-                unit.bytes[i] = sizes.sum::<Result<u64, String>>()?;
-                if i == 0 {
-                    continue;
-                }
-                let one = BTreeMap::from([(name.clone(), format)]);
-                let mixed = Mixed::new(base, bank, matrices, &one);
-                let (_, kind) = place(name);
-                let changed = model.matrix(l, kind, &mixed, storage);
-                let old = model.swap(l, kind, changed);
-                let sum: f64 = (entering.iter().zip(&like))
-                    .flat_map(|(x, like)| like.divergence(&ends(model, x)))
-                    .sum();
-                model.swap(l, kind, old);
-                unit.cost[i] = sum / (rows.len() * text.len()) as f64;
+            let one = BTreeMap::from([(name.clone(), format)]);
+            let mixed = Mixed::new(base, bank, matrices, &one);
+            reads.hold(l, kind, &mixed).map_err(failed)?;
+            let mut apart = Vec::new();
+            for (text, like) in text.iter().zip(&like) {
+                apart.extend(like.divergence(&reads.read(text).map_err(failed)?));
             }
-            let [_, four, two] = unit.cost;
-            eprintln!("{name}: {four:.6} {two:.6} in {:.1?}", started.elapsed());
-            units.push(unit);
-            keep(&units)?;
+            unit.cost[i] = apart.iter().sum::<f64>() / apart.len() as f64;
         }
-        for x in &mut entering {
-            model.read_on(&reader, x, l + 1);
-        }
+        reads.hold(l, kind, base).map_err(failed)?;
+        let [_, four, two] = unit.cost;
+        eprintln!("{name}: {four:.6} {two:.6} in {:.1?}", started.elapsed());
+        units.push(unit);
+        keep(&units)?;
     }
     Ok(units)
 }
@@ -493,6 +469,7 @@ mod tests {
     use burn::module::Module;
     use std::collections::HashMap;
     use tt_models::glimmer::checkpoint::Checkpoint;
+    use tt_models::glimmer::sharded::{Eager, ShardedGlimmer, Storage};
 
     const CFG: GlimmerConfig = GlimmerConfig {
         hidden: 32,
@@ -840,14 +817,13 @@ mod tests {
             };
             let run = |kept: Vec<Unit>, stop: usize| {
                 let mut last = kept.clone();
+                let mut loaded = load();
                 let done = costs(
-                    &mut load(),
+                    &mut Eager::new(&mut loaded, &storage, &rows),
                     &base,
                     &bank,
                     &matrices,
-                    &storage,
                     &texts,
-                    &rows,
                     kept,
                     |u| {
                         last = u.to_vec();
@@ -882,10 +858,11 @@ mod tests {
             let mixes = crate::solve::frontier(&units);
             let some = [&mixes[0], &mixes[mixes.len() / 2], &mixes[mixes.len() - 1]];
             let mut loaded = load();
-            let mut scorer = Scorer::new(&mut loaded, &base, &bank, &matrices, &storage, &original);
+            let mut reads = Eager::new(&mut loaded, &storage, &rows);
+            let mut scorer = Scorer::new(&mut reads, &base, &bank, &matrices, &original);
             // Back to the first at the end: a mix is what it is whatever was held before.
             for mix in some.into_iter().chain([some[1], some[0]]) {
-                let got = scorer.score(mix);
+                let got = scorer.score(mix).unwrap();
                 let want = exact(&mix.formats);
                 assert_eq!(got.positions, 8);
                 assert!(

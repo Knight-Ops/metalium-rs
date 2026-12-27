@@ -1,34 +1,86 @@
-//! Texts read whole and kept a layer at a time, so that a changed matrix is judged by the layers from
-//! its own on: what a quantizer asks of a model that only the cards hold.
+//! Texts read by a model whose matrices change between them: what a quantizer asks of a model that
+//! only the cards hold.
 
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
-use super::{ShardedCache, ShardedGlimmer, Storage, Stream, Weights, BOUNDED_ROWS};
+use super::{ShardedGlimmer, Storage, Weights};
+use crate::generate::GenerateError;
 
-/// What every text of as many tokens is read by, each from position 0.
-pub struct Reader<B: Backend> {
-    cache: ShardedCache<B>,
-    passes: Vec<super::Pass<B>>,
-    tokens: usize,
+/// A sharded model that reads whole texts, each from position 0, and whose matrices can be changed.
+pub trait Reads<B: Backend> {
+    fn model(&self) -> &ShardedGlimmer<B>;
+    /// The logits after the rows asked for of `text`, each shard's columns ([`ShardedGlimmer::chunk`]).
+    fn read(&mut self, text: &[i32]) -> Result<Vec<Tensor<B, 2>>, GenerateError>;
+    /// Layer `l`'s matrix `name` ([`super::HELD`]) from here on as `weights` has it.
+    fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError>;
 }
 
-/// A text before some layer: each shard's stream.
-pub struct Reading<B: Backend> {
-    streams: Vec<Stream<B>>,
-    layer: usize,
+/// [`Reads`] an op at a time, on any backend; [`crate::glimmer::traced::TracedTexts`] on the cards.
+pub struct Eager<'a, B: Backend> {
+    model: &'a mut ShardedGlimmer<B>,
+    storage: &'a Storage<'a, B>,
+    rows: Vec<Tensor<B, 1, Int>>,
 }
 
-impl<B: Backend> Clone for Reading<B> {
-    fn clone(&self) -> Self {
-        let streams = self.streams.iter().map(|s| Stream {
-            x: s.x.clone(),
-            normed: s.normed.clone(),
-        });
+/// `values` on each shard's device.
+fn on_each<B: Backend, const D: usize>(
+    model: &ShardedGlimmer<B>,
+    values: Vec<i32>,
+    dims: [usize; D],
+) -> Vec<Tensor<B, D, Int>> {
+    let values = TensorData::new(values, dims);
+    let shards = model.shards.iter();
+    shards
+        .map(|s| Tensor::from_data(values.clone(), &s.device))
+        .collect()
+}
+
+impl<'a, B: Backend> Eager<'a, B> {
+    pub fn new(
+        model: &'a mut ShardedGlimmer<B>,
+        storage: &'a Storage<'a, B>,
+        rows: &[usize],
+    ) -> Self {
+        let rows: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+        let n = rows.len();
+        let rows = on_each(model, rows, [n]);
         Self {
-            streams: streams.collect(),
-            layer: self.layer,
+            model,
+            storage,
+            rows,
         }
+    }
+}
+
+impl<B: Backend> Reads<B> for Eager<'_, B> {
+    fn model(&self) -> &ShardedGlimmer<B> {
+        self.model
+    }
+
+    fn read(&mut self, text: &[i32]) -> Result<Vec<Tensor<B, 2>>, GenerateError> {
+        let t = text.len();
+        let tokens = on_each(self.model, text.to_vec(), [1, t]);
+        let start = on_each(self.model, vec![0], [1]);
+        let cache = self.model.cache(t, 1, t);
+        Ok(self.model.chunk(&tokens, &start, &self.rows, t, &cache).0)
+    }
+
+    fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError> {
+        let new = self.model.matrix(l, name, weights, self.storage);
+        for (shard, new) in self.model.shards.iter_mut().zip(new) {
+            let layer = &mut shard.layers[l];
+            let slot = match name {
+                "self_attn.qkvg" => &mut layer.qkvg,
+                "self_attn.o_proj" => &mut layer.o,
+                "mlp.gate_up" => &mut layer.gate_up,
+                "mlp.down_proj" => &mut layer.down,
+                other => panic!("no matrix '{other}'"),
+            };
+            assert_eq!(slot.dims(), new.dims(), "layer {l}'s '{name}'");
+            *slot = new;
+        }
+        Ok(())
     }
 }
 
@@ -169,64 +221,6 @@ impl<B: Backend> Likeness<B> {
 }
 
 impl<B: Backend> ShardedGlimmer<B> {
-    /// Reads texts of `tokens` tokens.
-    pub fn reader(&self, tokens: usize) -> Reader<B> {
-        let cache = self.cache(tokens, 1, tokens);
-        let whole = tokens >= BOUNDED_ROWS && tokens % 32 == 0;
-        let passes = (0..self.shards.len())
-            .map(|s| {
-                let own = cache.index[s].positions.clone().narrow(0, 0, tokens);
-                cache.pass(s, own, tokens, self.bounded(s, whole), false)
-            })
-            .collect();
-        Reader {
-            cache,
-            passes,
-            tokens,
-        }
-    }
-
-    /// `text` before the first layer.
-    pub fn read(&self, reader: &Reader<B>, text: &[i32]) -> Reading<B> {
-        assert_eq!(text.len(), reader.tokens, "the reader's tokens");
-        let ids = TensorData::new(text.to_vec(), [1, text.len()]);
-        let ids = (self.shards.iter())
-            .map(|s| Tensor::<B, 2, Int>::from_data(ids.clone(), &s.device))
-            .collect::<Vec<_>>();
-        Reading {
-            streams: self.streams(&ids),
-            layer: 0,
-        }
-    }
-
-    /// `at` moved on to before layer `to`, or past the last one.
-    pub fn read_on(&self, reader: &Reader<B>, at: &mut Reading<B>, to: usize) {
-        assert!(
-            at.layer <= to && to <= self.depth(),
-            "from {} to {to}",
-            at.layer
-        );
-        for l in at.layer..to {
-            self.layer(l, &mut at.streams, &reader.passes, &reader.cache);
-        }
-        at.layer = to;
-    }
-
-    /// The logits after positions `rows` of a text read through every layer, each shard's columns.
-    pub fn read_logits(&self, at: &Reading<B>, rows: &[usize]) -> Vec<Tensor<B, 2>> {
-        assert_eq!(at.layer, self.depth(), "a text read through every layer");
-        let hidden = self.config.hidden;
-        let rows: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
-        let picked = self.shards.iter().zip(&at.streams).map(|(s, stream)| {
-            let [_, t, _] = stream.x.dims();
-            let ix = TensorData::new(rows.clone(), [rows.len()]);
-            let ix = Tensor::<B, 1, Int>::from_data(ix, &s.device);
-            let x = stream.x.clone().reshape([t, hidden]).select(0, ix);
-            x.reshape([1, rows.len(), hidden])
-        });
-        self.logits(picked.collect())
-    }
-
     /// Logits a host has (`[rows, vocab]`, row after row) to compare this model's with.
     pub fn likeness(&self, logits: &[f32]) -> Likeness<B> {
         let vocab = self.config.vocab;
@@ -260,25 +254,19 @@ impl<B: Backend> ShardedGlimmer<B> {
             .collect()
     }
 
-    /// Puts `held` in the place of layer `l`'s matrix `name` and gives what was there. A trace made
-    /// before goes on with the old one.
-    pub fn swap(&mut self, l: usize, name: &str, held: Vec<Tensor<B, 2>>) -> Vec<Tensor<B, 2>> {
-        assert_eq!(held.len(), self.shards.len(), "a part a shard");
-        let shards = self.shards.iter_mut().zip(held);
-        shards
-            .map(|(shard, new)| {
-                let layer = &mut shard.layers[l];
-                let slot = match name {
-                    "self_attn.qkvg" => &mut layer.qkvg,
-                    "self_attn.o_proj" => &mut layer.o,
-                    "mlp.gate_up" => &mut layer.gate_up,
-                    "mlp.down_proj" => &mut layer.down,
-                    other => panic!("no matrix '{other}'"),
-                };
-                assert_eq!(slot.dims(), new.dims(), "layer {l}'s '{name}'");
-                std::mem::replace(slot, new)
-            })
-            .collect()
+    /// Layer `l`'s matrix `name` as each shard holds it.
+    pub(crate) fn held(&self, l: usize, name: &str) -> Vec<Tensor<B, 2>> {
+        let held = self.shards.iter().map(|shard| {
+            let layer = &shard.layers[l];
+            match name {
+                "self_attn.qkvg" => layer.qkvg.clone(),
+                "self_attn.o_proj" => layer.o.clone(),
+                "mlp.gate_up" => layer.gate_up.clone(),
+                "mlp.down_proj" => layer.down.clone(),
+                other => panic!("no matrix '{other}'"),
+            }
+        });
+        held.collect()
     }
 }
 
@@ -339,12 +327,11 @@ mod tests {
         }
     }
 
-    /// On one shard and two: a text read a layer at a time ends at the whole model's logits; with a
-    /// matrix of layer 1 replaced, read on from before that layer, at those of the model that has it;
-    /// and the divergence between the two is the one worked out in F64. Every matrix changes the
-    /// logits, and a text that began after the change does not hold it.
+    /// On one shard and two: a text's logits are the whole model's, with a matrix of layer 1 replaced
+    /// those of the model that has it, and with it put back the first ones again. How the two differ
+    /// is as worked out in F64, from the cards' own logits and from a host's copy of them.
     #[test]
-    fn a_text_read_on_from_a_changed_layer_is_the_changed_model_s() {
+    fn a_text_is_read_by_the_matrices_held() {
         let whole = model(&TINY);
         let text: Vec<i32> = (0..12).map(|i| (i * i * 5 + 3) % 61).collect();
         let want = |m: &super::super::super::Glimmer<Flex>| {
@@ -371,15 +358,8 @@ mod tests {
         };
         for shards in [1, 2] {
             let mut m = sharded(&whole, shards);
-            let reader = m.reader(text.len());
-            let mut before = m.read(&reader, &text);
-            m.read_on(&reader, &mut before, 1);
-            let end = |m: &ShardedGlimmer<Flex>| {
-                let mut on = before.clone();
-                m.read_on(&reader, &mut on, m.depth());
-                m.read_logits(&on, &at)
-            };
-            let plain = end(&m);
+            let mut m = Eager::new(&mut m, &storage, &at);
+            let plain = m.read(&text).unwrap();
             let base = want(&whole);
             assert!(close(&rows(&plain), &base, &at) < 1e-4);
             let like = Likeness::new(plain.clone());
@@ -389,19 +369,15 @@ mod tests {
             let mut moved = 0;
             for (name, parts) in HELD {
                 let clipped = Clipped(InMemory(&whole), parts);
-                let changed = m.matrix(1, name, &clipped, &storage);
-                let old = m.swap(1, name, changed);
-                let got = end(&m);
-                let mut fresh = m.read(&reader, &text);
-                m.read_on(&reader, &mut fresh, m.depth());
-                assert_eq!(rows(&m.read_logits(&fresh, &at)), rows(&got), "{name}");
+                m.hold(1, name, &clipped).unwrap();
+                let got = m.read(&text).unwrap();
                 assert!(
                     close(&rows(&got), &base, &at) > 1e-3,
                     "{name} changes nothing"
                 );
                 let (p, q) = (rows(&plain), rows(&got));
                 // The same from the host's copy of the logits.
-                let copied = m.likeness(&p.concat());
+                let copied = m.model().likeness(&p.concat());
                 for (like, by) in [("its own", &like), ("a host's", &copied)] {
                     for ((p, q), got) in p.iter().zip(&q).zip(by.compare(&got)) {
                         let far = (got.pcc - pearson(p, q)).abs();
@@ -420,8 +396,12 @@ mod tests {
                         "{name}: {d}, {exact}"
                     );
                 }
-                m.swap(1, name, old);
-                assert_eq!(rows(&end(&m)), rows(&plain), "{name} put back");
+                m.hold(1, name, &InMemory(&whole)).unwrap();
+                assert_eq!(
+                    rows(&m.read(&text).unwrap()),
+                    rows(&plain),
+                    "{name} put back"
+                );
             }
             assert!(moved > 0, "no change moved a likeliest token");
         }

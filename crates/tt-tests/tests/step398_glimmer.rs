@@ -6,11 +6,13 @@ use std::sync::Arc;
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use burn_tt::storage::RowSource;
+use burn_tt::storage::{RowSource, Rows};
 use burn_tt::Tt;
 use tt_models::glimmer::checkpoint::Checkpoint;
-use tt_models::glimmer::sharded::{Like, Likeness, SameDevice, ShardedGlimmer, Storage, Weights};
-use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
+use tt_models::glimmer::sharded::{
+    Eager, Like, Likeness, Reads, SameDevice, ShardedGlimmer, Storage, Weights,
+};
+use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, TracedTexts, FIDELITY};
 use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
 use tt_models::prompt_sets::{agreement, muse_glimmer_1_5::CASES, pearson};
@@ -290,115 +292,118 @@ fn the_first_layers_on_one_card_are_burn_flex_s() {
     });
 }
 
-/// `base` with its first layer's matrix `name` said to be rounded for `format`, which holding it then
-/// does.
+/// The F32 values of a source.
+fn filled(s: &dyn RowSource) -> Vec<f32> {
+    let [rows, cols] = s.shape();
+    let mut w = vec![0f32; rows * cols];
+    s.fill(0..rows, 0..cols, &mut w, cols);
+    w
+}
+
+/// `base` with its first layer's matrix of `parts` rounded to `format`, as a bank gives one.
 struct Coarse<'a> {
     base: &'a Checkpoint,
-    name: &'a str,
+    parts: &'a [&'a str],
     format: Format,
 }
 
 impl Weights for Coarse<'_> {
     fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource> {
-        self.base.joined(parts, inputs)
+        let source = self.base.joined(parts, inputs);
+        match parts[0].0.strip_prefix("layers.0.") {
+            Some(part) if self.parts.contains(&part) => {
+                let w = bfp_round_trip(&filled(&*source), source.shape()[1], self.format);
+                Arc::new(Rows::new(w, source.shape()))
+            }
+            _ => source,
+        }
     }
 
     fn vector(&self, name: &str) -> Vec<f32> {
         self.base.vector(name)
     }
-
-    fn format(&self, name: &str) -> Option<Format> {
-        (name.strip_prefix("layers.0.") == Some(self.name)).then_some(self.format)
-    }
 }
 
-/// What each matrix of the first layer costs in BFP4 and in BFP2, against the layer all BFP8, over a
-/// text's every fourth position: the mean divergence, what the mean correlation lacks of 1, and the
+/// What each matrix of the first layer costs in BFP4 and in BFP2, against the layer all BFP8, over the
+/// rows `reads` gives of a text: the mean divergence, what the mean correlation lacks of 1, and the
 /// share of likeliest tokens that move. What `tt_quant::glimmer` measures.
-fn costs<B: Backend>(
-    model: &mut ShardedGlimmer<B>,
-    base: &Checkpoint,
-    storage: &Storage<'_, B>,
-) -> Vec<(String, [f64; 3])> {
+fn costs<B: Backend>(reads: &mut dyn Reads<B>, base: &Checkpoint) -> Vec<(String, [f64; 3])> {
     let text = &CASES[0].prompt[..TEXT];
-    let rows: Vec<usize> = (3..TEXT).step_by(4).collect();
-    let reader = model.reader(TEXT);
-    let before = model.read(&reader, text);
-    let end = |model: &ShardedGlimmer<B>| {
-        let mut on = before.clone();
-        model.read_on(&reader, &mut on, 1);
-        model.read_logits(&on, &rows)
-    };
-    let like = Likeness::new(end(model));
+    let like = Likeness::new(reads.read(text).unwrap());
     let mut out = Vec::new();
-    for name in [
-        "self_attn.qkvg",
-        "self_attn.o_proj",
-        "mlp.gate_up",
-        "mlp.down_proj",
+    for (name, parts) in [
+        ("self_attn.qkvg", &["self_attn.q_proj"]),
+        ("self_attn.o_proj", &["self_attn.o_proj"]),
+        ("mlp.gate_up", &["mlp.gate_proj"]),
+        ("mlp.down_proj", &["mlp.down_proj"]),
     ] {
         for format in [Format::Bfp4, Format::Bfp2] {
-            let coarse = Coarse { base, name, format };
-            let changed = model.matrix(0, name, &coarse, storage);
-            let old = model.swap(0, name, changed);
-            let apart = like.compare(&end(model));
-            model.swap(0, name, old);
+            // A joined source goes by its first part.
+            let coarse = Coarse {
+                base,
+                parts,
+                format,
+            };
+            reads.hold(0, name, &coarse).unwrap();
+            let apart = like.compare(&reads.read(text).unwrap());
             let of = |l: &Like| [l.kl, 1.0 - l.pcc, f64::from(u8::from(!l.top1))];
             let mean = [0, 1, 2].map(|i| {
                 let sum: f64 = apart.iter().map(|l| of(l)[i]).sum();
-                sum / rows.len() as f64
+                sum / apart.len() as f64
             });
             out.push((format!("{name} {format:?}"), mean));
         }
+        reads.hold(0, name, base).unwrap();
+        let still = like.divergence(&reads.read(text).unwrap());
+        assert!(still.iter().all(|d| d.abs() < 1e-5), "put back: {still:?}");
     }
-    let still = like.divergence(&end(model));
-    assert!(still.iter().all(|d| d.abs() < 1e-5), "put back: {still:?}");
     out
 }
 
 /// Tokens of the text, `burn_tt::attention_bounded`'s whole tiles.
 const TEXT: usize = 128;
 
-/// What a matrix costs in fewer bits, both halves of the first layer on one card, against the same on
-/// burn-flex with the values each format holds. The solver ranks costs that lie orders of magnitude
-/// apart, so a tenth of one is no matter to it; the control is the spread itself.
+/// What a matrix costs in fewer bits, as the solver measures it: one trace of a card's half of the
+/// first layer (`Echo`: not the model's answer, but every product of it), the matrix written over the
+/// one it reads. Against burn-flex with the values each format holds. The solver ranks costs that lie
+/// orders of magnitude apart, so a tenth of one is no matter to it; the control is the spread itself,
+/// and that each matrix put back is the first one again.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
     ignore = "model workload, silicon tier: cargo xtask fetch-weights --model muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --filter step398_glimmer::a_matrix_in"
 )]
 fn a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host() {
+    let rows: Vec<usize> = (3..TEXT).step_by(4).collect();
     let want = tt_ttsim::outside_fork(|| {
         let base = Checkpoint::muse_glimmer_1_5(1).unwrap();
-        fn held(s: Arc<dyn RowSource>, format: Option<Format>, d: &FlexDevice) -> Tensor<Flex, 2> {
-            let [rows, cols] = s.shape();
-            let mut w = vec![0f32; rows * cols];
-            s.fill(0..rows, 0..cols, &mut w, cols);
-            if let Some(format) = format {
-                w = bfp_round_trip(&w, cols, format);
+        fn held(s: Arc<dyn RowSource>, bfp8: bool, d: &FlexDevice) -> Tensor<Flex, 2> {
+            let mut w = filled(&*s);
+            if bfp8 {
+                w = bfp_round_trip(&w, s.shape()[1], Format::Bfp8);
             }
-            Tensor::from_data(TensorData::new(w, [rows, cols]), d)
+            Tensor::from_data(TensorData::new(w, s.shape()), d)
         }
         let storage = Storage {
-            matrix: &|s, format, d| held(s, Some(format.unwrap_or(Format::Bfp8)), d),
-            table: &|s, d| held(s, None, d),
+            matrix: &|s, _, d| held(s, true, d),
+            table: &|s, d| held(s, false, d),
             operand: DType::F32,
             kv: DType::F32,
         };
-        let link = Arc::new(SameDevice);
-        let devices = [FlexDevice; 2];
         let mut model =
-            ShardedGlimmer::<Flex>::new(&MUSE_GLIMMER_1_5, 1, &base, &storage, &devices, link);
-        costs(&mut model, &base, &storage)
+            ShardedGlimmer::<Flex>::lone(&MUSE_GLIMMER_1_5, 1, &base, &storage, &FlexDevice, 2);
+        costs(&mut Eager::new(&mut model, &storage, &rows), &base)
     });
     with_device(whole_grid(), |d| {
         let base = Checkpoint::muse_glimmer_1_5(1).unwrap();
         let storage = card_storage();
-        let link = Arc::new(SameDevice);
         let got = burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
-            let mut model =
-                ShardedGlimmer::<Tt>::new(&MUSE_GLIMMER_1_5, 1, &base, &storage, &[d, d], link);
-            costs(&mut model, &base, &storage)
+            let model = ShardedGlimmer::<Tt>::lone(&MUSE_GLIMMER_1_5, 1, &base, &storage, &d, 2);
+            let mut reads = TracedTexts::new(&model, TEXT, &rows).unwrap();
+            let started = std::time::Instant::now();
+            let got = costs(&mut reads, &base);
+            println!("COSTS in {:.1?}", started.elapsed());
+            got
         });
         for ((name, got), (_, want)) in got.iter().zip(&want) {
             println!("COST {name}: {got:.6?} on the card, {want:.6?} on the host");

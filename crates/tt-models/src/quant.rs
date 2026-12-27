@@ -514,6 +514,21 @@ mod tests {
         assert_eq!(plan.format(&name(2)), Format::F32);
     }
 
+    /// What lets a card hold a matrix of any format in BFP8 while mixes are measured
+    /// (`crate::glimmer::traced::TracedTexts`).
+    #[test]
+    fn bfp8_has_every_value_of_the_narrower_formats() {
+        for format in [Format::Bfp4, Format::Bfp2] {
+            let held = bfp_round_trip(&data(), 32, format);
+            assert_ne!(held, data());
+            assert_eq!(bfp_round_trip(&held, 32, Format::Bfp8), held, "{format:?}");
+            // An exponent above any value's own, as a rounding may choose: 1, 0 and -1 of it.
+            let step = [0.25f32, 0.0, -0.25, 0.0].repeat(8);
+            assert_eq!(bfp_round_trip(&step, 32, Format::Bfp8), step);
+        }
+        assert_ne!(bfp_round_trip(&data(), 32, Format::Bfp8), data());
+    }
+
     fn data() -> Vec<f32> {
         // Two rows of 32: a spread of magnitudes inside each block, both signs, zeros.
         (0..64)

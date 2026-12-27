@@ -10,7 +10,7 @@ use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
-use super::sharded::{Link, ShardedCache, ShardedGlimmer, STEP_ROWS};
+use super::sharded::{Link, Reads, ShardedCache, ShardedGlimmer, Weights, STEP_ROWS};
 use crate::generate::{
     check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
     try_read, with_chunk_reuse, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
@@ -293,10 +293,11 @@ impl Set {
         })
     }
 
-    /// Each card's part of the logits that `key`'s last replay left there, read back.
-    fn logits(&self, key: Key) -> Result<Vec<Vec<f32>>, GenerateError> {
+    /// Each card's part of the logits that `key`'s last replay left there, where they are: to be read
+    /// before the next replay.
+    fn left(&self, key: Key) -> Result<Vec<TtTensor>, GenerateError> {
         let missing = || GenerateError::Refused(format!("no trace of {key:?}"));
-        let left = match self {
+        Ok(match self {
             Set::One(set) => vec![set.get(key).ok_or_else(missing)?.output_tensor(LOGITS)?],
             Set::Pair(set) => {
                 let trace = set.get(key).ok_or_else(missing)?;
@@ -305,13 +306,17 @@ impl Set {
                     trace.output_tensor(1, LOGITS)?,
                 ]
             }
-        };
+        })
+    }
+
+    /// [`Self::left`], read back.
+    fn logits(&self, key: Key) -> Result<Vec<Vec<f32>>, GenerateError> {
         let read = |t| {
             try_read(Tensor::<TtBackend, 2>::from_primitive(
                 TensorPrimitive::Float(t),
             ))
         };
-        left.into_iter().map(read).collect()
+        self.left(key)?.into_iter().map(read).collect()
     }
 
     /// Each card's state.
@@ -1325,6 +1330,98 @@ fn outputs(picks: &[Option<Pick<'_>>]) -> &'static [usize] {
         (true, _) => &[BEST[0], BEST[1], LOGITS],
         (false, true) => &BEST,
         (false, false) => &[],
+    }
+}
+
+/// [`Reads`] as one trace: texts of one length, and matrices changed in the buffers it reads. Each is
+/// held in BFP8, whatever it was rounded for: BFP8 has every value of BFP4 and of BFP2, and one buffer
+/// takes them all.
+pub struct TracedTexts<'m, B: TracedBackend> {
+    model: &'m ShardedGlimmer<B>,
+    _cache: ShardedCache<B>,
+    set: Set,
+    key: Key,
+    rows: Vec<u32>,
+}
+
+impl<'m, B: TracedBackend> TracedTexts<'m, B> {
+    /// For texts of `tokens` tokens and the logits after `rows` of each. Every matrix of `model` is in
+    /// BFP8.
+    pub fn new(
+        model: &'m ShardedGlimmer<B>,
+        tokens: usize,
+        rows: &[usize],
+    ) -> Result<Self, GenerateError> {
+        let devices = model.devices();
+        let key = Key::Chunk {
+            c: tokens,
+            len: tokens,
+        };
+        let on = |values: Vec<usize>| {
+            let n = values.len();
+            on_each::<B, 1>(values.iter().map(|&v| v as i32).collect(), [n], &devices)
+        };
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let (ids, t) = on_each::<B, 2>(vec![0; tokens], [1, tokens], &devices);
+            let (start, s) = on(vec![0]);
+            let (last, l) = on(rows.to_vec());
+            // Once untraced first, as `Traced::build` does and why.
+            let warm = model.cache(tokens, 1, tokens);
+            for y in model.chunk(&ids, &start, &last, tokens, &warm).0 {
+                let _ = y.into_data();
+            }
+            drop(warm);
+            let cache = model.cache(tokens, 1, tokens);
+            cache.upload_tables();
+            let mut set = Set::new(&devices, &cache)?;
+            devices.iter().try_for_each(clear_unprotected_programs)?;
+            set.capture(key, &by_card([t, s, l]), || {
+                let (y, state) = model.chunk(&ids, &start, &last, tokens, &cache);
+                let outs = y.into_iter().map(|y| vec![float(y)]);
+                (outs.collect(), native_state(state))
+            })?;
+            Ok(Self {
+                model,
+                _cache: cache,
+                set,
+                key,
+                rows: rows.iter().map(|&r| r as u32).collect(),
+            })
+        })
+    }
+}
+
+impl<B: TracedBackend> Reads<B> for TracedTexts<'_, B> {
+    fn model(&self) -> &ShardedGlimmer<B> {
+        self.model
+    }
+
+    fn read(&mut self, text: &[i32]) -> Result<Vec<Tensor<B, 2>>, GenerateError> {
+        let inputs = [
+            text.iter().map(|&t| t as u32).collect(),
+            vec![0],
+            self.rows.clone(),
+        ];
+        self.set
+            .replay(self.key, inputs.map(InputPayload::Bits).into(), &[])?;
+        let left = self.set.left(self.key)?.into_iter();
+        let logits =
+            left.map(|t| Tensor::from_primitive(TensorPrimitive::Float(B::from_native(t))));
+        Ok(logits.collect())
+    }
+
+    fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError> {
+        let storage = super::sharded::Storage {
+            matrix: &|s, _, d| {
+                burn_tt::storage::from_source(s, burn_tt::storage::StorageFormat::Bfp8, d)
+            },
+            ..card_storage()
+        };
+        let new = self.model.matrix(l, name, weights, &storage);
+        for (held, new) in self.model.held(l, name).into_iter().zip(new) {
+            burn_tt::overwrite(&float(held), &float(new))?;
+        }
+        Ok(())
     }
 }
 

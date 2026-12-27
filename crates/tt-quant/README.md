@@ -51,10 +51,10 @@ cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         
     --filter step398_glimmer::four_sequences                                    # its agreement
 ```
 
-- **`solve`** holds the model in BFP8 on both cards, puts one matrix at a time in BFP4 or BFP2, and reads the texts on from that
-  matrix's layer. Logits are compared on the cards, so none come back. A matrix's own cost is taken from the BFP8 model; a
-  whole mix is held to the original in F32, whose answers `original` works out once.
-  `step398_glimmer::a_matrix_in_fewer` holds a layer's costs to the host's.
+- **`solve`** holds the model in BFP8 on both cards and reads the texts as one trace. A matrix in BFP4 or BFP2 is written over
+  the BFP8 one the trace reads (`burn_tt::overwrite`): BFP8 has every value of both, so one trace measures every mix. Logits
+  are compared on the cards. A matrix's own cost is taken from the BFP8 model; a whole mix is held to the original in F32,
+  whose answers `original` works out once. `step398_glimmer::a_matrix_in_fewer` holds a layer's costs to the host's.
 - **`export`** writes only the matrices that change. `Checkpoint::muse_glimmer_1_5_quantized` reads them over the model's own
   files, and the manifest gives each matrix's format to the loader (`Weights::format`).
 - Its layers norm what they add to the stream, so an error in a matrix's overall size costs nothing.
