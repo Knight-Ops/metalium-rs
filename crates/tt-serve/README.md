@@ -125,6 +125,9 @@ api-key-file = "/home/me/.config/tt-serve/key"
   or `x-api-key`). Every route but `/health` asks for it. There is no TLS: listen on another address than this
   machine's own only with a key, on a network you trust.
 - The unit runs `--check` first, starts the server again 30 s after an error, and gives a stop 15 minutes.
+- After a server that failed with its cards open the unit runs `tt-smi -r`, which resets every card of the machine;
+  name this server's in the unit where others are used by something else. `tt-smi` is taken from the path or from
+  `~/.tenstorrent-venv/bin`.
 - Without `--weights` the server reads the repository it was built in, which then has to stay.
 
 **Stopping.** Ctrl-C or `SIGTERM`. It takes no new request (503), gives the replies under way `--grace` seconds, then
@@ -133,8 +136,9 @@ under way: a long prompt on a model of one slot is one call, up to minutes. Stop
 step under way. **Do not `kill -9` it**, and give a supervisor a timeout that covers this: a process killed with its
 cards open can leave them needing a reset.
 
-**A lost card** ends the server with status 1, after every request it holds has failed: the device's error stays until
-a new process attaches it.
+**A lost card** ends the server with status 1, after every request it holds has failed. The cards then have to be reset,
+all of them in one call, before another server can be sure to start: the unit above does it. Status 2 is a server that
+ended before it opened a card, one that another process uses among the reasons.
 
 ## Several models behind one address
 
@@ -148,7 +152,8 @@ tt-serve-switch --models ~/.config/tt-serve/models
   gets an event every 15 s while it waits.
 - Each file has the options of that model's `tt-serve`. The address and the key are the switch's own: `--bind`,
   `--api-key-file`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
-  program), `--config`.
+  program), `--config`, `--reset` (the command that resets the cards after a model's server that failed:
+  `--reset "tt-smi -r"`).
 - A model gives way once it has been idle for `--hold` seconds (300), or once another has waited that long; never
   within a reply. Agents on two models at once therefore take turns, each losing a load's time at every change: give
   agents that work together one model.

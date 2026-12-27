@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use burn_tt::LayoutSpec;
 use tt_models::quant::Format;
-use tt_serve::api::{open, router, AppState};
+use tt_serve::api::{open, router, AppState, Open};
 use tt_serve::models::{self, EngineConfig, Model};
 use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
@@ -290,18 +290,36 @@ fn main() {
                 eprintln!("error: {e}\n");
             }
             eprint!("{USAGE}");
-            std::process::exit(if e.is_empty() { 0 } else { 2 });
+            std::process::exit(match e.is_empty() {
+                true => 0,
+                false => tt_serve::service::NOT_STARTED,
+            });
         }
     };
     if let Err(e) = run(args) {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+        let (Failed::Before(why) | Failed::Cards(why)) = &e;
+        eprintln!("error: {why}");
+        std::process::exit(match e {
+            Failed::Before(_) => tt_serve::service::NOT_STARTED,
+            Failed::Cards(_) => 1,
+        });
     }
 }
 
-fn run(args: Args) -> Result<(), String> {
+/// Why it ended: before it opened a card, or after, when they may need a reset.
+enum Failed {
+    Before(String),
+    Cards(String),
+}
+
+impl From<String> for Failed {
+    fn from(e: String) -> Self {
+        Self::Before(e)
+    }
+}
+
+fn run(args: Args) -> Result<(), Failed> {
     let model = args.config.model;
-    let slots = args.config.slots;
     // The text first: a missing tokenizer is found before minutes of loading.
     let text = Text::open(&model.dir(), model.family()).map_err(|e| {
         format!(
@@ -316,7 +334,7 @@ fn run(args: Args) -> Result<(), String> {
                 eprintln!("tt-serve: nothing is missing to serve {}", model.name());
                 Ok(())
             }
-            false => Err(missing.join("\nerror: ")),
+            false => Err(missing.join("\nerror: ").into()),
         };
     }
     if args.key.is_none() && !args.bind.ip().is_loopback() {
@@ -339,6 +357,16 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(weights) = model.dir().parent() {
         burn_tt::snapshot::on_by_default(&weights.join(".trace-snapshots"));
     }
+    let held = service::in_use(&args.config.layout.cards);
+    if !held.is_empty() {
+        return Err(held.join("\nerror: ").into());
+    }
+    serve(args, text, open, stop).map_err(Failed::Cards)
+}
+
+/// Load the model, and serve it until the stop.
+fn serve(args: Args, text: Text, open: Open, stop: Stop) -> Result<(), String> {
+    let (model, slots) = (args.config.model, args.config.slots);
     let engine = match models::start(args.config, &stop) {
         Err(e) if stop.phase() >= Phase::Stopping => {
             eprintln!("tt-serve: stopped before it served: {e}");
