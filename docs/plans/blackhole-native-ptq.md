@@ -47,6 +47,7 @@ Both are too large for how SmolLM2 is handled: neither fits in host memory in F3
   token, so 98k tokens give an expert about 3,000 on average for matrices of 2,048 inputs, and the rare ones far fewer:
   plan on 500k tokens or more, and on rounding without calibration under a floor. Check first whether the grouped-expert
   products can read experts of different formats.
+- [ ] Glimmer's mixes for a PCC of 0.995, 0.99 and 0.98, each with its size, scores and speed, for the owner to choose from.
 - [ ] An answer-level test (code, tool calls) before any quantized model is published. Agreement with the base model does
   not say whether an answer is right.
 

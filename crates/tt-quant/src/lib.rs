@@ -22,6 +22,7 @@ pub mod card;
 pub mod checkpoint;
 pub mod equalize;
 pub mod glimmer;
+pub mod goal;
 pub mod gptq;
 pub mod grid;
 pub mod linalg;

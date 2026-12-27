@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use burn::tensor::backend::Backend;
@@ -12,10 +13,11 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::storage::RowSource;
 use burn_tt::{TtBackend, TtDevice};
 use tt_layout::bfp::BfpFormat;
-use tt_models::glimmer::sharded::{Likeness, Reading, ShardedGlimmer, Storage, Weights};
+use tt_models::glimmer::sharded::{Likeness, Reader, Reading, ShardedGlimmer, Storage, Weights};
 use tt_models::glimmer::{Glimmer, GlimmerConfig, Layer};
 use tt_models::llama::Precision;
-use tt_models::quant::Format;
+use tt_models::load::LoadError;
+use tt_models::quant::{Format, Kept};
 
 use crate::bank::{plan_format, Bank, Held};
 use crate::card::Calibrator;
@@ -206,44 +208,154 @@ fn place(stored: &str) -> (usize, &str) {
     (l, kind.trim_end_matches(".weight"))
 }
 
-/// The mean KL divergence of each of `mixes` from `model`, all BFP8 of `base`, as [`costs`] takes it:
-/// the whole of each, where [`Mix::predicted`] adds its matrices' own. Leaves the last mix in `model`.
-#[allow(clippy::too_many_arguments)]
-pub fn scores<B: Backend>(
-    model: &mut ShardedGlimmer<B>,
-    base: &dyn Weights,
-    bank: &Bank,
-    matrices: &[Matrix],
-    storage: &Storage<'_, B>,
-    text: &[Vec<i32>],
-    rows: &[usize],
-    mixes: &[&Mix],
-) -> Vec<f64> {
-    let reader = model.reader(text[0].len());
-    let ends = |model: &ShardedGlimmer<B>, text: &[i32]| {
-        let mut on = model.read(&reader, text);
-        model.read_on(&reader, &mut on, model.depth());
-        model.read_logits(&on, rows)
-    };
-    let like: Vec<_> = text.iter().map(|t| Likeness::new(ends(model, t))).collect();
-    let mut held: BTreeMap<&String, BfpFormat> = BTreeMap::new();
-    let mut out = Vec::new();
-    for mix in mixes {
-        let mixed = Mixed::new(base, bank, matrices, &mix.formats);
+/// Mixes measured whole on a sharded model, against the original's logits.
+pub struct Scorer<'a, B: Backend> {
+    /// Holds the last mix measured; at first all BFP8 of `base`.
+    model: &'a mut ShardedGlimmer<B>,
+    base: &'a dyn Weights,
+    bank: &'a Bank,
+    matrices: &'a [Matrix],
+    storage: &'a Storage<'a, B>,
+    original: &'a Original,
+    reader: Reader<B>,
+    like: Vec<Likeness<B>>,
+    held: BTreeMap<String, BfpFormat>,
+}
+
+impl<'a, B: Backend> Scorer<'a, B> {
+    pub fn new(
+        model: &'a mut ShardedGlimmer<B>,
+        base: &'a dyn Weights,
+        bank: &'a Bank,
+        matrices: &'a [Matrix],
+        storage: &'a Storage<'a, B>,
+        original: &'a Original,
+    ) -> Self {
+        let reader = model.reader(original.text[0].len());
+        let like = original.logits.iter().map(|z| model.likeness(z)).collect();
+        Self {
+            model,
+            base,
+            bank,
+            matrices,
+            storage,
+            original,
+            reader,
+            like,
+            held: BTreeMap::new(),
+        }
+    }
+
+    pub fn score(&mut self, mix: &Mix) -> Kept {
+        let mixed = Mixed::new(self.base, self.bank, self.matrices, &mix.formats);
         for (name, format) in &mix.formats {
-            if *held.get(name).unwrap_or(&BfpFormat::Bfp8) != *format {
+            if *self.held.get(name).unwrap_or(&BfpFormat::Bfp8) != *format {
                 let (l, kind) = place(name);
-                let changed = model.matrix(l, kind, &mixed, storage);
-                model.swap(l, kind, changed);
-                held.insert(name, *format);
+                let changed = self.model.matrix(l, kind, &mixed, self.storage);
+                self.model.swap(l, kind, changed);
+                self.held.insert(name.clone(), *format);
             }
         }
-        let sum: f64 = (text.iter().zip(&like))
-            .flat_map(|(t, like)| like.divergence(&ends(model, t)))
-            .sum();
-        out.push(sum / (rows.len() * text.len()) as f64);
+        let mut sum = Kept::default();
+        for (text, like) in self.original.text.iter().zip(&self.like) {
+            let mut on = self.model.read(&self.reader, text);
+            self.model
+                .read_on(&self.reader, &mut on, self.model.depth());
+            let got = self.model.read_logits(&on, &self.original.rows);
+            for row in like.compare(&got) {
+                sum.positions += 1;
+                sum.pcc += row.pcc;
+                sum.kl += row.kl;
+                sum.top1 += f64::from(u8::from(row.top1));
+            }
+        }
+        let n = sum.positions as f64;
+        Kept {
+            positions: sum.positions,
+            pcc: sum.pcc / n,
+            top1: sum.top1 / n,
+            kl: sum.kl / n,
+        }
     }
-    out
+}
+
+/// The original model's logits after positions `rows` of each of `text`, whose sequences are all as
+/// long: worked out once on the host, in F32, a layer in memory at a time.
+pub struct Original {
+    pub text: Vec<Vec<i32>>,
+    pub rows: Vec<usize>,
+    /// `[rows, vocab]` a text.
+    pub logits: Vec<Vec<f32>>,
+}
+
+/// A position in four, past a text's first ones.
+pub fn every_fourth(tokens: usize) -> Vec<usize> {
+    (3..tokens).step_by(4).collect()
+}
+
+impl Original {
+    /// What `file` keeps for `text`, or, if it is of other texts or not there, `None`.
+    pub fn open(file: &Path, text: &[Vec<i32>], depth: usize) -> Option<Self> {
+        let map = std::fs::File::open(file).ok()?;
+        // SAFETY: written whole and renamed into place, never changed.
+        let map = unsafe { memmap2::Mmap::map(&map) }.ok()?;
+        let (_, header) = safetensors::SafeTensors::read_metadata(&map).ok()?;
+        let of = header.metadata().as_ref()?.get("of")?.clone();
+        if of != Self::of(text, depth) {
+            return None;
+        }
+        let held = safetensors::SafeTensors::deserialize(&map).ok()?;
+        let logits = (0..text.len()).map(|i| {
+            let t = held.tensor(&format!("{i:06}")).ok()?;
+            let words = t.data().chunks_exact(4);
+            Some(
+                words
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect(),
+            )
+        });
+        Some(Self {
+            text: text.to_vec(),
+            rows: every_fourth(text[0].len()),
+            logits: logits.collect::<Option<_>>()?,
+        })
+    }
+
+    fn of(text: &[Vec<i32>], depth: usize) -> String {
+        let tokens = text.iter().flatten().flat_map(|t| t.to_le_bytes());
+        let digest = crate::calibrate::digest(&tokens.collect::<Vec<u8>>());
+        format!("{digest} {} {depth}", text.len())
+    }
+
+    /// Works them out from the first `depth` layers of `model` and keeps them in `file`.
+    pub fn write(
+        file: &Path,
+        text: &[Vec<i32>],
+        model: &Glimmer<Flex>,
+        depth: usize,
+        layer: impl FnMut(usize) -> Result<Layer<Flex>, LoadError>,
+    ) -> Result<(), String> {
+        let rows = every_fourth(text[0].len());
+        let vocab = model.config().vocab;
+        let ids: Vec<&[i32]> = text.iter().map(Vec::as_slice).collect();
+        let runs = model.streamed_logits_of(&ids, depth, DType::F32, &FlexDevice, layer);
+        let kept = runs.map_err(|e| e.to_string())?.into_iter().map(|y| {
+            let y = y.into_data().to_vec::<f32>().expect("F32 logits");
+            let picked = rows.iter().flat_map(|r| &y[r * vocab..][..vocab]);
+            picked.flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()
+        });
+        let kept: Vec<Vec<u8>> = kept.collect();
+        let views = kept.iter().enumerate().map(|(i, b)| {
+            let dims = vec![rows.len(), vocab];
+            let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, dims, b);
+            (format!("{i:06}"), view.expect("the bytes of its shape"))
+        });
+        let of = HashMap::from([("of".to_string(), Self::of(text, depth))]);
+        let part = file.with_extension("part");
+        let at = |e: String| format!("{}: {e}", file.display());
+        safetensors::serialize_to_file(views, Some(of), &part).map_err(|e| at(e.to_string()))?;
+        std::fs::rename(&part, file).map_err(|e| at(e.to_string()))
+    }
 }
 
 /// What each stored matrix of `model` (all BFP8, of `base`) costs in BFP4 and BFP2: the
@@ -575,7 +687,7 @@ mod tests {
             mix.insert(name, formats[i % 3]);
         }
         let out = dir.join("mix");
-        crate::checkpoint::write_changed(&out, bank, matrices, file, &mix).unwrap();
+        crate::checkpoint::write_changed(&out, bank, matrices, file, &mix, None).unwrap();
         let plain = Checkpoint::open(&[&path], &CFG, 2).unwrap();
         let read = Checkpoint::open_quantized(&[&path], &out, &CFG, 2).unwrap();
         assert_ne!(read.files(), plain.files(), "one snapshot for two models");
@@ -643,7 +755,7 @@ mod tests {
         );
         let text =
             |seed: i32| -> Vec<i32> { (0..16).map(|i| (i * i * seed + 3 * i) % 61).collect() };
-        let texts = [text(5), text(11)];
+        let texts = vec![text(5), text(11)];
         let set: Vec<Sequence> = (1..9)
             .map(|s| Sequence {
                 source: "prose".into(),
@@ -708,6 +820,17 @@ mod tests {
             kv: DType::F32,
         };
         let base = InMemory(&model);
+        let file = dir.join("original.safetensors");
+        let layer = |l: usize| Ok((*streamed.held(l)).clone());
+        Original::write(&file, &texts, &streamed.model, 2, layer).unwrap();
+        let original = Original::open(&file, &texts, 2).unwrap();
+        for (t, got) in texts.iter().zip(&original.logits) {
+            let far = got.iter().zip(logits(&model, t).concat());
+            let far = far.map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(far < 1e-4, "{far}");
+        }
+        assert!(Original::open(&file, &texts[..1], 2).is_none());
+        assert!(Original::open(&file, &texts, 1).is_none());
         written_over_its_files_a_mix_is_itself(&dir, &base, &bank, &matrices);
         for shards in [1, 2] {
             let devices = vec![FlexDevice; shards];
@@ -758,19 +881,20 @@ mod tests {
             assert_eq!(of(&again), of(&units));
             let mixes = crate::solve::frontier(&units);
             let some = [&mixes[0], &mixes[mixes.len() / 2], &mixes[mixes.len() - 1]];
-            let got = scores(
-                &mut load(),
-                &base,
-                &bank,
-                &matrices,
-                &storage,
-                &texts,
-                &rows,
-                &some,
-            );
-            for (mix, got) in some.iter().zip(got) {
+            let mut loaded = load();
+            let mut scorer = Scorer::new(&mut loaded, &base, &bank, &matrices, &storage, &original);
+            // Back to the first at the end: a mix is what it is whatever was held before.
+            for mix in some.into_iter().chain([some[1], some[0]]) {
+                let got = scorer.score(mix);
                 let want = exact(&mix.formats);
-                assert!((got - want).abs() < 1e-6 + 1e-2 * want, "{got}, {want}");
+                assert_eq!(got.positions, 8);
+                assert!(
+                    (got.kl - want).abs() < 1e-6 + 1e-2 * want,
+                    "{got:?}, {want}"
+                );
+                let same = mix.formats.values().all(|f| *f == BfpFormat::Bfp8);
+                assert_eq!(got.pcc > 1.0 - 1e-6, same, "{got:?}");
+                assert!(!same || got.top1 == 1.0);
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

@@ -188,7 +188,7 @@ impl Plan {
 /// [`QuantManifest::FILE`]. The weights are an ordinary checkpoint of BF16 values, each matrix's
 /// already on its format's grid, so storing it in that format is exact, whoever packs it; stored in
 /// another it is rounded again, so the two files belong together.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuantManifest {
     /// [`QuantManifest::VERSION`] when written.
@@ -200,6 +200,24 @@ pub struct QuantManifest {
     /// The format of every matrix, by its parameter path in the model as inference holds it (its
     /// projections fused: `layers.3.mlp.gate_up.weight`).
     pub formats: std::collections::BTreeMap<String, Format>,
+    /// The accuracy its formats were chosen for, in words, and what was measured of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+}
+
+/// What a quantized model keeps of the original on text it was not calibrated on: means over
+/// `positions` next-token predictions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub positions: usize,
+    /// The correlation of a position's logits with the original's.
+    pub pcc: f64,
+    /// The share whose likeliest token is the original's.
+    pub top1: f64,
+    /// The Kullback-Leibler divergence from the original's distribution, in nats.
+    pub kl: f64,
 }
 
 impl QuantManifest {
@@ -468,7 +486,21 @@ mod tests {
             base_model: "m".into(),
             calibration: "c".into(),
             formats: (0..3).map(|i| (name(10 * i + 1), formats[i])).collect(),
+            goal: Some("PCC >= 0.99".into()),
+            kept: Some(Kept {
+                positions: 7,
+                pcc: 0.991,
+                top1: 0.95,
+                kl: 0.02,
+            }),
         };
+        // One written before there were goals.
+        let plain =
+            r#"{"format_version": 1, "base_model": "m", "calibration": "c", "formats": {}}"#;
+        assert_eq!(
+            serde_json::from_str::<QuantManifest>(plain).unwrap().kept,
+            None
+        );
         let dir = std::env::temp_dir().join(format!("quant-manifest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         manifest.write(&dir).unwrap();

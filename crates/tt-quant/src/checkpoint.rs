@@ -10,13 +10,16 @@ use std::path::Path;
 
 use safetensors::tensor::{Dtype, TensorView, View};
 use tt_layout::bfp::BfpFormat;
-use tt_models::quant::{Format, QuantManifest};
+use tt_models::quant::{Format, Kept, QuantManifest};
 
 use crate::bank::{bf16, plan_format, Bank, Held};
 use crate::stages::{Matrix, Whole};
 
 /// A tensor of the file that is not the base's: its type, shape and bytes.
 type Replaced = (Dtype, Vec<usize>, Vec<u8>);
+
+/// The goal a mix was chosen for and what it kept, where it was.
+pub type Chosen = Option<(String, Kept)>;
 
 /// What the model was made from.
 pub struct Origin<'a> {
@@ -36,6 +39,7 @@ pub fn write<M: Whole>(
     file_name: impl Fn(&str) -> (String, bool),
     model: &M,
     formats: &BTreeMap<String, BfpFormat>,
+    chosen: Chosen,
 ) -> Result<(), String> {
     let at = |p: &Path, e: String| format!("{}: {e}", p.display());
     let replaced: BTreeMap<String, Replaced> = model
@@ -62,13 +66,14 @@ pub fn write<M: Whole>(
         .collect();
     std::fs::create_dir_all(out).map_err(|e| at(out, e.to_string()))?;
     splice(origin.source, &out.join("model.safetensors"), &replaced)?;
-    manifest(origin.model, origin.calibration, formats).write(out)
+    manifest(origin.model, origin.calibration, formats, chosen).write(out)
 }
 
 fn manifest(
     base_model: String,
     calibration: String,
     formats: &BTreeMap<String, BfpFormat>,
+    chosen: Chosen,
 ) -> QuantManifest {
     let mut named: BTreeMap<String, Format> = formats
         .iter()
@@ -81,6 +86,8 @@ fn manifest(
         base_model,
         calibration,
         formats: named,
+        goal: chosen.as_ref().map(|c| c.0.clone()),
+        kept: chosen.map(|c| c.1),
     }
 }
 
@@ -126,6 +133,7 @@ pub fn write_changed(
     matrices: &[Matrix],
     file_name: impl Fn(&str) -> String,
     formats: &BTreeMap<String, BfpFormat>,
+    chosen: Chosen,
 ) -> Result<(), String> {
     let at = |p: &Path, e: String| format!("{}: {e}", p.display());
     let coarse = matrices.iter().filter_map(|m| {
@@ -137,7 +145,8 @@ pub fn write_changed(
     let path = out.join("model.safetensors");
     safetensors::serialize_to_file(coarse, None, &path).map_err(|e| at(&path, e.to_string()))?;
     let index = &bank.index;
-    manifest(index.model.clone(), index.calibration.clone(), formats).write(out)
+    let (name, calibration) = (index.model.clone(), index.calibration.clone());
+    manifest(name, calibration, formats, chosen).write(out)
 }
 
 /// `source` copied to `path` with the tensors `replaced` names held as these instead.

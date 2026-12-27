@@ -32,12 +32,29 @@ impl<B: Backend> Clone for Reading<B> {
     }
 }
 
-/// Logits that others are compared with ([`Likeness::divergence`]), each shard's columns on it.
+/// Logits that others are compared with, each shard's columns on it.
 pub struct Likeness<B: Backend> {
+    /// Each row less its mean, which no measure here sees: sums of squares then keep their digits.
     logits: Vec<Tensor<B, 2>>,
+    means: Vec<Tensor<B, 2>>,
     /// Their exponentials, and each row's sum over the shards.
     weights: Vec<Tensor<B, 2>>,
     sums: Vec<f64>,
+    /// Each row's sum (what rounding the mean left) and its sum of squares.
+    moments: [Vec<f64>; 2],
+    best: Vec<usize>,
+    vocab: usize,
+}
+
+/// How one row of logits is like another ([`Likeness::compare`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Like {
+    /// The Kullback-Leibler divergence, in nats.
+    pub kl: f64,
+    /// The logits' correlation.
+    pub pcc: f64,
+    /// Whether the likeliest token is the same.
+    pub top1: bool,
 }
 
 /// Each row's sum over every shard.
@@ -49,25 +66,104 @@ fn summed<B: Backend>(parts: impl Iterator<Item = Tensor<B, 2>>) -> Vec<f64> {
         .collect()
 }
 
+/// Each row's first largest column, the shards' side by side.
+fn best<B: Backend>(parts: &[Tensor<B, 2>]) -> Vec<usize> {
+    let mut before = 0;
+    let mut out: Vec<(f32, usize)> = Vec::new();
+    for p in parts {
+        let values = p.clone().max_dim(1).into_data().convert::<f32>();
+        let at = p.clone().argmax(1).into_data().convert::<i32>();
+        let (values, at) = (values.to_vec::<f32>(), at.to_vec::<i32>());
+        let here = values.expect("F32").into_iter().zip(at.expect("I32"));
+        let here = here.map(|(v, i)| (v, before + i as usize));
+        out = match out.is_empty() {
+            true => here.collect(),
+            false => (out.into_iter().zip(here))
+                .map(|(a, b)| if b.0 > a.0 { b } else { a })
+                .collect(),
+        };
+        before += p.dims()[1];
+    }
+    out.into_iter().map(|b| b.1).collect()
+}
+
 impl<B: Backend> Likeness<B> {
     pub fn new(logits: Vec<Tensor<B, 2>>) -> Self {
+        let vocab = logits.iter().map(|z| z.dims()[1]).sum();
+        let means: Vec<f32> = summed(logits.iter().cloned())
+            .iter()
+            .map(|s| (s / vocab as f64) as f32)
+            .collect();
+        let means = TensorData::new(means.clone(), [means.len(), 1]);
+        let means: Vec<_> = (logits.iter())
+            .map(|z| Tensor::<B, 2>::from_data(means.clone(), &z.device()))
+            .collect();
+        let best = best(&logits);
+        let logits: Vec<_> = (logits.into_iter().zip(&means))
+            .map(|(z, m)| z - m.clone())
+            .collect();
         let weights: Vec<_> = logits.iter().map(|z| z.clone().exp()).collect();
         let sums = summed(weights.iter().cloned());
+        let moments = Self::moments(&logits);
         Self {
             logits,
+            means,
             weights,
             sums,
+            moments,
+            best,
+            vocab,
         }
     }
 
+    fn moments(rows: &[Tensor<B, 2>]) -> [Vec<f64>; 2] {
+        [
+            summed(rows.iter().cloned()),
+            summed(rows.iter().map(|z| z.clone() * z.clone())),
+        ]
+    }
+
+    /// `other` less the means here.
+    fn moved(&self, other: &[Tensor<B, 2>]) -> Vec<Tensor<B, 2>> {
+        let rows = other.iter().zip(&self.means);
+        rows.map(|(q, m)| q.clone() - m.clone()).collect()
+    }
+
     /// The Kullback-Leibler divergence of each row of `other` from the row here, in nats. The capped
-    /// logits' exponentials are at most `e^20`: no row's sum leaves F32.
+    /// logits' exponentials are at most `e^40`: no row's sum leaves F32.
     pub fn divergence(&self, other: &[Tensor<B, 2>]) -> Vec<f64> {
-        let apart = self.logits.iter().zip(other).zip(&self.weights);
+        self.divergence_of(&self.moved(other))
+    }
+
+    fn divergence_of(&self, moved: &[Tensor<B, 2>]) -> Vec<f64> {
+        let apart = self.logits.iter().zip(moved).zip(&self.weights);
         let apart = summed(apart.map(|((p, q), w)| (p.clone() - q.clone()) * w.clone()));
-        let others = summed(other.iter().map(|q| q.clone().exp()));
+        let others = summed(moved.iter().map(|q| q.clone().exp()));
         let rows = apart.iter().zip(&others).zip(&self.sums);
         rows.map(|((apart, q), p)| apart / p + (q / p).ln())
+            .collect()
+    }
+
+    /// Each row of `other` against the row here.
+    pub fn compare(&self, other: &[Tensor<B, 2>]) -> Vec<Like> {
+        let moved = self.moved(other);
+        let kl = self.divergence_of(&moved);
+        let [sums, squares] = Self::moments(&moved);
+        let both = self.logits.iter().zip(&moved);
+        let both = summed(both.map(|(p, q)| p.clone() * q.clone()));
+        let best = best(other);
+        let n = self.vocab as f64;
+        (0..kl.len())
+            .map(|r| {
+                let (p, pp) = (self.moments[0][r], self.moments[1][r]);
+                let (q, qq) = (sums[r], squares[r]);
+                let spread = (pp - p * p / n) * (qq - q * q / n);
+                Like {
+                    kl: kl[r],
+                    pcc: (both[r] - p * q / n) / spread.sqrt(),
+                    top1: best[r] == self.best[r],
+                }
+            })
             .collect()
     }
 }
@@ -131,6 +227,22 @@ impl<B: Backend> ShardedGlimmer<B> {
         self.logits(picked.collect())
     }
 
+    /// Logits a host has (`[rows, vocab]`, row after row) to compare this model's with.
+    pub fn likeness(&self, logits: &[f32]) -> Likeness<B> {
+        let vocab = self.config.vocab;
+        let rows = logits.len() / vocab;
+        assert_eq!(logits.len(), rows * vocab, "whole rows of {vocab}");
+        let parts = self.shards.iter().enumerate().map(|(i, s)| {
+            let own = super::share(vocab, i, self.of);
+            let part: Vec<f32> = (logits.chunks(vocab))
+                .flat_map(|row| &row[own.clone()])
+                .copied()
+                .collect();
+            Tensor::from_data(TensorData::new(part, [rows, own.len()]), &s.device)
+        });
+        Likeness::new(parts.collect())
+    }
+
     /// Layer `l`'s matrix `name` ([`super::HELD`]) as `weights` has it, each shard's part on it.
     pub fn matrix(
         &self,
@@ -176,6 +288,7 @@ mod tests {
     use super::super::tests::{sharded, InMemory};
     use super::super::{f32s, HELD};
     use super::*;
+    use crate::prompt_sets::pearson;
     use burn::tensor::DType;
     use burn_flex::{Flex, FlexDevice};
     use burn_tt::storage::RowSource;
@@ -271,6 +384,9 @@ mod tests {
             assert!(close(&rows(&plain), &base, &at) < 1e-4);
             let like = Likeness::new(plain.clone());
             assert!(like.divergence(&plain).iter().all(|d| d.abs() < 1e-6));
+            let itself = like.compare(&plain);
+            assert!(itself.iter().all(|l| l.top1 && (l.pcc - 1.0).abs() < 1e-6));
+            let mut moved = 0;
             for (name, parts) in HELD {
                 let clipped = Clipped(InMemory(&whole), parts);
                 let changed = m.matrix(1, name, &clipped, &storage);
@@ -284,6 +400,19 @@ mod tests {
                     "{name} changes nothing"
                 );
                 let (p, q) = (rows(&plain), rows(&got));
+                // The same from the host's copy of the logits.
+                let copied = m.likeness(&p.concat());
+                for (like, by) in [("its own", &like), ("a host's", &copied)] {
+                    for ((p, q), got) in p.iter().zip(&q).zip(by.compare(&got)) {
+                        let far = (got.pcc - pearson(p, q)).abs();
+                        assert!(far < 1e-5, "{name}, {like}: {got:?}, {}", pearson(p, q));
+                        let most = |v: &[f32]| {
+                            (0..v.len()).fold(0, |m, i| if v[i] > v[m] { i } else { m })
+                        };
+                        assert_eq!(got.top1, most(p) == most(q), "{name}, {like}");
+                        moved += usize::from(!got.top1);
+                    }
+                }
                 for ((p, q), d) in p.iter().zip(&q).zip(like.divergence(&got)) {
                     let exact = divergence(p, q);
                     assert!(
@@ -294,6 +423,7 @@ mod tests {
                 m.swap(1, name, old);
                 assert_eq!(rows(&end(&m)), rows(&plain), "{name} put back");
             }
+            assert!(moved > 0, "no change moved a likeliest token");
         }
     }
 }

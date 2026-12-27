@@ -9,16 +9,18 @@ use burn_tt::TtDevice;
 use tt_layout::bfp::BfpFormat;
 use tt_models::glimmer::checkpoint::Checkpoint;
 use tt_models::glimmer::sharded::ShardedGlimmer;
-use tt_models::glimmer::MUSE_GLIMMER_1_5;
+use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
 use tt_models::load::weights_path;
 use tt_models::prompt_sets::{muse_glimmer_1_5, smollm2_1_7b, Case};
+use tt_models::quant::Kept;
 use tt_quant::bank::{format_name, Bank, Method, FORMATS, METHODS};
 use tt_quant::bench::{held_name, hold, Held, Judge, Score};
 use tt_quant::calibrate::{self, leak, Sequence};
 use tt_quant::card::{batch_of, Card, SIDE};
 use tt_quant::checkpoint;
-use tt_quant::glimmer::{calibrator, costs, scores, Streamed};
+use tt_quant::glimmer::{calibrator, costs, every_fourth, Original, Scorer, Streamed};
+use tt_quant::goal::{Goal, Scores};
 use tt_quant::moments::{Index, Moments};
 use tt_quant::refine::{refine, Host, Options};
 use tt_quant::solve::{frontier, sensitivity, stored, Mix, Unit};
@@ -39,17 +41,21 @@ tt-quant bench --data DIR [--bank DIR] [--held-out N] [--only TEXT | --checkpoin
     What each format and method costs, by kind of matrix, on the prompt set and on N sequences of
     DIR/held-out.jsonl (default 16). A row a line, and DIR/bench.jsonl. --only: rows whose name has TEXT.
     --checkpoint: what export or refine wrote there instead, by source too.
-tt-quant solve --data DIR [--bank DIR] [--held-out N] [--text N]
+tt-quant original --model muse-glimmer-1.5 --data DIR [--bank DIR] [--held-out N]
+    What the original model answers to N texts of DIR/held-out.jsonl, on the host, for solve.
+tt-quant solve --data DIR [GOAL] [--model NAME] [--bank DIR] [--held-out N] [--text N] [--minutes X]
     What each stored matrix costs in BFP4 and BFP2 over N calibration sequences (default 8; kept in
-    BANK/sensitivity.json), and mixes from all BFP8 to all BFP2 scored as bench does.
-    --model muse-glimmer-1.5: on both cards (under /mnt/nvme/tt-lock.sh all), against the model held in
-    BFP8, a mix by its KL divergence alone. --minutes: stop after the first matrix past so many, for
-    another call to go on from there: a card in use must not be interrupted.
-tt-quant export --data DIR --out DIR --max-kl X | --target-gb X [--bank DIR]
-    The smallest mix solve predicts under X nats, or the best that fits X GB, as a checkpoint
-    and its quant_manifest.json. --model muse-glimmer-1.5: the BFP4 and BFP2 matrices alone, to be read
-    over the model's own files.
-tt-quant refine --data DIR --all FORMAT | --max-kl X | --target-gb X [--out DIR] [--bank DIR]
+    BANK/sensitivity.json), what mixes from all BFP8 to all BFP2 keep of the original model on N texts
+    of DIR/held-out.jsonl (default 16, Glimmer's 32; kept in BANK/scores.json), and the smallest that
+    meets GOAL. Another goal measures only what is missing.
+    --model muse-glimmer-1.5: on both cards (under /mnt/nvme/tt-lock.sh all). --minutes: stop after the
+    first matrix or mix past so many, for another call to go on from there: a card in use must not be
+    interrupted.
+tt-quant export --data DIR --out DIR [GOAL | --target-gb X] [--model NAME] [--bank DIR]
+    The mix solve found for GOAL, or the best that fits X GB, as a checkpoint and its
+    quant_manifest.json, which has the goal and what was measured. --model muse-glimmer-1.5: the BFP4
+    and BFP2 matrices alone, to be read over the model's own files.
+tt-quant refine --data DIR [--all FORMAT | GOAL | --target-gb X] [--out DIR] [--bank DIR]
                 [--equalize] [--align] [--tune STEPS] [--held-out N] [--card N] [--fold N]
     One mix (every matrix in FORMAT: bfp8, bfp4 or bfp2; or solve's, as export picks it) quantized
     again layer after layer, each against what the quantized layers before it give, and scored as
@@ -59,6 +65,11 @@ tt-quant refine --data DIR --all FORMAT | --max-kl X | --target-gb X [--out DIR]
     --out, and leaves the scoring to bench --checkpoint. --fold: without the Nth of 24 parts of the
     calibration set, to see how far a score moves with it.
 
+GOAL is any of these, all of which a mix must meet, measured whole on text the calibration never saw:
+    --min-pcc X    the mean correlation of the logits with the original's (default 0.995)
+    --min-top1 X   the share of positions whose likeliest token is the original's, as 0.95
+    --max-kl X     the mean KL divergence from the original's next-token distribution, in nats
+
 DIR is what crates/tt-quant/reference/calibration_set.py wrote. The bank is DIR/bank by default.
 The weights are cargo xtask fetch-weights --model NAME's.";
 
@@ -67,7 +78,7 @@ struct Args {
     layers: Option<usize>,
     data: PathBuf,
     bank: PathBuf,
-    held_out: usize,
+    held_out: Option<usize>,
     only: Option<String>,
     checkpoint: Option<PathBuf>,
     text: usize,
@@ -80,8 +91,27 @@ struct Args {
     out: Option<PathBuf>,
     formats: Vec<BfpFormat>,
     minutes: Option<f64>,
+    min_pcc: Option<f64>,
+    min_top1: Option<f64>,
     max_kl: Option<f64>,
     target_gb: Option<f64>,
+}
+
+impl Args {
+    /// Held-out texts scored: some 4,000 positions of SmolLM2's, 2,000 of Glimmer's.
+    fn held_out(&self) -> usize {
+        let usual = if self.model == GLIMMER { 32 } else { 16 };
+        self.held_out.unwrap_or(usual)
+    }
+
+    fn goal(&self) -> Goal {
+        let usual = Goal::default();
+        Goal {
+            pcc: self.min_pcc.unwrap_or(usual.pcc),
+            top1: self.min_top1.unwrap_or(usual.top1),
+            kl: self.max_kl.unwrap_or(usual.kl),
+        }
+    }
 }
 
 fn named(format: &str) -> Option<BfpFormat> {
@@ -94,7 +124,7 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
         layers: None,
         data: PathBuf::new(),
         bank: PathBuf::new(),
-        held_out: 16,
+        held_out: None,
         only: None,
         checkpoint: None,
         text: 8,
@@ -107,6 +137,8 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
         out: None,
         formats: FORMATS.to_vec(),
         minutes: None,
+        min_pcc: None,
+        min_top1: None,
         max_kl: None,
         target_gb: None,
     };
@@ -125,6 +157,10 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
         let value = rest.next().ok_or(format!("{flag} takes a value"))?;
         let bad = |e: String| format!("{flag} {value}: {e}");
         let number = || value.parse::<f64>().map_err(|e| bad(e.to_string()));
+        let share = || match number()? {
+            x if (0.0..=1.0).contains(&x) => Ok(x),
+            _ => Err(bad("a share from 0 to 1, as 0.99".into())),
+        };
         let count = || value.parse::<usize>().map_err(|e| bad(e.to_string()));
         match flag.as_str() {
             "--data" => a.data = PathBuf::from(value),
@@ -134,7 +170,7 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
             "--model" => a.model = value,
             "--layers" => a.layers = Some(count()?),
             "--only" => a.only = Some(value),
-            "--held-out" => a.held_out = count()?,
+            "--held-out" => a.held_out = Some(count()?),
             "--text" => a.text = count()?,
             "--fold" => a.fold = Some(count()?),
             "--card" => a.card = Some(count()? as u16),
@@ -145,6 +181,8 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.formats = formats.ok_or(bad("no such format".into()))?;
             }
             "--minutes" => a.minutes = Some(number()?),
+            "--min-pcc" => a.min_pcc = Some(share()?),
+            "--min-top1" => a.min_top1 = Some(share()?),
             "--max-kl" => a.max_kl = Some(number()?),
             "--target-gb" => a.target_gb = Some(number()?),
             _ => return Err(format!("no option {flag}\n\n{USAGE}")),
@@ -172,6 +210,10 @@ fn main() {
         Some("moments") => args(argv).and_then(|a| on_model(&a, Task::Moments)),
         Some("quantize") => args(argv).and_then(|a| on_model(&a, Task::Quantize)),
         Some("bench") => args(argv).and_then(whole).and_then(|a| bench(&a)),
+        Some("original") => args(argv).and_then(|a| match a.model.as_str() {
+            GLIMMER => original(&a),
+            other => Err(format!("{other}: solve works it out by itself")),
+        }),
         Some("solve") => args(argv).and_then(|a| match a.model.as_str() {
             GLIMMER => solve_on_cards(&a),
             _ => whole(a).and_then(|a| solve(&a)),
@@ -372,33 +414,91 @@ fn solve(a: &Args) -> Result<(), String> {
             units
         }
     };
-    let set = spread(&held_out, a.held_out);
+    let set = spread(&held_out, a.held_out());
     let matrices = model.matrices();
     let judge = Judge::new(&model, cases, &set);
     let mixes = frontier(&units);
-    println!(
-        "| GB | BFP8 / 4 / 2 | predicted KL | top-1 | top-5 | PCC (least) | KL | text top-1 |\n\
-         |--:|---|--:|--:|--:|--:|--:|--:|"
-    );
-    for p in 0..=POINTS {
-        let mix = &mixes[p * (mixes.len() - 1) / POINTS];
-        let score = judge.score(&hold(&model, &matrices, &bank, |m| {
+    let mut scores = scores(a, &units, &set)?;
+    search(a, &mixes, &mut scores, |mix| {
+        let held = hold(&model, &matrices, &bank, |m| {
             Some((mix.formats[&m.stored], Method::Gptq))
-        })?);
+        })?;
+        Ok(judge.score(&held).kept())
+    })
+}
+
+/// The mixes' scores kept in the bank, of these costs and texts.
+fn scores(a: &Args, units: &[Unit], held_out: &[Sequence]) -> Result<Scores, String> {
+    let costs = serde_json::to_vec(units).map_err(|e| e.to_string())?;
+    let texts = serde_json::to_vec(&held_out.iter().map(|s| &s.tokens).collect::<Vec<_>>());
+    let texts = texts.map_err(|e| e.to_string())?;
+    Ok(Scores::open(&a.bank.join("scores.json"), &[&costs, &texts]))
+}
+
+/// Finds the smallest mix that meets the goal, and prints every one measured so far.
+fn search(
+    a: &Args,
+    mixes: &[Mix],
+    scores: &mut Scores,
+    mut measure: impl FnMut(&Mix) -> Result<Kept, String>,
+) -> Result<(), String> {
+    for p in 0..=POINTS {
+        scores.of(p * (mixes.len() - 1) / POINTS, mixes, &mut measure)?;
+    }
+    let goal = a.goal();
+    let found = scores.search(&goal, mixes, &mut measure)?;
+    println!(
+        "| GB | BFP8 / 4 / 2 | predicted KL | KL | PCC | top-1 | |\n|--:|---|--:|--:|--:|--:|---|"
+    );
+    for (at, kept) in scores.kept() {
+        let mix = &mixes[*at];
         let [eight, four, two] = counts(mix);
         println!(
-            "| {:.3} | {eight} / {four} / {two} | {:.4} | {:.2}% | {:.2}% | {:.5} ({:.4}) | {:.4} | {:.2}% |",
+            "| {:.3} | {eight} / {four} / {two} | {:.4} | {:.4} | {:.5} | {:.2}% | {} |",
             mix.bytes as f64 / 1e9,
             mix.predicted,
-            100.0 * score.prompt_top1,
-            100.0 * score.prompt_top5,
-            score.prompt_pcc,
-            score.prompt_pcc_least,
-            score.held_out.kl,
-            100.0 * score.held_out.top1,
+            kept.kl,
+            kept.pcc,
+            100.0 * kept.top1,
+            if found == Some(*at) {
+                "smallest within the goal"
+            } else {
+                ""
+            },
         );
     }
+    match found {
+        Some(_) => println!("goal: {goal}"),
+        None => println!("no mix meets {goal}, not even BFP8 alone"),
+    }
     Ok(())
+}
+
+/// The original Glimmer's answers to the held-out texts, which [`solve_on_cards`] holds mixes to.
+fn original(a: &Args) -> Result<(), String> {
+    let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
+    let text = held_out(a, &muse_glimmer_1_5::CASES)?;
+    let text: Vec<Vec<i32>> = text.into_iter().map(|s| s.tokens).collect();
+    let file = original_file(a);
+    if Original::open(&file, &text, depth).is_some() {
+        return Ok(());
+    }
+    let (model, _) = Glimmer::<Flex>::muse_glimmer_1_5(0, Precision::F32, &FlexDevice)
+        .map_err(|e| e.to_string())?;
+    let layer = |l| {
+        eprintln!("layer {l}");
+        Glimmer::<Flex>::muse_glimmer_1_5_layer(l, Precision::F32, &FlexDevice).map(|(l, _)| l)
+    };
+    Original::write(&file, &text, &model, depth, layer)
+}
+
+fn original_file(a: &Args) -> PathBuf {
+    a.bank.join("original.safetensors")
+}
+
+fn held_out(a: &Args, cases: &[Case]) -> Result<Vec<Sequence>, String> {
+    let (set, _) = sequences(&a.data.join("held-out.jsonl"), cases)?;
+    Ok(spread(&set, a.held_out()))
 }
 
 /// [`solve`] for Glimmer, on the two cards that hold it.
@@ -416,19 +516,13 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
             m.name
         ));
     }
-    let tokens = |set: Vec<Sequence>, n| -> Vec<Vec<i32>> {
-        spread(&set, n).into_iter().map(|s| s.tokens).collect()
-    };
-    let text = tokens(
-        sequences(&a.data.join("calibration.jsonl"), cases)?.0,
-        a.text,
-    );
-    let held_out = tokens(
-        sequences(&a.data.join("held-out.jsonl"), cases)?.0,
-        a.held_out,
-    );
-    // A position in four, past the text's first ones.
-    let rows = |text: &[Vec<i32>]| (0..text[0].len()).skip(3).step_by(4).collect::<Vec<_>>();
+    let tokens = |set: Vec<Sequence>| set.into_iter().map(|s| s.tokens).collect::<Vec<_>>();
+    let (text, _) = sequences(&a.data.join("calibration.jsonl"), cases)?;
+    let text = tokens(spread(&text, a.text));
+    let held_out = held_out(a, cases)?;
+    let original = Original::open(&original_file(a), &tokens(held_out.clone()), depth);
+    let original =
+        original.ok_or("the original's answers to these texts are missing: run original")?;
     let path = sensitivity_file(a);
     let kept: Vec<Unit> = match std::fs::read(&path) {
         Ok(kept) => serde_json::from_slice(&kept).map_err(|e| e.to_string())?,
@@ -453,8 +547,17 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
             std::sync::Arc::new(Ethernet),
         );
         let model = &mut model;
-        let (on, at) = (&*text, rows(&text));
+        let (on, at) = (&*text, every_fourth(text[0].len()));
         let started = std::time::Instant::now();
+        let in_time = |done: &str| {
+            let spent = started.elapsed().as_secs_f64() / 60.0;
+            match a.minutes {
+                Some(most) if spent > most => Err(format!(
+                    "stopped at {done} after {spent:.0} minutes: run it again"
+                )),
+                _ => Ok(()),
+            }
+        };
         let all = stored(&matrices).len();
         let units = costs(
             model,
@@ -468,48 +571,44 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
             |u| {
                 let kept = serde_json::to_vec_pretty(u).map_err(|e| e.to_string())?;
                 std::fs::write(&path, kept).map_err(|e| e.to_string())?;
-                let spent = started.elapsed().as_secs_f64() / 60.0;
-                match a.minutes {
-                    Some(most) if spent > most && u.len() < all => Err(format!(
-                        "stopped at {} of {all} matrices after {spent:.0} minutes: run it again",
-                        u.len()
-                    )),
-                    _ => Ok(()),
+                if u.len() < all {
+                    in_time(&format!("{} of {all} matrices", u.len()))?;
                 }
+                Ok(())
             },
         )?;
         let mixes = frontier(&units);
-        let mixes: Vec<&Mix> = (0..=POINTS)
-            .map(|p| &mixes[p * (mixes.len() - 1) / POINTS])
-            .collect();
-        let (on, at) = (&*held_out, rows(&held_out));
-        let kl = scores(model, &base, &bank, &matrices, &storage, on, &at, &mixes);
-        println!("| GB | BFP8 / 4 / 2 | predicted KL | KL |\n|--:|---|--:|--:|");
-        for (mix, kl) in mixes.iter().zip(kl) {
-            let [eight, four, two] = counts(mix);
-            println!(
-                "| {:.3} | {eight} / {four} / {two} | {:.4} | {kl:.4} |",
-                mix.bytes as f64 / 1e9,
-                mix.predicted
-            );
-        }
-        Ok(())
+        let mut scores = scores(a, &units, &held_out)?;
+        let mut done = scores.kept().len();
+        let mut scorer = Scorer::new(model, &base, &bank, &matrices, &storage, &original);
+        search(a, &mixes, &mut scores, |mix| {
+            in_time(&format!("{done} mixes"))?;
+            done += 1;
+            Ok(scorer.score(mix))
+        })
     })
 }
 
-/// The mix `--max-kl` or `--target-gb` asks for.
-fn chosen(a: &Args) -> Result<Mix, String> {
+/// The mix the goal or `--target-gb` asks for, with the goal and what was measured of it.
+fn chosen(a: &Args, cases: &[Case]) -> Result<(Mix, checkpoint::Chosen), String> {
     let path = sensitivity_file(a);
     let kept = std::fs::read(&path).map_err(|e| format!("{}: {e}: run solve", path.display()))?;
     let units: Vec<Unit> = serde_json::from_slice(&kept).map_err(|e| e.to_string())?;
     let mut mixes = frontier(&units);
-    let at = match (a.max_kl, a.target_gb) {
-        (Some(x), None) => mixes.iter().rposition(|m| m.predicted <= x),
-        (None, Some(x)) => mixes.iter().position(|m| m.bytes as f64 <= x * 1e9),
-        _ => return Err("one of --max-kl and --target-gb".into()),
+    let scores = scores(a, &units, &held_out(a, cases)?)?;
+    let limits = [a.min_pcc, a.min_top1, a.max_kl];
+    let (at, goal) = match a.target_gb {
+        Some(_) if limits.iter().any(Option::is_some) => {
+            return Err("--target-gb takes the best mix of that size, whatever it keeps".into())
+        }
+        Some(x) => {
+            let at = mixes.iter().position(|m| m.bytes as f64 <= x * 1e9);
+            (at.ok_or("no mix is that small")?, format!("at most {x} GB"))
+        }
+        None => (scores.found(&a.goal(), mixes.len())?, a.goal().to_string()),
     };
-    at.map(|i| mixes.swap_remove(i))
-        .ok_or("no mix is that small".into())
+    let kept = scores.kept().get(&at).map(|kept| (goal, *kept));
+    Ok((mixes.swap_remove(at), kept))
 }
 
 /// `model` as a checkpoint in `out`.
@@ -518,6 +617,7 @@ fn write(
     model: &Llama<Flex>,
     formats: &BTreeMap<String, BfpFormat>,
     calibration: String,
+    chosen: checkpoint::Chosen,
 ) -> Result<(), String> {
     // HuggingFace's names; its projections lie `[outputs, inputs]`.
     let file_name = |name: &str| {
@@ -535,44 +635,58 @@ fn write(
         model: NAME.into(),
         calibration,
     };
-    checkpoint::write(out, origin, file_name, model, formats)
+    checkpoint::write(out, origin, file_name, model, formats, chosen)
 }
 
 fn export(a: &Args) -> Result<(), String> {
     let out = a.out.as_ref().ok_or("--out is needed")?;
-    let mix = chosen(a)?;
+    let (mix, kept) = chosen(a, &smollm2_1_7b::CASES)?;
     let bank = Bank::open(&a.bank)?;
     let model = model(bank.index.equalized)?;
     let held = hold(&model, &model.matrices(), &bank, |m| {
         Some((mix.formats[&m.stored], Method::Gptq))
     })?;
-    write(out, &held, &mix.formats, bank.index.calibration)?;
-    println!(
-        "{}: matrices {:.3} GB, predicted KL {:.4}",
-        out.display(),
-        mix.bytes as f64 / 1e9,
-        mix.predicted
-    );
+    write(
+        out,
+        &held,
+        &mix.formats,
+        bank.index.calibration,
+        kept.clone(),
+    )?;
+    describe(out, &mix, &kept);
     Ok(())
 }
 
 /// [`export`] for Glimmer: the matrices that change alone, to be read over its own files.
 fn export_changed(a: &Args) -> Result<(), String> {
     let out = a.out.as_ref().ok_or("--out is needed")?;
-    let mix = chosen(a)?;
+    let (mix, kept) = chosen(a, &muse_glimmer_1_5::CASES)?;
     let bank = Bank::open(&a.bank)?;
     let depth = a.layers.unwrap_or(MUSE_GLIMMER_1_5.layers);
     let matrices = Streamed::muse_glimmer_1_5(depth)?.matrices();
     let file_name = |name: &str| format!("model.language_model.{name}");
-    checkpoint::write_changed(out, &bank, &matrices, file_name, &mix.formats)?;
-    let [eight, four, two] = counts(&mix);
-    println!(
-        "{}: {eight} BFP8, {four} BFP4, {two} BFP2, matrices {:.3} GB, predicted KL {:.4}",
-        out.display(),
-        mix.bytes as f64 / 1e9,
-        mix.predicted
-    );
+    checkpoint::write_changed(out, &bank, &matrices, file_name, &mix.formats, kept.clone())?;
+    describe(out, &mix, &kept);
     Ok(())
+}
+
+fn describe(out: &Path, mix: &Mix, chosen: &checkpoint::Chosen) {
+    let [eight, four, two] = counts(mix);
+    println!(
+        "{}: {eight} BFP8, {four} BFP4, {two} BFP2, matrices {:.3} GB",
+        out.display(),
+        mix.bytes as f64 / 1e9
+    );
+    match chosen {
+        Some((goal, kept)) => println!(
+            "{goal}: kept PCC {:.5}, top-1 {:.2}%, KL {:.4} over {} positions",
+            kept.pcc,
+            100.0 * kept.top1,
+            kept.kl,
+            kept.positions
+        ),
+        None => println!("not measured whole: predicted KL {:.4}", mix.predicted),
+    }
 }
 
 /// Parts of the calibration set `--fold` can leave out.
@@ -590,7 +704,7 @@ fn refined(a: &Args) -> Result<(), String> {
         digest = format!("{digest} without fold {fold} of {FOLDS}");
     }
     let (held_out, _) = sequences(&a.data.join("held-out.jsonl"), cases)?;
-    let held_out = spread(&held_out, a.held_out);
+    let held_out = spread(&held_out, a.held_out());
     let original = model(false)?;
     // Scoring takes the host minutes: not while this process holds a card.
     let judge = match (a.card, &a.out) {
@@ -604,7 +718,7 @@ fn refined(a: &Args) -> Result<(), String> {
             (all.collect(), format!("all {}", format_name(f)))
         }
         None => {
-            let mix = chosen(a)?;
+            let (mix, _) = chosen(a, cases)?;
             (mix.formats, format!("{:.3} GB", mix.bytes as f64 / 1e9))
         }
     };
@@ -629,7 +743,7 @@ fn refined(a: &Args) -> Result<(), String> {
         }
     };
     if let Some(out) = &a.out {
-        write(out, &model, &formats, digest.clone())?;
+        write(out, &model, &formats, digest.clone(), None)?;
     }
     let mut how = vec!["in order".to_string()];
     how.extend(a.equalize.then(|| "equalized".into()));
@@ -661,7 +775,7 @@ fn record(a: &Args, digest: &str, name: &str, held: &str, score: &Score) -> Resu
 fn bench(a: &Args) -> Result<(), String> {
     let cases = &smollm2_1_7b::CASES;
     let (set, _) = sequences(&a.data.join("held-out.jsonl"), cases)?;
-    let set = spread(&set, a.held_out);
+    let set = spread(&set, a.held_out());
     let bank = Bank::open(&a.bank)?;
     let model = model(bank.index.equalized)?;
     let matrices = model.matrices();

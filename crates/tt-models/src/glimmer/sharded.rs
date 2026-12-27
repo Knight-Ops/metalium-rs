@@ -37,7 +37,7 @@ use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 pub use draft::Round;
 mod reading;
 use draft::{DraftIndex, ShardedDraft};
-pub use reading::{Likeness, Reader, Reading};
+pub use reading::{Like, Likeness, Reader, Reading};
 
 use super::GlimmerConfig;
 use crate::generate::{float_input, input, TracedBackend};

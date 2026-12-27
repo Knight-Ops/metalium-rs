@@ -26,8 +26,8 @@ uv run crates/tt-quant/reference/calibration_set.py \
 D=target/quant/smollm2-1.7b
 cargo run --release -p tt-quant -- quantize --data $D            # every matrix in every format: the bank
 cargo run --release -p tt-quant -- bench --data $D               # each format and method, by kind of matrix
-cargo run --release -p tt-quant -- solve --data $D               # each matrix's cost, and mixes from BFP8 to BFP2
-cargo run --release -p tt-quant -- export --data $D --target-gb 1.565 --out <dir>       # the mix of at most that size
+cargo run --release -p tt-quant -- solve --data $D --min-pcc 0.99                       # each matrix's cost, and the smallest mix within the goal
+cargo run --release -p tt-quant -- export --data $D --min-pcc 0.99 --out <dir>          # that mix
 cargo run --release -p tt-quant -- bench --data $D --held-out 128 --checkpoint <dir>   # the result, by source of text
 TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device 0 \
     --filter step475_quantized_checkpoint --include-ignored                            # its agreement, on a card
@@ -44,14 +44,16 @@ differ, and `bench` and `refine` do not take it:
 D=target/quant/muse-glimmer-1.5; M="--model muse-glimmer-1.5 --data $D"
 /mnt/nvme/tt-lock.sh 0 cargo run --release -p tt-quant -- moments $M --card 0   # a layer at a time, on one card
 cargo run --release -p tt-quant -- quantize $M --formats bfp4,bfp2              # on the host, about 3 minutes a layer
-/mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M            # on both cards, against the BFP8 model
-cargo run --release -p tt-quant -- export $M --max-kl <X> --out <dir>           # the BFP4 and BFP2 matrices alone
+cargo run --release -p tt-quant -- original $M                                  # the original's answers, on the host
+/mnt/nvme/tt-lock.sh all cargo run --release -p tt-quant -- solve $M --min-pcc 0.99    # on both cards
+cargo run --release -p tt-quant -- export $M --min-pcc 0.99 --out <dir>         # the BFP4 and BFP2 matrices alone
 /mnt/nvme/tt-lock.sh all env TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device all \
     --filter step398_glimmer::four_sequences                                    # its agreement
 ```
 
 - **`solve`** holds the model in BFP8 on both cards, puts one matrix at a time in BFP4 or BFP2, and reads the texts on from that
-  matrix's layer. The divergence is summed on the cards, so no logits come back. It is taken from the BFP8 model, not from F32.
+  matrix's layer. Logits are compared on the cards, so none come back. A matrix's own cost is taken from the BFP8 model; a
+  whole mix is held to the original in F32, whose answers `original` works out once.
   `step398_glimmer::a_matrix_in_fewer` holds a layer's costs to the host's.
 - **`export`** writes only the matrices that change. `Checkpoint::muse_glimmer_1_5_quantized` reads them over the model's own
   files, and the manifest gives each matrix's format to the loader (`Weights::format`).
@@ -65,9 +67,28 @@ inference fuses. A model a host can hold whole also gets `bench`, `refine` and t
 | `moments` | What each matrix reads over the calibration set, as second moments: a file a layer in `DIR/moments`, about 1 GB for Glimmer. Goes on from the first layer missing |
 | `quantize` | Computes the moments that are missing, on the host. Rounds each matrix to all three formats (or `--formats`) against the original model's activations. Any mix can then be put together without quantizing again. A run that stopped goes on from its first missing layer |
 | `bench` | Holds one kind of matrix in one format, the rest as the performance contract does (BFP8 from the packer), and scores it against the F32 model. Compares `packer` (what storing a weight does by itself), `nearest` and `gptq` |
-| `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved |
+| `solve` | Takes each stored matrix alone to BFP4 and BFP2, then steps down in order of KL divergence added per byte saved, to the smallest mix within the [goal](#setting-a-goal) |
 | `export` | Writes one of those mixes as a checkpoint |
 | `refine` | Quantizes one chosen mix again, with the options below, scores it and writes it |
+
+## Setting a goal
+
+`solve` and `export` take the accuracy a mix must keep, and give the smallest mix that keeps it. Every limit named must hold:
+
+| Option | Limit |
+|---|---|
+| `--min-pcc X` | Mean correlation of a position's logits with the original model's. **0.995 unless given**, the performance contract's floor |
+| `--min-top1 X` | Share of positions whose likeliest token is the original's |
+| `--max-kl X` | Mean KL divergence from the original's next-token distribution, in nats |
+
+- **It is measured, not predicted.** Each mix is run whole on held-out text. The costs of matrices alone only order the mixes.
+- **The search** halves the stretch between the last mix that passes and the first that fails, and never takes one past a failure.
+  Scores are kept in `BANK/scores.json`, so a second goal measures only what is missing.
+- **Name more than one limit below 0.995.** The correlation is a mean over every logit and hides a moved first choice; the first
+  choice says nothing about the rest of the distribution, which sampling draws on.
+- **The checkpoint records it:** `quant_manifest.json` has the goal and what was measured (`goal`, `kept`).
+- `--target-gb X` instead takes the best mix of a size, whatever it keeps.
+- No limit here says whether an answer is right.
 
 ## How a matrix is rounded
 

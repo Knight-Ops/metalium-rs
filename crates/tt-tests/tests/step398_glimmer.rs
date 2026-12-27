@@ -9,7 +9,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::storage::RowSource;
 use burn_tt::Tt;
 use tt_models::glimmer::checkpoint::Checkpoint;
-use tt_models::glimmer::sharded::{Likeness, SameDevice, ShardedGlimmer, Storage, Weights};
+use tt_models::glimmer::sharded::{Like, Likeness, SameDevice, ShardedGlimmer, Storage, Weights};
 use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced, FIDELITY};
 use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
@@ -312,13 +312,14 @@ impl Weights for Coarse<'_> {
     }
 }
 
-/// The mean divergence each matrix of the first layer brings in BFP4 and in BFP2, from the layer all
-/// BFP8, over a text's every fourth position: what `tt_quant::glimmer::costs` measures.
+/// What each matrix of the first layer costs in BFP4 and in BFP2, against the layer all BFP8, over a
+/// text's every fourth position: the mean divergence, what the mean correlation lacks of 1, and the
+/// share of likeliest tokens that move. What `tt_quant::glimmer` measures.
 fn costs<B: Backend>(
     model: &mut ShardedGlimmer<B>,
     base: &Checkpoint,
     storage: &Storage<'_, B>,
-) -> Vec<(String, f64)> {
+) -> Vec<(String, [f64; 3])> {
     let text = &CASES[0].prompt[..TEXT];
     let rows: Vec<usize> = (3..TEXT).step_by(4).collect();
     let reader = model.reader(TEXT);
@@ -340,9 +341,13 @@ fn costs<B: Backend>(
             let coarse = Coarse { base, name, format };
             let changed = model.matrix(0, name, &coarse, storage);
             let old = model.swap(0, name, changed);
-            let apart = like.divergence(&end(model));
+            let apart = like.compare(&end(model));
             model.swap(0, name, old);
-            let mean = apart.iter().sum::<f64>() / rows.len() as f64;
+            let of = |l: &Like| [l.kl, 1.0 - l.pcc, f64::from(u8::from(!l.top1))];
+            let mean = [0, 1, 2].map(|i| {
+                let sum: f64 = apart.iter().map(|l| of(l)[i]).sum();
+                sum / rows.len() as f64
+            });
             out.push((format!("{name} {format:?}"), mean));
         }
     }
@@ -396,13 +401,16 @@ fn a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host() {
             costs(&mut model, &base, &storage)
         });
         for ((name, got), (_, want)) in got.iter().zip(&want) {
-            println!("COST {name}: {got:.6} on the card, {want:.6} on the host");
+            println!("COST {name}: {got:.6?} on the card, {want:.6?} on the host");
         }
-        let sizes = want.iter().map(|w| w.1);
+        let sizes = want.iter().map(|w| w.1[0]);
         let (least, most) = sizes.fold((f64::INFINITY, 0f64), |(a, b), x| (a.min(x), b.max(x)));
         assert!(most > 10.0 * least, "the costs do not differ: {want:?}");
         for ((name, got), (_, want)) in got.iter().zip(&want) {
-            assert!((got - want).abs() <= 0.1 * want, "{name}: {got}, {want}");
+            for i in 0..2 {
+                let far = (got[i] - want[i]).abs();
+                assert!(far <= 0.1 * want[i], "{name}: {got:?}, {want:?}");
+            }
         }
     });
 }
