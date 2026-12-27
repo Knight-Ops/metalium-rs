@@ -2253,8 +2253,8 @@ fn relaid(x: &TtTensor, shape: &[usize], strides: &[[usize; 2]]) -> Option<TtTen
 /// BatchNorm's `[1, C, 1, 1]` against an NHWC activation is a row of `C`.
 /// Operands that are whole buffers run as any element-wise op does; a block
 /// inside a buffer is read where it lies (`server::eltwise_blocks`), except
-/// in the matrix element-wise mode, which reads whole buffers. `None` for
-/// anything else (the caller materialises the view).
+/// in the matrix element-wise mode and for integer division, which read whole
+/// buffers. `None` for anything else (the caller materialises the view).
 fn view_op(
     op: tt_kernels::tensor::Eltwise,
     a: &TtTensor,
@@ -2408,10 +2408,12 @@ fn view_op(
             dc.map(|d| d.id),
             rounded,
         )
-    } else if matches!(
-        crate::server::elementwise_mode(device),
-        crate::ElementwiseMode::Matrix { .. }
-    ) {
+    } else if tt_kernels::sfpu::integer::divides(kind)
+        || matches!(
+            crate::server::elementwise_mode(device),
+            crate::ElementwiseMode::Matrix { .. }
+        )
+    {
         return None;
     } else {
         crate::server::eltwise_blocks_as(device, op, da, db, dc, rounded)
