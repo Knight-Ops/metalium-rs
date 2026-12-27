@@ -25,7 +25,7 @@ use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
 pub use tt_kernels::trace_snapshot::{on_by_default, prune};
 
-use crate::mesh_group::{on_group, GroupPart, GroupTrace};
+use crate::mesh_group::{on_some, GroupPart, GroupTrace};
 use crate::server::{self, BufferId, OutputKind};
 use crate::storage::StorageFormat;
 use crate::tensor::{Buffer, DramRef, TtTensor};
@@ -140,7 +140,7 @@ impl Point {
             }
             match devices {
                 &[d] => server::try_run(d, |e, _| e.snapshot_state())?,
-                _ => on_group(devices, |g| g.snapshot_state()),
+                _ => on_some(devices, |g, on| g.snapshot_state(on)),
             }
         };
         match start() {
@@ -274,7 +274,7 @@ impl Point {
         let restored = || -> Result<Restored, TtError> {
             let start = self.start.clone();
             match &self.devices[..] {
-                devices @ [_, _, ..] => on_group(devices, move |g| {
+                devices @ [_, _, ..] => on_some(devices, move |g, on| {
                     let mut rest = &contents[..];
                     let parts = cards.iter().map(|c| {
                         let (part, after) = rest.split_at(c.bytes);
@@ -283,7 +283,7 @@ impl Point {
                     });
                     let parts: Vec<&[u8]> = parts.collect();
                     let state: Vec<&[u8]> = cards.iter().map(|c| &c.state[..]).collect();
-                    g.put_snapshot(&start, &state, &group_traces, &parts)
+                    g.put_snapshot(on, &start, &state, &group_traces, &parts)
                 }),
                 _ => server::try_run(self.devices[0], move |e, ids| {
                     ids.healthy()?;
@@ -411,9 +411,8 @@ impl Point {
         }
         let start = self.start.clone();
         let taken = match &self.devices[..] {
-            devices @ [_, _, ..] => {
-                on_group(devices, move |g| g.take_snapshot(&start)).map(|t| (t.cards, t.traces))
-            }
+            devices @ [_, _, ..] => on_some(devices, move |g, on| g.take_snapshot(on, &start))
+                .map(|t| (t.cards, t.traces)),
             _ => server::try_run(self.devices[0], move |e, _| e.take_snapshot(&start))
                 .and_then(|t| Ok((vec![t?], Vec::new()))),
         };

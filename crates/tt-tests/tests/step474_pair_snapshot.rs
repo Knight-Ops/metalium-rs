@@ -184,10 +184,13 @@ fn a_pair_s_build_put_back_replays_as_the_one_that_was_made() {
     std::fs::remove_dir_all(&at).unwrap();
 }
 
+#[cfg(not(feature = "silicon"))]
+const STAGES: [[usize; 2]; 2] = [[0, 1], [3, 2]];
+
 /// [`replayed`] of a build of four cards: a trace over cards 0 and 1 and one over 3 and 2, replayed
 /// at once and then the second alone.
 #[cfg(not(feature = "silicon"))]
-fn staged(dir: &std::path::Path) -> (Vec<u32>, u32) {
+fn staged(dir: &std::path::Path, apart: bool) -> (Vec<u32>, u32) {
     let out = std::env::temp_dir().join(format!("tt-stage-replays-{}", std::process::id()));
     with_mesh_group(Config::default(), 4, |d| {
         std::env::set_var("TT_TRACE_SNAPSHOTS", "1");
@@ -199,31 +202,44 @@ fn staged(dir: &std::path::Path) -> (Vec<u32>, u32) {
             model: "two stages' toy".into(),
             files: "none".into(),
         };
-        let point = Point::here(d, &of_model, "both");
-        let names = ["0", "1"].map(String::from).to_vec();
-        let kept = point.as_ref().and_then(|p| p.restore(&[names]));
-        let traces = match kept {
-            Some(mut kept) => ["0", "1"].map(|n| kept.groups.remove(n).unwrap()),
-            None => {
-                let traces = [[0, 1], [3, 2]].map(|cards| {
-                    let x = cards.map(|c| [native(&on(4, [32, WIDTH], &d[c]))]);
-                    let pass = || {
-                        let y = [0, 1].map(|i| of(&x[i][0]).matmul(w[cards[i]].clone()));
-                        let y = y.map(|y| native(&y));
-                        let [r0, r1] = exchange_many([&y[..1], &y[1..]]).unwrap();
-                        let sum = [(&y[0], &r0[0]), (&y[1], &r1[0])];
-                        let sum = sum.map(|(a, b)| vec![native(&(of(a) + of(b)))]);
-                        (sum, Vec::new())
-                    };
-                    let on = cards.map(|c| d[c]);
-                    GroupTrace::capture(on, [&x[0], &x[1]], pass).unwrap().0
-                });
-                if let Some(point) = point {
-                    let named = traces.iter().enumerate();
-                    let named: Vec<_> = named.map(|(i, t)| (i.to_string(), t.into())).collect();
-                    point.save(&[], &named);
-                }
-                traces
+        let capture = |cards: [usize; 2]| {
+            let x = cards.map(|c| [native(&on(4, [32, WIDTH], &d[c]))]);
+            let pass = || {
+                let y = [0, 1].map(|i| of(&x[i][0]).matmul(w[cards[i]].clone()));
+                let y = y.map(|y| native(&y));
+                let [r0, r1] = exchange_many([&y[..1], &y[1..]]).unwrap();
+                let sum = [(&y[0], &r0[0]), (&y[1], &r1[0])];
+                let sum = sum.map(|(a, b)| vec![native(&(of(a) + of(b)))]);
+                (sum, Vec::new())
+            };
+            let on = cards.map(|c| d[c]);
+            GroupTrace::capture(on, [&x[0], &x[1]], pass).unwrap().0
+        };
+        // The traces `which`, captured or put back, as one build on `devices`.
+        let built = |which: &[usize], devices: &[TtDevice]| -> Vec<GroupTrace> {
+            let point = Point::here(devices, &of_model, &format!("{which:?}"));
+            let names: Vec<String> = which.iter().map(|i| i.to_string()).collect();
+            let kept = point
+                .as_ref()
+                .and_then(|p| p.restore(std::slice::from_ref(&names)));
+            if let Some(mut kept) = kept {
+                let each = names.iter().map(|n| kept.groups.remove(n).unwrap());
+                return each.collect();
+            }
+            let of = which.iter().map(|&i| capture(STAGES[i]));
+            let traces: Vec<_> = of.collect();
+            if let Some(point) = point {
+                let named = names.into_iter().zip(&traces);
+                let named: Vec<_> = named.map(|(n, t)| (n, t.into())).collect();
+                point.save(&[], &named);
+            }
+            traces
+        };
+        let traces = match apart {
+            false => built(&[0, 1], d),
+            true => {
+                let stage = |i: usize| built(&[i], &STAGES[i].map(|c| d[c]));
+                [stage(0), stage(1)].into_iter().flatten().collect()
             }
         };
         let mut words = Vec::new();
@@ -266,10 +282,13 @@ fn staged(dir: &std::path::Path) -> (Vec<u32>, u32) {
 #[test]
 #[cfg(not(feature = "silicon"))]
 fn two_stages_traces_are_put_back_on_their_own_cards() {
-    let at = std::env::temp_dir().join(format!("tt-stage-builds-{}", std::process::id()));
-    let (want, restored) = staged(&at);
-    assert!(want.iter().any(|w| w << 1 != 0), "sums of zeros");
-    assert_eq!(restored, 0, "the first is built");
-    assert_eq!(staged(&at), (want, 1), "the second put back");
-    std::fs::remove_dir_all(&at).unwrap();
+    // One build on every card, then a build on each stage's own.
+    for (apart, builds) in [(false, 1), (true, 2)] {
+        let at = std::env::temp_dir().join(format!("tt-stage-builds-{}", std::process::id()));
+        let (want, restored) = staged(&at, apart);
+        assert!(want.iter().any(|w| w << 1 != 0), "sums of zeros");
+        assert_eq!(restored, 0, "the first is built");
+        assert_eq!(staged(&at, apart), (want, builds), "the second put back");
+        std::fs::remove_dir_all(&at).unwrap();
+    }
 }
