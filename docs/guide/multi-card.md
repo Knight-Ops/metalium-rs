@@ -162,6 +162,12 @@ sum of parts. It suits a model whose split the engine has no forms for.
   one stage is the whole model on one card. Every stage's hop to the next is in one eager `send_into` between two slots,
   all cards idle, straight into the next stage's captured input; it is in no trace. A prompt of `n` chunks over `s`
   stages takes `n + s - 1` slots.
+- **Stages of shards.** A model whose stages are each dealt over several cards implements `ShardedDecoder`: the same
+  passes, with what they take and leave by shard, and a cache a shard. Every shard leaves the whole streams, equal bit
+  for bit, and shard `r` hands them to shard `r` of the next stage; the first shard's logits are read. A
+  `StagedDecoder` is a stage of one shard. The cards are given a stage's shards after another's, in the order
+  `LayoutSpec::stage_cards` has them. No model is served so: `step479_many_stages` holds a small decoder in two and four
+  shards, and in two stages of two, to one card's bits on four simulated chips.
 - **What a slot loses** is the difference between its stages plus the hop: `slot_times` reports both. Balance the cut by
   time, not by layer count.
 - **Host work for a chunk** (Qwen4's n-gram rows) is made on a second thread during the slot before it. Made between

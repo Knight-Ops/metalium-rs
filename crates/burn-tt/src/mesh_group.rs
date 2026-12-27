@@ -1616,6 +1616,8 @@ impl Drop for GroupTrace {
 pub struct GroupStateTraces<K: Ord + Copy + std::fmt::Debug> {
     on: Members,
     state: Vec<Vec<TtTensor>>,
+    /// Each card's state as a set of its own, without traces.
+    own: Vec<crate::SharedStateTraces<K>>,
     traces: std::collections::BTreeMap<K, GroupTrace>,
     /// [`GroupStateTraces::set_plan_name`].
     plan_name: Option<String>,
@@ -1639,6 +1641,7 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
                 devices.len()
             )));
         }
+        let mut each = Vec::with_capacity(state.len());
         for (c, state) in state.iter().enumerate() {
             // The checks of a card's own set, which this one's state must pass as well.
             let own = crate::SharedStateTraces::<K>::new(state.clone())?;
@@ -1649,10 +1652,12 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
                     devices[c]
                 )));
             }
+            each.push(own);
         }
         Ok(Self {
             on: Members::of(&devices, "a group's traces")?,
             state,
+            own: each,
             traces: Default::default(),
             plan_name: None,
         })
@@ -1660,6 +1665,12 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
 
     pub fn state(&self) -> &[Vec<TtTensor>] {
         &self.state
+    }
+
+    /// Card `c`'s state as a set of that card alone, which has none of the traces: to copy parts of it
+    /// (`crate::SharedStateTraces::save_state`).
+    pub fn card(&self, c: usize) -> &crate::SharedStateTraces<K> {
+        &self.own[c]
     }
 
     /// The steps `traces`, put back from a snapshot (`crate::snapshot`) with the state they were

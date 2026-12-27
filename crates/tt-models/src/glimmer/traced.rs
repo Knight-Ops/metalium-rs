@@ -12,9 +12,9 @@ use rayon::prelude::*;
 use super::sharded::{ShardedCache, ShardedGlimmer, STEP_ROWS};
 use crate::generate::{
     check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
-    try_read, with_chunk_reuse, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
+    try_read, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
-use crate::parallel::StateTraces;
+use crate::parallel::{with_reuse_on, StateTraces};
 use crate::saved::{Host, PageShapes};
 use crate::speculative::{accept, Rounds};
 
@@ -165,18 +165,6 @@ fn left_logits(set: &Set, key: Key) -> Result<Vec<Vec<f32>>, GenerateError> {
     };
     let left = set.output_tensors(key, LOGITS)?;
     left.into_iter().map(read).collect()
-}
-
-/// `capture` run with each device's traces reusing their own intermediates' GDDR
-/// ([`with_chunk_reuse`]).
-fn with_reuse_on<T>(
-    devices: &[TtDevice],
-    capture: &mut dyn FnMut() -> Result<T, GenerateError>,
-) -> Result<T, GenerateError> {
-    match devices {
-        [] => capture(),
-        [d, rest @ ..] => with_chunk_reuse(d, || with_reuse_on(rest, capture)),
-    }
 }
 
 /// On each card, block `slot` of every tensor of `slots` that `which` picks by its place, copied to

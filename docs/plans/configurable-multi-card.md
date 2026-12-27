@@ -70,14 +70,8 @@ Files: [parallel.rs](../../crates/tt-models/src/parallel.rs), [pipeline.rs](../.
 
 1. **Shared parts.** Built: [Shards and stages](../guide/multi-card.md#shards-and-stages). `partition_layers` is not
    used yet: Qwen4 is still cut in two halves by layer count, until its layers' and ends' times are measured.
-2. **Hybrid `TP x PP`.** `Schedule` and `TracedPipeline` take any number of stages of one card
-   ([Layer pipeline](../guide/multi-card.md#layer-pipeline)). For stages in shards:
-   - A stage owns a `tp`-wide slice of cards, its traces `GroupStateTraces` of those, a slot one `run_groups`.
-   - A hop sends shard `r` of stage `s` to shard `r` of stage `s + 1`, all in one exchange (`mesh_group::send_into`
-     takes it already).
-3. **Gates:**
-   - `ttsim-x4` test running a synthetic 4-layer decoder as `tp=4` and `tp=2, pp=2` and asserting exact match against one
-     card (`step479_many_stages` holds `pp=1` to `pp=4` to it).
+2. **Hybrid `TP x PP`.** Built, on the simulator: [Layer pipeline](../guide/multi-card.md#layer-pipeline), "Stages of
+   shards". No model implements it yet.
 
 ### Step 4: Cross-model runtime generalization and configurable layouts
 

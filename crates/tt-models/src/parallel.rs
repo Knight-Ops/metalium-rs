@@ -17,7 +17,7 @@ use burn_tt::mesh_group::{all_gather, GroupStateTraces, GroupStep};
 use burn_tt::snapshot::{Restored, Trace};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtDevice, TtError, TtTensor};
 
-use crate::generate::{float, TracedBackend};
+use crate::generate::{float, with_chunk_reuse, GenerateError, TracedBackend};
 
 /// How the shards' tensors reach each other.
 pub trait Link<B: Backend>: Send + Sync {
@@ -204,6 +204,25 @@ impl<K: Ord + Copy + std::fmt::Debug> StateTraces<K> {
         })
     }
 
+    /// Card `c`'s state as a set of that card alone: to copy parts of it.
+    pub fn card(&self, c: usize) -> &SharedStateTraces<K> {
+        match self {
+            Self::One(set) => {
+                assert_eq!(c, 0, "a set of one card");
+                set
+            }
+            Self::Group(set) => set.card(c),
+        }
+    }
+
+    /// Share its passes' residency plans with the sets of the same `scope` in this process
+    /// (`SharedStateTraces::set_plan_scope`); a group's are its own.
+    pub fn set_plan_scope(&mut self, scope: u64) {
+        if let Self::One(set) = self {
+            set.set_plan_scope(scope);
+        }
+    }
+
     /// Keep its passes' residency plans for later processes (`SharedStateTraces::set_plan_name`).
     pub fn set_plan_name(&mut self, name: String) {
         match self {
@@ -234,7 +253,7 @@ impl<K: Ord + Copy + std::fmt::Debug> StateTraces<K> {
         Ok(())
     }
 
-    fn missing(key: K) -> TtError {
+    pub(crate) fn missing(key: K) -> TtError {
         TtError::Device(format!("no trace of {key:?}"))
     }
 
@@ -274,12 +293,41 @@ impl<K: Ord + Copy + std::fmt::Debug> StateTraces<K> {
         }
     }
 
+    /// The first card's output `i` of `key` as its last replay left it, and what tells the trace from
+    /// every other while it lives.
+    pub(crate) fn left(&self, key: K, i: usize) -> Result<(usize, TtTensor), TtError> {
+        let missing = || Self::missing(key);
+        Ok(match self {
+            Self::One(set) => {
+                let trace = set.get(key).ok_or_else(missing)?;
+                (std::ptr::from_ref(trace) as usize, trace.output_tensor(i)?)
+            }
+            Self::Group(set) => {
+                let trace = set.get(key).ok_or_else(missing)?;
+                let id = std::ptr::from_ref(trace) as usize;
+                (id, trace.output_tensor(0, i)?)
+            }
+        })
+    }
+
     /// Each card's state.
     pub fn state(&self) -> Vec<&[TtTensor]> {
         match self {
             Self::One(set) => vec![set.state()],
             Self::Group(set) => set.state().iter().map(Vec::as_slice).collect(),
         }
+    }
+}
+
+/// `capture` run with each device's traces reusing their own intermediates' GDDR
+/// ([`with_chunk_reuse`]).
+pub(crate) fn with_reuse_on<T>(
+    devices: &[TtDevice],
+    capture: &mut dyn FnMut() -> Result<T, GenerateError>,
+) -> Result<T, GenerateError> {
+    match devices {
+        [] => capture(),
+        [d, rest @ ..] => with_chunk_reuse(d, || with_reuse_on(rest, capture)),
     }
 }
 
