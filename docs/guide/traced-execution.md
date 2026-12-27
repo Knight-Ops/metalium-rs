@@ -23,7 +23,7 @@ build costs and what it keeps on disk. Related:
 | A decoder with fixed shapes | `tt_models::generate::TracedGenerator` | `crates/tt-models/src/generate.rs` |
 | A training step | `burn_tt::TracedTrainingStep` | `crates/burn-tt/src/trace.rs` |
 | Part of a training step (backward here, update after an all-reduce) | `TracedInference::capture_training` | same |
-| Two cards, a layer pipeline | `burn_tt::mesh_pair::{PairTrace, PairStateTraces}`, `tt_models::pipeline` | `crates/burn-tt/src/mesh_pair.rs` |
+| Several cards, a layer pipeline | `burn_tt::mesh_group::{GroupTrace, GroupStateTraces}`, `tt_models::pipeline` | `crates/burn-tt/src/mesh_group.rs` |
 | No Burn | `Session::begin_trace`, `end_trace`, `replay` | `crates/tt-kernels/src/{session,trace}.rs` |
 
 ### Inference

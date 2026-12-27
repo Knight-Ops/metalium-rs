@@ -1,0 +1,245 @@
+//! Four Burn devices as one group (`burn_tt::mesh_group`; `docs/guide/multi-card.md`, "Mesh
+//! groups"), on the four-chip simulator:
+//!
+//! * the all-reduce over their Ethernet is the host-staged one bit for bit, over all four and over
+//!   two that leave card 0 out;
+//! * two shards hand their results to the next stage's in one exchange, across the ring's joins as
+//!   `LayoutSpec` numbers them;
+//! * a step of all four cards that gathers and updates each card's state replays, its inputs new
+//!   and any card held back, as the same step run on one card;
+//! * traces of single cards run together, on some of the cards or all;
+//! * refused by name: cards that are not neighbours, a trace of some of a mesh's cards.
+
+#![cfg(not(feature = "silicon"))]
+// `c` names a card.
+#![allow(clippy::needless_range_loop)]
+
+use burn_tensor::{Tensor, TensorData, TensorPrimitive};
+use burn_tt::distributed::{all_reduce_with, HostStaged, ReduceOp};
+use burn_tt::mesh_group::{
+    all_gather, run_slot, send_into, Ethernet, GroupStateTraces, GroupTrace, Slot,
+};
+use burn_tt::{
+    InputPayload, LayoutSpec, TileChoice, TracedInference, TtBackend, TtDevice, TtTensor,
+};
+use tt_tests::burn_device::{with_mesh_group, Config};
+
+const N: usize = 4;
+type T = Tensor<TtBackend, 2>;
+
+fn four(f: impl FnOnce(&[TtDevice])) {
+    on_tiles(4, f)
+}
+
+fn on_tiles(tiles: usize, f: impl FnOnce(&[TtDevice])) {
+    let config = Config {
+        tiles: Some(TileChoice::Count(tiles)),
+        ..Config::default()
+    };
+    with_mesh_group(config, N, f);
+}
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    let mut s = seed | 1;
+    let mut next = || {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    (0..n).map(|_| next()).collect()
+}
+
+fn on(v: Vec<f32>, shape: [usize; 2], d: &TtDevice) -> T {
+    T::from_data(TensorData::new(v, shape), d).to_device(d)
+}
+
+fn native(t: &T) -> TtTensor {
+    let t = t.clone().into_primitive().tensor();
+    t.ensure_resident();
+    t
+}
+
+fn of(t: &TtTensor) -> T {
+    T::from_primitive(TensorPrimitive::Float(t.clone()))
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// What the card holds, past any host copy.
+fn read(t: &TtTensor) -> Vec<u32> {
+    let data = t.clone().download_device();
+    bits(&data.to_vec::<f32>().unwrap())
+}
+
+#[test]
+fn an_all_reduce_over_ethernet_is_the_host_staged_one() {
+    four(|d| {
+        let shape = [40, 96];
+        for ranks in [d, &d[2..4], &[d[3], d[0], d[1]]] {
+            let part = |(r, d): (usize, &TtDevice)| {
+                native(&on(values(10 + r as u64, shape[0] * shape[1]), shape, d))
+            };
+            let parts: Vec<TtTensor> = ranks.iter().enumerate().map(part).collect();
+            for op in [ReduceOp::Sum, ReduceOp::Mean] {
+                let over = all_reduce_with(&Ethernet, parts.clone(), op).unwrap();
+                let host = all_reduce_with(&HostStaged, parts.clone(), op).unwrap();
+                for (r, (a, b)) in over.iter().zip(&host).enumerate() {
+                    assert_eq!(read(a), read(b), "{op:?} over {ranks:?}, rank {r}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn two_shards_hand_on_to_the_next_stage_at_once() {
+    four(|d| {
+        let layout = LayoutSpec::parse("cards=0,1,2,3;tp=2;pp=2").unwrap();
+        let at = |stage, shard| d[layout.rank_of(stage, shard)];
+        let shape = [32, 64];
+        let x = [0, 1].map(|s| values(50 + s as u64, 32 * 64)[..].to_vec());
+        let sent = [0, 1].map(|s| [native(&on(x[s].clone(), shape, &at(0, s)))]);
+        let into = [0, 1].map(|s| [native(&on(vec![0.0; 32 * 64], shape, &at(1, s)))]);
+        send_into(&[(&sent[0], &into[0]), (&sent[1], &into[1])]).unwrap();
+        for s in 0..2 {
+            assert_eq!(read(&into[s][0]), bits(&x[s]), "shard {s}");
+        }
+        let far = native(&on(vec![0.0; 32 * 64], shape, &d[2]));
+        let e = send_into(&[(&sent[0], std::slice::from_ref(&far))])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("card 0 has no link to card 2"), "{e}");
+        let e = all_gather(&[&sent[0], &[far]]).unwrap_err().to_string();
+        assert!(e.contains("each a neighbour of the one before"), "{e}");
+    });
+}
+
+/// Every card's product, gathered and added in card order into its state: `state = state / 2 + sum`.
+///
+/// **Negative control**: the same without the exchange's barriers reads a stale or partial product.
+#[test]
+fn a_step_of_four_cards_replays_as_one_card_runs_it() {
+    replays(false);
+    let unordered = std::panic::catch_unwind(|| replays(true));
+    assert!(
+        unordered.is_err(),
+        "the exchange's barriers pruned, and every replay still matched: the gate cannot see it"
+    );
+}
+
+/// [`a_step_of_four_cards_replays_as_one_card_runs_it`]; `unordered`: with the exchange's words
+/// taken for one unit's own and its tensors not checked, which prunes the barriers around it. The
+/// product is wide enough, on twelve tiles, to be running still when the exchange would then start.
+fn replays(unordered: bool) {
+    on_tiles(12, |d| {
+        if unordered {
+            tt_kernels::barriers::probe_mesh_words_local(true);
+            tt_kernels::barriers::probe_ignore_declared(true);
+        }
+        let (rows, width) = (32, 1024);
+        let w =
+            |c: usize, d: &TtDevice| on(values(70 + c as u64, width * width), [width, width], d);
+        let zeros = |d: &TtDevice| native(&on(vec![0.0; rows * width], [rows, width], d));
+        let ws: Vec<T> = (0..N).map(|c| w(c, &d[c])).collect();
+        let x: Vec<[TtTensor; 1]> = d.iter().map(|d| [zeros(d)]).collect();
+        let state: Vec<Vec<TtTensor>> = d.iter().map(|d| vec![zeros(d)]).collect();
+        let sum = |parts: &[T]| {
+            let mut parts = parts.iter().cloned();
+            let first = parts.next().unwrap();
+            parts.fold(first, |a, b| a + b)
+        };
+        let mut set = GroupStateTraces::new(d, state.clone()).unwrap();
+        let step = || {
+            let made: Vec<[TtTensor; 1]> = (0..N)
+                .map(|c| [native(&of(&x[c][0]).matmul(ws[c].clone()))])
+                .collect();
+            let parts: Vec<&[TtTensor]> = made.iter().map(|m| &m[..]).collect();
+            let got = all_gather(&parts).unwrap();
+            let new: Vec<Vec<TtTensor>> = (0..N)
+                .map(|c| {
+                    let parts: Vec<T> = got[c].iter().map(|p| of(&p[0])).collect();
+                    vec![native(&(of(&state[c][0]).mul_scalar(0.5) + sum(&parts)))]
+                })
+                .collect();
+            let outs: Vec<Vec<TtTensor>> = new
+                .iter()
+                .map(|n| vec![native(&of(&n[0]).mul_scalar(1.0))])
+                .collect();
+            (outs, new)
+        };
+        set.capture(0, &x, step).unwrap();
+        // One card's state, from where the capture's passes left the cards'.
+        let mut one = on(
+            read(&state[0][0]).into_iter().map(f32::from_bits).collect(),
+            [rows, width],
+            &d[0],
+        );
+        let all: Vec<T> = (0..N).map(|c| w(c, &d[0])).collect();
+        for (round, behind) in [None, Some(0), Some(1), Some(2), Some(3)]
+            .into_iter()
+            .enumerate()
+        {
+            let xs: Vec<Vec<f32>> = (0..N)
+                .map(|c| values(100 + 10 * round as u64 + c as u64, rows * width))
+                .collect();
+            let made =
+                (0..N).map(|c| on(xs[c].clone(), [rows, width], &d[0]).matmul(all[c].clone()));
+            one = one.mul_scalar(0.5) + sum(&made.collect::<Vec<_>>());
+            let want = read(&native(&one));
+            let _long = behind.map(|c: usize| {
+                let a = on(values(7, 64 * 1024), [64, 1024], &d[c]);
+                native(&a.matmul(on(values(8, 1024 * 256), [1024, 256], &d[c])))
+            });
+            let inputs = xs.into_iter().map(|x| vec![InputPayload::F32(x)]);
+            let run = set.get(0).unwrap().run(inputs).unwrap();
+            assert_eq!(run.runs.len(), N);
+            for (c, run) in run.runs.iter().enumerate() {
+                let got = bits(run.outputs[0].as_f32().unwrap());
+                assert_eq!(got, want, "round {round}, card {c}, behind {behind:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_slot_replays_a_trace_a_card_on_those_that_have_one() {
+    four(|d| {
+        let shape = [32, 64];
+        let traces: Vec<TracedInference> = (0..N)
+            .map(|c| {
+                let x = native(&on(vec![0.0; 32 * 64], shape, &d[c]));
+                let f = || vec![native(&of(&x).mul_scalar(1.0 + c as f32))];
+                TracedInference::capture(&[&x], f).unwrap().0
+            })
+            .collect();
+        for on in [vec![0, 1, 2, 3], vec![1, 3], vec![2]] {
+            let x = |c: usize| values(300 + c as u64, 32 * 64);
+            let slots = (0..N).map(|c| {
+                on.contains(&c).then(|| Slot {
+                    trace: &traces[c],
+                    inputs: vec![Some(InputPayload::F32(x(c)))],
+                    outputs: &[0],
+                })
+            });
+            let runs = run_slot(d, slots).unwrap();
+            for (c, run) in runs.iter().enumerate() {
+                assert_eq!(run.is_some(), on.contains(&c), "card {c} of {on:?}");
+                let Some(run) = run else { continue };
+                let want: Vec<f32> = x(c).iter().map(|x| x * (1.0 + c as f32)).collect();
+                assert_eq!(
+                    bits(run.outputs[0].as_f32().unwrap()),
+                    bits(&want),
+                    "card {c}"
+                );
+            }
+        }
+        // A trace of some of the mesh's cards.
+        let x = [0, 1].map(|c| [native(&on(vec![0.0; 32 * 64], shape, &d[c]))]);
+        let e = GroupTrace::capture(&d[..2], &x, || (Vec::<Vec<TtTensor>>::new(), Vec::new()));
+        let e = e.err().expect("half a mesh").to_string();
+        assert!(e.contains("every card of one mesh"), "{e}");
+    });
+}

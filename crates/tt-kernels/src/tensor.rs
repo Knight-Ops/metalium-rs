@@ -523,8 +523,8 @@ pub(crate) struct Pooled {
     pub(crate) outlived: Vec<(Option<u64>, usize)>,
 }
 
-/// What a capture's pool keeps of its card's exchanges with another card
-/// (`crate::mesh::Mesh::exchange_many`). The other card's E1 writes a landing tensor from when
+/// What a capture's pool keeps of its card's exchanges with other cards
+/// (`crate::mesh::Mesh::move_into`), each neighbour's counted apart: at most two. The other card's E1 writes a landing tensor from when
 /// **that** card rings, and this card's E1 reads a sent one until the other card has it: neither
 /// is ordered against this card's ops by its own barriers, only by the exchanges both cards make in
 /// one order. Exchange `e` cannot be rung by the other card before it has this card's part of
@@ -536,20 +536,46 @@ pub(crate) struct Pooled {
 ///   read what the last one brought;
 /// - a tensor sent at `e` is another's to write once `e + 1` is over: the other card rang that with
 ///   `e` in hand.
+///
+/// With two neighbours, `e` is a count of the exchanges with one of them. What one brought and the
+/// other was sent on (a gather round a ring) is the first's to write again only once the second has
+/// it, and this card has then rung the first again.
 #[derive(Debug, Default)]
 struct Exchanges {
-    /// How many both cards took part in.
-    made: u64,
-    /// Set while a landing tensor is allocated.
-    landing: bool,
-    /// Each landing tensor's exchange, by its serial.
-    landings: std::collections::HashMap<u64, u64>,
-    /// Landing tensors given back: at which count, where, and how long on a channel.
-    landed: Vec<(u64, Vec<u64>, u64)>,
-    /// The count when each tensor was last sent, by its serial.
-    sent: std::collections::HashMap<u64, u64>,
-    /// Sent tensors given back too early to reuse: from which count, as `landed`, and the serial.
-    held: Vec<(u64, Vec<u64>, u64, u64)>,
+    /// How many both cards took part in, a neighbour each.
+    made: [u64; 2],
+    /// Set while a landing tensor is allocated: the neighbour that writes it.
+    landing: Option<usize>,
+    /// The landing tensors, by serial: whether of the first exchange with their neighbour.
+    landings: std::collections::HashMap<u64, bool>,
+    landed: Vec<Landed>,
+    /// Each sent tensor, by its serial: the counts from which the neighbours have it (0: not sent
+    /// to that one).
+    sent: std::collections::HashMap<u64, [u64; 2]>,
+    /// Sent tensors given back too early to reuse: from which counts, where, how long on a channel,
+    /// and the serial.
+    held: Vec<([u64; 2], Vec<u64>, u64, u64)>,
+}
+
+/// A landing tensor given back.
+#[derive(Debug)]
+struct Landed {
+    /// A neighbour may write it again once more exchanges than this were made with it.
+    from: [u64; 2],
+    /// The counts from which the neighbours it was sent on to have it: 0 once they do.
+    due: [u64; 2],
+    base: Vec<u64>,
+    /// How long on a channel.
+    bytes: u64,
+}
+
+impl Landed {
+    /// May neighbour `side` write it, `made` exchanges on?
+    fn free_for(&self, side: usize, made: [u64; 2]) -> bool {
+        // Sent back to `side` itself, it is there by the exchange `from` waits for: that
+        // neighbour rings the one after with everything before in hand.
+        self.from[side] < made[side] && self.due[1 - side] == 0
+    }
 }
 
 impl DramAlloc {
@@ -619,38 +645,49 @@ impl DramAlloc {
         out
     }
 
-    /// `f`'s allocations are landing tensors: the other card writes them ([`Exchanges`]).
-    pub(crate) fn landing<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    /// `f`'s allocations are landing tensors: the card's neighbour `side` writes them
+    /// ([`Exchanges`]).
+    pub(crate) fn landing<T>(&mut self, side: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         if let Some(pool) = self.pool.as_mut() {
-            pool.exchanges.landing = true;
+            pool.exchanges.landing = Some(side);
         }
         let out = f(self);
         if let Some(pool) = self.pool.as_mut() {
-            pool.exchanges.landing = false;
+            pool.exchanges.landing = None;
         }
         out
     }
 
-    /// The card's ops so far end in an exchange that sends `sent`, `both` where each card sends the
-    /// other something: only then does its end say the other card has reached it.
-    pub(crate) fn note_exchange<'a>(
-        &mut self,
-        sent: impl Iterator<Item = &'a Placement>,
-        both: bool,
-    ) {
+    /// The card's ops so far end in an exchange, one op whatever it carries: `sends` each
+    /// neighbour it sends to, what, and whether that one sends something back: only then does the
+    /// exchange's end say that the neighbour has reached it.
+    pub(crate) fn note_exchange(&mut self, sends: &[(usize, Vec<&Placement>, bool)]) {
         let Some(pool) = self.pool.as_mut() else {
             return;
         };
         let x = &mut pool.exchanges;
-        x.sent.extend(sent.map(|p| (p.serial, x.made)));
-        if !both {
-            return;
+        for (side, sent, _) in sends {
+            for p in sent {
+                x.sent.entry(p.serial).or_default()[*side] = x.made[*side] + 2;
+            }
         }
-        x.made += 1;
+        // Every neighbour counted before anything is freed: the op rings one while it still waits
+        // for the other, so what it learns of one is told to the other by the exchange after it.
+        for (side, ..) in sends.iter().filter(|s| s.2) {
+            x.made[*side] += 1;
+        }
         let made = x.made;
+        for l in &mut x.landed {
+            for side in [0, 1] {
+                if l.due[side] != 0 && l.due[side] <= made[side] {
+                    l.due[side] = 0;
+                    l.from[1 - side] = l.from[1 - side].max(made[1 - side]);
+                }
+            }
+        }
         let (due, held) = std::mem::take(&mut x.held)
             .into_iter()
-            .partition::<Vec<_>, _>(|h| h.0 <= made);
+            .partition::<Vec<_>, _>(|h| h.0[0] <= made[0] && h.0[1] <= made[1]);
         x.held = held;
         for (_, base, bytes, serial) in due {
             let every = base.into_iter().enumerate();
@@ -686,17 +723,26 @@ impl DramAlloc {
         let x = &mut pool.exchanges;
         let bytes = p.slots * p.slot_bytes;
         let every = p.channels == self.channels;
-        if let Some(&e) = x.landings.get(&p.serial) {
-            let from = if e == 0 { u64::MAX } else { x.made };
-            x.landed.push((from, p.base.clone(), bytes));
+        let sent = x.sent.get(&p.serial).copied();
+        // Those counts still to come.
+        let due = sent.unwrap_or_default();
+        let due = [0, 1].map(|n| if due[n] > x.made[n] { due[n] } else { 0 });
+        if let Some(&first) = x.landings.get(&p.serial) {
+            let from = if first { [u64::MAX; 2] } else { x.made };
+            x.landed.push(Landed {
+                from,
+                due,
+                base: p.base.clone(),
+                bytes,
+            });
             return true;
         }
-        if let Some(&at) = x.sent.get(&p.serial) {
+        if sent.is_some() {
             if !every {
                 return false;
             }
-            if x.made < at + 2 {
-                x.held.push((at + 2, p.base.clone(), bytes, p.serial));
+            if due != [0, 0] {
+                x.held.push((due, p.base.clone(), bytes, p.serial));
                 return true;
             }
         }
@@ -727,7 +773,7 @@ impl DramAlloc {
         let outlived = outlived.collect();
         let held = x.held.into_iter();
         let held = held.filter(|h| !pool.borrowed.contains_key(&h.3));
-        let kept = x.landed.into_iter().map(|(_, base, bytes)| (base, bytes));
+        let kept = x.landed.into_iter().map(|l| (l.base, l.bytes));
         let kept = kept.chain(held.map(|(_, base, bytes, _)| (base, bytes)));
         let exchanged = kept.flat_map(|(base, bytes)| {
             let base = base.into_iter().enumerate();
@@ -980,13 +1026,13 @@ impl DramAlloc {
         let bytes = slots * slot_bytes;
         // A capture's freed slots first, where every channel has the room (no placement takes
         // some channels from the pool and some from the free lists).
-        if let Some(pool) = self.pool.as_mut().filter(|p| p.exchanges.landing) {
-            let x = &mut pool.exchanges;
+        let landing = self.pool.as_mut().map(|p| &mut p.exchanges);
+        if let Some((side, x)) = landing.and_then(|x| Some((x.landing?, x))) {
             let made = x.made;
-            x.landings.insert(self.serial, made);
-            let whole = x.landed.iter().position(|l| l.0 < made && l.2 == bytes);
+            x.landings.insert(self.serial, made[side] == 0);
+            let whole = (x.landed.iter()).position(|l| l.bytes == bytes && l.free_for(side, made));
             if let Some(i) = whole {
-                let base = x.landed.swap_remove(i).1;
+                let base = x.landed.swap_remove(i).base;
                 return Ok(self.placed(base, slots, slot_bytes, tiles));
             }
         } else if let Some(pool) = self.pool.as_mut().filter(|p| !p.bypass) {

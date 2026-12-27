@@ -296,7 +296,7 @@ fn qwen4_load() {
     burn_tt::startup::reset();
     let config = QWEN4_35B_A3B.with_layers(layers);
     let t0 = Instant::now();
-    let stages = tt_models::pipeline::load_stages(d, |s, d| {
+    let stages = tt_models::pipeline::load_stages(&d, |s, d| {
         Qwen4::<burn_tt::TtBackend>::stage_for_inference(
             &config,
             [0..layers / 2, layers / 2..layers][s].clone(),
@@ -348,7 +348,7 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
     burn_tt::startup::reset();
     let config = QWEN4_35B_A3B.with_layers(layers);
     let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
-    let mut stages = tt_models::pipeline::load_stages(d, |s, d| {
+    let mut stages = tt_models::pipeline::load_stages(&d, |s, d| {
         burn_tt::set_capture_reuse(d, true).unwrap();
         let span = [0..layers / 2, layers / 2..layers][s].clone();
         let (contract, zeros) = (burn_tt::Numerics::Performance, burn_tt::Zeros::Last);

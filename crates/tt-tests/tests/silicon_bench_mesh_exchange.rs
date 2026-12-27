@@ -461,7 +461,7 @@ const E1_MHZ: f64 = 1350.0;
 /// -> acknowledgement sent (its signal between), and the period between one
 /// exchange's pickup and the next's on each sender (the chain's critical path
 /// on the E1).
-fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]; 2], cols: usize) {
+fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]], cols: usize) {
     use tt_isa::eth::mover::event as ev;
     let at = |t: &[tt_kernels::link::EthEvent], e: u32, seq: u32| {
         t.iter()

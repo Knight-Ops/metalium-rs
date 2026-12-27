@@ -30,7 +30,9 @@ cargo run --release -p tt-quant -- solve --data $D               # each matrix's
 cargo run --release -p tt-quant -- export --data $D --target-gb 1.565 --out <dir>       # the mix of at most that size
 cargo run --release -p tt-quant -- bench --data $D --held-out 128 --checkpoint <dir>   # the result, by source of text
 TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device 0 \
-    --filter step475_quantized_checkpoint --include-ignored                            # on a card
+    --filter step475_quantized_checkpoint --include-ignored                            # its agreement, on a card
+TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_CHECKPOINT=<absolute dir> cargo xtask bench --release --device 0 \
+    --filter silicon_bench_models::traced_generation_stream_ceiling                    # its speed; BFP8 without the dir
 ```
 
 `tt-quant` without arguments lists every option. The model is SmolLM2-1.7B-Instruct; another needs `Stages`
@@ -61,7 +63,8 @@ TT_QUANT_CHECKPOINT=<absolute dir> cargo xtask silicon --release --device 0 \
 | `--tune STEPS` | Moves a layer's rounding, and its norms' gains by up to 2%, down the gradient of the whole layer's error (`src/tune.rs`). The result is chosen on sequences the steps do not see, so no layer ends worse on them |
 
 **The mix decides, not these options.** SmolLM2-1.7B passes the performance contract's floors with 24 of its 96 matrices in
-BFP4 (1.560 GB of matrices against 1.812), on the host and on card 0. 36 fail, and so does any mix with BFP2:
+BFP4 (1.560 GB of matrices against 1.812), on the host and on card 0, where a decode step takes about 5% less. 36 fail,
+and so does any mix with BFP2:
 [performance-log.md](../../docs/learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0).
 
 None of the options is worth using on SmolLM2-1.7B. With every matrix in BFP4, plain GPTQ from the bank and in-order calibration

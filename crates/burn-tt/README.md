@@ -139,7 +139,7 @@ A few things that surprise:
 | `tensor.rs`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
 | `matmul_mode.rs`, `numerics.rs` | the precision scopes |
 | `trace.rs`, `resident.rs` | traces; a data set kept on the card |
-| `tp.rs`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, two joined devices, the all-reduce |
+| `tp.rs`, `mesh_group.rs`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
 | `report.rs`, `profile.rs` | what ran where, and for how long |
 
 To add an operation, read [adding-an-op.md](../../docs/guide/adding-an-op.md).
