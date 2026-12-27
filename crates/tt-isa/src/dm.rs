@@ -170,10 +170,15 @@ pub mod trace_mode {
 /// (`stream << 2 | action`), a `WAIT_CREDIT`'s or `CREDIT`'s credit word ([`credit_index`]). 0
 /// for every other op.
 pub const fn entry_detail(w: &[u32; 8]) -> u32 {
+    // The address first, so a mover looks one up in one place.
+    let credit = match w[0] {
+        op::WAIT_CREDIT => w[1],
+        op::CREDIT => w[3],
+        _ => 0,
+    };
     let arg = match w[0] {
         op::CB => (w[1] & 3) << 2 | (w[2] & 3),
-        op::WAIT_CREDIT => credit_index(w[1]),
-        op::CREDIT => credit_index(w[3]),
+        op::WAIT_CREDIT | op::CREDIT => credit_index(credit),
         _ => 0,
     };
     (w[0] & ENTRY_OP) | arg << 8
@@ -2590,33 +2595,79 @@ pub mod nc_counters {
         }
     }
 
-    /// [`crate::perf::may_write`] as a core checks it, in a few compares: each bank's period, mode
-    /// and control (Threads', Unpack's and Math's lie together, then L1's, then Pack's) and
-    /// [`crate::perf::L1_MUX`].
-    #[inline]
-    pub const fn writable(a: u32) -> bool {
-        let d = a.wrapping_sub(crate::tensix::DEBUG_REGS_BASE as u32);
-        d % 4 == 0
-            && (d <= 0x20 || (0x30 <= d && d <= 0x38) || (0xF0 <= d && d <= 0xF8) || d == 0x218)
+    /// Registers of a block as a core looks them up, a bit a word: the spans `from..=to` of byte
+    /// offsets from the block's base.
+    const fn bits<const N: usize>(spans: &[(u32, u32)]) -> [u32; N] {
+        let mut table = [0; N];
+        let mut i = 0;
+        while i < spans.len() {
+            let mut d = spans[i].0;
+            while d <= spans[i].1 {
+                table[d as usize / 128] |= 1 << (d / 4 % 32);
+                d += 4;
+            }
+            i += 1;
+        }
+        table
     }
 
-    /// The NoC counters [`crate::perf::niu::named`] names, a bit an index.
-    const NAMED: u64 =
-        1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 0xFFFF << 16 | 1 << 50 | 1 << 51;
+    /// Whether `table` ([`bits`]) lists the byte offset `d`. Once in a mover's image, which has no
+    /// room for each list's compares.
+    #[inline(never)]
+    const fn listed(table: &[u32], d: u32) -> bool {
+        d % 4 == 0
+            && (d / 128) < table.len() as u32
+            && table[(d / 128) as usize] >> (d / 4 % 32) & 1 == 1
+    }
 
-    /// [`crate::perf::may_read`] as a core checks it: [`writable`], each bank's cycles and count
-    /// (all five together), [`crate::perf::FEATURE_DISABLE`], the wall clock, and the NoC counters
-    /// named on both interfaces.
+    /// What [`writable`] lists of the debug registers: each bank's period, mode and control
+    /// (Threads', Unpack's and Math's lie together, then L1's, then Pack's) and
+    /// [`crate::perf::L1_MUX`].
+    const WRITABLE: [u32; 5] = bits(&[(0, 0x20), (0x30, 0x38), (0xF0, 0xF8), (0x218, 0x218)]);
+
+    /// What [`readable`] lists of the debug registers: what is [`WRITABLE`], each bank's cycles and
+    /// count (all five together), [`crate::perf::FEATURE_DISABLE`] and the wall clock.
+    const READABLE: [u32; 5] = bits(&[
+        (0, 0x20),
+        (0x30, 0x38),
+        (0x68, 0x68),
+        (0xF0, 0xF8),
+        (0x100, 0x124),
+        (0x1F0, 0x1F0),
+        (0x1F8, 0x1F8),
+        (0x218, 0x218),
+    ]);
+
+    /// The NoC counters [`crate::perf::niu::named`] names, a word an index.
+    const NAMED: [u32; 2] = bits(&[
+        (4, 3 * 4),
+        (5 * 4, 5 * 4),
+        (8 * 4, 8 * 4),
+        (16 * 4, 31 * 4),
+        (50 * 4, 51 * 4),
+    ]);
+
+    /// Whether a table may name `a` among its writes (`write`) or its reads.
+    #[inline]
+    pub const fn allowed(a: u32, write: bool) -> bool {
+        // The second interface's registers are 0x1_0000 above the first's.
+        let n = a.wrapping_sub(crate::perf::niu::counter(0, 0) as u32) & !0x1_0000;
+        let table = if write { &WRITABLE } else { &READABLE };
+        listed(table, a.wrapping_sub(crate::tensix::DEBUG_REGS_BASE as u32))
+            || (!write && listed(&NAMED, n))
+    }
+
+    /// [`crate::perf::may_write`] as a core checks it.
+    #[inline]
+    pub const fn writable(a: u32) -> bool {
+        allowed(a, true)
+    }
+
+    /// [`crate::perf::may_read`] as a core checks it: the debug registers of [`READABLE`] and the NoC
+    /// counters named on both interfaces.
     #[inline]
     pub const fn readable(a: u32) -> bool {
-        let d = a.wrapping_sub(crate::tensix::DEBUG_REGS_BASE as u32);
-        let n = a.wrapping_sub(crate::perf::niu::counter(0, 0) as u32);
-        let index = (n & 0xFFFF) / 4;
-        writable(a)
-            || (d % 4 == 0 && ((0x100 <= d && d <= 0x124) || d == 0x68 || d == 0x1F0 || d == 0x1F8))
-            || ((n == index * 4 || n == 0x1_0000 + index * 4)
-                && index < 64
-                && NAMED >> index & 1 == 1)
+        allowed(a, false)
     }
 
     /// A table's check, the same in NC and on the host: 0 if every read is [`readable`] and every

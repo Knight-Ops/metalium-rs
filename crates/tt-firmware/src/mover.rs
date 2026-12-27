@@ -122,48 +122,56 @@ fn pump(most: u32) {
     // not a drain's, which is the prefetch's own owner waiting for it.
     let since = if STAMPS { wall_clock() } else { 0 };
     let issued = pump_reads(c, most, all);
-    if STAMPS && !all && issued {
-        use tt_isa::dataflow::{NcWait, NC_WAITS};
-        let took = wall_clock().wrapping_sub(since);
-        let word = |w: NcWait| NC_WAITS + w as u64 * 4;
-        wr(word(NcWait::Pump), rd(word(NcWait::Pump)).wrapping_add(took));
-        wr(word(NcWait::PumpTurns), rd(word(NcWait::PumpTurns)).wrapping_add(1));
-        if took > rd(word(NcWait::PumpLongest)) {
-            wr(word(NcWait::PumpLongest), took);
-        }
+    if STAMPS && !all && issued != 0 {
+        pumped(wall_clock().wrapping_sub(since));
     }
 }
 
-/// [`pump`]'s reads from `c`: up to `most`, or with `all` every one left. Whether it issued any.
+/// Count a wait's turn that took `took` cycles issuing a prefetch's reads
+/// (`tt_isa::dataflow::NcWait::Pump` and the two after it).
+#[inline(never)]
+fn pumped(took: u32) {
+    use tt_isa::dataflow::{NcWait, NC_WAITS};
+    add_cycles(NcWait::Pump, took);
+    add_cycles(NcWait::PumpTurns, 1);
+    let longest = NC_WAITS + NcWait::PumpLongest as u64 * 4;
+    if took > rd(longest) {
+        wr(longest, took);
+    }
+}
+
+/// [`pump`]'s reads from `c`: up to `most`, or with `all` every one left. How many it took: a count,
+/// not a flag, since the compiler gave the turn that sets a flag its own copy of the loop's body (708
+/// bytes of a profile image).
 #[inline(always)]
-fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> bool {
+fn pump_reads(c: &mut record::PrefetchCursor, most: u32, all: bool) -> u32 {
     // SAFETY: as `pump_slot`.
     let (me, usable) = unsafe { PUMP_AT };
-    let mut issued_any = false;
+    let mut reads = 0;
     for _ in 0..most {
         if !all && !noc::has_room(PREFETCH_TXN) {
-            return issued_any;
+            return reads;
         }
         let e = match c.next() {
             None => {
                 *pump_slot() = None;
                 read_mark(in_window());
-                return issued_any;
+                return reads;
             }
             Some(Ok(e)) => e,
             Some(Err(code)) => {
                 pump_fail(code);
-                return issued_any;
+                return reads;
             }
         };
-        issued_any = true;
+        reads += 1;
         let issued = read_general(me, usable, &e, PREFETCH_TXN);
         if let Err(code) = issued {
             pump_fail(code);
-            return issued_any;
+            return reads;
         }
     }
-    issued_any
+    reads
 }
 
 /// At a list's or a descriptor's end on B: issue what is left of the queued prefetch, wait for
@@ -213,7 +221,7 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
             }
             1u32 + body + deltas
         } else {
-            record::len(head) as u32
+            record_len(head)
         };
         i = i.wrapping_add(step);
         if head == op::PAIR_CALL {
@@ -882,8 +890,15 @@ fn nc_waited(what: tt_isa::dataflow::NcWait, since: u32) {
 /// Add the cycles since `since` to the total for `what` at `tt_isa::dataflow::NC_WAITS`.
 #[inline(always)]
 fn add_wait(what: tt_isa::dataflow::NcWait, since: u32) {
+    add_cycles(what, wall_clock().wrapping_sub(since));
+}
+
+/// Add `cycles` to the total for `what` at `tt_isa::dataflow::NC_WAITS`: once in the image, called
+/// with the wait's clocks already read.
+#[inline(never)]
+fn add_cycles(what: tt_isa::dataflow::NcWait, cycles: u32) {
     let at = tt_isa::dataflow::NC_WAITS + what as u64 * 4;
-    wr(at, rd(at).wrapping_add(wall_clock().wrapping_sub(since)));
+    wr(at, rd(at).wrapping_add(cycles));
 }
 
 /// After a list: if any of its requests waited for room under the in-flight
@@ -1052,24 +1067,33 @@ fn await_roles(generation: u32) -> Result<(), u32> {
             pump(PUMP_TURN);
         }
     }
-    let traced = trace_mode() != 0 && in_window();
-    trace(traced, tt_isa::mailbox::trace::ROLES_DONE, generation);
-    if STAMPS && traced {
-        // The math role's pushing and its waits for the coprocessor, if it measured
-        // them (`mailbox::trace_word::PUSH`): written before its acknowledgement,
-        // which the polls above read through a fence.
-        use tt_isa::mailbox::trace as ev;
-        let math = Mailbox::of(1);
-        let unit = |cycles: u32| (cycles >> ev::PUSH_UNIT_SHIFT).min(ev::DETAIL_MAX);
-        let (push, drain) = (rd(math.push_cycles()), rd(math.drain_cycles()));
-        if push != 0 || drain != 0 {
-            trace(true, ev::ROLE_PUSH, unit(push));
-            trace(true, ev::ROLE_DRAIN, unit(drain));
-            trace(true, ev::ROLE_WORDS, unit(rd(math.push_words())));
-        }
-        stamp_batches();
+    if STAMPS && trace_mode() != 0 {
+        roles_done(generation);
     }
     Ok(())
+}
+
+/// Stamp [`await_roles`]' end inside the window: `ROLES_DONE`, the math role's pushing and its
+/// waits for the coprocessor if it measured them (`mailbox::trace_word::PUSH`), and the batch
+/// tables ([`stamp_batches`]). The role wrote them before its acknowledgement, which
+/// [`await_roles`] read through a fence.
+#[cold]
+#[inline(never)]
+fn roles_done(generation: u32) {
+    use tt_isa::mailbox::trace as ev;
+    if !in_window() {
+        return;
+    }
+    trace(true, ev::ROLES_DONE, generation);
+    let math = Mailbox::of(1);
+    let unit = |cycles: u32| (cycles >> ev::PUSH_UNIT_SHIFT).min(ev::DETAIL_MAX);
+    let (push, drain) = (rd(math.push_cycles()), rd(math.drain_cycles()));
+    if push != 0 || drain != 0 {
+        trace(true, ev::ROLE_PUSH, unit(push));
+        trace(true, ev::ROLE_DRAIN, unit(drain));
+        trace(true, ev::ROLE_WORDS, unit(rd(math.push_words())));
+    }
+    stamp_batches();
 }
 
 /// After a stamped `ROLES_DONE`: T0's and T2's batch tables (`mailbox::BATCH_TIMES`), if the
@@ -1110,18 +1134,11 @@ fn stamp_batches() {
         let mut at = record + 4;
         for batch in 0..n {
             for mb in [t0, t2] {
-                for k in 0..BATCH_TIME_WORDS {
-                    wr(at, rd(mb.batch_time(batch, k)));
-                    at += 4;
-                }
+                at = log_words(at, mb.batch_time(batch, 0), BATCH_TIME_WORDS);
             }
         }
         for t in 0..3 {
-            let mb = Mailbox::of(t);
-            for k in 0..ROLE_TOTAL_WORDS {
-                wr(at, rd(mb.role_total(k)));
-                at += 4;
-            }
+            at = log_words(at, Mailbox::of(t).role_total(0), ROLE_TOTAL_WORDS);
         }
         wr(dm::BATCH_LOG, used + words);
         trace(true, ev::BATCH_BASE, used);
@@ -1129,6 +1146,16 @@ fn stamp_batches() {
     wr(t0.batch_count(), 0);
     wr(t2.batch_count(), 0);
     publish();
+}
+
+/// Copy the `n` words at `from` to `at`: where the next go.
+#[inline]
+fn log_words(at: u64, from: u64, n: u32) -> u64 {
+    let (at, from) = (at as u32, from as u32);
+    for k in 0..n {
+        wr(u64::from(at + 4 * k), rd(u64::from(from + 4 * k)));
+    }
+    u64::from(at + 4 * n)
 }
 
 /// Record `event` through the tile's timestamper, if this list is traced
@@ -1143,6 +1170,161 @@ fn trace(on: bool, event: u32, detail: u32) {
             ts::event_128(ev::token_with(ev::MOVER, event, detail)),
         );
     }
+}
+
+/// What a profile image looks up of an entry's op ([`op_kind`]), a half-word an op, made from the
+/// `tt_isa` functions each bit names as the image is built. Compiled as those functions' `match`es,
+/// each was a jump table of 250 to 500 bytes, in an image with no room for them.
+static OP_KINDS: [u16; OP_KINDS_LEN as usize + 1] = {
+    let mut kinds = [0; OP_KINDS_LEN as usize + 1];
+    let mut op = 0;
+    while op <= OP_KINDS_LEN {
+        kinds[op as usize] = kind_of(op);
+        op += 1;
+    }
+    // An op past the table is looked up as its last entry, which is no op.
+    while op < 0x400 {
+        assert!(kind_of(op) == kind_of(OP_KINDS_LEN));
+        op += 1;
+    }
+    kinds
+};
+/// The ops [`OP_KINDS`] tells apart.
+const OP_KINDS_LEN: u32 = 0x52;
+/// For B, the op's sum in its rows plus 1, or 0 (`dm::b_totals::of_entry`); for NC, its kind in the
+/// entry log (`dm::nc_log::tag_for`).
+const KIND_USE: u16 = 0x1f;
+/// `dm::skippable`.
+const KIND_SKIPPABLE: u16 = 1 << 5;
+/// `dm::trace_mode::ops_stamped_with` the `CREDITS` flag only, and `dm::trace_mode::ops_stamped`.
+const KIND_CREDIT: u16 = 1 << 6;
+const KIND_STAMPED: u16 = 1 << 7;
+/// `record::len`, from this bit, and its bits there.
+const KIND_LEN_SHIFT: u32 = 8;
+const KIND_LEN: u16 = 7;
+/// `dm::loop_forbidden_in_body`.
+const KIND_NOT_LOOPED: u16 = 1 << 11;
+/// `dm::Mover::permits`, of this image's mover.
+const KIND_PERMITTED: u16 = 1 << 12;
+
+const fn kind_of(op: u32) -> u16 {
+    let of = if IS_NC {
+        dm::nc_log::kind(dm::nc_log::tag_for(&[op, 0, 0, 0, 0, 0, 0, 0])) as u16
+    } else {
+        match dm::b_totals::of_entry(op) {
+            Some(what) => what as u16 + 1,
+            None => 0,
+        }
+    };
+    let len = record::len(op) as u16;
+    assert!(of <= KIND_USE && len <= KIND_LEN);
+    let stamped = dm::trace_mode::ops_stamped(op);
+    of | len << KIND_LEN_SHIFT
+        | if dm::skippable(op) { KIND_SKIPPABLE } else { 0 }
+        | if stamped { KIND_STAMPED } else { 0 }
+        | if !stamped && dm::trace_mode::ops_stamped_with(op, true) { KIND_CREDIT } else { 0 }
+        | if dm::loop_forbidden_in_body(op) { KIND_NOT_LOOPED } else { 0 }
+        | if M.permits(op) { KIND_PERMITTED } else { 0 }
+}
+
+/// `op`'s entry of [`OP_KINDS`].
+#[inline(always)]
+fn op_kind(op: u32) -> u16 {
+    OP_KINDS[op.min(OP_KINDS_LEN) as usize]
+}
+
+/// `record::len` ([`OP_KINDS`]).
+#[inline(always)]
+fn record_len(op: u32) -> u32 {
+    if STAMPS {
+        u32::from(op_kind(op) >> KIND_LEN_SHIFT & KIND_LEN)
+    } else {
+        record::len(op) as u32
+    }
+}
+
+/// `dm::skippable` ([`OP_KINDS`]).
+#[inline(always)]
+fn skippable(op: u32) -> bool {
+    if STAMPS {
+        op_kind(op) & KIND_SKIPPABLE != 0
+    } else {
+        dm::skippable(op)
+    }
+}
+
+/// `dm::loop_forbidden_in_body` ([`OP_KINDS`]).
+#[inline(always)]
+fn loop_forbidden_in_body(op: u32) -> bool {
+    if STAMPS {
+        op_kind(op) & KIND_NOT_LOOPED != 0
+    } else {
+        dm::loop_forbidden_in_body(op)
+    }
+}
+
+/// `dm::Mover::permits`, of this image's mover ([`OP_KINDS`]).
+#[inline(always)]
+fn permits(op: u32) -> bool {
+    if STAMPS {
+        op_kind(op) & KIND_PERMITTED != 0
+    } else {
+        M.permits(op)
+    }
+}
+
+/// `dm::entry_detail` of the entry whose words 0 to 3 are given.
+#[inline(always)]
+fn entry_detail(op: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+    dm::entry_detail(&[op, w1, w2, w3, 0, 0, 0, 0])
+}
+
+/// No entry's detail (`dm::entry_detail`): the entry is not stamped ([`entry_stamp`]).
+const UNSTAMPED: u32 = u32::MAX;
+
+/// Stamp the begin of the list entry `head`, if the list's [`trace_word`], `word`, and the window
+/// say so: its detail, which its end is stamped with, or [`UNSTAMPED`].
+#[inline(always)]
+fn entry_stamp(word: u32, head: &[u32; 8]) -> u32 {
+    if STAMPS && word & dm::trace_mode::MODE != 0 {
+        // By value: an entry whose address is taken would be kept in memory for every list.
+        entry_stamp_now(word, head[0], head[1], head[2], head[3])
+    } else {
+        UNSTAMPED
+    }
+}
+
+/// [`entry_stamp`] in a traced list, once in the image for the list's loop and [`run_loop`]'s.
+#[cold]
+#[inline(never)]
+fn entry_stamp_now(word: u32, op: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+    if stamps_entry(word, op) {
+        entry_begun(entry_detail(op, w1, w2, w3))
+    } else {
+        UNSTAMPED
+    }
+}
+
+/// Stamp the begin of an entry of this `detail`, which it returns.
+#[inline(always)]
+fn entry_begun(detail: u32) -> u32 {
+    trace(true, tt_isa::mailbox::trace::ENTRY_BEGIN, detail);
+    detail
+}
+
+/// Whether an entry headed by `op` is stamped under the trace word `word`, a mode set in it.
+/// `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths; `trace_mode::OPS`
+/// stamps only what bounds an op's phases; a window (`dm::TRACE_WINDOW`) only the ops within it.
+#[inline(always)]
+fn stamps_entry(word: u32, op: u32) -> bool {
+    let mode = word & dm::trace_mode::MODE;
+    let stamped = if mode == dm::trace_mode::OPS {
+        let credits = word & dm::trace_mode::CREDITS != 0;
+        op_kind(op) & (KIND_STAMPED | if credits { KIND_CREDIT } else { 0 }) != 0
+    } else {
+        op != op::PAIR_CALL && !(mode == dm::trace_mode::LISTS && op == op::READ)
+    };
+    stamped && window_open(op == op::BARRIER)
 }
 
 /// What [`noc::read_bytes`] had counted at RISCV B's last `READ_BYTES` mark ([`read_mark`]),
@@ -1182,7 +1364,7 @@ fn read_mark_now(stamp: bool) {
 /// runs: a check there cost tile-sized plain reads ~4% (`gddr_readers_by_channel`).
 #[cold]
 #[inline(never)]
-fn barrier_mark(head: [u32; 8]) {
+fn barrier_mark(head: &[u32; 8]) {
     if STAMPS && trace_mode() != 0 {
         read_mark(barrier_meets_window(head));
     }
@@ -1192,7 +1374,7 @@ fn barrier_mark(head: [u32; 8]) {
 /// barriers, `dm::BARRIER_STANDS_FOR`) meets the stamped window: its `READ_BYTES` marks are
 /// stamped then, so a unit that waits across the window's start still times what its prefetch
 /// issued while it waited.
-fn barrier_meets_window(head: [u32; 8]) -> bool {
+fn barrier_meets_window(head: &[u32; 8]) -> bool {
     let (lo, hi) = unsafe { TRACE_WINDOW };
     let b = unsafe { TRACE_BARRIERS };
     let n = if head[4] == 1 {
@@ -1622,16 +1804,95 @@ static mut NC_LOG: [u32; 4] = [0; 4];
 
 /// Begin a logged list on NC: the header's counts read through a fence (the host zeroes them when
 /// it reads the log, past this core's L0 cache), and an anchor.
+#[inline(always)]
+fn nc_log_begin() {
+    nc_log_load();
+    nc_log(dm::nc_log::tag(dm::nc_log::ANCHOR, 0));
+}
+
+/// Take up the log's header, past this core's L0 cache.
+#[inline(never)]
+fn nc_log_load() {
+    publish();
+    // SAFETY: one core, no interrupts.
+    unsafe {
+        NC_LOG = [rd(dm::nc::LOG), rd(dm::nc::LOG + 4), u32::MAX, 0];
+    }
+}
+
+/// Where the log's next `words` words go, counted as used, or 0 if they do not fit, a record counted
+/// as lost.
+#[inline(never)]
+fn nc_log_take(words: u32) -> u32 {
+    use dm::nc_log as l;
+    // SAFETY: one core, no interrupts.
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(NC_LOG) };
+    let used = state[0];
+    if l::HEADER_WORDS + used + words > dm::nc::LOG_WORDS {
+        state[1] += 1;
+        // The next record is not of this one's run.
+        state[2] = u32::MAX;
+        wr(dm::nc::LOG + 4, state[1]);
+        return 0;
+    }
+    state[0] = used + words;
+    wr(dm::nc::LOG, used + words);
+    dm::nc::LOG as u32 + 4 * (l::HEADER_WORDS + used)
+}
+
+/// Write a record of `tag` at `at` (`dm::nc_log::record`) and the counter's low word `now` after it:
+/// an `ANCHOR`, or a sample's first two words.
+#[inline(always)]
+fn nc_log_clock(at: u32, tag: u32, now: u32) {
+    wr(u64::from(at), dm::nc_log::record(tag, now));
+    wr(u64::from(at + 4), now);
+}
+
+/// Before NC runs an entry (its words 0 to 3 and 6) of a list traced or logged (`word`,
+/// [`trace_word`]): its begin stamped, with [`entry_stamp`]'s answer returned, then, in the log, the
+/// multicast run it ends ([`nc_log_settled`]) and the entry itself (`dm::nc_log::tag_for`). One
+/// call, so a list that is neither pays one test an entry.
 #[cold]
 #[inline(never)]
-fn nc_log_begin() {
-    publish();
-    let used = rd(dm::nc::LOG);
-    let lost = rd(dm::nc::LOG + 4);
-    unsafe {
-        NC_LOG = [used, lost, u32::MAX, 0];
+fn nc_entry_noted(word: u32, op: u32, w1: u32, w2: u32, w3: u32, w6: u32) -> Result<u32, u32> {
+    use dm::nc_log as l;
+    let detail = entry_detail(op, w1, w2, w3);
+    let mut stamped = UNSTAMPED;
+    if word & dm::trace_mode::MODE != 0 && stamps_entry(word, op) {
+        stamped = entry_begun(detail);
     }
-    nc_log(dm::nc_log::tag(dm::nc_log::ANCHOR, 0));
+    if word & dm::trace_mode::NC_LOG != 0 {
+        // `dm::nc_log::tag_for`: a credit's or a wait's argument is its detail's.
+        let mut arg = dm::entry_arg(detail);
+        let run = w6 == dm::MCAST_RUN_ACKS;
+        if op == op::WRITE_L1_MCAST {
+            arg = u32::from(!run);
+        }
+        if !(op == op::WRITE_L1_MCAST && run) {
+            nc_log_settled()?;
+        }
+        nc_log(l::tag(u32::from(op_kind(op) & KIND_USE), arg));
+    }
+    Ok(stamped)
+}
+
+/// [`settle_multicasts`], logged if NC has a run's acknowledgements to count.
+#[inline(never)]
+fn nc_log_settled() -> Result<(), u32> {
+    if mcast_run().acks != 0 {
+        nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
+    }
+    settle_multicasts()
+}
+
+/// End a logged list on NC: once its last multicast run is settled and its writes have landed.
+#[cold]
+#[inline(never)]
+fn nc_log_end() -> Result<(), u32> {
+    nc_log_settled()?;
+    noc::wait(TXN);
+    nc_log(dm::nc_log::tag(dm::nc_log::END, 0));
+    Ok(())
 }
 
 /// Log `tag` at the counter's present value ([`dm::nc_log`]): an `ANCHOR` with argument 0 is a
@@ -1643,35 +1904,28 @@ fn nc_log_begin() {
 fn nc_log(tag: u32) {
     use dm::nc_log as l;
     let now = wall_clock();
-    let [used, lost, last_tag, last] = unsafe { NC_LOG };
+    // SAFETY: one core, no interrupts.
+    let [_, _, last_tag, last] = unsafe { NC_LOG };
     let begin = tag == l::tag(l::ANCHOR, 0);
     let late = !begin && now.wrapping_sub(last) >= l::REANCHOR_CYCLES;
     if !begin && !late && tag == last_tag && l::coalesces(tag) {
         return;
     }
-    let words = 1 + begin as u32 + 2 * late as u32;
-    if l::HEADER_WORDS + used + words > dm::nc::LOG_WORDS {
-        unsafe {
-            NC_LOG[1] = lost + 1;
-            // The next record is not of this one's run.
-            NC_LOG[2] = u32::MAX;
-        }
-        wr(dm::nc::LOG + 4, lost + 1);
+    let mut at = nc_log_take(1 + begin as u32 + 2 * late as u32);
+    if at == 0 {
         return;
     }
-    let mut at = dm::nc::LOG + 4 * (l::HEADER_WORDS + used) as u64;
-    if late {
-        wr(at, l::record(l::tag(l::ANCHOR, 1), now));
-        wr(at + 4, now);
+    if begin || late {
+        nc_log_clock(at, l::tag(l::ANCHOR, late as u32), now);
         at += 8;
     }
-    wr(at, l::record(tag, now));
-    if begin {
-        wr(at + 4, now);
+    if !begin {
+        wr(u64::from(at), l::record(tag, now));
     }
-    wr(dm::nc::LOG, used + words);
+    // SAFETY: as above.
     unsafe {
-        NC_LOG = [used + words, lost, tag, now];
+        NC_LOG[2] = tag;
+        NC_LOG[3] = now;
     }
 }
 
@@ -1799,12 +2053,13 @@ fn entry_begin() -> (u32, u32) {
 #[inline(never)]
 fn entry_spent(op: u32, begun: (u32, u32)) {
     let now = wall_clock();
-    if let Some(what) = dm::b_totals::of_entry(op) {
-        let own = now
-            .wrapping_sub(begun.0)
-            .wrapping_sub(inside().wrapping_sub(begun.1));
-        let t = totals();
-        t.sums[what as usize] = t.sums[what as usize].wrapping_add(own);
+    let own = now
+        .wrapping_sub(begun.0)
+        .wrapping_sub(inside().wrapping_sub(begun.1));
+    let sum = usize::from(op_kind(op) & KIND_USE).wrapping_sub(1);
+    let t = totals();
+    if let Some(sum) = t.sums.get_mut(sum) {
+        *sum = sum.wrapping_add(own);
         t.counted = t.counted.wrapping_add(own);
     }
 }
@@ -1829,7 +2084,7 @@ fn totals_begin() {
 /// window ([`barrier_meets_window`]).
 #[cold]
 #[inline(never)]
-fn totals_row(head: [u32; 8]) {
+fn totals_row(head: &[u32; 8]) {
     use dm::b_totals as bt;
     if trace_word() & dm::trace_mode::TOTALS == 0 || !barrier_meets_window(head) {
         return;
@@ -2176,10 +2431,9 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         }
         Entry::Wait { prefetch } => {
             land();
-            if prefetch {
-                use tt_isa::mailbox::trace as ev;
-                let stamped = stamps_waits();
-                trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PREFETCH_WAIT);
+            // NC issues no prefetch, and the reads in flight on the ID are B's ([`finish_prefetch`]).
+            if prefetch && !IS_NC {
+                let stamped = wait_begin(dm::trace_mode::PREFETCH_WAIT);
                 // The job's kernel waits for these reads now, and no small op is left to make room
                 // for: what is left goes out at B's own read cap where that is higher, then at the
                 // prefetch's cap again.
@@ -2188,7 +2442,7 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 noc::wait(PREFETCH_TXN);
                 noc::set_cap(PREFETCH_TXN, prefetch_cap());
                 pumped?;
-                trace(stamped, ev::ENTRY_END, dm::trace_mode::PREFETCH_WAIT);
+                wait_end(stamped);
             }
             publish();
         }
@@ -2200,23 +2454,12 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             release,
         } => {
             reader_only()?;
-            barrier_mark(w);
-            if TOTALS_BUILT {
-                totals_row(w);
+            if STAMPS && !IS_NC {
+                barrier_met(&w);
             }
             // Everything this unit moved before it has landed.
             noc::wait(TXN);
             publish();
-            if STAMPS && !IS_NC {
-                // Its phases stamped under the release detail, when the entry itself is.
-                let word = trace_word();
-                // SAFETY: one core, no interrupts.
-                unsafe {
-                    METER = word & dm::trace_mode::RELEASE != 0
-                        && word & dm::trace_mode::MODE != 0
-                        && in_window();
-                }
-            }
             // SAFETY: one core, no interrupts.
             let phase = if SPLIT_BUILT && unsafe { SPLIT } {
                 ARRIVE
@@ -2224,9 +2467,8 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
                 WHOLE
             };
             barrier(me, target, x, y, arrive, release, phase)?;
-            split_barrier_mark(w);
-            if TOTALS_BUILT {
-                totals_begin();
+            if STAMPS && !IS_NC {
+                barrier_done(&w);
             }
         }
         Entry::Poke { address, value } => {
@@ -2506,35 +2748,112 @@ static mut TRACE_WINDOW: (u32, u32) = (0, 0);
 #[link_section = ".local"]
 static mut IN_CALL: bool = false;
 
+/// Begin one of B's waits that is no entry of its own, `wait`: a trace's fetch, a pair's start or its
+/// wait for its writer, a prefetch wait (`dm::trace_mode::FETCH`, `PAIR_START`, `WRITER_WAIT`,
+/// `PREFETCH_WAIT`). Its begin is stamped in `OPS` mode only, within the window, and the answer is
+/// what [`wait_end`] takes to stamp its end. `FULL` stamps the `PAIR` entry a wait would sit inside, and its readers take no
+/// entry inside another. NC never does: its stamps would interleave with B's in the tile's one
+/// stream.
+#[inline(always)]
+fn wait_begin(wait: u32) -> u32 {
+    if STAMPS && !IS_NC {
+        wait_begin_now(wait)
+    } else {
+        UNSTAMPED
+    }
+}
+
+/// [`wait_begin`]'s work, once in the image.
+#[inline(never)]
+fn wait_begin_now(wait: u32) -> u32 {
+    if trace_mode() == dm::trace_mode::OPS && in_window() {
+        trace(true, tt_isa::mailbox::trace::ENTRY_BEGIN, wait);
+        wait
+    } else {
+        UNSTAMPED
+    }
+}
+
+/// The wait `stamped` names is over: its end stamped, if its begin was ([`wait_begin`]).
+#[inline(always)]
+fn wait_end(stamped: u32) {
+    trace(
+        stamped != UNSTAMPED,
+        tt_isa::mailbox::trace::ENTRY_END,
+        stamped,
+    );
+}
+
+/// [`fetch_ahead`], stamped as a wait of B's (`dm::trace_mode::READ_AHEAD`).
+#[inline(always)]
+fn read_ahead(me: (u8, u8), usable: u32, from: Option<u32>) {
+    let stamped = wait_begin(dm::trace_mode::READ_AHEAD);
+    fetch_ahead(me, usable, from);
+    wait_end(stamped);
+}
+
 /// Whether stamps now fall inside the scope's window (`dm::TRACE_WINDOW`): every stamp the mover
 /// makes inside a scope (entries, a launch's `KICK`, a wait's `ROLES_DONE`, `THROTTLE`) obeys it, or a
 /// long replay's launches alone would outrun the buffer.
-/// Whether B stamps a trace's fetches, its waits for its writer and its prefetch waits
-/// (`dm::trace_mode::FETCH`, `WRITER_WAIT`, `PREFETCH_WAIT`): in `OPS` mode only, within the
-/// window. `FULL` stamps the `PAIR` entry a wait would sit inside, and its readers take no
-/// entry inside another. NC never does: its stamps would interleave with B's in the tile's one
-/// stream.
-fn stamps_waits() -> bool {
-    !IS_NC && trace_mode() == dm::trace_mode::OPS && in_window()
+#[inline(always)]
+fn in_window() -> bool {
+    window_open(false)
 }
 
-fn in_window() -> bool {
+/// Whether the window is open: to every stamp, or, with `barrier`, to a barrier's, which a bare op
+/// keeps ([`window_bare`]). Always on NC, which the host gives no window: only a benchmark that
+/// drives NC by itself has it stamp at all.
+#[inline(always)]
+fn window_open(barrier: bool) -> bool {
+    IS_NC || b_window_open(barrier)
+}
+
+/// [`window_open`] on B, once in the image.
+#[cfg_attr(feature = "profile", inline(never))]
+fn b_window_open(barrier: bool) -> bool {
     let (lo, hi) = unsafe { TRACE_WINDOW };
     let b = unsafe { TRACE_BARRIERS };
-    hi == 0 || (lo <= b && b < hi) && !window_bare(lo, b)
+    hi == 0 || (lo <= b && b < hi) && (barrier || !window_bare(lo, b))
 }
 
-/// Start a stamped scope (an outermost list, or a whole replay): its window read, its barriers
-/// counted from zero.
-fn begin_trace_scope() {
-    let w = rd(M.at(dm::TRACE_WINDOW));
-    unsafe {
-        TRACE_BARRIERS = 0;
-        TRACE_WINDOW = take_window(w);
+/// Start a stamped scope (an outermost list, or a whole replay) of `count` entries: its window
+/// read, its barriers counted from zero, its begin stamped.
+#[cold]
+#[inline(never)]
+fn begin_trace_scope(count: u32) {
+    // SAFETY: one core, no interrupts.
+    unsafe { TRACE_BARRIERS = 0 };
+    if !IS_NC {
+        let window = take_window(rd(M.at(dm::TRACE_WINDOW)));
+        // SAFETY: as above.
+        unsafe { TRACE_WINDOW = window };
     }
     if TOTALS_BUILT {
         totals_begin();
     }
+    trace(true, tt_isa::mailbox::trace::LIST_BEGIN, count);
+}
+
+/// End a stamped scope that ended in `result`: its last barrier waited for inside it, then its end
+/// stamped, unless it failed.
+#[cold]
+#[inline(never)]
+fn end_trace_scope(me: (u8, u8), count: u32, result: Result<(), u32>) -> Result<(), u32> {
+    let result = settle_end(me, result);
+    if result.is_ok() {
+        trace(true, tt_isa::mailbox::trace::LIST_END, count);
+    }
+    result
+}
+
+/// Count a traced list's `BARRIER` entry, whose words 4 and [`dm::BARRIER_STANDS_FOR`] are given,
+/// among the scope's. An arrival is one of the trace's barriers; a wait stands for those the unit
+/// sat out, so the window counts ops on every unit.
+#[cold]
+#[inline(never)]
+fn count_barrier(wait: u32, stands_for: u32) {
+    // SAFETY: one core, no interrupts.
+    unsafe { TRACE_BARRIERS += if wait == 1 { stands_for } else { 1 } };
 }
 
 fn begin_pair() -> Result<u32, u32> {
@@ -2575,7 +2894,6 @@ fn never_told(result: Result<(), u32>) -> Result<(), u32> {
 
 #[inline(never)]
 fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(), u32> {
-    use tt_isa::mailbox::trace as ev;
     // A pair started under a barrier still pending: B waits for it now, which tells NC. One that
     // failed before NC was told has nothing of NC's to wait for.
     let result = if SPLIT_BUILT {
@@ -2588,8 +2906,7 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
         return never_told(result);
     }
     let mut poll = tt_firmware::dataflow::Poll::new();
-    let stamped = stamps_waits();
-    trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::WRITER_WAIT);
+    let stamped = wait_begin(dm::trace_mode::WRITER_WAIT);
     let result = result.and_then(|()| loop {
         poll.tick()?;
         pump(PUMP_TURN);
@@ -2599,7 +2916,7 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
         }
     });
     if result.is_ok() {
-        trace(stamped, ev::ENTRY_END, dm::trace_mode::WRITER_WAIT);
+        wait_end(stamped);
     }
     if let Err(code) = result {
         tt_firmware::dataflow::abort_with(code);
@@ -2652,11 +2969,9 @@ fn pair_call(
     _capacity: u16,
     generation_base: u32,
 ) -> Result<(), u32> {
-    use tt_isa::mailbox::trace as ev;
     // The pair's start, stamped as `PAIR_START`; a start that fails leaves its stamp open, which
     // the host drops with the op. Without `STAMPS` nothing is read for it.
-    let stamped = STAMPS && stamps_waits();
-    trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PAIR_START);
+    let stamped = wait_begin(dm::trace_mode::PAIR_START);
     let sequence = begin_pair()?;
     let peer = dm::Mover::NC;
     wr(peer.at(dm::OP), op::CALL);
@@ -2673,7 +2988,7 @@ fn pair_call(
         wr(peer.at(dm::SEQ), sequence);
         publish();
     }
-    trace(stamped, ev::ENTRY_END, dm::trace_mode::PAIR_START);
+    wait_end(stamped);
     let result = call(
         me,
         usable,
@@ -2685,10 +3000,7 @@ fn pair_call(
     );
     // The next pair's first reader chunk, read while B waits for this one's writer.
     if result.is_ok() {
-        let stamped = STAMPS && stamps_waits();
-        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
-        fetch_ahead(me, usable, Some(reader[1]));
-        trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
+        read_ahead(me, usable, Some(reader[1]));
     }
     finish_pair(me, sequence, result)
 }
@@ -2716,30 +3028,17 @@ fn run_entries_based(
     use tt_isa::mailbox::trace as ev;
     let word = trace_word();
     let mode = word & dm::trace_mode::MODE;
-    let credits = word & dm::trace_mode::CREDITS != 0;
     let traced = mode != 0;
     // Records' own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for; every
     // entry's with `ENTRIES` too, from before it is read out of the list.
     let metered = TOTALS_BUILT && word & dm::trace_mode::TOTALS != 0;
     let every = metered && word & dm::trace_mode::ENTRIES != 0;
-    let logged = nc_log_armed();
+    let logged = STAMPS && IS_NC && word & dm::trace_mode::NC_LOG != 0;
     if logged {
         nc_log_begin();
     }
     // A replay's chunks are not outermost: the replay is ([`call`]).
-    let outer = traced && unsafe { TRACE_DEPTH == 0 && !IN_CALL };
-    if outer {
-        begin_trace_scope();
-    }
-    if traced {
-        unsafe {
-            TRACE_DEPTH += 1;
-        }
-    }
-    trace(outer, ev::LIST_BEGIN, count);
-    if outer {
-        read_mark(true);
-    }
+    let outer = traced && list_begin(count);
     let result = (|| {
         let base32 = base as u32;
         let at = |i: u32| entry_at((base32 + i * dm::ENTRY_BYTES as u32) as u64);
@@ -2755,7 +3054,7 @@ fn run_entries_based(
                 op::BARRIER => head[1] = head[1].wrapping_add(bases[1]),
                 _ => {}
             }
-            let n = record::len(head[0]) as u32;
+            let n = record_len(head[0]);
             // Under an `op::SKIP_IF` read dead (B's only): data entries stepped over (a record
             // whole, undecoded), the `CB` that ends the batch runs and ends the skip, anything
             // else refused. Cached in a register and refreshed only on `SKIP_IF` or `CB`.
@@ -2772,7 +3071,7 @@ fn run_entries_based(
                     return Err(dm::error::DIRECTION);
                 }
                 match run_loop(
-                    me, usable, base32, i, count, bases, mode, credits, traced, metered, every,
+                    me, usable, base32, i, count, bases, word, metered, every,
                 ) {
                     Ok(consumed) => {
                         i += consumed;
@@ -2784,9 +3083,6 @@ fn run_entries_based(
                     }
                 }
             }
-            // `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths;
-            // `trace_mode::OPS` stamps only what bounds an op's phases; a window
-            // (`dm::TRACE_WINDOW`) only the ops within it.
             // A barrier pending (`dm::SPLIT_BARRIERS`): this entry runs under it, or waits for it
             // first (its wait stamped as the barrier's).
             if is_pending() {
@@ -2799,20 +3095,16 @@ fn run_entries_based(
                     begun = entry_begin();
                 }
             }
-            let entry_traced = traced
-                && head[0] != op::PAIR_CALL
-                && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
-                && (mode != dm::trace_mode::OPS || dm::trace_mode::ops_stamped_with(head[0], credits))
-                && (in_window() || head[0] == op::BARRIER && barrier_window());
-            trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
+            let stamped = if !IS_NC {
+                entry_stamp(word, &head)
+            } else if STAMPS && word != 0 {
+                // By value, as [`entry_stamp`]'s.
+                nc_entry_noted(word, head[0], head[1], head[2], head[3], head[6])?
+            } else {
+                UNSTAMPED
+            };
             if IS_NC && !(head[0] == op::WRITE_L1_MCAST && head[6] == dm::MCAST_RUN_ACKS) {
-                if logged && mcast_run().acks != 0 {
-                    nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
-                }
                 settle_multicasts()?;
-            }
-            if logged {
-                nc_log(dm::nc_log::tag_for(&head));
             }
             if n == 1 {
                 let ran = if !IS_NC && head[0] == op::READ {
@@ -2844,49 +3136,57 @@ fn run_entries_based(
                     return Err(code);
                 }
             }
-            trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
-            if metered && !entry_traced && (every || n > 1) {
+            trace(stamped != UNSTAMPED, ev::ENTRY_END, stamped);
+            if metered && stamped == UNSTAMPED && (every || n > 1) {
                 entry_spent(head[0], begun);
             }
-            if traced && head[0] == op::BARRIER {
-                // An arrival is one of the trace's barriers; a wait stands for those the unit
-                // sat out (`dm::BARRIER_STANDS_FOR`), so the window counts ops on every unit.
-                let n = if head[4] == 1 {
-                    head[dm::BARRIER_STANDS_FOR]
-                } else {
-                    1
-                };
-                unsafe {
-                    TRACE_BARRIERS += n;
-                }
+            // NC runs no `BARRIER` (`exec` refuses it).
+            if !IS_NC && traced && head[0] == op::BARRIER {
+                count_barrier(head[4], head[dm::BARRIER_STANDS_FOR]);
             }
             i += n;
         }
-        if logged && mcast_run().acks != 0 {
-            nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
+        if logged {
+            nc_log_end()?;
         }
         settle_multicasts()?;
         noc::wait(TXN);
-        if logged {
-            nc_log(dm::nc_log::tag(dm::nc_log::END, 0));
-        }
         Ok(())
     })();
     if traced {
-        unsafe {
-            TRACE_DEPTH -= 1;
-        }
-    }
-    // A stamped list's last barrier waited for inside its scope.
-    let result = if outer {
-        settle_end(me, result)
+        list_end(me, outer, count, result)
     } else {
         result
-    };
-    if result.is_ok() {
-        trace(outer, ev::LIST_END, count);
     }
-    result
+}
+
+/// Begin a traced list ([`run_entries_based`]): whether it is the outermost, a stamped scope of its
+/// own ([`begin_trace_scope`]), whose begin is stamped with the bytes read so far.
+#[cold]
+#[inline(never)]
+fn list_begin(count: u32) -> bool {
+    // SAFETY: one core, no interrupts.
+    let outer = unsafe { TRACE_DEPTH == 0 && !IN_CALL };
+    if outer {
+        begin_trace_scope(count);
+        read_mark(true);
+    }
+    // SAFETY: as above.
+    unsafe { TRACE_DEPTH += 1 };
+    outer
+}
+
+/// End a traced list that ended in `result`: the `outer`most's scope ([`end_trace_scope`]).
+#[cold]
+#[inline(never)]
+fn list_end(me: (u8, u8), outer: bool, count: u32, result: Result<(), u32>) -> Result<(), u32> {
+    // SAFETY: one core, no interrupts.
+    unsafe { TRACE_DEPTH -= 1 };
+    if outer {
+        end_trace_scope(me, count, result)
+    } else {
+        result
+    }
 }
 
 /// One entry of an expanded record: a plain read or write straight to the
@@ -3057,33 +3357,25 @@ fn call(
     generation_base: u32,
     barrier_base: u32,
 ) -> Result<(), u32> {
-    use tt_isa::mailbox::trace as ev;
     // The outermost call is one stamped scope, its own list begin and end around all its chunks
     // (a `PAIR_CALL`'s reader section runs as a call inside it).
     let scope = trace_mode() != 0 && unsafe { !IN_CALL && TRACE_DEPTH == 0 };
     if scope {
-        begin_trace_scope();
-        trace(true, ev::LIST_BEGIN, count);
+        begin_trace_scope(count);
         unsafe {
             IN_CALL = true;
         }
     }
     let result = call_chunks(me, usable, channel, offset, count, generation_base, barrier_base);
-    // The replay's last barrier waited for inside its stamped scope.
-    let result = if scope {
-        settle_end(me, result)
-    } else {
-        result
-    };
     if scope {
+        let result = end_trace_scope(me, count, result);
         unsafe {
             IN_CALL = false;
         }
-        if result.is_ok() {
-            trace(true, ev::LIST_END, count);
-        }
+        result
+    } else {
+        result
     }
-    result
 }
 
 /// [`call`]'s chunks, in order.
@@ -3103,10 +3395,8 @@ fn call_chunks(
         M.trace_chunk
     };
     while done < count {
-        use tt_isa::mailbox::trace as ev;
         let n = (count - done).min(dm::TRACE_CHUNK_ENTRIES);
-        let stamped = stamps_waits();
-        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::FETCH);
+        let stamped = wait_begin(dm::trace_mode::FETCH);
         let since = nc_clock();
         // A pair's first reader chunk may have been read ahead ([`fetch_ahead`]): then only its
         // wait is left, and the `FETCH` stamp is that wait.
@@ -3150,7 +3440,7 @@ fn call_chunks(
             noc::wait(TXN);
         }
         nc_waited(tt_isa::dataflow::NcWait::Fetch, since);
-        trace(stamped, ev::ENTRY_END, dm::trace_mode::FETCH);
+        wait_end(stamped);
         // The chunk is in L1, written by the NoC past the L0 cache. Its relative generations and
         // barrier targets are not rewritten here: [`run_entries_based`] adds the bases to each
         // top-level entry as it runs it.
@@ -3165,9 +3455,7 @@ fn call_chunks(
                 OUTER = Some((chunk, n));
                 SCANNED = 0;
             }
-            trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
-            fetch_ahead(me, usable, None);
-            trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
+            read_ahead(me, usable, None);
         }
         let previous = unsafe { CALL_BASE };
         unsafe {
@@ -3343,48 +3631,70 @@ pub extern "Rust" fn firmware_main() -> ! {
 #[link_section = ".local"]
 static mut SPLIT_WAIT_STAMPED: bool = false;
 
-/// After a barrier's arrival: [`barrier_mark`], and whether its deferred wait will be stamped.
+/// B met the `BARRIER` entry `head`: its mark, its row, and whether its phases are stamped, under
+/// the release detail when the entry itself is ([`METER`]).
 #[inline(always)]
-fn split_barrier_mark(head: [u32; 8]) {
+fn barrier_met(head: &[u32; 8]) {
     barrier_mark(head);
-    if STAMPS && SPLIT_BUILT {
-        // SAFETY: one core, no interrupts.
-        unsafe { SPLIT_WAIT_STAMPED = stamps_barriers() };
+    if TOTALS_BUILT {
+        totals_row(head);
+    }
+    let word = trace_word();
+    // SAFETY: one core, no interrupts.
+    unsafe {
+        METER = word & dm::trace_mode::RELEASE != 0
+            && word & dm::trace_mode::MODE != 0
+            && in_window();
     }
 }
 
-/// Stamp the start (`begin`) or end of [`settle`]'s wait (`dm::SPLIT_WAIT`), if its barrier was
-/// stamped. Nothing in an image without stamps.
+/// B is through the `BARRIER` entry `head`, or under split barriers has arrived at it: its mark,
+/// whether its deferred wait will be stamped, and the next row's sums begun.
 #[inline(always)]
-fn split_wait_mark(begin: bool) {
+fn barrier_done(head: &[u32; 8]) {
+    barrier_mark(head);
+    if SPLIT_BUILT {
+        // SAFETY: one core, no interrupts.
+        unsafe { SPLIT_WAIT_STAMPED = stamps_barriers() };
+    }
+    if TOTALS_BUILT {
+        totals_begin();
+    }
+}
+
+/// [`settle`]'s wait begins (`begin`), or ended without a refusal or with one: its clock kept for the
+/// row ([`dm::b_totals::WAITED`]) unless refused, and it stamped (`dm::SPLIT_WAIT`) if its barrier
+/// was. The clock is read before the stamp at both, so the host finds each from its stamp
+/// (`waits::Clocks`).
+#[inline(never)]
+fn split_wait_mark(begin: bool, refused: bool) {
     use tt_isa::mailbox::trace as ev;
+    if TOTALS_BUILT && !refused {
+        split_clocks()[usize::from(!begin)] = wall_clock();
+    }
     // SAFETY: one core, no interrupts.
-    if STAMPS && SPLIT_BUILT && unsafe { SPLIT_WAIT_STAMPED } {
+    if unsafe { SPLIT_WAIT_STAMPED } {
         let event = if begin { ev::ENTRY_BEGIN } else { ev::ENTRY_END };
         trace(true, event, dm::SPLIT_WAIT);
     }
 }
 
-/// [`settle`]'s wait done: its end's clock kept for the row ([`dm::b_totals::WAITED`]), then its
-/// end stamped, and its result passed on. The sums go on: what of the next op B ran under the
-/// barrier stays in its row. The clock is read before the stamp, as the wait's begin is
-/// ([`split_wait_begin`]), so the host finds each from its stamp (`waits::Clocks`).
+/// [`settle`]'s wait done ([`split_wait_mark`]), its result passed on. The sums go on: what of the
+/// next op B ran under the barrier stays in its row.
 #[inline(always)]
 fn split_wait_end(result: Result<(), u32>) -> Result<(), u32> {
-    if TOTALS_BUILT && result.is_ok() {
-        split_clocks()[1] = wall_clock();
+    if STAMPS && SPLIT_BUILT {
+        split_wait_mark(false, result.is_err());
     }
-    split_wait_mark(false);
     result
 }
 
-/// [`settle`]'s wait begins: its clock kept for the row ([`dm::b_totals::WAITED`]), then stamped.
+/// [`settle`]'s wait begins ([`split_wait_mark`]).
 #[inline(always)]
 fn split_wait_begin() {
-    if TOTALS_BUILT {
-        split_clocks()[0] = wall_clock();
+    if STAMPS && SPLIT_BUILT {
+        split_wait_mark(true, false);
     }
-    split_wait_mark(true);
 }
 
 /// The clocks of B's deferred wait in the row being summed ([`dm::b_totals::WAITED`]); 0 where it
@@ -3430,27 +3740,16 @@ fn take_window(w: u32) -> (u32, u32) {
         return (w & 0xFFFF, w >> 16);
     }
     let (lo, hi, flags) = dm::trace_window(w);
-    if IS_NC {
-        // NC stamps nothing of an op B times whole, as `in_window` with [`window_bare`] says on B:
-        // the window narrowed once here, not tested at each of NC's stamps (its slot has no room
-        // for that). A flagged window is a replay's, so `hi > lo` and never 0.
-        return match flags {
-            0 => (lo, hi),
-            f if f & dm::TRACE_WINDOW_BARE != 0 => (hi, hi),
-            _ => (lo + 1, hi),
-        };
-    }
     // SAFETY: one core, no interrupts.
     unsafe { TRACE_BARE = flags };
     (lo, hi)
 }
 
 /// Whether op `b` of the window starting at `lo` stamps its barriers alone: every op of a bare
-/// window, or the first op of one whose lead is bare. Never without stamps; never on NC, whose
-/// window [`take_window`] narrows instead.
+/// window, or the first op of one whose lead is bare. Never without stamps.
 #[inline(always)]
 fn window_bare(lo: u32, b: u32) -> bool {
-    if !STAMPS || IS_NC {
+    if !STAMPS {
         return false;
     }
     // SAFETY: one core, no interrupts.
@@ -3462,13 +3761,11 @@ fn window_bare(lo: u32, b: u32) -> bool {
 /// an op whose entries are left out is still timed by its barriers ([`window_bare`]).
 #[inline(always)]
 fn barrier_window() -> bool {
-    let (lo, hi) = unsafe { TRACE_WINDOW };
-    let b = unsafe { TRACE_BARRIERS };
-    hi == 0 || (lo <= b && b < hi)
+    window_open(true)
 }
 
 /// Whether B's deferred wait for the barrier just arrived at is stamped: as the barrier's entry
-/// is, in `OPS` mode within the window, bare or not ([`stamps_waits`] for the others).
+/// is, in `OPS` mode within the window, bare or not ([`wait_begin`] for the others).
 #[inline(always)]
 fn stamps_barriers() -> bool {
     !IS_NC && trace_mode() == dm::trace_mode::OPS && barrier_window()
@@ -3557,51 +3854,60 @@ fn nc_counters_ready() -> u32 {
     }
     let counts = rd(c::COUNTS);
     let (n, m) = (counts & 0xff, counts >> 8);
-    let write_at = |j: u32| c::WRITES + 8 * j as u64;
-    let mut refused = if n == 0 || n > c::MAX_READS || m > c::MAX_WRITES {
+    let refused = if n == 0 || n > c::MAX_READS || m > c::MAX_WRITES {
         c::BAD_COUNTS
     } else {
-        0
+        nc_counters_take(&mut t.2, n, m)
     };
-    let mut i = 0;
-    while refused == 0 && i < n {
-        let r = rd(c::READS + 4 * i as u64);
-        if let Some(slot) = t.2.get_mut(i as usize) {
-            *slot = r;
-        }
-        if !c::readable(r) {
-            refused = 1 + i;
-        }
-        i += 1;
-    }
-    let mut j = 0;
-    while refused == 0 && j < m {
-        if !nc_writable(rd(write_at(j))) {
-            refused = 1 + n + j;
-        }
-        j += 1;
-    }
-    let mut j = 0;
-    while refused == 0 && j < m {
-        let a = rd(write_at(j));
-        if !nc_writable(a) {
-            refused = 1 + n + j;
-            break;
-        }
-        wr(u64::from(a), rd(write_at(j) + 4));
-        j += 1;
-    }
     let n = if refused == 0 { n } else { 0 };
-    *t = (generation, n, t.2, false);
+    t.0 = generation;
+    t.1 = n;
+    t.3 = false;
     wr(c::REFUSED, refused);
     wr(c::LOADED, generation);
     n
 }
 
-/// [`dm::nc_counters::writable`], once in the image for [`nc_counters_ready`]'s two loops.
+/// Check a table's `n` reads, kept in `reads`, and `m` writes, and only then make the writes: 0, or
+/// 1 + the index of the first access refused, the writes' after the reads'.
+#[inline(always)]
+fn nc_counters_take(
+    reads: &mut [u32; dm::nc_counters::MAX_READS as usize],
+    n: u32,
+    m: u32,
+) -> u32 {
+    use dm::nc_counters as c;
+    for (i, slot) in (0..n).zip(reads.iter_mut()) {
+        *slot = nc_address(c::READS as u32 + 4 * i, false);
+        if *slot == 0 {
+            return 1 + i;
+        }
+    }
+    for made in [false, true] {
+        for j in 0..m {
+            let at = c::WRITES as u32 + 8 * j;
+            let a = nc_address(at, true);
+            if a == 0 {
+                return 1 + n + j;
+            }
+            if made {
+                wr(u64::from(a), rd(u64::from(at + 4)));
+            }
+        }
+    }
+    0
+}
+
+/// The address the table's word at `at` names, or 0 (which no table may name) if it is not one its
+/// writes (`write`) or its reads may ([`dm::nc_counters::allowed`]).
 #[inline(never)]
-fn nc_writable(a: u32) -> bool {
-    dm::nc_counters::writable(a)
+fn nc_address(at: u32, write: bool) -> u32 {
+    let a = rd(u64::from(at));
+    if dm::nc_counters::allowed(a, write) {
+        a
+    } else {
+        0
+    }
 }
 
 /// Log a sample of kind `kind`: the clock, then the table's `n` reads ([`dm::nc_counters`]), or
@@ -3611,23 +3917,19 @@ fn nc_writable(a: u32) -> bool {
 fn nc_sample(kind: u32, n: u32) {
     use dm::nc_log as l;
     let now = wall_clock();
-    publish();
-    let used = rd(dm::nc::LOG);
-    let lost = rd(dm::nc::LOG + 4);
-    let words = 2 + n;
-    if l::HEADER_WORDS + used + words > dm::nc::LOG_WORDS {
-        wr(dm::nc::LOG + 4, lost + 1);
+    nc_log_load();
+    let at = nc_log_take(2 + n);
+    if at == 0 {
         return;
     }
-    let at = dm::nc::LOG + 4 * (l::HEADER_WORDS + used) as u64;
-    wr(at, l::record(l::tag(kind, n), now));
-    wr(at + 4, now);
+    nc_log_clock(at, l::tag(kind, n), now);
     // SAFETY: as `nc_counters_ready`.
     let reads = unsafe { &*core::ptr::addr_of!(COUNTERS.2) };
-    for (i, &r) in reads[..n as usize].iter().enumerate() {
-        wr(at + 8 + 4 * i as u64, rd(u64::from(r)));
+    let mut at = at + 8;
+    for &r in reads.iter().take(n as usize) {
+        wr(u64::from(at), rd(u64::from(r)));
+        at += 4;
     }
-    wr(dm::nc::LOG, used + words);
 }
 
 /// At start: no prefetch pending, and in NC's profile image no counter table taken up (local data
@@ -3652,7 +3954,7 @@ fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
         unsafe { DEAD = false };
         return Ok(false);
     }
-    if !dm::skippable(op) {
+    if !skippable(op) {
         wr(M.mailbox + offset::RESULT, op);
         return Err(dm::error::OP);
     }
@@ -3677,9 +3979,7 @@ fn run_loop(
     i: u32,
     count: u32,
     bases: [u32; 2],
-    mode: u32,
-    credits: bool,
-    traced: bool,
+    word: u32,
     metered: bool,
     every: bool,
 ) -> Result<u32, u32> {
@@ -3731,13 +4031,13 @@ fn run_loop(
     let mut k = 0u32;
     while k < body_len {
         let op = rd((body_base + k * E) as u64);
-        if dm::loop_forbidden_in_body(op) {
+        if loop_forbidden_in_body(op) {
             return Err(dm::error::OP);
         }
-        if !dm::Mover::B.permits(op) {
+        if !permits(op) {
             return Err(dm::error::DIRECTION);
         }
-        let n = record::len(op).max(1) as u32;
+        let n = record_len(op).max(1);
         if k + n > body_len {
             return Err(dm::error::LENGTH);
         }
@@ -3763,7 +4063,7 @@ fn run_loop(
             if matches!(head[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
                 head[1] = head[1].wrapping_add(gen_base);
             }
-            let n = record::len(head[0]) as u32;
+            let n = record_len(head[0]);
             if is_pending() {
                 if let Err(code) = before_entry(me, &head) {
                     wr(M.mailbox + offset::RESULT, head[0]);
@@ -3773,12 +4073,7 @@ fn run_loop(
                     begun = entry_begin();
                 }
             }
-            let entry_traced = traced
-                && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
-                && (mode != dm::trace_mode::OPS
-                    || dm::trace_mode::ops_stamped_with(head[0], credits))
-                && in_window();
-            trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
+            let stamped = entry_stamp(word, &head);
             if n == 1 {
                 let ran = if head[0] == op::READ {
                     read_one(me, usable, &head)
@@ -3798,8 +4093,8 @@ fn run_loop(
                     return Err(code);
                 }
             }
-            trace(entry_traced, ev::ENTRY_END, dm::entry_detail(&head));
-            if metered && !entry_traced && (every || n > 1) {
+            trace(stamped != UNSTAMPED, ev::ENTRY_END, stamped);
+            if metered && stamped == UNSTAMPED && (every || n > 1) {
                 entry_spent(head[0], begun);
             }
             k += n;
