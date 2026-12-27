@@ -6,8 +6,9 @@
 //! stays while it answers, and until it has been idle for the `hold` or another has waited that long.
 //! From then on its own new requests wait too, behind the other's.
 //!
-//! A server is only ever asked to stop and then waited for, however long: killed, it leaves its cards in
-//! need of a reset.
+//! A server is only ever asked to stop and then waited for, however long: killed, it can leave its cards
+//! in need of a reset. After one that failed, the cards are reset before the next is started, where the
+//! switch was told how ([`Config::reset`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -33,6 +34,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout, Instant};
 use tokio_stream::StreamExt;
 
+use crate::service::NOT_STARTED;
 use crate::stop::{Phase, Stop};
 
 /// What is served, and how.
@@ -46,6 +48,8 @@ pub struct Config {
     pub hold: Duration,
     /// How long a client that streams waits in silence for its model before it is told that it waits.
     pub silence: Duration,
+    /// The shell's command that resets the cards, after a server that ended with them open.
+    pub reset: Option<String>,
 }
 
 impl Config {
@@ -133,6 +137,9 @@ struct Keeper {
 /// How often what has changed is looked at.
 const LOOK: Duration = Duration::from_millis(100);
 
+/// How long the reset of the cards may take.
+const RESET: Duration = Duration::from_secs(300);
+
 impl Keeper {
     async fn run(mut self) -> Result<(), String> {
         let mut running: Option<Running> = None;
@@ -143,6 +150,7 @@ impl Keeper {
                     eprintln!("tt-serve-switch: {} ended by itself: {status}", r.model);
                     self.now.send_replace(None);
                     running = None;
+                    self.reset_after(status).await;
                     continue;
                 }
                 let (free, now, hold) = (r.free(), Instant::now(), self.config.hold);
@@ -165,7 +173,8 @@ impl Keeper {
                 if free && leaves && r.free() {
                     self.now.send_replace(None);
                     let r = running.take().expect("it runs");
-                    end(r.child, &r.model).await?;
+                    let status = end(r.child, &r.model).await?;
+                    self.reset_after(status).await;
                     continue;
                 }
             } else if let Some(first) = self.next() {
@@ -184,7 +193,8 @@ impl Keeper {
             while !r.free() && self.stop.phase() < Phase::Cut {
                 sleep(LOOK).await;
             }
-            end(r.child, &r.model).await?;
+            let status = end(r.child, &r.model).await?;
+            self.reset_after(status).await;
         }
         Ok(())
     }
@@ -218,7 +228,8 @@ impl Keeper {
             tokio::select! {
                 () = sleep(LOOK) => {}
                 () = self.stop.reached(Phase::Stopping) => {
-                    end(child, model).await?;
+                    let status = end(child, model).await?;
+                    self.reset_after(status).await;
                     return Ok(None);
                 }
             }
@@ -228,6 +239,7 @@ impl Keeper {
                     model,
                     &format!("{model} did not start ({status}): see the server's log"),
                 );
+                self.reset_after(status).await;
                 return Ok(None);
             }
             if healthy(self.config.inner).await {
@@ -260,6 +272,26 @@ impl Keeper {
             .process_group(0)
             .spawn()
             .map_err(|e| format!("{}: {e}", c.server.display()))
+    }
+
+    /// Reset the cards after a server that ended with `status`, unless it closed them or never had them.
+    async fn reset_after(&self, status: ExitStatus) {
+        if status.success() || status.code() == Some(NOT_STARTED) {
+            return;
+        }
+        let Some(command) = &self.config.reset else {
+            eprintln!("tt-serve-switch: the cards may need a reset, and there is no --reset");
+            return;
+        };
+        eprintln!("tt-serve-switch: resetting the cards: {command}");
+        let mut shell = Command::new("sh");
+        let shell = shell.args(["-c", command]).kill_on_drop(true).status();
+        match timeout(RESET, shell).await {
+            Ok(Ok(s)) if s.success() => {}
+            Ok(Ok(s)) => eprintln!("tt-serve-switch: the reset ended with {s}"),
+            Ok(Err(e)) => eprintln!("tt-serve-switch: the reset: {e}"),
+            Err(_) => eprintln!("tt-serve-switch: the reset took over {} s", RESET.as_secs()),
+        }
     }
 
     fn refuse(&mut self, model: &str, why: &str) {

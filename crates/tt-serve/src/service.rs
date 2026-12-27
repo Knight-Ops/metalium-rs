@@ -13,6 +13,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::json;
 
+/// The exit status of a server that ended before it opened a card: an option, a file or the address was
+/// wrong, and the cards are as they were. After any other failure they may need a reset.
+pub const NOT_STARTED: i32 = 2;
+
 /// The command line that a configuration file stands for: `name = value` is `--name value`, a list's
 /// values with commas between them.
 pub fn arguments(toml: &str) -> Result<Vec<String>, String> {

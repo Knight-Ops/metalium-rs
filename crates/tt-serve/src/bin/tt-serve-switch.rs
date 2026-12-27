@@ -28,12 +28,15 @@ OPTIONS:
   --inner <addr>       where the model's own server listens (default 127.0.0.1:8010)
   --api-key-file <f>   a file with the key that clients have to give
   --server <program>   the server (default: the tt-serve beside this program)
+  --reset <command>    the shell's command that resets the cards, run after a model's server that failed
+                       with them open and before the next one starts, such as `tt-smi -r` (default:
+                       only say that they may need it)
   --config <file>      these options from a TOML file
   --help               this text
 ";
 
 fn run() -> Result<(), String> {
-    let (mut models, mut server, mut key) = (None, None, None);
+    let (mut models, mut server, mut key, mut reset) = (None, None, None, None);
     let mut bind: SocketAddr = ([127, 0, 0, 1], 8000).into();
     let mut inner: SocketAddr = ([127, 0, 0, 1], 8010).into();
     let (mut hold, mut grace) = (300, 30);
@@ -52,6 +55,7 @@ fn run() -> Result<(), String> {
             "--bind" => bind = v.parse().map_err(|_| bad())?,
             "--inner" => inner = v.parse().map_err(|_| bad())?,
             "--api-key-file" => key = Some(service::key(v.as_ref())?),
+            "--reset" => reset = Some(v),
             "--server" => server = Some(PathBuf::from(v)),
             _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
         }
@@ -75,6 +79,7 @@ fn run() -> Result<(), String> {
         inner,
         hold: Duration::from_secs(hold),
         silence: Duration::from_secs(15),
+        reset,
     };
     let (mut routes, keeper) = switch(config, stop.clone())?;
     if let Some(key) = key {
