@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
+| [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,279 -> 1,222 us, `down` 733 -> 696, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
 | [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
 | [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
 | [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
@@ -393,6 +394,43 @@ tables, the settings and a cut of the profile are in the [model's folder](../../
   (20 ops, 1.41 against 0.11) are always held by unit 0.
 - **Arithmetic** (`1798395019`, `1798397683`): FPU busy 2%, all arithmetic 7%, packer 1% of the time units have a share of an op.
 - **Not measured:** the fused `hyper_write_norm` and `hyper_read_mix` on three rows; they run only from 32.
+
+## A cheaper handoff between a stream's batches (2026-12-27, card 1)
+
+Three quarters of a chunk boundary was the [batch handoff](#a-chunk-boundary-taken-apart-2026-12-27-card-0): each role waited for its slot, handed it on and met
+the other two, and every one of those waits began with the full peer check. Now a wait looks for its result first and checks its peers only while it has
+none, and the poll that meets the other roles also reads whether the next slot is there (`dataflow::Turns`). A run checks its peers once, before its
+first kernel ([why](streaming-dataflow-architecture.md#failure)).
+
+Release, safe images, one binary a firmware on one tree (main `a10ab4b4`), traced, the performance contract's formats. **Steps:** the first poll reads only the abort word;
+the same with the roles' meeting as above; the whole change.
+
+`silicon_probe_weight_stream::what_bounds_a_stream`, medians of 7, there and back, two processes a firmware (`1798407595` to `1798407684`, order A 3 1 2 2 1 3 A), means in us:
+
+| | main | 1: abort word | 2: and the meeting | 3: the change |
+|---|--:|--:|--:|--:|
+| `gate\|up`, `[960, 6656] @ [6656, 19968]`, as built | 1,278.9 | 1,243.7 | 1,233.9 | **1,221.8** (-4.5%) |
+| the same, each unit with its own `B` | 1,178.8 | 1,136.7 | 1,076.3, one of four 934 | 1,117.8 |
+| `down`, `[960, 9984] @ [9984, 6656]`, as built | 732.6 | 705.9 | 705.5 | **695.5** (-5.1%) |
+| the same, each unit with its own `B` | 653.9 | 632.9 | 626.6 | 622.3 |
+| a boundary of `gate\|up` alone (cut) | 1.28 | 1.01 | not used | **0.89** |
+| an empty batch in it | 0.95 | 0.78 | not used | **0.75** |
+
+- As built and cut the products are the blocked ones' bit for bit. The as-built runs of main and of the change agree within 1%.
+- 200 -> 209 TFLOPS for `gate|up`, 174 -> 184 for `down`.
+- More than half of the gain is the first step's: 35 of 57 us, and 27 of 37.
+
+**Qwen4, four layers**, cache 9,216, one pinned set of block choices, A B B A A B B A, host clock, medians of 124 steps:
+
+| | main (`1798407726`, `1798408092`, `1798408190`, `1798408487`) | the change (`1798407863`, `1798407997`, `1798408289`, `1798408388`) |
+|---|--:|--:|
+| a decode step, ms | 7.420, 7.374, 7.392, 7.362 | **7.204, 7.117, 7.094, 7.115** (-3.4%) |
+| a prefill of 8,192 tokens, ms | 821, 848, 851, 832 | 786, 797, 847, 829 |
+
+The tokens are the same in all eight. The prefills overlap, so nothing is claimed for them.
+
+**The check before the first kernel must stay.** Without it two of `step60_streaming`'s failure gates left tiles wedged on ttsim: a role started a kernel whose
+peers had refused, and nothing cancels a kernel.
 
 ## Room in the profiling images, and the movers' own `memcpy` (2026-12-27, cards 0 and 1)
 
