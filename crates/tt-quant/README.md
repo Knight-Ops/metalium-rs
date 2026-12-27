@@ -116,6 +116,10 @@ BFP4 (1.560 GB of matrices against 1.812), on the host and on card 0, where a de
 and so does any mix with BFP2:
 [performance-log.md](../../docs/learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0).
 
+Muse Glimmer 1.5 passes them with 20 of its 208 matrices in BFP4 (26.2 GB against 28.3). A mix of 18.0 GB, chosen for a PCC of
+0.99 on held-out text, misses them, takes 18% off a decode step and leaves 5 GB more free on each card:
+[performance-log.md](../../docs/learnings/performance-log.md#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1).
+
 None of the options is worth using on SmolLM2-1.7B. With every matrix in BFP4, plain GPTQ from the bank and in-order calibration
 score alike (KL 0.074); `--equalize` agrees on slightly more top-1 tokens (91.1% against 90.4%) at a higher KL (0.080), and
 unsettles each text's first position; `--align` is worse or level from one fold to the next; `--equalize --align` is far
