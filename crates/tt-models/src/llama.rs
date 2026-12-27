@@ -261,8 +261,9 @@ pub fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
     Tensor::cat(heads, 1)
 }
 
-/// A named activation boundary: `"layers.3.mlp_hidden"` and `"layers.3.attn_ctx"` pass through it,
-/// so a precision plan can hold an activation in another format ([`crate::quant`]).
+/// A named activation boundary: what each of a layer's products reads passes through it
+/// (`"layers.3.attn_in"`, `attn_ctx`, `mlp_in` and `mlp_hidden`), so a precision plan can hold an
+/// activation in another format ([`crate::quant`]) and a quantizer can see it (`tt-quant`).
 pub type ActFn<B> = std::sync::Arc<dyn Fn(&str, Tensor<B, 3>) -> Tensor<B, 3> + Send + Sync>;
 
 /// [`project`] with its result in `stream` where `x` is in another dtype (a BF16 operand of an F32
@@ -363,7 +364,10 @@ impl<B: Backend> Layer<B> {
         let (kv_heads, head_dim, groups) = (cfg.kv_heads, cfg.head_dim, cfg.groups());
         let [n, t, _] = x.dims();
         let stream = x.dtype();
-        let h = normed_as(&self.input_layernorm, x.clone(), operand);
+        let h = hook(
+            "attn_in",
+            normed_as(&self.input_layernorm, x.clone(), operand),
+        );
         let a = &self.self_attn;
         let heads =
             |p: Tensor<B, 3>, count: usize| p.reshape([n, t, count, head_dim]).swap_dims(1, 2);
@@ -453,7 +457,10 @@ impl<B: Backend> Layer<B> {
         );
         let x = x + project_into(context, &a.o_proj, stream);
 
-        let h = normed_as(&self.post_attention_layernorm, x.clone(), operand);
+        let h = hook(
+            "mlp_in",
+            normed_as(&self.post_attention_layernorm, x.clone(), operand),
+        );
         let m = &self.mlp;
         let [gate, up] = match &m.gate_up {
             Some(gate_up) => project_split(h, gate_up, [cfg.ff, cfg.ff], stream),
@@ -894,6 +901,43 @@ impl<B: Backend> Llama<B> {
         }
         cache.len += t;
         self.head(x, t)
+    }
+
+    /// Layer `index` alone over a whole sequence `x` (`[1, t, hidden]`) from position 0, its
+    /// activations passed through `act`: what a run a layer at a time is made of
+    /// ([`Self::whole_logits`] ends it), so that many sequences go through one layer before the next.
+    pub fn whole_layer(
+        &self,
+        index: usize,
+        x: Tensor<B, 3>,
+        act: Option<&ActFn<B>>,
+    ) -> Tensor<B, 3> {
+        let [n, t, _] = x.dims();
+        let (cfg, dtype, device) = (&self.config, x.dtype(), x.device());
+        let rope = Rope::new(0, t, cfg.head_dim, cfg.rope_theta, dtype, &device);
+        let shape = [n, cfg.kv_heads, t, cfg.head_dim];
+        let empty = Tensor::zeros(shape, (&device, self.kv.unwrap_or(dtype)));
+        let write = Write::At(0);
+        self.layers[index]
+            .forward(
+                cfg,
+                x,
+                &rope,
+                &empty,
+                &empty,
+                &write,
+                index,
+                act,
+                self.operand,
+            )
+            .0
+    }
+
+    /// The logits `[t, vocab]` after every position of the last layer's output `x` (`[1, t,
+    /// hidden]`).
+    pub fn whole_logits(&self, x: Tensor<B, 3>) -> Tensor<B, 2> {
+        let [n, t, hidden] = x.dims();
+        self.project_out(normed(&self.norm, x).reshape([n * t, hidden]))
     }
 
     /// An empty [`LlamaCache`] for `max_len` positions, in the layout the heads take
@@ -1395,6 +1439,18 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         numerics: burn_tt::Numerics,
         options: crate::quant::WeightOptions,
     ) -> Self {
+        let plan = crate::quant::Plan::for_numerics(numerics, options);
+        self.for_inference_as(numerics, options, &plan)
+    }
+
+    /// [`Llama::for_inference`] with each matrix stored as `plan` says, which names the fused
+    /// matrices: a quantized checkpoint's formats ([`crate::quant::QuantManifest::plan`]).
+    pub fn for_inference_as(
+        self,
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+        plan: &crate::quant::Plan,
+    ) -> Self {
         let stream = self.stream_dtype();
         // On a tensor-parallel device each projection is dealt over the cards before it is
         // stored (nothing on one card).
@@ -1407,11 +1463,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         let model = model
             .place_split()
             .unwrap_or_else(|e| panic!("dealing the projections over the cards: {e}"));
-        let mut model = crate::quant::apply(
-            model,
-            &crate::quant::Plan::for_numerics(numerics, options),
-            &crate::quant::Native,
-        );
+        let mut model = crate::quant::apply(model, plan, &crate::quant::Native);
         model.stream = Some(stream);
         // The performance contract's products read BF16 activations, each rounded once where it
         // is made ([`crate::quant::WeightOptions::f32_activations`] opts out); the reference

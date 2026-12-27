@@ -16,6 +16,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB); no mix with BFP2 does |
+| [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
 | [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
 | [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
 | [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
@@ -357,6 +359,68 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## SmolLM2-1.7B: which matrices can take BFP4 or BFP2 (2026-12-26, host and card 0)
+
+`tt-quant solve` over the GPTQ bank (192 sequences of 512 tokens): each of the 96 fused matrices alone in a narrower format, the
+rest in BFP8, then mixes in order of KL divergence added per byte saved. Scored on the host in F32 against the F32 model:
+prompt set of 232 positions, and 16 held-out texts without their first position. Matrices only; the BF16 embedding is not counted.
+
+| GB | BFP8 / BFP4 / BFP2 | Prompt top-1 | Top-5 | PCC | KL | Text top-1 |
+|--:|---|--:|--:|--:|--:|--:|
+| 1.812 | 96 / 0 / 0 | 99.57% | 100% | 0.99988 | 0.0003 | 99.51% |
+| 1.690 | 84 / 12 / 0 | 99.14% | 100% | 0.99843 | 0.0073 | 97.59% |
+| **1.560** | **72 / 24 / 0** | **99.14%** | **100%** | **0.99609** | **0.0143** | **96.56%** |
+| 1.416 | 60 / 36 / 0 | 97.41% | 100% | 0.99226 | 0.0230 | 95.57% |
+| 1.202 | 36 / 60 / 0 | 96.12% | 100% | 0.98388 | 0.0394 | 94.12% |
+| 1.007 | 0 / 96 / 0 | 92.24% | 100% | 0.97492 | 0.0815 | 90.16% |
+| 0.965 | 0 / 84 / 12 | 91.81% | 99.57% | 0.95430 | 0.1556 | 86.56% |
+| 0.765 | 0 / 48 / 48 | 71.98% | 90.52% | 0.81352 | 0.8415 | 69.39% |
+| 0.604 | 0 / 0 / 96 | 15.09% | 31.90% | 0.48536 | 5.5875 | 18.45% |
+
+- **The floors** (98%, 98%, 0.994998) hold down to 24 matrices in BFP4 and fail at 36. No mix with BFP2 comes near.
+- **The 24** are 9 `gate_up`, 11 `down_proj` and 4 `o_proj`, most in layers 0 to 14; every `qkv` stays in BFP8.
+- **KL added by one matrix alone, mean of 24 layers:**
+
+  | | `qkv` | `o_proj` | `gate_up` | `down_proj` |
+  |---|--:|--:|--:|--:|
+  | BFP4 | 0.00135 | 0.00013 | 0.00082 | 0.00037 |
+  | BFP2 | 0.02426 | 0.00247 | 0.01842 | 0.00768 |
+
+  BFP2 costs 18 to 22 times what BFP4 does and saves 1.5 times the bytes.
+- **On 128 held-out texts** (32,512 positions) the 24-matrix mix has KL 0.0128 and top-1 96.36%: prose is the worst (0.031, 91.7%),
+  code 0.009 (97.2%), Rust 0.017 (95.6%), tool calls 0.006 (98.9%).
+- **On card 0**, stored and run as the performance contract does (BF16 activations into products, BF16 cache, traced), that mix has
+  top-1 99.14%, top-5 100% and PCC 0.99608 (least 0.9812) on the prompt set: `step475_quantized_checkpoint`, `1798323231`, 237 s.
+  The host's F32 score of the same file was 99.14%, 100% and 0.99609.
+- **Not measured:** what the mix does to the speed of a token.
+
+## SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add (2026-12-26, cards 0 and 1)
+
+Every matrix in BFP4 by `tt-quant refine --card`, calibrated on 184 of 192 sequences of 512 tokens (`--fold N` leaves out
+another 8), scored on the host in F32 against the F32 model: 64 held-out texts, 16,256 positions, each text's first
+position apart; prompt set of 232 positions. Matrices only: activations and cache are not rounded.
+
+| Options | Fold | Prompt top-1 | Prompt PCC | KL | Text top-1 | KL, first positions |
+|---|--:|--:|--:|--:|--:|--:|
+| the bank's GPTQ (each layer against the original's inputs) | all 192 | 92.24% | 0.97492 | 0.0738 | 90.37% | 0.78 |
+| in order | 0 | 93.53% | 0.97498 | 0.0737 | 90.78% | 0.90 |
+| in order | 1 | 93.97% | 0.97460 | 0.0735 | 90.34% | 0.84 |
+| `--equalize` | 0 | 94.83% | 0.97485 | 0.0800 | 91.06% | 25.38 |
+| `--equalize` | 1 | 94.40% | 0.97513 | 0.0809 | 91.12% | 25.38 |
+| `--align` | 0 | 91.38% | 0.95844 | 0.1241 | 88.37% | 0.23 |
+| `--align` | 1 | 91.38% | 0.96926 | 0.0786 | 90.74% | 0.21 |
+| `--equalize --align` | 0 | 82.76% | 0.90563 | 0.3006 | 83.29% | 12.61 |
+| `--equalize --align` | 1 | 86.21% | 0.91678 | 0.2515 | 84.11% | 7.02 |
+
+- **Plain GPTQ is kept.** `--align` helps code and mathematics on a good fold (code KL 0.051 against 0.067) and costs prose
+  and chat on both (prose 0.188 and 0.282 against 0.14).
+- **The first position** holds activations hundreds of times the others', which the last layer cancels. `--equalize` leaves an
+  error there that this cancellation magnifies: 90% of layer 23's error is at that position, and the original's weights
+  in layer 23 give the same.
+- **A few layers do not rank the options.** Mean error of a layer's output as a share of its size, fold 0, after layers 3,
+  7, 13 and 23: in order 0.0109, 0.0227, 0.0314, 0.0452; `--align` 0.0050, 0.0132, 0.0396, 0.0220.
+- **Time.** 11 minutes a run on one card in order, 19 with `--align`, of which the host's rounding is 1 and 2.
 
 ## A link has four transfers under way (2026-12-26, cards 0 and 1)
 

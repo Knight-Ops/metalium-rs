@@ -173,6 +173,12 @@ const LONG: &[(&str, u64)] = &[
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
         1150,
     ),
+    // One of that gate's builds, over a quantized checkpoint, after burn-flex's F32 run: 237 s on
+    // card 0 (`1798323231`).
+    (
+        "step475_quantized_checkpoint::a_quantized_checkpoint_agrees_with_huggingface",
+        400,
+    ),
     // The withheld gather waits out the mesh's deadline before it is reported.
     // Tensor parallelism's model gate (cards 0 and 1): three 1.7B loads and traced
     // builds (the oracle and the default on card 0, Megatron over both), burn-flex's
