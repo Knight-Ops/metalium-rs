@@ -315,6 +315,7 @@ requests, each with a reservation of its own. Half of the model on that card, ch
 | old | `1798207239`, 12 chunks then 4 rounds | hung after 3,048 chunks |
 | old | `1798218646`, a chunk and a round in turn | hung after 2,652 chunks |
 | linked | `1798221792`, the same | no hang in 38,700 chunks, every token the same; the test's one-hour limit ended it |
+| linked | `1798231629`, `stress_glimmer`, chunks and decode steps | no hang in 16,645 replays |
 
 - Both times the weight sender on (6, 11) had one request `STARTED` and never `SENT`, the next waiting in its command
   registers. No other unit's multicast passes its rectangle in that op, and the second run already kept barriers between
@@ -467,7 +468,19 @@ change.
 - B's entry is hardwired to L1 offset 0, so its image grows only up to the role images (`dm::IMAGE_MAX`). The role
   images are linked at `l1::roles::BASE` through the cores' reset-PC overrides, against NC's stub at `0x1_2000`. NC's
   image is at `dm::nc::IMAGE_BASE`. An image past its slot fails to link.
-- The `profile` images are the tight ones: check them first.
+- The `profile` images are the tight ones: check them first. What they add goes in calls out of the list loop
+  (`#[cold] #[inline(never)]`), behind one test of the list's trace word (`mover::entry_stamp`, `nc_entry_noted`):
+  - A `match` over the op compiles to a jump table of 250-500 bytes, one for each function that has it. A profile image
+    looks an op up in one table built at compile time from the `tt_isa` functions (`mover::OP_KINDS`).
+  - Outlining does not always save: a helper of a few instructions costs more in its calls than it holds, and many such
+    helpers once made B's image 220 bytes larger. Build each both ways.
+  - Pass an entry's words by value to a cold helper called from the list loop. An entry whose address is taken is kept
+    in memory for every list, traced or not. In `exec`, where the entry is in memory already, pass the reference: a
+    `[u32; 8]` by value is copied at each call.
+  - A flag that the first turn of a loop sets can make LLVM give that turn its own copy of the body (708 bytes in
+    `pump_reads`). A count does not.
+- The images have their own `memcpy` and `memset` (`tt-firmware/src/lib.rs`): 484 bytes smaller than the compiler's, and
+  without the ~20 instructions those run before the first word of a small copy.
 - Guarded runs (blocking atomics with a deadline) are only in the probe images `guarded_t0..2`; `atomics::start`
   refuses them on the production roles.
 - On rv32im every `u64` add or multiply is several instructions. A record checks a product once and its cursor adds in

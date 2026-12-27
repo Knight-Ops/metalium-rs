@@ -65,7 +65,6 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 ## Plans and proposals
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
-- [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang and `profile` firmware headroom.
 - [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): BFP4 and BFP2 weights by offline quantization (`tt-quant`): what is left, and ideas not scheduled (a low-rank correction beside BFP2).
 - [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, and active model polish.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.

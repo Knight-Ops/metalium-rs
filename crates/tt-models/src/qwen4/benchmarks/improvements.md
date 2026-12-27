@@ -10,7 +10,7 @@ overlap (a fused op also needs fewer reads), so do not add them.
 | 2 | Work that one unit holds up | about 12: slowest less median unit | `tt-kernels` |
 | 3 | Products on more than eight units | 18.5, in 505 ops on 1-8 units | `tt-kernels` |
 | 4 | Fewer, larger reads | 32 issuing requests | layouts, `tt-kernels` |
-| 5 | A cheaper reader | the same 32; about 6 by the estimate below | `tt-firmware` |
+| 5 | A cheaper reader | the same 32; likely 0-3 saved, see below | `tt-firmware` |
 | 6 | Values kept in L1 | 1.08 of card 0's 4.50 GB is read back | `tt-kernels`, `burn-tt` |
 | 7 | BFP4 experts | 15.1, best 6.9 | `tt-quant` |
 
@@ -42,20 +42,23 @@ that B expands into reads. Cycles a read:
 | A bare loop, no list to decode and nothing checked | 90-105 |
 | Reads the host had encoded to the last register, a list entry each | 99 |
 | tt-metal's compiled reader, 4 KiB pages | about 125 |
-| A read in a gather record, one unit on an idle card | 214 |
-| The same in a round, with the profiler's meter on | 299 |
+| A read in a gather record, one unit on an idle card | 201 |
+| The same in a round, with the profiler's meter on, at `010ca284` (alone: 214) | 299 |
 
 - **Of a gathered read, about 76 cycles issue the request.** No reader avoids them. The rest was about 100 of loop,
   address and checks when it was last taken apart
   ([log](../../../../../docs/learnings/performance-log.md#a-gather-row-in-one-small-loop-2026-11-26-card-0)).
-- **What a round adds, 299 against 214, is not explained.** Units competing for memory, B's instruction cache of about
+- **What a round adds is not explained.** Units competing for memory, B's instruction cache of about
   4 KiB and the meter are candidates. A leaner loop helps only against the second.
 - **A flat list of finished reads was built and removed** (`fast-reads`). It gained at most 1.4% on SmolLM2-1.7B and
   Qwen3.5-4B, and a read the card has not checked can hang the NoC and the host
   ([log](../../../../../docs/learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)).
   It never covered records or a trace's lists, which are what a round runs, so that result does not settle this case.
-- **Estimate for a round:** all 72,684 gathered reads on the busiest units at 99 cycles in place of 214 save about 6 ms,
-  6%. It needs the address checks kept, an entry a read in every trace, and the lists fetched from GDDR.
+- **Free reads were tried on a step, and gained little.** With the gathers of the products' `A` skipped, a one-row step of
+  four layers took 7.40 ms against 7.43-7.64, up to 3%
+  ([log](../../../../../docs/learnings/performance-log.md#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1)).
+  By count, a round's 72,684 gathered reads at 99 cycles in place of 201 would save 5.5 ms, 5%, but that takes every
+  read to be waited for. *First step:* the same skip on a three-row round. If it gains no more, drop this.
 - **Cheaper to try:** small compiled loops for the hot shapes, as `planned_row` in `mover.rs` is for a gather's row (266 to
   215 cycles). Next would be indexed gathers (4.5 ms, about 1,080 cycles a move) and L1 moves (3.6 ms, 360 a move). An
   indexed read costs 160 alone and 410 with 120 units reading, so find out first what it waits for. Code added to B

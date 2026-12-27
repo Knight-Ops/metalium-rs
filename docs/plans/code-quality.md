@@ -70,9 +70,8 @@ flowchart TD
    - Non-regression on `cargo xtask fw-size` (default and `--features profile`).
    - `<= 0.5%` regression on release silicon benches.
 4. Respect all 9 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0009](../adr/0009-sparse-attention-gathers-its-chosen-keys.md)) and `AGENTS.md` contracts.
-5. **Active-plan coordination:** Land or rebase [stabilize-and-startup.md](stabilize-and-startup.md) PRs `#89`–`#94`,
-   `#142`, `#262`, `#266`, and `#268` before launching `W1.B` (`mover.rs`), `W2.G` (`profile_mode.rs`), or `W3.D`
-   (`mesh_group.rs`), or rebase those workstreams immediately after they merge.
+5. **Active-plan coordination:** Land or rebase PRs `#90`–`#94` before launching the workstreams that touch their files, or rebase
+   those workstreams immediately after they merge.
 
 ---
 

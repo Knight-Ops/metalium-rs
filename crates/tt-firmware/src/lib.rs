@@ -254,6 +254,88 @@ fn panic(info: &PanicInfo) -> ! {
     fail(code)
 }
 
+/// `memcpy`, in place of `compiler_builtins`' 484 bytes. The copies the compiler asks for are of whole
+/// words between word-aligned structures (36 to 48 bytes, in the movers' records): a loop of the
+/// built-in's five instructions a word, without the ~20 it runs first to find that out. Anything else
+/// is copied a byte at a time.
+///
+/// # Safety
+///
+/// As C's `memcpy`: `n` readable bytes at `from`, `n` writable ones at `to`, not overlapping.
+#[cfg(target_arch = "riscv32")]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn memcpy(
+    to: *mut core::ffi::c_void,
+    from: *const core::ffi::c_void,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    core::arch::naked_asm!(
+        "or a3, a0, a1",
+        "or a3, a3, a2",
+        "andi a3, a3, 3",
+        "mv a4, a0",
+        "add a2, a1, a2",
+        "bgeu a1, a2, 3f",
+        "bnez a3, 2f",
+        "1:",
+        "lw a5, 0(a1)",
+        "addi a1, a1, 4",
+        "addi a4, a4, 4",
+        "sw a5, -4(a4)",
+        "bltu a1, a2, 1b",
+        "ret",
+        "2:",
+        "lbu a5, 0(a1)",
+        "addi a1, a1, 1",
+        "addi a4, a4, 1",
+        "sb a5, -1(a4)",
+        "bltu a1, a2, 2b",
+        "3:",
+        "ret",
+    )
+}
+
+/// `memset`, as [`memcpy`] is: whole words where `to` and `n` are, else a byte at
+/// a time.
+///
+/// # Safety
+///
+/// As C's `memset`: `n` writable bytes at `to`.
+#[cfg(target_arch = "riscv32")]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn memset(
+    to: *mut core::ffi::c_void,
+    value: core::ffi::c_int,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    core::arch::naked_asm!(
+        "or a3, a0, a2",
+        "andi a3, a3, 3",
+        "mv a4, a0",
+        "add a2, a0, a2",
+        "bgeu a4, a2, 3f",
+        "bnez a3, 2f",
+        "andi a1, a1, 255",
+        "slli a5, a1, 8",
+        "or a1, a1, a5",
+        "slli a5, a1, 16",
+        "or a1, a1, a5",
+        "1:",
+        "sw a1, 0(a4)",
+        "addi a4, a4, 4",
+        "bltu a4, a2, 1b",
+        "ret",
+        "2:",
+        "sb a1, 0(a4)",
+        "addi a4, a4, 1",
+        "bltu a4, a2, 2b",
+        "3:",
+        "ret",
+    )
+}
+
 /// Pushing Tensix instructions from a baby RISC-V core.
 pub mod corpus;
 pub mod dataflow;
