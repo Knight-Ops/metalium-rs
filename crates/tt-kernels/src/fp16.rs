@@ -544,9 +544,14 @@ pub(crate) fn compress(
         }
         let staged = DramTensor::alloc(alloc, input.rows, input.cols)?;
         staged.set_pad(Pad::Undefined);
+        // A tile's two stages are one job. Nothing orders an op's jobs across units, so a second
+        // stage in a job of its own read the staged tile before the first had written it.
         let built = jobs(&input.placement, &staged.placement, Mode::Narrow(narrowing)).and_then(
             |mut jobs| {
-                jobs.extend(compact_jobs(&staged.placement, &output.placement)?);
+                let compact = compact_jobs(&staged.placement, &output.placement)?;
+                for (job, compact) in jobs.iter_mut().zip(compact) {
+                    job.extend(compact);
+                }
                 Ok(jobs)
             },
         );
