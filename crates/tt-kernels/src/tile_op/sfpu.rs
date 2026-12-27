@@ -130,7 +130,7 @@ pub fn eltwise_spread(
         out,
     )?;
     let op = Eltwise { kind, ..op };
-    if crate::sfpu::integer::operation(kind).is_some_and(|(op, _)| op == 15 || op == 16) {
+    if crate::sfpu::integer::divides(kind) {
         return Err(TensorError::Shape(
             "integer division reads whole tensors, not blocks".into(),
         ));

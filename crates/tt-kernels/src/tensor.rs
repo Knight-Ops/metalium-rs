@@ -8004,7 +8004,7 @@ pub fn sfpu_eltwise_as(
     out: Option<Elem>,
 ) -> Result<Option<Work>> {
     let (kind, bcast) = broadcast_of(op, a, b)?;
-    if crate::sfpu::integer::operation(kind).is_some_and(|(op, _)| op == 15 || op == 16) {
+    if crate::sfpu::integer::divides(kind) {
         if out.is_some_and(|e| e != output_elem(kind)) {
             return Err(TensorError::Shape(
                 "integer division makes its own type alone".into(),

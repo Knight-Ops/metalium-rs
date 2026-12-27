@@ -38,17 +38,18 @@ would have chosen wrongly, `--align` having the least error in the early ones. W
 
 ### The models that matter
 
-Both are too large for how SmolLM2 is handled: neither fits in host memory in F32, and a bank of three BF16 copies would
-take about 180 GB for Glimmer and 210 GB for Qwen4. They need layers streamed from the shards, and a bank of packed tiles
-(about 1.95 B a weight for all three formats) or none.
+Both are too large for how SmolLM2 is handled: neither fits in host memory in F32, and a bank of BF16 copies takes about
+60 GB a format for Glimmer and 70 GB for Qwen4. Keep BFP4 and BFP2 only, or packed tiles (about 0.8 B a weight for the two).
 
-- [ ] **Muse Glimmer 1.5** (30B, two cards): `Stages` for it, streamed a layer at a time; mixed MLP and attention formats.
+- [ ] **Muse Glimmer 1.5** (30B, two cards): solved and timed ([performance-log.md](../learnings/performance-log.md#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1)).
+  `tt-serve --quantized <dir>` serves a mix; BFP8 stays the default. Left for the one of 18.0 GB (18% off a decode step), which
+  is estimated to miss the contract's floors: `step398_glimmer::four_sequences`, and its answers against BFP8's.
 - [ ] **Qwen4-35B-A3B**: `Stages`, with a second moment an expert from the tokens routed to it. Eight of 256 experts take a
   token, so 98k tokens give an expert about 3,000 on average for matrices of 2,048 inputs, and the rare ones far fewer:
   plan on 500k tokens or more, and on rounding without calibration under a floor. Check first whether the grouped-expert
   products can read experts of different formats.
-- [ ] An answer-level test (code, tool calls) before any quantized model is published. Agreement with the base model does
-  not say whether an answer is right.
+- [ ] The answer-level test ([`tt-serve-answers`](../../crates/tt-serve/README.md#whether-its-answers-are-right): code, tool
+  calls) for each model before a mix of it is published. Agreement with the base model does not say whether an answer is right.
 
 ### Packed tiles on disk
 

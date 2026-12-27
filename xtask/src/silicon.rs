@@ -233,14 +233,20 @@ const LONG: &[(&str, u64)] = &[
         "step398_glimmer::the_first_layers_on_one_card_are_burn_flex_s",
         240,
     ),
+    // One layer sixteen times over 128 tokens, on burn-flex and on one card: not yet timed.
+    (
+        "step398_glimmer::a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host",
+        600,
+    ),
     // Two loads and builds of four layers' traces, one card.
     (
         "step398_glimmer::a_chunk_s_streamed_products_keep_every_logit",
         1200,
     ),
+    // 102 s to 496 s, by how busy the host is; ended at 360 s while still at work (`1798405331`).
     (
         "step398_glimmer::four_layers_on_two_cards_are_burn_flex_s",
-        360,
+        1200,
     ),
     // Three passes of burn-flex over 4,803 tokens: not yet timed.
     (
@@ -252,9 +258,11 @@ const LONG: &[(&str, u64)] = &[
         "step398_glimmer::a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards",
         1200,
     ),
+    // The reference alone is some 12 minutes on the host; 1,345 s of a mix whose blocks were not yet
+    // timed (`1798377544`), and its limit must not end a run with both cards at work.
     (
         "step398_glimmer::four_sequences_on_two_cards_agree_with_transformers",
-        1400,
+        3600,
     ),
     ("silicon_bench_models::qwen4_pipeline_generation_on_cards", 3600),
     // Two cards: Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
@@ -799,6 +807,8 @@ pub const SMOKE: &[&str] = &[
     "step397_attention_bounded::",
     // Muse Glimmer 1.5: its first layers against burn-flex, both halves on one card.
     "step398_glimmer::the_first_layers_on_one_card",
+    // What its matrices cost in BFP4 and BFP2, as `tt-quant solve` measures it, against burn-flex.
+    "step398_glimmer::a_matrix_in_fewer",
     // Its traced chunk with the products streaming their weights and without: the same logits.
     "step398_glimmer::a_chunk_s_streamed",
     "step399_sum_norm_add::",

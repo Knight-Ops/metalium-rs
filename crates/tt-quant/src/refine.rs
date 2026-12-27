@@ -25,7 +25,7 @@ use crate::bank::tensor;
 use crate::calibrate::Sequence;
 use crate::gptq::{Factor, DAMP};
 use crate::linalg::{add_cross_moment, add_second_moment, product};
-use crate::stages::{strayed, Matrix, Stages};
+use crate::stages::{strayed, Matrix, Whole};
 use crate::tune::tune;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -90,7 +90,7 @@ fn values(t: Hidden) -> Vec<f32> {
     t.into_data().to_vec::<f32>().expect("F32 activations")
 }
 
-impl<M: Stages> Products<M> for Host<M> {
+impl<M: Whole> Products<M> for Host<M> {
     fn load(&mut self, index: usize, original: Option<&M>, refined: &M) -> Result<(), String> {
         let original = match (original, self.models.take()) {
             (Some(m), _) => m.clone(),
@@ -168,7 +168,7 @@ impl<M: Stages> Products<M> for Host<M> {
 
 /// `model` with every matrix in the format `formats` gives its stored matrix, calibrated on
 /// `sequences`, its large products computed by `products`.
-pub fn refine<M: Stages>(
+pub fn refine<M: Whole>(
     model: &M,
     sequences: &[Sequence],
     formats: &BTreeMap<String, BfpFormat>,
@@ -249,6 +249,7 @@ pub fn refine<M: Stages>(
 mod tests {
     use super::*;
     use crate::bank::plan_format;
+    use crate::stages::Stages;
     use burn_flex::FlexDevice;
     use tt_models::llama::{Llama, LlamaConfig};
     use tt_models::quant::bfp_round_trip;

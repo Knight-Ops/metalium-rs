@@ -44,6 +44,9 @@ OPTIONS:
                        cards; inkling 8; qwen4 64,256,1024, and 1024 alone past a
                        context of 24k, where the others may not fit; glimmer 128,960)
   --experts <format>   inkling's experts: bfp8 (the default, two cards) or bfp4
+  --quantized <dir>    muse-glimmer's matrices in fewer bits, as `tt-quant export` wrote them there: less
+                       memory and a faster token for some accuracy, which is said at the start
+                       (default: BFP8 throughout)
   --slots <n>          requests decoded at once, each with the whole context (muse-glimmer: 4;
                        qwen4: 1, or more where the cards' memory holds a context each and one
                        more; the other models serve one at a time)
@@ -121,6 +124,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut max_len = None;
     let mut chunks = None;
     let mut experts = Format::Bfp8;
+    let mut quantized = None;
     let mut slots = None;
     let (mut keep, mut keep_host) = (None, None);
     let mut guess = Guess::Default;
@@ -166,6 +170,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     v => return Err(format!("--experts {v}: bfp8 or bfp4")),
                 }
             }
+            "--quantized" => quantized = Some(PathBuf::from(value()?)),
             "--slots" => {
                 let v = value()?;
                 slots = Some(v.parse().map_err(|_| format!("--slots {v}: a count"))?);
@@ -257,6 +262,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         max_len: asked,
         chunks,
         experts,
+        quantized,
         slots: slots.unwrap_or(model.default_slots()),
         policy,
         keep,
@@ -349,6 +355,17 @@ fn run(args: Args) -> Result<(), Failed> {
         args.config.layout,
         args.config.max_len
     );
+    if let Some(q) = args.config.quantized()? {
+        let goal = q.goal.unwrap_or_else(|| "no goal recorded".into());
+        let kept = q.kept.map_or_else(String::new, |k| {
+            format!(
+                "; on text it was not made with, its likeliest token is the original's {:.1}% of the time, PCC {:.4}",
+                100.0 * k.top1,
+                k.pcc
+            )
+        });
+        eprintln!("tt-serve: with matrices in fewer bits ({goal}{kept})");
+    }
     let stop = Stop::on_signals(args.grace)?;
     // Before the minutes of loading: an address in use is found now, and clients are told to wait.
     let open = open(args.bind, stop.clone(), model.name())?;
