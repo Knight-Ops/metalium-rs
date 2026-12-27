@@ -5339,6 +5339,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tt-quant"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "burn-flex",
+ "burn-tt",
+ "gemm",
+ "memmap2",
+ "rayon",
+ "safetensors 0.7.0",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tt-isa",
+ "tt-layout",
+ "tt-models",
+]
+
+[[package]]
 name = "tt-serve"
 version = "0.1.0"
 dependencies = [
@@ -5388,6 +5407,7 @@ dependencies = [
  "tt-layout",
  "tt-mnist",
  "tt-models",
+ "tt-quant",
  "tt-serve",
  "tt-ttsim",
 ]

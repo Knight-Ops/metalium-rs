@@ -16,6 +16,7 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
 - `burn-tt`: native Burn storage, operation routing, fusers and device server threads.
 - Dev-only: `tt-tests` (cross-crate gates and benches), `burn-tt-conformance` (Burn's own tests against `burn-tt`),
   `tt-models` (pretrained models), `tt-serve` (OpenAI-compatible server), `tt-dummy` (plans traces without a card),
+  `tt-quant` (offline quantization to BFP8, BFP4 and BFP2),
   `tt-ttsim`, `tt-ttsim-sys`, `xtask`. `tt-mnist` (training) ships.
 
 Crates live under `crates/`; each has a README. Classify a new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or

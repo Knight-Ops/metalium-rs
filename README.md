@@ -70,6 +70,7 @@ Never run silicon tests with plain `cargo test`. Details: [test tiers](docs/lear
 | [`tt-models`](crates/tt-models/README.md) | no | Pretrained models, one README each |
 | [`tt-serve`](crates/tt-serve/README.md) | no | HTTP server for the language models |
 | [`tt-dummy`](crates/tt-dummy/README.md) | no | Builds a model's traces without a card (`cargo xtask plan`) |
+| [`tt-quant`](crates/tt-quant/README.md) | no | Quantizes a model's weights to BFP8, BFP4 and BFP2 offline |
 | [`tt-tests`](crates/tt-tests/README.md) | no | Cross-crate gates and benchmarks |
 | [`burn-tt-conformance`](crates/burn-tt-conformance/README.md) | no | Burn's backend tests, with the expected failures |
 | [`tt-ttsim`](crates/tt-ttsim/README.md), [`tt-ttsim-sys`](crates/tt-ttsim-sys/README.md) | no | The simulator's `Transport` and binding |
