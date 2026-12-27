@@ -170,7 +170,9 @@ is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`). Two cards, 
 - Two cards only. The weights are 30.9 GB in BFP8.
 - 0.59 GB of GDDR a card is left at 262,144 positions and four slots, 16 MB on the fullest channel; without guesses
   about 3.5 GB. A longer context means fewer slots.
-- Agreement with the base model is measured on short prompts. Past the window, four layers are held to burn-flex; at
-  262,028 tokens only recalled facts are checked.
+- Agreement with the base model is measured up to 32,736 tokens: over the last 96, a step each, top-1 97.9%, top-5 100%,
+  PCC 0.9997, no worse than after the text's last 1,920 tokens alone (`silicon_glimmer_agreement`, `1798154124`, before
+  the drafter and the later speed work). Past the window, four layers are held to burn-flex; at 262,028 tokens only
+  recalled facts are checked. The reference is the F32 model on the host, some 5 hours for those tokens.
 - The weights are read to their end even when the server is stopped while loading them.
 - Open work: [roadmap](../../../../docs/plans/roadmap.md).
