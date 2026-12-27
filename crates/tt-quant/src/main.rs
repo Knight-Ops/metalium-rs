@@ -21,7 +21,7 @@ use tt_quant::checkpoint;
 use tt_quant::glimmer::{calibrator, costs, scores, Streamed};
 use tt_quant::moments::{Index, Moments};
 use tt_quant::refine::{refine, Host, Options};
-use tt_quant::solve::{frontier, sensitivity, Mix, Unit};
+use tt_quant::solve::{frontier, sensitivity, stored, Mix, Unit};
 use tt_quant::stages::{Matrix, Stages, Whole};
 
 const USAGE: &str = "\
@@ -43,7 +43,8 @@ tt-quant solve --data DIR [--bank DIR] [--held-out N] [--text N]
     What each stored matrix costs in BFP4 and BFP2 over N calibration sequences (default 8; kept in
     BANK/sensitivity.json), and mixes from all BFP8 to all BFP2 scored as bench does.
     --model muse-glimmer-1.5: on both cards (under /mnt/nvme/tt-lock.sh all), against the model held in
-    BFP8, a mix by its KL divergence alone. Stopped, it goes on from the last matrix kept.
+    BFP8, a mix by its KL divergence alone. --minutes: stop after the first matrix past so many, for
+    another call to go on from there: a card in use must not be interrupted.
 tt-quant export --data DIR --out DIR --max-kl X | --target-gb X [--bank DIR]
     The smallest mix solve predicts under X nats, or the best that fits X GB, as a checkpoint
     and its quant_manifest.json. --model muse-glimmer-1.5: the BFP4 and BFP2 matrices alone, to be read
@@ -78,6 +79,7 @@ struct Args {
     fold: Option<usize>,
     out: Option<PathBuf>,
     formats: Vec<BfpFormat>,
+    minutes: Option<f64>,
     max_kl: Option<f64>,
     target_gb: Option<f64>,
 }
@@ -104,6 +106,7 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
         fold: None,
         out: None,
         formats: FORMATS.to_vec(),
+        minutes: None,
         max_kl: None,
         target_gb: None,
     };
@@ -141,6 +144,7 @@ fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, String> {
                 let formats: Option<Vec<_>> = value.split(',').map(named).collect();
                 a.formats = formats.ok_or(bad("no such format".into()))?;
             }
+            "--minutes" => a.minutes = Some(number()?),
             "--max-kl" => a.max_kl = Some(number()?),
             "--target-gb" => a.target_gb = Some(number()?),
             _ => return Err(format!("no option {flag}\n\n{USAGE}")),
@@ -450,6 +454,8 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
         );
         let model = &mut model;
         let (on, at) = (&*text, rows(&text));
+        let started = std::time::Instant::now();
+        let all = stored(&matrices).len();
         let units = costs(
             model,
             &base,
@@ -461,7 +467,15 @@ fn solve_on_cards(a: &Args) -> Result<(), String> {
             kept,
             |u| {
                 let kept = serde_json::to_vec_pretty(u).map_err(|e| e.to_string())?;
-                std::fs::write(&path, kept).map_err(|e| e.to_string())
+                std::fs::write(&path, kept).map_err(|e| e.to_string())?;
+                let spent = started.elapsed().as_secs_f64() / 60.0;
+                match a.minutes {
+                    Some(most) if spent > most && u.len() < all => Err(format!(
+                        "stopped at {} of {all} matrices after {spent:.0} minutes: run it again",
+                        u.len()
+                    )),
+                    _ => Ok(()),
+                }
             },
         )?;
         let mixes = frontier(&units);
