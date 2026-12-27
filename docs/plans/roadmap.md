@@ -24,7 +24,7 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 
 In execution order:
 
-1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`, `#194`),
+1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`),
    the `#266` multicast hang (unblocking `#268` and Glimmer drafting) and `profile` firmware headroom.
 2. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
    ([`tt-quant`](../../crates/tt-quant/README.md)), on SmolLM2, then Glimmer and Qwen4.

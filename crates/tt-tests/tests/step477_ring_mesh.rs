@@ -12,7 +12,9 @@
 //! * refused by name: a move between cards that are not neighbours, a group out of order, tensors
 //!   of the wrong shape, an exchange that leaves a capture's cards, a card in two replays at once;
 //! * negative controls: with one card's receivers parked only the parts that reach or pass it are
-//!   missing, reported and not hung.
+//!   missing, reported and not hung;
+//! * a record out of sequence from a card's second neighbour cancels the waits of the unit that
+//!   faces that neighbour, and of no other, and is named.
 
 #![cfg(not(feature = "silicon"))]
 // `c` names a card: it indexes the mesh and each card's tensors alike.
@@ -461,6 +463,67 @@ fn a_card_that_receives_nothing_is_reported_not_hung() {
             let got = mesh.card(to).download(&t[0]).unwrap();
             assert_eq!(bits(&got), bits(&data[from]), "card {from} to card {to}");
         }
+    });
+}
+
+/// An E1 names the unit that waits for its neighbour, not the card's first
+/// (`Mover::set_abort_tile`).
+#[test]
+fn a_record_out_of_sequence_cancels_the_unit_that_faces_its_sender() {
+    use tt_device::tlb::WindowKind;
+    use tt_isa::eth::mover::{self, queue, ring, ANOMALY_ABORT};
+    with_ring(2, |mesh| {
+        let data: Vec<Vec<f32>> = (0..N).map(|c| fractions(60 + c as u64, 64)).collect();
+        let x: Vec<DramTensor> = (0..N)
+            .map(|c| mesh.card(c).upload(&data[c], 1, 64).unwrap())
+            .collect();
+        let moves: [(usize, usize, &[&DramTensor]); 2] = [(0, 1, &[&x[0]]), (2, 1, &[&x[2]])];
+        let got = mesh.moved(&moves).unwrap();
+        mesh.sync().unwrap();
+        for (i, from) in [(0, 0), (1, 2)] {
+            let got = mesh.card(1).download(&got[i][0]).unwrap();
+            assert_eq!(bits(&got), bits(&data[from]), "card {from} to card 1");
+        }
+        // The second link of cards 1 and 2 carries card 2's sends.
+        let link = topology().links(1)[1];
+        let received = {
+            let d = mesh.card(1).device();
+            let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+            let n = d.read32(&w, link.a.coord(), mover::RECEIVED).unwrap();
+            d.free_window(w);
+            n
+        };
+        // One number past the next, whole, in the next one's place.
+        let bad = received.wrapping_add(2);
+        let record = [bad, 80, queue::VECTORED, 1, 64, 0, 0, bad];
+        let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let place = ring::RX_RECORDS + u64::from(received % 4) * ring::RECORD_BYTES;
+        let d = mesh.card(2).device();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let stage = mover::TX_STAGE + 0x1000;
+        d.eth_write_fenced(&w, link.b, stage, &bytes).unwrap();
+        d.eth_tt_link_write(&w, link.b, stage, place, bytes.len())
+            .unwrap()
+            .unwrap();
+        d.tick(300_000);
+        d.free_window(w);
+        let e = mesh.moved(&moves[1..]).and_then(|_| mesh.sync());
+        let why = match e {
+            Err(tt_kernels::mesh::MeshError::Anomaly { card: 1, why }) => why,
+            other => panic!("an anomaly not named: {other:?}"),
+        };
+        assert!(
+            why.contains("receiver on card 1 stopped with code 11 (RECORD_SEQ)")
+                && why.contains("its unit 1's waits cancelled")
+                && !why.contains("unit 0"),
+            "{why}"
+        );
+        let tiles = mesh.card(1).tiles();
+        let d = mesh.card(1).device();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let aborts = [0, 1].map(|u| d.read32(&w, tiles[u], tt_isa::dataflow::ABORT).unwrap());
+        d.free_window(w);
+        assert_eq!(aborts, [0, ANOMALY_ABORT]);
     });
 }
 

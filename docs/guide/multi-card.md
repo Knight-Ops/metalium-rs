@@ -251,7 +251,21 @@ and a transfer is read while others are on the wire or being written.
   0's writes.
 - Four slots of 64 KiB. Smaller ones lengthen the list, and a list past the descriptor region is streamed by the host,
   which cost Muse Glimmer's drafting round 4.5 ms when it happened.
-- The host sets the first transfer's number (`queue::ISSUED`, `mover::RECEIVED`); slots follow from the number.
+- The host sets the number the first transfer follows (`mover::SENT`, `mover::RECEIVED`, both counts acknowledged);
+  slots follow from the number. The doorbell, `LIMIT` and `ISSUED` count transfers from 0.
+
+**Every session numbers its transfers from a random start** (`Mover::start_seq`), and an end takes only what is next in
+sequence. So a record or acknowledgement an earlier session left on the wire, or one from an end that lost step, is
+stopped and never taken for data.
+
+- A receiver takes the next transfer's record. Its place empty, half written, or still holding the record a lap before
+  is idle.
+- A sender takes counts that only rise, never pass what it sent, and never have more written out than landed.
+- Anything else is an anomaly (`RECORD_SEQ`, `ACK_SEQ`): E1 writes `ANOMALY_ABORT` into the abort word of its card's
+  unit that faces the neighbour (unit 0 on a pair), which ends that unit's exchange waits at once, and stops.
+  `Mesh::sync` names it (`MeshError::Anomaly`).
+- Host-posted sends and a queue without a window follow the same rules on `mover::INBOX` and `mover::ACK`, their numbers
+  skipping 0. Ring mode checks a record's page only.
 
 ### Two cards, or a ring
 
@@ -332,6 +346,7 @@ duplicate. The command checks all four ends and resets again if one is out of st
 | `N of 2 links ... up after 10 s` | base firmware reports a link down | `card-reset` |
 | `MeshError::LinkProof` when a mesh opens | a payload or its acknowledgement did not cross within 250 ms; the message names the link and direction | `card-reset` |
 | `the E1 mover gave up with code N (NAME)` | a bounded wait in E1 ended: `NOC`, `NOC_CMD` (a request not completed or not taken), `LINK` (TX queue busy), `NOC_INHERITED` (left by an earlier image) | `card-reset` before any other Ethernet use |
+| `MeshError::Anomaly`, then `Stopped` | an E1 stopped on a record or acknowledgement out of sequence; the message has the end, the number expected and the one that came | open a new mesh; if it comes again, `card-reset` |
 | a time-out whose wait names `credit 7` (`ARRIVED`) | the other card's data did not arrive | read the `Mesh::diagnose` text printed with it: each card's counts and the four ends |
 | `MeshError::Stream`, then `Stopped` | the host stopped refilling a streamed list for 10 s; both cards' waits were cancelled | open a new mesh; every later use of this one is refused |
 | `tensor parallelism: ... not by <op>` | the op has no form for that split | add one, or leave the buffer replicated |
@@ -341,6 +356,9 @@ wedge both cards' uploads until a reset.
 
 ## Limits
 
+- An `ACK_SEQ` stops a sender, and its E1 cannot abort the other card: that card's exchange waits out its deadline before
+  it is named. An abort written while no exchange waits is cleared by the unit's next paired packet; the next exchange is
+  then named from the stopped E1, after its deadline too.
 - Column- and row-split weights take at most **32 rows** of `A`, so a dense tensor-parallel model prefills in chunks of
   32. Grouped products over dealt experts do not have this limit.
 - A cache placed by heads can be read only by RoPE, its row writes and attention: no download, slice, block write

@@ -102,6 +102,16 @@ pub enum MeshError {
         failed: Vec<String>,
         ends: String,
     },
+    /// Card `card`'s sync failed and an E1 of the mesh had stopped on a record
+    /// or an acknowledgement out of sequence rather than take it
+    /// (`mover::error::RECORD_SEQ`, `ACK_SEQ`): usually card `card`'s own,
+    /// which cancelled its exchange waits (`mover::ANOMALY_ABORT` in the abort
+    /// word of the unit that faces the neighbour). `why` names the E1, its code and the numbers. The mesh's senders are not usable after it
+    /// ([`MeshError::Stopped`]).
+    Anomaly {
+        card: usize,
+        why: String,
+    },
 }
 
 /// How long [`Mesh::new`] waits for every link's round trip on silicon: a
@@ -146,6 +156,11 @@ impl std::fmt::Display for MeshError {
                     4 => "four".to_string(),
                     n => n.to_string(),
                 }
+            ),
+            MeshError::Anomaly { card, why } => write!(
+                f,
+                "card {card}'s exchanges were cancelled by its E1 ({why}): open a new mesh \
+                 (Mesh::new) to exchange again"
             ),
         }
     }
@@ -206,6 +221,11 @@ impl Lane {
 
     fn dir(&self) -> Dir {
         dir(self.from, self.to)
+    }
+
+    /// Its first transfer's number less one ([`Mover::start_seq`]).
+    fn start_seq(&self) -> u32 {
+        self.mover.start_seq(self.dir())
     }
 
     fn doorbell(&self) -> Doorbell {
@@ -364,6 +384,11 @@ pub enum ProofFault {
     /// Link `n`'s landing buffer checked against a payload other than the one
     /// sent: a stale payload accepted in place of the proof's.
     Stale(usize),
+    /// Before link `n`'s proof is posted, a whole record out of sequence
+    /// (one number ahead of the next) TT-link-written from its sending tile
+    /// into the receiver's inbox, as an earlier session's would land: the
+    /// receiving E1 stops (`mover::error::RECORD_SEQ`), and the proof names it.
+    Anomaly(usize),
 }
 
 static PROBE_PROOF_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -376,6 +401,7 @@ pub fn probe_link_proof(fault: Option<ProofFault>) {
         Some(ProofFault::LoseData(n)) => 0x100 | n as u32,
         Some(ProofFault::LoseAck(n)) => 0x200 | n as u32,
         Some(ProofFault::Stale(n)) => 0x300 | n as u32,
+        Some(ProofFault::Anomaly(n)) => 0x400 | n as u32,
     };
     PROBE_PROOF_FAULT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -387,6 +413,7 @@ fn proof_fault() -> Option<ProofFault> {
         1 => Some(ProofFault::LoseData(n)),
         2 => Some(ProofFault::LoseAck(n)),
         3 => Some(ProofFault::Stale(n)),
+        4 => Some(ProofFault::Anomaly(n)),
         _ => None,
     }
 }
@@ -420,6 +447,8 @@ fn fresh_nonce(link: usize) -> [u8; LINK_PROOF_BYTES] {
 /// receiver (`mover` mailbox words).
 #[derive(Copy, Clone, Debug, Default)]
 struct ProofRead {
+    /// The proof's sequence number (what its post returned).
+    want: u32,
     sent: u32,
     acked: u32,
     sender_error: u32,
@@ -430,7 +459,7 @@ struct ProofRead {
 impl ProofRead {
     /// The proof's record went, arrived and was acknowledged.
     fn done(&self) -> bool {
-        self.sent != 0 && self.acked == self.sent && self.received == self.sent
+        self.sent == self.want && self.acked == self.want && self.received == self.want
     }
 }
 
@@ -773,6 +802,10 @@ impl<T: Transport> Mesh<T> {
         let begun = std::time::Instant::now();
         let n = self.lanes.len();
         let nonces: Vec<_> = (0..n).map(fresh_nonce).collect();
+        if let Some(ProofFault::Anomaly(l)) = fault {
+            self.forge_record(l)?;
+        }
+        let mut want = Vec::with_capacity(n);
         if let Some(ProofFault::LoseData(n)) = fault {
             let r = self.lanes[n].to;
             let end = self.lanes[n].end_on(r);
@@ -787,14 +820,14 @@ impl<T: Transport> Mesh<T> {
             let (c, m) = (&mut self.cards[lane.from], &mut lane.mover);
             let d = c.session.device();
             m.stage(d, &c.window, dir, nonce)?;
-            m.post(
+            want.push(m.post(
                 d,
                 &c.window,
                 dir,
                 Source::Staged,
                 Dest::Landed,
                 LINK_PROOF_BYTES as u32,
-            )?;
+            )?);
         }
         let simulated = self.cards[0].session.device().transport().is_simulated();
         let started = std::time::Instant::now();
@@ -803,21 +836,24 @@ impl<T: Transport> Mesh<T> {
         // When the host first saw each link's round trip done.
         let mut passed: Vec<Option<std::time::Duration>> = vec![None; n];
         let reads = loop {
-            let reads: Vec<_> = (0..n).map(|l| self.proof_read(l)).collect::<Result<_>>()?;
+            let reads = want.iter().enumerate();
+            let reads = reads.map(|(l, &want)| self.proof_read(l, want));
+            let reads: Vec<_> = reads.collect::<Result<_>>()?;
             for (p, r) in passed.iter_mut().zip(&reads) {
                 if p.is_none() && r.done() {
                     *p = Some(begun.elapsed());
                 }
             }
             if let Some(ProofFault::LoseAck(n)) = fault {
-                if !ack_lost && reads[n].sent != 0 && reads[n].received == reads[n].sent {
+                if !ack_lost && reads[n].received == want[n] {
                     ack_lost = true;
                     let from = self.lanes[n].from;
                     let end = self.lanes[n].end_on(from);
+                    let before = self.lanes[n].start_seq();
                     let c = &mut self.cards[from];
                     let d = c.session.device();
                     d.park_e1(&c.window, end).map_err(LinkError::from)?;
-                    d.write32(&c.window, end.coord(), tt_isa::eth::mover::ACKED, 0)
+                    d.write32(&c.window, end.coord(), tt_isa::eth::mover::ACKED, before)
                         .map_err(LinkError::from)?;
                     let _ = d
                         .read32(&c.window, end.coord(), tt_isa::eth::mover::ACKED)
@@ -857,12 +893,13 @@ impl<T: Transport> Mesh<T> {
                 } else {
                     (y, r.receiver_error)
                 };
+                let numbers = self.anomaly_numbers(s, card, code);
                 failed.push(format!(
                     "link {s}, card {x} -> card {y}: card {card}'s E1 mover gave up with code \
-                     {code} ({})",
+                     {code} ({}){numbers}",
                     tt_isa::eth::mover::error::name(code)
                 ));
-            } else if r.sent == 0 {
+            } else if r.sent != r.want {
                 failed.push(format!(
                     "link {s}, card {x} -> card {y}: card {x}'s E1 sent nothing within {bound}"
                 ));
@@ -905,6 +942,15 @@ impl<T: Transport> Mesh<T> {
         }
         let proofs = nonces.into_iter().map(|nonce| LinkProof { nonce });
         self.proofs = proofs.collect();
+        // From here an E1 that takes a record or acknowledgement out of sequence cancels its
+        // card's exchange waits, at the unit that faces its neighbour (`mover::ABORT_TILE`),
+        // rather than stop unseen.
+        for lane in &self.lanes {
+            for (card, unit) in [(lane.from, lane.bell), (lane.to, lane.arrived)] {
+                let (c, end) = (&mut self.cards[card], lane.end_on(card));
+                Mover::set_abort_tile(c.session.device(), &c.window, end, Some(unit))?;
+            }
+        }
         // The proof's cost, one line a mesh (host clock: staging and posting every send, then
         // polling until every round trip is seen done).
         let ms = |d: &Option<std::time::Duration>| d.unwrap_or_default().as_secs_f64() * 1e3;
@@ -920,14 +966,54 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// Link `s`'s proof as it stands: its sender's `SENT`, `ACKED`
+    /// [`ProofFault::Anomaly`]: a whole record one number past the next
+    /// TT-link-written from lane `l`'s sending tile (its E1 idle, the proof not
+    /// yet posted) into the receiver's inbox.
+    fn forge_record(&mut self, l: usize) -> Result<()> {
+        use tt_isa::eth::mover;
+        let lane = &self.lanes[l];
+        let bad = mover::seq_advance(lane.start_seq(), 2);
+        let record = [bad, 16, mover::NO_TILE, 0, 0, 0, 0, bad];
+        let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let tx = lane.end_on(lane.from);
+        let c = &mut self.cards[lane.from];
+        let d = c.session.device();
+        let at = mover::TX_STAGE + 0x1000;
+        d.eth_write_fenced(&c.window, tx, at, &bytes)
+            .map_err(LinkError::from)?;
+        d.eth_tt_link_write(&c.window, tx, at, mover::INBOX, bytes.len())
+            .map_err(LinkError::from)?
+            .map_err(|_| LinkError::Invalid("the forged record's TT-link write was not latched"))?;
+        Ok(())
+    }
+
+    /// `, expected E, got G` for a sequence anomaly's code at lane `l`'s end on
+    /// `card` (`mover::queue::ANOMALY_PREV` / `ANOMALY_OLD`); empty otherwise.
+    fn anomaly_numbers(&mut self, l: usize, card: usize, code: u32) -> String {
+        use tt_isa::eth::mover;
+        if code != mover::error::RECORD_SEQ && code != mover::error::ACK_SEQ {
+            return String::new();
+        }
+        let end = self.lanes[l].end_on(card);
+        let c = &mut self.cards[card];
+        let d = c.session.device();
+        match Mover::state(d, &c.window, end) {
+            Ok(st) => format!(", expected {:#x}, got {:#x}", st.anomaly[0], st.anomaly[1]),
+            Err(e) => format!(" (its numbers not read: {e})"),
+        }
+    }
+
+    /// Link `s`'s proof, numbered `want`, as it stands: its sender's `SENT`, `ACKED`
     /// and error, its receiver's `RECEIVED` and error.
-    fn proof_read(&mut self, s: usize) -> Result<ProofRead> {
+    fn proof_read(&mut self, s: usize, want: u32) -> Result<ProofRead> {
         use tt_isa::eth::mover;
         let lane = &self.lanes[s];
         let (from, to) = (lane.from, lane.to);
         let (tx, rx) = (lane.end_on(from), lane.end_on(to));
-        let mut r = ProofRead::default();
+        let mut r = ProofRead {
+            want,
+            ..ProofRead::default()
+        };
         {
             let c = &mut self.cards[from];
             let d = c.session.device();
@@ -2114,7 +2200,9 @@ where
         };
         Ok(MeteredReplay {
             exchanges: t.exchanges().to_vec(),
-            first_seq: before.iter().map(|n| n.wrapping_add(1)).collect(),
+            first_seq: (self.lanes.iter().zip(&before))
+                .map(|(l, n)| l.start_seq().wrapping_add(*n).wrapping_add(1))
+                .collect(),
             sent: (after.iter().zip(&before))
                 .map(|(a, b)| a.wrapping_sub(*b))
                 .collect(),
@@ -2430,10 +2518,62 @@ impl<T: Transport> Mesh<T> {
 
     /// Wait for every card's ops and every sender.
     pub fn sync(&mut self) -> Result<()> {
-        for (c, card) in self.cards.iter_mut().enumerate() {
-            card.session.sync().map_err(on(c))?;
+        for c in 0..self.len() {
+            if let Err(error) = self.cards[c].session.sync() {
+                return Err(self.named(c, error));
+            }
         }
         self.settle()
+    }
+
+    /// Card `c`'s failed sync, as a [`MeshError::Anomaly`] if an E1 of the mesh stopped on a
+    /// record or acknowledgement out of sequence -- the abort word of a unit that faces a
+    /// neighbour holds `mover::ANOMALY_ABORT` (only an E1 writes it), or an end's `ERROR` is
+    /// `RECORD_SEQ` or `ACK_SEQ` (an abort a later packet cleared, or another card's E1, which
+    /// cannot write this card's word) -- and the mesh then stopped; else as it came. Read on a
+    /// failure's path only.
+    fn named(&mut self, c: usize, error: TensorError) -> MeshError {
+        use tt_isa::eth::mover;
+        let card = &mut self.cards[c];
+        let mut aborted = Vec::new();
+        for (p, &unit) in card.words.iter().enumerate() {
+            let d = card.session.device();
+            let word = d.read32(&card.window, unit, tt_isa::dataflow::ABORT);
+            if word.ok() == Some(mover::ANOMALY_ABORT) {
+                aborted.push(format!("its unit {p}'s waits cancelled (ANOMALY_ABORT)"));
+            }
+        }
+        let mut stopped = Vec::new();
+        for (l, lane) in self.lanes.iter().enumerate() {
+            for card in [lane.from, lane.to] {
+                let k = &mut self.cards[card];
+                let end = lane.end_on(card);
+                let Ok(st) = Mover::state(k.session.device(), &k.window, end) else {
+                    continue;
+                };
+                if st.error == mover::error::RECORD_SEQ || st.error == mover::error::ACK_SEQ {
+                    stopped.push(format!(
+                        "link {l}'s {} on card {card} stopped with code {} ({}), expected \
+                         {:#x}, got {:#x}",
+                        lane.role(card),
+                        st.error,
+                        mover::error::name(st.error),
+                        st.anomaly[0],
+                        st.anomaly[1]
+                    ));
+                }
+            }
+        }
+        if aborted.is_empty() && stopped.is_empty() {
+            return on(c)(error);
+        }
+        let abort = match aborted.is_empty() {
+            false => aborted.join(", "),
+            true => "none of its units aborted".into(),
+        };
+        let why = format!("{}; {abort}; its sync: {error}", stopped.join("; "));
+        self.stopped = Some(format!("card {c}'s E1 anomaly: {why}"));
+        MeshError::Anomaly { card: c, why }
     }
 }
 

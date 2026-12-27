@@ -484,6 +484,47 @@ fn signal(me: Nic, word: u32, addr: u32) {
     wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
 }
 
+/// A negative control's image: an anomaly taken as the image before the
+/// checks took it ([`mover::PROBE_LEGACY_ACCEPT`]). Read on that path only.
+#[cold]
+fn legacy() -> bool {
+    rd(mover::PROBE_LEGACY_ACCEPT) != 0
+}
+
+/// A record or acknowledgement out of sequence (`code`): counted
+/// ([`queue::ANOMALIES`]) and its `[expected, got]` written over whatever
+/// signal anomaly the words held (this one stops E1: it is the last), then this card's
+/// waits cancelled -- [`mover::ANOMALY_ABORT`] written once into the
+/// `dataflow::ABORT` word of the tile the host named ([`mover::ABORT_TILE`]),
+/// if it named one -- and E1 stops with `code` in `ERROR`. Nothing it carried
+/// is forwarded or taken.
+#[cold]
+#[inline(never)]
+fn anomaly(me: Nic, code: u32, expected: u32, got: u32) -> ! {
+    wr(queue::ANOMALY_PREV, expected);
+    wr(queue::ANOMALY_OLD, got);
+    wr(queue::ANOMALIES, rd(queue::ANOMALIES).wrapping_add(1));
+    let tile = rd(mover::ABORT_TILE);
+    if tile & mover::SIGNAL_VALID != 0 {
+        let at = tt_isa::dataflow::ABORT as u32;
+        let from = mover::ABORT_STAGE as u32 + (at & 15);
+        wr(u64::from(from), mover::ANOMALY_ABORT);
+        publish();
+        let cmd = Command::Write {
+            from_local: from,
+            to: Endpoint {
+                x: (tile & 0xFF) as u8,
+                y: ((tile >> 8) & 0xFF) as u8,
+                addr: at,
+            },
+            len: 4,
+        };
+        issue(me, &cmd, code);
+        drain(me);
+    }
+    fail(code)
+}
+
 fn receive(me: Nic, seq: u32) {
     trace(event::RECORD_SEEN, seq);
     let len = rd(mover::INBOX + 4);
@@ -1222,12 +1263,16 @@ struct Moving {
 /// receiver's (`seen`: records; `taken`: its data in L1; `issued`: every write asked for; `done`:
 /// written out) are transfer numbers. An end is one or the other, so the two share the slots.
 ///
+/// The numbers go on from the session's random start (`SENT`, the partner's `RECEIVED`). The queue's
+/// own words, its doorbell, bound and `ISSUED`, count transfers: number `zero + k` is the `k`th.
+///
 /// The NIU takes a request only once it has room for its data (~0.25 us for 16 KiB), so no step
 /// waits for it: one that finds it busy goes on with the queue and the acknowledgements
 /// ([`Window::ask`]). Small requests never find it busy, so a pass also stops after
 /// [`REQUESTS_A_PASS`] of them while another transfer is under way or the sender is owed a count.
 struct Window {
     depth: u32,
+    zero: u32,
     filled: u32,
     sent: u32,
     landed: u32,
@@ -1273,14 +1318,15 @@ impl Window {
         if depth == 0 {
             return None;
         }
-        // Either end goes on from the numbers the host left it: a session's need not begin at 1.
-        let (issued, received) = (rd(queue::ISSUED), rd(mover::RECEIVED));
+        let (sent, received) = (rd(mover::SENT), rd(mover::RECEIVED));
+        let issued = rd(queue::ISSUED);
         Some(Window {
             depth,
-            filled: issued,
-            sent: issued,
-            landed: issued,
-            acked: issued,
+            zero: sent.wrapping_sub(issued),
+            filled: sent,
+            sent,
+            landed: sent,
+            acked: sent,
             held: [Held::default(); queue::WINDOW_MAX as usize],
             moving: None,
             off: 0,
@@ -1297,8 +1343,10 @@ impl Window {
         })
     }
 
+    /// Transfer `n`'s place. A window's depth is a power of two (`queue::is_window`): a mask, for a
+    /// session's numbers are large and a remainder of a large number is slow.
     fn at(&self, n: u32) -> usize {
-        (n.wrapping_sub(1) % self.depth) as usize
+        (n.wrapping_sub(1) & (self.depth - 1)) as usize
     }
 
     fn record_at(&self, base: u64, n: u32) -> u64 {
@@ -1315,7 +1363,7 @@ impl Window {
         txq_idle();
     }
 
-    /// Whether the doorbell has rung for transfer `n`. A word in another tile is read without
+    /// Whether the doorbell has rung for the queue's `n`th transfer. A word in another tile is read without
     /// waiting for it: the transfers under way go on meanwhile.
     fn rung(&mut self, me: Nic, n: u32) -> bool {
         if reached(self.bell, n) {
@@ -1353,13 +1401,32 @@ impl Window {
         false
     }
 
+    /// The partner's two counts: written out, which frees landing slots, and landed, which frees
+    /// stages (TT-link reads them no more). Each only rises, never past what was sent, and no
+    /// transfer is written out before it landed: read in that order, a pair that came between the
+    /// reads holds to it too. Any other pair would free a slot in use: an anomaly.
+    fn acknowledged(&mut self, me: Nic, tracing: bool) {
+        let acked = rd(ring::TX_ACKED);
+        let landed = rd(ring::TX_ACKED + 4);
+        if acked == self.acked && landed == self.landed {
+            return;
+        }
+        let past = |n: u32| n.wrapping_sub(self.acked);
+        let in_order = past(acked) <= past(landed)
+            && past(landed) >= past(self.landed)
+            && past(landed) <= past(self.sent);
+        if !in_order && !legacy() {
+            let got = if acked != self.acked { acked } else { landed };
+            anomaly(me, mover::error::ACK_SEQ, self.landed, got);
+        }
+        stamps(tracing, event::ACK_SEEN, self.acked, acked);
+        self.acked = acked;
+        self.landed = landed;
+    }
+
     /// Ask for the reads of every transfer that may go and has a free slot, as the NIU takes them.
     fn fill(&mut self, me: Nic, tracing: bool) {
-        let acked = rd(ring::TX_ACKED);
-        if acked != self.acked {
-            stamps(tracing, event::ACK_SEEN, self.acked, acked);
-            self.acked = acked;
-        }
+        self.acknowledged(me, tracing);
         let len = rd(queue::LEN);
         if len == 0 {
             // The host loads a list while the end is idle, its doorbell perhaps another word: what
@@ -1368,21 +1435,19 @@ impl Window {
                 drain_id(me, txn(BELL_TXN));
                 self.bell_read = false;
             }
-            self.bell = self.filled;
+            self.bell = self.filled.wrapping_sub(self.zero);
             return;
         }
         if len > queue::MAX {
             fail(mover::error::LENGTH);
         }
-        // A stage is free once its transfer has landed: TT-link reads it no more.
-        self.landed = rd(ring::TX_ACKED + 4);
         loop {
             let n = self.filled.wrapping_add(1);
             if self.moving.is_none() {
-                let limit = rd(queue::LIMIT);
+                let (limit, count) = (rd(queue::LIMIT), n.wrapping_sub(self.zero));
                 if self.filled.wrapping_sub(self.landed) >= self.depth
-                    || (limit != 0 && !reached(limit, n))
-                    || !self.rung(me, n)
+                    || (limit != 0 && !reached(limit, count))
+                    || !self.rung(me, count)
                 {
                     return;
                 }
@@ -1398,7 +1463,8 @@ impl Window {
 
     /// Check transfer `n`'s entry, of a list of `len`, and make it the one whose reads are asked for.
     fn begin_read(&mut self, n: u32, len: u32) {
-        let t = entry(self.filled.wrapping_sub(rd(queue::BASE)) % len);
+        let count = self.filled.wrapping_sub(self.zero);
+        let t = entry(count.wrapping_sub(rd(queue::BASE)) % len);
         let (first, pieces, data) = (t.src.2, t.dst.2, t.len);
         let base = u64::from(rd(queue::PIECES_AT));
         let table = u64::from(pieces) * queue::PIECE_BYTES;
@@ -1508,7 +1574,7 @@ impl Window {
             self.sent = n;
             stamp(tracing, event::RECORD_SENT, n);
             wr(mover::SENT, n);
-            wr(queue::ISSUED, n);
+            wr(queue::ISSUED, n.wrapping_sub(self.zero));
             return true;
         }
         // Its landing slot, and its record's, are free once the partner has written them out.
@@ -1603,11 +1669,12 @@ impl Window {
             let n = self.seen.wrapping_add(1);
             let at = self.record_at(ring::RX_RECORDS, n);
             let (first, last) = (rd(at), rd(at + 28));
-            if first != last || first != n {
-                if first == last && first != 0 && reached(first, n) {
-                    fail(mover::error::RING_ORDER);
-                }
+            // Its place is empty, half written, or still the transfer's a lap before.
+            if (first == 0 && n != 0) || first != last || first == n.wrapping_sub(self.depth) {
                 break;
+            }
+            if first != n {
+                anomaly(me, mover::error::RECORD_SEQ, n, first);
             }
             self.seen = n;
             stamp(tracing, event::RECORD_SEEN, n);
@@ -1768,13 +1835,24 @@ pub extern "Rust" fn firmware_main() -> ! {
             send(me, seq, &descriptor());
             posted = seq;
         }
+        // A whole record (words 0 and 7 agree; a half-written one is not
+        // looked at): empty, idle (the last, again), the next, or an anomaly.
         let r = rd(mover::INBOX);
         if r != 0 && r != received && rd(mover::INBOX + 28) == r {
+            if r != mover::next_seq(received) && !legacy() {
+                anomaly(me, mover::error::RECORD_SEQ, mover::next_seq(received), r);
+            }
             receive(me, r);
             received = r;
         }
+        // An acknowledgement: empty, idle (the last), the send outstanding,
+        // or an anomaly.
         let ack = rd(mover::ACK);
-        if ack != rd(mover::ACKED) {
+        if ack != 0 && ack != rd(mover::ACKED) {
+            let sent = rd(mover::SENT);
+            if ack != sent && !legacy() {
+                anomaly(me, mover::error::ACK_SEQ, sent, ack);
+            }
             trace(event::ACK_SEEN, ack);
             wr(mover::ACKED, ack);
         }

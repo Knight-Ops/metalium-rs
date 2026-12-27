@@ -296,6 +296,7 @@ Tensor parallelism on the 1.7B unless named; what is built: [multi-card guide](.
 | E1 issuing its requests on NoC #0 | Requests that never completed in 3 of 3 stress runs; on NoC #1, 40 of 40 clean and no slower | Base firmware on E0 uses that NIU all the time | Never while base firmware runs. Kept as a probe's negative control | [operating notes](silicon-operating-notes.md) |
 | A row sent as strided face-row pieces through E1 | ~430 ns a piece: 111 us for 256 against 1.40-2.06 for one transfer of the bytes | Software cost a descriptor on each side | Under ~50 ns a piece. Otherwise pack a dense row and send it whole | `1795995944` |
 | The E1 ring reading six pages ahead, not four | 8 x 16 KiB 7.22 -> 7.65 us; 2,304 KiB ~176-179 -> 207.5 | Read-ahead does not bind the pull | `silicon_bench_eth_ring::e1_read_rate` shows reads waiting for IDs | 2026-11-29, cards 0 and 1 |
+| E1's window loop laid out together in its image (`.text.hot`) | 4 KiB 3.93 -> 3.70 us, but 6.1 MiB 193.7 -> 205.3 and 12.2 MiB 364 -> 389 | Large exchanges are what a model waits for. It did not change the 16 and 32 KiB rhythm either | A model bound by exchanges under 16 KiB | `1798345536`, `1798345605` against `1798345522`, `1798345619` |
 | Several producers on one E1 ring, and striped over both links | 19.08 GB/s with one, 11.16 with two, 6.43 with four; both links 16.53 | 128 KiB of slots hold two batches, so producers write together, then wait together | Twice the slots a producer (the idle direction's region) | `1795978440` |
 
 ## Hangs: causes ruled out

@@ -924,20 +924,23 @@ fn exchange_chain(
         Mover::state(a, wa, home.a).unwrap(),
         Mover::state(b, wb, home.b).unwrap(),
     );
-    for (who, st) in [("out sender", s_out), ("home sender", s_home)] {
+    // Each direction's sends number on from its session's random start (`Mover::start_seq`).
+    let (s0, s1) = (mo.start_seq(Dir::AToB), mh.start_seq(Dir::BToA));
+    let count = mover::seq_count;
+    for (who, st, s) in [("out sender", s_out, s0), ("home sender", s_home, s1)] {
         assert_eq!(
-            (st.error, st.issued, st.sent, st.acked),
+            (st.error, st.issued, count(s, st.sent), count(s, st.acked)),
             (0, n, n, n),
             "{len} B, {who}: {st:?}"
         );
     }
     let w = words(a, b);
-    for (who, st, word) in [
-        ("out receiver", r_out, w[1]),
-        ("home receiver", r_home, w[0]),
+    for (who, st, word, s) in [
+        ("out receiver", r_out, w[1], s0),
+        ("home receiver", r_home, w[0], s1),
     ] {
         assert_eq!(
-            (st.error, st.received, st.signalled),
+            (st.error, count(s, st.received), st.signalled),
             (0, n, n),
             "{len} B, {who}: {st:?}"
         );
@@ -1821,6 +1824,7 @@ fn a_windows_refusals_and_a_record_out_of_order() {
             r.iter().all(|r| matches!(r, Err(LinkError::Invalid(_)))),
             "{r:?}"
         );
+        let start = m.start_seq(Dir::AToB);
         m.ring(a, wa, Dir::AToB, 1).unwrap();
         m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 1)
             .unwrap();
@@ -1828,14 +1832,15 @@ fn a_windows_refusals_and_a_record_out_of_order() {
         // Transfer 6's record where transfer 2's belongs: the same slot, a lap ahead.
         let mut forged = [0u8; 32];
         for at in [0, 28] {
-            forged[at..at + 4].copy_from_slice(&6u32.to_le_bytes());
+            forged[at..at + 4].copy_from_slice(&(start + 6).to_le_bytes());
         }
-        let at = mover::ring::RX_RECORDS + mover::ring::RECORD_BYTES;
+        let slot = u64::from((start + 1) % 4);
+        let at = mover::ring::RX_RECORDS + slot * mover::ring::RECORD_BYTES;
         b.eth_write_fenced(wb, link(0).b, at, &forged).unwrap();
         a.tick(300_000);
         assert_eq!(
             b.read32(wb, link(0).b.coord(), mover::ERROR).unwrap(),
-            mover::error::RING_ORDER
+            mover::error::RECORD_SEQ
         );
     });
 }

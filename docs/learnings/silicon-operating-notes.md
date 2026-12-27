@@ -767,6 +767,9 @@ E0 and its L1 alone (`eth::FIRMWARE_L1`). Links here are X 3 and X 13. The trans
 - **A NIU accepts a read or write only as fast as it moves the data**: ~0.25 us for a request of 16 KiB. A core that polls
   for room before each request is stopped for the whole transfer (1-2 us for 64-128 KiB), and can do nothing else
   meanwhile. Issue while `CMD_CTRL` is clear, then come back. Small requests never find it busy, so cap them by count.
+- **TT-link accepts packets in order**: an RX queue drops one whose sequence number is not the next it expects
+  (`EthernetTxRx.md`, `PACKET_DROP_CNT`). It documents no order for their writes to L1, so a receiver trusts a record's
+  data only once `OUTSTANDING_WR_CNT` is 0 (`mover::LANDING_WAIT`).
 - **A posted host write races the RX queue.** A zero-fill still in flight overwrote the tail of an incoming transfer 57
   times in 480, and 0 in 480 once it was read back first (`eth_write_fenced`).
 - **A host write can erase a remote addition.** Set a credit or doorbell word before anything can add to it, fenced,
