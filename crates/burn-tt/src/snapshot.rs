@@ -12,7 +12,7 @@
 //! constant uploaded at its first use) are there, since the traces read them, but the model does not know
 //! of them, and uploads its own again if it runs such an op outside a trace.
 //!
-//! A pair whose traces exchange ([`PairTrace`]) is one build on both cards, in one file: both halves are put
+//! A group whose traces exchange ([`GroupTrace`]) is one build on all its cards, in one file: every part is put
 //! back or neither is.
 
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
 pub use tt_kernels::trace_snapshot::{on_by_default, prune};
 
-use crate::mesh_pair::{on_pair, PairPart, PairTrace};
+use crate::mesh_group::{on_group, GroupPart, GroupTrace};
 use crate::server::{self, BufferId, OutputKind};
 use crate::storage::StorageFormat;
 use crate::tensor::{Buffer, DramRef, TtTensor};
@@ -54,7 +54,7 @@ pub fn files(paths: &[std::path::PathBuf]) -> std::io::Result<String> {
     Ok(out)
 }
 
-/// Where a build begins on a device, or on the two of a pair whose traces exchange.
+/// Where a build begins on a device, or on the cards of a group whose traces exchange.
 #[derive(Debug)]
 pub struct Point {
     devices: Vec<TtDevice>,
@@ -71,14 +71,14 @@ pub struct Restored {
     /// The traces, by the names it was given.
     pub traces: HashMap<String, TracedInference>,
     /// Those of both cards.
-    pub pairs: HashMap<String, PairTrace>,
+    pub groups: HashMap<String, GroupTrace>,
 }
 
 /// A trace to keep.
 #[derive(Clone, Copy)]
 pub enum Trace<'a> {
     One(&'a TracedInference),
-    Pair(&'a PairTrace),
+    Group(&'a GroupTrace),
 }
 
 impl<'a> From<&'a TracedInference> for Trace<'a> {
@@ -87,15 +87,10 @@ impl<'a> From<&'a TracedInference> for Trace<'a> {
     }
 }
 
-impl<'a> From<&'a PairTrace> for Trace<'a> {
-    fn from(t: &'a PairTrace) -> Self {
-        Trace::Pair(t)
+impl<'a> From<&'a GroupTrace> for Trace<'a> {
+    fn from(t: &'a GroupTrace) -> Self {
+        Trace::Group(t)
     }
-}
-
-/// Both cards, where `devices` is two.
-fn pair_of(devices: &[TtDevice]) -> Option<[TtDevice; 2]> {
-    devices.try_into().ok()
 }
 
 /// The snapshots being written.
@@ -126,7 +121,7 @@ pub fn enabled() -> bool {
 }
 
 impl Point {
-    /// Where the build called `build` of the model `of` begins on `devices`, one card or a pair: `None` where
+    /// Where the build called `build` of the model `of` begins on `devices`, one card or a group: `None` where
     /// snapshots are off or these devices can hold none, which is said.
     pub fn here(devices: &[TtDevice], of: &Identity, build: &str) -> Option<Self> {
         if !enabled() {
@@ -143,10 +138,9 @@ impl Point {
             for &d in devices {
                 server::try_run(d, |_, ids| ids.healthy())??;
             }
-            match (pair_of(devices), devices) {
-                (Some(pair), _) => on_pair(pair, |p| p.snapshot_state()),
-                (None, &[d]) => server::try_run(d, |e, _| e.snapshot_state())?,
-                _ => Err(TtError::Device(format!("a build on {devices:?}"))),
+            match devices {
+                &[d] => server::try_run(d, |e, _| e.snapshot_state())?,
+                _ => on_group(devices, |g| g.snapshot_state()),
             }
         };
         match start() {
@@ -185,7 +179,7 @@ impl Point {
                 eprintln!(
                     "burn-tt: {} traces put back on {} from {}: {:.2} GB, read in {:.1} s, on the card \
                      {:.1} s later",
-                    restored.traces.len() + restored.pairs.len(),
+                    restored.traces.len() + restored.groups.len(),
                     on(&self.devices),
                     self.path().display(),
                     bytes as f64 / 1e9,
@@ -226,7 +220,7 @@ impl Point {
         for _ in &self.devices {
             cards.push(CardPart::read(&mut r).ok_or_else(whole)?);
         }
-        let pair_traces = r.bytes().ok_or_else(whole)?.to_vec();
+        let group_traces = r.bytes().ok_or_else(whole)?.to_vec();
         let tensors = r.all(Kept::read).ok_or_else(whole)?;
         let traces = r.all(KeptTrace::read).filter(|_| r.0.is_empty());
         let traces = traces.ok_or_else(whole)?;
@@ -273,13 +267,19 @@ impl Point {
         }
         let restored = || -> Result<Restored, TtError> {
             let start = self.start.clone();
-            match pair_of(&self.devices) {
-                Some(pair) => on_pair(pair, move |p| {
-                    let (first, second) = contents.split_at(cards[0].bytes);
-                    let state = [&cards[0].state[..], &cards[1].state[..]];
-                    p.put_snapshot(&start, state, &pair_traces, [first, second])
+            match &self.devices[..] {
+                devices @ [_, _, ..] => on_group(devices, move |g| {
+                    let mut rest = &contents[..];
+                    let parts = cards.iter().map(|c| {
+                        let (part, after) = rest.split_at(c.bytes);
+                        rest = after;
+                        part
+                    });
+                    let parts: Vec<&[u8]> = parts.collect();
+                    let state: Vec<&[u8]> = cards.iter().map(|c| &c.state[..]).collect();
+                    g.put_snapshot(&start, &state, &group_traces, &parts)
                 }),
-                None => server::try_run(self.devices[0], move |e, ids| {
+                _ => server::try_run(self.devices[0], move |e, ids| {
                     ids.healthy()?;
                     e.put_snapshot(&start, &cards[0].state, &contents)
                 })?,
@@ -294,22 +294,22 @@ impl Point {
             let mut restored = Restored {
                 tensors: tensors.into_iter().map(tensor).collect(),
                 traces: HashMap::new(),
-                pairs: HashMap::new(),
+                groups: HashMap::new(),
             };
             for t in traces {
                 let parts = t.parts.into_iter().map(|(inputs, outputs)| {
                     let outputs = outputs.into_iter().map(|(kind, k)| (kind, tensor(k)));
                     (inputs.into_iter().map(tensor).collect(), outputs.collect())
                 });
-                let mut parts: Vec<PairPart<TtTensor>> = parts.collect();
+                let mut parts: Vec<GroupPart<TtTensor>> = parts.collect();
                 let (id, every) = (t.id, every.clone());
-                match pair_of(&self.devices) {
-                    Some(pair) => {
-                        let parts = parts.try_into().expect("read as one a card");
-                        let trace = PairTrace::from_parts(pair, id, parts, every)?;
-                        restored.pairs.insert(t.name, trace);
+                match self.devices.len() {
+                    2.. => {
+                        let devices = self.devices.clone();
+                        let trace = GroupTrace::from_parts(devices, id, parts, every)?;
+                        restored.groups.insert(t.name, trace);
                     }
-                    None => {
+                    _ => {
                         let (inputs, outputs) = parts.remove(0);
                         let device = self.devices[0];
                         let trace = TracedInference::from_parts(
@@ -369,10 +369,10 @@ impl Point {
                     let parts = vec![(inputs.iter().collect::<Vec<_>>(), outputs)];
                     (t.id(), t.numerics(), parts)
                 }
-                (Trace::Pair(t), 2) => (t.id(), Numerics::Reference, t.parts().into()),
+                (Trace::Group(t), 2..) => (t.id(), Numerics::Reference, t.parts()),
                 _ => return Err(format!("the trace {name} is not of these cards")),
             };
-            let mut named_parts: Vec<PairPart<Named>> = Vec::new();
+            let mut named_parts: Vec<GroupPart<Named>> = Vec::new();
             for (inputs, outputs) in parts {
                 let inputs = inputs.into_iter().map(named).collect::<Result<_, _>>()?;
                 let outputs = outputs.into_iter().map(|(k, t)| Ok((k, named(t)?)));
@@ -399,13 +399,14 @@ impl Point {
             engine.extend(of.into_iter().map(|(id, n)| ((c, id), n)));
         }
         let start = self.start.clone();
-        let taken = match pair_of(&self.devices) {
-            Some(pair) => on_pair(pair, move |p| p.take_snapshot(&start))
-                .map(|t| (Vec::from(t.cards), t.traces)),
-            None => server::try_run(self.devices[0], move |e, _| e.take_snapshot(&start))
+        let taken = match &self.devices[..] {
+            devices @ [_, _, ..] => {
+                on_group(devices, move |g| g.take_snapshot(&start)).map(|t| (t.cards, t.traces))
+            }
+            _ => server::try_run(self.devices[0], move |e, _| e.take_snapshot(&start))
                 .and_then(|t| Ok((vec![t?], Vec::new()))),
         };
-        let (cards, pair_traces) = taken.map_err(|e| e.to_string())?;
+        let (cards, group_traces) = taken.map_err(|e| e.to_string())?;
 
         // The storage each buffer's handle has.
         let mut storage: HashMap<(usize, BufferId), usize> = HashMap::new();
@@ -436,7 +437,7 @@ impl Point {
             });
             w.len(card.contents.len());
         }
-        w.bytes(&pair_traces);
+        w.bytes(&group_traces);
         let put = |w: &mut Writer, t: &Named| t.kept.write(engine[&(t.kept.card, t.id)], w);
         w.all(&kept, put);
         w.all(&of_traces, |w, (name, id, numerics, parts)| {
@@ -598,7 +599,7 @@ struct KeptTrace {
     id: u64,
     numerics: Numerics,
     /// A card's inputs and outputs each.
-    parts: Vec<PairPart<Kept>>,
+    parts: Vec<GroupPart<Kept>>,
 }
 
 impl KeptTrace {

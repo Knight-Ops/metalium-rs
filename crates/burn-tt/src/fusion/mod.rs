@@ -113,7 +113,7 @@ pub fn resolve_int_tensor(tensor: &burn_fusion::FusionTensor<TtFusionRuntime>) -
 }
 
 /// A device tensor as a `Tt` tensor of this thread's stream: what came from outside the stream (the
-/// other card's part of a sum, `crate::mesh_pair::exchange`), for the ops after it to read. The
+/// other card's part of a sum, `crate::mesh_group::all_gather`), for the ops after it to read. The
 /// inverse of [`resolve_float_tensor`].
 #[doc(hidden)]
 pub fn register_float_tensor(

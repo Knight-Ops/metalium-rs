@@ -234,7 +234,9 @@ impl Set {
         }
         Ok(match self {
             Set::One(set) => Set::One(set.with_traces(of(i, keys, &mut kept.traces))?),
-            Set::Pair(set) => Set::Pair(Box::new(set.with_traces(of(i, keys, &mut kept.pairs))?)),
+            Set::Pair(set) => {
+                Set::Pair(Box::new(set.with_traces(of(i, keys, &mut kept.groups))?))
+            }
         })
     }
 
