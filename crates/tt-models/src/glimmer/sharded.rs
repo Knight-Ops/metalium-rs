@@ -30,7 +30,7 @@ use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
-use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use burn_tt::storage::RowSource;
 use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 
@@ -366,14 +366,8 @@ impl<B: Backend> Access<B> {
             [n, w],
             "the cache's sequences and width"
         );
-        cache
-            .reshape([n * shape[2], w])
-            .scatter_nd(
-                self.rows.clone(),
-                new.reshape([n * t, w]),
-                IndexingUpdateOp::Assign,
-            )
-            .reshape(shape)
+        let cache = cache.reshape([n * shape[2], w]);
+        burn_tt::write_rows(cache, &self.rows, new.reshape([n * t, w])).reshape(shape)
     }
 
     /// The rows read of `cache`, each key/value head's `d` columns apart: `[n, kv, len, d]`.

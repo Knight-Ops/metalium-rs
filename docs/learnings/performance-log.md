@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
 | [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB) and takes 5% off a decode step; no mix with BFP2 passes |
 | [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
 | [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
@@ -359,6 +360,29 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A cache's write is dealt over the units (2026-12-26, cards 0 and 1)
+
+A profile of Muse Glimmer's chunk (four layers, `1798320216`) had ops far above what their bytes need, on few units or a datum at a time:
+
+- **The cache's write** ran on 4 of 120 units. `scatter_nd(Assign)` promises that the last of equal indices wins, so past 32 indices every
+  batch of a tile column goes to one unit. A cache's rows are distinct, and `burn_tt::write_rows` is the same op with the caller saying so.
+- **Joins of BF16 heads and of the drafter's inputs** copied a datum at a time (`tensor::repack_many`, `bf16::repack_tiles`), whole tiles too.
+  An output tile that is one source tile is now one read and one write.
+
+| Card 0's clock, four layers | before (`1798320216`) | after (`1798321478`) |
+|---|--:|--:|
+| a cache write | 186 us | **12 us** |
+| the joins of a chunk's keys and of its values | 1,656 and 1,657 us | **95 and 102 us** |
+| the join of the drafter's inputs | 1,574 us | **634 us** |
+| a chunk of 960 | 42.92 ms | **34.47 ms** |
+| a round of 8 tokens a slot | 24.11 ms | **23.46 ms** |
+
+| 52 layers, four slots of 8,192, performance contract, medians, one run an arm | before (`1798318306`) | after (`1798323469`) |
+|---|--:|--:|
+| a chunk of 960 rows | 337.1 ms | **312.8 ms** (-7.2%) |
+| a round of 8 tokens a slot, greedy | 78.88 ms | **78.43 ms** |
+| the same, every slot sampled | 84.09 ms | 84.14 ms |
 
 ## SmolLM2-1.7B: which matrices can take BFP4 or BFP2 (2026-12-26, host and card 0)
 
