@@ -1,9 +1,9 @@
 # Two cards
 
 How this stack computes on two Blackhole cards joined by Ethernet: which way to split the work, how a model opts in,
-what the link layer guarantees, and the rules that keep both cards from hanging or reading wrong bits. Every split here
-is for exactly **two** cards; only the link layer's [ring](#two-cards-or-a-ring), `Topology::Cards` and the host-staged
-all-reduce take more.
+what the link layer guarantees, and the rules that keep both cards from hanging or reading wrong bits. Every split a
+model has here is for exactly **two** cards. [Mesh groups](#mesh-groups-a-device-a-card) and the
+[ring](#two-cards-or-a-ring) below them, `Topology::Cards` and the all-reduce take more.
 
 Tensor parallelism is the long-term direction for models past one card: do not delete its code, even where a pipeline
 serves a model better.
@@ -13,9 +13,9 @@ serves a model better.
 | Split | Burn sees | Each card holds | Use it when | Cost |
 |---|---|---|---|---|
 | **Tensor parallel** (`Topology::TensorParallel`) | one device | half of each weight the model deals, a copy of the rest | one request must be faster than one card's bandwidth, or the weights do not fit one card | exchanges inside every layer; undealt ops run twice |
-| **Two shards** (a mesh pair) | two devices in lockstep | half of every layer, written as such by the model | a dense model that writes its own shard (Muse Glimmer) | two exchanges a layer; the model owns the split |
-| **Layer pipeline** (a mesh pair) | two devices | half of the layers, whole | long prompts, and two users at once | one request decodes at one card's bandwidth |
-| **Data parallel** (a mesh pair, or two devices) | one device a replica | the whole model | training | one gradient exchange a step |
+| **Two shards** (a mesh group) | two devices in lockstep | half of every layer, written as such by the model | a dense model that writes its own shard (Muse Glimmer) | two exchanges a layer; the model owns the split |
+| **Layer pipeline** (a mesh group) | two devices | half of the layers, whole | long prompts, and two users at once | one request decodes at one card's bandwidth |
+| **Data parallel** (a mesh group, or a device a card) | one device a replica | the whole model | training | one gradient exchange a step |
 | **Mesh of cards** (`Topology::Cards`) | one device | everything on chip 0 | tests of a distributed matmul; not a way to go faster | one tile a card, the cards in turn |
 
 - A pipeline overlaps a prompt's chunks: while card 1 runs a chunk's later layers, card 0 runs the next chunk's
@@ -103,26 +103,38 @@ the results (`Engine::sum_cards`, whole F32 tiles). It has no 32-row limit.
 `TT_TP_LAYOUT`, `TT_TP_GATHER`, `TT_TP_PARTIALS`, `TT_TP_DENSE` and `TT_TP_SUM` are retired and refused by name.
 `TT_PROFILE=<dir>` writes one profile a card (`<dir>/chip0`, `<dir>/chip1`); the raw `.json` form is refused.
 
-## Mesh pairs: two devices
+## Mesh groups: a device a card
 
-`burn_tt::mesh_pair::attach_kmd([d0, d1], tiles, PairConfig::default())` attaches two `TtDevice`s whose sessions share a
-`Mesh`. Ops run on their own card as on a card alone. In addition:
+`burn_tt::mesh_group::attach_kmd(&devices, tiles, GroupConfig::default())` attaches two or more `TtDevice`s whose
+sessions share a `Mesh`: a pair, or a closed ring with each device a neighbour of the one named before it. Ops run on
+their own card as on a card alone. In addition:
 
-- `exchange`, `exchange_many`: each card's tensors copied into new tensors on the other;
-- `send_into`: one way, into existing F32 buffers, finished when it returns;
-- `PairTrace`: both cards' work with its exchanges, one trace a card, replayed together; `PairStateTraces` keeps several
-  over one state (KV caches);
-- `run_slot`: a trace of each card alone, replayed at the same time;
-- `Ethernet`: the transport for `burn_tt::distributed`.
+- `all_gather`: every part to every card named, those being each a neighbour of the one before; the group may be some of
+  the mesh's cards;
+- `send_into`: from cards to their neighbours, one way, into existing F32 buffers, finished when it returns. Sends
+  between different pairs of cards are one exchange;
+- `GroupTrace`: all the cards' work with its exchanges, one trace a card, replayed together; `GroupStateTraces` keeps
+  several over one state (KV caches);
+- `run_slot`: a trace of each card alone, or of some of the cards, replayed at the same time;
+- `Ethernet`: the transport for `burn_tt::distributed`, over any such group.
 
-Each card has a server thread of its own, so two stages load and build at once. What both cards take part in (every
-method of `PairOps`) runs on card 0's thread, which holds card 1 between two of card 1's jobs: an exchange needs both
-halves enqueued before either waits. A new method there goes through `MeshCard::both`; what card 1's thread may ask of
-the mesh is recorded when both cards are given back (`TurnState`), since it cannot wait for its own job. On ttsim, which
-is one process-wide simulator, one thread serves both.
+`burn_tt::mesh_pair` is the same for two cards, its arguments and results as arrays (`exchange`, `exchange_many`,
+`PairTrace`).
+
+**Threads.** Each card has a server thread of its own, so stages load and build at once. What several cards take part in
+(every method of `GroupOps`) runs on the first card's thread, which holds each other card between two of that card's
+jobs: an exchange needs every part enqueued before any card waits. A new method there goes through `MeshCard::all`; what
+another card's thread may ask of the mesh is recorded when the cards are given back (`TurnState`), since it cannot wait
+for its own job. On ttsim, which is one process-wide simulator, one thread serves them all.
+
+**Layouts.** `burn_tt::LayoutSpec` names the cards of a model and how it is dealt over them: `tp` shards by `pp` stages
+by `replicas`. It parses `0`, `tp:0,1`, `pipeline:0,1` (or `pp:0,1`) and `cards=0,1,2,3;tp=2;pp=2`, and refuses by name
+what its cards do not make. Every other stage numbers its shards backwards, so that on a ring each shard's next stage is
+its neighbour: two shards by two stages are cards 0 and 1, then 3 and 2. More than two stages of several shards, or
+three shards or more by several stages, have hops that are not between neighbours, and are refused.
 
 **Two shards.** `ShardedGlimmer` (`crates/tt-models/src/glimmer/`) holds one shard a device and calls a `Link` for each
-sum of parts. The link is `Ethernet` on cards; `SameDevice` and `Echo` run the same code on one device, for tests. It
+sum of parts. The link is the cards' Ethernet; `SameDevice` and `Echo` run the same code on one device, for tests. It
 suits a model whose split the engine has no forms for.
 
 ## Layer pipeline
@@ -155,8 +167,8 @@ memory](traced-execution.md#working-gddr).
 
 - `burn_tt::distributed::all_reduce_with(transport, parts, op)` leaves the same result on every card. `Sum` folds the
   parts left to right in rank order with this backend's own add, on each card. `Mean` is that sum times `fl(1/n)`.
-- A `Transport` only moves bytes: `HostStaged` through the host (any number of cards) or `mesh_pair::Ethernet`. Both
-  give the same bits.
+- A `Transport` only moves bytes: `HostStaged` through the host or `mesh_group::Ethernet`, each for any number of
+  cards. Both give the same bits.
 - `all_reduce_many_with` moves a step's gradients in one exchange. Prefer it: each exchange has a fixed cost.
 - `burn_tt::resident::ResidentSet` keeps a dataset on the card, so a traced step's input is row indices.
 
@@ -322,8 +334,8 @@ wedge both cards' uploads until a reset.
 numbers or the Ethernet tiles' NIU counters ([divergence log](../learnings/ttsim-divergence.md)), so bring-up faults
 are forged there and proved on cards.
 
-**Helpers** in `tt_tests::burn_device`: `with_mesh_pair` (a pair), `with_devices` (one device a chip),
-`with_mesh_device` (`Topology::Cards`). On silicon a test of several cards opens the first ones, or those
+**Helpers** in `tt_tests::burn_device`: `with_mesh_group` (two cards or four), `with_mesh_pair`, `with_devices` (one
+device a chip), `with_mesh_device` (`Topology::Cards`). On silicon a test of several cards opens the first ones, or those
 `TT_SILICON_CARDS` names (`2,3`), whatever `--device` says; a test of one opens `--device`'s.
 
 **Cards.** Take both cards' lock; under one card's lock the runner refuses a test that opens two.
@@ -340,7 +352,7 @@ Use `--device 0`: `--device all` runs the same two-card test once a card.
 | E1 queue, ring, pushes from a Tensix | `step290_eth_queue`, `step298_eth_ring`, `step297_eth_push`; `silicon_probe_eth_hang` (stress) |
 | Bring-up proof | `step396_link_bringup`, `silicon_link_bringup` |
 | Exchanges, traces, streamed lists | `step291_mesh_gather`, `silicon_tp_gather`, `silicon_mesh_stream` |
-| A ring of four | `step477_ring_mesh` (simulator) |
+| A ring of four | `step477_ring_mesh`, `step478_mesh_group` (simulator); `tt-dummy`'s `group` (a thread a card) |
 | Tensor-parallel engine | `step292_tp_engine`, `step299_column_views`, `silicon_tp_decode` |
 | Dealt experts | `step302_tp_experts`, `silicon_tp_inkling`, `silicon_tp_qwen4` |
 | Pipeline | `step388_layer_pipeline`, `silicon_pipeline_qwen4` |

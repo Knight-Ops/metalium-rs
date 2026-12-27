@@ -215,26 +215,32 @@ pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
     }
 }
 
-/// Two Burn devices as the two cards of a mesh pair
-/// (`burn_tt::mesh_pair`): joined by their Ethernet, so `burn_tt::mesh_pair::Ethernet` and
-/// `PairTrace` work between them. On the simulator the `bh_x2` build (its two links), each chip
-/// on the gate tile (or `config.tiles`); on silicon the cards [`CARDS_ENV`] names, their links discovered.
+/// Two Burn devices as the two cards of a mesh pair ([`with_mesh_group`]).
 #[track_caller]
 pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
-    need_cards(2);
+    with_mesh_group(config, 2, |d| f([d[0], d[1]]));
+}
+
+/// `cards` Burn devices, two or four, as the cards of one mesh (`burn_tt::mesh_group`): joined by
+/// their Ethernet, so `burn_tt::mesh_group::Ethernet` and `GroupTrace` work between them. On the
+/// simulator the `bh_x2` or `bh_x4` build (its links two a pair), each chip on the gate tile (or
+/// `config.tiles`; four chips take two tiles or more); on silicon the cards [`CARDS_ENV`] names,
+/// their links discovered.
+#[track_caller]
+pub fn with_mesh_group(config: Config, cards: usize, f: impl FnOnce(&[TtDevice])) {
+    need_cards(cards);
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let cards = test_cards(2);
-        let devices = [TtDevice::new(cards[0]), TtDevice::new(cards[1])];
-        let _guards = attach_mesh_pair(devices, config)
-            .unwrap_or_else(|e| panic!("could not attach a mesh pair: {e}"));
-        f(devices);
+        let devices: Vec<TtDevice> = test_cards(cards).into_iter().map(TtDevice::new).collect();
+        let _guards = attach_mesh_group(&devices, config)
+            .unwrap_or_else(|e| panic!("could not attach a mesh of {cards}: {e}"));
+        f(&devices);
     }) {
         panic!("{e}");
     }
 }
 
-fn pair_config(config: Config) -> burn_tt::mesh_pair::PairConfig {
-    burn_tt::mesh_pair::PairConfig {
+fn group_config(config: Config) -> burn_tt::mesh_group::GroupConfig {
+    burn_tt::mesh_group::GroupConfig {
         route: config.route,
         fidelity: config.fidelity,
         budget: config.budget,
@@ -244,22 +250,28 @@ fn pair_config(config: Config) -> burn_tt::mesh_pair::PairConfig {
 }
 
 #[cfg(not(feature = "silicon"))]
-fn attach_mesh_pair(
-    devices: [TtDevice; 2],
+fn attach_mesh_group(
+    devices: &[TtDevice],
     config: Config,
 ) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
     use burn_tt::TtError;
     use tt_device::Device;
-    burn_tt::attach_together(&devices, move |serves| {
+    use tt_kernels::mesh::{Mesh, RingTopology};
+    let (lib, table): (_, &[_]) = match devices.len() {
+        2 => (tt_ttsim::x2_lib_path(), &crate::topology::BH_X2_CABLES),
+        4 => (tt_ttsim::x4_lib_path(), &crate::topology::BH_X4_CABLES),
+        n => return Err(TtError::Device(format!("no {n}-chip simulator build"))),
+    };
+    let numbers: Vec<u16> = devices.iter().map(|d| d.chip).collect();
+    burn_tt::attach_together(devices, move |serves| {
         let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
-        let mut sim =
-            tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).map_err(|e| err(&e))?;
+        let mut sim = tt_ttsim::Simulator::open_path(lib).map_err(|e| err(&e))?;
         let t = crate::harness::tensix_tile();
         let tiles = config
             .tiles
             .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y()));
-        let mut sessions = Vec::with_capacity(2);
-        for transport in sim.transports().into_iter().take(2) {
+        let mut sessions = Vec::with_capacity(numbers.len());
+        for transport in sim.transports() {
             let dev = Device::open(transport).map_err(|e| err(&e))?;
             let mut s = tt_kernels::session::Session::open(
                 dev,
@@ -272,39 +284,24 @@ fn attach_mesh_pair(
                 .map_err(|e| err(&e))?;
             sessions.push(s);
         }
-        let sessions: [_; 2] = sessions
-            .try_into()
-            .map_err(|_| TtError::Device("the bh_x2 build has two chips".into()))?;
-        let tile = |x| {
-            tt_isa::eth::Ethernet::FULL
-                .tile(x)
-                .expect("an Ethernet tile")
-        };
-        // The `bh_x2` build's two links, card 0 at each one's `a` end (`step291_mesh_gather`).
-        let links = [(2u8, 12u8), (15, 5)].map(|(a, b)| tt_kernels::link::Link {
-            a: tile(a),
-            b: tile(b),
-        });
-        burn_tt::mesh_pair::serve_pair(
-            serves,
-            sessions,
-            links,
-            tt_firmware_images::ETH_E1,
-            pair_config(config),
-        )
+        let topology = RingTopology::new(&numbers, &crate::topology::links(table));
+        let topology = topology.map_err(|e| err(&e))?;
+        let mesh = Mesh::new_ring(sessions, &topology, tt_firmware_images::ETH_E1);
+        let mesh = mesh.map_err(|e| err(&e))?;
+        burn_tt::mesh_group::serve(serves, mesh, group_config(config))
     })
 }
 
 #[cfg(feature = "silicon")]
-fn attach_mesh_pair(
-    devices: [TtDevice; 2],
+fn attach_mesh_group(
+    devices: &[TtDevice],
     config: Config,
 ) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
     let (x, y) = crate::backend::GATE_TILE;
     let tiles = config
         .tiles
         .unwrap_or(tt_kernels::session::TileChoice::Exactly(x, y));
-    burn_tt::mesh_pair::attach_kmd(devices, tiles, pair_config(config))
+    burn_tt::mesh_group::attach_kmd(devices, tiles, group_config(config))
 }
 
 #[cfg(not(feature = "silicon"))]

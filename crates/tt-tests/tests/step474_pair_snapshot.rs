@@ -78,7 +78,7 @@ fn replayed(dir: Option<&std::path::Path>, last: u64, moved: bool, alone: bool) 
             Some(mut kept) => {
                 let state: Vec<TtTensor> = std::mem::take(&mut kept.tensors);
                 let state = [vec![state[0].clone()], vec![state[1].clone()]];
-                let traces = ROWS.map(|n| (n, kept.pairs.remove(&n.to_string()).unwrap()));
+                let traces = ROWS.map(|n| (n, kept.groups.remove(&n.to_string()).unwrap()));
                 let set = PairStateTraces::new(d, state).unwrap();
                 set.with_traces(traces).unwrap()
             }

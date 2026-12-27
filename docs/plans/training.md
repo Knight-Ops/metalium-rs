@@ -65,7 +65,7 @@ are updated and exchanged.
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default — intermediates stay allocated unless `TT_CAPTURE_REUSE=1` |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
 | Program-cache recovery (`ProgramsScattered` / `ProgramsCrowded`) | Clears refusing unit / retries with `set_spread_capture(true)` | None — fails immediately on fragmentation or crowding |
-| State write-back | One batched `server::copy_all_into` op | Loop of N `server::copy_into` ops (also in `PairTrace`) |
+| State write-back | One batched `server::copy_all_into` op | Loop of N `server::copy_into` ops (also in `GroupTrace`) |
 | Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | Neither |
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Not exposed |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | Broken (`ElementWiseFuser` liveness bug); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
@@ -89,14 +89,14 @@ are updated and exchanged.
   `add`+`relu` (with live `mask` as the negative control), plus a silicon smoke entry verifying `tt-mnist --fusion`
   completes and matches unfused loss curves.
 
-### Phase 2: Modernize `TracedTrainingStep` and `PairTrace` to `TracedInference` parity
+### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
 - [ ] **Share `TracedInference`'s capture plumbing** in [trace.rs](../../crates/burn-tt/src/trace.rs). Route
   `TracedTrainingStep::capture` through `may_build()`, `numerics::Capture`, and the
   `ProgramsScattered` / `ProgramsCrowded` retry loop. Support `set_capture_reuse` for training captures so freed
   forward/backward intermediates do not stay pinned for the trace's lifetime.
 - [ ] **Batch state write-backs.** Replace the per-parameter `server::copy_into` loop in `TracedTrainingStep::capture`
-  and `PairTrace` ([mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs)) with `server::copy_all_into` (measure the
+  and `GroupTrace` ([mesh_group.rs](../../crates/burn-tt/src/mesh_group.rs)) with `server::copy_all_into` (measure the
   copy cost before considering in-place parameter updates; drop in-place updates if under 3%).
 - [ ] **Expose trace inspection APIs** on `TracedTrainingStep`: `ops()`, `footprint()`, `set_name()`,
   `run_profiled()`, and `numerics()`.

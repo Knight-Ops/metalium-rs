@@ -1,6 +1,6 @@
 # Plan: configurable multi-card layouts and cross-model generalization
 
-**Goal.** Replace the three hardcoded two-card silos (`TpEngine`, `mesh_pair` + `ShardedGlimmer`, `TracedPipeline`) and
+**Goal.** Replace the three hardcoded two-card silos (`TpEngine`, `ShardedGlimmer`, `TracedPipeline`) and
 duplicated model runtimes with a unified, generic architecture
 ([ADR 0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)). Make **1-card and 2-card
 layouts configurable now** (`tp`, `pp`, or single-card) while establishing a clean, 4-chip-`ttsim`-verified
@@ -19,7 +19,6 @@ layouts configurable now** (`tp`, `pp`, or single-card) while establishing a cle
 
 | Layer | Today (hardcoded 2-card) | File |
 |---|---|---|
-| Burn multi-card | `PairOps`, `PairTrace`, `PairStateTraces`, `[BufferId; 2]` | [mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs) |
 | Topology config | `Topology::TensorParallel { cards: [u16; 2] }`, `Cards::Pipeline([u16; 2])` | [topology.rs](../../crates/burn-tt/src/topology.rs), [models.rs](../../crates/tt-serve/src/models.rs) |
 | Pipeline schedule | `slots: Vec<[Option<Visit>; 2]>`, `cards.iter().all(\|&c\| c < 2)` | [pipeline.rs](../../crates/tt-models/src/pipeline.rs) |
 | Sharding `Link` | Lives inside `glimmer/sharded.rs`; `Ethernet` assumes 2 shards | [sharded.rs](../../crates/tt-models/src/glimmer/sharded.rs), [traced.rs](../../crates/tt-models/src/glimmer/traced.rs) |
@@ -52,47 +51,19 @@ Built: [Two cards, or a ring](../guide/multi-card.md#two-cards-or-a-ring). What 
 - `Mesh::all_gather` takes an ordered group of cards, each a neighbour of the one before: a tensor-parallel group is
   part of a larger ring.
 - `Mesh` has no all-reduce. The fold in rank order is `burn_tt::distributed::all_reduce_with`, over a transport that
-  step 2 gives a group.
+  bytes only (`mesh_group::Ethernet`).
 - Nothing is routed past a neighbour. Two shards by two stages hop straight across if every other stage numbers its
   shards in reverse (stage 0 on cards 0, 1; stage 1 on 3, 2), which `LayoutSpec::rank_of` is to own.
 
 ### Step 2: Generalized `mesh_group` and declarative `LayoutSpec`
 
-New file: `crates/burn-tt/src/mesh_group.rs`. Modified: [mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs),
-[topology.rs](../../crates/burn-tt/src/topology.rs).
+Built: [Mesh groups](../guide/multi-card.md#mesh-groups-a-device-a-card). What later steps rely on:
 
-1. **Define `LayoutSpec` in `crates/burn-tt/src/topology.rs`:**
-   ```rust
-   /// Physical cards and logical parallelism for one model instance.
-   /// Invariant: cards.len() == tp * pp * replicas, all entries distinct, all >= 1.
-   #[derive(Clone, Debug, PartialEq, Eq)]
-   pub struct LayoutSpec {
-       pub cards: Vec<u16>,
-       pub tp: usize,
-       pub pp: usize,
-       pub replicas: usize,
-   }
-   ```
-   - Parse shorthand forms alongside the full form so existing scripts keep working:
-     - `"0"` -> `{ cards: [0], tp: 1, pp: 1, replicas: 1 }`
-     - `"tp:0,1"` -> `{ cards: [0, 1], tp: 2, pp: 1, replicas: 1 }`
-     - `"pipeline:0,1"` / `"pp:0,1"` -> `{ cards: [0, 1], tp: 1, pp: 2, replicas: 1 }`
-     - `"cards=0,1,2,3;tp=2;pp=2"` -> `{ cards: [0, 1, 2, 3], tp: 2, pp: 2, replicas: 1 }`
-   - Expose `rank_of(stage, tp_rank) -> usize` and `stage_cards(stage) -> &[u16]`, shards numbered in reverse in every
-     other stage (step 1).
-   - Validate in `LayoutSpec::check()` and refuse invalid splits by name before opening any card.
-2. **Build `burn-tt::mesh_group` on top of `#262`'s per-card threads:**
-   - Replace hardcoded 2-card `Pair<T>` / `PairOps` with `Group<T>` / `GroupOps` over `N` `TtDevice`s.
-   - Run one server thread per card (`Turns` generalized from 2 threads to an `N`-thread barrier for collectives,
-     paired captures, and replays).
-   - Provide `GroupTrace` and `GroupStateTraces<K>` (and `run_slot` across arbitrary `N` cards).
-   - Keep `mesh_pair` public functions as thin 2-card wrappers calling `mesh_group` so existing callers and gates keep
-     compiling while models migrate.
-3. **Gates:**
-   - Unit tests for `LayoutSpec` parsing and invalid-shape refusals.
-   - `tt-dummy` and `ttsim-x4` tests for 4-card `GroupStateTraces` capture, replay, and thread-barrier coordination.
-   - Existing silicon tests (`step296_dp_ethernet`, `silicon_pipeline_qwen4`, `step398_glimmer::four_sequences`) pass
-     through the `mesh_pair` wrappers.
+- `LayoutSpec` refuses layouts with a hop between cards that are no neighbours: `tp >= 3` or `tp = 2, pp >= 3`, with
+  several stages. Two shards by two stages is the only hybrid a ring takes.
+- `GroupTrace` takes every card of its mesh. A stage of several shards in a larger mesh therefore needs either a trace
+  of some of the cards or one trace of all of them a slot: step 3 decides.
+- Models call the `mesh_pair` wrappers until steps 3 and 4 move them.
 
 ### Step 3: Shared sharding and N-stage pipeline abstractions
 

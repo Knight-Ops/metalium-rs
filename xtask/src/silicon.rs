@@ -1679,8 +1679,10 @@ mod lock_tests {
         "with_mesh_device(",
         "with_devices(",
         "with_mesh_pair(",
+        "with_mesh_group(",
         "attach_mesh(",
         "Mesh::new(",
+        "Mesh::new_ring(",
         "open_card(1)",
         "\"tp:",
     ];

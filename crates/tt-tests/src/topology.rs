@@ -14,6 +14,9 @@ use tt_kernels::link::Link;
 /// `bh_x2` (a P300): the pair's first link. The other is chip 0 X 15 <-> chip 1 X 5.
 pub const BH_X2: [(usize, usize, (u8, u8)); 1] = [(0, 1, (2, 12))];
 
+/// `bh_x2` with both links.
+pub const BH_X2_CABLES: [(usize, usize, (u8, u8)); 2] = [(0, 1, (2, 12)), (0, 1, (15, 5))];
+
 /// `bh_x4` (two P300s): a ring 0-1-2-3-0, two links per pair, first of each.
 pub const BH_X4: [(usize, usize, (u8, u8)); 4] = [
     (0, 1, (12, 2)),

@@ -58,7 +58,7 @@ PR `#279` (`serve/status`: `/health` while loading and cached prompt token count
 ### Step 2: Silicon-validate and merge `#262` and `#194`
 
 #### `#262` (`perf/startup-card-threads`)
-Per-card server threads in [mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs) are the direct precursor to the N-card
+Per-card server threads in [mesh_group.rs](../../crates/burn-tt/src/mesh_group.rs) are the direct precursor to the N-card
 thread pool in [configurable-multi-card.md](configurable-multi-card.md). It has only run on dummy cards so far.
 
 1. Run the paired-card gates under the full-card lock:

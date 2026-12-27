@@ -54,10 +54,10 @@ pub trait Engine {
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
-    /// The two-card mesh this engine's card is one of (`crate::mesh_pair`): what a
+    /// The mesh this engine's card is one of (`crate::mesh_group`): what a
     /// data-parallel exchange over the cards' Ethernet reaches through. `None` for a card on
     /// its own.
-    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+    fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         None
     }
     /// Whether the cards can still run anything: an error once they cannot until they are opened
@@ -4482,7 +4482,7 @@ impl Ids {
         self.failed = before;
     }
 
-    /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_pair`, whose
+    /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_group`, whose
     /// exchange makes buffers on both cards of a pair in one job).
     pub(crate) fn bind(&mut self, id: BufferId, engine: BufferId) {
         self.map.insert(id, Ok(engine));
@@ -4517,7 +4517,7 @@ fn dims_of(id: BufferId) -> [usize; 2] {
         .unwrap_or_else(|| panic!("buffer {id} has no recorded shape"))
 }
 
-/// A new caller-side buffer number of shape `dims` ([`name`]), for `crate::mesh_pair`.
+/// A new caller-side buffer number of shape `dims` ([`name`]), for `crate::mesh_group`.
 pub(crate) fn name_buffer(dims: [usize; 2]) -> BufferId {
     name(dims)
 }
@@ -4584,7 +4584,7 @@ impl Serve {
     }
 
     /// [`Serve::serve`], each job run while what `turn` returned for it is held: how a card whose
-    /// sessions another thread also reaches ([`crate::mesh_pair`]) keeps it out during a job.
+    /// sessions another thread also reaches ([`crate::mesh_group`]) keeps it out during a job.
     pub(crate) fn serve_in_turns<G>(
         self,
         engine: &mut dyn Engine,
@@ -4955,7 +4955,7 @@ where
     let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
     let spawned = std::thread::Builder::new()
         // The first's: a pair of cards serves its second on a thread of its own
-        // (`crate::mesh_pair::serve_pair`).
+        // (`crate::mesh_group::serve`).
         .name(
             devices
                 .first()
@@ -7604,7 +7604,7 @@ pub(crate) fn repack_many(
 /// The silicon engine: a [`Session`] on `/dev/tenstorrent/N`.
 pub struct CardEngine<S> {
     /// The card's session: owned ([`SessionBox`], [`KmdEngine`]), or one card of a two-card
-    /// mesh shared by two engines served on one thread (`crate::mesh_pair`).
+    /// mesh shared by several engines served on one thread (`crate::mesh_group`).
     pub session: S,
     pub route: SrcRoute,
     pub fidelity: Fidelity,
@@ -7637,10 +7637,10 @@ impl<T: tt_device::Transport> std::ops::DerefMut for SessionBox<T> {
 }
 
 /// What a [`CardEngine`]'s session can do beyond its card: by default nothing (an owned
-/// session); one card of a mesh pair reaches the pair (`crate::mesh_pair`).
+/// session); one card of a mesh reaches the mesh (`crate::mesh_group`).
 pub trait SessionSlot {
     /// The two-card mesh this session is one card of, if any.
-    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+    fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
         None
     }
     /// Whether what the session is part of still works ([`Engine::usable`]).
@@ -7673,8 +7673,8 @@ where
     fn claim_thread(&mut self) {
         self.session.claim_thread();
     }
-    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
-        self.session.mesh_pair()
+    fn mesh_group(&mut self) -> Option<&mut dyn crate::mesh_group::GroupOps> {
+        self.session.mesh_group()
     }
     fn usable(&mut self) -> Result<(), TtError> {
         if let Some(why) = self.session.broken() {

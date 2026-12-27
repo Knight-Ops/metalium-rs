@@ -40,6 +40,7 @@ mod generated;
 mod host;
 mod host_rows;
 mod matmul_mode;
+pub mod mesh_group;
 pub mod mesh_pair;
 mod numerics;
 pub mod opener;
@@ -157,7 +158,7 @@ pub use registry::{
     attach_with, attach_with_opener, detach, init, refuse_default_engine, reset_default_engine,
     set_default_engine, EngineFactory, TtConfig,
 };
-pub use topology::{parse_tiles, tiles_from_env, Topology};
+pub use topology::{parse_tiles, tiles_from_env, LayoutSpec, Topology};
 pub use traffic::{
     device_time, record_transfers, take_transfers, tensor_traffic, Direction, TensorTraffic,
     Transfer,
