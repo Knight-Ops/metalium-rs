@@ -105,15 +105,18 @@ pub trait GroupOps {
     fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError>;
     /// Release a trace.
     fn release(&mut self, trace: u64);
-    /// [`crate::server::Engine::snapshot_state`] of every card, and how they are joined.
-    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError>;
-    /// What was made on the cards since they were `start`.
-    fn take_snapshot(&mut self, start: &[u8]) -> Result<GroupSnapshot, TtError>;
-    /// Be the group a snapshot was taken of, its build begun at `start`: each card's `state` and
+    /// [`crate::server::Engine::snapshot_state`] of each of `cards`, how the mesh is joined, and the
+    /// number its next trace gets.
+    fn snapshot_state(&mut self, cards: &[usize]) -> Result<Vec<u8>, TtError>;
+    /// What was made on `cards` since they were `start`, by card in their order. Refused where a trace
+    /// is on one of them and on another card.
+    fn take_snapshot(&mut self, cards: &[usize], start: &[u8]) -> Result<GroupSnapshot, TtError>;
+    /// Let `cards` be those a snapshot was taken of, its build begun at `start`: each card's `state` and
     /// `contents`, and the group's `traces`. Refused, and no card changed, where one of them is not
     /// as it was.
     fn put_snapshot(
         &mut self,
+        on: &[usize],
         start: &[u8],
         state: &[&[u8]],
         traces: &[u8],
@@ -133,7 +136,7 @@ pub struct GroupJob {
 /// What a build added to a group ([`GroupOps::take_snapshot`]).
 pub struct GroupSnapshot {
     pub cards: Vec<crate::server::EngineSnapshot>,
-    /// The traces of every card, by number, with their exchanges.
+    /// The traces of those cards, by number, with their exchanges.
     pub traces: Vec<u8>,
 }
 
@@ -141,9 +144,18 @@ fn not_a_group() -> TtError {
     TtError::Device("not a mesh card".into())
 }
 
+/// `f` on the mesh of `devices`, some of its cards or all, given which cards of it they are: every
+/// card's queue drained first.
+pub(crate) fn on_some<R: Send + 'static>(
+    devices: &[TtDevice],
+    f: impl FnOnce(&mut dyn GroupOps, &[usize]) -> Result<R, TtError> + Send + 'static,
+) -> Result<R, TtError> {
+    Members::of(devices, "a snapshot")?.run(f)
+}
+
 /// `f` on the group whose cards are `devices`, all of them in its order: the other cards' queues
 /// drained first.
-pub(crate) fn on_group<R: Send + 'static>(
+fn on_group<R: Send + 'static>(
     devices: &[TtDevice],
     f: impl FnOnce(&mut dyn GroupOps) -> Result<R, TtError> + Send + 'static,
 ) -> Result<R, TtError> {
@@ -621,25 +633,37 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         }
     }
 
-    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+    fn snapshot_state(&mut self, cards: &[usize]) -> Result<Vec<u8>, TtError> {
         let all = self.all();
         let group = &mut *all.group;
         group.mesh.sync().map_err(mesh_err)?;
         let mut w = Writer::default();
         w.text(&group.mesh.joined());
-        for c in 0..group.mesh.len() {
+        w.u64(group.next);
+        for &c in cards {
             let b = group.buffers(c)?;
             w.bytes(&b.snapshot_state(group.mesh.card(c))?);
         }
         Ok(w.0)
     }
 
-    fn take_snapshot(&mut self, start: &[u8]) -> Result<GroupSnapshot, TtError> {
+    fn take_snapshot(&mut self, on: &[usize], start: &[u8]) -> Result<GroupSnapshot, TtError> {
         let all = self.all();
         let group = &mut *all.group;
         group.mesh.sync().map_err(mesh_err)?;
-        let start = group_start(start, &group.mesh.joined(), group.mesh.len())?;
-        let mut numbers: Vec<u64> = group.traces.keys().copied().collect();
+        let (_, start) = group_start(start, &group.mesh.joined(), on.len())?;
+        let mut numbers = Vec::new();
+        for (&n, t) in &group.traces {
+            let inside = t.cards().iter().filter(|c| on.contains(c)).count();
+            if inside == t.cards().len() {
+                numbers.push(n);
+            } else if inside > 0 {
+                return Err(TtError::Device(format!(
+                    "a snapshot of cards {on:?} with a trace of cards {:?}",
+                    t.cards()
+                )));
+            }
+        }
         numbers.sort_unstable();
         let mut w = Writer::default();
         w.len(numbers.len());
@@ -649,21 +673,26 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
             written.map_err(mesh_err)?;
         }
         let of = |c: usize| group.traces.values().filter_map(move |t| t.on(c));
-        let meshed: Vec<Vec<_>> = (0..group.mesh.len()).map(|c| of(c).collect()).collect();
+        let meshed: Vec<Vec<_>> = on.iter().map(|&c| of(c).collect()).collect();
         let buffers = Buffers(&group.buffers);
         let cards = group.mesh.each_card(|c, s| {
+            let Some(i) = on.iter().position(|&of| of == c) else {
+                return Ok(None);
+            };
             // SAFETY: card `c`'s buffers only, while the group's thread waits in `each_card`.
             let b = unsafe { buffers.card(c) }?;
-            b.take_snapshot(s, start[c], &meshed[c])
+            b.take_snapshot(s, start[i], &meshed[i]).map(Some)
         });
+        let mut cards = each(cards)?;
         Ok(GroupSnapshot {
-            cards: each(cards)?,
+            cards: on.iter().filter_map(|&c| cards[c].take()).collect(),
             traces: w.0,
         })
     }
 
     fn put_snapshot(
         &mut self,
+        on: &[usize],
         start: &[u8],
         state: &[&[u8]],
         traces: &[u8],
@@ -672,9 +701,16 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let all = self.all();
         let group = &mut *all.group;
         group.mesh.sync().map_err(mesh_err)?;
-        let start = group_start(start, &group.mesh.joined(), group.mesh.len())?;
+        let (next, start) = group_start(start, &group.mesh.joined(), on.len())?;
+        // A trace of the snapshot would take the number of one that lives.
+        if next != group.next {
+            return Err(TtError::Device(format!(
+                "a snapshot begun at trace {next} of a mesh at trace {}",
+                group.next
+            )));
+        }
         let whole = || TtError::Device("a group's snapshot that is not whole".into());
-        if [state.len(), contents.len()] != [group.mesh.len(); 2] {
+        if [state.len(), contents.len()] != [on.len(); 2] {
             return Err(whole());
         }
         let mut r = Reader(traces);
@@ -685,19 +721,22 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
             read.push((n, t.ok_or_else(whole)?));
         }
         let mut ready = Vec::new();
-        for c in 0..group.mesh.len() {
+        for (i, &c) in on.iter().enumerate() {
             let meshed: Vec<_> = read.iter().filter_map(|(_, t)| t.on(c)).collect();
             let (b, s) = (group.buffers(c)?, group.mesh.card(c));
-            let bytes = contents[c].len();
-            let card = b.read_snapshot(s, start[c], state[c], bytes, &meshed)?;
+            let bytes = contents[i].len();
+            let card = b.read_snapshot(s, start[i], state[i], bytes, &meshed)?;
             ready.push(Mutex::new(Some(card)));
         }
         let buffers = Buffers(&group.buffers);
         let put = group.mesh.each_card(|c, s| {
+            let Some(i) = on.iter().position(|&of| of == c) else {
+                return Ok(());
+            };
             // SAFETY: as above.
             let b = unsafe { buffers.card(c) }?;
-            let read = ready[c].lock().unwrap_or_else(|p| p.into_inner()).take();
-            b.put_read(s, read.expect("read above, taken once"), contents[c])
+            let read = ready[i].lock().unwrap_or_else(|p| p.into_inner()).take();
+            b.put_read(s, read.expect("read above, taken once"), contents[i])
         });
         each(put)?;
         group.next = read.iter().map(|t| t.0).max().unwrap_or(0).max(group.next);
@@ -706,16 +745,23 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
     }
 }
 
-/// Each card's part of what [`GroupOps::snapshot_state`] gave, of `cards` joined as `joined` says.
-fn group_start<'a>(start: &'a [u8], joined: &str, cards: usize) -> Result<Vec<&'a [u8]>, TtError> {
+/// What [`GroupOps::snapshot_state`] gave of `cards` of a mesh joined as `joined` says: the number of its
+/// next trace, and each card's part.
+fn group_start<'a>(
+    start: &'a [u8],
+    joined: &str,
+    cards: usize,
+) -> Result<(u64, Vec<&'a [u8]>), TtError> {
     let mut r = Reader(start);
     if r.text() != Some(joined) {
         return Err(TtError::Device(
             "a snapshot of cards joined by other links".into(),
         ));
     }
+    let next = r.u64();
     let parts: Option<Vec<_>> = (0..cards).map(|_| r.bytes()).collect();
-    parts.ok_or_else(|| TtError::Device("a group's start that is not whole".into()))
+    let whole = next.zip(parts);
+    whole.ok_or_else(|| TtError::Device("a group's start that is not whole".into()))
 }
 
 /// How each card of a group computes: [`CardEngine`]'s fields.

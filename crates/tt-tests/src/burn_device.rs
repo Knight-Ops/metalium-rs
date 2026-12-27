@@ -64,6 +64,10 @@ pub struct Config {
     /// (`burn_tt::MatmulMode::Accurate`). The default follows `TT_ACCURATE_MATMUL=1`
     /// (`cargo xtask conformance --accurate`). Setting both this and `exact_matmul` is refused.
     pub accurate_matmul: bool,
+    /// The numeric contract the device is attached under; `None` is `burn_tt::TtConfig`'s default,
+    /// which `TT_NUMERICS` sets. Silicon only: a simulator's attachment is under the reference
+    /// contract, and one that asks for another is refused.
+    pub numerics: Option<burn_tt::Numerics>,
 }
 
 impl Default for Config {
@@ -77,6 +81,7 @@ impl Default for Config {
             tiles: None,
             exact_matmul: std::env::var("TT_EXACT_MATMUL").as_deref() == Ok("1"),
             accurate_matmul: std::env::var("TT_ACCURATE_MATMUL").as_deref() == Ok("1"),
+            numerics: None,
         }
     }
 }
@@ -403,6 +408,10 @@ fn attach_engine(
     device: TtDevice,
     config: Config,
 ) -> Result<burn_tt::AttachGuard, burn_tt::TtError> {
+    assert!(
+        config.numerics.unwrap_or_default() == burn_tt::Numerics::Reference,
+        "a simulator is attached under the reference contract: use burn_tt::with_numerics"
+    );
     attach(device, sim_factory(config))
 }
 
@@ -1654,15 +1663,17 @@ fn attach_engine(
         None => topology,
     };
     eprintln!("topology: {topology:?}");
-    burn_tt::attach_with(
-        device,
-        burn_tt::TtConfig::default()
-            .topology(topology)
-            .route(config.route)
-            .fidelity(config.fidelity)
-            .elementwise(config.elementwise)
-            .matmul(config.matmul_mode()),
-    )
+    let tt = burn_tt::TtConfig::default()
+        .topology(topology)
+        .route(config.route)
+        .fidelity(config.fidelity)
+        .elementwise(config.elementwise)
+        .matmul(config.matmul_mode());
+    let tt = match config.numerics {
+        Some(numerics) => tt.numerics(numerics),
+        None => tt,
+    };
+    burn_tt::attach_with(device, tt)
 }
 
 #[cfg(test)]
