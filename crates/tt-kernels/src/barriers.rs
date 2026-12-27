@@ -279,6 +279,12 @@ fn route_multicasts(accs: &mut Vec<Access>, from: (u8, u8)) {
 
 /// The footprint of the entries `entries` (a list, a stream range or a section).
 fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
+    accesses_or_spans(entries, units, true, out);
+}
+
+/// [`accesses`]; without `spans`, not the records placed by an index ([`indexed`]), whose span also
+/// covers what lies between the blocks they read.
+fn accesses_or_spans(entries: &[[u32; 8]], units: &[(u8, u8)], spans: bool, out: &mut Vec<Access>) {
     let mut i = 0;
     while i < entries.len() {
         let head = entries[i];
@@ -305,7 +311,7 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                         }
                     }
                 }
-                accesses(&body[..body_len], units, out);
+                accesses_or_spans(&body[..body_len], units, spans, out);
             }
             i += total;
             continue;
@@ -317,7 +323,9 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 return;
             };
             if crate::trace::placed_by_index(head[0]) {
-                indexed(rec, out);
+                if spans {
+                    indexed(rec, out);
+                }
             } else if head[0] != record::POKE_RUN
                 && record::expand(rec, |w| {
                     access(w, units, out);
@@ -332,6 +340,64 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
         }
         i += n;
     }
+}
+
+/// Where a unit of one op reads GDDR that another unit of the same op writes, as `(reader, writer,
+/// channel, address)`. `steps` holds each unit's share, in the order it runs it. Nothing orders an
+/// op's units before its barrier, so such a read sees the old bytes or the new ones as it falls:
+/// ttsim, which runs the units in turn, may never show it. Only moves whose addresses are known are
+/// looked at: not one no entry names in full ([`Access::Unknown`]), nor a record placed by an index.
+pub(crate) fn read_before_written(
+    steps: &[Vec<crate::tensor::Step>],
+    units: &[(u8, u8)],
+) -> Option<(usize, usize, u8, u64)> {
+    use crate::tensor::Step;
+    // Each channel's written ranges by their start, with the unit that writes them, then every
+    // read against them.
+    let mut moves = Vec::new();
+    for (u, steps) in steps.iter().enumerate() {
+        let mut of = Vec::new();
+        for step in steps {
+            match step {
+                Step::List { entries, .. } => accesses_or_spans(entries, units, false, &mut of),
+                Step::Transfer { batches, .. } => {
+                    for b in batches {
+                        accesses_or_spans(&b.read, units, false, &mut of);
+                        accesses_or_spans(&b.write, units, false, &mut of);
+                    }
+                }
+                Step::Kernel { .. } => {}
+            }
+        }
+        moves.extend(of.into_iter().filter_map(|a| match a {
+            Access::Range {
+                space: Space::Gddr(ch),
+                lo,
+                hi,
+                write,
+            } => Some((ch, lo, hi, write, u)),
+            _ => None,
+        }));
+    }
+    moves.sort_unstable();
+    // In order of their start: two ranges overlap if the later starts before the earlier ends.
+    // Kept open: each unit's furthest end so far, reads and writes apart.
+    let mut open: BTreeMap<(bool, usize), u64> = BTreeMap::new();
+    let mut channel = None;
+    for (ch, lo, hi, write, u) in moves {
+        if channel.replace(ch) != Some(ch) {
+            open.clear();
+        }
+        open.retain(|_, end| *end > lo);
+        let other = open.keys().find(|&&(w, v)| w != write && v != u);
+        if let Some(&(_, v)) = other {
+            let (reader, writer) = if write { (v, u) } else { (u, v) };
+            return Some((reader, writer, ch, lo));
+        }
+        let end = open.entry((write, u)).or_insert(hi);
+        *end = hi.max(*end);
+    }
+    None
 }
 
 /// The tile rows at each end of a table that bound its channels' extents ([`indexed`]): at least
@@ -2847,6 +2913,38 @@ pub(crate) mod reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a read of what another unit writes is found: not a unit's own, not a neighbouring
+    /// range, not the same address of another channel; and under a longer range that began before.
+    #[test]
+    fn a_read_of_what_another_unit_writes_is_found() {
+        use crate::tensor::{Step, TransferBatch};
+        let of = |head, ch, at, len| [head, ch, 0, at, 0x2_0000, len, 0, 0];
+        let list = |entries| Step::List {
+            what: "test",
+            entries,
+        };
+        let units = [(1, 2), (2, 2)];
+        let write = || list(vec![of(op::WRITE, 3, 0x1000, 0x1000)]);
+        let read = |ch, at| Step::Transfer {
+            what: "test",
+            depth: 1,
+            batches: vec![TransferBatch {
+                read: vec![of(op::READ, 3, 0x800, 0x40), of(op::READ, ch, at, 0x40)],
+                write: vec![],
+            }],
+        };
+        let found = |a, b| read_before_written(&[a, b], &units);
+        assert_eq!(found(vec![write(), read(3, 0x1fc0)], vec![]), None);
+        assert_eq!(found(vec![write()], vec![read(3, 0x2000)]), None);
+        assert_eq!(found(vec![write()], vec![read(4, 0x1000)]), None);
+        assert_eq!(
+            found(vec![write()], vec![read(3, 0x1fc0)]),
+            Some((1, 0, 3, 0x1fc0))
+        );
+        let long = list(vec![of(op::READ, 3, 0, 0x4000)]);
+        assert_eq!(found(vec![long], vec![write()]), Some((0, 1, 3, 0x1000)));
+    }
 
     use crate::trace::{OpRecord, UnitCapture};
 

@@ -7804,6 +7804,16 @@ impl<T: Transport> Session<T> {
         for (j, job) in jobs.into_iter().enumerate() {
             queues[first + j % width].extend(job);
         }
+        // Units that hand each other data by credits wait for each other themselves.
+        if cfg!(debug_assertions) && linked.is_none() && width > 1 {
+            let coords: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
+            if let Some((r, w, ch, at)) = crate::barriers::read_before_written(&queues, &coords) {
+                panic!(
+                    "an op's unit {r} reads what its unit {w} writes (channel {ch}, {at:#x}), and \
+                     nothing orders them: put both in one job, or submit two ops"
+                );
+            }
+        }
         let dealt = queues.len();
         if self.capture.is_some() {
             self.pending_shape = shape_of(&queues);

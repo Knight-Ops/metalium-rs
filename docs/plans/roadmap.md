@@ -33,6 +33,9 @@ In execution order:
 4. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
    `Autodiff` ops, and LoRA fine-tuning.
+6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
+   decomposition of god files (`session.rs`, `tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
+   consolidation, typed configuration, and `tt-tests` binary consolidation.
 
 ## Prefill
 
@@ -232,6 +235,9 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
   and record it in the operating notes.
 
 ## Code
+
+All items below — plus P0 soundness fixes, lint/CI ratchets, trait consolidation, and `tt-tests` binary consolidation —
+are scheduled by parallel wave in [code-quality.md](code-quality.md).
 
 - [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
