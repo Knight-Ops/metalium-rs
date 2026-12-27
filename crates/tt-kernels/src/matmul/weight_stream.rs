@@ -416,10 +416,12 @@ fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     load + (subblocks + s.parts - 1) as f64 * (chunks as f64 * (kernel.max(send) + 0.1) + handed)
 }
 
-/// How to cut `a @ b` as a weight stream on `units` units: a BF16 `A`, a BFP8 `B` stored by column,
-/// HiFi2, strips enough to share a read, and a time modelled at least 10% under the blocked
+/// How to cut `a @ b` as a weight stream on `units` units: a BF16 `A`, a block-float `B` stored by
+/// column, HiFi2, strips enough to share a read, and a time modelled at least 10% under the blocked
 /// product's at 110 TFLOPS on 120 units, its best on the four products timed (90-97 on the narrower
-/// two). `None`, as it was, for anything else: nothing else was timed.
+/// two). A BFP4 or BFP2 `B` makes the blocked product faster than that, by up to 150 TFLOPS, and the
+/// stream too: it took 10-30% less on all four (`docs/learnings/performance-log.md`, "Muse Glimmer
+/// 1.5 in fewer bits"). `None`, as it was, for anything else: nothing else was timed.
 pub(crate) fn choose(
     a: &DramTensor,
     b: &DramTensor,
@@ -428,8 +430,9 @@ pub(crate) fn choose(
 ) -> Option<Shape> {
     let ([mt, kt], [_, nt]) = (a.grid(), b.grid());
     let route = SrcRoute::edges(a.format(), b.format())?;
-    let formats = [route.packed_a(), route.packed_b()];
-    if formats != [Some(TileFormat::BF16), Some(TileFormat::BFP8)]
+    let narrow = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
+    if route.packed_a() != Some(TileFormat::BF16)
+        || !route.packed_b().is_some_and(|b| narrow.contains(&b))
         || b.placement.layout() != tensor::Layout::ByColumn
         || fidelity != Fidelity::HiFi2
         || mt.div_ceil(ROWS) < STRIPS
@@ -1345,15 +1348,15 @@ mod tests {
     /// `session::linked_groups` then refuses.
     #[test]
     fn a_chosen_cut_builds_and_its_lists_are_cut() {
-        let bfp8 = crate::bfp::BfpFormat::of(TileFormat::BFP8).unwrap();
         let tiles: Vec<(u8, u8)> = (2..12)
             .flat_map(|y| (1..=7).chain(10..=14).map(move |x| (x, y)))
             .collect();
-        let cut = |[m, k, n]: [usize; 3], fidelity: Fidelity| {
+        let cut = |[m, k, n]: [usize; 3], stored: TileFormat, fidelity: Fidelity| {
+            let bfp = crate::bfp::BfpFormat::of(stored).unwrap();
             let mut alloc = DramAlloc::new(&Dram::FULL);
             let a = DramTensor::alloc_elem(&mut alloc, m * 32, k * 32, Elem::BF16).unwrap();
-            let laid = alloc.alloc_laid([k, n], bfp8.slot_bytes(), tensor::Layout::ByColumn);
-            let b = crate::bfp::BfpTensor::from_parts(k * 32, n * 32, bfp8, laid.unwrap());
+            let laid = alloc.alloc_laid([k, n], bfp.slot_bytes(), tensor::Layout::ByColumn);
+            let b = crate::bfp::BfpTensor::from_parts(k * 32, n * 32, bfp, laid.unwrap());
             let b = DramTensor::from_bfp(b);
             let s = choose(&a, &b, fidelity, tiles.len())?;
             let work = jobs(
@@ -1385,27 +1388,36 @@ mod tests {
             ([30, 208, 136], shape(26, 2, 4)),
             ([30, 64, 208], shape(32, 1, 8)),
         ] {
-            assert_eq!(cut(tiles, Fidelity::HiFi2), Some(want), "{tiles:?}");
-            assert_eq!(cut(tiles, Fidelity::HiFi4), None, "only what was measured");
+            let bfp8 = |fidelity| cut(tiles, TileFormat::BFP8, fidelity);
+            assert_eq!(bfp8(Fidelity::HiFi2), Some(want), "{tiles:?}");
+            assert_eq!(bfp8(Fidelity::HiFi4), None, "only what was measured");
+            for stored in [TileFormat::BFP4, TileFormat::BFP2] {
+                let s = cut(tiles, stored, Fidelity::HiFi2);
+                println!("{tiles:?} {stored:?}: {s:?}");
+                assert!(s.is_some(), "{tiles:?} {stored:?}");
+            }
         }
-        assert_eq!(cut([4, 208, 624], Fidelity::HiFi2), None, "two strips");
+        let two_strips = cut([4, 208, 624], TileFormat::BFP8, Fidelity::HiFi2);
+        assert_eq!(two_strips, None);
         // In all of L1, and under a capture's persistent region.
         let data = tt_isa::l1::DATA;
-        for (end, least) in [(data.end, 20), (data.base + data.len() / 2, 0)] {
+        let stored = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
+        let ends = [(data.end, 20), (data.base + data.len() / 2, 0)];
+        for (stored, (end, least)) in stored.into_iter().flat_map(|f| ends.map(|e| (f, e))) {
             let before = crate::l1::set_arena_end(end);
             let mut chosen = 0;
             for m in [16, 23, 30, 32, 64] {
                 for k in [64, 80, 129, 208, 400] {
                     for n in [31, 136, 208, 624] {
-                        if let Some(s) = cut([m, k, n], Fidelity::HiFi2) {
+                        if let Some(s) = cut([m, k, n], stored, Fidelity::HiFi2) {
                             chosen += 1;
-                            println!("[{m}, {k}, {n}] below {end:#x}: {s:?}");
+                            println!("[{m}, {k}, {n}] {stored:?} below {end:#x}: {s:?}");
                         }
                     }
                 }
             }
             crate::l1::set_arena_end(before);
-            println!("{chosen} of the sweep's shapes stream below {end:#x}");
+            println!("{chosen} of the sweep's {stored:?} shapes stream below {end:#x}");
             assert!(chosen > least, "{chosen}");
         }
     }

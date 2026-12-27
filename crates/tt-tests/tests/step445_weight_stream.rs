@@ -12,6 +12,7 @@
 //! strips enough.
 
 use tt_isa::dm::{credit_word, CREDIT_WORDS};
+use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::weight_stream::{self, Feed, Shape};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -228,7 +229,10 @@ fn check<T: tt_device::Transport>(
     zeroed(s);
 }
 
-/// `case` over a BF16 `A` and a stored BFP8 `B`, as a model holds them.
+/// The formats a model holds a streamed weight in.
+const STORED: [TileFormat; 3] = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
+
+/// `case` over a BF16 `A` and a stored block-float `B`, as a model holds them.
 #[test]
 fn packed_operands_give_the_blocked_products_bits() {
     open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
@@ -240,12 +244,20 @@ fn packed_operands_give_the_blocked_products_bits() {
                 .collect();
             let a = s.upload_bf16(&a, m * 32, k * 32).unwrap();
             let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
-            let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
-            let b = values(k * n * 1024, 5, false);
-            let b = s.upload_bfp(&b, k * 32, n * 32, bfp8).unwrap();
-            check(s, &a, &b, case, Fidelity::HiFi2, Elem::F32, "BF16 x BFP8");
+            let values = values(k * n * 1024, 5, false);
+            // ttsim refuses a BFP2 operand (`docs/learnings/ttsim-divergence.md`, row 121).
+            let on_card = cfg!(feature = "silicon");
+            for format in STORED
+                .into_iter()
+                .filter(|&f| on_card || f != TileFormat::BFP2)
+            {
+                let bfp = BfpFormat::of(format).unwrap();
+                let b = s.upload_bfp(&values, k * 32, n * 32, bfp).unwrap();
+                let what = format!("BF16 x {format:?}");
+                check(s, &a, &b, case, Fidelity::HiFi2, Elem::F32, &what);
+                s.free(b).unwrap();
+            }
             s.free(a).unwrap();
-            s.free(b).unwrap();
         }
     });
 }
@@ -309,16 +321,32 @@ fn a_misrouted_chunk_changes_the_product() {
 #[cfg(feature = "silicon")]
 #[test]
 fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
+    captured(&[
+        ([30, 64, 208], Elem::BF16, TileFormat::BFP8),
+        ([30, 64, 208], Elem::F32, TileFormat::BFP8),
+        ([30, 312, 208], Elem::BF16, TileFormat::BFP8),
+        ([29, 208, 136], Elem::BF16, TileFormat::BFP8),
+    ]);
+}
+
+/// The same of the weights a quantized model holds in fewer bits.
+#[cfg(feature = "silicon")]
+#[test]
+fn a_captured_product_of_a_narrower_weight_streams_and_replays_bit_for_bit() {
+    captured(&[
+        ([30, 64, 208], Elem::BF16, TileFormat::BFP4),
+        ([30, 312, 208], Elem::BF16, TileFormat::BFP4),
+        ([29, 208, 136], Elem::BF16, TileFormat::BFP2),
+    ]);
+}
+
+#[cfg(feature = "silicon")]
+fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
     open(TileChoice::All, |s| {
         // Every replay of the trace reads and writes the same slots again.
         const REPLAYS: usize = 20;
-        let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
-        for ([m, k, n], out) in [
-            ([30, 64, 208], Elem::BF16),
-            ([30, 64, 208], Elem::F32),
-            ([30, 312, 208], Elem::BF16),
-            ([29, 208, 136], Elem::BF16),
-        ] {
+        for &([m, k, n], out, stored) in cases {
+            let began = std::time::Instant::now();
             let a: Vec<u16> = values(m * k * 1024, 3, false)
                 .iter()
                 .map(|v| (v.to_bits() >> 16) as u16)
@@ -326,7 +354,9 @@ fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
             let a = s.upload_bf16(&a, m * 32, k * 32).unwrap();
             let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
             let b = values(k * n * 1024, 5, false);
-            let b = s.upload_bfp(&b, k * 32, n * 32, bfp8).unwrap();
+            let b = s
+                .upload_bfp(&b, k * 32, n * 32, BfpFormat::of(stored).unwrap())
+                .unwrap();
             let mut traced = |stream: bool| {
                 s.set_weight_stream(stream);
                 let before = weight_stream::built();
@@ -344,7 +374,11 @@ fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
                     )
                     .unwrap();
                 let id = s.end_trace().unwrap();
-                assert_eq!(weight_stream::built() > before, stream, "[{m}, {k}, {n}]");
+                assert_eq!(
+                    weight_stream::built() > before,
+                    stream,
+                    "[{m}, {k}, {n}] {stored:?}"
+                );
                 for _ in 0..REPLAYS {
                     s.replay(id).unwrap();
                 }
@@ -368,10 +402,19 @@ fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
                 .zip(&got)
                 .filter(|(x, y)| x.to_bits() != y.to_bits())
                 .count();
-            assert_eq!(differ, 0, "[{m}, {k}, {n}] {out:?}: of {}", want.len());
+            assert_eq!(
+                differ,
+                0,
+                "[{m}, {k}, {n}] {out:?} {stored:?}: of {}",
+                want.len()
+            );
             s.free(a).unwrap();
             s.free(b).unwrap();
             zeroed(s);
+            println!(
+                "[{m}, {k}, {n}] {out:?} {stored:?}: {:.1?}",
+                began.elapsed()
+            );
         }
     });
 }
@@ -386,7 +429,7 @@ fn streams_among_ops_without_barriers_between_them_replay_bit_for_bit() {
     open(TileChoice::All, |s| {
         const REPLAYS: usize = 20;
         let [m, k, n] = [30, 64, 208];
-        let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
+        let bfp8 = BfpFormat::of(TileFormat::BFP8).unwrap();
         let a: Vec<u16> = values(m * k * 1024, 3, false)
             .iter()
             .map(|v| (v.to_bits() >> 16) as u16)
